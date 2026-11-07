@@ -1,0 +1,8 @@
+# Agent working state is ignored; only the standing rules, skills and release
+# notes under .cortexkit/ are tracked.
+.cortexkit/*
+!.cortexkit/WORKER.md
+!.cortexkit/skills/
+!.cortexkit/rules/
+!.cortexkit/release-notes/
+/target
