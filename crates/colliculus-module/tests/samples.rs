@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 struct Exchange {
     tag: String,
     request: Value,
+    frame: String,
     answer: Value,
 }
 
@@ -51,9 +52,28 @@ fn phone_voice_message_samples_match_the_contract() {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let exchange: Exchange = serde_json::from_slice(&std::fs::read(&path).unwrap())
+        let mut exchange: Exchange = serde_json::from_slice(&std::fs::read(&path).unwrap())
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         assert_eq!(path.file_stem().unwrap().to_str().unwrap(), exchange.tag);
+        // The file holds the frame body as sent; the checks below read the
+        // answer inside a response's envelope, and a refusal as it stands.
+        match exchange.frame.as_str() {
+            "response" => {
+                let Value::Object(mut body) = exchange.answer.take() else {
+                    panic!("{}: a response body is an object", exchange.tag)
+                };
+                exchange.answer = body
+                    .remove("result")
+                    .unwrap_or_else(|| panic!("{}: response lacks result", exchange.tag));
+                assert!(body.is_empty(), "{}: envelope has extra keys", exchange.tag);
+            }
+            "error" => assert!(
+                exchange.answer.get("result").is_none() && exchange.answer.get("code").is_some(),
+                "{}: an error body is the bare refusal",
+                exchange.tag
+            ),
+            other => panic!("{}: unknown frame {other}", exchange.tag),
+        }
         assert!(exchanges.insert(exchange.tag.clone(), exchange).is_none());
     }
     let expected = [

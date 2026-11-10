@@ -8,5 +8,10 @@
       "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
     }
   },
-  "answer": { "upload_id": "example-upload-voice" }
+  "frame": "response",
+  "answer": {
+    "result": {
+      "upload_id": "example-upload-voice"
+    }
+  }
 }

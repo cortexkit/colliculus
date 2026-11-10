@@ -83,7 +83,9 @@ async fn call<T: DeserializeOwned>(consumer: &SubcConsumer, method: &str, params
         .await
         // Do not print wire errors: provider failures can include sensitive text.
         .unwrap_or_else(|_| panic!("{method} failed; inspect the daemon's redacted diagnostics"));
-    serde_json::from_slice(&reply).unwrap_or_else(|_| panic!("{method} returned an invalid shape"))
+    // Success replies arrive in the fleet's strict {"result": <answer>} envelope.
+    cortexkit_role_routing::wire::read_reply(&reply)
+        .unwrap_or_else(|_| panic!("{method} returned an invalid shape"))
 }
 
 fn generate_speech(path: &std::path::Path) -> Vec<u8> {

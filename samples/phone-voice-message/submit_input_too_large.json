@@ -17,9 +17,13 @@
       }
     }
   },
+  "frame": "error",
   "answer": {
     "code": "input_too_large",
     "message": "Audio exceeds the engine's input limit",
-    "detail": { "class": "permanent", "field": "input.audio" }
+    "detail": {
+      "class": "permanent",
+      "field": "input.audio"
+    }
   }
 }

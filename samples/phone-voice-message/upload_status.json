@@ -2,7 +2,15 @@
   "tag": "upload_status",
   "request": {
     "method": "media.upload_status",
-    "params": { "upload_id": "example-upload-voice" }
+    "params": {
+      "upload_id": "example-upload-voice"
+    }
   },
-  "answer": { "state": "open", "received": 52 }
+  "frame": "response",
+  "answer": {
+    "result": {
+      "state": "open",
+      "received": 52
+    }
+  }
 }

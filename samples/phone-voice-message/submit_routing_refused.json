@@ -17,9 +17,13 @@
       }
     }
   },
+  "frame": "error",
   "answer": {
     "code": "routing_refused",
     "message": "Routing refused the decision",
-    "detail": { "class": "permanent", "routing_code": "unknown_decision" }
+    "detail": {
+      "class": "permanent",
+      "routing_code": "unknown_decision"
+    }
   }
 }

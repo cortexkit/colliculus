@@ -18,5 +18,10 @@
       }
     }
   },
-  "answer": { "job_id": "example-job-voice" }
+  "frame": "response",
+  "answer": {
+    "result": {
+      "job_id": "example-job-voice"
+    }
+  }
 }

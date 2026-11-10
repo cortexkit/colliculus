@@ -2,8 +2,11 @@
 
 Each JSON file is one illustrative management exchange. `request` is the
 Callosum body, with the contract's qualified `method` and its `params`.
-`answer` is the decoded RESPONSE or ERROR body, not an extra JSON-RPC envelope.
-All ids are invented; there are no provider credentials or authorization tokens.
+`frame` names the reply frame and `answer` is its body exactly as on the wire:
+a `response` carries `{"result": <answer>}`, and an `error` carries the
+refusal `{code, message, detail}` with no envelope. There is no extra JSON-RPC
+wrapper. All ids are invented; there are no provider credentials or
+authorization tokens.
 
 The two append files are **alternative forms**, not consecutive appends:
 both start at offset zero and carry the same 52-byte WAV. For the framed form,
@@ -18,8 +21,9 @@ a separate, hypothetical uploaded object. A real recording must be uploaded
 and committed before submitting its object reference. The context version is
 an opaque example shared by the full and unchanged replies.
 
-`samples.rs` reads every JSON file, checks the required exchange tags, and
-round-trips request params and answers through `cortexkit-role-media` types.
+`samples.rs` reads every JSON file, checks the required exchange tags, checks
+each answer's frame shape, and round-trips request params and answers through
+`cortexkit-role-media` types.
 The framed append instead uses a strict `{upload_id, offset}` params type and
 decodes its payload into bytes. `live_smoke.rs` documents the separate, ignored,
 operator-run test for actual generated speech and usage acknowledgement after

@@ -16,9 +16,13 @@
       }
     }
   },
+  "frame": "error",
   "answer": {
     "code": "invalid_params",
     "message": "A remote engine requires a decision",
-    "detail": { "class": "permanent", "field": "decision_id" }
+    "detail": {
+      "class": "permanent",
+      "field": "decision_id"
+    }
   }
 }

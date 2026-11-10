@@ -714,8 +714,13 @@ async fn every_management_operation_reaches_its_owner_with_the_attested_principa
     .await;
     let response = read_frame(&mut stream).await;
     assert_eq!(response.header.ty, FrameType::Response);
+    let mut body: serde_json::Map<String, Value> = serde_json::from_slice(&response.body).unwrap();
+    let answer = body
+        .remove("result")
+        .expect("success replies use the result envelope");
+    assert!(body.is_empty(), "the envelope carries nothing but result");
     let describe: cortexkit_role_media::describe::Describe =
-        serde_json::from_slice(&response.body).unwrap();
+        serde_json::from_value(answer).unwrap();
     assert_eq!(describe, crate::describe::describe().unwrap());
     drop(stream);
     exit_success(&mut child).await;

@@ -201,10 +201,20 @@ async fn call(
     .await;
     let answer = read_frame(stream).await;
     assert_eq!(answer.header.corr, *corr);
-    (
-        answer.header.ty,
-        serde_json::from_slice(&answer.body).unwrap(),
-    )
+    let body: Value = serde_json::from_slice(&answer.body).unwrap();
+    // A success arrives as {"result": <answer>}; a refusal's ERROR body is bare.
+    let body = match answer.header.ty {
+        FrameType::Response => {
+            let Value::Object(mut envelope) = body else {
+                panic!("response body is not an object")
+            };
+            let result = envelope.remove("result").expect("result envelope");
+            assert!(envelope.is_empty(), "envelope carries only result");
+            result
+        }
+        _ => body,
+    };
+    (answer.header.ty, body)
 }
 
 #[tokio::test]

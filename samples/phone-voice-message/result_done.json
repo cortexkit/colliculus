@@ -1,11 +1,23 @@
 {
   "tag": "result_done",
-  "request": { "method": "media.result", "params": { "job_id": "example-job-voice" } },
+  "request": {
+    "method": "media.result",
+    "params": {
+      "job_id": "example-job-voice"
+    }
+  },
+  "frame": "response",
   "answer": {
-    "text": "Please open the example project.",
-    "words": [],
-    "no_speech": false,
-    "language": "en",
-    "bias_applied": { "terms_used": 0, "terms_dropped": 0, "prompt_used": false }
+    "result": {
+      "text": "Please open the example project.",
+      "words": [],
+      "no_speech": false,
+      "language": "en",
+      "bias_applied": {
+        "terms_used": 0,
+        "terms_dropped": 0,
+        "prompt_used": false
+      }
+    }
   }
 }

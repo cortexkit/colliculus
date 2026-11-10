@@ -323,7 +323,10 @@ fn encode(value: impl Serialize) -> Result<Value, Refusal> {
 }
 fn outcome(result: Result<Value, Refusal>) -> HandlerOutcome {
     match result {
-        Ok(value) => match serde_json::to_vec(&value) {
+        // Every success travels as {"result": <answer>}, the fleet's management
+        // reply envelope that Astrocyte, routing and the phone decode; refusals
+        // stay ERROR frames.
+        Ok(value) => match serde_json::to_vec(&serde_json::json!({ "result": value })) {
             Ok(bytes) => HandlerOutcome::Response(bytes),
             Err(_) => outcome(Err(internal_error("answer encoding"))),
         },

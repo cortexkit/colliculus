@@ -8,5 +8,10 @@
       "data": "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA=="
     }
   },
-  "answer": { "received": 52 }
+  "frame": "response",
+  "answer": {
+    "result": {
+      "received": 52
+    }
+  }
 }
