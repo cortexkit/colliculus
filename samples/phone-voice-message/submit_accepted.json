@@ -1,0 +1,22 @@
+{
+  "tag": "submit_accepted",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "client_job_id": "example-phone-message-1",
+      "kind": "transcribe",
+      "model": "gpt-transcribe",
+      "decision_id": "example-decision-voice",
+      "input": {
+        "audio": {
+          "object_id": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0",
+          "mime": "audio/wav",
+          "bytes": 52,
+          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+        },
+        "language": "en"
+      }
+    }
+  },
+  "answer": { "job_id": "example-job-voice" }
+}

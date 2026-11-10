@@ -1,0 +1,15 @@
+{
+  "tag": "context_unchanged",
+  "request": {
+    "method": "context.for_agent",
+    "params": {
+      "agent_id": "example-agent",
+      "purpose": "bias",
+      "if_version": "9db60e3ad68a597dcf9c9db6646f980a8a809406f55731c046e094951850d558"
+    }
+  },
+  "answer": {
+    "unchanged": true,
+    "version": "9db60e3ad68a597dcf9c9db6646f980a8a809406f55731c046e094951850d558"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "tag": "submit_routing_refused",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "client_job_id": "example-phone-message-2",
+      "kind": "transcribe",
+      "model": "gpt-transcribe",
+      "decision_id": "example-unknown-decision",
+      "input": {
+        "audio": {
+          "object_id": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0",
+          "mime": "audio/wav",
+          "bytes": 52,
+          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+        }
+      }
+    }
+  },
+  "answer": {
+    "code": "routing_refused",
+    "message": "Routing refused the decision",
+    "detail": { "class": "permanent", "routing_code": "unknown_decision" }
+  }
+}
