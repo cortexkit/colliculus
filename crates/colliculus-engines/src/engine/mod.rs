@@ -4,10 +4,16 @@ use async_trait::async_trait;
 use colliculus_core::{objects::not_implemented, store::Migration};
 use cortexkit_role_media::{
     bias::BiasTerm,
-    errors::{Failure, Refusal},
+    errors::{truncate_failure_message, Failure, Refusal},
     jobs::{JobOutput, SubmitRequest},
-    usage::Measurement,
+    usage::{bounded_vendor_request_id, Measurement},
 };
+
+mod credential;
+pub use credential::EngineCredential;
+
+#[cfg(feature = "test-fakes")]
+pub mod fake;
 
 pub fn migrations() -> &'static [Migration] {
     &[]
@@ -18,7 +24,7 @@ pub struct EngineRequest {
     pub request: SubmitRequest,
     pub media: Vec<u8>,
     pub terms: Vec<BiasTerm>,
-    pub credential: Option<String>,
+    pub credential: Option<EngineCredential>,
     pub decoded_duration_ms: u64,
 }
 
@@ -52,6 +58,26 @@ pub struct EngineReport {
     pub decoded_duration_ms: u64,
 }
 
+impl EngineReport {
+    /// Truncate passthrough messages here so status and usage can copy the same failure.
+    pub fn new(
+        mut outcome: Result<JobOutput, EngineFailure>,
+        measurements: Option<Vec<Measurement>>,
+        vendor_request_id: Option<String>,
+        decoded_duration_ms: u64,
+    ) -> Self {
+        if let Err(EngineFailure::Passthrough(failure)) = &mut outcome {
+            failure.message = truncate_failure_message(&failure.message);
+        }
+        Self {
+            outcome,
+            measurements,
+            vendor_request_id: vendor_request_id.map(|id| bounded_vendor_request_id(&id)),
+            decoded_duration_ms,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Engine: Send + Sync {
     async fn decoded_duration_ms(&self, _request: &EngineRequest) -> Result<u64, Refusal> {
@@ -65,3 +91,6 @@ pub trait Engine: Send + Sync {
 #[derive(Default)]
 pub struct StubEngine;
 impl Engine for StubEngine {}
+
+#[cfg(test)]
+mod tests;

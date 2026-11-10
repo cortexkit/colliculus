@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 symphonia.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 cortexkit-role-media-conformance.workspace = true

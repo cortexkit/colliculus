@@ -1,0 +1,16 @@
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::PeerError;
+
+/// Context construction depends on these reads, never on a concrete connection or store.
+/// The input clients own decoding the foreign modules' evolving response shapes.
+#[async_trait]
+pub trait ContextInputs: Send + Sync {
+    async fn fleet_identity(&self, params: Value) -> Result<Value, PeerError>;
+    async fn enumerate(&self, params: Value) -> Result<Value, PeerError>;
+    async fn runner_head_locate(&self, params: Value) -> Result<Value, PeerError>;
+    async fn memories(&self, params: Value) -> Result<Value, PeerError>;
+    async fn summaries(&self, params: Value) -> Result<Value, PeerError>;
+    async fn catalog_list(&self) -> Result<Value, PeerError>;
+}
