@@ -26,8 +26,21 @@ pub trait RoutingService: Send + Sync {
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("routing.startup"))
     }
+    /// Finish immediately runnable admission work and arm its renewal and lapse timers.
     async fn settle(&self) -> Result<(), Refusal> {
         Err(not_implemented("routing.settle"))
+    }
+    /// Report the earliest armed renewal, lapse or delivery timer on the injected Clock.
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Err(not_implemented("routing.next_timer_ms"))
+    }
+    /// Fire one earliest timer due at or before now_ms, consuming or rearming it.
+    async fn fire_timer(&self, _now_ms: u64) -> Result<(), Refusal> {
+        Err(not_implemented("routing.fire_timer"))
+    }
+    /// Abort and join every owned task before a replacement instance can run recovery.
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Err(not_implemented("routing.shutdown"))
     }
 }
 

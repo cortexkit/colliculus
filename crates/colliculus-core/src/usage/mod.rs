@@ -39,6 +39,14 @@ pub trait UsageService: Send + Sync {
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("usage.startup"))
     }
+    /// Abort and join every accounting task before recovery can inspect the same store.
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Err(not_implemented("usage.shutdown"))
+    }
+    /// Insert raw feed bytes for corruption tests without decoding or repairing them.
+    async fn seed_usage_entry(&self, _bytes: Vec<u8>) -> Result<(), Refusal> {
+        Err(not_implemented("usage.seed_usage_entry"))
+    }
 }
 
 #[derive(Default)]

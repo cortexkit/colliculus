@@ -72,14 +72,14 @@ impl ObjectService for Recording {
         p: &str,
         r: UploadBeginRequest,
     ) -> Result<UploadBeginAnswer, Refusal> {
-        Err(self.request("upload_begin", p, r))
+        Err(self.request("media.upload_begin", p, r))
     }
     async fn upload_append(
         &self,
         p: &str,
         r: UploadAppendRequest,
     ) -> Result<UploadAppendAnswer, Refusal> {
-        Err(self.request("upload_append", p, r))
+        Err(self.request("media.upload_append", p, r))
     }
     async fn upload_append_framed(
         &self,
@@ -95,17 +95,17 @@ impl ObjectService for Recording {
         p: &str,
         r: UploadStatusRequest,
     ) -> Result<UploadStatusAnswer, Refusal> {
-        Err(self.request("upload_status", p, r))
+        Err(self.request("media.upload_status", p, r))
     }
     async fn upload_commit(
         &self,
         p: &str,
         r: UploadCommitRequest,
     ) -> Result<UploadCommitAnswer, Refusal> {
-        Err(self.request("upload_commit", p, r))
+        Err(self.request("media.upload_commit", p, r))
     }
     async fn read(&self, p: &str, r: ReadRequest) -> Result<ReadAnswer, Refusal> {
-        Err(self.request("read", p, r))
+        Err(self.request("media.read", p, r))
     }
 }
 
@@ -115,18 +115,18 @@ impl JobService for Recording {
         self.call("jobs.startup")
     }
     async fn submit(&self, p: &str, r: SubmitRequest) -> Result<SubmitAnswer, Refusal> {
-        Err(self.request("submit", p, r))
+        Err(self.request("media.submit", p, r))
     }
     async fn status(&self, p: &str, r: StatusRequest) -> Result<StatusAnswer, Refusal> {
         self.job_entered.notify_one();
         let _guard = self.block_job.lock().await;
-        Err(self.request("status", p, r))
+        Err(self.request("media.status", p, r))
     }
     async fn result(&self, p: &str, r: ResultRequest) -> Result<JobOutput, Refusal> {
-        Err(self.request("result", p, r))
+        Err(self.request("media.result", p, r))
     }
     async fn cancel(&self, p: &str, r: CancelRequest) -> Result<CancelAnswer, Refusal> {
-        Err(self.request("cancel", p, r))
+        Err(self.request("media.cancel", p, r))
     }
 }
 
@@ -169,6 +169,7 @@ fn assembly(recording: &Arc<Recording>) -> Handler {
         usage: recording.clone(),
         context: recording.clone(),
         routing: recording.clone(),
+        clock: Arc::new(colliculus_core::clock::SystemClock),
     })
 }
 
@@ -181,7 +182,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     assert_eq!(declaration, describe.as_object().unwrap());
     assert_eq!(manifest.operation_payload.len(), 1);
     assert_eq!(
-        manifest.operation_payload["upload_append"].max_bytes(),
+        manifest.operation_payload["media.upload_append"].max_bytes(),
         2_097_152
     );
     let ProviderRole::ManagementSurface {
@@ -204,24 +205,24 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     assert_eq!(
         mutations,
         [
-            "upload_begin",
-            "upload_append",
-            "upload_commit",
-            "submit",
-            "cancel",
+            "media.upload_begin",
+            "media.upload_append",
+            "media.upload_commit",
+            "media.submit",
+            "media.cancel",
             "usage.ack"
         ]
     );
     assert_eq!(
         queries,
         [
-            "upload_status",
-            "read",
-            "status",
-            "result",
+            "media.upload_status",
+            "media.read",
+            "media.status",
+            "media.result",
             "context.for_agent",
             "usage.read",
-            "describe"
+            "role.describe"
         ]
     );
 }
@@ -273,6 +274,31 @@ async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
 mod wire;
 
 #[tokio::test]
+async fn unqualified_operation_names_are_not_wire_aliases() {
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    for method in [
+        "describe",
+        "upload_begin",
+        "upload_append",
+        "upload_commit",
+        "upload_status",
+        "read",
+        "submit",
+        "status",
+        "result",
+        "cancel",
+    ] {
+        let refusal = handler
+            .dispatch("direct", method, json!({}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "unknown_operation", "{method}");
+    }
+    assert!(recording.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn health_never_waits_for_a_job_owned_lock() {
     let recording = Arc::new(Recording::default());
     let handler = assembly(&recording);
@@ -281,7 +307,12 @@ async fn health_never_waits_for_a_job_owned_lock() {
     let caller = handler.clone();
     let request = tokio::spawn(async move {
         caller
-            .dispatch("direct", "status", json!({"job_id":"invented-job"}), None)
+            .dispatch(
+                "direct",
+                "media.status",
+                json!({"job_id":"invented-job"}),
+                None,
+            )
             .await
     });
     recording.job_entered.notified().await;
@@ -294,5 +325,5 @@ async fn health_never_waits_for_a_job_owned_lock() {
     );
     assert!(!request.is_finished());
     drop(guard);
-    assert_eq!(request.await.unwrap().unwrap_err().code, "status");
+    assert_eq!(request.await.unwrap().unwrap_err().code, "media.status");
 }

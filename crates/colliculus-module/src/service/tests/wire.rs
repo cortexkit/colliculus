@@ -339,7 +339,7 @@ async fn health_control_stays_responsive_with_a_blocked_job() {
         7,
         50,
         json!({
-            "method":"status", "params":{"job_id":"invented-job"},
+            "method":"media.status", "params":{"job_id":"invented-job"},
         }),
     )
     .await;
@@ -424,26 +424,32 @@ async fn every_management_operation_reaches_its_owner_with_the_attested_principa
     bind(&mut stream).await;
     let requests = [
         (
-            "upload_begin",
+            "media.upload_begin",
             json!({"mime":"audio/wav", "bytes":4, "sha256":"a".repeat(64)}),
         ),
         (
-            "upload_append",
+            "media.upload_append",
             json!({"upload_id":"invented-upload", "offset":0, "data":"AP+Aew=="}),
         ),
-        ("upload_commit", json!({"upload_id":"invented-upload"})),
-        ("upload_status", json!({"upload_id":"invented-upload"})),
         (
-            "read",
+            "media.upload_commit",
+            json!({"upload_id":"invented-upload"}),
+        ),
+        (
+            "media.upload_status",
+            json!({"upload_id":"invented-upload"}),
+        ),
+        (
+            "media.read",
             json!({"object_id":"invented-object", "offset":0, "length":4}),
         ),
         (
-            "submit",
+            "media.submit",
             json!({"client_job_id":"invented-client-job", "kind":"transcribe", "model":"gpt-transcribe", "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,"sha256":"a".repeat(64),"object_id":"invented-object"}}}),
         ),
-        ("status", json!({"job_id":"invented-job"})),
-        ("result", json!({"job_id":"invented-job"})),
-        ("cancel", json!({"job_id":"invented-job"})),
+        ("media.status", json!({"job_id":"invented-job"})),
+        ("media.result", json!({"job_id":"invented-job"})),
+        ("media.cancel", json!({"job_id":"invented-job"})),
         (
             "context.for_agent",
             json!({"agent_id":"invented-agent", "purpose":"bias"}),
@@ -472,7 +478,7 @@ async fn every_management_operation_reaches_its_owner_with_the_attested_principa
         FrameType::Request,
         7,
         200,
-        json!({"method":"describe", "params":{}}),
+        json!({"method":"role.describe", "params":{}}),
     )
     .await;
     let response = read_frame(&mut stream).await;
@@ -493,7 +499,7 @@ async fn framed_upload_uses_the_sdk_payload_and_refuses_mixed_forms() {
     let params = json!({"upload_id":"invented-upload", "offset":17});
     let bytes = [0, 0xff, 0x80, b'{'];
     let body = subc_protocol::framed_body::encode(
-        &json!({"method":"upload_append", "params":params}),
+        &json!({"method":"media.upload_append", "params":params}),
         &bytes,
     )
     .unwrap();
@@ -507,11 +513,11 @@ async fn framed_upload_uses_the_sdk_payload_and_refuses_mixed_forms() {
     assert_eq!(response["detail"]["payload"], json!(bytes));
     for (method, params, field) in [
         (
-            "upload_append",
+            "media.upload_append",
             json!({"upload_id":"invented-upload", "offset":17, "data":"AA=="}),
             "data",
         ),
-        ("submit", json!({}), "method"),
+        ("media.submit", json!({}), "method"),
     ] {
         let body =
             subc_protocol::framed_body::encode(&json!({"method":method, "params":params}), &bytes)

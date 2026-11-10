@@ -7,27 +7,33 @@ use super::internal_error;
 use cortexkit_role_media::errors::Refusal;
 
 pub const MUTATIONS: &[&str] = &[
-    "upload_begin",
-    "upload_append",
-    "upload_commit",
-    "submit",
-    "cancel",
+    "media.upload_begin",
+    "media.upload_append",
+    "media.upload_commit",
+    "media.submit",
+    "media.cancel",
     "usage.ack",
 ];
 pub const QUERIES: &[&str] = &[
-    "upload_status",
-    "read",
-    "status",
-    "result",
+    "media.upload_status",
+    "media.read",
+    "media.status",
+    "media.result",
     "context.for_agent",
     "usage.read",
-    "describe",
+    "role.describe",
 ];
 
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
-    let describe = crate::describe::describe()?;
+    manifest_for(&crate::describe::EngineCatalog::default())
+}
+
+pub(super) fn manifest_for(
+    catalog: &crate::describe::EngineCatalog,
+) -> Result<ModuleManifest, Refusal> {
+    let describe = &catalog.facts;
     let declaration =
-        serde_json::to_value(&describe).map_err(|_| internal_error("describe encoding"))?;
+        serde_json::to_value(describe).map_err(|_| internal_error("describe encoding"))?;
     let operations = MUTATIONS
         .iter()
         .map(|name| (name, ManagementOperationKind::Mutate))
@@ -66,7 +72,9 @@ pub fn manifest() -> Result<ModuleManifest, Refusal> {
                 )]
                 .into(),
             )
-            .operation_payload([("upload_append".into(), OperationPayload::new(2097152))].into())
+            .operation_payload(
+                [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
+            )
             .build(),
     )
 }

@@ -41,8 +41,21 @@ pub trait JobService: Send + Sync {
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("jobs.startup"))
     }
+    /// Return only after every startable job has started and each attempt has paused or ended.
     async fn settle(&self) -> Result<(), Refusal> {
         Err(not_implemented("jobs.settle"))
+    }
+    /// Report the earliest armed deadline on the injected Clock, without firing it.
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Err(not_implemented("jobs.next_timer_ms"))
+    }
+    /// Fire one earliest timer due at or before now_ms, consuming or rearming it.
+    async fn fire_timer(&self, _now_ms: u64) -> Result<(), Refusal> {
+        Err(not_implemented("jobs.fire_timer"))
+    }
+    /// Abort and join every owned task so no old attempt can write after this returns.
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Err(not_implemented("jobs.shutdown"))
     }
 }
 

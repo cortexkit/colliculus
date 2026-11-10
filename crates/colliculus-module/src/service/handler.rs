@@ -8,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use colliculus_core::{
+    clock::Clock,
     context::ContextService,
     jobs::JobService,
     objects::{ObjectService, UploadAppendHead},
@@ -23,6 +24,7 @@ use subc_client_rs::{
 use subc_protocol::Principal;
 
 use super::internal_error;
+use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
 
 pub struct Services {
@@ -31,6 +33,7 @@ pub struct Services {
     pub usage: Arc<dyn UsageService>,
     pub context: Arc<dyn ContextService>,
     pub routing: Arc<dyn RoutingPeer>,
+    pub clock: Arc<dyn Clock>,
 }
 
 struct State {
@@ -38,6 +41,7 @@ struct State {
     ready: AtomicBool,
     routing_groups: OnceLock<Vec<String>>,
     principals: Mutex<HashMap<RouteHandle, String>>,
+    catalog: EngineCatalog,
 }
 
 #[derive(Clone)]
@@ -45,16 +49,122 @@ pub struct Handler(Arc<State>);
 
 impl Handler {
     pub fn new(services: Services) -> Self {
+        Self::with_catalog(services, EngineCatalog::default())
+    }
+
+    pub fn with_catalog(services: Services, catalog: EngineCatalog) -> Self {
         Self(Arc::new(State {
             services,
             ready: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
+            catalog,
         }))
     }
 
     pub fn routing_groups(&self) -> Option<&[String]> {
         self.0.routing_groups.get().map(Vec::as_slice)
+    }
+
+    pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
+        super::manifest::manifest_for(&self.0.catalog)
+    }
+
+    /// Test principals enter the same request decoder and dispatcher as an SDK unary call.
+    #[cfg(feature = "test-fakes")]
+    pub async fn request_as(&self, principal: &str, body: &[u8]) -> HandlerOutcome {
+        if !self.0.ready.load(Ordering::Acquire) {
+            return outcome(Err(internal_error("startup recovery has not completed")));
+        }
+        outcome(self.unary(principal, body).await)
+    }
+
+    async fn unary(&self, principal: &str, body: &[u8]) -> Result<Value, Refusal> {
+        let request: Request = serde_json::from_slice(body).map_err(|_| invalid("request"))?;
+        self.dispatch(principal, &request.method, request.params, None)
+            .await
+    }
+
+    /// Drain runnable routing work before starting jobs with the resulting live admissions.
+    pub async fn settle(&self) -> Result<(), Refusal> {
+        self.0.services.routing.settle().await?;
+        self.0.services.jobs.settle().await
+    }
+
+    /// Advance one shared clock in deadline order, settling routing and job work after every timer.
+    pub async fn advance_clock(&self, ms: u64, advance_by: impl Fn(u64)) -> Result<(), Refusal> {
+        let services = &self.0.services;
+        let target = services
+            .clock
+            .now_ms()
+            .checked_add(ms)
+            .ok_or_else(|| internal_error("clock overflow"))?;
+        self.settle().await?;
+        loop {
+            let routing = services.routing.next_timer_ms().await?;
+            let jobs = services.jobs.next_timer_ms().await?;
+            // Routing wins equal deadlines so an expired admission cannot start new work.
+            let timer = match (routing, jobs) {
+                (Some(r), Some(j)) if r <= j => Some((r, true)),
+                (_, Some(j)) => Some((j, false)),
+                (Some(r), None) => Some((r, true)),
+                (None, None) => None,
+            };
+            let Some((due, is_routing)) = timer.filter(|(due, _)| *due <= target) else {
+                break;
+            };
+            let now = services.clock.now_ms();
+            advance_by(due.saturating_sub(now));
+            let now = services.clock.now_ms();
+            if is_routing {
+                services.routing.fire_timer(now).await?;
+            } else {
+                services.jobs.fire_timer(now).await?;
+            }
+            self.settle().await?;
+        }
+        advance_by(target.saturating_sub(services.clock.now_ms()));
+        Ok(())
+    }
+
+    /// Every owner is drained, even if another owner's shutdown reports a failure.
+    pub async fn shutdown(&self) -> Result<(), Refusal> {
+        self.0.ready.store(false, Ordering::Release);
+        let services = &self.0.services;
+        let jobs = services.jobs.shutdown().await;
+        let usage = services.usage.shutdown().await;
+        let routing = services.routing.shutdown().await;
+        let context = services.context.shutdown().await;
+        jobs.and(usage).and(routing).and(context)
+    }
+
+    pub async fn configure_principals(
+        &self,
+        owners: std::collections::BTreeMap<String, String>,
+        readers: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Refusal> {
+        self.0
+            .services
+            .context
+            .configure_principals(owners, readers)
+            .await
+    }
+
+    pub async fn configure_pack(
+        &self,
+        agent: &str,
+        purpose: &str,
+        pack: Value,
+    ) -> Result<(), Refusal> {
+        self.0
+            .services
+            .context
+            .configure_pack(agent, purpose, pack)
+            .await
+    }
+
+    pub async fn seed_usage_entry(&self, bytes: Vec<u8>) -> Result<(), Refusal> {
+        self.0.services.usage.seed_usage_entry(bytes).await
     }
 
     /// Recovery hooks have distinct owners and run before any caller is admitted.
@@ -86,7 +196,7 @@ impl Handler {
         payload: Option<&[u8]>,
     ) -> Result<Value, Refusal> {
         let services = &self.0.services;
-        if payload.is_some() && op != "upload_append" {
+        if payload.is_some() && op != "media.upload_append" {
             return Err(invalid("method"));
         }
         macro_rules! call {
@@ -100,9 +210,9 @@ impl Handler {
             };
         }
         match op {
-            "describe" => encode(crate::describe::describe()?),
-            "upload_begin" => call!(objects, upload_begin),
-            "upload_append" => {
+            "role.describe" => encode(&self.0.catalog.facts),
+            "media.upload_begin" => call!(objects, upload_begin),
+            "media.upload_append" => {
                 if let Some(payload) = payload {
                     if params.get("data").is_some() {
                         return Err(invalid("data"));
@@ -118,13 +228,13 @@ impl Handler {
                     call!(objects, upload_append)
                 }
             }
-            "upload_commit" => call!(objects, upload_commit),
-            "upload_status" => call!(objects, upload_status),
-            "read" => call!(objects, read),
-            "submit" => call!(jobs, submit),
-            "status" => call!(jobs, status),
-            "result" => call!(jobs, result),
-            "cancel" => call!(jobs, cancel),
+            "media.upload_commit" => call!(objects, upload_commit),
+            "media.upload_status" => call!(objects, upload_status),
+            "media.read" => call!(objects, read),
+            "media.submit" => call!(jobs, submit),
+            "media.status" => call!(jobs, status),
+            "media.result" => call!(jobs, result),
+            "media.cancel" => call!(jobs, cancel),
             "context.for_agent" => call!(context, for_agent),
             "usage.read" => call!(usage, read),
             "usage.ack" => call!(usage, ack),
@@ -194,12 +304,7 @@ impl ModuleHandler for Handler {
                     self.dispatch(&principal, &request.method, request.params, Some(payload))
                         .await
                 }
-                None => {
-                    let request: Request =
-                        serde_json::from_slice(&body).map_err(|_| invalid("request"))?;
-                    self.dispatch(&principal, &request.method, request.params, None)
-                        .await
-                }
+                None => self.unary(&principal, &body).await,
             }
         }
         .await;
