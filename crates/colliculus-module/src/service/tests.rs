@@ -295,6 +295,22 @@ fn assembly(recording: &Arc<Recording>) -> Handler {
 }
 
 #[test]
+fn manifest_declares_the_stamped_commit_or_why_it_has_none() {
+    // Placement compares this against the declared revision, so a clean build
+    // must name its commit and any other build must say why it cannot.
+    let value = serde_json::to_value(manifest().unwrap()).unwrap();
+    let provenance = value["provenance"].as_object().expect("provenance block");
+    let stamped = crate::version::BUILD_GIT_SHA;
+    if stamped.len() == 40 && stamped.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        assert_eq!(provenance["build_git_sha"], stamped);
+        assert!(provenance.get("build_git_sha_absence_reason").is_none());
+    } else {
+        assert!(provenance.get("build_git_sha").is_none());
+        assert_eq!(provenance["build_git_sha_absence_reason"], "declined_dirty");
+    }
+}
+
+#[test]
 fn manifest_and_describe_share_facts_and_honest_operations() {
     use subc_protocol::manifest::{Concurrency, ManagementOperationKind, ProviderRole};
     let manifest = manifest().unwrap();

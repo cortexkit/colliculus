@@ -1,6 +1,7 @@
 use subc_protocol::manifest::{
-    CapabilityDeclarations, Concurrency, ManagementOperation, ManagementOperationKind,
-    ModuleManifest, OperationPayload, ProviderRole,
+    build_provenance, BuildGitShaAbsenceReason, CapabilityDeclarations, Concurrency,
+    ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
+    OperationPayload, ProviderRole,
 };
 
 use super::internal_error;
@@ -75,6 +76,19 @@ pub(super) fn manifest_for(
             .operation_payload(
                 [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
             )
+            .provenance(Some(provenance()))
             .build(),
     )
+}
+
+/// The commit this binary was built from, as the placement script and the
+/// daemon read it from the manifest. build.rs stamps either a clean 40-hex
+/// commit or `declined_dirty`; a dirty or git-less build declares the reason
+/// instead of a commit, so it can never claim source it was not built from.
+fn provenance() -> ManifestProvenance {
+    build_provenance(Some(crate::version::BUILD_GIT_SHA), None, None).unwrap_or_else(|_| {
+        build_provenance(None, None, None)
+            .unwrap_or_default()
+            .with_build_git_sha_absence_reason(Some(BuildGitShaAbsenceReason::DeclinedDirty))
+    })
 }
