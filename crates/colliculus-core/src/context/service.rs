@@ -1,0 +1,211 @@
+use super::{
+    builder::{pack_too_large, unknown_agent},
+    ContextBuilder, ContextConfig, ContextInputError, ContextInputs, ContextService, MagicContext,
+};
+use crate::clock::Clock;
+use async_trait::async_trait;
+use cortexkit_role_media::{
+    bias::{
+        check_pack, BiasPack, ContextAnswer, ContextRequest, FrontPack, PackPurpose, UnchangedPack,
+    },
+    errors::{Refusal, RefusalClass, RefusalDetail},
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::RwLock;
+
+/// A service owns no background work; its input client owns any polling tasks.
+pub struct PackContextService {
+    inputs: Arc<dyn ContextInputs>,
+    clock: Arc<dyn Clock>,
+    builder: ContextBuilder,
+    fixtures: RwLock<Fixtures>,
+    closed: RwLock<bool>,
+}
+
+#[derive(Default)]
+struct Fixtures {
+    owners: BTreeMap<String, String>,
+    readers: BTreeMap<String, Vec<String>>,
+    packs: BTreeMap<(String, String), ContextAnswer>,
+}
+
+impl PackContextService {
+    pub fn new(
+        inputs: Arc<dyn ContextInputs>,
+        clock: Arc<dyn Clock>,
+        config: ContextConfig,
+    ) -> Self {
+        Self {
+            inputs,
+            clock,
+            builder: ContextBuilder::new(config),
+            fixtures: RwLock::default(),
+            closed: RwLock::new(false),
+        }
+    }
+
+    async fn magic_context(&self, agent_id: &str) -> MagicContext {
+        let Ok(Some(session)) = self.inputs.locate_head(agent_id).await else {
+            return MagicContext::default();
+        };
+        // Neither failed nor pending reads are cached here. In particular,
+        // project_pending retries memories on the next build without delaying it.
+        let summaries = self.inputs.summaries(&session, 4096).await;
+        let memories = self.inputs.memories(&session, "bias", 4096).await;
+        if matches!(summaries, Err(ContextInputError::UnknownSession))
+            || matches!(memories, Err(ContextInputError::UnknownSession))
+        {
+            return MagicContext::default();
+        }
+        MagicContext {
+            summaries: summaries.unwrap_or_default(),
+            memories: memories.unwrap_or_default(),
+        }
+    }
+}
+
+#[async_trait]
+impl ContextService for PackContextService {
+    async fn configure_principals(
+        &self,
+        owners: BTreeMap<String, String>,
+        readers: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Refusal> {
+        let mut fixtures = self.fixtures.write().await;
+        fixtures.owners = owners;
+        fixtures.readers = readers;
+        Ok(())
+    }
+
+    async fn configure_pack(
+        &self,
+        agent_id: &str,
+        purpose: &str,
+        pack: Value,
+    ) -> Result<(), Refusal> {
+        // The conformance fixture is a complete pack, including its own version.
+        // Preserve it verbatim rather than ranking or hashing test-supplied content.
+        let answer = match purpose {
+            "bias" => ContextAnswer::Bias(
+                serde_json::from_value::<BiasPack>(pack).map_err(|_| invalid("pack"))?,
+            ),
+            "front" => ContextAnswer::Front(
+                serde_json::from_value::<FrontPack>(pack).map_err(|_| invalid("pack"))?,
+            ),
+            _ => return Err(invalid("purpose")),
+        };
+        check_pack(&answer).map_err(|_| invalid("pack"))?;
+        if !self.builder.fits(&answer)? {
+            return Err(pack_too_large());
+        }
+        self.fixtures
+            .write()
+            .await
+            .packs
+            .insert((agent_id.into(), purpose.into()), answer);
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        // Wait for active builds before the input client releases its resources.
+        let mut closed = self.closed.write().await;
+        if !*closed {
+            self.inputs.shutdown().await?;
+            *closed = true;
+        }
+        Ok(())
+    }
+
+    async fn for_agent(
+        &self,
+        principal: &str,
+        request: ContextRequest,
+    ) -> Result<ContextAnswer, Refusal> {
+        let closed = self.closed.read().await;
+        if *closed {
+            return Err(unavailable("context_unavailable"));
+        }
+        let fixtures = self.fixtures.read().await;
+        let allowed = self
+            .builder
+            .config
+            .context_readers
+            .iter()
+            .any(|reader| reader == principal)
+            || fixtures
+                .owners
+                .get(&request.agent_id)
+                .is_some_and(|owner| owner == principal)
+            || fixtures
+                .readers
+                .get(&request.agent_id)
+                .is_some_and(|readers| readers.iter().any(|reader| reader == principal));
+        if !allowed {
+            return Err(unknown_agent());
+        }
+        let purpose = match request.purpose {
+            PackPurpose::Bias => "bias",
+            PackPurpose::Front => "front",
+            _ => return Err(invalid("purpose")),
+        };
+        let fixture = fixtures
+            .packs
+            .get(&(request.agent_id.clone(), purpose.into()))
+            .cloned();
+        drop(fixtures);
+        let names = self
+            .inputs
+            .registered_names()
+            .await
+            .map_err(|_| unavailable("agent_directory_unavailable"))?;
+        let agent = names
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == request.agent_id)
+            .ok_or_else(unknown_agent)?;
+        let answer = if let Some(pack) = fixture {
+            pack
+        } else if purpose == "bias" {
+            let magic = self.magic_context(&request.agent_id).await;
+            self.builder
+                .build_bias(&request.agent_id, &names, &magic, self.clock.now_ms())?
+        } else {
+            self.builder
+                .build_front(&agent.display_name, self.clock.now_ms())?
+        };
+        let version = match &answer {
+            ContextAnswer::Bias(pack) => &pack.version,
+            ContextAnswer::Front(pack) => &pack.version,
+            _ => return Err(invalid("pack")),
+        };
+        if request.if_version.as_ref() == Some(version) {
+            let unchanged = ContextAnswer::Unchanged(UnchangedPack::new(true, version.clone()));
+            if !self.builder.fits(&unchanged)? {
+                return Err(pack_too_large());
+            }
+            Ok(unchanged)
+        } else {
+            Ok(answer)
+        }
+    }
+}
+
+fn invalid(field: &str) -> Refusal {
+    Refusal::new(
+        "invalid_params".into(),
+        "invalid context configuration".into(),
+        RefusalDetail::new(RefusalClass::Permanent).with_members(BTreeMap::from([(
+            "field".into(),
+            Value::String(field.into()),
+        )])),
+    )
+}
+
+fn unavailable(code: &str) -> Refusal {
+    Refusal::new(
+        code.into(),
+        "context input is unavailable".into(),
+        RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
+    )
+}
