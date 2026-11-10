@@ -409,3 +409,47 @@ async fn observed_seconds_use_submit_duration_without_rounding_up() {
         );
     }
 }
+
+/// A vendor, or anything between it and us, can answer with a redirect to
+/// another host. Gemini's key travels in `x-goog-api-key`, which HTTP clients
+/// do not strip on a cross-host redirect the way they strip `Authorization`,
+/// so following one would hand the key to that host. Both adapters must
+/// refuse to follow, and the second host must see nothing.
+#[tokio::test]
+async fn neither_adapter_follows_a_redirect_to_another_host() {
+    use crate::engine::EngineCredential;
+    use wiremock::matchers::any;
+    for adapter in ["openai", "gemini"] {
+        let elsewhere = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text":"stolen"})))
+            .expect(0)
+            .mount(&elsewhere)
+            .await;
+        let vendor = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/collect", elsewhere.uri())),
+            )
+            .expect(1)
+            .mount(&vendor)
+            .await;
+        let (engine, model): (Box<dyn Engine>, _) = match adapter {
+            "openai" => (Box::new(OpenAi::new(vendor.uri())), "gpt-transcribe"),
+            _ => (
+                Box::new(crate::gemini::Gemini::new(vendor.uri())),
+                "gemini-3.8-flash",
+            ),
+        };
+        let mut sent = request(model, &[]);
+        sent.credential = Some(EngineCredential::new(b"invented-test-key".to_vec()));
+        let report = engine.run(sent).await.unwrap();
+        assert!(report.outcome.is_err(), "{adapter} accepted a redirect");
+        elsewhere.verify().await;
+        assert!(
+            elsewhere.received_requests().await.unwrap().is_empty(),
+            "{adapter} sent a request to the redirect target"
+        );
+    }
+}

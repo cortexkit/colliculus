@@ -61,6 +61,36 @@ fn store_path() -> Result<PathBuf, Refusal> {
     Ok(root.join("cortexkit/colliculus/media.sqlite"))
 }
 
+/// The store holds transcripts and uploaded audio, so its folder is owner-only
+/// (0700) and the database owner-only (0600), like every other module's store.
+/// Existing paths are tightened too, because builds before this one created
+/// them world-readable. SQLite gives its -wal and -shm files the database's
+/// mode; existing ones are tightened here as well.
+pub(super) fn secure_store_path(path: &std::path::Path) -> std::io::Result<()> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("store path has no folder"))?;
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        for suffix in ["", "-wal", "-shm"] {
+            let file = path.with_file_name(format!("{name}{suffix}"));
+            if file.exists() {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let options = launch_call_options()?;
     let consumer = Arc::new(
@@ -76,8 +106,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     )));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let path = store_path()?;
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|_| internal_error("data directory unavailable"))?;
+    secure_store_path(&path).map_err(|_| internal_error("data directory unavailable"))?;
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
     let timeout = Duration::from_secs(config.vendor_timeout_s);

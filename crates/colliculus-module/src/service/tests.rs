@@ -466,3 +466,32 @@ async fn health_never_waits_for_a_job_owned_lock() {
     drop(guard);
     assert_eq!(request.await.unwrap().unwrap_err().code, "media.status");
 }
+
+#[cfg(unix)]
+#[test]
+fn store_folder_and_files_are_owner_only_even_when_created_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("cortexkit/colliculus");
+    let path = folder.join("media.sqlite");
+    // The layout earlier builds left behind: a 0755 folder and 0644 files.
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["media.sqlite", "media.sqlite-wal"] {
+        std::fs::write(folder.join(name), b"").unwrap();
+        std::fs::set_permissions(folder.join(name), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+    }
+    super::lifecycle::secure_store_path(&path).unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&folder), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&folder.join("media.sqlite-wal")), 0o600);
+
+    // A fresh install creates both owner-only from the start.
+    let fresh = root.path().join("fresh/colliculus/media.sqlite");
+    super::lifecycle::secure_store_path(&fresh).unwrap();
+    assert_eq!(mode(fresh.parent().unwrap()), 0o700);
+    assert_eq!(mode(&fresh), 0o600);
+}
