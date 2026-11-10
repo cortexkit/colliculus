@@ -1836,14 +1836,10 @@ async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_report
             (true, vec![], true, 2, 0),
             (true, vec!["openai", "google"], true, 0, 0),
         ] {
-            let mut config = if forwarding {
-                Config {
-                    bias_forwarding: true,
-                    bias_remote_providers: providers.into_iter().map(str::to_owned).collect(),
-                    ..Config::default()
-                }
-            } else {
-                Config::default()
+            let mut config = Config {
+                bias_forwarding: forwarding,
+                bias_remote_providers: providers.into_iter().map(str::to_owned).collect(),
+                ..Config::default()
             };
             config.privacy.insert(
                 Kind::Transcribe,

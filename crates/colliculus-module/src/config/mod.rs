@@ -62,7 +62,11 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bias_forwarding: false,
+            // On by default: on Ufuk's own voice, bias raised correct names
+            // from 53% to 91% (OpenAI) and 47% to 94% (Gemini), and without it
+            // Gemini returned no text for some clips. Set false to stop sending
+            // name lists to vendors.
+            bias_forwarding: true,
             bias_remote_providers: vec!["openai".into(), "google".into()],
             usage_reader: "reserved:astrocyte".into(),
             context_readers: vec!["reserved:callosum".into()],
@@ -167,7 +171,7 @@ mod tests {
     #[test]
     fn every_default_is_explicit_and_missing_files_use_it() {
         let config = Config::from_toml("").unwrap();
-        assert!(!config.bias_forwarding);
+        assert!(config.bias_forwarding);
         assert_eq!(config.bias_remote_providers, ["openai", "google"]);
         assert_eq!(config.usage_reader, "reserved:astrocyte");
         assert_eq!(config.context_readers, ["reserved:callosum"]);
@@ -261,12 +265,12 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "bias_forwarding = true\n[privacy.image]\nmedia = 'local_only'\nbias_remote = false\n",
+            "bias_forwarding = false\n[privacy.image]\nmedia = 'local_only'\nbias_remote = false\n",
         )
         .unwrap();
         let loaded = Config::load_path(&path).unwrap();
-        fs::write(&path, "bias_forwarding = false").unwrap();
-        assert!(loaded.bias_forwarding);
+        fs::write(&path, "bias_forwarding = true").unwrap();
+        assert!(!loaded.bias_forwarding);
         assert_eq!(loaded.queue_depth, 32);
         assert!(loaded.privacy.contains_key(&Kind::Transcribe));
         assert!(loaded.privacy.contains_key(&Kind::Image));

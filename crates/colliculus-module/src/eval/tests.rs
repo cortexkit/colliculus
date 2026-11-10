@@ -79,8 +79,11 @@ impl Fixture {
         let clock: Arc<dyn Clock> = Arc::new(PeerClock(peer.clone()));
         let routing = RoutingPeerFake::new(peer.clone());
         routing.declare_engine_measurements(true);
-        let config = Config::default();
-        assert!(!config.bias_forwarding);
+        // Forwarding off proves an evaluation still sends its bias terms.
+        let config = Config {
+            bias_forwarding: false,
+            ..Config::default()
+        };
         let engine = Arc::new(ScriptedEngine::new());
         let facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
