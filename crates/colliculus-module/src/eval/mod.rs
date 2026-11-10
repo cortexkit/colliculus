@@ -11,9 +11,10 @@ use colliculus_core::{
     objects::{ObjectService, UploadAppendHead},
 };
 use cortexkit_role_media::{
+    bias::{Bias, BiasTerm},
     describe::{Engine, Kind},
     errors::{Refusal, RefusalClass, RefusalDetail},
-    jobs::{JobOutput, ResultRequest, StatusRequest},
+    jobs::{JobOutput, ResultRequest, StatusRequest, TranscribeInput},
     objects::{MediaValue, UploadBeginRequest, UploadCommitRequest},
     CHUNK_MAX,
 };
@@ -32,13 +33,19 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
-const SET_ID: &str = "speech-bias-v1-synthetic";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartRequest {
     pub set_dir: PathBuf,
     pub output: PathBuf,
+    #[serde(default)]
+    pub bias: bool,
+    pub publish_as: Option<String>,
+}
+
+struct RunOptions {
+    bias: Option<Bias>,
+    publish_as: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +117,17 @@ impl Evaluator {
         {
             return Err(refusal("eval_running"));
         }
+        if request.bias && request.publish_as.is_some() {
+            return Err(refusal("eval_invalid_params"));
+        }
+        let options = RunOptions {
+            bias: if request.bias {
+                Some(read_bias(&request.set_dir)?)
+            } else {
+                None
+            },
+            publish_as: request.publish_as,
+        };
         let phrases = scoring::phrases(
             &std::fs::read_to_string(request.set_dir.join("phrases.tsv"))
                 .map_err(|_| refusal("eval_invalid_set"))?,
@@ -152,6 +170,7 @@ impl Evaluator {
                 &clips,
                 &mut output,
                 &shared,
+                &options,
             )
             .await;
             let mut state = shared.lock().unwrap();
@@ -206,6 +225,25 @@ struct Clip {
     path: PathBuf,
     phrase: String,
     voice: String,
+}
+
+fn read_bias(set: &Path) -> Result<Bias, Refusal> {
+    let contents =
+        std::fs::read_to_string(set.join("bias.txt")).map_err(|_| refusal("eval_invalid_set"))?;
+    let line = contents.trim();
+    if line.lines().count() != 1 {
+        return Err(refusal("eval_invalid_set"));
+    }
+    let terms: Vec<_> = line
+        .split(',')
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(|term| BiasTerm::new(term.to_owned(), 1.0))
+        .collect();
+    if terms.is_empty() {
+        return Err(refusal("eval_invalid_set"));
+    }
+    Ok(Bias::new(terms))
 }
 
 fn clips(set: &Path, phrases: &BTreeMap<String, String>) -> Result<Vec<Clip>, String> {
@@ -288,13 +326,16 @@ async fn transcript(
     services: &Services,
     engine: &Engine,
     media: MediaValue,
+    bias: Option<&Bias>,
 ) -> Result<String, String> {
+    let mut input = TranscribeInput::new(media).with_language("en".into());
+    input.bias = bias.cloned();
     let job = services
         .jobs
         .submit_evaluation(
             principal,
             EvaluationSubmission {
-                input: media,
+                input,
                 provider: engine.provider.clone(),
                 model: engine.model.clone(),
                 origin: JobOrigin::OperatorEval,
@@ -339,6 +380,7 @@ async fn evaluate(
     clips: &[Clip],
     output: &mut File,
     shared: &Mutex<State>,
+    options: &RunOptions,
 ) -> Result<Vec<EngineScore>, String> {
     let mut scores = Vec::new();
     for engine in &services.engines {
@@ -348,14 +390,16 @@ async fn evaluate(
             let media = store_clip(services.objects.as_ref(), principal, &bytes).await?;
             // Exactly one admitted job is awaited at a time. The internal origin
             // keeps reference work out of the lane reserved for phone requests.
-            let text = transcript(principal, services, engine, media).await?;
+            let text =
+                transcript(principal, services, engine, media, options.bias.as_ref()).await?;
             let (e, n) = scoring::wer(&phrases[&clip.phrase], &text);
             errors += e;
             words += n;
             writeln!(
                 output,
-                "{}\toff\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}",
                 engine.model,
+                if options.bias.is_some() { "on" } else { "off" },
                 clip.phrase,
                 clip.voice,
                 text.replace(['\t', '\n', '\r'], " ")
@@ -377,6 +421,9 @@ async fn evaluate(
         });
     }
     // A failed clip must publish no scores, including for earlier engines.
+    let Some(set_id) = &options.publish_as else {
+        return Ok(scores);
+    };
     let measured_at_ms = services.clock.now_ms();
     for score in &mut scores {
         let evaluation = EngineEvalRequest::new(
@@ -384,7 +431,7 @@ async fn evaluate(
             EngineIdentity::new(&score.provider, &score.model),
             "wer",
             1.0 - score.wer,
-            EvaluationSet::new(SET_ID, clips.len() as u64),
+            EvaluationSet::new(set_id, clips.len() as u64),
             measured_at_ms,
         );
         score.engine_eval_accepted = matches!(

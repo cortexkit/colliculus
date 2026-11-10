@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     clock::Clock,
-    jobs::{JobRunner, RunJob},
+    jobs::{JobOrigin, JobRunner, RunJob},
     objects::ObjectService,
     routing::RoutingService,
     usage::UsageService,
@@ -467,13 +467,17 @@ impl AttemptRunner {
         let mut applied = None;
         if let JobInput::Transcribe(input) = &mut request.request.input {
             if let Some(bias) = input.bias.take() {
-                let allowed = self.config.bias_forwarding
-                    && (job.engine.local
-                        || (self
-                            .config
-                            .bias_remote_providers
-                            .contains(&job.engine.provider)
-                            && privacy_for(&self.config.privacy, &job.request.kind).bias_remote));
+                // Operator evaluation measures whether forwarding should be
+                // enabled, so it must send bias while forwarding is still off.
+                let allowed = job.origin == Some(JobOrigin::OperatorEval)
+                    || (self.config.bias_forwarding
+                        && (job.engine.local
+                            || (self
+                                .config
+                                .bias_remote_providers
+                                .contains(&job.engine.provider)
+                                && privacy_for(&self.config.privacy, &job.request.kind)
+                                    .bias_remote)));
                 let used = if allowed {
                     let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
                     let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
