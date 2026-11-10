@@ -2,7 +2,7 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::{errors::Refusal, jobs::*, objects::MediaValue};
+use cortexkit_role_media::{errors::Refusal, jobs::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum JobOrigin {
@@ -12,7 +12,7 @@ pub enum JobOrigin {
 /// Internal submission only: the wire media contract never accepts this origin
 /// or bypasses the requirement for a routing selection decision.
 pub struct EvaluationSubmission {
-    pub input: MediaValue,
+    pub input: TranscribeInput,
     pub provider: String,
     pub model: String,
     pub origin: JobOrigin,

@@ -683,15 +683,15 @@ impl JobService for Jobs {
         principal: &str,
         submission: EvaluationSubmission,
     ) -> Result<SubmitAnswer, Refusal> {
-        if submission.input.object_id.is_none() || submission.origin != JobOrigin::OperatorEval {
+        if submission.input.audio.object_id.is_none()
+            || submission.origin != JobOrigin::OperatorEval
+        {
             return Err(field_error("invalid_params", "input.audio"));
         }
         let request = SubmitRequest::new(
             uuid::Uuid::new_v4().to_string(),
             Kind::Transcribe,
-            JobInput::Transcribe(
-                TranscribeInput::new(submission.input.clone()).with_language("en".into()),
-            ),
+            JobInput::Transcribe(submission.input.clone()),
             submission.model.clone(),
         );
         self.submit_request(principal, request, Some(&submission))

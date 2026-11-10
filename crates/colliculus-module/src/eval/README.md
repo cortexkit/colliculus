@@ -9,13 +9,19 @@ edit the daemon entry, stop phone service, or supply credential ids. This is
 Use the daemon's local management caller to send this request to colliculus:
 
 ```json
-{"method":"colliculus.eval_start","params":{"set_dir":"/absolute/path/to/.cortexkit/internal-docs/research/speech-bias-v1","output":"/private/path/to/new-eval-results.tsv"}}
+{"method":"colliculus.eval_start","params":{"set_dir":"/absolute/path/to/reference-set","output":"/private/path/to/new-eval-results.tsv","bias":false}}
 ```
 
 Only the daemon's `Principal::Direct` caller is admitted (the handler names it
 `direct`), representing the local operator. Reserved modules, including
 Callosum, agents, and unverified callers receive `not_allowed` for both eval
 operations. These are module management operations, not media role operations.
+
+`bias` defaults to false. For a bias-on comparison, repeat with `bias: true` and
+a fresh output path; terms come from `set_dir/bias.txt`. Neither run publishes
+routing accuracy unless `publish_as` is supplied. Routing compares bias-off
+accuracy only: `bias: true` together with `publish_as` receives
+`eval_invalid_params` before any jobs start.
 
 The success envelope is `{"result":{"run_id":"..."}}`. Start returns immediately
 once paths are validated and the background run is scheduled. The output must
@@ -29,9 +35,11 @@ is active receives `eval_running`. To inspect the run, send:
 The result contains `run_id`, `state`, `clips_done`, `clips_total`, and `engines`.
 During `running`, progress counts clip/engine jobs, so 100 clips across two
 engines means 200 total. On `done`, each engine entry contains `provider`,
-`model`, raw `wer`, and `engine_eval_accepted`. A rejected or timed-out routing
-publication is shown as false; inspect routing health and rerun all engines
-with a fresh output path. On `failed`, `reason` is a refusal/failure code or a
+`model`, raw `wer`, and `engine_eval_accepted`. Without `publish_as`,
+`engine_eval_accepted` is false and no publication is attempted. With
+`publish_as`, a rejected or timed-out routing publication is shown as false;
+inspect routing health and rerun all engines with a fresh output path. On
+`failed`, `reason` is a refusal/failure code or a
 fixed local error identifier, never vendor text. A failed transcription run
 publishes no scores, including for engines that finished earlier.
 
@@ -63,25 +71,42 @@ advertise `engine_evals` (and its required `select_engine` group).
 The set directory contains `phrases.tsv` (`id`, `text`) and `audio/*.wav` named
 `pNN-VOICE.wav`. Every phrase needs audio. Voices are discovered, not hard-coded;
 `pNN-ufuk1.wav` and `pNN-ufuk2.wav` work too. The original synthetic set has 100
-clips (20 phrases × 5 voices). Transcription uses English, with bias off.
+clips (20 phrases × 5 voices). Transcription uses English.
+
+With `bias: true`, `bias.txt` must contain one comma-separated line of terms.
+Terms are trimmed, empty entries are dropped, and each term has weight 1.0.
+A missing file or no remaining terms receives `eval_invalid_set`. Evaluation
+jobs can forward these terms even while production `bias_forwarding` is false:
+the comparison measures whether forwarding should be enabled. The engine's
+`bias_limit` still caps the terms, and `BiasApplied` records used/dropped counts.
+Jobs submitted through `media.submit` keep the production forwarding, provider,
+and privacy gates unchanged.
 
 The TSV columns are `model`, `bias`, `phrase`, `voice`, `text`, compatible with
-the original `score.py`. Rows are flushed per completed clip. Transcripts may
+the original `score.py`; `bias` is `on` or `off` for the requested run. Rows are
+flushed per completed clip. Transcripts may
 contain sensitive speech: choose a private output location.
 
-After every engine completes successfully, send one `route.engine_eval` per
-engine: `kind=transcribe`, `metric=wer`, `score=1-WER`,
-`set.id=speech-bias-v1-synthetic`, `set.items=number of clips`, with a shared Unix
+When `publish_as` is supplied and every engine completes successfully, send one
+`route.engine_eval` per engine: `kind=transcribe`, `metric=wer`, `score=1-WER`,
+`set.id=publish_as`, `set.items=number of clips`, with a shared Unix
 millisecond timestamp. WER sums word edit errors and reference words over the
 whole set. If insertions push WER above one, the run fails rather than silently
 clamping a negative routing score.
+
+Publish the original synthetic set explicitly with
+`publish_as: "speech-bias-v1-synthetic"` (and bias off):
+
+```json
+{"method":"colliculus.eval_start","params":{"set_dir":"/absolute/path/to/.cortexkit/internal-docs/research/speech-bias-v1","output":"/private/path/to/new-synthetic-results.tsv","publish_as":"speech-bias-v1-synthetic"}}
+```
 
 Run after adapter/model changes or when measurements need refreshing.
 **Whenever the reference set changes, rerun every engine.** Routing compares
 only the newest shared set id; engines missing that set become unmeasured. If
 clips, reference text, or evaluation conditions change (including adding human
-recordings or enabling bias), change the canonical set id in the evaluator and
-rerun every engine together. Never mix corpora or bias settings under one id.
+recordings), choose a new `publish_as` id and rerun every engine together. Never
+mix corpora under one id, and never publish bias-on measurements to routing.
 
 ## Offline scorer regression
 

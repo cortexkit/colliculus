@@ -9,7 +9,10 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::store::Store;
 use colliculus_engines::engine::fake::ScriptedEngine;
-use cortexkit_role_media::describe::{Describe, Group, LatencyClass};
+use cortexkit_role_media::{
+    bias::{BiasLimit, BiasUnit},
+    describe::{Describe, Group, LatencyClass},
+};
 use cortexkit_role_media_conformance::{
     peers::RecordingRoutingPeer,
     subject::{Script, ScriptStep},
@@ -77,6 +80,7 @@ impl Fixture {
         let routing = RoutingPeerFake::new(peer.clone());
         routing.declare_engine_measurements(true);
         let config = Config::default();
+        assert!(!config.bias_forwarding);
         let engine = Arc::new(ScriptedEngine::new());
         let facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
@@ -107,6 +111,7 @@ impl Fixture {
                     LatencyClass::Interactive,
                 )
                 .with_languages(vec!["en".into()])
+                .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, 2))
             })
             .collect();
         let services = assemble(AssemblyInputs {
@@ -162,7 +167,15 @@ impl Fixture {
         json!({"set_dir":self.directory.path(), "output":self.directory.path().join("results.tsv")})
     }
     async fn start(&self) -> String {
-        self.call("direct", "colliculus.eval_start", self.start_params())
+        self.start_with(self.start_params()).await
+    }
+    async fn start_publishing(&self) -> String {
+        let mut params = self.start_params();
+        params["publish_as"] = json!("operator-reference-fixture");
+        self.start_with(params).await
+    }
+    async fn start_with(&self, params: Value) -> String {
+        self.call("direct", "colliculus.eval_start", params)
             .await
             .unwrap()["run_id"]
             .as_str()
@@ -240,7 +253,7 @@ async fn operator_admission_refuses_agents_callosum_and_unverified_before_paths(
 #[tokio::test]
 async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_engine() {
     let fixture = Fixture::new(false).await;
-    let id = fixture.start().await;
+    let id = fixture.start_publishing().await;
     let status = fixture.finished(&id).await;
     assert_eq!(status["state"], "done", "{status}");
     assert_eq!(status["clips_done"], 4);
@@ -271,7 +284,7 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
         assert_eq!(body["score"], if index == 0 { 1.0 } else { 0.5 });
         assert_eq!(
             body["set"],
-            json!({"id":"speech-bias-v1-synthetic", "items":2})
+            json!({"id":"operator-reference-fixture", "items":2})
         );
     }
     assert!(!calls
@@ -313,9 +326,206 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
 }
 
 #[tokio::test]
+async fn omitted_publication_runs_bias_off_without_engine_evals() {
+    let fixture = Fixture::new(false).await;
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+    assert!(status["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|engine| engine["engine_eval_accepted"] == false));
+    assert!(!fixture
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.engine_eval"));
+    let output = std::fs::read_to_string(fixture.directory.path().join("results.tsv")).unwrap();
+    assert_eq!(output.lines().count(), 5);
+    assert!(output
+        .lines()
+        .skip(1)
+        .all(|row| row.split('\t').nth(1) == Some("off")));
+    for model in ["model-a", "model-b"] {
+        let inputs = fixture.engine.engine_inputs(model);
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs.iter().all(|input| input.get("bias").is_none()));
+    }
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn biased_evaluation_cannot_publish_routing_accuracy() {
+    let fixture = Fixture::new(false).await;
+    let mut params = fixture.start_params();
+    params["bias"] = json!(true);
+    params["publish_as"] = json!("operator-reference-fixture");
+    assert_eq!(
+        fixture
+            .call("direct", "colliculus.eval_start", params)
+            .await
+            .unwrap_err(),
+        "eval_invalid_params"
+    );
+    assert!(!fixture.directory.path().join("results.tsv").exists());
+    assert!(fixture.peer.calls().is_empty());
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn biased_evaluation_requires_a_nonempty_single_line_bias_file() {
+    let fixture = Fixture::new(false).await;
+    for contents in [
+        None,
+        Some(""),
+        Some(" \n"),
+        Some(", ,\n"),
+        Some("Juniper\nMaple\n"),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(fixture.directory.path().join("bias.txt"), contents).unwrap();
+        }
+        let mut params = fixture.start_params();
+        params["bias"] = json!(true);
+        assert_eq!(
+            fixture
+                .call("direct", "colliculus.eval_start", params)
+                .await
+                .unwrap_err(),
+            "eval_invalid_set",
+            "bias.txt: {contents:?}"
+        );
+    }
+    assert!(!fixture.directory.path().join("results.tsv").exists());
+    assert!(fixture.peer.calls().is_empty());
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn eval_bias_reaches_engine_with_forwarding_off_and_respects_limit() {
+    let fixture = Fixture::new(false).await;
+    std::fs::write(
+        fixture.directory.path().join("bias.txt"),
+        " Juniper , , Maple , Cedar, \n",
+    )
+    .unwrap();
+    let mut params = fixture.start_params();
+    params["bias"] = json!(true);
+    let id = fixture.start_with(params).await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+    for model in ["model-a", "model-b"] {
+        let inputs = fixture.engine.engine_inputs(model);
+        assert_eq!(inputs.len(), 2);
+        for input in inputs {
+            assert_eq!(input["language"], "en");
+            assert_eq!(
+                input["bias"],
+                json!({"terms":[{"text":"Juniper","weight":1.0},{"text":"Maple","weight":1.0}]})
+            );
+        }
+    }
+    let jobs: Vec<(String, String)> = fixture
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .prepare("SELECT id,request FROM jobs WHERE origin='operator_eval'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(jobs.len(), 4);
+    for (job_id, request) in jobs {
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(
+            request["input"]["bias"],
+            json!({"terms":[{"text":"Juniper","weight":1.0},{"text":"Maple","weight":1.0},{"text":"Cedar","weight":1.0}]})
+        );
+        let result = fixture
+            .call("direct", "media.result", json!({"job_id":job_id}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result["bias_applied"],
+            json!({"terms_used":2,"terms_dropped":1,"prompt_used":false})
+        );
+    }
+    let output = std::fs::read_to_string(fixture.directory.path().join("results.tsv")).unwrap();
+    assert_eq!(output.lines().count(), 5);
+    assert!(output
+        .lines()
+        .skip(1)
+        .all(|row| row.split('\t').nth(1) == Some("on")));
+    assert!(!fixture
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.engine_eval"));
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_bias_stays_blocked_with_forwarding_off() {
+    let fixture = Fixture::new(false).await;
+    let audio = wav();
+    let answer = fixture
+        .call(
+            "reserved:callosum",
+            "media.submit",
+            json!({
+                "client_job_id":"phone-bias-job", "model":"model-a", "kind":"transcribe",
+                "decision_id":"invented-phone-decision",
+                "input":{
+                    "audio":{"mime":"audio/wav", "bytes":audio.len(), "sha256":format!("{:x}", Sha256::digest(&audio)), "data":STANDARD.encode(audio)},
+                    "bias":{"terms":[{"text":"Juniper", "weight":1.0}]}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let params = json!({"job_id":answer["job_id"]});
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            fixture.handler.settle().await.unwrap();
+            let status = fixture
+                .call("reserved:callosum", "media.status", params.clone())
+                .await
+                .unwrap();
+            if status["status"] == "done" {
+                break;
+            }
+            assert!(
+                status["status"] == "queued" || status["status"] == "running",
+                "{status}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let inputs = fixture.engine.engine_inputs("model-a");
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].get("bias").is_none());
+    let result = fixture
+        .call("reserved:callosum", "media.result", params)
+        .await
+        .unwrap();
+    assert_eq!(
+        result["bias_applied"],
+        json!({"terms_used":0,"terms_dropped":1,"prompt_used":false})
+    );
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn active_run_refuses_second_start_preserves_phone_slot_and_shutdown_aborts() {
     let fixture = Fixture::new(true).await;
-    let id = fixture.start().await;
+    let id = fixture.start_publishing().await;
     fixture.wait_for_job().await;
     let status = fixture.status(&id).await;
     assert_eq!(status["state"], "running");
@@ -416,7 +626,7 @@ async fn active_run_refuses_second_start_preserves_phone_slot_and_shutdown_abort
 async fn failed_clip_reports_only_code_and_publishes_no_earlier_engine_score() {
     let fixture = Fixture::new(false).await;
     fixture.engine.script_engine("model-b", Script::new(vec![ScriptStep::Failure(json!({"code":"invented_failure", "message":"private vendor text", "class":"permanent"}))]));
-    let id = fixture.start().await;
+    let id = fixture.start_publishing().await;
     let status = fixture.finished(&id).await;
     assert_eq!(status["state"], "failed");
     assert_eq!(status["reason"], "invented_failure");
@@ -484,7 +694,7 @@ async fn refused_evaluation_publications_remain_visible_in_done_status() {
     fixture
         .routing
         .engine_measurements(crate::peers::fake::FailureObservationBehavior::Refuse);
-    let id = fixture.start().await;
+    let id = fixture.start_publishing().await;
     let status = fixture.finished(&id).await;
     assert_eq!(status["state"], "done");
     assert!(status["engines"]
