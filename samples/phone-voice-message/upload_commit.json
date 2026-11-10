@@ -1,0 +1,13 @@
+{
+  "tag": "upload_commit",
+  "request": {
+    "method": "media.upload_commit",
+    "params": { "upload_id": "example-upload-voice" }
+  },
+  "answer": {
+    "state": "committed",
+    "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0",
+    "mime": "audio/wav",
+    "bytes": 52
+  }
+}
