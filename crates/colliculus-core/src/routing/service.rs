@@ -206,6 +206,20 @@ impl Routing {
         )
         .await
         .unwrap_or_else(|_| Err(unavailable()))
+        .map_err(|mut error| {
+            if error.code == "routing_refused" {
+                if let Some(until) = ["until_ms", "reset_at_ms"].iter().find_map(|key| {
+                    error
+                        .detail
+                        .members
+                        .get(*key)
+                        .and_then(|value| value.as_u64())
+                }) {
+                    error.detail.retry_after_ms = Some(until.saturating_sub(self.clock.now_ms()));
+                }
+            }
+            error
+        })
     }
 
     async fn call_observe(

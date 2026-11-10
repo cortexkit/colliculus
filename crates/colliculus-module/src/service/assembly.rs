@@ -90,6 +90,7 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
             Some(runner.clone()),
         ),
         runner: runner.clone(),
+        routing: routing.clone(),
     });
     let work: Arc<dyn AdmissionWork> = jobs.clone();
     routing.bind_work(Arc::downgrade(&work))?;
@@ -110,6 +111,7 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
 struct ManagedJobs {
     jobs: Jobs,
     runner: Arc<AttemptRunner>,
+    routing: Arc<Routing>,
 }
 
 #[async_trait]
@@ -138,6 +140,10 @@ impl JobService for ManagedJobs {
     ) -> Result<CancelAnswer, Refusal> {
         let answer = self.jobs.cancel(principal, request).await?;
         self.runner.reap().await?;
+        // Never-started cancellations have no runner to release their admission.
+        // Reconcile after draining any started attempt's accounting, not on a
+        // later clock tick that could still extend the cancelled job's admission.
+        self.routing.settle().await?;
         Ok(answer)
     }
     async fn startup(&self) -> Result<(), Refusal> {
@@ -148,6 +154,9 @@ impl JobService for ManagedJobs {
         self.runner.reap().await?;
         self.runner.forget_ended();
         Ok(())
+    }
+    async fn set_model_available(&self, model: &str, available: bool) -> Result<(), Refusal> {
+        self.jobs.set_model_available(model, available).await
     }
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
         Ok([

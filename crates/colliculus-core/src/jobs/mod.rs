@@ -9,7 +9,8 @@ mod audio;
 mod sqlite;
 mod validate;
 pub use accounting::{
-    accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot,
+    accounting_snapshot_in_transaction, start_in_transaction, terminal_in_transaction,
+    AccountingSnapshot,
 };
 pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 
@@ -53,6 +54,10 @@ pub trait JobService: Send + Sync {
     /// Return only after every startable job has started and each attempt has paused or ended.
     async fn settle(&self) -> Result<(), Refusal> {
         Err(not_implemented("jobs.settle"))
+    }
+    /// Unavailable models retain queued admissions but cannot reserve a lane or start an attempt.
+    async fn set_model_available(&self, _model: &str, _available: bool) -> Result<(), Refusal> {
+        Err(not_implemented("jobs.set_model_available"))
     }
     /// Report the earliest armed deadline on the injected Clock, without firing it.
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {

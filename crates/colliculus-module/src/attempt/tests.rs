@@ -236,6 +236,22 @@ fn measurement() -> Value {
     json!({"role":"input_audio", "unit":"token", "quantity":"17", "measure":"billed", "source":"vendor_reply"})
 }
 
+#[test]
+fn every_job_output_kind_rejects_empty_content_as_a_transient_failure() {
+    for value in [
+        transcript(" "),
+        json!({"audio":{"mime":"audio/wav", "bytes":0, "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "data":""}}),
+        json!({"images":[]}),
+        json!({"images":[{"mime":"image/png", "bytes":0, "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "data":""}]}),
+        json!({"video":{"mime":"video/mp4", "bytes":0, "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "data":""}}),
+    ] {
+        let output = serde_json::from_value(value).unwrap();
+        let failure = super::outcome::failure(&super::outcome::check_output(&output).unwrap_err());
+        assert_eq!(failure.code, "engine_empty_result");
+        assert_eq!(failure.class, RefusalClass::Transient);
+    }
+}
+
 #[tokio::test]
 async fn fake_success_empty_usage_and_observed_fallback_are_atomic_and_immutable() {
     for (text, usage) in [

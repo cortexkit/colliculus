@@ -235,6 +235,36 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn admission_refusal_converts_absolute_retry_hint_at_the_module_clock() {
+    let f = Fixture::new(5_000);
+    f.peer.recording.advance_clock(700);
+    for (key, until, delay) in [
+        ("until_ms", 1_700, 1_000),
+        ("reset_at_ms", 900, 200),
+        ("until_ms", 100, 0),
+    ] {
+        f.peer.recording.refuse_next(
+            json!({"code":"account_hold", "message":"fixture hold", "detail":{key:until}}),
+        );
+        let error = f.submit(false).await.unwrap_err();
+        assert_eq!(error.code, "routing_refused");
+        assert_eq!(error.detail.class, RefusalClass::Transient);
+        assert_eq!(error.detail.members["routing_code"], "account_hold");
+        assert_eq!(error.detail.retry_after_ms, Some(delay));
+        assert_eq!(
+            f.store
+                .lock()
+                .unwrap()
+                .connection()
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert!(f.submit(false).await.is_ok());
+}
+
+#[tokio::test]
 async fn acceptance_uses_job_keys_and_persists_all_admission_state() {
     let f = Fixture::new(5000);
     let id = f.submit(false).await.unwrap();

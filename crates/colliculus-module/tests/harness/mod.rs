@@ -75,6 +75,7 @@ pub struct Fixtures {
     pub catalog: Arc<RwLock<EngineCatalog>>,
     access: Arc<RwLock<Access>>,
     packs: Arc<RwLock<Packs>>,
+    held: Arc<RwLock<BTreeSet<String>>>,
 }
 
 pub type ServiceFactory = Arc<dyn Fn(&Fixtures) -> Services + Send + Sync>;
@@ -117,6 +118,7 @@ impl Harness {
             catalog: Arc::new(RwLock::new(EngineCatalog::default())),
             access: Arc::default(),
             packs: Arc::default(),
+            held: Arc::default(),
         };
         let handler = Self::start(&fixtures, &factory).await?;
         Ok(Self {
@@ -130,6 +132,13 @@ impl Harness {
         let mut services = factory(fixtures);
         services.clock = Arc::new(fixtures.clock.clone());
         let handler = Handler::with_catalog(services, fixtures.catalog.read().unwrap().clone());
+        let held = fixtures.held.read().unwrap().clone();
+        for model in held {
+            handler
+                .set_model_available(&model, false)
+                .await
+                .map_err(setup_error)?;
+        }
         let (owners, readers) = fixtures.access.read().unwrap().clone();
         handler
             .configure_principals(owners, readers)
@@ -319,12 +328,24 @@ impl MediaSubject for Harness {
     }
 
     async fn hold_engine(&self, model: &str) -> SubjectResult<()> {
+        self.fixtures.held.write().unwrap().insert(model.to_owned());
+        self.handler()
+            .await
+            .set_model_available(model, false)
+            .await
+            .map_err(setup_error)?;
         self.fixtures.engine.hold_engine(model);
         Ok(())
     }
 
     async fn release_engine(&self, model: &str) -> SubjectResult<()> {
         self.fixtures.engine.release_engine(model);
+        self.fixtures.held.write().unwrap().remove(model);
+        self.handler()
+            .await
+            .set_model_available(model, true)
+            .await
+            .map_err(setup_error)?;
         self.instance
             .lock()
             .await

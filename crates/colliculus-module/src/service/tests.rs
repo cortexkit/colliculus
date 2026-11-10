@@ -13,6 +13,108 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use subc_client_rs::{HealthStatus, ModuleHandler};
 
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_records() {
+    use crate::{
+        config::Config,
+        peers::fake::{RecordingVault, RoutingPeerFake},
+        vault::ScopedVault,
+    };
+    use colliculus_core::{clock::Clock, context::StubContext, store::Store};
+    use colliculus_engines::engine::fake::ScriptedEngine;
+    use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
+    use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
+    struct PeerClock(RecordingRoutingPeer);
+    impl Clock for PeerClock {
+        fn now_ms(&self) -> u64 {
+            self.0.now_ms()
+        }
+    }
+    let mut store = Store::in_memory().unwrap();
+    migrate(&mut store).unwrap();
+    let peer = RecordingRoutingPeer::new();
+    let vault = Arc::new(RecordingVault::new());
+    let services = assemble(AssemblyInputs {
+        store: Arc::new(Mutex::new(store)),
+        clock: Arc::new(PeerClock(peer.clone())),
+        routing: Arc::new(RoutingPeerFake::new(peer.clone()).client()),
+        vault: Arc::new(ScopedVault::new(vault.clone())),
+        context: Arc::new(StubContext),
+        engines: [(
+            "image".into(),
+            Arc::new(ScriptedEngine::new()) as Arc<dyn colliculus_engines::engine::Engine>,
+        )]
+        .into(),
+        facts: vec![Engine::new(
+            Kind::Image,
+            "fixture".into(),
+            "image".into(),
+            false,
+            vec!["image/png".into()],
+            LatencyClass::Batch,
+        )
+        .with_sizes(vec!["small".into()])],
+        config: Config {
+            usage_reader: "reader".into(),
+            ..Config::default()
+        },
+    })
+    .unwrap();
+    services.routing.role_describe().await.unwrap();
+    services.jobs.startup().await.unwrap();
+    services.usage.startup().await.unwrap();
+    services.routing.startup().await.unwrap();
+    services
+        .jobs
+        .set_model_available("image", false)
+        .await
+        .unwrap();
+    let id = services
+        .jobs
+        .submit(
+            "alice",
+            SubmitRequest::new(
+                "queued".into(),
+                Kind::Image,
+                JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+                "image".into(),
+            )
+            .with_decision_id("fixture-decision".into()),
+        )
+        .await
+        .unwrap()
+        .job_id;
+    let cancelled = services
+        .jobs
+        .cancel("alice", CancelRequest::new(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    let calls = peer.calls();
+    let observations: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "route.account_observe")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0]["kind"], "run_finished");
+    assert_eq!(observations[0]["admission_id"], format!("{id}/1"));
+    peer.advance_clock(1_500);
+    services.routing.fire_timer(1_500).await.unwrap();
+    services.routing.settle().await.unwrap();
+    assert_eq!(peer.calls(), calls);
+    assert!(vault.calls().is_empty());
+    assert!(services
+        .usage
+        .read("reader", UsageReadRequest::new(100))
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+    services.jobs.shutdown().await.unwrap();
+}
+
 #[derive(Default)]
 struct Recording {
     calls: Mutex<Vec<String>>,

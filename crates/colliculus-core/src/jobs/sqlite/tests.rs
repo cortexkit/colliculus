@@ -125,12 +125,17 @@ impl RoutingService for MutatingRouter {
 
 #[derive(Default)]
 struct PausedRunner {
+    store: Option<Arc<Mutex<Store>>>,
+    defer_start: bool,
     started: Mutex<Vec<(String, String)>>,
     changed: Notify,
 }
 #[async_trait]
 impl JobRunner for PausedRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        if !self.defer_start {
+            persist_test_start(self.store.as_ref().unwrap(), &job.job_id);
+        }
         self.started
             .lock()
             .unwrap()
@@ -157,6 +162,7 @@ impl JobRunner for PausedRunner {
 
 #[derive(Default)]
 struct ControlledRunner {
+    store: Option<Arc<Mutex<Store>>>,
     states: Mutex<HashMap<String, u8>>,
     changed: Notify,
     alive: AtomicUsize,
@@ -188,6 +194,7 @@ impl ControlledRunner {
 #[async_trait]
 impl JobRunner for ControlledRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        persist_test_start(self.store.as_ref().unwrap(), &job.job_id);
         self.alive.fetch_add(1, Ordering::SeqCst);
         let _guard = RunningGuard(&self.alive);
         self.states.lock().unwrap().insert(job.job_id.clone(), 0);
@@ -249,7 +256,10 @@ impl Fixture {
         let clock = Arc::new(ManualClock::default());
         let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
         let router = Arc::new(Router::default());
-        let runner = Arc::new(PausedRunner::default());
+        let runner = Arc::new(PausedRunner {
+            store: Some(store.clone()),
+            ..Default::default()
+        });
         let engines = [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video]
             .into_iter()
             .map(|kind| {
@@ -307,11 +317,14 @@ impl Fixture {
         )
     }
     async fn submit(&self, id: &str, kind: Kind, ms: u32) -> String {
-        self.jobs
+        let id = self
+            .jobs
             .submit("alice", request(id, kind, ms))
             .await
             .unwrap()
-            .job_id
+            .job_id;
+        self.jobs.settle().await.unwrap();
+        id
     }
     async fn status(&self, id: &str) -> StatusAnswer {
         self.jobs
@@ -375,10 +388,192 @@ fn output() -> JobOutput {
     JobOutput::Transcribe(TranscribeOutput::new("done".into(), vec![], false))
 }
 
+// These scheduler-only runners stand in for the usage service's start transaction.
+fn persist_test_start(store: &Mutex<Store>, id: &str) {
+    let mut store = store.lock().unwrap();
+    let tx = store.transaction().unwrap();
+    crate::jobs::start_in_transaction(&tx, id).unwrap();
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn reserved_work_stays_queued_and_cancel_or_restart_writes_no_attempt_record() {
+    use crate::usage::{Usage, UsageService};
+    use cortexkit_role_media::usage::UsageReadRequest;
+    for cancel in [false, true] {
+        let mut f = Fixture::new(LaneOptions::default(), true);
+        f.store
+            .lock()
+            .unwrap()
+            .migrate(crate::usage::migrations())
+            .unwrap();
+        f.runner = Arc::new(PausedRunner {
+            store: Some(f.store.clone()),
+            defer_start: true,
+            ..Default::default()
+        });
+        f.jobs = Jobs::new(
+            f.store.clone(),
+            f.clock.clone(),
+            f.engines.clone(),
+            f.options.clone(),
+            f.objects.clone(),
+            f.router.clone(),
+            Some(f.runner.clone()),
+        );
+        let usage = Usage::new(f.store.clone(), "reader".into());
+        let id = f.submit("before-start", Kind::Transcribe, 10).await;
+        assert_eq!(f.status(&id).await.status, JobStatus::Queued);
+        if cancel {
+            f.jobs
+                .cancel("alice", CancelRequest::new(id.clone()))
+                .await
+                .unwrap();
+        }
+        f.jobs.shutdown().await.unwrap();
+        let replacement = f.replacement();
+        replacement.startup().await.unwrap();
+        usage.startup().await.unwrap();
+        assert_eq!(
+            replacement
+                .status("alice", StatusRequest::new(id.clone()))
+                .await
+                .unwrap()
+                .status,
+            if cancel {
+                JobStatus::Cancelled
+            } else {
+                JobStatus::Queued
+            }
+        );
+        assert!(usage
+            .read("reader", UsageReadRequest::new(100))
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        assert_eq!(
+            f.store
+                .lock()
+                .unwrap()
+                .connection()
+                .query_row("SELECT count(*) FROM usage_attempts", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        if cancel {
+            assert!(usage.attempt_started("alice", &id, 1, 0).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn running_is_published_with_durable_start_and_cancel_or_restart_recovers_one_record() {
+    use crate::usage::{Usage, UsageService};
+    use cortexkit_role_media::usage::UsageReadRequest;
+    for cancel in [false, true] {
+        let mut f = Fixture::new(LaneOptions::default(), true);
+        f.store
+            .lock()
+            .unwrap()
+            .migrate(crate::usage::migrations())
+            .unwrap();
+        f.runner = Arc::new(PausedRunner {
+            store: Some(f.store.clone()),
+            defer_start: true,
+            ..Default::default()
+        });
+        f.jobs = Jobs::new(
+            f.store.clone(),
+            f.clock.clone(),
+            f.engines.clone(),
+            f.options.clone(),
+            f.objects.clone(),
+            f.router.clone(),
+            Some(f.runner.clone()),
+        );
+        let usage = Usage::new(f.store.clone(), "reader".into());
+        let id = f.submit("after-start", Kind::Transcribe, 10).await;
+        f.store.lock().unwrap().connection().execute_batch(
+            "CREATE TRIGGER refuse_start BEFORE INSERT ON usage_attempts BEGIN SELECT RAISE(ABORT, 'fixture start failure'); END;"
+        ).unwrap();
+        assert!(usage.attempt_started("alice", &id, 1, 0).await.is_err());
+        assert_eq!(f.status(&id).await.status, JobStatus::Queued);
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch("DROP TRIGGER refuse_start")
+            .unwrap();
+        usage.attempt_started("alice", &id, 1, 0).await.unwrap();
+        assert_eq!(f.status(&id).await.status, JobStatus::Running);
+        if cancel {
+            f.jobs
+                .cancel("alice", CancelRequest::new(id.clone()))
+                .await
+                .unwrap();
+        }
+        f.jobs.shutdown().await.unwrap();
+        let replacement = f.replacement();
+        replacement.startup().await.unwrap();
+        usage.startup().await.unwrap();
+        let entries = usage
+            .read("reader", UsageReadRequest::new(100))
+            .await
+            .unwrap()
+            .entries;
+        assert_eq!(entries.len(), 1);
+        let record = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(
+            record["record"]["status"],
+            if cancel { "cancelled" } else { "failed" }
+        );
+        if !cancel {
+            assert_eq!(record["record"]["failure"]["code"], "module_restarted");
+        }
+        replacement.startup().await.unwrap();
+        usage.startup().await.unwrap();
+        assert_eq!(
+            usage
+                .read("reader", UsageReadRequest::new(100))
+                .await
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn unavailable_model_never_reserves_or_starts_and_release_dispatches_it() {
+    let f = Fixture::new(LaneOptions::default(), true);
+    f.jobs
+        .set_model_available("transcribe", false)
+        .await
+        .unwrap();
+    let id = f.submit("unavailable", Kind::Transcribe, 10).await;
+    assert_eq!(f.status(&id).await.status, JobStatus::Queued);
+    assert!(f.runner.started.lock().unwrap().is_empty());
+    assert!(f.jobs.rows().unwrap().iter().all(|row| row.slot.is_none()));
+    f.jobs
+        .set_model_available("transcribe", true)
+        .await
+        .unwrap();
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&id).await.status, JobStatus::Running);
+    assert_eq!(f.runner.started.lock().unwrap().len(), 1);
+    f.jobs.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn completion_starts_queued_work_without_polling_and_settle_joins_final_writes() {
     let mut f = Fixture::new(LaneOptions::default(), false);
-    let runner = Arc::new(ControlledRunner::default());
+    let runner = Arc::new(ControlledRunner {
+        store: Some(f.store.clone()),
+        ..Default::default()
+    });
     f.jobs = Jobs::new(
         f.store.clone(),
         f.clock.clone(),
@@ -410,7 +605,10 @@ async fn completion_starts_queued_work_without_polling_and_settle_joins_final_wr
 #[tokio::test]
 async fn cancel_and_shutdown_join_runners_before_the_slot_or_instance_is_reused() {
     let mut f = Fixture::new(LaneOptions::default(), false);
-    let runner = Arc::new(ControlledRunner::default());
+    let runner = Arc::new(ControlledRunner {
+        store: Some(f.store.clone()),
+        ..Default::default()
+    });
     f.jobs = Jobs::new(
         f.store.clone(),
         f.clock.clone(),
@@ -843,7 +1041,10 @@ async fn sliding_provider_window_releases_interactive_before_older_long_work() {
             .unwrap();
     }
     f.jobs.shutdown().await.unwrap();
-    f.runner = Arc::new(PausedRunner::default());
+    f.runner = Arc::new(PausedRunner {
+        store: Some(f.store.clone()),
+        ..Default::default()
+    });
     f.jobs = Jobs::new(
         f.store.clone(),
         f.clock.clone(),
@@ -877,6 +1078,7 @@ async fn sliding_provider_window_releases_interactive_before_older_long_work() {
     assert_eq!(f.status(&older).await.status, JobStatus::Queued);
     f.now(120_000);
     f.jobs.fire_timer(120_000).await.unwrap();
+    f.jobs.settle().await.unwrap();
     assert_eq!(f.status(&older).await.status, JobStatus::Running);
     f.jobs.shutdown().await.unwrap();
 }
