@@ -7,8 +7,11 @@ use cortexkit_role_media::{
     objects::*,
 };
 
+mod sqlite;
+pub use sqlite::Objects;
+
 pub fn migrations() -> &'static [Migration] {
-    &[]
+    sqlite::MIGRATIONS
 }
 
 pub fn not_implemented(operation: &str) -> Refusal {
@@ -70,6 +73,27 @@ pub trait ObjectService: Send + Sync {
     }
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("objects.startup"))
+    }
+    /// Earliest idle-upload or unreferenced-object deadline on the module clock.
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Ok(None)
+    }
+    /// Consume all object deadlines through `now_ms`, including their stored bytes.
+    async fn fire_timer(&self, _now_ms: u64) -> Result<(), Refusal> {
+        Err(not_implemented("objects.fire_timer"))
+    }
+    /// Protect a committed input or result while its job is open.
+    async fn reference_for_job(
+        &self,
+        _principal: &str,
+        _object_id: &str,
+        _job_id: &str,
+    ) -> Result<(), Refusal> {
+        Err(not_implemented("objects.reference_for_job"))
+    }
+    /// Start retention after a job ends; later reads extend its objects' deadlines.
+    async fn job_ended(&self, _job_id: &str, _ended_at_ms: u64) -> Result<(), Refusal> {
+        Err(not_implemented("objects.job_ended"))
     }
 }
 
