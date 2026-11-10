@@ -362,7 +362,7 @@ async fn empty_assembly_never_fabricates_wire_success_or_hook_support() {
 #[tokio::test]
 async fn engine_controls_vault_and_context_input_fakes_are_wired() {
     use colliculus_engines::engine::{Engine as _, EngineFailure, EngineRequest};
-    use colliculus_module::peers::CredentialResolver;
+    use colliculus_module::peers::KeySource;
     use cortexkit_role_media_conformance::subject::ScriptStep;
     use std::time::Duration;
 

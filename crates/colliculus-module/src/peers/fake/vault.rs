@@ -3,20 +3,39 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::vault::{KeyChanges, KeySource, ListedKey, ScopedCredential};
+use async_trait::async_trait;
+use colliculus_engines::engine::KeyDescriptor;
 use cortexkit_claustrum_client::{
-    CredentialErrorClass, CredentialResolver, CredentialResolverError, CredentialResolverFuture,
-    ResolvedCredential,
+    CredentialErrorClass, CredentialResolverError, ResolvedCredential,
 };
+use tokio::sync::mpsc;
 
 /// Payloads retain the vault client's redacted Debug and zero-on-drop ownership.
 #[derive(Debug)]
 pub enum VaultReply {
     Payload(ResolvedCredential),
+    Described(ScopedCredential),
     Error(CredentialErrorClass),
+}
+
+#[derive(Debug)]
+pub enum VaultListReply {
+    Entries(Vec<ListedKey>),
+    Error(CredentialErrorClass),
+    Pending,
+}
+
+pub enum VaultWatchReply {
+    Notices(KeyChanges),
+    Error(CredentialErrorClass),
+    Pending,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultCall {
+    List,
+    Watch,
     GetScoped {
         credential_id: String,
     },
@@ -31,6 +50,8 @@ pub enum VaultCall {
 struct State {
     calls: Vec<VaultCall>,
     replies: BTreeMap<String, VecDeque<VaultReply>>,
+    listings: VecDeque<VaultListReply>,
+    watches: VecDeque<VaultWatchReply>,
 }
 
 #[derive(Clone, Default)]
@@ -50,78 +71,115 @@ impl RecordingVault {
     pub fn calls(&self) -> Vec<VaultCall> {
         self.0.lock().unwrap().calls.clone()
     }
+    pub fn script_list(&self, replies: Vec<VaultListReply>) {
+        self.0.lock().unwrap().listings = replies.into();
+    }
+    pub fn script_watch(&self, replies: Vec<VaultWatchReply>) {
+        self.0.lock().unwrap().watches = replies.into();
+    }
+    pub fn watch_channel() -> (mpsc::UnboundedSender<()>, VaultWatchReply) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|notice| (notice, receiver))
+        });
+        (sender, VaultWatchReply::Notices(Box::pin(stream)))
+    }
 }
 
-impl CredentialResolver for RecordingVault {
-    fn resolve<'a>(
-        &'a self,
-        _raw_handle: &'a str,
-        _min_ttl_ms: Option<u64>,
-        _force_refresh: bool,
-    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
-        Box::pin(async {
-            Err(CredentialResolverError::new(
-                CredentialErrorClass::Permanent,
-                "fixture supports scoped credentials only",
+#[async_trait]
+impl KeySource for RecordingVault {
+    async fn get_scoped(
+        &self,
+        credential_id: &str,
+    ) -> Result<ScopedCredential, CredentialResolverError> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(VaultCall::GetScoped {
+            credential_id: credential_id.into(),
+        });
+        let reply = if let Some(script) = state.replies.get_mut(credential_id) {
+            script
+                .pop_front()
+                .unwrap_or(VaultReply::Error(CredentialErrorClass::CredentialAbsent))
+        } else if credential_id == "fixture-credential" {
+            VaultReply::Payload(ResolvedCredential::new(
+                uuid::Uuid::new_v4().as_bytes().to_vec(),
+                "1".into(),
+                None,
             ))
-        })
+        } else {
+            VaultReply::Error(CredentialErrorClass::CredentialAbsent)
+        };
+        match reply {
+            VaultReply::Payload(credential) => Ok(ScopedCredential {
+                credential,
+                descriptor: KeyDescriptor::default(),
+            }),
+            VaultReply::Described(credential) => Ok(credential),
+            VaultReply::Error(class) => Err(CredentialResolverError::new(
+                class,
+                "scripted credential refusal",
+            )),
+        }
     }
-    fn get_scoped<'a>(
-        &'a self,
-        credential_id: &'a str,
-    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
-        Box::pin(async move {
+    async fn list(&self) -> Result<Vec<ListedKey>, CredentialResolverError> {
+        let reply = {
             let mut state = self.0.lock().unwrap();
-            state.calls.push(VaultCall::GetScoped {
-                credential_id: credential_id.into(),
-            });
-            let reply = if let Some(script) = state.replies.get_mut(credential_id) {
-                script
-                    .pop_front()
-                    .unwrap_or(VaultReply::Error(CredentialErrorClass::CredentialAbsent))
-            } else if credential_id == "fixture-credential" {
-                VaultReply::Payload(ResolvedCredential::new(
-                    b"invented-fixture-payload".to_vec(),
-                    "1".into(),
-                    None,
-                ))
-            } else {
-                VaultReply::Error(CredentialErrorClass::CredentialAbsent)
-            };
-            match reply {
-                VaultReply::Payload(payload) => Ok(payload),
-                VaultReply::Error(class) => Err(CredentialResolverError::new(
-                    class,
-                    "scripted credential refusal",
-                )),
-            }
-        })
+            state.calls.push(VaultCall::List);
+            state
+                .listings
+                .pop_front()
+                .unwrap_or(VaultListReply::Error(CredentialErrorClass::Unavailable))
+        };
+        match reply {
+            VaultListReply::Entries(keys) => Ok(keys),
+            VaultListReply::Error(class) => Err(CredentialResolverError::new(
+                class,
+                "scripted inventory refusal",
+            )),
+            VaultListReply::Pending => std::future::pending().await,
+        }
     }
-    fn report_auth_failure<'a>(
-        &'a self,
-        credential_id: &'a str,
+    async fn watch(&self) -> Result<KeyChanges, CredentialResolverError> {
+        let reply = {
+            let mut state = self.0.lock().unwrap();
+            state.calls.push(VaultCall::Watch);
+            state
+                .watches
+                .pop_front()
+                .unwrap_or(VaultWatchReply::Error(CredentialErrorClass::Unavailable))
+        };
+        match reply {
+            VaultWatchReply::Notices(stream) => Ok(stream),
+            VaultWatchReply::Error(class) => Err(CredentialResolverError::new(
+                class,
+                "scripted watch refusal",
+            )),
+            VaultWatchReply::Pending => std::future::pending().await,
+        }
+    }
+    async fn report_auth_failure(
+        &self,
+        credential_id: &str,
         record_version: u64,
         provider_status: u16,
-    ) -> CredentialResolverFuture<'a, Result<bool, CredentialResolverError>> {
-        Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .calls
-                .push(VaultCall::ReportAuthFailure {
-                    credential_id: credential_id.into(),
-                    record_version,
-                    provider_status,
-                });
-            if matches!(provider_status, 401 | 403) {
-                Ok(true)
-            } else {
-                Err(CredentialResolverError::new(
-                    CredentialErrorClass::Permanent,
-                    "unsupported provider status",
-                ))
-            }
-        })
+    ) -> Result<bool, CredentialResolverError> {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(VaultCall::ReportAuthFailure {
+                credential_id: credential_id.into(),
+                record_version,
+                provider_status,
+            });
+        if matches!(provider_status, 401 | 403) {
+            Ok(true)
+        } else {
+            Err(CredentialResolverError::new(
+                CredentialErrorClass::Permanent,
+                "unsupported provider status",
+            ))
+        }
     }
 }
 

@@ -84,15 +84,15 @@ mod identity_tests {
     struct Vault;
     #[async_trait]
     impl VaultService for Vault {
-        async fn get_scoped(
-            &self,
-            _: &str,
-        ) -> Result<cortexkit_claustrum_client::ResolvedCredential, Refusal> {
-            Ok(cortexkit_claustrum_client::ResolvedCredential::new(
-                (65..81).collect(),
-                "1".into(),
-                None,
-            ))
+        async fn get_scoped(&self, _: &str) -> Result<crate::vault::ScopedCredential, Refusal> {
+            Ok(crate::vault::ScopedCredential {
+                credential: cortexkit_claustrum_client::ResolvedCredential::new(
+                    (65..81).collect(),
+                    "1".into(),
+                    None,
+                ),
+                descriptor: Default::default(),
+            })
         }
     }
 
@@ -737,6 +737,7 @@ impl AttemptRunner {
                 .get_scoped(&live.account.credential_id)
                 .await
                 .map_err(outcome::refusal)?;
+            let credential = credential.credential;
             let auth = match legacy_descriptor(&job.engine.provider)
                 .and_then(|descriptor| descriptor.auth)
             {

@@ -190,7 +190,7 @@ dependencies = [
  "sha2",
  "signal-hook",
  "subc-client-rs",
- "subc-protocol",
+ "subc-protocol 0.34.4",
  "tempfile",
  "thiserror",
  "tokio",
@@ -219,17 +219,17 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379427f4cb7274b9f88c21dd96c50e50fb2e630a5c3cba65e67b314ee6394d7f"
+checksum = "c3b1875e932afd4c2f04dbdca4851299fcf238d00f7c7c8ecdfc4623a3c474a8"
 dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
  "sha2",
  "subc-os",
- "subc-protocol",
- "subc-transport",
+ "subc-protocol 0.36.2",
+ "subc-transport 0.17.0",
  "tokio",
 ]
 
@@ -1460,8 +1460,8 @@ dependencies = [
  "sha2",
  "subc-control",
  "subc-os",
- "subc-protocol",
- "subc-transport",
+ "subc-protocol 0.34.4",
+ "subc-transport 0.15.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1475,7 +1475,7 @@ checksum = "2f1e0f415e8932f5102368a2d90e0087ada8d1b9cfdd91218cc10669b6b192e8"
 dependencies = [
  "serde",
  "serde_json",
- "subc-protocol",
+ "subc-protocol 0.34.4",
 ]
 
 [[package]]
@@ -1500,6 +1500,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "subc-protocol"
+version = "0.36.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28cc916c8a00269cfc6f13a1ac4d8333132de805b10c3eb8dbc23ea868f3d9bb"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "subc-transport"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1512,7 +1522,25 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-os",
- "subc-protocol",
+ "subc-protocol 0.34.4",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
+name = "subc-transport"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6325aac419b20781eb63e3f5e5fa77404ad3596d5f088c7e50c35c198a768486"
+dependencies = [
+ "getrandom 0.2.17",
+ "hmac",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol 0.36.2",
  "subtle",
  "tokio",
 ]

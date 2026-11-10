@@ -3,21 +3,18 @@ use super::*;
 #[tokio::test]
 async fn scoped_payload_versions_and_reports_are_recorded_in_order() {
     let vault = RecordingVault::new();
+    let bytes = uuid::Uuid::new_v4().as_bytes().to_vec();
     vault.script(
         "invented-credential",
         vec![
-            VaultReply::Payload(ResolvedCredential::new(
-                b"invented-payload".to_vec(),
-                "123".into(),
-                None,
-            )),
+            VaultReply::Payload(ResolvedCredential::new(bytes.clone(), "123".into(), None)),
             VaultReply::Error(CredentialErrorClass::AuthRequired),
         ],
     );
     let payload = vault.get_scoped("invented-credential").await.unwrap();
-    assert_eq!(payload.expose(), b"invented-payload");
-    assert_eq!(payload.record_version, "123");
-    assert!(!format!("{payload:?}").contains("invented-payload"));
+    assert!(payload.credential.expose() == bytes);
+    assert_eq!(payload.credential.record_version, "123");
+    assert!(!format!("{payload:?}").contains(&format!("{bytes:?}")));
     assert!(vault
         .report_auth_failure("invented-credential", 123, 401)
         .await
@@ -55,6 +52,7 @@ async fn default_fixture_and_per_credential_scripts_are_independent_and_exhausti
         .get_scoped("fixture-credential")
         .await
         .unwrap()
+        .credential
         .expose()
         .is_empty());
     assert_eq!(
@@ -104,6 +102,7 @@ async fn default_fixture_and_per_credential_scripts_are_independent_and_exhausti
             .get_scoped("other-credential")
             .await
             .unwrap()
+            .credential
             .record_version,
         "not-a-number"
     );
