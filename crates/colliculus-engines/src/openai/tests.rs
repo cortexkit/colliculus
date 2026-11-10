@@ -7,8 +7,19 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
-pub(crate) fn request(model: &str, terms: &[&str]) -> EngineRequest {
+pub(crate) fn request(origin: &str, model: &str, terms: &[&str]) -> EngineRequest {
+    let row = crate::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.model == model)
+        .unwrap();
+    let prefix = if row.family == crate::rows::Family::Openai {
+        "v1"
+    } else {
+        "v1beta"
+    };
     EngineRequest {
+        url: crate::rows::request_url(&format!("{}/{prefix}", origin.trim_end_matches('/')), &row),
         request: serde_json::from_value::<SubmitRequest>(json!({
             "client_job_id":"synthetic-job", "kind":"transcribe", "model":model,
             "input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)},
@@ -61,8 +72,8 @@ async fn answer(body: Value, status: u16) -> EngineReport {
         .expect(1)
         .mount(&server)
         .await;
-    OpenAi::new(server.uri())
-        .run(request("gpt-transcribe", &[]))
+    OpenAi::new()
+        .run(request(&server.uri(), "gpt-transcribe", &[]))
         .await
         .unwrap()
 }
@@ -81,8 +92,8 @@ async fn multipart_request_contains_only_kept_terms_and_primary_language() {
             .expect(1)
             .mount(&server)
             .await;
-        let engine = OpenAi::new(format!("{}/", server.uri()));
-        let input = request("gpt-transcribe", &terms);
+        let engine = OpenAi::new();
+        let input = request(&server.uri(), "gpt-transcribe", &terms);
         assert_eq!(engine.decoded_duration_ms(&input).await.unwrap(), 1501);
         let report = engine.run(input).await.unwrap();
         assert_eq!(report.decoded_duration_ms, 1501);
@@ -97,6 +108,10 @@ async fn multipart_request_contains_only_kept_terms_and_primary_language() {
             .unwrap()
             .starts_with("multipart/form-data; boundary="));
         let body = String::from_utf8_lossy(&sent.body);
+        assert_eq!(
+            body.matches("Content-Disposition: form-data;").count(),
+            if terms.is_empty() { 4 } else { 5 }
+        );
         for (field, value) in [
             ("model", "gpt-transcribe"),
             ("response_format", "json"),
@@ -180,8 +195,8 @@ async fn duration_decimal_is_not_rounded_by_json_floating_point() {
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_raw(
         r#"{"text":"Synthetic transcript","usage":{"type":"duration","seconds":123456.123456789}}"#, "application/json"))
         .expect(1).mount(&server).await;
-    let report = OpenAi::new(server.uri())
-        .run(request("gpt-transcribe", &[]))
+    let report = OpenAi::new()
+        .run(request(&server.uri(), "gpt-transcribe", &[]))
         .await
         .unwrap();
     assert_eq!(
@@ -199,8 +214,8 @@ async fn scientific_json_numbers_are_reported_as_exact_decimal_quantities() {
                 "{{\"text\":\"Synthetic transcript\",\"usage\":{{\"type\":\"duration\",\"seconds\":{number}}}}}"
             ), "application/json"))
             .expect(1).mount(&server).await;
-        let report = OpenAi::new(server.uri())
-            .run(request("gpt-transcribe", &[]))
+        let report = OpenAi::new()
+            .run(request(&server.uri(), "gpt-transcribe", &[]))
             .await
             .unwrap();
         assert_eq!(
@@ -320,8 +335,8 @@ async fn retry_after_accepts_integer_and_decimal_seconds_only() {
             .expect(1)
             .mount(&server)
             .await;
-        let report = OpenAi::new(server.uri())
-            .run(request("gpt-transcribe", &[]))
+        let report = OpenAi::new()
+            .run(request(&server.uri(), "gpt-transcribe", &[]))
             .await
             .unwrap();
         assert_failure(
@@ -343,8 +358,8 @@ async fn malformed_success_is_not_observed_and_transport_or_timeout_is_unavailab
             .expect(1)
             .mount(&server)
             .await;
-        let report = OpenAi::new(server.uri())
-            .run(request("gpt-transcribe", &[]))
+        let report = OpenAi::new()
+            .run(request(&server.uri(), "gpt-transcribe", &[]))
             .await
             .unwrap();
         let (outcome, delay) = match status {
@@ -364,9 +379,9 @@ async fn malformed_success_is_not_observed_and_transport_or_timeout_is_unavailab
         )
         .mount(&server)
         .await;
-    let report = OpenAi::new(server.uri())
+    let report = OpenAi::new()
         .with_timeout(Duration::from_millis(25))
-        .run(request("gpt-transcribe", &[]))
+        .run(request(&server.uri(), "gpt-transcribe", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5_000));
@@ -374,8 +389,8 @@ async fn malformed_success_is_not_observed_and_transport_or_timeout_is_unavailab
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let report = OpenAi::new(format!("http://{address}"))
-        .run(request("gpt-transcribe", &[]))
+    let report = OpenAi::new()
+        .run(request(&format!("http://{address}"), "gpt-transcribe", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5_000));
@@ -399,9 +414,9 @@ async fn observed_seconds_use_submit_duration_without_rounding_up() {
             .expect(1)
             .mount(&server)
             .await;
-        let mut input = request("gpt-transcribe", &[]);
+        let mut input = request(&server.uri(), "gpt-transcribe", &[]);
         input.decoded_duration_ms = duration;
-        let report = OpenAi::new(server.uri()).run(input).await.unwrap();
+        let report = OpenAi::new().run(input).await.unwrap();
         assert_eq!(report.decoded_duration_ms, duration);
         assert_eq!(
             serde_json::to_value(report.measurements).unwrap(),
@@ -436,14 +451,23 @@ async fn neither_adapter_follows_a_redirect_to_another_host() {
             .mount(&vendor)
             .await;
         let (engine, model): (Box<dyn Engine>, _) = match adapter {
-            "openai" => (Box::new(OpenAi::new(vendor.uri())), "gpt-transcribe"),
-            _ => (
-                Box::new(crate::gemini::Gemini::new(vendor.uri())),
-                "gemini-3.8-flash",
-            ),
+            "openai" => (Box::new(OpenAi::new()), "gpt-transcribe"),
+            _ => (Box::new(crate::gemini::Gemini::new()), "gemini-3.8-flash"),
         };
-        let mut sent = request(model, &[]);
-        sent.credential = Some(EngineCredential::new(b"invented-test-key".to_vec()));
+        let mut sent = request(&vendor.uri(), model, &[]);
+        let provider = if adapter == "openai" {
+            "openai"
+        } else {
+            "google"
+        };
+        sent.credential = Some(EngineCredential::new(
+            (65..81).collect::<Vec<u8>>(),
+            crate::engine::legacy_descriptor(provider)
+                .unwrap()
+                .auth
+                .unwrap(),
+            crate::engine::InvalidKeyRule::Legacy,
+        ));
         let report = engine.run(sent).await.unwrap();
         assert!(report.outcome.is_err(), "{adapter} accepted a redirect");
         elsewhere.verify().await;
@@ -451,5 +475,143 @@ async fn neither_adapter_follows_a_redirect_to_another_host() {
             elsewhere.received_requests().await.unwrap().is_empty(),
             "{adapter} sent a request to the redirect target"
         );
+    }
+}
+
+#[tokio::test]
+async fn descriptors_control_auth_headers_and_only_invalid_key_classification() {
+    use crate::engine::{
+        AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyEvidence, InvalidKeyRule,
+    };
+    for (family, model, provider) in [
+        ("openai", "gpt-transcribe", "openai"),
+        ("gemini", "gemini-3.8-flash", "google"),
+    ] {
+        let invalid = if family == "openai" { 401 } else { 400 };
+        let body = if family == "openai" {
+            json!({"error":{"code":"invalid"}})
+        } else {
+            json!({"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}})
+        };
+        for (status, body, rule, expected) in [
+            (
+                invalid,
+                body.clone(),
+                InvalidKeyRule::Legacy,
+                ClassifiedOutcome::CredentialInvalid,
+            ),
+            (
+                invalid,
+                body,
+                InvalidKeyRule::Never,
+                ClassifiedOutcome::Refused,
+            ),
+            (
+                403,
+                json!({}),
+                InvalidKeyRule::Vault(InvalidKeyEvidence {
+                    status: 403,
+                    error_code: None,
+                    error_code_field: None,
+                }),
+                ClassifiedOutcome::CredentialInvalid,
+            ),
+            (
+                400,
+                json!({"error":{"code":"invalid"}}),
+                InvalidKeyRule::Vault(InvalidKeyEvidence {
+                    status: 400,
+                    error_code: Some("invalid".into()),
+                    error_code_field: Some("/error/code".into()),
+                }),
+                ClassifiedOutcome::CredentialInvalid,
+            ),
+            (
+                429,
+                json!({"error":{"code":"insufficient_quota"}}),
+                InvalidKeyRule::Never,
+                if family == "openai" {
+                    ClassifiedOutcome::Billing
+                } else {
+                    ClassifiedOutcome::RateLimited
+                },
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+            let mut input = request(&server.uri(), model, &[]);
+            // Generate synthetic bytes at runtime; assertions below never print header values.
+            let bytes: Vec<u8> = (65..81).collect();
+            let auth = if rule == InvalidKeyRule::Legacy {
+                crate::engine::legacy_descriptor(provider)
+                    .unwrap()
+                    .auth
+                    .unwrap()
+            } else {
+                AuthDescriptor {
+                    header: "x-synthetic-auth".into(),
+                    scheme: AuthScheme::Raw,
+                }
+            };
+            let header_name = auth.header.to_ascii_lowercase();
+            let mut expected_header = if auth.scheme == AuthScheme::Bearer {
+                b"Bearer ".to_vec()
+            } else {
+                vec![]
+            };
+            expected_header.extend_from_slice(&bytes);
+            input.credential = Some(EngineCredential::new(bytes, auth, rule));
+            let engine: Box<dyn Engine> = if family == "openai" {
+                Box::new(OpenAi::new())
+            } else {
+                Box::new(crate::gemini::Gemini::new())
+            };
+            let report = engine.run(input).await.unwrap();
+            let Err(EngineFailure::Classified { outcome, .. }) = report.outcome else {
+                panic!("expected classified outcome")
+            };
+            assert_eq!(outcome, expected);
+            let received = server.received_requests().await.unwrap();
+            let sent = &received[0];
+            assert!(sent.headers[&header_name].as_bytes() == expected_header);
+            let mut names: Vec<_> = sent.headers.keys().map(|name| name.as_str()).collect();
+            names.sort_unstable();
+            let mut expected_names = vec![
+                "accept",
+                "content-length",
+                "content-type",
+                "host",
+                &header_name,
+            ];
+            expected_names.sort_unstable();
+            assert_eq!(names, expected_names);
+        }
+    }
+}
+
+#[tokio::test]
+async fn adapters_send_exact_request_url_without_appending_an_endpoint() {
+    for (engine, model) in [
+        (Box::new(OpenAi::new()) as Box<dyn Engine>, "gpt-transcribe"),
+        (
+            Box::new(crate::gemini::Gemini::new()) as Box<dyn Engine>,
+            "gemini-3.8-flash",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/already/resolved"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let mut input = request(&server.uri(), model, &[]);
+        input.url = format!("{}/already/resolved", server.uri());
+        engine.run(input).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].url.path(), "/already/resolved");
     }
 }

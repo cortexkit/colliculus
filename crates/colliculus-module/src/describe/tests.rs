@@ -1,5 +1,9 @@
 use super::*;
 use cortexkit_role_media::describe::check_describe;
+use cortexkit_role_media::{
+    bias::{BiasLimit, BiasUnit},
+    describe::{Kind, LatencyClass},
+};
 
 #[test]
 fn default_catalog_keeps_production_groups_and_engines() {

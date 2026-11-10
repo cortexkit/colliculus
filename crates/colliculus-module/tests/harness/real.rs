@@ -12,8 +12,9 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
     let engine: Arc<dyn EngineAdapter> = fixtures.engine.clone();
     let engines = facts
         .iter()
-        .map(|fact| (fact.model.clone(), engine.clone()))
+        .map(|fact| ((fact.provider.clone(), fact.model.clone()), engine.clone()))
         .collect();
+    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
     assemble(AssemblyInputs {
         store: fixtures.store.clone(),
         clock: clock.clone(),
@@ -25,6 +26,8 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
             &config,
         )),
         engines,
+        rows,
+        bases,
         facts,
         config,
     })

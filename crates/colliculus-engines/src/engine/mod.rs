@@ -10,7 +10,14 @@ use cortexkit_role_media::{
 };
 
 mod credential;
+mod descriptor;
+#[cfg(test)]
+mod descriptor_tests;
 pub use credential::EngineCredential;
+pub use descriptor::{
+    legacy_descriptor, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule,
+    KeyDescriptor,
+};
 
 #[cfg(feature = "test-fakes")]
 pub mod fake;
@@ -21,11 +28,25 @@ pub fn migrations() -> &'static [Migration] {
 
 /// Deliberately has no Debug implementation: credentials are scoped to one attempt.
 pub struct EngineRequest {
+    pub url: String,
     pub request: SubmitRequest,
     pub media: Vec<u8>,
     pub terms: Vec<BiasTerm>,
     pub credential: Option<EngineCredential>,
     pub decoded_duration_ms: u64,
+}
+
+impl EngineRequest {
+    pub(crate) fn invalid_key_matches(
+        &self,
+        status: u16,
+        body: &serde_json::Value,
+        legacy_match: bool,
+    ) -> bool {
+        self.credential.as_ref().map_or(legacy_match, |credential| {
+            credential.invalid_key.matches(status, body, legacy_match)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -61,15 +61,14 @@ pub(crate) fn bias_sentence(request: &EngineRequest) -> Option<String> {
     })
 }
 
-pub(crate) fn auth_header(
-    credential: &EngineCredential,
-    bearer: bool,
-) -> Result<HeaderValue, Refusal> {
-    let mut bytes = Zeroizing::new(if bearer {
-        b"Bearer ".to_vec()
-    } else {
-        Vec::new()
-    });
+pub(crate) fn auth_header(credential: &EngineCredential) -> Result<HeaderValue, Refusal> {
+    let mut bytes = Zeroizing::new(
+        if credential.auth.scheme == crate::engine::AuthScheme::Bearer {
+            b"Bearer ".to_vec()
+        } else {
+            Vec::new()
+        },
+    );
     bytes.extend_from_slice(credential.expose());
     let mut header = HeaderValue::from_bytes(&bytes).map_err(|_| invalid_input())?;
     header.set_sensitive(true);

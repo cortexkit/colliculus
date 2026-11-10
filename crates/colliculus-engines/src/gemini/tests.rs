@@ -32,8 +32,8 @@ async fn answer(body: Value, status: u16) -> EngineReport {
         .expect(1)
         .mount(&server)
         .await;
-    Gemini::new(server.uri())
-        .run(request("gemini-3.8-flash", &[]))
+    Gemini::new()
+        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
         .await
         .unwrap()
 }
@@ -54,8 +54,8 @@ async fn inline_audio_request_uses_low_thinking_and_only_kept_bias() {
             .expect(1)
             .mount(&server)
             .await;
-        let engine = Gemini::new(format!("{}/", server.uri()));
-        let input = request("gemini-3.8-flash", &terms);
+        let engine = Gemini::new();
+        let input = request(&server.uri(), "gemini-3.8-flash", &terms);
         assert_eq!(engine.decoded_duration_ms(&input).await.unwrap(), 1501);
         let report = engine.run(input).await.unwrap();
         assert_eq!(report.decoded_duration_ms, 1501);
@@ -66,6 +66,18 @@ async fn inline_audio_request_uses_low_thinking_and_only_kept_bias() {
         let requests = server.received_requests().await.unwrap();
         let sent = &requests[0];
         let value: Value = serde_json::from_slice(&sent.body).unwrap();
+        let instruction = if terms.is_empty() {
+            "Transcribe the audio. Return only the transcript, without commentary.\nLanguage: en."
+        } else {
+            "Transcribe the audio. Return only the transcript, without commentary.\nLanguage: en.\nNames that may be spoken: A, B, C."
+        };
+        assert_eq!(
+            value,
+            json!({
+                "contents":[{"role":"user","parts":[{"text":instruction},{"inlineData":{"mimeType":"audio/wav","data":"AP+AAQ=="}}]}],
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}
+            })
+        );
         assert_eq!(value["contents"][0]["role"], "user");
         let parts = &value["contents"][0]["parts"];
         assert_eq!(parts[1]["inlineData"]["mimeType"], "audio/wav");
@@ -108,18 +120,13 @@ async fn maximum_audio_and_one_hundred_maximum_terms_fit_twenty_megabytes() {
         .expect(1)
         .mount(&server)
         .await;
-    let mut input = request("gemini-3.8-flash", &[]);
+    let mut input = request(&server.uri(), "gemini-3.8-flash", &[]);
     input.media = vec![0; 14_680_064];
     // Four-byte characters exercise JSON byte size, not merely an ASCII character count.
     input.terms = (0..100)
         .map(|_| BiasTerm::new("🦀".repeat(256), 1.0))
         .collect();
-    Gemini::new(server.uri())
-        .run(input)
-        .await
-        .unwrap()
-        .outcome
-        .unwrap();
+    Gemini::new().run(input).await.unwrap().outcome.unwrap();
     let requests = server.received_requests().await.unwrap();
     let bytes = &requests[0].body;
     assert!(bytes.len() <= 20_000_000, "{} bytes", bytes.len());
@@ -334,8 +341,8 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
         .expect(1)
         .mount(&server)
         .await;
-    let report = Gemini::new(server.uri())
-        .run(request("gemini-3.8-flash", &[]))
+    let report = Gemini::new()
+        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::MalformedReply, None, None);
@@ -349,9 +356,9 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
         )
         .mount(&server)
         .await;
-    let report = Gemini::new(server.uri())
+    let report = Gemini::new()
         .with_timeout(Duration::from_millis(25))
-        .run(request("gemini-3.8-flash", &[]))
+        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5_000));
@@ -359,8 +366,12 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let report = Gemini::new(format!("http://{address}"))
-        .run(request("gemini-3.8-flash", &[]))
+    let report = Gemini::new()
+        .run(request(
+            &format!("http://{address}"),
+            "gemini-3.8-flash",
+            &[],
+        ))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5_000));

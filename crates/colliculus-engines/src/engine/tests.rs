@@ -3,9 +3,13 @@ use serde_json::json;
 
 #[test]
 fn credential_debug_is_redacted() {
-    let bytes = b"invented-test-payload";
-    let credential = EngineCredential::new(bytes.to_vec());
-    assert_eq!(credential.expose(), bytes);
+    let bytes: Vec<u8> = (65..81).collect();
+    let credential = EngineCredential::new(
+        bytes.to_vec(),
+        legacy_descriptor("openai").unwrap().auth.unwrap(),
+        InvalidKeyRule::Legacy,
+    );
+    assert!(credential.expose() == bytes);
     assert_eq!(format!("{credential:?}"), "<redacted>");
     assert_eq!(format!("{credential:#?}"), "<redacted>");
 }
@@ -85,6 +89,7 @@ mod scripted {
             _ => unreachable!(),
         };
         EngineRequest {
+            url: String::new(),
             request: serde_json::from_value::<SubmitRequest>(
                 json!({"client_job_id":"fixture-job", "kind":kind, "model":model, "input":input}),
             )
@@ -191,7 +196,11 @@ mod scripted {
         let engine = ScriptedEngine::new();
         let mut forwarded = request("a", "transcribe");
         forwarded.terms = vec![BiasTerm::new("kept".into(), 0.8)];
-        forwarded.credential = Some(EngineCredential::new(b"invented-test-payload".to_vec()));
+        forwarded.credential = Some(EngineCredential::new(
+            (65..81).collect::<Vec<u8>>(),
+            legacy_descriptor("openai").unwrap().auth.unwrap(),
+            InvalidKeyRule::Legacy,
+        ));
         assert!(matches!(&forwarded.request.input, JobInput::Transcribe(_)));
         engine.run(forwarded).await.unwrap();
         engine.run(request("a", "transcribe")).await.unwrap();

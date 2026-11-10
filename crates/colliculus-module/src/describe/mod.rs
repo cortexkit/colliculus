@@ -2,8 +2,7 @@
 
 use colliculus_core::store::Migration;
 use cortexkit_role_media::{
-    bias::{BiasLimit, BiasUnit},
-    describe::{Describe, Engine, Group, Kind, LatencyClass},
+    describe::{Describe, Engine, Group},
     errors::Refusal,
 };
 
@@ -40,45 +39,11 @@ impl Default for EngineCatalog {
 }
 
 pub fn engines() -> Vec<Engine> {
-    [
-        (
-            "openai",
-            "gpt-transcribe",
-            vec!["audio/mp4", "audio/mpeg", "audio/wav", "audio/flac"],
-            26_214_400,
-            1_500_000,
-            50,
-        ),
-        (
-            "google",
-            "gemini-3.8-flash",
-            vec!["audio/wav", "audio/mpeg", "audio/flac"],
-            14_680_064,
-            3_600_000,
-            100,
-        ),
-    ]
-    .into_iter()
-    .map(|(provider, model, formats, bytes, duration, phrases)| {
-        Engine::new(
-            Kind::Transcribe,
-            provider.into(),
-            model.into(),
-            false,
-            formats.into_iter().map(String::from).collect(),
-            LatencyClass::Interactive,
-        )
-        .with_languages(
-            ["en", "tr", "de", "fr", "es", "it", "pt", "nl"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        )
-        .with_max_input_bytes(bytes)
-        .with_max_duration_ms(duration)
-        .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, phrases))
-    })
-    .collect()
+    colliculus_engines::rows::compiled_rows()
+        .expect("compiled engine rows must parse")
+        .into_iter()
+        .map(|row| row.engine)
+        .collect()
 }
 
 #[cfg(test)]

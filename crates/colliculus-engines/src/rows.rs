@@ -1,0 +1,145 @@
+//! Compiled engine inventory. Protocol shapes stay in the family adapters.
+
+use crate::{engine::Engine, gemini::Gemini, openai::OpenAi};
+use cortexkit_role_media::describe::{Engine as Fact, Kind};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+pub const COMPILED_ROWS: &str = include_str!("rows.json");
+pub type EngineKey = (String, String);
+
+/// The catalog can replace static bases without changing request construction.
+pub trait EngineBases: Send + Sync {
+    fn base(&self, provider: &str, model: &str) -> Option<String>;
+}
+
+impl EngineBases for BTreeMap<EngineKey, String> {
+    fn base(&self, provider: &str, model: &str) -> Option<String> {
+        self.get(&(provider.into(), model.into())).cloned()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Family {
+    Openai,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FamilyKnobs {
+    pub thinking_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineRow {
+    #[serde(flatten)]
+    pub engine: Fact,
+    pub family: Family,
+    pub path: String,
+    pub rate_keys: Vec<String>,
+    #[serde(default)]
+    pub knobs: FamilyKnobs,
+}
+
+impl EngineRow {
+    pub fn key(&self) -> EngineKey {
+        (self.engine.provider.clone(), self.engine.model.clone())
+    }
+
+    pub fn adapter(&self, timeout: Duration) -> Arc<dyn Engine> {
+        match self.family {
+            Family::Openai => Arc::new(OpenAi::new().with_timeout(timeout)),
+            Family::Gemini => Arc::new(
+                Gemini::new()
+                    .with_thinking_level(self.knobs.thinking_level.clone())
+                    .with_timeout(timeout),
+            ),
+        }
+    }
+}
+
+pub fn parse_rows(source: &str) -> Result<Vec<EngineRow>, String> {
+    let rows: Vec<EngineRow> =
+        serde_json::from_str(source).map_err(|_| "engine rows do not parse".to_owned())?;
+    let mut keys = BTreeSet::new();
+    for row in &rows {
+        if row.engine.kind != Kind::Transcribe {
+            return Err("family has no request shape for kind".into());
+        }
+        if !keys.insert(row.key()) {
+            return Err("duplicate provider and model".into());
+        }
+        if row.rate_keys.is_empty() {
+            return Err("engine has no rate keys".into());
+        }
+        if row.path.is_empty()
+            || row.path.starts_with('/')
+            || row.path.contains([':', '?', '#', '\\'])
+            || row.path.contains("//")
+            || row.path.contains("..")
+            || row.path.contains('%')
+        {
+            return Err("engine path must be relative".into());
+        }
+    }
+    Ok(rows)
+}
+
+pub fn compiled_rows() -> Result<Vec<EngineRow>, String> {
+    parse_rows(COMPILED_ROWS)
+}
+
+/// Preserve the catalog base's path prefix instead of URL-joining it away.
+pub fn request_url(wire_api: &str, row: &EngineRow) -> String {
+    let mut url = format!("{}/{}", wire_api.trim_end_matches('/'), row.path);
+    if row.family == Family::Gemini {
+        url.push('/');
+        url.push_str(&format!("{}:generateContent", row.engine.model));
+    }
+    url
+}
+
+/// Seeded API prefixes used until catalog answers supply the bases at runtime.
+pub fn seed_wire_api(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some("https://api.openai.com/v1"),
+        "google" => Some("https://generativelanguage.googleapis.com/v1beta"),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBases>) {
+    let rows: Vec<_> = facts
+        .iter()
+        .filter(|fact| !fact.local)
+        .map(|fact| EngineRow {
+            engine: fact.clone(),
+            family: Family::Openai,
+            path: "fake".into(),
+            rate_keys: vec!["rate.input_audio.per_second".into()],
+            knobs: FamilyKnobs::default(),
+        })
+        .collect();
+    let bases: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.key(),
+                seed_wire_api(&row.engine.provider)
+                    .unwrap_or("http://127.0.0.1")
+                    .into(),
+            )
+        })
+        .collect();
+    (rows, Arc::new(bases))
+}
+
+#[cfg(test)]
+mod tests;
