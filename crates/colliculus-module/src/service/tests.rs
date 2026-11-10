@@ -1,0 +1,298 @@
+use super::*;
+use async_trait::async_trait;
+use colliculus_core::{
+    context::ContextService,
+    jobs::JobService,
+    objects::{ObjectService, UploadAppendHead},
+    routing::RoutingService,
+    usage::UsageService,
+};
+use cortexkit_role_media::{bias::*, jobs::*, objects::*, usage::*};
+use cortexkit_role_routing::describe::RoleDescribe;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use subc_client_rs::{HealthStatus, ModuleHandler};
+
+#[derive(Default)]
+struct Recording {
+    calls: Mutex<Vec<String>>,
+    requests: Mutex<Vec<(String, Value)>>,
+    payload: Mutex<Vec<u8>>,
+    block_job: tokio::sync::Mutex<()>,
+    job_entered: tokio::sync::Notify,
+    fail_at: Mutex<Option<String>>,
+}
+
+impl Recording {
+    fn call(&self, name: &str) -> Result<(), Refusal> {
+        self.calls.lock().unwrap().push(name.into());
+        if self.fail_at.lock().unwrap().as_deref() == Some(name) {
+            return Err(internal_error(name));
+        }
+        Ok(())
+    }
+    fn request<T: serde::Serialize>(&self, name: &str, principal: &str, request: T) -> Refusal {
+        self.call(name).unwrap();
+        self.requests
+            .lock()
+            .unwrap()
+            .push((principal.into(), serde_json::to_value(&request).unwrap()));
+        let mut detail = RefusalDetail::new(RefusalClass::Permanent);
+        detail.members.insert("principal".into(), json!(principal));
+        detail
+            .members
+            .insert("request".into(), serde_json::to_value(request).unwrap());
+        if name == "upload_append_framed" {
+            detail
+                .members
+                .insert("payload".into(), json!(*self.payload.lock().unwrap()));
+        }
+        Refusal::new(name.into(), "recorded request".into(), detail)
+    }
+}
+
+macro_rules! recording_impl {
+    ($trait:ident, $( $method:ident($request:ty) -> $answer:ty = $name:literal ),* $(,)?) => {
+        #[async_trait]
+        impl $trait for Recording {
+            $(async fn $method(&self, principal: &str, request: $request) -> Result<$answer, Refusal> {
+                Err(self.request($name, principal, request))
+            })*
+        }
+    };
+}
+
+#[async_trait]
+impl ObjectService for Recording {
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.call("objects.startup")
+    }
+    async fn upload_begin(
+        &self,
+        p: &str,
+        r: UploadBeginRequest,
+    ) -> Result<UploadBeginAnswer, Refusal> {
+        Err(self.request("upload_begin", p, r))
+    }
+    async fn upload_append(
+        &self,
+        p: &str,
+        r: UploadAppendRequest,
+    ) -> Result<UploadAppendAnswer, Refusal> {
+        Err(self.request("upload_append", p, r))
+    }
+    async fn upload_append_framed(
+        &self,
+        p: &str,
+        r: UploadAppendHead,
+        payload: &[u8],
+    ) -> Result<UploadAppendAnswer, Refusal> {
+        *self.payload.lock().unwrap() = payload.to_vec();
+        Err(self.request("upload_append_framed", p, r))
+    }
+    async fn upload_status(
+        &self,
+        p: &str,
+        r: UploadStatusRequest,
+    ) -> Result<UploadStatusAnswer, Refusal> {
+        Err(self.request("upload_status", p, r))
+    }
+    async fn upload_commit(
+        &self,
+        p: &str,
+        r: UploadCommitRequest,
+    ) -> Result<UploadCommitAnswer, Refusal> {
+        Err(self.request("upload_commit", p, r))
+    }
+    async fn read(&self, p: &str, r: ReadRequest) -> Result<ReadAnswer, Refusal> {
+        Err(self.request("read", p, r))
+    }
+}
+
+#[async_trait]
+impl JobService for Recording {
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.call("jobs.startup")
+    }
+    async fn submit(&self, p: &str, r: SubmitRequest) -> Result<SubmitAnswer, Refusal> {
+        Err(self.request("submit", p, r))
+    }
+    async fn status(&self, p: &str, r: StatusRequest) -> Result<StatusAnswer, Refusal> {
+        self.job_entered.notify_one();
+        let _guard = self.block_job.lock().await;
+        Err(self.request("status", p, r))
+    }
+    async fn result(&self, p: &str, r: ResultRequest) -> Result<JobOutput, Refusal> {
+        Err(self.request("result", p, r))
+    }
+    async fn cancel(&self, p: &str, r: CancelRequest) -> Result<CancelAnswer, Refusal> {
+        Err(self.request("cancel", p, r))
+    }
+}
+
+#[async_trait]
+impl UsageService for Recording {
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.call("usage.startup")
+    }
+    async fn read(&self, p: &str, r: UsageReadRequest) -> Result<UsageReadAnswer, Refusal> {
+        Err(self.request("usage.read", p, r))
+    }
+    async fn ack(&self, p: &str, r: UsageAckRequest) -> Result<UsageAckAnswer, Refusal> {
+        Err(self.request("usage.ack", p, r))
+    }
+}
+
+recording_impl!(ContextService, for_agent(ContextRequest) -> ContextAnswer = "context.for_agent");
+
+#[async_trait]
+impl RoutingService for Recording {
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.call("routing.startup")
+    }
+    async fn settle(&self) -> Result<(), Refusal> {
+        self.call("routing.settle")
+    }
+}
+#[async_trait]
+impl crate::peers::RoutingPeer for Recording {
+    async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
+        self.call("routing.describe")?;
+        Ok(RoleDescribe::new(vec![], false).with_capability("future-group"))
+    }
+}
+
+fn assembly(recording: &Arc<Recording>) -> Handler {
+    Handler::new(Services {
+        objects: recording.clone(),
+        jobs: recording.clone(),
+        usage: recording.clone(),
+        context: recording.clone(),
+        routing: recording.clone(),
+    })
+}
+
+#[test]
+fn manifest_and_describe_share_facts_and_honest_operations() {
+    use subc_protocol::manifest::{Concurrency, ManagementOperationKind, ProviderRole};
+    let manifest = manifest().unwrap();
+    let declaration = &manifest.role_declarations["media-provider/v1"];
+    let describe = serde_json::to_value(crate::describe::describe().unwrap()).unwrap();
+    assert_eq!(declaration, describe.as_object().unwrap());
+    assert_eq!(manifest.operation_payload.len(), 1);
+    assert_eq!(
+        manifest.operation_payload["upload_append"].max_bytes(),
+        2_097_152
+    );
+    let ProviderRole::ManagementSurface {
+        operations,
+        concurrency,
+        ..
+    } = &manifest.provides[0]
+    else {
+        panic!("management surface absent")
+    };
+    assert_eq!(concurrency, &Concurrency::ModuleManaged);
+    let mut mutations = vec![];
+    let mut queries = vec![];
+    for operation in operations {
+        match operation.kind {
+            ManagementOperationKind::Mutate => mutations.push(operation.name.as_str()),
+            ManagementOperationKind::Query => queries.push(operation.name.as_str()),
+        }
+    }
+    assert_eq!(
+        mutations,
+        [
+            "upload_begin",
+            "upload_append",
+            "upload_commit",
+            "submit",
+            "cancel",
+            "usage.ack"
+        ]
+    );
+    assert_eq!(
+        queries,
+        [
+            "upload_status",
+            "read",
+            "status",
+            "result",
+            "context.for_agent",
+            "usage.read",
+            "describe"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recovery_orders_owner_hooks_and_keeps_open_routing_groups() {
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    assert_eq!(handler.health().await.status, HealthStatus::Degraded);
+    handler.recover().await.unwrap();
+    assert_eq!(
+        handler.routing_groups(),
+        Some(["future-group".into()].as_slice())
+    );
+    assert_eq!(
+        *recording.calls.lock().unwrap(),
+        [
+            "routing.describe",
+            "jobs.startup",
+            "usage.startup",
+            "routing.startup",
+            "routing.settle",
+            "objects.startup",
+        ]
+    );
+    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+}
+
+#[tokio::test]
+async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
+    let order = [
+        "routing.describe",
+        "jobs.startup",
+        "usage.startup",
+        "routing.startup",
+        "routing.settle",
+        "objects.startup",
+    ];
+    for (index, hook) in order.iter().enumerate() {
+        let recording = Arc::new(Recording::default());
+        *recording.fail_at.lock().unwrap() = Some((*hook).into());
+        let handler = assembly(&recording);
+        assert!(handler.recover().await.is_err());
+        assert_eq!(*recording.calls.lock().unwrap(), order[..=index]);
+        assert_eq!(handler.health().await.status, HealthStatus::Degraded);
+    }
+}
+
+mod wire;
+
+#[tokio::test]
+async fn health_never_waits_for_a_job_owned_lock() {
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    handler.recover().await.unwrap();
+    let guard = recording.block_job.lock().await;
+    let caller = handler.clone();
+    let request = tokio::spawn(async move {
+        caller
+            .dispatch("direct", "status", json!({"job_id":"invented-job"}), None)
+            .await
+    });
+    recording.job_entered.notified().await;
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), handler.health())
+            .await
+            .unwrap()
+            .status,
+        HealthStatus::Ok
+    );
+    assert!(!request.is_finished());
+    drop(guard);
+    assert_eq!(request.await.unwrap().unwrap_err().code, "status");
+}

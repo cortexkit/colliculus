@@ -1,0 +1,47 @@
+use super::*;
+use cortexkit_role_media::describe::check_describe;
+
+#[test]
+fn production_facts_pass_the_contract_checker() {
+    let describe = describe().unwrap();
+    check_describe(&describe).unwrap();
+    assert_eq!(
+        describe.groups,
+        vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks]
+    );
+    assert_eq!(describe.jobs_survive_restart, Some(true));
+    assert_eq!(describe.engines.len(), 2);
+    let first = &describe.engines[0];
+    let second = &describe.engines[1];
+    assert_eq!(
+        (&*first.provider, &*first.model),
+        ("openai", "gpt-transcribe")
+    );
+    assert_eq!(
+        (&*second.provider, &*second.model),
+        ("google", "gemini-3.8-flash")
+    );
+    assert_eq!(
+        first.formats,
+        ["audio/mp4", "audio/mpeg", "audio/wav", "audio/flac"]
+    );
+    assert_eq!(second.formats, ["audio/wav", "audio/mpeg", "audio/flac"]);
+    assert_eq!(first.max_input_bytes, Some(26_214_400));
+    assert_eq!(second.max_input_bytes, Some(14_680_064));
+    assert_eq!(first.max_duration_ms, Some(1_500_000));
+    assert_eq!(second.max_duration_ms, Some(3_600_000));
+    assert_eq!(first.bias_limit, Some(BiasLimit::new(BiasUnit::Phrase, 50)));
+    assert_eq!(
+        second.bias_limit,
+        Some(BiasLimit::new(BiasUnit::Phrase, 100))
+    );
+    for engine in &describe.engines {
+        assert!(!engine.local);
+        assert_eq!(engine.kind, Kind::Transcribe);
+        assert_eq!(engine.latency_class, LatencyClass::Interactive);
+        assert_eq!(
+            engine.languages.as_ref().unwrap(),
+            &["en", "tr", "de", "fr", "es", "it", "pt", "nl"]
+        );
+    }
+}

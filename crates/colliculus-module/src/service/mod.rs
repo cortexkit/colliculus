@@ -1,11 +1,26 @@
 //! Shared module registration and startup seams.
 
 use crate::config::Config;
-use colliculus_core::{
-    objects::not_implemented,
-    store::{Migration, Store},
-};
-use cortexkit_role_media::errors::Refusal;
+use colliculus_core::store::{Migration, Store};
+use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
+
+mod handler;
+mod lifecycle;
+mod manifest;
+pub use handler::{Handler, Services};
+pub use lifecycle::serve;
+pub use manifest::manifest;
+
+#[cfg(test)]
+mod tests;
+
+fn internal_error(message: &str) -> Refusal {
+    Refusal::new(
+        "service_unavailable".into(),
+        message.into(),
+        RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
+    )
+}
 
 pub fn migrations() -> &'static [Migration] {
     &[]
@@ -37,5 +52,12 @@ pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
 }
 
 pub async fn startup(_config: Config) -> Result<(), Refusal> {
-    Err(not_implemented("service.startup"))
+    if std::env::args().nth(1).as_deref() == Some("--manifest") {
+        println!(
+            "{}",
+            serde_json::to_string(&manifest()?).map_err(|_| internal_error("manifest encoding"))?
+        );
+        return Ok(());
+    }
+    lifecycle::startup().await
 }
