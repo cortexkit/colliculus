@@ -1,0 +1,532 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use subc_protocol::{decode_header, Flags, Frame, FrameType, Priority, HEADER_LEN};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    time::timeout,
+};
+
+const CHILD: &str = "service::tests::wire::supervised_child";
+
+async fn read_frame(stream: &mut TcpStream) -> Frame {
+    let mut header = [0; HEADER_LEN];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    let header = decode_header(&header).unwrap();
+    let mut body = vec![0; header.len as usize];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    Frame::from_wire(header, body)
+}
+
+async fn write_frame(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, body: Value) {
+    write_bytes(
+        stream,
+        ty,
+        channel,
+        corr,
+        false,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+}
+
+async fn write_bytes(
+    stream: &mut TcpStream,
+    ty: FrameType,
+    channel: u16,
+    corr: u64,
+    binary: bool,
+    body: Vec<u8>,
+) {
+    let frame = Frame::build(
+        ty,
+        Flags::new(binary, Priority::Interactive, false),
+        channel,
+        if channel == 0 { 0 } else { 1 },
+        corr,
+        body,
+    )
+    .unwrap();
+    stream.write_all(&frame.header.encode()).await.unwrap();
+    stream.write_all(&frame.body).await.unwrap();
+}
+
+async fn read_auth(stream: &mut TcpStream) -> Value {
+    let len = timeout(Duration::from_secs(5), stream.read_u32_le())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(len < 4096);
+    let mut body = vec![0; len as usize];
+    stream.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+// The local stand-in implements only the documented HMAC handshake, not daemon policy.
+fn proof(key: &[u8], domain: &[u8], client: &[u8], server: &[u8], daemon: &[u8]) -> Vec<u8> {
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (i, byte) in key.iter().enumerate() {
+        inner[i] ^= byte;
+        outer[i] ^= byte;
+    }
+    let mut hash = Sha256::new();
+    hash.update(inner);
+    hash.update(domain);
+    hash.update(client);
+    hash.update(server);
+    hash.update(daemon);
+    let mut result = Sha256::new();
+    result.update(outer);
+    result.update(hash.finalize());
+    result.finalize().to_vec()
+}
+
+struct Daemon {
+    listener: TcpListener,
+    directory: tempfile::TempDir,
+    path: PathBuf,
+    key: Vec<u8>,
+    id: Vec<u8>,
+    nonce: String,
+}
+
+impl Daemon {
+    async fn new() -> Self {
+        std::fs::create_dir_all("target/scratch").unwrap();
+        let directory = tempfile::tempdir_in("target/scratch").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = [
+            uuid::Uuid::new_v4().as_bytes().as_slice(),
+            uuid::Uuid::new_v4().as_bytes().as_slice(),
+        ]
+        .concat();
+        let id = uuid::Uuid::new_v4().as_bytes().to_vec();
+        let path = directory.path().join("connection.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema":1, "wire_version":subc_protocol::PROTOCOL_VERSION,
+                "endpoints":[{"host":"127.0.0.1","port":listener.local_addr().unwrap().port()}],
+                "key":key, "daemon_id":id, "pid":std::process::id(), "daemon_ver":"0.40.0",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        Self {
+            listener,
+            directory,
+            path,
+            key,
+            id,
+            nonce: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    async fn accept(&self) -> (TcpStream, String) {
+        let (mut stream, _) = timeout(Duration::from_secs(5), self.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = read_auth(&mut stream).await;
+        let client: Vec<u8> = serde_json::from_value(hello["client_nonce"].clone()).unwrap();
+        let server = [
+            uuid::Uuid::new_v4().as_bytes().as_slice(),
+            uuid::Uuid::new_v4().as_bytes().as_slice(),
+        ]
+        .concat();
+        let body = serde_json::to_vec(&json!({
+            "daemon_id":self.id, "server_nonce":server, "daemon_ver":"0.40.0",
+            "server_proof":proof(&self.key, b"subc-server-v1", &client, &server, &self.id),
+        }))
+        .unwrap();
+        stream.write_u32_le(body.len() as u32).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        let auth = read_auth(&mut stream).await;
+        let expected = json!(proof(
+            &self.key,
+            b"subc-client-v1",
+            &client,
+            &server,
+            &self.id
+        ));
+        assert!(auth["client_auth"] == expected);
+        (stream, hello["role"].as_str().unwrap().into())
+    }
+
+    fn command(&self, mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("--exact")
+            .arg(CHILD)
+            .arg("--nocapture")
+            .arg("--")
+            .arg(format!("--subc={}", self.path.display()))
+            .env("COLLICULUS_SERVICE_CHILD", mode)
+            .env("COLLICULUS_TEST_CONNECTION", &self.path)
+            .env("SUBC_MODULE_ID", "colliculus-fixture")
+            .env_remove("SUBC_LAUNCH_NONCE_PIPE")
+            .env_remove("SUBC_LAUNCH_NONCE_PIPE_FALLBACK")
+            .env("XDG_DATA_HOME", self.directory.path().join("data"))
+            .env("XDG_RUNTIME_DIR", self.directory.path().join("run"))
+            .env("XDG_CONFIG_HOME", self.directory.path().join("config"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            use std::{
+                io::Write,
+                os::{fd::OwnedFd, unix::fs::MetadataExt},
+            };
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let reader = std::fs::File::from(OwnedFd::from(reader));
+            let inode = reader.metadata().unwrap().ino();
+            writer.write_all(self.nonce.as_bytes()).unwrap();
+            drop(writer);
+            command
+                .env("SUBC_LAUNCH_NONCE_FD", format!("0:{inode}"))
+                .stdin(Stdio::from(reader))
+                .env("SUBC_LAUNCH_NONCE", uuid::Uuid::new_v4().to_string());
+        }
+        #[cfg(not(unix))]
+        {
+            command
+                .env_remove("SUBC_LAUNCH_NONCE_FD")
+                .env("SUBC_LAUNCH_NONCE", &self.nonce);
+        }
+        command
+    }
+
+    async fn spawn(&self, mode: &str) -> Child {
+        self.command(mode).spawn().unwrap()
+    }
+
+    async fn module(&self) -> TcpStream {
+        let (mut stream, role) = self.accept().await;
+        assert_eq!(role, "client");
+        let hello = read_frame(&mut stream).await;
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let body: Value = serde_json::from_slice(&hello.body).unwrap();
+        assert!(body["launch_nonce"] == self.nonce);
+        assert_eq!(body["manifest"]["module_id"], "colliculus-fixture");
+        write_frame(&mut stream, FrameType::HelloAck, 0, hello.header.corr, json!({
+            "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[],
+        })).await;
+        stream
+    }
+}
+
+#[tokio::test]
+async fn supervised_child() {
+    let Ok(mode) = std::env::var("COLLICULUS_SERVICE_CHILD") else {
+        return;
+    };
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    let job_lock = if mode == "locked" {
+        Some(recording.block_job.lock().await)
+    } else {
+        None
+    };
+    let peer_calls = if mode == "nonce" {
+        let options = lifecycle::launch_call_options().unwrap();
+        let path = PathBuf::from(std::env::var_os("COLLICULUS_TEST_CONNECTION").unwrap());
+        use subc_client_rs::{ConsumerOptions, SubcConsumer};
+        let consumer = SubcConsumer::connect(&path, ConsumerOptions::default())
+            .await
+            .unwrap();
+        Some(tokio::spawn(async move {
+            use subc_protocol::{BindIdentity, RouteTarget};
+            for module_id in ["routing", "claustrum"] {
+                consumer
+                    .call(
+                        RouteTarget::ManagementSurface {
+                            module_id: module_id.into(),
+                        },
+                        BindIdentity::new("colliculus", "peers"),
+                        b"{}".to_vec(),
+                        options.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            consumer.close().await;
+        }))
+    } else {
+        None
+    };
+    lifecycle::serve(handler).await.unwrap();
+    drop(job_lock);
+    if let Some(task) = peer_calls {
+        task.await.unwrap();
+    }
+}
+
+async fn bind(stream: &mut TcpStream) {
+    write_frame(
+        stream,
+        FrameType::Request,
+        0,
+        10,
+        json!({
+        "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"management_surface","module_id":"colliculus-fixture"},
+            "identity":{"harness":"invented-harness", "session":"invented-session"},
+            "principal":{"kind":"reserved", "module_id":"callosum"},
+        }),
+    )
+    .await;
+    let reply = read_frame(stream).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+}
+
+async fn health(stream: &mut TcpStream) -> Value {
+    write_frame(
+        stream,
+        FrameType::Request,
+        0,
+        20,
+        json!({"op":"health.check"}),
+    )
+    .await;
+    let reply = read_frame(stream).await;
+    assert_eq!(reply.header.corr, 20);
+    assert_eq!(reply.header.ty, FrameType::Response);
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+async fn exit_success(child: &mut Child) {
+    assert!(timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("module must exit promptly")
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+async fn daemon_eof_ends_the_supervised_process() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    let _ = health(&mut stream).await;
+    drop(stream);
+    exit_success(&mut child).await;
+}
+
+#[tokio::test]
+async fn health_control_stays_responsive_with_a_blocked_job() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("locked").await;
+    let mut stream = daemon.module().await;
+    bind(&mut stream).await;
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        7,
+        50,
+        json!({
+            "method":"status", "params":{"job_id":"invented-job"},
+        }),
+    )
+    .await;
+    let report = health(&mut stream).await;
+    assert_eq!(report["status"], "ok");
+    drop(stream);
+    exit_success(&mut child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_signals_keep_the_signal_exit_status() {
+    use std::os::unix::process::ExitStatusExt;
+    for (name, number) in [
+        ("TERM", signal_hook::consts::SIGTERM),
+        ("INT", signal_hook::consts::SIGINT),
+    ] {
+        let daemon = Daemon::new().await;
+        let mut child = daemon.spawn("plain").await;
+        let mut stream = daemon.module().await;
+        let _ = health(&mut stream).await;
+        assert!(Command::new("kill")
+            .args([format!("-{name}"), child.id().unwrap().to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success());
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(number));
+    }
+}
+
+#[tokio::test]
+async fn launch_pipe_identity_is_shared_by_hello_routing_and_vault_calls() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("nonce").await;
+    let (mut consumer, role) = daemon.accept().await;
+    assert_eq!(role, "client");
+    let mut module = daemon.module().await;
+    for (index, module_id) in ["routing", "claustrum"].iter().enumerate() {
+        let open = read_frame(&mut consumer).await;
+        let body: Value = serde_json::from_slice(&open.body).unwrap();
+        assert_eq!(body["op"], "route.open");
+        assert_eq!(body["target"]["module_id"], *module_id);
+        assert_eq!(body["consumer_identity"]["module_id"], "colliculus-fixture");
+        assert!(body["consumer_identity"]["launch_nonce"] == daemon.nonce);
+        let channel = 30 + index as u16;
+        write_frame(
+            &mut consumer,
+            FrameType::Response,
+            0,
+            open.header.corr,
+            json!({
+                "op":"route.open", "route_channel":channel, "route_epoch":1,
+            }),
+        )
+        .await;
+        let request = read_frame(&mut consumer).await;
+        assert_eq!(request.header.channel, channel);
+        write_frame(
+            &mut consumer,
+            FrameType::Response,
+            channel,
+            request.header.corr,
+            json!({}),
+        )
+        .await;
+    }
+    let _ = health(&mut module).await;
+    drop(module);
+    exit_success(&mut child).await;
+}
+
+#[tokio::test]
+async fn every_management_operation_reaches_its_owner_with_the_attested_principal() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    bind(&mut stream).await;
+    let requests = [
+        (
+            "upload_begin",
+            json!({"mime":"audio/wav", "bytes":4, "sha256":"a".repeat(64)}),
+        ),
+        (
+            "upload_append",
+            json!({"upload_id":"invented-upload", "offset":0, "data":"AP+Aew=="}),
+        ),
+        ("upload_commit", json!({"upload_id":"invented-upload"})),
+        ("upload_status", json!({"upload_id":"invented-upload"})),
+        (
+            "read",
+            json!({"object_id":"invented-object", "offset":0, "length":4}),
+        ),
+        (
+            "submit",
+            json!({"client_job_id":"invented-client-job", "kind":"transcribe", "model":"gpt-transcribe", "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,"sha256":"a".repeat(64),"object_id":"invented-object"}}}),
+        ),
+        ("status", json!({"job_id":"invented-job"})),
+        ("result", json!({"job_id":"invented-job"})),
+        ("cancel", json!({"job_id":"invented-job"})),
+        (
+            "context.for_agent",
+            json!({"agent_id":"invented-agent", "purpose":"bias"}),
+        ),
+        ("usage.read", json!({"limit":10})),
+        ("usage.ack", json!({"through_seq":3})),
+    ];
+    for (index, (method, params)) in requests.into_iter().enumerate() {
+        write_frame(
+            &mut stream,
+            FrameType::Request,
+            7,
+            100 + index as u64,
+            json!({"method":method, "params":params, "principal":"forged-body-principal"}),
+        )
+        .await;
+        let response = read_frame(&mut stream).await;
+        assert_eq!(response.header.ty, FrameType::Error);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], method);
+        assert_eq!(body["detail"]["principal"], "reserved:callosum");
+        assert_eq!(body["detail"]["request"], params);
+    }
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        7,
+        200,
+        json!({"method":"describe", "params":{}}),
+    )
+    .await;
+    let response = read_frame(&mut stream).await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let describe: cortexkit_role_media::describe::Describe =
+        serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(describe, crate::describe::describe().unwrap());
+    drop(stream);
+    exit_success(&mut child).await;
+}
+
+#[tokio::test]
+async fn framed_upload_uses_the_sdk_payload_and_refuses_mixed_forms() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    bind(&mut stream).await;
+    let params = json!({"upload_id":"invented-upload", "offset":17});
+    let bytes = [0, 0xff, 0x80, b'{'];
+    let body = subc_protocol::framed_body::encode(
+        &json!({"method":"upload_append", "params":params}),
+        &bytes,
+    )
+    .unwrap();
+    write_bytes(&mut stream, FrameType::Request, 7, 300, true, body).await;
+    let response = read_frame(&mut stream).await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let response: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response["code"], "upload_append_framed");
+    assert_eq!(response["detail"]["principal"], "reserved:callosum");
+    assert_eq!(response["detail"]["request"], params);
+    assert_eq!(response["detail"]["payload"], json!(bytes));
+    for (method, params, field) in [
+        (
+            "upload_append",
+            json!({"upload_id":"invented-upload", "offset":17, "data":"AA=="}),
+            "data",
+        ),
+        ("submit", json!({}), "method"),
+    ] {
+        let body =
+            subc_protocol::framed_body::encode(&json!({"method":method, "params":params}), &bytes)
+                .unwrap();
+        write_bytes(&mut stream, FrameType::Request, 7, 301, true, body).await;
+        let response = read_frame(&mut stream).await;
+        let response: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response["code"], "invalid_params");
+        assert_eq!(response["detail"]["field"], field);
+    }
+    write_bytes(&mut stream, FrameType::Request, 7, 302, true, vec![0xff]).await;
+    let response = read_frame(&mut stream).await;
+    let response: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response["code"], "invalid_params");
+    assert_eq!(response["detail"]["field"], "payload");
+    drop(stream);
+    exit_success(&mut child).await;
+}
