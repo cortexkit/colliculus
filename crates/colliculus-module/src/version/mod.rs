@@ -1,6 +1,6 @@
 //! Build identity printed verbatim by the command-line version entry point.
 
-pub const MARKER: &str = "colliculus-development";
+pub const MARKER: &str = "colliculus-media-jobs-20261111";
 pub const CONTROL: &str = "colliculus-provenance-control";
 pub const BUILD_GIT_SHA: &str = env!("build_git_sha");
 

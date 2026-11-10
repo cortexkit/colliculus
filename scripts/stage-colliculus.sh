@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Build a placement candidate without changing the installed module.
+set -euo pipefail
+
+refuse() { printf 'REFUSED: %s\n' "$*" >&2; exit 1; }
+usage() {
+  printf '%s\n' \
+    'Usage: scripts/stage-colliculus.sh [--dry-run] [--staging-dir DIR]' \
+    'Signs ad hoc with hardened runtime; never installs the candidate or pushes Git commits.' \
+    '--dry-run skips deployment signing and uses a separate dry-run subdirectory.'
+}
+
+dry_run=0
+staging_dir=${COLLICULUS_STAGING_DIR:-}
+while (($#)); do
+  case "$1" in
+    --dry-run) dry_run=1; shift ;;
+    --staging-dir)
+      (($# >= 2)) && [[ -n "$2" ]] || refuse '--staging-dir needs a directory'
+      staging_dir=$2; shift 2 ;;
+    --help|-h) usage; exit 0 ;;
+    *) refuse "unknown argument: $1" ;;
+  esac
+done
+
+root=$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)
+cd "$root"
+[[ $(uname -s) == Darwin ]] || refuse 'macOS is required for Mach-O staging'
+[[ -z $(git status --porcelain --untracked-files=normal) ]] || refuse 'commit or remove source changes before staging'
+revision=$(git rev-parse HEAD)
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || refuse 'HEAD must name a full Git revision'
+
+staging_dir=${staging_dir:-$root/target/staging/colliculus}
+mkdir -p "$staging_dir"
+staging_dir=$(cd "$staging_dir" && pwd -P)
+case "$staging_dir/" in
+  "$root/target/"*) ;;
+  "$root/"*) refuse 'staging inside the checkout must be under target/' ;;
+esac
+if (( dry_run )); then
+  staging_dir=$staging_dir/dry-run
+  mkdir -p "$staging_dir"
+fi
+
+# Use an empty target directory so staging rebuilds instead of reusing a cached executable.
+mkdir -p "$root/target"
+build_dir=$(mktemp -d "$root/target/stage-colliculus.XXXXXX")
+cleanup() { rm -rf "$build_dir"; }
+trap cleanup EXIT
+printf 'Rebuilding %s in fresh target directory %s\n' "$revision" "$build_dir"
+CARGO_TARGET_DIR="$build_dir" CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
+  cargo build --release --locked --package colliculus-module --bin ck-colliculus
+candidate=$build_dir/release/ck-colliculus
+
+[[ -z $(git status --porcelain --untracked-files=normal) && $(git rev-parse HEAD) == "$revision" ]] || refuse 'source changed during the build'
+version=$("$candidate" --version)
+read -r program package_version build_git_sha marker control extra <<< "$version"
+[[ $program == ck-colliculus && -n $package_version && $build_git_sha == "$revision" && -n $marker && -n $control && -z $extra ]] || refuse 'version output must contain the clean HEAD, marker and control'
+
+# Keep each candidate separate so a failed build cannot replace a previously verified stage.
+artifact_dir=$staging_dir/$(date -u +%Y%m%dT%H%M%SZ)-$revision-$$
+mkdir "$artifact_dir"
+staged=$artifact_dir/ck-colliculus
+cp "$candidate" "$staged"
+chmod 755 "$staged"
+if (( ! dry_run )); then
+  # Ad-hoc identity changes every build. Before adding macOS privacy grants (such as
+  # a local microphone) or keychain storage, switch to an Apple Development identity.
+  # Sign the final filename because codesign embeds the signed executable's name.
+  # Remove the linker's automatic signature before adding the deployment signature.
+  if codesign -d "$staged" >/dev/null 2>&1; then
+    codesign --remove-signature "$staged"
+  fi
+  codesign -s - -o runtime --identifier ck-colliculus "$staged"
+  codesign --verify --strict "$staged"
+  signature=$(codesign -dvv "$staged" 2>&1)
+  printf '%s\n' "$signature" | grep -Fx 'Identifier=ck-colliculus' >/dev/null || refuse 'incorrect signing identifier'
+  printf '%s\n' "$signature" | grep -Eq '^CodeDirectory .*flags=[^(]*\(([^,)]*,)*runtime([,)])' || refuse 'signature is missing hardened runtime'
+fi
+
+nm -a "$staged" > "$build_dir/symbols"
+if awk '$2 == "-" && $3 != "OPT" { found = 1 } END { exit !found }' "$build_dir/symbols"; then
+  refuse 'staged binary still contains a debug map'
+fi
+strings -a "$staged" > "$build_dir/strings"
+grep -F -- "$marker" "$build_dir/strings" >/dev/null || refuse 'marker literal is absent from staged binary'
+grep -F -- "$control" "$build_dir/strings" >/dev/null || refuse 'control literal is absent from staged binary'
+staged_version=$("$staged" --version)
+[[ $staged_version == "$version" ]] || refuse 'staged version changed'
+[[ -z $(git status --porcelain --untracked-files=normal) && $(git rev-parse HEAD) == "$revision" ]] || refuse 'source changed during staging'
+
+(
+  cd "$artifact_dir"
+  shasum -a 256 ck-colliculus > ck-colliculus.sha256
+  shasum -c ck-colliculus.sha256
+)
+read -r sha256 _ < "$staged.sha256"
+printf 'stage=%s\nrevision=%s\n' "$staged" "$revision" > "$artifact_dir/colliculus.current"
+# Publish the declaration only after all checks and the post-sign checksum succeed.
+cp "$artifact_dir/colliculus.current" "$staging_dir/.colliculus.current.$$"
+mv "$staging_dir/.colliculus.current.$$" "$staging_dir/colliculus.current"
+printf 'staged_path=%s\nsha256=%s\nbuild_git_sha=%s\nmarker=%s\ncontrol=%s\n' \
+  "$staged" "$sha256" "$build_git_sha" "$marker" "$control"
+if (( dry_run )); then
+  printf 'signing=skipped (dry-run; not a placement candidate)\n'
+else
+  printf 'signing=adhoc,hardened-runtime\n'
+fi
+printf 'Publish revision %s to origin before asking SUBC to place this candidate.\n' "$revision"
