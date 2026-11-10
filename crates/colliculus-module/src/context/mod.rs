@@ -1,8 +1,55 @@
 //! Consumer-facing context seam; input peer clients are supplied by module startup.
 
 pub use colliculus_core::context::{ContextService, StubContext};
-use colliculus_core::store::Migration;
+use colliculus_core::{
+    clock::Clock,
+    context::{ContextConfig, PackContextService},
+    store::Migration,
+};
+use std::sync::Arc;
+use subc_client_rs::consumer::{CallOptions, SubcConsumer};
+
+mod clients;
+mod inputs;
+pub use clients::SubcContextInputs;
+pub use inputs::DirectoryInputs;
+
+/// Build live context clients on the module's existing consumer. The caller passes
+/// `service::lifecycle::launch_call_options()` unchanged so peer calls retain the
+/// supervised module's reserved identity. The consumer remains owned by startup.
+pub fn service(
+    consumer: Arc<SubcConsumer>,
+    options: CallOptions,
+    clock: Arc<dyn Clock>,
+    config: &crate::config::Config,
+) -> PackContextService {
+    with_inputs(
+        Arc::new(SubcContextInputs::new(consumer, options)),
+        clock,
+        config,
+    )
+}
+
+/// Inject the same raw peer boundary used by the live clients and test harness.
+pub fn with_inputs(
+    inputs: Arc<dyn crate::peers::ContextInputs>,
+    clock: Arc<dyn Clock>,
+    config: &crate::config::Config,
+) -> PackContextService {
+    PackContextService::new(
+        Arc::new(DirectoryInputs::new(inputs)),
+        clock,
+        ContextConfig {
+            context_readers: config.context_readers.clone(),
+            privacy: config.privacy.clone(),
+            pack_max_bytes: config.pack_max_bytes,
+        },
+    )
+}
 
 pub fn migrations() -> &'static [Migration] {
     &[]
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
