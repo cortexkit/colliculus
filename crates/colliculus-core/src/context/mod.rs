@@ -1,5 +1,20 @@
 //! Context pack admission, ranking and stable versioning.
 
+mod builder;
+mod inputs;
+mod service;
+mod version;
+
+pub use builder::{ContextBuilder, ContextConfig};
+pub use inputs::{
+    ContextInputError, ContextInputs, HeadSession, MagicContext, OwnedRepository, RegisteredAgent,
+    RegisteredNames, RegisteredProject, Summary,
+};
+pub use service::PackContextService;
+
+#[cfg(test)]
+mod tests;
+
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{
