@@ -385,3 +385,46 @@ async fn text_parts_concatenate_and_response_id_is_retained() {
         "Synthetic transcript"
     );
 }
+
+#[tokio::test]
+async fn a_reply_without_text_keeps_the_reason_and_the_billed_input() {
+    let usage = json!({"promptTokenCount":148,"promptTokensDetails":[
+        {"modality":"AUDIO","tokenCount":129},{"modality":"TEXT","tokenCount":19}]});
+    let cases = [
+        // A normal stop with no parts produced nothing: an empty result.
+        (
+            json!({"candidates":[{"content":{"role":"model"},"finishReason":"STOP"}],"usageMetadata":usage}),
+            ClassifiedOutcome::EmptyResult,
+            None,
+        ),
+        // An abnormal finish is the vendor declining to answer.
+        (
+            json!({"candidates":[{"finishReason":"RECITATION"}],"usageMetadata":usage}),
+            ClassifiedOutcome::Refused,
+            Some("RECITATION"),
+        ),
+        // A blocked prompt has no candidates at all.
+        (
+            json!({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":usage}),
+            ClassifiedOutcome::Refused,
+            Some("PROHIBITED_CONTENT"),
+        ),
+        // With no stated reason, the reply is classified as malformed.
+        (
+            json!({"usageMetadata":usage}),
+            ClassifiedOutcome::MalformedReply,
+            None,
+        ),
+    ];
+    for (reply, outcome, code) in cases {
+        let report = answer(reply, 200).await;
+        assert_failure(&report, outcome, code, None);
+        assert_eq!(
+            serde_json::to_value(report.measurements.unwrap()).unwrap(),
+            json!([
+                billed("input_audio", "token", "129"),
+                billed("input", "token", "19")
+            ])
+        );
+    }
+}

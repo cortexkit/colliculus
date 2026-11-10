@@ -166,12 +166,39 @@ impl Engine for Gemini {
         let id = reply
             .request_id
             .or_else(|| reply.body["responseId"].as_str().map(str::to_owned));
-        Ok(common::success_report(
-            text,
-            measurements,
-            id,
-            request.decoded_duration_ms,
-        ))
+        let mut report =
+            common::success_report(text, measurements, id, request.decoded_duration_ms);
+        // A 200 reply can still carry no transcript: Gemini blocks the prompt
+        // (promptFeedback.blockReason) or ends the candidate for a reason other
+        // than a normal stop (finishReason, for example SAFETY or RECITATION).
+        // Keep that reason as the provider code so a failed job says
+        // why, and classify it: a block or abnormal finish is a refusal, while
+        // a normal stop with no text is an empty result rather than a broken
+        // reply. Usage measurements stay, because the input was still billed.
+        if let Err(crate::engine::EngineFailure::Classified {
+            outcome,
+            provider_code,
+            ..
+        }) = &mut report.outcome
+        {
+            let blocked = common::provider_code(reply.body.pointer("/promptFeedback/blockReason"));
+            let finish = common::provider_code(reply.body.pointer("/candidates/0/finishReason"));
+            if let Some(code) = blocked {
+                *outcome = common::Outcome::Refused;
+                *provider_code = Some(code);
+            } else if let Some(code) = finish {
+                if !matches!(code.as_str(), "STOP" | "MAX_TOKENS") {
+                    *outcome = common::Outcome::Refused;
+                } else if *outcome == common::Outcome::MalformedReply {
+                    *outcome = common::Outcome::EmptyResult;
+                }
+                // A normal stop says nothing about why the text is missing.
+                if code != "STOP" {
+                    *provider_code = Some(code);
+                }
+            }
+        }
+        Ok(report)
     }
 }
 
