@@ -37,6 +37,10 @@ mod tests;
 
 pub use inputs::HarnessInputs;
 
+pub fn empty_services(fixtures: &Fixtures) -> Services {
+    empty::services(fixtures)
+}
+
 #[derive(Clone)]
 pub struct PeerClock(Arc<RwLock<RoutingPeerFake>>);
 

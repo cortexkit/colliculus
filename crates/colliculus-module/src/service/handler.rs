@@ -103,23 +103,27 @@ impl Handler {
         loop {
             let routing = services.routing.next_timer_ms().await?;
             let jobs = services.jobs.next_timer_ms().await?;
-            // Routing wins equal deadlines so an expired admission cannot start new work.
-            let timer = match (routing, jobs) {
-                (Some(r), Some(j)) if r <= j => Some((r, true)),
-                (_, Some(j)) => Some((j, false)),
-                (Some(r), None) => Some((r, true)),
-                (None, None) => None,
-            };
-            let Some((due, is_routing)) = timer.filter(|(due, _)| *due <= target) else {
+            let objects = services.objects.next_timer_ms().await?;
+            // Equal deadlines run routing, then jobs, then objects: expire admissions before
+            // starting work, and let jobs protect their inputs before object retention runs.
+            let timer = [
+                routing.map(|t| (t, 0)),
+                jobs.map(|t| (t, 1)),
+                objects.map(|t| (t, 2)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some((due, owner)) = timer.filter(|(due, _)| *due <= target) else {
                 break;
             };
             let now = services.clock.now_ms();
             advance_by(due.saturating_sub(now));
             let now = services.clock.now_ms();
-            if is_routing {
-                services.routing.fire_timer(now).await?;
-            } else {
-                services.jobs.fire_timer(now).await?;
+            match owner {
+                0 => services.routing.fire_timer(now).await?,
+                1 => services.jobs.fire_timer(now).await?,
+                _ => services.objects.fire_timer(now).await?,
             }
             self.settle().await?;
         }
