@@ -375,6 +375,7 @@ async fn engine_controls_vault_and_context_input_fakes_are_wired() {
         let engine = subject.fixtures.engine.clone();
         async move {
             engine.run(EngineRequest {
+                url: String::new(),
                 request: serde_json::from_value(json!({"client_job_id":"fixture-job", "kind":"synthesize", "model":"fixture-model",
                     "input":{"text":"fixture", "voice":"fixture", "format":"audio/wav"}})).unwrap(),
                 media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0,

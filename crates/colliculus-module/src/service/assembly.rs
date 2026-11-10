@@ -16,6 +16,7 @@ use colliculus_core::{
     usage::Usage,
 };
 use colliculus_engines::engine::Engine as EngineAdapter;
+use colliculus_engines::rows::{EngineBases, EngineKey, EngineRow};
 use cortexkit_role_media::{
     describe::Engine,
     errors::{Failure, Refusal},
@@ -38,7 +39,9 @@ pub struct AssemblyInputs {
     pub routing: Arc<dyn RoutingPeer>,
     pub vault: Arc<dyn VaultService>,
     pub context: Arc<dyn ContextService>,
-    pub engines: BTreeMap<String, Arc<dyn EngineAdapter>>,
+    pub engines: BTreeMap<EngineKey, Arc<dyn EngineAdapter>>,
+    pub rows: Vec<EngineRow>,
+    pub bases: Arc<dyn EngineBases>,
     pub facts: Vec<Engine>,
     pub config: Config,
 }
@@ -51,6 +54,8 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
         vault,
         context,
         engines,
+        rows,
+        bases,
         facts,
         config,
     } = inputs;
@@ -71,6 +76,8 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
             vault,
         },
         engines,
+        rows,
+        bases,
         config.clone(),
     ));
     let jobs = Arc::new(ManagedJobs {

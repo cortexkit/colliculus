@@ -114,6 +114,7 @@ impl Fixture {
                 .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, 2))
             })
             .collect();
+        let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock: clock.clone(),
@@ -128,12 +129,14 @@ impl Fixture {
                 .iter()
                 .map(|fact| {
                     (
-                        fact.model.clone(),
+                        (fact.provider.clone(), fact.model.clone()),
                         engine.clone() as Arc<dyn colliculus_engines::engine::Engine>,
                     )
                 })
                 .collect(),
             facts: facts.clone(),
+            rows,
+            bases,
             config,
         })
         .unwrap();

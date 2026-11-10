@@ -4,7 +4,7 @@ use colliculus_core::{
     clock::{Clock, SystemClock},
     store::Store,
 };
-use colliculus_engines::{engine::Engine, gemini::Gemini, openai::OpenAi};
+use colliculus_engines::rows::{compiled_rows, seed_wire_api};
 use cortexkit_role_media::errors::Refusal;
 use std::{
     collections::BTreeMap,
@@ -92,6 +92,7 @@ pub(super) fn secure_store_path(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
+    let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
     let consumer = Arc::new(
         SubcConsumer::connect(&connection_path()?, ConsumerOptions::default())
@@ -110,24 +111,19 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
     let timeout = Duration::from_secs(config.vendor_timeout_s);
-    let openai: Arc<dyn Engine> =
-        Arc::new(OpenAi::new("https://api.openai.com").with_timeout(timeout));
-    let gemini: Arc<dyn Engine> =
-        Arc::new(Gemini::new("https://generativelanguage.googleapis.com").with_timeout(timeout));
-    let facts = crate::describe::engines();
-    let engines: BTreeMap<_, _> = facts
+    let facts = rows.iter().map(|row| row.engine.clone()).collect();
+    let engines: BTreeMap<_, _> = rows
         .iter()
-        .map(|fact| {
-            (
-                fact.model.clone(),
-                if fact.provider == "openai" {
-                    openai.clone()
-                } else {
-                    gemini.clone()
-                },
-            )
-        })
+        .map(|row| (row.key(), row.adapter(timeout)))
         .collect();
+    let bases: BTreeMap<_, String> = rows
+        .iter()
+        .map(|row| {
+            seed_wire_api(&row.engine.provider)
+                .map(|base| (row.key(), base.into()))
+                .ok_or_else(|| internal_error("compiled engine base unavailable"))
+        })
+        .collect::<Result<_, _>>()?;
     let context = Arc::new(crate::context::service(
         consumer.clone(),
         options.clone(),
@@ -142,6 +138,8 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         vault,
         context,
         engines,
+        rows,
+        bases: Arc::new(bases),
         facts,
         config,
     })?);

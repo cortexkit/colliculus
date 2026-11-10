@@ -35,6 +35,14 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
     migrate(&mut store).unwrap();
     let peer = RecordingRoutingPeer::new();
     let vault = Arc::new(RecordingVault::new());
+    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[Engine::new(
+        Kind::Image,
+        "fixture".into(),
+        "image".into(),
+        false,
+        vec!["image/png".into()],
+        LatencyClass::Batch,
+    )]);
     let services = assemble(AssemblyInputs {
         store: Arc::new(Mutex::new(store)),
         clock: Arc::new(PeerClock(peer.clone())),
@@ -42,10 +50,12 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
         vault: Arc::new(ScopedVault::new(vault.clone())),
         context: Arc::new(StubContext),
         engines: [(
-            "image".into(),
+            ("fixture".into(), "image".into()),
             Arc::new(ScriptedEngine::new()) as Arc<dyn colliculus_engines::engine::Engine>,
         )]
         .into(),
+        rows,
+        bases,
         facts: vec![Engine::new(
             Kind::Image,
             "fixture".into(),

@@ -1,4 +1,4 @@
-//! Gemini transcription adapter. The base URL is an origin, without `/v1beta`.
+//! Gemini generateContent transcription protocol.
 
 use crate::{
     engine::{Engine, EngineReport, EngineRequest},
@@ -20,18 +20,23 @@ pub fn migrations() -> &'static [Migration] {
 }
 
 pub struct Gemini {
-    pub base_url: String,
+    thinking_level: Option<String>,
     client: Client,
     timeout: Duration,
 }
 
 impl Gemini {
-    pub fn new(base_url: impl Into<String>) -> Self {
+    pub fn new() -> Self {
         Self {
-            base_url: base_url.into(),
+            thinking_level: Some("low".into()),
             client: common::client(),
             timeout: Duration::from_secs(300),
         }
+    }
+
+    pub fn with_thinking_level(mut self, level: Option<String>) -> Self {
+        self.thinking_level = level;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -39,7 +44,7 @@ impl Gemini {
         self
     }
 
-    fn body(request: &EngineRequest) -> Result<Value, Refusal> {
+    fn body(&self, request: &EngineRequest) -> Result<Value, Refusal> {
         let input = common::input(request)?;
         let mut instruction =
             "Transcribe the audio. Return only the transcript, without commentary.".to_owned();
@@ -55,13 +60,22 @@ impl Gemini {
         // model page says `minimal` "is not supported and returns an error".
         // Field names follow
         // the generateContent REST reference (inlineData, mimeType).
-        Ok(json!({
+        let mut body = json!({
             "contents": [{"role":"user", "parts": [
                 {"text":instruction},
                 {"inlineData":{"mimeType":input.audio.mime,"data":STANDARD.encode(&request.media)}}
             ]}],
-            "generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}
-        }))
+        });
+        if let Some(level) = &self.thinking_level {
+            body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+        }
+        Ok(body)
+    }
+}
+
+impl Default for Gemini {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -72,19 +86,14 @@ impl Engine for Gemini {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
-        let body = Self::body(&request)?;
-        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| common::invalid_input())?;
-        url.path_segments_mut()
-            .map_err(|_| common::invalid_input())?
-            .pop_if_empty()
-            .extend([
-                "v1beta",
-                "models",
-                &format!("{}:generateContent", request.request.model),
-            ]);
-        let mut builder = self.client.post(url).timeout(self.timeout).json(&body);
+        let body = self.body(&request)?;
+        let mut builder = self
+            .client
+            .post(&request.url)
+            .timeout(self.timeout)
+            .json(&body);
         if let Some(credential) = &request.credential {
-            builder = builder.header("x-goog-api-key", common::auth_header(credential, false)?);
+            builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
         let reply = match common::receive(builder, request.decoded_duration_ms).await {
             Ok(reply) => reply,
@@ -103,8 +112,14 @@ impl Engine for Gemini {
                 Some(reason) => common::provider_code(Some(reason)),
                 None => common::provider_code(reply.body.pointer("/error/status")),
             };
-            let outcome = match reply.status.as_u16() {
-                400 if code.as_deref() == Some("API_KEY_INVALID") => {
+            let status = reply.status.as_u16();
+            let outcome = match status {
+                _ if request.invalid_key_matches(
+                    status,
+                    &reply.body,
+                    status == 400 && code.as_deref() == Some("API_KEY_INVALID"),
+                ) =>
+                {
                     common::Outcome::CredentialInvalid
                 }
                 429 => common::Outcome::RateLimited,

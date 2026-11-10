@@ -16,8 +16,10 @@ use colliculus_core::{
     usage::UsageService,
 };
 use colliculus_engines::engine::{
-    ClassifiedOutcome, Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
+    legacy_descriptor, ClassifiedOutcome, Engine, EngineCredential, EngineFailure, EngineReport,
+    EngineRequest, InvalidKeyRule,
 };
+use colliculus_engines::rows::{request_url, EngineBases, EngineKey, EngineRow};
 use cortexkit_role_media::{
     bias::{privacy_for, trim_bias, BiasApplied},
     errors::{Failure, Refusal, RefusalClass},
@@ -49,6 +51,189 @@ pub struct RunnerServices {
     pub vault: Arc<dyn VaultService>,
 }
 
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use colliculus_core::{clock::SystemClock, objects::StubObjects};
+    use colliculus_engines::rows::compiled_rows;
+    use cortexkit_role_media::jobs::SubmitRequest;
+    use cortexkit_role_routing::account::AccountForAnswer;
+    use serde_json::json;
+
+    struct Admission;
+    #[async_trait]
+    impl RoutingService for Admission {
+        async fn live_admission(&self, job: &str) -> Result<AccountForAnswer, Refusal> {
+            Ok(serde_json::from_value(json!({
+                "admission":{"id":job,"state":"active"},
+                "account":{"provider":"fixture","account_id":"account-fixture","credential_id":"fixture-credential","method":"api_key"},
+                "pin":{"id":"pin-fixture","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":9999999999999_u64,"lease_valid_until_ms":9999999999999_u64,"mode":"admit"},
+                "reason":{"code":"headroom","decision_id":"decision-fixture","policy_version":"1","quota_age_band":"fresh"}
+            })).unwrap())
+        }
+    }
+
+    struct Usage;
+    #[async_trait]
+    impl UsageService for Usage {
+        async fn attempt_started(&self, _: &str, _: &str, _: u32, _: u64) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+
+    struct Vault;
+    #[async_trait]
+    impl VaultService for Vault {
+        async fn get_scoped(
+            &self,
+            _: &str,
+        ) -> Result<cortexkit_claustrum_client::ResolvedCredential, Refusal> {
+            Ok(cortexkit_claustrum_client::ResolvedCredential::new(
+                (65..81).collect(),
+                "1".into(),
+                None,
+            ))
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
+    struct Probe(Mutex<Vec<String>>);
+    #[cfg(feature = "test-fakes")]
+    #[async_trait]
+    impl Engine for Probe {
+        async fn decoded_duration_ms(&self, _: &EngineRequest) -> Result<u64, Refusal> {
+            Ok(1)
+        }
+        async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+            self.0.lock().unwrap().push(request.url);
+            Err(colliculus_core::objects::not_implemented("probe finished"))
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "test-fakes")]
+    async fn same_model_under_two_providers_dispatches_to_its_adapter_and_url() {
+        let probes = [
+            Arc::new(Probe(Mutex::default())),
+            Arc::new(Probe(Mutex::default())),
+        ];
+        let rows: Vec<_> = ["provider-a", "provider-b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, provider)| {
+                let mut row = compiled_rows().unwrap().remove(0);
+                row.engine.provider = provider.into();
+                row.engine.model = "shared-model".into();
+                row.path = format!("endpoint-{index}");
+                row
+            })
+            .collect();
+        let adapters = rows
+            .iter()
+            .zip(&probes)
+            .map(|(row, probe)| (row.key(), probe.clone() as Arc<dyn Engine>))
+            .collect();
+        let bases: BTreeMap<_, String> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.key(), format!("http://127.0.0.1/prefix-{index}")))
+            .collect();
+        let runner = AttemptRunner::new(
+            RunnerServices {
+                clock: Arc::new(SystemClock),
+                objects: Arc::new(StubObjects),
+                routing: Arc::new(Admission),
+                usage: Arc::new(Usage),
+                vault: Arc::new(Vault),
+            },
+            adapters,
+            rows.clone(),
+            Arc::new(bases),
+            Config::default(),
+        );
+        for row in rows {
+            let job = RunJob {
+                job_id: row.engine.provider.clone(), principal: "fixture".into(),
+                request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
+                engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+            };
+            runner.pending.lock().unwrap().insert(
+                job.job_id.clone(),
+                Pending {
+                    job: job.clone(),
+                    record: None,
+                    outcome: None,
+                    error: None,
+                    record_version: None,
+                    deadline: None,
+                    timer: Arc::new(Notify::new()),
+                    observation_stop: Arc::new(Notify::new()),
+                    observations_interrupted: Arc::new(AtomicBool::new(false)),
+                    speed: None,
+                    report_attempted: false,
+                },
+            );
+            assert!(runner.send(&job).await.is_err());
+        }
+        assert_eq!(
+            *probes[0].0.lock().unwrap(),
+            ["http://127.0.0.1/prefix-0/endpoint-0"]
+        );
+        assert_eq!(
+            *probes[1].0.lock().unwrap(),
+            ["http://127.0.0.1/prefix-1/endpoint-1"]
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "test-fakes"))]
+    async fn production_unknown_provider_never_sends_with_invented_auth() {
+        let server = wiremock::MockServer::start().await;
+        let mut row = compiled_rows().unwrap().remove(0);
+        row.engine.provider = "future-provider".into();
+        let key = row.key();
+        let adapters = [(key.clone(), row.adapter(Duration::from_secs(1)))].into();
+        let bases: BTreeMap<_, String> = [(key, server.uri())].into();
+        let runner = AttemptRunner::new(
+            RunnerServices {
+                clock: Arc::new(SystemClock),
+                objects: Arc::new(StubObjects),
+                routing: Arc::new(Admission),
+                usage: Arc::new(Usage),
+                vault: Arc::new(Vault),
+            },
+            adapters,
+            vec![row.clone()],
+            Arc::new(bases),
+            Config::default(),
+        );
+        let job = RunJob {
+            job_id: "future-provider-job".into(), principal: "fixture".into(),
+            request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
+            engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+        };
+        runner.pending.lock().unwrap().insert(
+            job.job_id.clone(),
+            Pending {
+                job: job.clone(),
+                record: None,
+                outcome: None,
+                error: None,
+                record_version: None,
+                deadline: None,
+                timer: Arc::new(Notify::new()),
+                observation_stop: Arc::new(Notify::new()),
+                observations_interrupted: Arc::new(AtomicBool::new(false)),
+                speed: None,
+                report_attempted: false,
+            },
+        );
+        let failure = runner.send(&job).await.unwrap_err();
+        assert_eq!(failure.code, "internal");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}
+
 #[derive(Clone)]
 struct Pending {
     job: RunJob,
@@ -73,7 +258,9 @@ struct Speed {
 
 pub struct AttemptRunner {
     services: RunnerServices,
-    engines: BTreeMap<String, Arc<dyn Engine>>,
+    engines: BTreeMap<EngineKey, Arc<dyn Engine>>,
+    rows: BTreeMap<EngineKey, EngineRow>,
+    bases: Arc<dyn EngineBases>,
     config: Config,
     groups: Mutex<Vec<String>>,
     pending: Mutex<BTreeMap<String, Pending>>,
@@ -85,12 +272,16 @@ pub struct AttemptRunner {
 impl AttemptRunner {
     pub fn new(
         services: RunnerServices,
-        engines: BTreeMap<String, Arc<dyn Engine>>,
+        engines: BTreeMap<EngineKey, Arc<dyn Engine>>,
+        rows: Vec<EngineRow>,
+        bases: Arc<dyn EngineBases>,
         config: Config,
     ) -> Self {
         Self {
             services,
             engines,
+            rows: rows.into_iter().map(|row| (row.key(), row)).collect(),
+            bases,
             config,
             groups: Mutex::default(),
             pending: Mutex::default(),
@@ -432,7 +623,8 @@ impl AttemptRunner {
     }
 
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
-        let engine = self.engines.get(&job.request.model).ok_or_else(|| {
+        let key = (job.engine.provider.clone(), job.request.model.clone());
+        let engine = self.engines.get(&key).ok_or_else(|| {
             outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
         })?;
         let media = if let JobInput::Transcribe(input) = &job.request.input {
@@ -458,6 +650,25 @@ impl AttemptRunner {
             vec![]
         };
         let mut request = EngineRequest {
+            url: if job.engine.local {
+                String::new()
+            } else {
+                let row = self.rows.get(&key).ok_or_else(|| {
+                    Failure::new(
+                        "internal".into(),
+                        RefusalClass::Transient,
+                        "engine row unavailable".into(),
+                    )
+                })?;
+                let base = self.bases.base(&key.0, &key.1).ok_or_else(|| {
+                    Failure::new(
+                        "internal".into(),
+                        RefusalClass::Transient,
+                        "engine base unavailable".into(),
+                    )
+                })?;
+                request_url(&base, row)
+            },
             request: job.request.clone(),
             media,
             terms: vec![],
@@ -526,7 +737,33 @@ impl AttemptRunner {
                 .get_scoped(&live.account.credential_id)
                 .await
                 .map_err(outcome::refusal)?;
-            request.credential = Some(EngineCredential::new(credential.expose().to_vec()));
+            let auth = match legacy_descriptor(&job.engine.provider)
+                .and_then(|descriptor| descriptor.auth)
+            {
+                Some(auth) => auth,
+                None => {
+                    #[cfg(feature = "test-fakes")]
+                    {
+                        colliculus_engines::engine::AuthDescriptor {
+                            header: "Authorization".into(),
+                            scheme: colliculus_engines::engine::AuthScheme::Bearer,
+                        }
+                    }
+                    #[cfg(not(feature = "test-fakes"))]
+                    {
+                        return Err(Failure::new(
+                            "internal".into(),
+                            RefusalClass::Transient,
+                            "engine auth descriptor unavailable".into(),
+                        ));
+                    }
+                }
+            };
+            request.credential = Some(EngineCredential::new(
+                credential.expose().to_vec(),
+                auth,
+                InvalidKeyRule::Legacy,
+            ));
             version = Some(credential.record_version.clone());
             admission = Some(live);
             // A vault read can outlive its admission. Never persist a start or

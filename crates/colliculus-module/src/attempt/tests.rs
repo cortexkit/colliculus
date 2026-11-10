@@ -123,13 +123,16 @@ impl Fixture {
         )
         .with_max_duration_ms(2_000);
         fact.bias_limit = options.bias_limit;
+        let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock,
             routing: Arc::new(client(routing.clone())),
             vault: vault_service,
             context,
-            engines: [("fixture-model".into(), engine)].into(),
+            engines: [((provider.into(), "fixture-model".into()), engine)].into(),
+            rows,
+            bases,
             facts: vec![fact],
             config,
         })
@@ -1341,6 +1344,14 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
         Store::open(fixture.directory.path().join("media.sqlite")).unwrap();
     let config = Config::default();
     let clock: Arc<dyn Clock> = Arc::new(PeerClock(fixture.peer.clone()));
+    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[Fact::new(
+        Kind::Transcribe,
+        "fixture".into(),
+        "fixture-model".into(),
+        false,
+        vec!["audio/wav".into()],
+        LatencyClass::Batch,
+    )]);
     let restarted = assemble(AssemblyInputs {
         store: fixture.store.clone(),
         clock: clock.clone(),
@@ -1352,10 +1363,12 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
             &config,
         )),
         engines: [(
-            "fixture-model".into(),
+            ("fixture".into(), "fixture-model".into()),
             Arc::new(ScriptedEngine::new()) as Arc<dyn Engine>,
         )]
         .into(),
+        rows,
+        bases,
         facts: vec![Fact::new(
             Kind::Transcribe,
             "fixture".into(),

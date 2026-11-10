@@ -1,4 +1,4 @@
-//! OpenAI transcription adapter. The base URL is an origin, without `/v1`.
+//! OpenAI multipart transcription protocol.
 
 use crate::engine::{Engine, EngineReport, EngineRequest};
 use async_trait::async_trait;
@@ -16,15 +16,13 @@ pub fn migrations() -> &'static [Migration] {
 }
 
 pub struct OpenAi {
-    pub base_url: String,
     client: Client,
     timeout: Duration,
 }
 
 impl OpenAi {
-    pub fn new(base_url: impl Into<String>) -> Self {
+    pub fn new() -> Self {
         Self {
-            base_url: base_url.into(),
             client: common::client(),
             timeout: Duration::from_secs(300),
         }
@@ -33,6 +31,12 @@ impl OpenAi {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+}
+
+impl Default for OpenAi {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -66,17 +70,11 @@ impl Engine for OpenAi {
         }
         let mut builder = self
             .client
-            .post(format!(
-                "{}/v1/audio/transcriptions",
-                self.base_url.trim_end_matches('/')
-            ))
+            .post(&request.url)
             .timeout(self.timeout)
             .multipart(form);
         if let Some(credential) = &request.credential {
-            builder = builder.header(
-                reqwest::header::AUTHORIZATION,
-                common::auth_header(credential, true)?,
-            );
+            builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
         let reply = match common::receive(builder, request.decoded_duration_ms).await {
             Ok(reply) => reply,
@@ -84,8 +82,11 @@ impl Engine for OpenAi {
         };
         if !reply.status.is_success() {
             let code = common::provider_code(reply.body.pointer("/error/code"));
-            let outcome = match reply.status.as_u16() {
-                401 => common::Outcome::CredentialInvalid,
+            let status = reply.status.as_u16();
+            let outcome = match status {
+                _ if request.invalid_key_matches(status, &reply.body, status == 401) => {
+                    common::Outcome::CredentialInvalid
+                }
                 429 if code.as_deref() == Some("insufficient_quota") => common::Outcome::Billing,
                 429 => common::Outcome::RateLimited,
                 400..=499 => common::Outcome::Refused,
