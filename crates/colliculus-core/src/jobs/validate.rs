@@ -1,0 +1,200 @@
+use super::sqlite::{field_error, member};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::{
+    bias::check_bias,
+    check_caller_id,
+    describe::{language_matches, mime_matches, Engine, Kind},
+    errors::{CheckError, Refusal},
+    jobs::{JobInput, JobOutput, SubmitRequest},
+    objects::{check_media, check_message_budget, MediaValue},
+};
+
+pub(super) fn checked(error: CheckError) -> Refusal {
+    field_error(&error.code, error.field.as_deref().unwrap_or("params"))
+}
+
+pub(super) fn media(request: &SubmitRequest) -> Vec<(String, &MediaValue)> {
+    match &request.input {
+        JobInput::Transcribe(input) => vec![("input.audio".into(), &input.audio)],
+        JobInput::Image(input) => references(input.references.as_deref()),
+        JobInput::Video(input) => references(input.references.as_deref()),
+        _ => vec![],
+    }
+}
+
+pub(super) fn output_media(output: &JobOutput) -> Vec<&MediaValue> {
+    match output {
+        JobOutput::Synthesize(output) => vec![&output.audio],
+        JobOutput::Image(output) => output.images.iter().collect(),
+        JobOutput::Video(output) => vec![&output.video],
+        JobOutput::Object(output) => vec![&output.output_object],
+        _ => vec![],
+    }
+}
+
+fn references(values: Option<&[MediaValue]>) -> Vec<(String, &MediaValue)> {
+    values
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (format!("input.references[{index}]"), value))
+        .collect()
+}
+
+pub(super) fn shape(request: &SubmitRequest) -> Result<(), Refusal> {
+    check_caller_id(&request.client_job_id, "client_job_id").map_err(checked)?;
+    check_message_budget(
+        &serde_json::to_value(request).map_err(|_| field_error("invalid_params", "params"))?,
+    )
+    .map_err(checked)?;
+    for (field, value) in media(request) {
+        check_media(value).map_err(|error| {
+            let path = error
+                .field
+                .map_or(field.clone(), |suffix| format!("{field}.{suffix}"));
+            field_error("invalid_params", &path)
+        })?;
+    }
+    if let JobInput::Transcribe(input) = &request.input {
+        if let Some(bias) = &input.bias {
+            check_bias(bias).map_err(|_| field_error("invalid_params", "input.bias"))?;
+        }
+    }
+    if matches!(&request.input, JobInput::Video(input) if input.duration_s == 0) {
+        return Err(field_error("invalid_params", "input.duration_s"));
+    }
+    Ok(())
+}
+
+pub(super) fn matching(request: &SubmitRequest, engines: &[Engine]) -> Result<Engine, Refusal> {
+    if !matches!(
+        request.kind,
+        Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video
+    ) {
+        return Err(field_error("unsupported", "kind"));
+    }
+    let engine = engines
+        .iter()
+        .find(|engine| engine.kind == request.kind && engine.model == request.model)
+        .ok_or_else(|| field_error("unsupported", "model"))?;
+    let unsupported = |field| field_error("unsupported", field);
+    match (&request.kind, &request.input) {
+        (Kind::Transcribe, JobInput::Transcribe(input)) => {
+            if !engine
+                .formats
+                .iter()
+                .any(|mime| mime_matches(mime, &input.audio.mime))
+            {
+                return Err(unsupported("input.audio.mime"));
+            }
+            if input.language.as_ref().is_some_and(|language| {
+                !engine
+                    .languages
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|fact| language_matches(fact, language)))
+            }) {
+                return Err(unsupported("input.language"));
+            }
+            if input.bias.is_some() && engine.bias_limit.is_none() {
+                return Err(unsupported("input.bias"));
+            }
+        }
+        (Kind::Synthesize, JobInput::Synthesize(input)) => {
+            output_format(&engine.formats, Some(&input.format))?;
+            list_fact(&engine.voices, Some(&input.voice), "input.voice")?;
+        }
+        (Kind::Image, JobInput::Image(input)) => {
+            output_format(&engine.formats, input.format.as_deref())?;
+            list_fact(&engine.sizes, Some(&input.size), "input.size")?;
+            list_fact(&engine.qualities, input.quality.as_deref(), "input.quality")?;
+        }
+        (Kind::Video, JobInput::Video(input)) => {
+            output_format(&engine.formats, input.format.as_deref())?;
+            list_fact(
+                &engine.resolutions,
+                input.resolution.as_deref(),
+                "input.resolution",
+            )?;
+        }
+        _ => return Err(field_error("invalid_params", "input")),
+    }
+    if request.kind != Kind::Transcribe {
+        for (field, value) in media(request) {
+            if !engine
+                .reference_formats
+                .as_ref()
+                .is_some_and(|formats| formats.iter().any(|mime| mime_matches(mime, &value.mime)))
+            {
+                return Err(unsupported(&field));
+            }
+        }
+    }
+    Ok(engine.clone())
+}
+
+fn output_format(formats: &[String], value: Option<&str>) -> Result<(), Refusal> {
+    if value.is_some_and(|value| !formats.iter().any(|format| mime_matches(format, value))) {
+        return Err(field_error("unsupported", "input.format"));
+    }
+    Ok(())
+}
+
+fn list_fact(facts: &Option<Vec<String>>, value: Option<&str>, field: &str) -> Result<(), Refusal> {
+    if value.is_some_and(|value| {
+        !facts
+            .as_ref()
+            .is_some_and(|facts| facts.iter().any(|fact| fact == value))
+    }) {
+        return Err(field_error("unsupported", field));
+    }
+    Ok(())
+}
+
+pub(super) fn limits(request: &SubmitRequest, engine: &Engine) -> Result<(), Refusal> {
+    let (bytes, field) = match &request.input {
+        JobInput::Transcribe(input) => (u128::from(input.audio.bytes), "input.audio"),
+        JobInput::Synthesize(input) => (input.text.len() as u128, "input.text"),
+        _ => (
+            media(request)
+                .iter()
+                .map(|(_, value)| u128::from(value.bytes))
+                .sum(),
+            "input.references",
+        ),
+    };
+    if engine
+        .max_input_bytes
+        .is_some_and(|limit| bytes > u128::from(limit))
+    {
+        return Err(too_large(field, "max_input_bytes"));
+    }
+    let duration = match &request.input {
+        JobInput::Transcribe(input) => input.audio.duration_ms.map(u128::from),
+        JobInput::Video(input) => Some(u128::from(input.duration_s) * 1_000),
+        _ => None,
+    };
+    if duration
+        .zip(engine.max_duration_ms)
+        .is_some_and(|(duration, limit)| duration > u128::from(limit))
+    {
+        return Err(too_large(
+            if request.kind == Kind::Video {
+                "input.duration_s"
+            } else {
+                "input.audio"
+            },
+            "max_duration_ms",
+        ));
+    }
+    Ok(())
+}
+
+fn too_large(field: &str, limit: &str) -> Refusal {
+    member(field_error("input_too_large", field), "limit", limit.into())
+}
+
+pub(super) fn inline(value: &MediaValue) -> Result<Vec<u8>, Refusal> {
+    STANDARD
+        .decode(value.data.as_deref().unwrap_or_default())
+        .map_err(|_| field_error("invalid_params", "input.audio.data"))
+}

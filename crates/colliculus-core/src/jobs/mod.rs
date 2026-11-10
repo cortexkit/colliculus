@@ -4,8 +4,13 @@ use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, jobs::*};
 
+mod audio;
+mod sqlite;
+mod validate;
+pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
+
 pub fn migrations() -> &'static [Migration] {
-    &[]
+    sqlite::MIGRATIONS
 }
 
 #[async_trait]
