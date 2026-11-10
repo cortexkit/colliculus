@@ -1,0 +1,141 @@
+//! SQLite storage with ordered, transactional migrations supplied by each module.
+
+use rusqlite::{params, Connection, Transaction};
+use std::path::Path;
+
+pub type StoreResult<T> = rusqlite::Result<T>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub module: &'static str,
+    pub version: u32,
+    pub sql: &'static str,
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> rusqlite::Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS colliculus_migrations (
+                module TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                PRIMARY KEY (module, version)
+            );",
+        )?;
+        Ok(Self { connection })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {
+        self.connection.transaction()
+    }
+
+    pub fn migrate(&mut self, migrations: &[Migration]) -> rusqlite::Result<()> {
+        let tx = self.connection.transaction()?;
+        let mut ordered = migrations.to_vec();
+        ordered.sort_by_key(|migration| (migration.module, migration.version));
+        for migration in ordered {
+            let applied: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM colliculus_migrations WHERE module=?1 AND version=?2)",
+                params![migration.module, migration.version],
+                |row| row.get(0),
+            )?;
+            if !applied {
+                tx.execute_batch(migration.sql)?;
+                tx.execute(
+                    "INSERT INTO colliculus_migrations (module, version) VALUES (?1, ?2)",
+                    params![migration.module, migration.version],
+                )?;
+            }
+        }
+        tx.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIGRATIONS: &[Migration] = &[
+        Migration {
+            module: "jobs",
+            version: 2,
+            sql: "INSERT INTO jobs VALUES (7);",
+        },
+        Migration {
+            module: "jobs",
+            version: 1,
+            sql: "CREATE TABLE jobs (id INTEGER);",
+        },
+        Migration {
+            module: "objects",
+            version: 1,
+            sql: "CREATE TABLE objects (id TEXT);",
+        },
+    ];
+
+    #[test]
+    fn module_migrations_are_ordered_persistent_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store.migrate(MIGRATIONS).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        store.migrate(MIGRATIONS).unwrap();
+        let rows: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let migrations: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM colliculus_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(migrations, 3);
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_bookkeeping() {
+        let mut store = Store::in_memory().unwrap();
+        let result = store.migrate(&[
+            Migration {
+                module: "objects",
+                version: 1,
+                sql: "CREATE TABLE objects (id TEXT);",
+            },
+            Migration {
+                module: "objects",
+                version: 2,
+                sql: "not SQL",
+            },
+        ]);
+        assert!(result.is_err());
+        assert!(store.connection().prepare("SELECT * FROM objects").is_err());
+        let count: i64 = store
+            .connection()
+            .query_row("SELECT count(*) FROM colliculus_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
