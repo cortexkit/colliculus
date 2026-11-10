@@ -9,14 +9,17 @@ change gets. Run every one before you commit.
 ```sh
 cargo fmt --all --check
 cargo build --locked
-cargo test --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --locked --all-features
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
 
 Run the same four on Linux too, on the remote build server (the bash tool's
-`runon: "linux"` option). Run Windows clippy with
-`cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings`:
-on this Mac if that target is installed, otherwise with the Windows builder (`runon: "windows"`).
+`runon: "linux"` option). Run Windows clippy on the Windows builder
+(`runon: "windows"`), always: the Mac has the Rust target but no Windows C
+SDK, so `ring`'s C build fails there before clippy runs. The command is
+`cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings`.
+Run tests and clippy with `--all-features` everywhere, so the test-only fakes
+compile and run.
 
 ## Rules
 
