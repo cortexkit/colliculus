@@ -9,7 +9,7 @@
       "decision_id": "example-decision-long-recording",
       "input": {
         "audio": {
-          "object_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "object_id": "example-upload-long-recording",
           "mime": "audio/wav",
           "bytes": 26214401,
           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
