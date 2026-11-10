@@ -29,7 +29,7 @@ async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() 
     let answer = subject.call_as("alice", Request::new("media.submit", json!({
         "client_job_id":"fixture-job", "model":"fixture-model", "kind":"synthesize", "decision_id":"fixture-decision",
         "input":{"text":"fixture text", "voice":"fixture voice", "format":"audio/wav"}
-    }))).await.unwrap();
+    }))).await.unwrap()["result"].clone();
     subject.handler().await.settle().await.unwrap();
     let status = subject
         .call_as(
@@ -38,7 +38,7 @@ async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() 
         )
         .await
         .unwrap();
-    assert_eq!(status["status"], "done");
+    assert_eq!(status["result"]["status"], "done");
     let entries = subject
         .call_as(
             "reserved:astrocyte",
@@ -46,6 +46,7 @@ async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() 
         )
         .await
         .unwrap();
+    let entries = &entries["result"];
     assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
     assert_eq!(entries["entries"][0]["record"]["job_id"], answer["job_id"]);
     assert_eq!(
@@ -137,7 +138,8 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
     let describe = subject
         .call_as("alice", Request::new("role.describe", json!({})))
         .await
-        .unwrap();
+        .unwrap()["result"]
+        .clone();
     assert_eq!(describe["engines"], json!([engine.clone()]));
     assert_eq!(
         describe["groups"],
@@ -159,7 +161,7 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
         subject
             .call_as("bob", Request::new("role.describe", json!({})))
             .await
-            .unwrap(),
+            .unwrap()["result"],
         describe
     );
     subject.configure_engines(vec![]).await.unwrap();

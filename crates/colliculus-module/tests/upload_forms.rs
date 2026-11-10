@@ -362,7 +362,7 @@ async fn module_clock_deletes_idle_uploads_and_unreferenced_committed_bytes() {
     let open = subject
         .call_as("alice", request("media.upload_begin", metadata.clone()))
         .await
-        .unwrap()["upload_id"]
+        .unwrap()["result"]["upload_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -370,7 +370,7 @@ async fn module_clock_deletes_idle_uploads_and_unreferenced_committed_bytes() {
     let committed = subject
         .call_as("alice", request("media.upload_begin", metadata))
         .await
-        .unwrap()["upload_id"]
+        .unwrap()["result"]["upload_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -399,7 +399,7 @@ async fn module_clock_deletes_idle_uploads_and_unreferenced_committed_bytes() {
                 request("media.upload_status", json!({"upload_id":open}))
             )
             .await
-            .unwrap()["state"],
+            .unwrap()["result"]["state"],
         "gone"
     );
     subject.advance_clock(100).await.unwrap();

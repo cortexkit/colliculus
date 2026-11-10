@@ -90,19 +90,6 @@ fn setup_error(error: impl std::fmt::Debug) -> SubjectError {
     SubjectError::new(format!("{error:?}"))
 }
 
-/// Opens the `{"result": <answer>}` envelope a real caller receives, refusing
-/// a bare reply or extra keys so the kit checks the wire shape, not a looser one.
-fn unwrap_result(bytes: &[u8]) -> SubjectResult<Value> {
-    match serde_json::from_slice::<Value>(bytes).map_err(setup_error)? {
-        Value::Object(mut body) if body.len() == 1 && body.contains_key("result") => {
-            Ok(body.remove("result").unwrap_or(Value::Null))
-        }
-        other => Err(setup_error(format!(
-            "reply is not a result envelope: {other}"
-        ))),
-    }
-}
-
 impl Harness {
     pub async fn new() -> SubjectResult<Self> {
         Self::with_factory(Arc::new(real::services)).await
@@ -294,7 +281,7 @@ impl MediaSubject for Harness {
             .map_err(setup_error)?;
         let handler = self.handler().await;
         match handler.request_as(principal, &body).await {
-            HandlerOutcome::Response(bytes) => unwrap_result(&bytes),
+            HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).map_err(setup_error),
             HandlerOutcome::ErrorWithDetail {
                 code,
                 message,

@@ -372,7 +372,7 @@ fn outcome(result: Result<Value, Refusal>) -> HandlerOutcome {
         // Every success travels as {"result": <answer>}, the fleet's management
         // reply envelope that Astrocyte, routing and the phone decode; refusals
         // stay ERROR frames.
-        Ok(value) => match serde_json::to_vec(&serde_json::json!({ "result": value })) {
+        Ok(value) => match cortexkit_role_media::wire::reply_body(&value) {
             Ok(bytes) => HandlerOutcome::Response(bytes),
             Err(_) => outcome(Err(internal_error("answer encoding"))),
         },
