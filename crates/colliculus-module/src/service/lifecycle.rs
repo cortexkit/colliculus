@@ -11,6 +11,10 @@ use subc_client_rs::{
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
+/// The deployed routing module's daemon id. Its vault grant and phone exposure
+/// are both issued to this id, so a call to any other name never reaches routing.
+const ROUTING_MODULE_ID: &str = "prefrontal-routing";
+
 fn connection_path() -> Result<PathBuf, Refusal> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -56,7 +60,7 @@ pub(super) async fn startup() -> Result<(), Refusal> {
     let routing = Arc::new(RoutingClient::new(Arc::new(SubcPeerTransport::new(
         consumer.clone(),
         RouteTarget::ManagementSurface {
-            module_id: "routing".into(),
+            module_id: ROUTING_MODULE_ID.into(),
         },
         BindIdentity::new("colliculus", "peers"),
         options,
