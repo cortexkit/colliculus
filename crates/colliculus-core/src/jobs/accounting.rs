@@ -57,6 +57,19 @@ pub fn accounting_snapshot_in_transaction(
     })
 }
 
+/// Publish running in the transaction that persists the attempt start. A lane
+/// reservation alone must remain queued: cancellation can still prevent a send.
+pub fn start_in_transaction(tx: &Transaction<'_>, job_id: &str) -> Result<(), Refusal> {
+    let changed = tx.execute(
+        "UPDATE jobs SET status='running' WHERE id=?1 AND (status='running' OR (status='queued' AND lane_slot IS NOT NULL))",
+        [job_id],
+    ).map_err(|_| storage())?;
+    if changed == 0 {
+        return Err(refusal("job_not_running", false));
+    }
+    Ok(())
+}
+
 /// The first terminal status wins; the returned view includes that exact failure.
 /// The caller commits this job write together with its own accounting writes.
 pub fn terminal_in_transaction(

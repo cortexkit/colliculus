@@ -518,14 +518,27 @@ impl AttemptRunner {
         let mut report = reply.map_err(outcome::refusal)?;
         if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
             output.bias_applied = applied;
-            if cortexkit_role_media::jobs::check_transcribe_output(output).is_err() {
-                report.outcome = Err(EngineFailure::Classified {
-                    outcome: ClassifiedOutcome::EmptyResult,
-                    message: "engine returned an empty transcript".into(),
-                    provider_code: None,
-                    retry_after_ms: None,
-                });
-            }
+        }
+        if let Ok(output) = report.outcome {
+            // Validate transcript semantics before an oversized answer becomes
+            // an opaque JSON object. Media limits are checked after externalizing.
+            let checked = if matches!(output, JobOutput::Transcribe(_)) {
+                outcome::check_output(&output)
+            } else {
+                Ok(())
+            };
+            report.outcome = match checked {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    let output = self
+                        .services
+                        .objects
+                        .prepare_output(&job.principal, &job.job_id, output)
+                        .await
+                        .map_err(outcome::refusal)?;
+                    outcome::check_output(&output).map(|_| output)
+                }
+            };
         }
         let has_reply = report.outcome.is_ok()
             || matches!(

@@ -194,9 +194,7 @@ impl UsageService for Usage {
             }
             return Err(refuse("attempt_already_started"));
         }
-        if row.status != "running" {
-            return Err(refuse("job_not_running"));
-        }
+        crate::jobs::start_in_transaction(&tx, job)?;
         let mut record = UsageRecord::new(
             record_id(job, attempt),
             principal.to_owned(),

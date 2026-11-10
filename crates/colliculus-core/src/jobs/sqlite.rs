@@ -16,7 +16,7 @@ use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::{
@@ -66,6 +66,9 @@ pub struct RunJob {
 /// all calls to `run` already dispatched, returning the ids still paused once
 /// every other dispatched call has ended. The lane then joins the ended tasks
 /// so their final writes are complete before the barrier returns to its caller.
+/// Dispatch reserves capacity but keeps the job queued. Before sending, the
+/// runner persists its attempt start and calls `start_in_transaction` in that
+/// same transaction so running always implies a recoverable attempt.
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure>;
@@ -100,6 +103,7 @@ struct Inner {
     lanes: [AsyncMutex<()>; 4],
     health: [Health; 4],
     tasks: Mutex<HashMap<String, Task>>,
+    unavailable: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
 }
 
@@ -143,6 +147,7 @@ impl Jobs {
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
             health: std::array::from_fn(|_| Health::default()),
             tasks: Mutex::default(),
+            unavailable: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
     }
@@ -244,7 +249,9 @@ impl Jobs {
         let running: Vec<_> = rows
             .iter()
             .filter(|other| {
-                other.status == "running" && other.run.request.kind == row.run.request.kind
+                matches!(other.status.as_str(), "queued" | "running")
+                    && other.slot.is_some()
+                    && other.run.request.kind == row.run.request.kind
             })
             .collect();
         if row.run.request.kind != Kind::Transcribe {
@@ -433,11 +440,20 @@ impl Jobs {
             let mut queued: Vec<_> = self
                 .rows()?
                 .into_iter()
-                .filter(|row| row.status == "queued")
+                .filter(|row| row.status == "queued" && row.slot.is_none())
                 .collect();
             queued.sort_by_key(|row| (!self.interactive(row), row.seq));
             let mut started = 0;
             for row in queued {
+                if self
+                    .0
+                    .unavailable
+                    .lock()
+                    .map_err(|_| storage())?
+                    .contains(&row.run.request.model)
+                {
+                    continue;
+                }
                 let _lane = self.0.lanes[index(&row.run.request.kind).ok_or_else(storage)?]
                     .lock()
                     .await;
@@ -451,10 +467,10 @@ impl Jobs {
                     let mut store = self.0.store.lock().map_err(|_| storage())?;
                     let tx = store.transaction().map_err(db)?;
                     tx.execute(
-                    "UPDATE jobs SET status='running',lane_slot=?2 WHERE id=?1 AND status='queued'",
-                    params![row.run.job_id, slot],
-                )
-                .map_err(db)?;
+                        "UPDATE jobs SET lane_slot=?2 WHERE id=?1 AND status='queued'",
+                        params![row.run.job_id, slot],
+                    )
+                    .map_err(db)?;
                     if !row.run.engine.local {
                         tx.execute(
                             "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
@@ -689,6 +705,15 @@ impl JobService for Jobs {
             )
             .await?;
         }
+        // A reservation is instance-local until an attempt start commits. A
+        // replacement instance may dispatch that still-queued work again.
+        self.0
+            .store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .execute("UPDATE jobs SET lane_slot=NULL WHERE status='queued'", [])
+            .map_err(db)?;
         for row in self.rows()? {
             self.sync_objects(&row).await?;
         }
@@ -724,9 +749,27 @@ impl JobService for Jobs {
                 task.handle.await.map_err(|_| storage())??;
             }
             if started == 0 && ended == 0 {
+                // Health is a best-effort snapshot. A paused attempt may have
+                // lost its store and be waiting for recovery rather than a reply.
+                let _ = self.refresh();
                 return Ok(());
             }
         }
+    }
+
+    async fn set_model_available(&self, model: &str, available: bool) -> Result<(), Refusal> {
+        {
+            let mut unavailable = self.0.unavailable.lock().map_err(|_| storage())?;
+            if available {
+                unavailable.remove(model);
+            } else {
+                unavailable.insert(model.to_owned());
+            }
+        }
+        if available {
+            self.dispatch().await?;
+        }
+        Ok(())
     }
 
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {

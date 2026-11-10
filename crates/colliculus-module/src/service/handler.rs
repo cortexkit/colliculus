@@ -68,6 +68,15 @@ impl Handler {
         self.0.routing_groups.get().map(Vec::as_slice)
     }
 
+    #[cfg(feature = "test-fakes")]
+    pub async fn set_model_available(&self, model: &str, available: bool) -> Result<(), Refusal> {
+        self.0
+            .services
+            .jobs
+            .set_model_available(model, available)
+            .await
+    }
+
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
         super::manifest::manifest_for(&self.0.catalog)
     }

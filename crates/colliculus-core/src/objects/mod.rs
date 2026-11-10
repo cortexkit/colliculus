@@ -7,6 +7,7 @@ use cortexkit_role_media::{
     objects::*,
 };
 
+mod output;
 mod sqlite;
 pub use sqlite::Objects;
 
@@ -32,6 +33,16 @@ pub struct UploadAppendHead {
 
 #[async_trait]
 pub trait ObjectService: Send + Sync {
+    /// Keep engine results within inline and encoded-answer limits before the
+    /// job and its immutable usage record are finalized together.
+    async fn prepare_output(
+        &self,
+        principal: &str,
+        job_id: &str,
+        output: cortexkit_role_media::jobs::JobOutput,
+    ) -> Result<cortexkit_role_media::jobs::JobOutput, Refusal> {
+        output::prepare(self, principal, job_id, output).await
+    }
     /// Re-check and pin an input in the same transaction that accepts its job.
     /// Implementations must use this connection, not lock their store again.
     fn reference_for_job_in_transaction(

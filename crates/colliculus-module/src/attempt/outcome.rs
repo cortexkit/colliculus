@@ -64,3 +64,26 @@ pub(super) fn seconds(ms: u64) -> String {
     }
     value
 }
+
+pub(super) fn check_output(
+    output: &cortexkit_role_media::jobs::JobOutput,
+) -> Result<(), EngineFailure> {
+    use cortexkit_role_media::jobs::*;
+    let checked = match output {
+        JobOutput::Transcribe(value) => check_transcribe_output(value),
+        JobOutput::Synthesize(value) => check_synthesize_output(value),
+        JobOutput::Image(value) => check_image_output(value),
+        JobOutput::Video(value) => check_video_output(value),
+        _ => Ok(()),
+    };
+    checked.map_err(|error| EngineFailure::Classified {
+        outcome: if error.code == "engine_empty_result" {
+            ClassifiedOutcome::EmptyResult
+        } else {
+            ClassifiedOutcome::MalformedReply
+        },
+        message: "engine returned an invalid or empty output".into(),
+        provider_code: None,
+        retry_after_ms: None,
+    })
+}
