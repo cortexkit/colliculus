@@ -1,0 +1,167 @@
+use crate::peers::{ContextInputs, PeerError, PeerTransport, SubcPeerTransport};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use subc_client_rs::consumer::{CallOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+
+// Entorhinal owns the live agent and project directories, not head-session location.
+const DIRECTORY_MODULE_ID: &str = "entorhinal";
+// Prefrontal core follows agents as their head sessions move between runners.
+const HEAD_MODULE_ID: &str = "prefrontal-core";
+// Magic Context exposes its admitted cross-module reads on this internal service.
+const MAGIC_CONTEXT_MODULE_ID: &str = "magic-context";
+const MAGIC_CONTEXT_SERVICE_ID: &str = "mc-context-read";
+
+/// Peer routes sharing startup's authenticated consumer connection, without
+/// attaching an agent or session scope to the route.
+pub struct SubcContextInputs {
+    consumer: Arc<SubcConsumer>,
+    directory: Arc<dyn PeerTransport>,
+    heads: Arc<dyn PeerTransport>,
+    magic: Arc<dyn PeerTransport>,
+}
+
+impl SubcContextInputs {
+    /// `options` must come from `service::lifecycle::launch_call_options()`.
+    /// The Magic Context route declares that it speaks `mc-context-read/v1`;
+    /// launch identity and transport policy are preserved on all three routes.
+    pub fn new(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        let transport = |target, options| -> Arc<dyn PeerTransport> {
+            Arc::new(SubcPeerTransport::new(
+                consumer.clone(),
+                target,
+                BindIdentity::new("colliculus", "context"),
+                options,
+            ))
+        };
+        let [(directory, directory_options), (heads, head_options), (magic, magic_options)] =
+            routes(options);
+        let directory = transport(directory, directory_options);
+        let heads = transport(heads, head_options);
+        let magic = transport(magic, magic_options);
+        Self {
+            consumer,
+            directory,
+            heads,
+            magic,
+        }
+    }
+}
+
+fn routes(options: CallOptions) -> [(RouteTarget, CallOptions); 3] {
+    let mut magic_options = options.clone();
+    magic_options
+        .role_versions
+        .get_or_insert_with(Default::default)
+        .insert(MAGIC_CONTEXT_SERVICE_ID.into(), "v1".into());
+    [
+        (
+            RouteTarget::ManagementSurface {
+                module_id: DIRECTORY_MODULE_ID.into(),
+            },
+            options.clone(),
+        ),
+        (
+            RouteTarget::ManagementSurface {
+                module_id: HEAD_MODULE_ID.into(),
+            },
+            options,
+        ),
+        (
+            RouteTarget::InternalService {
+                module_id: MAGIC_CONTEXT_MODULE_ID.into(),
+                service_id: MAGIC_CONTEXT_SERVICE_ID.into(),
+            },
+            magic_options,
+        ),
+    ]
+}
+
+async fn read(
+    transport: &dyn PeerTransport,
+    method: &str,
+    params: Value,
+) -> Result<Value, PeerError> {
+    let bytes = transport.call(method, params).await?;
+    serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidReply)
+}
+
+#[async_trait]
+impl ContextInputs for SubcContextInputs {
+    async fn fleet_identity(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.directory.as_ref(), "agent.fleet_identity", params).await
+    }
+    async fn enumerate(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.directory.as_ref(), "enumerate", params).await
+    }
+    async fn runner_head_locate(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.heads.as_ref(), "runner_head.locate", params).await
+    }
+    async fn memories(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.magic.as_ref(), "context.memories", params).await
+    }
+    async fn summaries(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.magic.as_ref(), "context.summaries", params).await
+    }
+    async fn catalog_list(&self) -> Result<Value, PeerError> {
+        let catalog = self
+            .consumer
+            .catalog_list()
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(
+            json!({"modules": catalog.modules.into_iter().map(|module| json!({
+            "module_id": module.module_id, "nonce_verified": module.nonce_verified,
+        })).collect::<Vec<_>>() }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeMap, time::Duration};
+
+    #[test]
+    fn context_routes_use_the_deployed_modules_and_explicit_magic_context_role_version() {
+        let options = CallOptions {
+            timeout: Duration::from_secs(9),
+            role_versions: Some(BTreeMap::from([("other-role".into(), "v2".into())])),
+            ..CallOptions::default()
+        };
+        let [(directory, directory_options), (heads, head_options), (magic, magic_options)] =
+            routes(options);
+        assert_eq!(
+            directory,
+            RouteTarget::ManagementSurface {
+                module_id: "entorhinal".into()
+            }
+        );
+        assert_eq!(
+            heads,
+            RouteTarget::ManagementSurface {
+                module_id: "prefrontal-core".into()
+            }
+        );
+        assert_eq!(
+            magic,
+            RouteTarget::InternalService {
+                module_id: "magic-context".into(),
+                service_id: "mc-context-read".into(),
+            }
+        );
+        assert_eq!(directory_options.role_versions, head_options.role_versions);
+        assert_eq!(
+            magic_options.role_versions.as_ref().unwrap(),
+            &BTreeMap::from([
+                ("other-role".into(), "v2".into()),
+                ("mc-context-read".into(), "v1".into()),
+            ])
+        );
+        for options in [directory_options, head_options, magic_options] {
+            assert_eq!(options.timeout, Duration::from_secs(9));
+            assert!(options.consumer_identity.is_none());
+        }
+    }
+}
