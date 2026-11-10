@@ -261,8 +261,8 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
     assert_eq!(
         status["engines"],
         json!([
-            {"provider":"fixture", "model":"model-a", "wer":0.0, "engine_eval_accepted":true},
-            {"provider":"fixture", "model":"model-b", "wer":0.5, "engine_eval_accepted":true}
+            {"provider":"fixture", "model":"model-a", "wer":0.0, "clips_without_text":0, "engine_eval_accepted":true},
+            {"provider":"fixture", "model":"model-b", "wer":0.5, "clips_without_text":0, "engine_eval_accepted":true}
         ])
     );
     let calls = fixture.peer.calls();
@@ -620,6 +620,30 @@ async fn active_run_refuses_second_start_preserves_phone_slot_and_shutdown_abort
     assert!(!before
         .iter()
         .any(|(method, _)| method == "route.engine_eval"));
+}
+
+#[tokio::test]
+async fn a_clip_the_engine_answers_without_text_scores_as_empty_and_the_run_continues() {
+    let fixture = Fixture::new(false).await;
+    // model-b refuses the first clip and transcribes the second; reference "one two" makes the refused clip
+    // two deletions and "one three" one substitution: WER 3/4.
+    fixture.engine.script_engine(
+        "model-b",
+        Script::new(vec![
+            ScriptStep::Failure(
+                json!({"code":"vendor_refused", "message":"refused", "class":"permanent"}),
+            ),
+            ScriptStep::Output(json!({"text":"one three","words":[],"no_speech":false})),
+        ]),
+    );
+    let id = fixture.start_publishing().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+    assert_eq!(status["engines"][1]["model"], "model-b");
+    assert_eq!(status["engines"][1]["clips_without_text"], 1);
+    assert_eq!(status["engines"][1]["wer"], 0.75);
+    fixture.handler.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -59,6 +59,8 @@ pub(crate) struct EngineScore {
     provider: String,
     model: String,
     wer: f64,
+    /// Clips the engine answered without a transcript; each scores as empty.
+    clips_without_text: usize,
     engine_eval_accepted: bool,
 }
 
@@ -385,13 +387,26 @@ async fn evaluate(
     let mut scores = Vec::new();
     for engine in &services.engines {
         let (mut errors, mut words) = (0usize, 0usize);
+        let mut without_text = 0usize;
         for clip in clips {
             let bytes = std::fs::read(&clip.path).map_err(|_| "eval_audio_unavailable")?;
             let media = store_clip(services.objects.as_ref(), principal, &bytes).await?;
             // Exactly one admitted job is awaited at a time. The internal origin
             // keeps reference work out of the lane reserved for phone requests.
             let text =
-                transcript(principal, services, engine, media, options.bias.as_ref()).await?;
+                match transcript(principal, services, engine, media, options.bias.as_ref()).await {
+                    Ok(text) => text,
+                    // The engine answered but gave no transcript for this clip (a
+                    // vendor refusal or an empty result). That is the engine's
+                    // real accuracy on the clip, so it scores as an empty
+                    // transcript instead of ending the run; anything else (an
+                    // admission, key or transport failure) still ends it.
+                    Err(code) if code == "vendor_refused" || code == "engine_empty_result" => {
+                        without_text += 1;
+                        String::new()
+                    }
+                    Err(code) => return Err(code),
+                };
             let (e, n) = scoring::wer(&phrases[&clip.phrase], &text);
             errors += e;
             words += n;
@@ -417,6 +432,7 @@ async fn evaluate(
             provider: engine.provider.clone(),
             model: engine.model.clone(),
             wer: errors as f64 / words as f64,
+            clips_without_text: without_text,
             engine_eval_accepted: false,
         });
     }

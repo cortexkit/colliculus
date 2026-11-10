@@ -35,13 +35,17 @@ is active receives `eval_running`. To inspect the run, send:
 The result contains `run_id`, `state`, `clips_done`, `clips_total`, and `engines`.
 During `running`, progress counts clip/engine jobs, so 100 clips across two
 engines means 200 total. On `done`, each engine entry contains `provider`,
-`model`, raw `wer`, and `engine_eval_accepted`. Without `publish_as`,
+`model`, raw `wer`, `clips_without_text`, and `engine_eval_accepted`.
+A clip the engine answers without a transcript (a vendor refusal or an
+empty result) is written with empty text, scores as all deletions, and counts
+in `clips_without_text`; the run continues. Without `publish_as`,
 `engine_eval_accepted` is false and no publication is attempted. With
 `publish_as`, a rejected or timed-out routing publication is shown as false;
 inspect routing health and rerun all engines with a fresh output path. On
 `failed`, `reason` is a refusal/failure code or a
-fixed local error identifier, never vendor text. A failed transcription run
-publishes no scores, including for engines that finished earlier.
+fixed local error identifier, never vendor text. Any other job failure
+(admission, key or transport) fails the run, which then publishes no scores,
+including for engines that finished earlier.
 
 Only the last run is retained, in memory. A new run replaces its status, and
 restarting colliculus forgets it. Shutdown aborts and joins the evaluator before
