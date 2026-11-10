@@ -85,6 +85,10 @@ fi
 strings -a "$staged" > "$build_dir/strings"
 grep -F -- "$marker" "$build_dir/strings" >/dev/null || refuse 'marker literal is absent from staged binary'
 grep -F -- "$control" "$build_dir/strings" >/dev/null || refuse 'control literal is absent from staged binary'
+# The placement marker must separate this build from the running one. The fixed
+# MARKER literal is shared by every build, so the card names the stamped commit,
+# which only this build carries.
+grep -F -- "$build_git_sha" "$build_dir/strings" >/dev/null || refuse 'commit literal is absent from staged binary'
 staged_version=$("$staged" --version)
 [[ $staged_version == "$version" ]] || refuse 'staged version changed'
 [[ -z $(git status --porcelain --untracked-files=normal) && $(git rev-parse HEAD) == "$revision" ]] || refuse 'source changed during staging'
@@ -100,7 +104,7 @@ printf 'stage=%s\nrevision=%s\n' "$staged" "$revision" > "$artifact_dir/collicul
 cp "$artifact_dir/colliculus.current" "$staging_dir/.colliculus.current.$$"
 mv "$staging_dir/.colliculus.current.$$" "$staging_dir/colliculus.current"
 printf 'staged_path=%s\nsha256=%s\nbuild_git_sha=%s\nmarker=%s\ncontrol=%s\n' \
-  "$staged" "$sha256" "$build_git_sha" "$marker" "$control"
+  "$staged" "$sha256" "$build_git_sha" "$build_git_sha" "$control"
 if (( dry_run )); then
   printf 'signing=skipped (dry-run; not a placement candidate)\n'
 else
