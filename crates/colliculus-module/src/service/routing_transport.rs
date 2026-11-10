@@ -187,6 +187,8 @@ mod tests {
         for method in [
             "route.account_for",
             "route.account_observe",
+            "route.engine_report",
+            "route.engine_eval",
             "role.describe",
         ] {
             let (transport, calls) = transport(vec![refused("unknown_module")], vec![Ok(vec![42])]);

@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
 use async_trait::async_trait;
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
@@ -19,6 +22,10 @@ pub enum FailureObservationBehavior {
 pub struct RoutingPeerFake {
     peer: RecordingRoutingPeer,
     config: Arc<Mutex<(bool, FailureObservationBehavior)>>,
+    measurements: Arc<Mutex<(bool, FailureObservationBehavior)>>,
+    measurement_started: Arc<tokio::sync::Notify>,
+    measurement_finished: Arc<tokio::sync::Notify>,
+    measurements_pending: Arc<AtomicUsize>,
 }
 
 impl RoutingPeerFake {
@@ -26,6 +33,10 @@ impl RoutingPeerFake {
         Self {
             peer,
             config: Arc::new(Mutex::new((true, FailureObservationBehavior::Answer))),
+            measurements: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
+            measurement_started: Arc::default(),
+            measurement_finished: Arc::default(),
+            measurements_pending: Arc::default(),
         }
     }
     pub fn peer(&self) -> &RecordingRoutingPeer {
@@ -40,12 +51,36 @@ impl RoutingPeerFake {
     pub fn failure_observations(&self, behavior: FailureObservationBehavior) {
         self.config.lock().unwrap().1 = behavior;
     }
+    pub fn declare_engine_measurements(&self, enabled: bool) {
+        self.measurements.lock().unwrap().0 = enabled;
+    }
+    pub fn engine_measurements(&self, behavior: FailureObservationBehavior) {
+        self.measurements.lock().unwrap().1 = behavior;
+    }
+    pub async fn measurement_started(&self) {
+        self.measurement_started.notified().await;
+    }
+    pub fn measurements_pending(&self) -> usize {
+        self.measurements_pending.load(Ordering::Acquire)
+    }
+    pub async fn measurement_finished(&self) {
+        self.measurement_finished.notified().await;
+    }
+}
+
+struct PendingMeasurement(Arc<AtomicUsize>, Arc<tokio::sync::Notify>);
+impl Drop for PendingMeasurement {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.1.notify_one();
+    }
 }
 
 #[async_trait]
 impl PeerTransport for RoutingPeerFake {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         let (declared, behavior) = *self.config.lock().unwrap();
+        let (measurements, measurement_behavior) = *self.measurements.lock().unwrap();
         if method == "role.describe" {
             let mut describe = RoleDescribe::new(vec![], false);
             if declared {
@@ -53,10 +88,42 @@ impl PeerTransport for RoutingPeerFake {
                     .with_capability("observe_backoff")
                     .with_capability("observe_credential_refused");
             }
+            if measurements {
+                describe = describe
+                    .with_capability("select_engine")
+                    .with_capability("engine_reports")
+                    .with_capability("engine_evals");
+                describe.ops.extend(
+                    [
+                        "route.select_engine",
+                        "route.engine_report",
+                        "route.engine_eval",
+                    ]
+                    .map(String::from),
+                );
+            }
             return reply_body(&describe).map_err(|_| PeerError::InvalidReply);
         }
         // Even refused and unanswered observations reach the recording peer, so retries stay visible.
         let result = self.peer.call(method, params.clone());
+        if matches!(method, "route.engine_report" | "route.engine_eval") {
+            self.measurements_pending.fetch_add(1, Ordering::AcqRel);
+            let _pending = PendingMeasurement(
+                self.measurements_pending.clone(),
+                self.measurement_finished.clone(),
+            );
+            self.measurement_started.notify_one();
+            if !measurements || matches!(measurement_behavior, FailureObservationBehavior::Refuse) {
+                return Err(PeerError::Refused(json!({"code":"invalid_request"})));
+            }
+            if matches!(
+                measurement_behavior,
+                FailureObservationBehavior::NeverAnswer
+            ) {
+                return std::future::pending().await;
+            }
+            return reply_body(&json!({})).map_err(|_| PeerError::InvalidReply);
+        }
         let failure_observation = method == "route.account_observe"
             && matches!(
                 params["kind"].as_str(),

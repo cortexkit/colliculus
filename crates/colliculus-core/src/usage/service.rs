@@ -57,7 +57,7 @@ impl Usage {
         &self,
         record: UsageRecord,
         outcome: Option<Result<JobOutput, Failure>>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<UsageRecord, Refusal> {
         let _lease = self.lease()?;
         let job = record
             .job_id
@@ -71,7 +71,14 @@ impl Usage {
         }
         // Replays never alter bytes or consume another feed sequence.
         if recorded(&tx, &fixed.record_id)? {
-            return Ok(());
+            let bytes: Vec<u8> = tx
+                .query_row(
+                    "SELECT bytes FROM usage_entries WHERE record_id=?1",
+                    [&fixed.record_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| storage())?;
+            return serde_json::from_slice(&bytes).map_err(|_| storage());
         }
         let snapshot = match outcome {
             Some(outcome) => terminal_in_transaction(&tx, job, outcome, record.finished_at_ms)?,
@@ -87,7 +94,8 @@ impl Usage {
                 .map(bounded_vendor_request_id);
         }
         insert(&tx, &fixed)?;
-        tx.commit().map_err(|_| storage())
+        tx.commit().map_err(|_| storage())?;
+        Ok(fixed)
     }
 }
 
@@ -238,14 +246,14 @@ impl UsageService for Usage {
         } else {
             None
         };
-        self.finish(record, outcome)
+        self.finish(record, outcome).map(|_| ())
     }
 
     async fn finalize_attempt(
         &self,
         record: UsageRecord,
         outcome: Result<JobOutput, Failure>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<UsageRecord, Refusal> {
         self.finish(record, Some(outcome))
     }
 

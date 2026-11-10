@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
+    engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveAnswer, AccountObserveRequest},
 };
 
@@ -20,6 +21,18 @@ mod tests;
 
 #[async_trait]
 pub trait RoutingService: Send + Sync {
+    async fn engine_report(
+        &self,
+        _request: EngineReportRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        Err(not_implemented("route.engine_report"))
+    }
+    async fn engine_eval(
+        &self,
+        _request: EngineEvalRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        Err(not_implemented("route.engine_eval"))
+    }
     async fn account_for(&self, _request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         Err(not_implemented("route.account_for"))
     }

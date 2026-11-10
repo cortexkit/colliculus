@@ -44,6 +44,7 @@ pub trait UsageService: Send + Sync {
     }
     /// Commit the job outcome and immutable usage entry in one store transaction.
     /// A cancellation that already committed keeps its status and clears the record's failure.
+    /// Return the immutable committed record, including on a replay, not the proposed outcome.
     async fn finalize_attempt(
         &self,
         _record: UsageRecord,
@@ -51,7 +52,7 @@ pub trait UsageService: Send + Sync {
             cortexkit_role_media::jobs::JobOutput,
             cortexkit_role_media::errors::Failure,
         >,
-    ) -> Result<(), Refusal> {
+    ) -> Result<UsageRecord, Refusal> {
         Err(not_implemented("usage.finalize_attempt"))
     }
     async fn startup(&self) -> Result<(), Refusal> {

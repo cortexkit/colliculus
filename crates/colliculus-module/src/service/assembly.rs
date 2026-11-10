@@ -116,6 +116,13 @@ struct ManagedJobs {
 
 #[async_trait]
 impl JobService for ManagedJobs {
+    async fn submit_evaluation(
+        &self,
+        principal: &str,
+        submission: colliculus_core::jobs::EvaluationSubmission,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.jobs.submit_evaluation(principal, submission).await
+    }
     async fn submit(
         &self,
         principal: &str,
@@ -175,7 +182,9 @@ impl JobService for ManagedJobs {
     async fn shutdown(&self) -> Result<(), Refusal> {
         // Aborted shutdown work belongs to startup recovery, not cancellation.
         self.runner.stop();
-        self.jobs.shutdown().await
+        let result = self.jobs.shutdown().await;
+        self.runner.shutdown_reports().await;
+        result
     }
 }
 
@@ -220,6 +229,18 @@ impl RoutingPeer for CoordinatedPeer {
 
 #[async_trait]
 impl RoutingService for CoordinatedPeer {
+    async fn engine_eval(
+        &self,
+        request: cortexkit_role_routing::engine_measurements::EngineEvalRequest,
+    ) -> Result<cortexkit_role_routing::engine_measurements::EngineMeasurementAnswer, Refusal> {
+        self.routing.engine_eval(request).await
+    }
+    async fn engine_report(
+        &self,
+        request: cortexkit_role_routing::engine_measurements::EngineReportRequest,
+    ) -> Result<cortexkit_role_routing::engine_measurements::EngineMeasurementAnswer, Refusal> {
+        self.routing.engine_report(request).await
+    }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         self.routing.account_for(request).await
     }

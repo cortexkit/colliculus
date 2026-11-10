@@ -2,7 +2,21 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::{errors::Refusal, jobs::*};
+use cortexkit_role_media::{errors::Refusal, jobs::*, objects::MediaValue};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JobOrigin {
+    OperatorEval,
+}
+
+/// Internal submission only: the wire media contract never accepts this origin
+/// or bypasses the requirement for a routing selection decision.
+pub struct EvaluationSubmission {
+    pub input: MediaValue,
+    pub provider: String,
+    pub model: String,
+    pub origin: JobOrigin,
+}
 
 mod accounting;
 mod audio;
@@ -20,6 +34,13 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait JobService: Send + Sync {
+    async fn submit_evaluation(
+        &self,
+        _principal: &str,
+        _submission: EvaluationSubmission,
+    ) -> Result<SubmitAnswer, Refusal> {
+        Err(not_implemented("jobs.submit_evaluation"))
+    }
     async fn submit(
         &self,
         _principal: &str,

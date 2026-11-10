@@ -1,0 +1,505 @@
+use super::*;
+use crate::{
+    config::Config,
+    describe::EngineCatalog,
+    peers::fake::{RecordingContextInputs, RecordingVault, RoutingPeerFake},
+    service::{assemble, migrate, AssemblyInputs, Handler},
+    vault::ScopedVault,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::store::Store;
+use colliculus_engines::engine::fake::ScriptedEngine;
+use cortexkit_role_media::describe::{Describe, Group, LatencyClass};
+use cortexkit_role_media_conformance::{
+    peers::RecordingRoutingPeer,
+    subject::{Script, ScriptStep},
+};
+use serde_json::{json, Value};
+use subc_client_rs::HandlerOutcome;
+
+struct PeerClock(RecordingRoutingPeer);
+impl Clock for PeerClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+}
+
+struct Fixture {
+    handler: Handler,
+    engine: Arc<ScriptedEngine>,
+    peer: RecordingRoutingPeer,
+    routing: RoutingPeerFake,
+    store: Arc<Mutex<Store>>,
+    directory: tempfile::TempDir,
+}
+
+fn wav() -> Vec<u8> {
+    let size = 16_000_u32;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((size + 36).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(8_000_u32.to_le_bytes());
+    bytes.extend(16_000_u32.to_le_bytes());
+    bytes.extend(2_u16.to_le_bytes());
+    bytes.extend(16_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    bytes.resize(size as usize + 44, 0);
+    bytes
+}
+
+impl Fixture {
+    async fn new(hold: bool) -> Self {
+        std::fs::create_dir_all("target/scratch").unwrap();
+        let directory = tempfile::tempdir_in("target/scratch").unwrap();
+        std::fs::create_dir(directory.path().join("audio")).unwrap();
+        std::fs::write(
+            directory.path().join("phrases.tsv"),
+            "id\ttext\np01\tone two\n",
+        )
+        .unwrap();
+        for voice in ["daniel", "ufuk1"] {
+            std::fs::write(
+                directory.path().join(format!("audio/p01-{voice}.wav")),
+                wav(),
+            )
+            .unwrap();
+        }
+        let mut database = Store::open(directory.path().join("media.sqlite")).unwrap();
+        migrate(&mut database).unwrap();
+        let store = Arc::new(Mutex::new(database));
+        let peer = RecordingRoutingPeer::new();
+        peer.set_admission_ttl_ms(1_000_000);
+        let clock: Arc<dyn Clock> = Arc::new(PeerClock(peer.clone()));
+        let routing = RoutingPeerFake::new(peer.clone());
+        routing.declare_engine_measurements(true);
+        let config = Config::default();
+        let engine = Arc::new(ScriptedEngine::new());
+        let facts: Vec<_> = ["model-a", "model-b"]
+            .into_iter()
+            .map(|model| {
+                let text = if model == "model-a" {
+                    "one two"
+                } else {
+                    "one three"
+                };
+                engine.script_engine(
+                    model,
+                    Script::new(vec![
+                        ScriptStep::Output(
+                            json!({"text":text,"words":[],"no_speech":false})
+                        );
+                        2
+                    ]),
+                );
+                if hold {
+                    engine.hold_engine(model);
+                }
+                Engine::new(
+                    Kind::Transcribe,
+                    "fixture".into(),
+                    model.into(),
+                    false,
+                    vec!["audio/wav".into()],
+                    LatencyClass::Interactive,
+                )
+                .with_languages(vec!["en".into()])
+            })
+            .collect();
+        let services = assemble(AssemblyInputs {
+            store: store.clone(),
+            clock: clock.clone(),
+            routing: Arc::new(routing.client()),
+            vault: Arc::new(ScopedVault::new(Arc::new(RecordingVault::new()))),
+            context: Arc::new(crate::context::with_inputs(
+                Arc::new(RecordingContextInputs::new()),
+                clock,
+                &config,
+            )),
+            engines: facts
+                .iter()
+                .map(|fact| {
+                    (
+                        fact.model.clone(),
+                        engine.clone() as Arc<dyn colliculus_engines::engine::Engine>,
+                    )
+                })
+                .collect(),
+            facts: facts.clone(),
+            config,
+        })
+        .unwrap();
+        let handler = Handler::with_catalog(
+            services,
+            EngineCatalog::new(Describe::new(vec![Group::Jobs, Group::UsageFeed], facts)),
+        );
+        handler.recover().await.unwrap();
+        Self {
+            handler,
+            engine,
+            peer,
+            routing,
+            store,
+            directory,
+        }
+    }
+
+    async fn call(&self, principal: &str, method: &str, params: Value) -> Result<Value, String> {
+        let body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+        match self.handler.request_as(principal, &body).await {
+            HandlerOutcome::Response(bytes) => {
+                Ok(serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone())
+            }
+            HandlerOutcome::ErrorWithDetail { code, .. } => Err(code),
+            _ => panic!("unexpected handler outcome"),
+        }
+    }
+
+    fn start_params(&self) -> Value {
+        json!({"set_dir":self.directory.path(), "output":self.directory.path().join("results.tsv")})
+    }
+    async fn start(&self) -> String {
+        self.call("direct", "colliculus.eval_start", self.start_params())
+            .await
+            .unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    async fn status(&self, id: &str) -> Value {
+        self.call("direct", "colliculus.eval_status", json!({"run_id":id}))
+            .await
+            .unwrap()
+    }
+    async fn finished(&self, id: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = self.status(id).await;
+                if status["state"] != "running" {
+                    return status;
+                }
+                self.handler.settle().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    async fn wait_for_job(&self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                self.handler.settle().await.unwrap();
+                let count: u64 = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .connection()
+                    .query_row(
+                        "SELECT count(*) FROM jobs WHERE status='running'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if count > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn operator_admission_refuses_agents_callosum_and_unverified_before_paths() {
+    let fixture = Fixture::new(false).await;
+    for principal in [
+        "agent:alice",
+        "reserved:callosum",
+        "reserved:alfonso",
+        "unverified",
+    ] {
+        for method in ["colliculus.eval_start", "colliculus.eval_status"] {
+            assert_eq!(
+                fixture
+                    .call(principal, method, json!({}))
+                    .await
+                    .unwrap_err(),
+                "not_allowed"
+            );
+        }
+    }
+    assert!(!fixture.directory.path().join("results.tsv").exists());
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_engine() {
+    let fixture = Fixture::new(false).await;
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+    assert_eq!(status["clips_total"], 4);
+    assert_eq!(
+        status["engines"],
+        json!([
+            {"provider":"fixture", "model":"model-a", "wer":0.0, "engine_eval_accepted":true},
+            {"provider":"fixture", "model":"model-b", "wer":0.5, "engine_eval_accepted":true}
+        ])
+    );
+    let calls = fixture.peer.calls();
+    let admissions: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "route.account_for")
+        .collect();
+    assert_eq!(admissions.len(), 4);
+    assert!(admissions
+        .iter()
+        .all(|(_, body)| body.get("decision_id").is_none()));
+    let evaluations: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "route.engine_eval")
+        .collect();
+    assert_eq!(evaluations.len(), 2);
+    for (index, (_, body)) in evaluations.iter().enumerate() {
+        assert_eq!(body["metric"], "wer");
+        assert_eq!(body["score"], if index == 0 { 1.0 } else { 0.5 });
+        assert_eq!(
+            body["set"],
+            json!({"id":"speech-bias-v1-synthetic", "items":2})
+        );
+    }
+    assert!(!calls
+        .iter()
+        .any(|(method, _)| method == "route.engine_report"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(method, body)| method == "route.account_observe"
+                && body["kind"] == "run_finished")
+            .count(),
+        4
+    );
+    let usage = fixture
+        .call("reserved:astrocyte", "usage.read", json!({"limit":100}))
+        .await
+        .unwrap();
+    assert_eq!(usage["entries"].as_array().unwrap().len(), 4);
+    for entry in usage["entries"].as_array().unwrap() {
+        assert_eq!(entry["record"]["principal"], "direct");
+        assert_eq!(entry["record"]["status"], "done");
+        assert_eq!(entry["record"]["selectors"]["origin"], "operator_eval");
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory.path().join("results.tsv"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+    assert_eq!(
+        fixture
+            .call("direct", "colliculus.eval_start", fixture.start_params())
+            .await
+            .unwrap_err(),
+        "eval_invalid_output"
+    );
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_run_refuses_second_start_preserves_phone_slot_and_shutdown_aborts() {
+    let fixture = Fixture::new(true).await;
+    let id = fixture.start().await;
+    fixture.wait_for_job().await;
+    let status = fixture.status(&id).await;
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["clips_done"], 0);
+    assert_eq!(
+        fixture
+            .call("direct", "colliculus.eval_start", fixture.start_params())
+            .await
+            .unwrap_err(),
+        "eval_running"
+    );
+    let (origin, slot, request): (String, String, String) = fixture
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT origin,lane_slot,request FROM jobs", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(origin, "operator_eval");
+    assert_eq!(slot, "long");
+    assert!(serde_json::from_str::<Value>(&request)
+        .unwrap()
+        .get("decision_id")
+        .is_none());
+    let audio = wav();
+    let mut request = json!({"client_job_id":"phone-job", "model":"model-b", "kind":"transcribe", "input":{"audio":{"mime":"audio/wav", "bytes":audio.len(), "sha256":format!("{:x}", Sha256::digest(&audio)), "data":STANDARD.encode(audio)}}});
+    // The internal seam must not weaken wire admission, even for the operator.
+    assert_eq!(
+        fixture
+            .call("direct", "media.submit", request.clone())
+            .await
+            .unwrap_err(),
+        "invalid_params"
+    );
+    assert_eq!(
+        fixture
+            .call("reserved:callosum", "media.submit", request.clone())
+            .await
+            .unwrap_err(),
+        "invalid_params"
+    );
+    request["decision_id"] = json!("invented-phone-decision");
+    fixture
+        .call("reserved:callosum", "media.submit", request)
+        .await
+        .unwrap();
+    fixture.handler.settle().await.unwrap();
+    let slot: String = fixture
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT lane_slot FROM jobs WHERE principal='reserved:callosum'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(slot, "interactive");
+    let count: u64 = fixture
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE origin='operator_eval'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixture
+            .peer
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "route.account_for")
+            .count(),
+        2
+    );
+    tokio::time::timeout(Duration::from_secs(1), fixture.handler.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = fixture.peer.calls();
+    fixture.engine.release_engine("model-a");
+    fixture.engine.release_engine("model-b");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(fixture.peer.calls(), before);
+    assert!(!before
+        .iter()
+        .any(|(method, _)| method == "route.engine_eval"));
+}
+
+#[tokio::test]
+async fn failed_clip_reports_only_code_and_publishes_no_earlier_engine_score() {
+    let fixture = Fixture::new(false).await;
+    fixture.engine.script_engine("model-b", Script::new(vec![ScriptStep::Failure(json!({"code":"invented_failure", "message":"private vendor text", "class":"permanent"}))]));
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["reason"], "invented_failure");
+    assert!(!status.to_string().contains("private vendor text"));
+    assert!(status["engines"].as_array().unwrap().is_empty());
+    assert!(!fixture
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.engine_eval"));
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[test]
+fn clip_inventory_discovers_voices_and_rejects_missing_reference_audio() {
+    std::fs::create_dir_all("target/scratch").unwrap();
+    let directory = tempfile::tempdir_in("target/scratch").unwrap();
+    let audio = directory.path().join("audio");
+    std::fs::create_dir(&audio).unwrap();
+    std::fs::write(audio.join("p01-daniel.wav"), []).unwrap();
+    std::fs::write(audio.join("p01-ufuk1.wav"), []).unwrap();
+    std::fs::write(audio.join("notes.txt"), []).unwrap();
+    let phrases = scoring::phrases("id\ttext\np01\tReference words\n").unwrap();
+    let found = clips(directory.path(), &phrases).unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|clip| (clip.phrase.as_str(), clip.voice.as_str()))
+            .collect::<Vec<_>>(),
+        [("p01", "daniel"), ("p01", "ufuk1")]
+    );
+    let phrases = scoring::phrases("id\ttext\np01\tReference words\np02\tMissing clip\n").unwrap();
+    assert!(clips(directory.path(), &phrases).is_err());
+}
+
+#[tokio::test]
+async fn management_params_require_output_and_reject_credential_arguments() {
+    let fixture = Fixture::new(false).await;
+    assert_eq!(
+        fixture
+            .call(
+                "direct",
+                "colliculus.eval_start",
+                json!({"set_dir":fixture.directory.path()})
+            )
+            .await
+            .unwrap_err(),
+        "invalid_params"
+    );
+    let mut params = fixture.start_params();
+    params["credential"] = json!("invented-credential-id");
+    assert_eq!(
+        fixture
+            .call("direct", "colliculus.eval_start", params)
+            .await
+            .unwrap_err(),
+        "invalid_params"
+    );
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn refused_evaluation_publications_remain_visible_in_done_status() {
+    let fixture = Fixture::new(false).await;
+    fixture
+        .routing
+        .engine_measurements(crate::peers::fake::FailureObservationBehavior::Refuse);
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done");
+    assert!(status["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|engine| engine["engine_eval_accepted"] == false));
+    assert_eq!(
+        fixture
+            .peer
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "route.engine_eval")
+            .count(),
+        2
+    );
+    fixture.handler.shutdown().await.unwrap();
+}

@@ -26,15 +26,20 @@ use cortexkit_role_media::{
         ChargeBasis, Measure, Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
     },
 };
-use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use cortexkit_role_routing::{
+    engine_measurements::{EngineIdentity, EngineInput, EngineReportRequest},
+    observe::{AccountObserveRequest, ObserveKind},
+};
 use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 
 pub struct RunnerServices {
     pub clock: Arc<dyn Clock>,
@@ -55,6 +60,15 @@ struct Pending {
     timer: Arc<Notify>,
     observation_stop: Arc<Notify>,
     observations_interrupted: Arc<AtomicBool>,
+    speed: Option<Speed>,
+    report_attempted: bool,
+}
+
+#[derive(Clone)]
+struct Speed {
+    started_at_ms: u64,
+    wall_ms: Option<u64>,
+    input: EngineInput,
 }
 
 pub struct AttemptRunner {
@@ -65,6 +79,7 @@ pub struct AttemptRunner {
     pending: Mutex<BTreeMap<String, Pending>>,
     progress: Arc<Progress>,
     stopped: AtomicBool,
+    reports: Mutex<JoinSet<()>>,
 }
 
 impl AttemptRunner {
@@ -81,6 +96,7 @@ impl AttemptRunner {
             pending: Mutex::default(),
             progress: Arc::default(),
             stopped: AtomicBool::new(false),
+            reports: Mutex::new(JoinSet::new()),
         }
     }
 
@@ -90,6 +106,12 @@ impl AttemptRunner {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.reports.lock().unwrap().abort_all();
+    }
+
+    pub async fn shutdown_reports(&self) {
+        let mut reports = std::mem::take(&mut *self.reports.lock().unwrap());
+        reports.shutdown().await;
     }
 
     pub fn forget_ended(&self) {
@@ -281,7 +303,8 @@ impl AttemptRunner {
                     "attempt stopped before a reply".into(),
                 ))
             });
-            self.services
+            let finalized = self
+                .services
                 .usage
                 .finalize_attempt(record, outcome)
                 .await?;
@@ -293,9 +316,79 @@ impl AttemptRunner {
                 }
                 self.clear_timer(id);
             }
+            // Release the account before best-effort telemetry, so a slow or
+            // refused report cannot hold the lease or reorder run_finished.
+            self.release(&value.job).await;
+            self.report_speed(&value, finalized);
+            return Ok(());
         }
         self.release(&value.job).await;
         Ok(())
+    }
+
+    fn report_speed(&self, value: &Pending, finalized: UsageRecord) {
+        let job = &value.job;
+        let Some(speed) = &value.speed else { return };
+        // Operator evaluations use admitted, accounted jobs without a selection
+        // decision; reference clips must not become production speed samples.
+        if job.origin.is_some() {
+            return;
+        }
+        let Some(decision) = &job.request.decision_id else {
+            return;
+        };
+        if job.engine.local
+            || !self
+                .groups
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|group| group == "engine_reports")
+        {
+            return;
+        }
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let current = pending.get_mut(&job.job_id).unwrap();
+            if current.report_attempted {
+                return;
+            }
+            // Reaping an interrupted completion must not send a second sample.
+            current.report_attempted = true;
+        }
+        let outcome = match finalized.status {
+            UsageStatus::Done => "done",
+            UsageStatus::Cancelled => "cancelled",
+            UsageStatus::Ended => "ended",
+            _ => "failed",
+        };
+        let request = EngineReportRequest::new(
+            decision,
+            job.request.kind.clone(),
+            EngineIdentity::new(&job.engine.provider, &job.engine.model),
+            outcome,
+            speed.input.clone(),
+            speed
+                .wall_ms
+                .unwrap_or_else(|| finalized.finished_at_ms.saturating_sub(speed.started_at_ms)),
+        );
+        let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
+        let routing = self.services.routing.clone();
+        let mut reports = self.reports.lock().unwrap();
+        while reports.try_join_next().is_some() {}
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        // Telemetry owns no job state and must never delay finish or cancel.
+        // Keep its task owned so shutdown can abort and join it before restart.
+        reports.spawn(async move {
+            if !matches!(
+                tokio::time::timeout(timeout, routing.engine_report(request)).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("routing engine report was not acknowledged");
+            }
+        });
     }
 
     /// Jobs aborts its task after persisting cancellation, deadline or lapse. The
@@ -469,6 +562,11 @@ impl AttemptRunner {
         )
         .with_job_id(job.job_id.clone())
         .with_times(started, started);
+        if job.origin.is_some() {
+            record
+                .selectors
+                .insert("origin".into(), "operator_eval".into());
+        }
         if let Some(live) = &admission {
             record.credential_ref = Some(live.account.credential_id.clone());
         }
@@ -503,6 +601,21 @@ impl AttemptRunner {
                 .map_err(outcome::refusal)?;
         }
         let duration = request.decoded_duration_ms;
+        let mut input = EngineInput::default();
+        if matches!(job.request.input, JobInput::Transcribe(_)) {
+            input.duration_ms = Some(duration);
+            input.bytes = Some(request.media.len() as u64);
+        }
+        self.pending
+            .lock()
+            .unwrap()
+            .get_mut(&job.job_id)
+            .unwrap()
+            .speed = Some(Speed {
+            started_at_ms: self.services.clock.now_ms(),
+            wall_ms: None,
+            input,
+        });
         let due = self
             .services
             .clock
@@ -515,6 +628,20 @@ impl AttemptRunner {
             }), None, None, duration)),
         };
         self.clear_timer(&job.job_id);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            if reply.is_err() {
+                value.speed = None;
+            } else if let Some(speed) = value.speed.as_mut() {
+                speed.wall_ms = Some(
+                    self.services
+                        .clock
+                        .now_ms()
+                        .saturating_sub(speed.started_at_ms),
+                );
+            }
+        }
         let mut report = reply.map_err(outcome::refusal)?;
         if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
             output.bias_applied = applied;
@@ -595,6 +722,8 @@ impl JobRunner for AttemptRunner {
                 timer: Arc::new(Notify::new()),
                 observation_stop: Arc::new(Notify::new()),
                 observations_interrupted: Arc::new(AtomicBool::new(false)),
+                speed: None,
+                report_attempted: false,
             },
         );
         self.progress

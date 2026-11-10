@@ -5,6 +5,7 @@ use cortexkit_role_media::errors::{routing_refusal_class, Refusal, RefusalClass,
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     describe::{check_describe, RoleDescribe},
+    engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveAnswer, AccountObserveRequest},
     wire::read_reply,
 };
@@ -134,6 +135,18 @@ fn routing_error(error: PeerError) -> Refusal {
 
 #[async_trait]
 impl RoutingService for RoutingClient {
+    async fn engine_report(
+        &self,
+        request: EngineReportRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        self.request("route.engine_report", &request).await
+    }
+    async fn engine_eval(
+        &self,
+        request: EngineEvalRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        self.request("route.engine_eval", &request).await
+    }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         self.request("route.account_for", &request).await
     }

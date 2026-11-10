@@ -1,4 +1,4 @@
-use super::{audio, validate, JobService};
+use super::{audio, validate, EvaluationSubmission, JobOrigin, JobService};
 use crate::{
     clock::Clock,
     objects::ObjectService,
@@ -30,6 +30,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 1,
     sql: include_str!("schema.sql"),
+}, Migration {
+    module: "jobs",
+    version: 2,
+    sql: "ALTER TABLE jobs ADD COLUMN origin TEXT CHECK(origin IS NULL OR origin='operator_eval');",
 }];
 
 #[derive(Clone, Debug)]
@@ -60,6 +64,7 @@ pub struct RunJob {
     pub request: SubmitRequest,
     pub engine: Engine,
     pub decoded_duration_ms: Option<u64>,
+    pub origin: Option<JobOrigin>,
 }
 
 /// The lane owns scheduling, not engine execution. A runner's barrier observes
@@ -163,7 +168,7 @@ impl Jobs {
 
     fn rows(&self) -> Result<Vec<Row>, Refusal> {
         let store = self.0.store.lock().map_err(|_| storage())?;
-        let mut statement = store.connection().prepare("SELECT rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended FROM jobs ORDER BY rowid").map_err(db)?;
+        let mut statement = store.connection().prepare("SELECT rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin FROM jobs ORDER BY rowid").map_err(db)?;
         let rows = statement
             .query_map([], |row| {
                 let request: String = row.get(3)?;
@@ -185,6 +190,9 @@ impl Jobs {
                         request: serde_json::from_str(&request).map_err(parse)?,
                         engine: serde_json::from_str(&engine).map_err(parse)?,
                         decoded_duration_ms: row.get(5)?,
+                        origin: row
+                            .get::<_, Option<String>>(14)?
+                            .map(|_| JobOrigin::OperatorEval),
                     },
                     status: row.get(6)?,
                     slot: row.get(7)?,
@@ -239,7 +247,10 @@ impl Jobs {
     }
 
     fn interactive(&self, row: &Row) -> bool {
+        // Reference evaluation must leave the reserved interactive slot free
+        // even when its clips are short enough to qualify as phone work.
         row.run.request.kind == Kind::Transcribe
+            && row.run.origin.is_none()
             && row.run.decoded_duration_ms.is_some_and(|duration| {
                 u128::from(duration) <= u128::from(self.0.options.interactive_max_s) * 1_000
             })
@@ -526,18 +537,21 @@ impl AdmissionWork for Jobs {
     }
 }
 
-#[async_trait]
-impl JobService for Jobs {
-    async fn submit(
+impl Jobs {
+    async fn submit_request(
         &self,
         principal: &str,
         request: SubmitRequest,
+        pinned: Option<&EvaluationSubmission>,
     ) -> Result<SubmitAnswer, Refusal> {
         let gate = self.0.gate.lock().await;
         validate::shape(&request)?;
         if let Some(row) = self.rows()?.into_iter().find(|row| {
             row.run.principal == principal && row.run.request.client_job_id == request.client_job_id
         }) {
+            if pinned.is_none() && row.run.origin.is_some() {
+                return Err(field_error("invalid_params", "decision_id"));
+            }
             if let Some(field) = ["kind", "input", "model", "decision_id", "deadline_ms"]
                 .into_iter()
                 .find(|field| {
@@ -550,6 +564,11 @@ impl JobService for Jobs {
             return Ok(SubmitAnswer::new(row.run.job_id));
         }
         let engine = validate::matching(&request, &self.0.engines)?;
+        if pinned.is_some_and(|pin| {
+            pin.provider != engine.provider || pin.model != engine.model || engine.local
+        }) {
+            return Err(field_error("invalid_params", "model"));
+        }
         validate::limits(&request, &engine)?;
         let mut decoded_duration_ms = None;
         for (field, value) in validate::media(&request) {
@@ -574,7 +593,9 @@ impl JobService for Jobs {
             .decision_id
             .as_ref()
             .is_some_and(|id| id.chars().count() > 256)
-            || (!engine.local && request.decision_id.as_ref().is_none_or(|id| id.is_empty()))
+            || (pinned.is_none()
+                && !engine.local
+                && request.decision_id.as_ref().is_none_or(|id| id.is_empty()))
         {
             return Err(field_error("invalid_params", "decision_id"));
         }
@@ -618,7 +639,7 @@ impl JobService for Jobs {
                         .reference_for_job_in_transaction(&tx, principal, value, &field, &id)?;
                 }
             }
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval")]).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(())
         })();
@@ -644,6 +665,37 @@ impl JobService for Jobs {
         // submit refusal which would falsely promise that nothing was persisted.
         let _ = self.dispatch().await;
         Ok(SubmitAnswer::new(id))
+    }
+}
+
+#[async_trait]
+impl JobService for Jobs {
+    async fn submit(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.submit_request(principal, request, None).await
+    }
+
+    async fn submit_evaluation(
+        &self,
+        principal: &str,
+        submission: EvaluationSubmission,
+    ) -> Result<SubmitAnswer, Refusal> {
+        if submission.input.object_id.is_none() || submission.origin != JobOrigin::OperatorEval {
+            return Err(field_error("invalid_params", "input.audio"));
+        }
+        let request = SubmitRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            Kind::Transcribe,
+            JobInput::Transcribe(
+                TranscribeInput::new(submission.input.clone()).with_language("en".into()),
+            ),
+            submission.model.clone(),
+        );
+        self.submit_request(principal, request, Some(&submission))
+            .await
     }
 
     async fn status(

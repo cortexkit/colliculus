@@ -347,7 +347,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "media.upload_commit",
             "media.submit",
             "media.cancel",
-            "usage.ack"
+            "usage.ack",
+            "colliculus.eval_start"
         ]
     );
     assert_eq!(
@@ -359,7 +360,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "media.result",
             "context.for_agent",
             "usage.read",
-            "role.describe"
+            "role.describe",
+            "colliculus.eval_status"
         ]
     );
 }
