@@ -27,8 +27,8 @@ async fn each_attempt_reads_its_admitted_id_once_without_caching() {
             .get_scoped("invented-admission-credential")
             .await
             .unwrap();
-        assert_eq!(credential.record_version, "11");
-        let exposed = String::from_utf8(credential.expose().to_vec()).unwrap();
+        assert_eq!(credential.credential.record_version, "11");
+        let exposed = String::from_utf8(credential.credential.expose().to_vec()).unwrap();
         assert!(!format!("{credential:?}").contains(&exposed));
         assert_eq!(recording.calls().len(), 1);
     }
@@ -40,14 +40,14 @@ async fn each_attempt_reads_its_admitted_id_once_without_caching() {
     assert_eq!(recording.calls().len(), 2);
     {
         let credential = vault.get_scoped("invented-other-credential").await.unwrap();
-        assert_eq!(credential.record_version, "21");
+        assert_eq!(credential.credential.record_version, "21");
     }
     {
         let credential = vault
             .get_scoped("invented-admission-credential")
             .await
             .unwrap();
-        assert_eq!(credential.record_version, "12");
+        assert_eq!(credential.credential.record_version, "12");
     }
     assert_eq!(
         recording.calls(),
@@ -121,7 +121,7 @@ async fn only_openai_401_reports_the_served_numeric_version() {
         report_provider_auth_failure(
             &vault,
             "invented-report-credential",
-            &credential.record_version,
+            &credential.credential.record_version,
             "openai",
             401,
         )
@@ -143,7 +143,7 @@ async fn only_openai_401_reports_the_served_numeric_version() {
             report_provider_auth_failure(
                 &vault,
                 "invented-report-credential",
-                &credential.record_version,
+                &credential.credential.record_version,
                 provider,
                 status,
             )
@@ -173,8 +173,8 @@ async fn only_openai_401_reports_the_served_numeric_version() {
             None
         );
     }
-    // Direct calls must also skip status 403, despite Claustrum supporting it.
-    assert!(!vault
+    // Descriptor-based reporting may use 403; the legacy helper above remains gated.
+    assert!(vault
         .report_auth_failure("invented-report-credential", 7, 403)
         .await
         .unwrap());
@@ -189,6 +189,39 @@ async fn only_openai_401_reports_the_served_numeric_version() {
                 record_version: u64::MAX,
                 provider_status: 401,
             },
+            VaultCall::ReportAuthFailure {
+                credential_id: "invented-report-credential".into(),
+                record_version: 7,
+                provider_status: 403,
+            },
         ]
     );
+}
+
+#[tokio::test]
+async fn scripted_descriptor_is_served_with_the_same_credential_version() {
+    use colliculus_engines::engine::{AuthDescriptor, AuthScheme, KeyDescriptor};
+    let recording = Arc::new(RecordingVault::new());
+    let descriptor = KeyDescriptor {
+        auth: Some(AuthDescriptor {
+            header: "x-invented-auth".into(),
+            scheme: AuthScheme::Raw,
+        }),
+        hosts: Some(vec![]),
+        invalid_key: None,
+    };
+    recording.script(
+        "invented-described-credential",
+        vec![VaultReply::Described(ScopedCredential {
+            credential: ResolvedCredential::new(Vec::new(), "73".into(), None),
+            descriptor: descriptor.clone(),
+        })],
+    );
+    let vault = ScopedVault::new(recording);
+    let served = vault
+        .get_scoped("invented-described-credential")
+        .await
+        .unwrap();
+    assert_eq!(served.credential.record_version, "73");
+    assert_eq!(served.descriptor, descriptor);
 }

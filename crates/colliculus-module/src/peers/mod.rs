@@ -1,8 +1,8 @@
 //! Peer injection boundary; live clients and recording fakes are installed at startup.
 
+pub use crate::vault::KeySource;
 pub use colliculus_core::routing::{RoutingService, StubRouting};
 use colliculus_core::{objects::not_implemented, store::Migration};
-pub use cortexkit_claustrum_client::CredentialResolver;
 use cortexkit_role_media::errors::Refusal;
 
 mod routing;

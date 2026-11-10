@@ -23,7 +23,13 @@ fn vault(replies: Vec<Result<Vec<u8>, PeerError>>) -> (ScopedVault, Arc<Transpor
     });
     let resolver =
         ClaustrumCredentialResolver::with_target(Arc::new(ScopedTarget(transport.clone())), 0);
-    (ScopedVault::new(Arc::new(resolver)), transport)
+    (
+        ScopedVault::new(Arc::new(ClientSource {
+            resolver: Arc::new(resolver),
+            watch: None,
+        })),
+        transport,
+    )
 }
 
 #[test]
@@ -42,19 +48,20 @@ async fn sdk_transport_sends_scoped_read_and_exact_report_params() {
     let (vault, transport) = vault(vec![
         Ok(serde_json::to_vec(&json!({"result": {
             "payload": bytes,
-            "record_version": "37",
+            "record_version": 37,
         }}))
         .unwrap()),
         Ok(serde_json::to_vec(&json!({"result": {"accepted": true}})).unwrap()),
     ]);
     let credential = vault.get_scoped("invented-wire-credential").await.unwrap();
-    assert!(credential.expose() == bytes);
-    assert_eq!(credential.record_version, "37");
+    assert!(credential.credential.expose() == bytes);
+    assert_eq!(credential.credential.record_version, "37");
+    assert_eq!(credential.descriptor, KeyDescriptor::default());
     assert_eq!(
         report_provider_auth_failure(
             &vault,
             "invented-wire-credential",
-            &credential.record_version,
+            &credential.credential.record_version,
             "openai",
             401,
         )
@@ -119,4 +126,137 @@ async fn auth_report_refusal_is_safe_and_is_not_retried() {
     assert_eq!(refusal.detail.class, RefusalClass::Transient);
     assert_eq!(refusal.detail.retry_after_ms, Some(5_000));
     assert_eq!(transport.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_listing_maps_only_explicit_openai_and_google_provider_ids() {
+    let row = ListedCredential {
+        id: "invented-list-credential".into(),
+        categories: vec!["media-provider".into()],
+        provider_ids: vec![
+            "google".into(),
+            "openai".into(),
+            "invented-provider".into(),
+            "openai".into(),
+        ],
+        state: "active".into(),
+        ..ListedCredential::default()
+    };
+    assert_eq!(
+        map_listed(row.clone()),
+        vec![
+            ListedKey {
+                credential_id: row.id.clone(),
+                provider: Some("google".into()),
+                usable: true,
+                hosts: None
+            },
+            ListedKey {
+                credential_id: row.id.clone(),
+                provider: Some("openai".into()),
+                usable: true,
+                hosts: None
+            },
+        ]
+    );
+    let mut unmapped = row.clone();
+    unmapped.provider_ids = vec!["invented-provider".into()];
+    unmapped.serves = vec!["openai".into(), "google".into()];
+    assert_eq!(map_listed(unmapped)[0].provider, None);
+    let mut not_media = row.clone();
+    not_media.categories = vec!["invented-category".into()];
+    assert!(map_listed(not_media).is_empty());
+    for state in ["", "invented-state", "ACTIVE", "needs_reauth", "disabled"] {
+        let mut inactive = row.clone();
+        inactive.state = state.into();
+        assert!(map_listed(inactive).iter().all(|key| !key.usable));
+    }
+}
+
+#[tokio::test]
+async fn sdk_list_sends_metadata_only_and_maps_the_scoped_rows() {
+    let (vault, transport) = vault(vec![Ok(serde_json::to_vec(&json!({"result": {
+        "credentials": [{ "id": "invented-listed-credential", "categories": ["media-provider"],
+            "type": "api_key", "serves": [], "provider_ids": ["openai"],
+            "state": "active", "record_version": 3, "operations": ["read"] }],
+        "view": "invented-view"
+    }}))
+    .unwrap())]);
+    assert_eq!(
+        vault.list().await.unwrap(),
+        vec![ListedKey {
+            credential_id: "invented-listed-credential".into(),
+            provider: Some("openai".into()),
+            usable: true,
+            hosts: None,
+        }]
+    );
+    assert_eq!(
+        *transport.calls.lock().unwrap(),
+        vec![("credential.list_scoped".into(), json!({}))]
+    );
+}
+
+#[tokio::test]
+async fn structured_module_refusals_keep_their_credential_class() {
+    for (code, class, expected) in [
+        ("auth_required", "permanent", RefusalClass::Permanent),
+        ("invented-unavailable", "transient", RefusalClass::Transient),
+        ("invented-denied", "unauthorized", RefusalClass::Permanent),
+    ] {
+        let (vault, _) = vault(vec![Err(PeerError::Refused(
+            json!({"code": code, "message": "not forwarded", "detail": {"class": class}}),
+        ))]);
+        let refusal = vault
+            .get_scoped("invented-refused-credential")
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.detail.class, expected);
+        assert_eq!(
+            refusal.message,
+            "Credential invented-refused-credential is unavailable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn watch_decoder_yields_changes_and_closes_on_invalid_or_terminal_input() {
+    let valid = serde_json::to_vec(&json!({"kind": "changed", "epoch": "invented-epoch", "seq": 1, "view": "invented-view", "keys": "invented-digest"})).unwrap();
+    let mut changes = decode_changes(futures_util::stream::iter(vec![
+        valid.clone(),
+        vec![],
+        valid.clone(),
+    ]));
+    assert_eq!(changes.next().await, Some(()));
+    assert_eq!(changes.next().await, None);
+    let mut ended = decode_changes(futures_util::stream::iter(vec![valid]));
+    assert_eq!(ended.next().await, Some(()));
+    assert_eq!(ended.next().await, None);
+}
+
+#[test]
+fn watch_uses_the_same_reserved_identity_and_route_options_as_unary_reads() {
+    use std::{collections::BTreeMap, time::Duration};
+    use subc_client_rs::ConsumerIdentity;
+    let options = CallOptions {
+        consumer_identity: Some(ConsumerIdentity {
+            module_id: "invented-module".into(),
+            launch_nonce: uuid::Uuid::new_v4().to_string(),
+        }),
+        timeout: Duration::from_secs(3),
+        route_retry_deadline: Duration::from_secs(7),
+        role_versions: Some(BTreeMap::from([("media-provider".into(), "1".into())])),
+        ..CallOptions::default()
+    };
+    let watch = watch_options(&options);
+    assert!(watch.consumer_identity == options.consumer_identity);
+    assert_eq!(watch.route_open_timeout, options.timeout);
+    assert_eq!(watch.route_retry_deadline, options.route_retry_deadline);
+    assert_eq!(watch.priority, options.priority);
+    assert_eq!(watch.admission_class, options.admission_class);
+    assert_eq!(watch.role_versions, options.role_versions);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&watch_request()).unwrap(),
+        json!({"method": "auth.watch_scoped", "params": {}})
+    );
 }

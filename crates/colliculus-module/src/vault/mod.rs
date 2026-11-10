@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use colliculus_core::{objects::not_implemented, store::Migration};
 use cortexkit_claustrum_client::{
-    CredentialErrorClass, CredentialResolver, CredentialResolverError, ResolvedCredential,
+    CredentialErrorClass, CredentialResolverError, ResolvedCredential,
 };
 use cortexkit_role_media::errors::{
     truncate_failure_message, Refusal, RefusalClass, RefusalDetail,
@@ -11,7 +11,13 @@ use cortexkit_role_media::errors::{
 use std::sync::Arc;
 use subc_client_rs::consumer::{CallOptions, SubcConsumer};
 
+mod inventory;
+mod source;
 mod transport;
+pub use inventory::{InventorySnapshot, VaultInventory};
+pub use source::{
+    effective_key, EffectiveKey, KeyChanges, KeySource, ListedKey, ScopeMismatch, ScopedCredential,
+};
 
 pub fn migrations() -> &'static [Migration] {
     &[]
@@ -19,8 +25,14 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait VaultService: Send + Sync {
-    async fn get_scoped(&self, _credential_id: &str) -> Result<ResolvedCredential, Refusal> {
+    async fn get_scoped(&self, _credential_id: &str) -> Result<ScopedCredential, Refusal> {
         Err(not_implemented("vault.get_scoped"))
+    }
+    async fn list(&self) -> Result<Vec<ListedKey>, Refusal> {
+        Err(not_implemented("vault.list"))
+    }
+    async fn watch(&self) -> Result<KeyChanges, Refusal> {
+        Err(not_implemented("vault.watch"))
     }
     async fn report_auth_failure(
         &self,
@@ -39,29 +51,37 @@ impl VaultService for StubVault {}
 /// Resolves each attempt independently; only the caller owns the returned secret.
 /// `ResolvedCredential` redacts its Debug output and clears its payload on drop.
 pub struct ScopedVault {
-    resolver: Arc<dyn CredentialResolver>,
+    source: Arc<dyn KeySource>,
 }
 
 impl ScopedVault {
-    pub fn new(resolver: Arc<dyn CredentialResolver>) -> Self {
-        Self { resolver }
+    pub fn new(source: Arc<dyn KeySource>) -> Self {
+        Self { source }
     }
 
     /// Reuses the module's consumer. The caller must supply the options returned by
     /// `service::lifecycle::launch_call_options()` so the vault can authorize reads
     /// against the grants for the module's reserved:colliculus principal.
     pub fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
-        Self::new(transport::resolver(consumer, options))
+        Self::new(transport::source(consumer, options))
     }
 }
 
 #[async_trait]
 impl VaultService for ScopedVault {
-    async fn get_scoped(&self, credential_id: &str) -> Result<ResolvedCredential, Refusal> {
-        self.resolver
+    async fn get_scoped(&self, credential_id: &str) -> Result<ScopedCredential, Refusal> {
+        self.source
             .get_scoped(credential_id)
             .await
             .map_err(|error| credential_unavailable(credential_id, error.class))
+    }
+
+    async fn list(&self) -> Result<Vec<ListedKey>, Refusal> {
+        self.source.list().await.map_err(inventory_unavailable)
+    }
+
+    async fn watch(&self) -> Result<KeyChanges, Refusal> {
+        self.source.watch().await.map_err(inventory_unavailable)
     }
 
     async fn report_auth_failure(
@@ -70,15 +90,19 @@ impl VaultService for ScopedVault {
         record_version: u64,
         status: u16,
     ) -> Result<bool, Refusal> {
-        // Media adapters report only OpenAI 401, not the vault's broader 403 surface.
-        if status != 401 {
-            return Ok(false);
-        }
-        self.resolver
+        self.source
             .report_auth_failure(credential_id, record_version, status)
             .await
             .map_err(|error| credential_unavailable(credential_id, error.class))
     }
+}
+
+fn inventory_unavailable(_error: CredentialResolverError) -> Refusal {
+    Refusal::new(
+        "credential_unavailable".into(),
+        "Credential inventory is unavailable".into(),
+        RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5_000),
+    )
 }
 
 /// Reports only OpenAI's HTTP 401 and only for a numeric served record version.

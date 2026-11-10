@@ -769,7 +769,10 @@ struct ExpiringVault {
 }
 #[async_trait]
 impl VaultService for ExpiringVault {
-    async fn get_scoped(&self, credential: &str) -> Result<ResolvedCredential, Refusal> {
+    async fn get_scoped(
+        &self,
+        credential: &str,
+    ) -> Result<crate::vault::ScopedCredential, Refusal> {
         let result = self.vault.get_scoped(credential).await;
         self.peer.advance_clock(1_000_000);
         result
