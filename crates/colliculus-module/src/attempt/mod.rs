@@ -1,4 +1,13 @@
-//! Attempt orchestration boundary. No stub starts engine work.
+//! One-attempt engine execution and atomic accounting, shared by live and scripted engines.
+
+mod outcome;
+mod runner;
+mod tracking;
+
+pub use runner::{AttemptRunner, RunnerServices};
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
 
 use async_trait::async_trait;
 use colliculus_core::{objects::not_implemented, store::Migration};

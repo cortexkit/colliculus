@@ -32,6 +32,7 @@ use subc_client_rs::HandlerOutcome;
 
 mod empty;
 mod inputs;
+mod real;
 #[cfg(test)]
 mod tests;
 
@@ -90,7 +91,7 @@ fn setup_error(error: impl std::fmt::Debug) -> SubjectError {
 
 impl Harness {
     pub async fn new() -> SubjectResult<Self> {
-        Self::with_factory(Arc::new(empty::services)).await
+        Self::with_factory(Arc::new(real::services)).await
     }
 
     pub async fn with_factory(factory: ServiceFactory) -> SubjectResult<Self> {

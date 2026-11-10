@@ -1,0 +1,629 @@
+use super::{
+    outcome,
+    tracking::{Activity, Progress, Tracked},
+};
+use crate::{
+    config::Config,
+    vault::{report_provider_auth_failure, VaultService},
+};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::{
+    clock::Clock,
+    jobs::{JobRunner, RunJob},
+    objects::ObjectService,
+    routing::RoutingService,
+    usage::UsageService,
+};
+use colliculus_engines::engine::{
+    ClassifiedOutcome, Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
+};
+use cortexkit_role_media::{
+    bias::{privacy_for, trim_bias, BiasApplied},
+    errors::{Failure, Refusal, RefusalClass},
+    jobs::{JobInput, JobOutput},
+    usage::{
+        ChargeBasis, Measure, Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
+    },
+};
+use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::sync::Notify;
+
+pub struct RunnerServices {
+    pub clock: Arc<dyn Clock>,
+    pub objects: Arc<dyn ObjectService>,
+    pub routing: Arc<dyn RoutingService>,
+    pub usage: Arc<dyn UsageService>,
+    pub vault: Arc<dyn VaultService>,
+}
+
+#[derive(Clone)]
+struct Pending {
+    job: RunJob,
+    record: Option<UsageRecord>,
+    outcome: Option<Result<JobOutput, Failure>>,
+    error: Option<EngineFailure>,
+    record_version: Option<String>,
+    deadline: Option<u64>,
+    timer: Arc<Notify>,
+    observation_stop: Arc<Notify>,
+    observations_interrupted: Arc<AtomicBool>,
+}
+
+pub struct AttemptRunner {
+    services: RunnerServices,
+    engines: BTreeMap<String, Arc<dyn Engine>>,
+    config: Config,
+    groups: Mutex<Vec<String>>,
+    pending: Mutex<BTreeMap<String, Pending>>,
+    progress: Arc<Progress>,
+    stopped: AtomicBool,
+}
+
+impl AttemptRunner {
+    pub fn new(
+        services: RunnerServices,
+        engines: BTreeMap<String, Arc<dyn Engine>>,
+        config: Config,
+    ) -> Self {
+        Self {
+            services,
+            engines,
+            config,
+            groups: Mutex::default(),
+            pending: Mutex::default(),
+            progress: Arc::default(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_routing_groups(&self, groups: Vec<String>) {
+        *self.groups.lock().unwrap() = groups;
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn forget_ended(&self) {
+        let mut progress = self.progress.jobs.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        progress.retain(|id, state| {
+            if state.ended {
+                pending.remove(id);
+            }
+            !state.ended
+        });
+    }
+
+    pub fn active(&self, job: &str) -> bool {
+        self.progress
+            .jobs
+            .lock()
+            .unwrap()
+            .get(job)
+            .is_some_and(|state| !state.ended)
+    }
+
+    pub fn interrupt_observations(&self, job: &str) {
+        if let Some(value) = self.pending.lock().unwrap().get(job) {
+            value
+                .observations_interrupted
+                .store(true, Ordering::Release);
+            value.observation_stop.notify_one();
+        }
+    }
+
+    pub fn next_timer_ms(&self) -> Option<u64> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|value| value.deadline)
+            .min()
+    }
+
+    pub fn fire_timer(&self, now: u64) {
+        for pending in self.pending.lock().unwrap().values_mut() {
+            if pending.deadline.is_some_and(|due| due <= now) {
+                pending.deadline = None;
+                pending.timer.notify_one();
+            }
+        }
+    }
+
+    async fn wait_until(&self, id: &str, due: u64) {
+        let timer = {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(id).unwrap();
+            value.deadline = Some(due);
+            value.timer = Arc::new(Notify::new());
+            value.timer.clone()
+        };
+        if self.services.clock.now_ms() < due {
+            timer.notified().await;
+        }
+    }
+
+    fn clear_timer(&self, id: &str) {
+        if let Some(value) = self.pending.lock().unwrap().get_mut(id) {
+            value.deadline = None;
+        }
+    }
+
+    async fn observe(&self, id: &str, request: AccountObserveRequest) -> bool {
+        let due = self
+            .services
+            .clock
+            .now_ms()
+            .saturating_add(self.config.renewal_retry_ms.max(1));
+        let result = tokio::select! {
+            result = self.services.routing.account_observe(request) => result.is_ok(),
+            _ = self.wait_until(id, due) => false,
+        };
+        self.clear_timer(id);
+        result
+    }
+
+    async fn release(&self, job: &RunJob) {
+        if !job.engine.local {
+            let admission = format!("{}/1", job.job_id);
+            self.observe(
+                &job.job_id,
+                AccountObserveRequest::new(
+                    format!("{admission}/finished"),
+                    ObserveKind::RunFinished,
+                )
+                .with_admission_id(admission)
+                .with_observed_at_ms(self.services.clock.now_ms()),
+            )
+            .await;
+        }
+    }
+
+    async fn failure_observation(&self, value: &Pending) {
+        let Some(EngineFailure::Classified {
+            outcome,
+            provider_code,
+            retry_after_ms,
+            ..
+        }) = &value.error
+        else {
+            return;
+        };
+        let job = &value.job;
+        if job.engine.local {
+            return;
+        }
+        let (kind, suffix) = match outcome {
+            ClassifiedOutcome::CredentialInvalid | ClassifiedOutcome::Billing => {
+                (ObserveKind::CredentialRefused, "credential_refused")
+            }
+            ClassifiedOutcome::RateLimited => (ObserveKind::TransientBackoff, "backoff"),
+            _ => return,
+        };
+        if *outcome == ClassifiedOutcome::CredentialInvalid {
+            if let (Some(version), Some(record)) = (&value.record_version, &value.record) {
+                if let Some(credential) = &record.credential_ref {
+                    let _ = report_provider_auth_failure(
+                        self.services.vault.as_ref(),
+                        credential,
+                        version,
+                        &job.engine.provider,
+                        401,
+                    )
+                    .await;
+                }
+            }
+        }
+        let groups = self.groups.lock().unwrap().clone();
+        if !groups.iter().any(|group| group == "observe_backoff")
+            || (kind == ObserveKind::CredentialRefused
+                && !groups
+                    .iter()
+                    .any(|group| group == "observe_credential_refused"))
+        {
+            return;
+        }
+        let admission = format!("{}/1", job.job_id);
+        let mut request = AccountObserveRequest::new(format!("{admission}/{suffix}"), kind.clone())
+            .with_admission_id(admission)
+            .with_observed_at_ms(self.services.clock.now_ms());
+        if let Some(code) = provider_code
+            .as_ref()
+            .filter(|code| !code.is_empty() && code.chars().count() <= 128)
+        {
+            request.provider_code = Some(code.clone());
+        }
+        if kind == ObserveKind::TransientBackoff {
+            request.retry_at_ms = Some(
+                self.services
+                    .clock
+                    .now_ms()
+                    .saturating_add(retry_after_ms.unwrap_or(20_000)),
+            );
+        }
+        // A failed observation cannot change the already committed outcome. Reuse
+        // its event id so a delayed answer cannot produce a second observation.
+        for retry in 0..=3 {
+            if self.observe(&job.job_id, request.clone()).await {
+                return;
+            }
+            if retry < 3 {
+                self.wait_until(
+                    &job.job_id,
+                    self.services.clock.now_ms().saturating_add(1_000),
+                )
+                .await;
+            }
+        }
+        eprintln!("routing failure observation was not acknowledged");
+    }
+
+    async fn complete(&self, id: &str) -> Result<(), Refusal> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(colliculus_core::objects::not_implemented("stopped attempt"));
+        }
+        let value = self.pending.lock().unwrap().get(id).unwrap().clone();
+        if let Some(mut record) = value.record.clone() {
+            record.finished_at_ms = self.services.clock.now_ms();
+            let outcome = value.outcome.clone().unwrap_or_else(|| {
+                Err(Failure::new(
+                    "attempt_stopped".into(),
+                    RefusalClass::Transient,
+                    "attempt stopped before a reply".into(),
+                ))
+            });
+            self.services
+                .usage
+                .finalize_attempt(record, outcome)
+                .await?;
+            if !value.observations_interrupted.load(Ordering::Acquire) {
+                tokio::select! {
+                    biased;
+                    _ = value.observation_stop.notified() => {},
+                    _ = self.failure_observation(&value) => {},
+                }
+                self.clear_timer(id);
+            }
+        }
+        self.release(&value.job).await;
+        Ok(())
+    }
+
+    /// Jobs aborts its task after persisting cancellation, deadline or lapse. The
+    /// retained reply snapshot lets the lifecycle owner finish accounting without
+    /// detached tasks that could write after a replacement instance starts.
+    pub async fn reap(&self) -> Result<(), Refusal> {
+        let aborted: Vec<_> = self
+            .progress
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| state.aborted && !state.ended)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in aborted {
+            self.complete(&id).await?;
+            self.progress
+                .jobs
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .ended = true;
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, job: &RunJob) -> Result<JobOutput, Failure> {
+        let result = self.send(job).await;
+        if let Some(value) = self.pending.lock().unwrap().get_mut(&job.job_id) {
+            value.outcome = Some(result.clone());
+        }
+        if self.complete(&job.job_id).await.is_err() {
+            // Do not let Jobs commit an outcome alone after accounting failed.
+            // Shutdown leaves the durable start for recovery at restart.
+            eprintln!("attempt finalization failed; durable recovery required");
+            std::future::pending::<()>().await;
+        }
+        result
+    }
+
+    async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
+        let engine = self.engines.get(&job.request.model).ok_or_else(|| {
+            outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
+        })?;
+        let media = if let JobInput::Transcribe(input) = &job.request.input {
+            if input.audio.object_id.is_some() {
+                self.services
+                    .objects
+                    .resolve_input(&job.principal, &input.audio, "input.audio")
+                    .await
+                    .map_err(outcome::refusal)?
+                    .1
+            } else {
+                STANDARD
+                    .decode(input.audio.data.as_deref().unwrap_or_default())
+                    .map_err(|_| {
+                        Failure::new(
+                            "invalid_params".into(),
+                            RefusalClass::Permanent,
+                            "invalid inline audio".into(),
+                        )
+                    })?
+            }
+        } else {
+            vec![]
+        };
+        let mut request = EngineRequest {
+            request: job.request.clone(),
+            media,
+            terms: vec![],
+            credential: None,
+            decoded_duration_ms: job.decoded_duration_ms.unwrap_or(0),
+        };
+        let mut applied = None;
+        if let JobInput::Transcribe(input) = &mut request.request.input {
+            if let Some(bias) = input.bias.take() {
+                let allowed = self.config.bias_forwarding
+                    && (job.engine.local
+                        || (self
+                            .config
+                            .bias_remote_providers
+                            .contains(&job.engine.provider)
+                            && privacy_for(&self.config.privacy, &job.request.kind).bias_remote));
+                let used = if allowed {
+                    let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
+                    let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
+                    request.terms = bias.terms.into_iter().take(trimmed.terms_used).collect();
+                    trimmed
+                } else {
+                    BiasApplied::new(0, bias.terms.len(), false)
+                };
+                applied = Some(used);
+            }
+        }
+        request.decoded_duration_ms = engine
+            .decoded_duration_ms(&request)
+            .await
+            .map_err(outcome::refusal)?;
+        if job
+            .engine
+            .max_duration_ms
+            .is_some_and(|max| request.decoded_duration_ms > max)
+        {
+            return Err(Failure::new(
+                "input_too_large".into(),
+                RefusalClass::Permanent,
+                "decoded audio exceeds the engine duration limit".into(),
+            )
+            .with_detail(
+                [
+                    ("field".into(), "input.audio".into()),
+                    ("limit".into(), "max_duration_ms".into()),
+                ]
+                .into(),
+            ));
+        }
+        let mut admission = None;
+        let mut version = None;
+        if !job.engine.local {
+            let live = self
+                .services
+                .routing
+                .live_admission(&job.job_id)
+                .await
+                .map_err(outcome::refusal)?;
+            let credential = self
+                .services
+                .vault
+                .get_scoped(&live.account.credential_id)
+                .await
+                .map_err(outcome::refusal)?;
+            request.credential = Some(EngineCredential::new(credential.expose().to_vec()));
+            version = Some(credential.record_version.clone());
+            admission = Some(live);
+            // A vault read can outlive its admission. Never persist a start or
+            // send with an account whose admission expired during that read.
+            let live = self
+                .services
+                .routing
+                .live_admission(&job.job_id)
+                .await
+                .map_err(outcome::refusal)?;
+            if admission.as_ref().unwrap().account.credential_id != live.account.credential_id {
+                return Err(Failure::new(
+                    "admission_lapsed".into(),
+                    RefusalClass::Transient,
+                    "routing credential changed before send".into(),
+                ));
+            }
+            admission = Some(live);
+        }
+        let started = self.services.clock.now_ms();
+        self.services
+            .usage
+            .attempt_started(&job.principal, &job.job_id, 1, started)
+            .await
+            .map_err(outcome::refusal)?;
+        let mut record = UsageRecord::new(
+            format!("{}/1", job.job_id),
+            job.principal.clone(),
+            job.engine.provider.clone(),
+            job.engine.model.clone(),
+            if job.engine.local {
+                ChargeBasis::Local
+            } else {
+                ChargeBasis::Vendor
+            },
+            UsageStatus::Cancelled,
+        )
+        .with_job_id(job.job_id.clone())
+        .with_times(started, started);
+        if let Some(live) = &admission {
+            record.credential_ref = Some(live.account.credential_id.clone());
+        }
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            value.record = Some(record);
+            value.record_version = version;
+        }
+        if admission.is_some() {
+            let id = format!("{}/1", job.job_id);
+            if !self
+                .observe(
+                    &job.job_id,
+                    AccountObserveRequest::new(
+                        format!("{id}/started"),
+                        ObserveKind::AdmissionStarted,
+                    )
+                    .with_admission_id(id)
+                    .with_observed_at_ms(started),
+                )
+                .await
+            {
+                eprintln!("routing attempt start was not acknowledged");
+            }
+            // Starting can await a router response. Re-check immediately at the
+            // send boundary as well as before accessing the vault.
+            self.services
+                .routing
+                .live_admission(&job.job_id)
+                .await
+                .map_err(outcome::refusal)?;
+        }
+        let duration = request.decoded_duration_ms;
+        let due = self
+            .services
+            .clock
+            .now_ms()
+            .saturating_add(self.config.vendor_timeout_s.saturating_mul(1_000));
+        let reply = tokio::select! {
+            result = engine.run(request) => result,
+            _ = self.wait_until(&job.job_id, due) => Ok(EngineReport::new(Err(EngineFailure::Classified {
+                outcome: ClassifiedOutcome::Unavailable, message: "vendor reply timed out".into(), provider_code: None, retry_after_ms: Some(5_000),
+            }), None, None, duration)),
+        };
+        self.clear_timer(&job.job_id);
+        let mut report = reply.map_err(outcome::refusal)?;
+        if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
+            output.bias_applied = applied;
+            if cortexkit_role_media::jobs::check_transcribe_output(output).is_err() {
+                report.outcome = Err(EngineFailure::Classified {
+                    outcome: ClassifiedOutcome::EmptyResult,
+                    message: "engine returned an empty transcript".into(),
+                    provider_code: None,
+                    retry_after_ms: None,
+                });
+            }
+        }
+        let has_reply = report.outcome.is_ok()
+            || matches!(
+                &report.outcome,
+                Err(EngineFailure::Classified {
+                    outcome: ClassifiedOutcome::EmptyResult | ClassifiedOutcome::MalformedReply,
+                    ..
+                })
+            );
+        let measurements = if has_reply {
+            report
+                .measurements
+                .filter(|values| !values.is_empty())
+                .unwrap_or_else(|| {
+                    if matches!(job.request.input, JobInput::Transcribe(_)) {
+                        vec![Measurement::new(
+                            MeasurementRole::InputAudio,
+                            Unit::Second,
+                            outcome::seconds(duration),
+                            Measure::Observed,
+                            Source::ProviderMeasured,
+                        )]
+                    } else {
+                        vec![]
+                    }
+                })
+        } else {
+            report.measurements.unwrap_or_default()
+        };
+        let mut pending = self.pending.lock().unwrap();
+        let value = pending.get_mut(&job.job_id).unwrap();
+        let record = value.record.as_mut().unwrap();
+        record.measurements = measurements;
+        if !job.engine.local {
+            record.vendor_request_id = report.vendor_request_id;
+        }
+        value.error = report.outcome.as_ref().err().cloned();
+        report.outcome.map_err(|error| outcome::failure(&error))
+    }
+}
+
+#[async_trait]
+impl JobRunner for AttemptRunner {
+    async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        self.pending.lock().unwrap().insert(
+            job.job_id.clone(),
+            Pending {
+                job: job.clone(),
+                record: None,
+                outcome: None,
+                error: None,
+                record_version: None,
+                deadline: None,
+                timer: Arc::new(Notify::new()),
+                observation_stop: Arc::new(Notify::new()),
+                observations_interrupted: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        self.progress
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(job.job_id.clone(), Activity::default());
+        Tracked {
+            future: Box::pin(self.execute(&job)),
+            progress: self.progress.clone(),
+            job: job.job_id.clone(),
+        }
+        .await
+    }
+
+    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+        loop {
+            let changed = self.progress.changed.notified();
+            self.reap()
+                .await
+                .expect("attempt accounting requires recovery");
+            let paused = {
+                let jobs = self.progress.jobs.lock().unwrap();
+                if dispatched.iter().all(|id| {
+                    jobs.get(id)
+                        .is_some_and(|state| state.ended || state.paused)
+                }) {
+                    Some(
+                        dispatched
+                            .iter()
+                            .filter(|id| jobs.get(*id).is_some_and(|state| !state.ended))
+                            .cloned()
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(paused) = paused {
+                return paused;
+            }
+            changed.await;
+        }
+    }
+}

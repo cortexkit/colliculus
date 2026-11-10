@@ -11,6 +11,138 @@ use tokio::{
 
 const CHILD: &str = "service::tests::wire::supervised_child";
 
+#[tokio::test]
+async fn routing_short_open_budget_opens_cold_routes_and_unknown_module_falls_through() {
+    use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    for refuse_first in [false, true] {
+        let daemon = Daemon::new().await;
+        let (consumer, accepted) = tokio::join!(
+            SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+            daemon.accept()
+        );
+        let consumer = Arc::new(consumer.unwrap());
+        let (mut socket, _) = accepted;
+        let transport = RoutingTransport::with_consumer(
+            consumer.clone(),
+            CallOptions {
+                route_retry_deadline: Duration::from_secs(5),
+                ..CallOptions::default()
+            },
+        );
+        let task = tokio::spawn(async move { transport.call("role.describe", json!({})).await });
+        let open = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&open.body).unwrap();
+        assert_eq!(body["op"], "route.open");
+        assert_eq!(body["target"]["module_id"], "prefrontal-routing");
+        let open = if refuse_first {
+            write_frame(
+                &mut socket,
+                FrameType::Error,
+                0,
+                open.header.corr,
+                json!({"code":"unknown_module", "message":"fixture absence"}),
+            )
+            .await;
+            let next = read_frame(&mut socket).await;
+            let body: Value = serde_json::from_slice(&next.body).unwrap();
+            // unknown_module is final within the SDK, so fallback is immediate.
+            assert_eq!(body["target"]["module_id"], "striatum");
+            next
+        } else {
+            open
+        };
+        write_frame(
+            &mut socket,
+            FrameType::Response,
+            0,
+            open.header.corr,
+            json!({"op":"route.open", "route_channel":31, "route_epoch":1}),
+        )
+        .await;
+        let request = read_frame(&mut socket).await;
+        assert_eq!(request.header.channel, 31);
+        write_frame(
+            &mut socket,
+            FrameType::Response,
+            31,
+            request.header.corr,
+            json!({"fixture":"answered"}),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&task.await.unwrap().unwrap()).unwrap(),
+            json!({"fixture":"answered"})
+        );
+        consumer.close().await;
+    }
+}
+
+#[tokio::test]
+async fn routing_target_unavailable_is_bounded_before_renamed_module_is_tried() {
+    use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    let daemon = Daemon::new().await;
+    let (consumer, accepted) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept()
+    );
+    let consumer = Arc::new(consumer.unwrap());
+    let (mut socket, _) = accepted;
+    let transport = RoutingTransport::with_consumer(
+        consumer.clone(),
+        CallOptions {
+            route_retry_deadline: Duration::from_secs(5),
+            ..CallOptions::default()
+        },
+    );
+    let task = tokio::spawn(async move { transport.call("role.describe", json!({})).await });
+    let started = tokio::time::Instant::now();
+    let mut attempts = 0;
+    loop {
+        let open = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&open.body).unwrap();
+        assert_eq!(body["op"], "route.open");
+        if body["target"]["module_id"] == "striatum" {
+            assert!(
+                attempts >= 2,
+                "the SDK should retry target_unavailable within the short budget"
+            );
+            assert!(started.elapsed() >= Duration::from_millis(750));
+            write_frame(
+                &mut socket,
+                FrameType::Response,
+                0,
+                open.header.corr,
+                json!({"op":"route.open", "route_channel":32, "route_epoch":1}),
+            )
+            .await;
+            let request = read_frame(&mut socket).await;
+            write_frame(
+                &mut socket,
+                FrameType::Response,
+                32,
+                request.header.corr,
+                json!({"fixture":"answered"}),
+            )
+            .await;
+            break;
+        }
+        assert_eq!(body["target"]["module_id"], "prefrontal-routing");
+        attempts += 1;
+        write_frame(
+            &mut socket,
+            FrameType::Error,
+            0,
+            open.header.corr,
+            json!({"code":"target_unavailable", "message":"fixture rollout"}),
+        )
+        .await;
+    }
+    assert!(task.await.unwrap().is_ok());
+    consumer.close().await;
+}
+
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0; HEADER_LEN];
     timeout(Duration::from_secs(5), stream.read_exact(&mut header))
@@ -235,6 +367,16 @@ async fn supervised_child() {
     let Ok(mode) = std::env::var("COLLICULUS_SERVICE_CHILD") else {
         return;
     };
+    if mode == "real" {
+        lifecycle::startup(crate::config::Config {
+            usage_reader: "reserved:callosum".into(),
+            context_readers: vec![],
+            ..crate::config::Config::default()
+        })
+        .await
+        .unwrap();
+        return;
+    }
     let recording = Arc::new(Recording::default());
     let handler = assembly(&recording);
     let job_lock = if mode == "locked" {
@@ -274,6 +416,95 @@ async fn supervised_child() {
     if let Some(task) = peer_calls {
         task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("real").await;
+    let (mut consumer, _) = daemon.accept().await;
+    let (mut module, _) = daemon.accept().await;
+    let hello = read_frame(&mut module).await;
+    let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
+    assert_eq!(hello_body["manifest"]["module_id"], "colliculus-fixture");
+    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[]})).await;
+    let open = read_frame(&mut consumer).await;
+    let body: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["target"]["module_id"], "prefrontal-routing");
+    assert_eq!(body["consumer_identity"]["module_id"], "colliculus-fixture");
+    assert_eq!(body["consumer_identity"]["launch_nonce"], daemon.nonce);
+    write_frame(
+        &mut consumer,
+        FrameType::Response,
+        0,
+        open.header.corr,
+        json!({"op":"route.open", "route_channel":30, "route_epoch":1}),
+    )
+    .await;
+    let request = read_frame(&mut consumer).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap()["method"],
+        "role.describe"
+    );
+    write_frame(
+        &mut consumer,
+        FrameType::Response,
+        30,
+        request.header.corr,
+        json!({"result":cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)}),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while health(&mut module).await["status"] != "ok" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    bind(&mut module).await;
+    let requests = [
+        (
+            "media.status",
+            json!({"job_id":"invented-job"}),
+            Some("unknown_job"),
+        ),
+        ("usage.read", json!({"limit":10}), None),
+        (
+            "context.for_agent",
+            json!({"agent_id":"invented-agent", "purpose":"bias"}),
+            Some("unknown_agent"),
+        ),
+        (
+            "media.upload_begin",
+            json!({"mime":"audio/wav", "bytes":4, "sha256":"a".repeat(64)}),
+            None,
+        ),
+    ];
+    for (index, (method, params, error)) in requests.into_iter().enumerate() {
+        write_frame(
+            &mut module,
+            FrameType::Request,
+            7,
+            100 + index as u64,
+            json!({"method":method, "params":params}),
+        )
+        .await;
+        let response = read_frame(&mut module).await;
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        if let Some(code) = error {
+            assert_eq!(response.header.ty, FrameType::Error);
+            assert_eq!(body["code"], code);
+        } else {
+            assert_eq!(response.header.ty, FrameType::Response);
+        }
+    }
+    assert!(daemon
+        .directory
+        .path()
+        .join("data/cortexkit/colliculus/media.sqlite")
+        .is_file());
+    drop(module);
+    exit_success(&mut child).await;
 }
 
 async fn bind(stream: &mut TcpStream) {

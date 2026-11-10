@@ -1,19 +1,21 @@
-use super::{internal_error, Handler, Services};
-use crate::peers::{RoutingClient, SubcPeerTransport};
+use super::{assemble, internal_error, migrate, AssemblyInputs, Handler};
+use crate::{config::Config, peers::RoutingClient, vault::ScopedVault};
 use colliculus_core::{
-    context::StubContext, jobs::StubJobs, objects::StubObjects, usage::StubUsage,
+    clock::{Clock, SystemClock},
+    store::Store,
 };
+use colliculus_engines::{engine::Engine, gemini::Gemini, openai::OpenAi};
 use cortexkit_role_media::errors::Refusal;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use subc_client_rs::{
     consumer::{CallOptions, ConsumerOptions, SubcConsumer},
     ConsumerIdentity, ModuleStopHandle, ServeOptions,
 };
-use subc_protocol::{BindIdentity, RouteTarget};
-
-/// The deployed routing module's daemon id. Its vault grant and phone exposure
-/// are both issued to this id, so a call to any other name never reaches routing.
-const ROUTING_MODULE_ID: &str = "prefrontal-routing";
 
 fn connection_path() -> Result<PathBuf, Refusal> {
     let mut args = std::env::args_os().skip(1);
@@ -50,30 +52,70 @@ pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
     })
 }
 
-pub(super) async fn startup() -> Result<(), Refusal> {
+fn store_path() -> Result<PathBuf, Refusal> {
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or_else(|| internal_error("data directory unavailable"))?;
+    Ok(root.join("cortexkit/colliculus/media.sqlite"))
+}
+
+pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let options = launch_call_options()?;
     let consumer = Arc::new(
         SubcConsumer::connect(&connection_path()?, ConsumerOptions::default())
             .await
             .map_err(|_| internal_error("consumer connection unavailable"))?,
     );
-    let routing = Arc::new(RoutingClient::new(Arc::new(SubcPeerTransport::new(
+    let routing = Arc::new(RoutingClient::new(Arc::new(
+        super::routing_transport::RoutingTransport::with_consumer(
+            consumer.clone(),
+            options.clone(),
+        ),
+    )));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let path = store_path()?;
+    std::fs::create_dir_all(path.parent().unwrap())
+        .map_err(|_| internal_error("data directory unavailable"))?;
+    let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
+    migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
+    let timeout = Duration::from_secs(config.vendor_timeout_s);
+    let openai: Arc<dyn Engine> =
+        Arc::new(OpenAi::new("https://api.openai.com").with_timeout(timeout));
+    let gemini: Arc<dyn Engine> =
+        Arc::new(Gemini::new("https://generativelanguage.googleapis.com").with_timeout(timeout));
+    let facts = crate::describe::engines();
+    let engines: BTreeMap<_, _> = facts
+        .iter()
+        .map(|fact| {
+            (
+                fact.model.clone(),
+                if fact.provider == "openai" {
+                    openai.clone()
+                } else {
+                    gemini.clone()
+                },
+            )
+        })
+        .collect();
+    let context = Arc::new(crate::context::service(
         consumer.clone(),
-        RouteTarget::ManagementSurface {
-            module_id: ROUTING_MODULE_ID.into(),
-        },
-        BindIdentity::new("colliculus", "peers"),
-        options,
-    ))));
-    // These placeholders refuse startup rather than bypass durable recovery.
-    let handler = Handler::new(Services {
-        objects: Arc::new(StubObjects),
-        jobs: Arc::new(StubJobs),
-        usage: Arc::new(StubUsage),
-        context: Arc::new(StubContext),
+        options.clone(),
+        clock.clone(),
+        &config,
+    ));
+    let vault = Arc::new(ScopedVault::with_consumer(consumer.clone(), options));
+    let handler = Handler::new(assemble(AssemblyInputs {
+        store: Arc::new(Mutex::new(store)),
+        clock,
         routing,
-        clock: Arc::new(colliculus_core::clock::SystemClock),
-    });
+        vault,
+        context,
+        engines,
+        facts,
+        config,
+    })?);
     let result = serve(handler).await;
     consumer.close().await;
     result
@@ -95,9 +137,16 @@ pub async fn serve(handler: Handler) -> Result<(), Refusal> {
         let _ = serving.await;
         return Err(error);
     }
-    serving
-        .await
-        .map_err(|_| internal_error("module connection failed"))
+    let result = tokio::select! {
+        result = &mut serving => result.map_err(|_| internal_error("module connection failed")),
+        result = handler.drive() => {
+            stop.stop();
+            let _ = serving.await;
+            result
+        },
+    };
+    let drained = handler.shutdown().await;
+    result.and(drained)
 }
 
 #[cfg(unix)]
