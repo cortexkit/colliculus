@@ -34,3 +34,4 @@ toml = "0.8"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
+zeroize = "1.9.1"

@@ -164,6 +164,7 @@ dependencies = [
  "symphonia",
  "tokio",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
