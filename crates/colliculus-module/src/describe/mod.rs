@@ -12,11 +12,31 @@ pub fn migrations() -> &'static [Migration] {
 }
 
 pub fn describe() -> Result<Describe, Refusal> {
-    Ok(Describe::new(
-        vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks],
-        engines(),
-    )
-    .with_jobs_survive_restart(true))
+    Ok(EngineCatalog::default().facts)
+}
+
+/// One set of engine and group facts feeds role.describe and the manifest's media declaration.
+#[derive(Clone)]
+pub struct EngineCatalog {
+    pub facts: Describe,
+}
+
+impl EngineCatalog {
+    pub fn new(facts: Describe) -> Self {
+        Self { facts }
+    }
+}
+
+impl Default for EngineCatalog {
+    fn default() -> Self {
+        Self::new(
+            Describe::new(
+                vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks],
+                engines(),
+            )
+            .with_jobs_survive_restart(true),
+        )
+    }
 }
 
 pub fn engines() -> Vec<Engine> {

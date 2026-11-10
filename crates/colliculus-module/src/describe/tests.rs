@@ -2,6 +2,26 @@ use super::*;
 use cortexkit_role_media::describe::check_describe;
 
 #[test]
+fn default_catalog_keeps_production_groups_and_engines() {
+    let catalog = EngineCatalog::default();
+    assert_eq!(catalog.facts, describe().unwrap());
+    assert_eq!(
+        catalog.facts.groups,
+        [Group::Jobs, Group::UsageFeed, Group::BiasPacks]
+    );
+    assert_eq!(
+        catalog
+            .facts
+            .engines
+            .iter()
+            .map(|engine| (engine.provider.as_str(), engine.model.as_str()))
+            .collect::<Vec<_>>(),
+        [("openai", "gpt-transcribe"), ("google", "gemini-3.8-flash")]
+    );
+    assert_eq!(catalog.facts.jobs_survive_restart, Some(true));
+}
+
+#[test]
 fn production_facts_pass_the_contract_checker() {
     let describe = describe().unwrap();
     check_describe(&describe).unwrap();

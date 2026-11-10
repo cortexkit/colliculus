@@ -1,4 +1,4 @@
-use super::{internal_error, manifest, Handler, Services};
+use super::{internal_error, Handler, Services};
 use crate::peers::{RoutingClient, SubcPeerTransport};
 use colliculus_core::{
     context::StubContext, jobs::StubJobs, objects::StubObjects, usage::StubUsage,
@@ -72,6 +72,7 @@ pub(super) async fn startup() -> Result<(), Refusal> {
         usage: Arc::new(StubUsage),
         context: Arc::new(StubContext),
         routing,
+        clock: Arc::new(colliculus_core::clock::SystemClock),
     });
     let result = serve(handler).await;
     consumer.close().await;
@@ -83,7 +84,7 @@ pub async fn serve(handler: Handler) -> Result<(), Refusal> {
     let stop = ModuleStopHandle::new();
     let serving = ServeOptions::default()
         .with_stop_handle(stop.clone())
-        .serve(manifest()?, handler.clone());
+        .serve(handler.manifest()?, handler.clone());
     tokio::pin!(serving);
     let recovered = tokio::select! {
         result = &mut serving => return result.map_err(|_| internal_error("module connection failed")),
