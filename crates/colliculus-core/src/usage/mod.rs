@@ -4,8 +4,14 @@ use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, usage::*};
 
+mod service;
+pub use service::Usage;
+
+#[cfg(test)]
+mod tests;
+
 pub fn migrations() -> &'static [Migration] {
-    &[]
+    service::MIGRATIONS
 }
 
 #[async_trait]
@@ -35,6 +41,18 @@ pub trait UsageService: Send + Sync {
     }
     async fn finalize(&self, _record: UsageRecord) -> Result<(), Refusal> {
         Err(not_implemented("usage.finalize"))
+    }
+    /// Commit the job outcome and immutable usage entry in one store transaction.
+    /// A cancellation that already committed keeps its status and clears the record's failure.
+    async fn finalize_attempt(
+        &self,
+        _record: UsageRecord,
+        _outcome: Result<
+            cortexkit_role_media::jobs::JobOutput,
+            cortexkit_role_media::errors::Failure,
+        >,
+    ) -> Result<(), Refusal> {
+        Err(not_implemented("usage.finalize_attempt"))
     }
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("usage.startup"))

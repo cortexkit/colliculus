@@ -308,6 +308,16 @@ impl Jobs {
                 .map_err(db)?;
         }
         if let Some(ended_at) = row.ended_at.filter(|_| !row.objects_ended) {
+            if let Some(output) = &row.output {
+                for value in validate::output_media(output) {
+                    if let Some(object) = &value.object_id {
+                        self.0
+                            .objects
+                            .reference_for_job(&row.run.principal, object, &row.run.job_id)
+                            .await?;
+                    }
+                }
+            }
             self.0.objects.job_ended(&row.run.job_id, ended_at).await?;
             self.0
                 .store
@@ -370,18 +380,16 @@ impl Jobs {
             .find(|row| row.run.job_id == id)
             .ok_or_else(|| refusal("unknown_job", false))?;
         if !matches!(row.status.as_str(), "queued" | "running") {
+            // Atomic accounting may already have fixed the outcome. Complete
+            // object retention and schedule the next job without repeating that write.
+            self.sync_objects(&row).await?;
+            self.refresh()?;
+            drop(_gate);
+            self.dispatch().await?;
             return Ok(());
         }
         match outcome {
             Ok(output) => {
-                for value in validate::output_media(&output) {
-                    if let Some(object) = &value.object_id {
-                        self.0
-                            .objects
-                            .reference_for_job(&row.run.principal, object, id)
-                            .await?;
-                    }
-                }
                 self.terminal(id, "done", None, Some(output)).await?;
             }
             Err(mut failure) => {
