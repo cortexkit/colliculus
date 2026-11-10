@@ -45,6 +45,14 @@ struct Fixture {
     routing_fake: RoutingPeerFake,
 }
 
+#[derive(Default)]
+struct FixtureOptions {
+    local: bool,
+    declared: bool,
+    expire_at_vault: bool,
+    bias_limit: Option<cortexkit_role_media::bias::BiasLimit>,
+}
+
 impl Fixture {
     async fn new(engine: Arc<dyn Engine>, provider: &str, local: bool, config: Config) -> Self {
         Self::configured(engine, provider, local, config, true, false).await
@@ -58,6 +66,28 @@ impl Fixture {
         declared: bool,
         expire_at_vault: bool,
     ) -> Self {
+        Self::with_options(
+            engine,
+            provider,
+            config,
+            FixtureOptions {
+                local,
+                declared,
+                expire_at_vault,
+                ..FixtureOptions::default()
+            },
+            |peer| peer.client(),
+        )
+        .await
+    }
+
+    async fn with_options(
+        engine: Arc<dyn Engine>,
+        provider: &str,
+        config: Config,
+        options: FixtureOptions,
+        client: impl FnOnce(RoutingPeerFake) -> crate::peers::RoutingClient,
+    ) -> Self {
         std::fs::create_dir_all("target/scratch").unwrap();
         let directory = tempfile::tempdir_in("target/scratch").unwrap();
         let mut store = Store::open(directory.path().join("media.sqlite")).unwrap();
@@ -68,7 +98,7 @@ impl Fixture {
         let clock: Arc<dyn Clock> = Arc::new(PeerClock(peer.clone()));
         let vault = Arc::new(RecordingVault::new());
         let scoped = Arc::new(ScopedVault::new(vault.clone()));
-        let vault_service: Arc<dyn VaultService> = if expire_at_vault {
+        let vault_service: Arc<dyn VaultService> = if options.expire_at_vault {
             Arc::new(ExpiringVault {
                 vault: scoped,
                 peer: peer.clone(),
@@ -77,28 +107,30 @@ impl Fixture {
             scoped
         };
         let routing = RoutingPeerFake::new(peer.clone());
-        routing.declare_observations(declared);
+        routing.declare_observations(options.declared);
         let context = Arc::new(crate::context::with_inputs(
             Arc::new(RecordingContextInputs::new()),
             clock.clone(),
             &config,
         ));
+        let mut fact = Fact::new(
+            Kind::Transcribe,
+            provider.into(),
+            "fixture-model".into(),
+            options.local,
+            vec!["audio/wav".into()],
+            LatencyClass::Batch,
+        )
+        .with_max_duration_ms(2_000);
+        fact.bias_limit = options.bias_limit;
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock,
-            routing: Arc::new(routing.client()),
+            routing: Arc::new(client(routing.clone())),
             vault: vault_service,
             context,
             engines: [("fixture-model".into(), engine)].into(),
-            facts: vec![Fact::new(
-                Kind::Transcribe,
-                provider.into(),
-                "fixture-model".into(),
-                local,
-                vec!["audio/wav".into()],
-                LatencyClass::Batch,
-            )
-            .with_max_duration_ms(2_000)],
+            facts: vec![fact],
             config,
         })
         .unwrap();
@@ -128,6 +160,18 @@ impl Fixture {
 
     async fn settle(&self) {
         self.services.routing.settle().await.unwrap();
+        self.services.jobs.settle().await.unwrap();
+    }
+
+    async fn advance_jobs(&self, ms: u64) {
+        self.peer.advance_clock(ms);
+        self.services
+            .jobs
+            .fire_timer(self.peer.now_ms())
+            .await
+            .unwrap();
+        // Routing reconciliation and peer observation calls share the routing service's mutex.
+        // Settle only attempts so an unanswered peer cannot block clock advancement.
         self.services.jobs.settle().await.unwrap();
     }
 
@@ -1035,4 +1079,498 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
     }
     assert_eq!(fixture.observations().len(), 2);
     assert_eq!(fixture.observations()[1]["kind"], "run_finished");
+}
+
+#[derive(Clone)]
+struct ObservationPeer {
+    inner: RoutingPeerFake,
+    groups: Arc<Mutex<Vec<String>>>,
+    lifecycle: FailureObservationBehavior,
+}
+
+#[async_trait]
+impl crate::peers::PeerTransport for ObservationPeer {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, crate::peers::PeerError> {
+        use cortexkit_role_routing::{describe::RoleDescribe, wire::reply_body};
+        if method == "role.describe" {
+            let mut describe = RoleDescribe::new(vec![], false);
+            describe.capabilities = self.groups.lock().unwrap().clone();
+            return reply_body(&describe).map_err(|_| crate::peers::PeerError::InvalidReply);
+        }
+        let answer = crate::peers::PeerTransport::call(&self.inner, method, params.clone()).await;
+        if method == "route.account_observe"
+            && matches!(
+                params["kind"].as_str(),
+                Some("admission_started" | "run_finished")
+            )
+        {
+            match self.lifecycle {
+                FailureObservationBehavior::Answer => {}
+                FailureObservationBehavior::Refuse => {
+                    return Err(crate::peers::PeerError::Refused(json!({
+                        "code":"invalid_request", "message":"fixture lifecycle refusal"
+                    })));
+                }
+                FailureObservationBehavior::NeverAnswer => return std::future::pending().await,
+            }
+        }
+        answer
+    }
+}
+
+fn observation_rows() -> Vec<(&'static str, ClassifiedOutcome, &'static str, Option<u64>)> {
+    vec![
+        (
+            "openai",
+            ClassifiedOutcome::CredentialInvalid,
+            "invalid_api_key",
+            None,
+        ),
+        (
+            "google",
+            ClassifiedOutcome::CredentialInvalid,
+            "API_KEY_INVALID",
+            None,
+        ),
+        (
+            "openai",
+            ClassifiedOutcome::Billing,
+            "insufficient_quota",
+            None,
+        ),
+        (
+            "openai",
+            ClassifiedOutcome::RateLimited,
+            "rate_limit",
+            Some(37_000),
+        ),
+        (
+            "google",
+            ClassifiedOutcome::RateLimited,
+            "RESOURCE_EXHAUSTED",
+            None,
+        ),
+        (
+            "openai",
+            ClassifiedOutcome::RateLimited,
+            "requests_per_minute",
+            None,
+        ),
+        (
+            "google",
+            ClassifiedOutcome::RateLimited,
+            "RATE_LIMIT_EXCEEDED",
+            Some(500),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn failure_observations_use_startup_groups_and_vendor_codes_at_nonzero_time() {
+    for groups in [
+        vec!["observe_backoff", "observe_credential_refused"],
+        vec!["observe_backoff"],
+        vec![],
+    ] {
+        for (provider, outcome, provider_code, hint) in observation_rows() {
+            let rate_limited = outcome == ClassifiedOutcome::RateLimited;
+            let declared = Arc::new(Mutex::new(groups.iter().map(|g| (*g).into()).collect()));
+            let fixture = Fixture::with_options(
+                Arc::new(ClassifiedEngine(outcome, Some(provider_code.into()), hint)),
+                provider,
+                Config::default(),
+                FixtureOptions {
+                    declared: true,
+                    ..FixtureOptions::default()
+                },
+                |inner| {
+                    crate::peers::RoutingClient::new(Arc::new(ObservationPeer {
+                        inner,
+                        groups: declared.clone(),
+                        lifecycle: FailureObservationBehavior::Answer,
+                    }))
+                },
+            )
+            .await;
+            // Later capability changes are not authoritative until the next startup.
+            *declared.lock().unwrap() = if groups.len() == 2 {
+                vec![]
+            } else {
+                vec![
+                    "observe_backoff".into(),
+                    "observe_credential_refused".into(),
+                ]
+            };
+            fixture.peer.advance_clock(42_000);
+            let id = fixture.submit().await;
+            fixture.settle().await;
+            let observations = fixture.observations();
+            let sends_failure = !groups.is_empty() && (rate_limited || groups.len() == 2);
+            assert_eq!(observations.len(), if sends_failure { 3 } else { 2 });
+            assert_eq!(observations[0]["kind"], "admission_started");
+            assert_eq!(observations.last().unwrap()["kind"], "run_finished");
+            if sends_failure {
+                let (kind, suffix) = if rate_limited {
+                    ("transient_backoff", "backoff")
+                } else {
+                    ("credential_refused", "credential_refused")
+                };
+                let failure = &observations[1];
+                assert_eq!(failure["kind"], kind);
+                assert_eq!(failure["event_id"], format!("{id}/1/{suffix}"));
+                assert_eq!(failure["admission_id"], format!("{id}/1"));
+                assert_eq!(failure["observed_at_ms"], 42_000);
+                assert_eq!(failure["provider_code"], provider_code);
+                if rate_limited {
+                    assert_eq!(failure["retry_at_ms"], 42_000 + hint.unwrap_or(20_000));
+                } else {
+                    assert!(failure.get("retry_at_ms").is_none());
+                }
+            }
+            assert_eq!(
+                fixture.entries().await["entries"].as_array().unwrap().len(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_and_unanswered_failure_observations_retry_three_times_then_finish() {
+    for behavior in [
+        FailureObservationBehavior::Refuse,
+        FailureObservationBehavior::NeverAnswer,
+    ] {
+        for (provider, outcome, provider_code, hint) in observation_rows() {
+            let report_auth =
+                provider == "openai" && outcome == ClassifiedOutcome::CredentialInvalid;
+            let fixture = Fixture::new(
+                Arc::new(ClassifiedEngine(outcome, Some(provider_code.into()), hint)),
+                provider,
+                false,
+                Config::default(),
+            )
+            .await;
+            fixture.routing_fake.failure_observations(behavior);
+            let id = fixture.submit().await;
+            fixture.advance_jobs(0).await;
+            let entries = fixture.entries().await;
+            let failure = fixture.status(&id).await.failure.unwrap();
+            assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                entries["entries"][0]["record"]["failure"],
+                serde_json::to_value(&failure).unwrap()
+            );
+            let first = fixture.observations()[1].clone();
+            for attempt in 1..=4 {
+                let finished = usize::from(
+                    attempt == 4 && matches!(behavior, FailureObservationBehavior::Refuse),
+                );
+                assert_eq!(fixture.observations().len(), attempt + 1 + finished);
+                if matches!(behavior, FailureObservationBehavior::NeverAnswer) {
+                    fixture.advance_jobs(4_999).await;
+                    assert_eq!(fixture.observations().len(), attempt + 1);
+                    fixture.advance_jobs(1).await;
+                }
+                if attempt < 4 {
+                    fixture.advance_jobs(999).await;
+                    assert_eq!(fixture.observations().len(), attempt + 1);
+                    fixture.advance_jobs(1).await;
+                }
+            }
+            let observations = fixture.observations();
+            assert_eq!(observations.len(), 6);
+            assert_eq!(observations[0]["kind"], "admission_started");
+            for retried in &observations[1..5] {
+                assert_eq!(
+                    retried, &first,
+                    "every retry must reuse the complete observation"
+                );
+            }
+            assert_eq!(observations[5]["kind"], "run_finished");
+            assert_eq!(observations[5]["event_id"], format!("{id}/1/finished"));
+            assert_eq!(fixture.status(&id).await.failure.unwrap(), failure);
+            assert_eq!(fixture.entries().await, entries);
+            let mut calls = vec![VaultCall::GetScoped {
+                credential_id: "fixture-credential".into(),
+            }];
+            if report_auth {
+                calls.push(VaultCall::ReportAuthFailure {
+                    credential_id: "fixture-credential".into(),
+                    record_version: 1,
+                    provider_status: 401,
+                });
+            }
+            assert_eq!(fixture.vault.calls(), calls);
+            assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
+            fixture.advance_jobs(60_000).await;
+            fixture
+                .services
+                .routing
+                .fire_timer(fixture.peer.now_ms())
+                .await
+                .unwrap();
+            fixture.settle().await;
+            assert_eq!(
+                fixture.observations(),
+                observations,
+                "dropped observations must not return after release"
+            );
+            assert_eq!(fixture.entries().await, entries);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_not_retried() {
+    let retry_ms = 3_217;
+    for behavior in [
+        FailureObservationBehavior::Refuse,
+        FailureObservationBehavior::NeverAnswer,
+    ] {
+        let engine = Arc::new(ScriptedEngine::new());
+        engine.script_engine(
+            "fixture-model",
+            Script::new(vec![ScriptStep::Output(transcript("answer"))]),
+        );
+        let fixture = Fixture::with_options(
+            engine.clone(),
+            "openai",
+            Config {
+                renewal_retry_ms: retry_ms,
+                ..Config::default()
+            },
+            FixtureOptions {
+                declared: true,
+                ..FixtureOptions::default()
+            },
+            |inner| {
+                crate::peers::RoutingClient::new(Arc::new(ObservationPeer {
+                    inner,
+                    groups: Arc::new(Mutex::new(vec![
+                        "observe_backoff".into(),
+                        "observe_credential_refused".into(),
+                    ])),
+                    lifecycle: behavior,
+                }))
+            },
+        )
+        .await;
+        let id = fixture.submit().await;
+        fixture.advance_jobs(0).await;
+        if matches!(behavior, FailureObservationBehavior::NeverAnswer) {
+            assert!(engine.engine_inputs("fixture-model").is_empty());
+            assert_eq!(
+                fixture.services.jobs.next_timer_ms().await.unwrap(),
+                Some(retry_ms)
+            );
+            fixture.advance_jobs(retry_ms - 1).await;
+            assert!(engine.engine_inputs("fixture-model").is_empty());
+            assert_eq!(fixture.observations().len(), 1);
+            fixture.advance_jobs(1).await;
+            assert_eq!(
+                fixture.services.jobs.next_timer_ms().await.unwrap(),
+                Some(2 * retry_ms)
+            );
+            fixture.advance_jobs(retry_ms - 1).await;
+            assert_eq!(
+                fixture.services.jobs.next_timer_ms().await.unwrap(),
+                Some(2 * retry_ms)
+            );
+            fixture.advance_jobs(1).await;
+        }
+        assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+        assert_eq!(fixture.status(&id).await.status.as_str(), "done");
+        assert_eq!(
+            fixture.entries().await["entries"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
+        let observations = fixture.observations();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0]["event_id"], format!("{id}/1/started"));
+        assert_eq!(observations[1]["event_id"], format!("{id}/1/finished"));
+        fixture.advance_jobs(10 * retry_ms).await;
+        assert_eq!(
+            fixture
+                .observations()
+                .iter()
+                .filter(|v| v["kind"] == "admission_started")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_reporting_parses_u64_versions_even_without_observation_groups() {
+    for (version, expected_report) in [
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+        ("-1", None),
+        ("1.5", None),
+    ] {
+        let fixture = Fixture::configured(
+            Arc::new(ClassifiedEngine(
+                ClassifiedOutcome::CredentialInvalid,
+                Some("invalid_api_key".into()),
+                None,
+            )),
+            "openai",
+            false,
+            Config::default(),
+            false,
+            false,
+        )
+        .await;
+        fixture.vault.script(
+            "fixture-credential",
+            vec![VaultReply::Payload(ResolvedCredential::new(
+                vec![],
+                version.into(),
+                None,
+            ))],
+        );
+        let id = fixture.submit().await;
+        fixture.settle().await;
+        let mut expected = vec![VaultCall::GetScoped {
+            credential_id: "fixture-credential".into(),
+        }];
+        if let Some(record_version) = expected_report {
+            expected.push(VaultCall::ReportAuthFailure {
+                credential_id: "fixture-credential".into(),
+                record_version,
+                provider_status: 401,
+            });
+        }
+        assert_eq!(fixture.vault.calls(), expected);
+        assert_eq!(
+            fixture.status(&id).await.failure.unwrap().code,
+            "credential_invalid"
+        );
+        assert_eq!(
+            fixture
+                .observations()
+                .iter()
+                .map(|v| v["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["admission_started", "run_finished"]
+        );
+    }
+}
+
+#[derive(Default)]
+struct BiasEngine(Mutex<Vec<Vec<cortexkit_role_media::bias::BiasTerm>>>);
+
+#[async_trait]
+impl Engine for BiasEngine {
+    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
+        Ok(request.decoded_duration_ms)
+    }
+
+    async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        let JobInput::Transcribe(input) = request.request.input else {
+            panic!("expected transcribe input")
+        };
+        assert!(
+            input.bias.is_none(),
+            "the original bias must not bypass the forwarding gate"
+        );
+        self.0.lock().unwrap().push(request.terms);
+        Ok(EngineReport::new(
+            Ok(JobOutput::Transcribe(
+                serde_json::from_value(transcript("answer")).unwrap(),
+            )),
+            None,
+            None,
+            request.decoded_duration_ms,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_reports_drops() {
+    use cortexkit_role_media::bias::{
+        Bias, BiasLimit, BiasTerm, BiasUnit, MediaPrivacy, PrivacyRule,
+    };
+    for provider in ["openai", "google"] {
+        for (forwarding, providers, privacy, limit, expected_used) in [
+            (false, vec!["openai", "google"], true, 2, 0),
+            (
+                true,
+                vec!["openai"],
+                true,
+                2,
+                if provider == "openai" { 2 } else { 0 },
+            ),
+            (true, vec!["openai", "google"], false, 2, 0),
+            (true, vec![], true, 2, 0),
+            (true, vec!["openai", "google"], true, 0, 0),
+        ] {
+            let mut config = if forwarding {
+                Config {
+                    bias_forwarding: true,
+                    bias_remote_providers: providers.into_iter().map(str::to_owned).collect(),
+                    ..Config::default()
+                }
+            } else {
+                Config::default()
+            };
+            config.privacy.insert(
+                Kind::Transcribe,
+                PrivacyRule::new(MediaPrivacy::RemoteAllowed, privacy),
+            );
+            let engine = Arc::new(BiasEngine::default());
+            let fixture = Fixture::with_options(
+                engine.clone(),
+                provider,
+                config,
+                FixtureOptions {
+                    declared: true,
+                    bias_limit: Some(BiasLimit::new(BiasUnit::Phrase, limit)),
+                    ..FixtureOptions::default()
+                },
+                |peer| peer.client(),
+            )
+            .await;
+            let terms = vec![
+                BiasTerm::new("Juniper".into(), 1.0),
+                BiasTerm::new("Maple".into(), 0.8),
+                BiasTerm::new("Cedar".into(), 0.6),
+            ];
+            let mut request = request();
+            let JobInput::Transcribe(input) = &mut request.input else {
+                unreachable!()
+            };
+            input.bias = Some(
+                Bias::new(terms.clone())
+                    .with_prompt("pack prompt is not forwarded for phrase bias".into()),
+            );
+            let id = fixture
+                .services
+                .jobs
+                .submit("alice", request)
+                .await
+                .unwrap()
+                .job_id;
+            fixture.settle().await;
+            assert_eq!(
+                *engine.0.lock().unwrap(),
+                vec![terms[..expected_used].to_vec()]
+            );
+            let result = fixture
+                .services
+                .jobs
+                .result("alice", ResultRequest::new(id))
+                .await
+                .unwrap();
+            let JobOutput::Transcribe(output) = result else {
+                panic!("expected transcript")
+            };
+            let applied = output.bias_applied.unwrap();
+            assert_eq!(applied.terms_used, expected_used);
+            assert_eq!(applied.terms_dropped, terms.len() - expected_used);
+            assert!(!applied.prompt_used);
+        }
+    }
 }
