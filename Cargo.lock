@@ -137,6 +137,7 @@ dependencies = [
  "cortexkit-agent-identity",
  "cortexkit-project-identity",
  "cortexkit-role-media",
+ "cortexkit-role-media-conformance",
  "cortexkit-role-routing",
  "rusqlite",
  "serde",

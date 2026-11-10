@@ -1,0 +1,893 @@
+use super::*;
+use crate::{
+    clock::Clock,
+    jobs::{JobService, Jobs, LaneOptions},
+    objects::Objects,
+    store::Store,
+};
+use cortexkit_role_media::{
+    describe::{Engine, Kind, LatencyClass},
+    errors::{routing_refusal_class, RefusalClass, RefusalDetail},
+    jobs::{ImageInput, JobInput, StatusAnswer, StatusRequest, SubmitRequest},
+};
+use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
+use cortexkit_role_routing::observe::ObserveKind;
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+struct PeerClock(RecordingRoutingPeer);
+impl Clock for PeerClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+}
+
+#[derive(Default)]
+struct Peer {
+    recording: RecordingRoutingPeer,
+    silent_for: AtomicBool,
+    unavailable_for: AtomicBool,
+    silent_finish: AtomicBool,
+    silent_start: AtomicBool,
+}
+
+fn peer_error(body: Option<Value>) -> Refusal {
+    if let Some(body) = body {
+        let code = body["code"].as_str().unwrap();
+        let mut detail = RefusalDetail::new(routing_refusal_class(code));
+        detail.members.insert("routing_code".into(), json!(code));
+        if let Some(members) = body["detail"].as_object() {
+            detail.members.extend(
+                members
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Refusal::new("routing_refused".into(), "fixture refusal".into(), detail)
+    } else {
+        Refusal::new(
+            "routing_unavailable".into(),
+            "fixture transport".into(),
+            RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
+        )
+    }
+}
+
+#[async_trait]
+impl RoutingService for Peer {
+    async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        let result = self
+            .recording
+            .call("route.account_for", serde_json::to_value(request).unwrap());
+        if self.silent_for.load(Ordering::Acquire) {
+            return std::future::pending().await;
+        }
+        if self.unavailable_for.load(Ordering::Acquire) {
+            return Err(peer_error(None));
+        }
+        let answer = result.map_err(|error| peer_error(error.refusal))?;
+        Ok(serde_json::from_value(answer).unwrap())
+    }
+    async fn account_observe(
+        &self,
+        request: AccountObserveRequest,
+    ) -> Result<AccountObserveAnswer, Refusal> {
+        let silent = match request.kind {
+            ObserveKind::RunFinished => self.silent_finish.load(Ordering::Acquire),
+            ObserveKind::AdmissionStarted => self.silent_start.load(Ordering::Acquire),
+            _ => false,
+        };
+        let answer = self
+            .recording
+            .call(
+                "route.account_observe",
+                serde_json::to_value(request).unwrap(),
+            )
+            .map_err(|error| peer_error(error.refusal))?;
+        if silent {
+            return std::future::pending().await;
+        }
+        Ok(serde_json::from_value(answer).unwrap())
+    }
+}
+
+struct Fixture {
+    store: Arc<Mutex<Store>>,
+    peer: Arc<Peer>,
+    clock: Arc<PeerClock>,
+    routing: Arc<Routing>,
+    jobs: Arc<Jobs>,
+    retry: u64,
+}
+impl Fixture {
+    fn new(retry: u64) -> Self {
+        let mut store = Store::in_memory().unwrap();
+        store.migrate(migrations()).unwrap();
+        store.migrate(crate::jobs::migrations()).unwrap();
+        store.migrate(crate::objects::migrations()).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let peer = Arc::new(Peer::default());
+        let clock = Arc::new(PeerClock(peer.recording.clone()));
+        let (routing, jobs) = Self::services(store.clone(), clock.clone(), peer.clone(), retry);
+        Self {
+            store,
+            peer,
+            clock,
+            routing,
+            jobs,
+            retry,
+        }
+    }
+    fn services(
+        store: Arc<Mutex<Store>>,
+        clock: Arc<PeerClock>,
+        peer: Arc<Peer>,
+        retry: u64,
+    ) -> (Arc<Routing>, Arc<Jobs>) {
+        let routing = Arc::new(Routing::new(store.clone(), clock.clone(), peer, retry));
+        let engines = [false, true]
+            .into_iter()
+            .map(|local| {
+                Engine::new(
+                    Kind::Image,
+                    if local { "local" } else { "fixture" }.into(),
+                    if local { "local" } else { "image" }.into(),
+                    local,
+                    vec!["image/png".into()],
+                    LatencyClass::Batch,
+                )
+                .with_sizes(vec!["small".into()])
+            })
+            .collect();
+        let jobs = Arc::new(Jobs::new(
+            store.clone(),
+            clock.clone(),
+            engines,
+            LaneOptions::default(),
+            Arc::new(Objects::new(store, clock)),
+            routing.clone(),
+            None,
+        ));
+        routing
+            .bind_work(Arc::downgrade(&(jobs.clone() as Arc<dyn AdmissionWork>)))
+            .unwrap();
+        (routing, jobs)
+    }
+    async fn submit(&self, local: bool) -> Result<String, Refusal> {
+        let mut request = SubmitRequest::new(
+            uuid::Uuid::new_v4().to_string(),
+            Kind::Image,
+            JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+            if local { "local" } else { "image" }.into(),
+        );
+        if !local {
+            request.decision_id = Some("fixture-decision".into());
+        }
+        self.jobs
+            .submit("fixture-principal", request)
+            .await
+            .map(|answer| answer.job_id)
+    }
+    async fn status(&self, id: &str) -> StatusAnswer {
+        self.jobs
+            .status("fixture-principal", StatusRequest::new(id.into()))
+            .await
+            .unwrap()
+    }
+    async fn advance(&self, by: u64) {
+        let target = self.clock.now_ms() + by;
+        self.routing.settle().await.unwrap();
+        while let Some(due) = self
+            .routing
+            .next_timer_ms()
+            .await
+            .unwrap()
+            .filter(|due| *due <= target)
+        {
+            self.peer
+                .recording
+                .advance_clock(due.saturating_sub(self.clock.now_ms()));
+            self.routing.fire_timer(self.clock.now_ms()).await.unwrap();
+            self.routing.settle().await.unwrap();
+        }
+        self.peer
+            .recording
+            .advance_clock(target - self.clock.now_ms());
+    }
+    async fn restart(&mut self) {
+        self.jobs.shutdown().await.unwrap();
+        self.routing.shutdown().await.unwrap();
+        (self.routing, self.jobs) = Self::services(
+            self.store.clone(),
+            self.clock.clone(),
+            self.peer.clone(),
+            self.retry,
+        );
+        self.jobs.startup().await.unwrap();
+        self.routing.startup().await.unwrap();
+        self.routing.settle().await.unwrap();
+    }
+    fn row(&self) -> Value {
+        let state: String = self
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT state FROM routing_admissions LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        serde_json::from_str(&state).unwrap()
+    }
+    fn count(&self, table: &str) -> u64 {
+        self.store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn acceptance_uses_job_keys_and_persists_all_admission_state() {
+    let f = Fixture::new(5000);
+    let id = f.submit(false).await.unwrap();
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "route.account_for");
+    assert_eq!(calls[0].1["admission_id"], format!("{id}/1"));
+    assert_eq!(calls[0].1["conversation_key"], id);
+    assert_eq!(calls[0].1["hold_wait_max_s"], 0);
+    assert_eq!(calls[0].1["decision_id"], "fixture-decision");
+    let row = f.row();
+    assert_eq!(row["request"]["decision_id"], "fixture-decision");
+    assert_eq!(
+        row["answer"]["account"],
+        json!({"provider":"fixture", "account_id":"fixture-account", "credential_id":"fixture-credential", "method":"api_key"})
+    );
+    assert_eq!(row["answer"]["pin"]["admission_valid_until_ms"], 1000);
+    assert_eq!(row["answer"]["pin"]["lease_valid_until_ms"], 1000);
+    assert_eq!(row["renew_at_ms"], 500);
+    assert_eq!(row["renewal_counter"], 0);
+    assert_eq!(row["admission_started_answered"], false);
+    assert_eq!(row["run_finished_answered"], false);
+    assert_eq!(
+        f.routing
+            .live_admission(&id)
+            .await
+            .unwrap()
+            .account
+            .account_id,
+        "fixture-account"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_or_unanswered_acceptance_writes_nothing() {
+    let f = Fixture::new(25);
+    f.peer
+        .recording
+        .refuse_next(json!({"code":"unknown_decision", "detail":{}}));
+    let error = f.submit(false).await.unwrap_err();
+    assert_eq!(error.code, "routing_refused");
+    assert_eq!(error.detail.members["routing_code"], "unknown_decision");
+    assert_eq!(f.count("jobs"), 0);
+    assert_eq!(f.count("routing_admissions"), 0);
+    f.peer.unavailable_for.store(true, Ordering::Release);
+    let error = f.submit(false).await.unwrap_err();
+    assert_eq!(error.code, "routing_unavailable");
+    assert_eq!(error.detail.retry_after_ms, Some(5000));
+    assert_eq!(f.count("jobs"), 0);
+    assert_eq!(f.count("routing_admissions"), 0);
+    f.peer.unavailable_for.store(false, Ordering::Release);
+    f.peer.silent_for.store(true, Ordering::Release);
+    let error = f.submit(false).await.unwrap_err();
+    assert_eq!(error.code, "routing_unavailable");
+    assert_eq!(error.detail.class, RefusalClass::Transient);
+    assert_eq!(error.detail.retry_after_ms, Some(5000));
+    assert_eq!(f.count("jobs"), 0);
+    assert_eq!(f.count("routing_admissions"), 0);
+}
+
+#[tokio::test]
+async fn renew_restart_twice_renew_keeps_counter_and_latest_expected_pin() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.advance(499).await;
+    assert_eq!(f.peer.recording.calls().len(), 1);
+    f.advance(1).await;
+    let before = f.peer.recording.calls();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[1].1["admission_id"], format!("{id}/1/renew/1"));
+    assert_eq!(before[1].1["mode"], "renew");
+    assert!(before[1].1.get("decision_id").is_none());
+    assert_eq!(before[1].1["expected_pin"]["generation"], 1);
+    let pin = f.row()["answer"]["pin"].clone();
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), before);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), before);
+    f.advance(500).await;
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["admission_id"], format!("{id}/1/renew/2"));
+    assert_eq!(
+        calls[2].1["expected_pin"],
+        json!({"id":pin["id"], "generation":pin["generation"]})
+    );
+    assert_eq!(f.status(&id).await.status.as_str(), "queued");
+}
+
+#[tokio::test]
+async fn refused_renewal_waits_until_lapse_and_releases_once_across_two_restarts() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.peer.recording.refuse_renewals(true);
+    f.advance(999).await;
+    assert_eq!(f.status(&id).await.status.as_str(), "queued");
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(1000));
+    f.advance(1).await;
+    let status = f.status(&id).await;
+    assert_eq!(status.status.as_str(), "failed");
+    let failure = status.failure.unwrap();
+    assert_eq!(failure.code, "routing_refused");
+    assert_eq!(failure.detail.unwrap()["routing_code"], "account_hold");
+    assert_eq!(f.count("job_provider_sends"), 0);
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    assert_eq!(
+        f.routing.live_admission(&id).await.unwrap_err().code,
+        "routing_refused"
+    );
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["kind"], "run_finished");
+    assert_eq!(calls[2].1["event_id"], format!("{id}/1/finished"));
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test]
+async fn refusal_then_successful_retry_before_expiry_keeps_job_queued() {
+    for field in ["until_ms", "reset_at_ms"] {
+        let f = Fixture::new(100);
+        let id = f.submit(false).await.unwrap();
+        f.peer
+            .recording
+            .refuse_next(json!({"code":"account_hold", "detail":{field:600}}));
+        f.advance(500).await;
+        assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(600));
+        assert_eq!(f.status(&id).await.status.as_str(), "queued");
+        f.advance(100).await;
+        assert_eq!(f.row()["answer"]["pin"]["admission_valid_until_ms"], 1600);
+        assert_eq!(f.row()["last_routing_code"], Value::Null);
+        assert_eq!(f.row()["renew_at_ms"], 1100);
+        f.advance(400).await;
+        assert_eq!(f.status(&id).await.status.as_str(), "queued");
+        assert_eq!(f.peer.recording.calls().len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_renewals_use_default_retry_and_lapse_without_fresh_admission() {
+    let f = Fixture::new(200);
+    let id = f.submit(false).await.unwrap();
+    f.peer.silent_for.store(true, Ordering::Release);
+    f.advance(500).await;
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(700));
+    f.advance(200).await;
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(900));
+    f.advance(200).await;
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(1000));
+    f.advance(100).await;
+    assert_eq!(
+        f.status(&id).await.failure.unwrap().code,
+        "admission_lapsed"
+    );
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[1..4].iter().all(|(_, body)| body["mode"] == "renew"));
+    assert_eq!(calls[4].1["kind"], "run_finished");
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn downtime_lapse_and_terminal_startup_release_are_idempotent_on_second_restart() {
+    for terminal in [false, true] {
+        let mut f = Fixture::new(100);
+        let id = f.submit(false).await.unwrap();
+        if terminal {
+            f.jobs
+                .fail_admission(
+                    &id,
+                    cortexkit_role_media::errors::Failure::new(
+                        "fixture_failure".into(),
+                        RefusalClass::Permanent,
+                        "fixture".into(),
+                    ),
+                )
+                .await
+                .unwrap();
+        } else {
+            f.peer.recording.advance_clock(1001);
+        }
+        f.restart().await;
+        assert_eq!(f.status(&id).await.status.as_str(), "failed");
+        assert_eq!(
+            f.status(&id).await.failure.unwrap().code,
+            if terminal {
+                "fixture_failure"
+            } else {
+                "admission_lapsed"
+            }
+        );
+        let calls = f.peer.recording.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["kind"], "run_finished");
+        f.restart().await;
+        assert_eq!(f.peer.recording.calls(), calls);
+        assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn overdue_renewal_at_startup_runs_once_and_not_on_second_restart() {
+    let mut f = Fixture::new(100);
+    f.submit(false).await.unwrap();
+    f.peer.recording.advance_clock(700);
+    f.restart().await;
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].1["admission_id"]
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next(),
+        Some("1")
+    );
+    assert_eq!(f.row()["renew_at_ms"], 1200);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_finish_retries_same_event_after_two_restarts_and_marks_only_answered() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.peer.silent_finish.store(true, Ordering::Release);
+    let release = AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
+        .with_admission_id(format!("{id}/1"))
+        .with_observed_at_ms(0);
+    assert_eq!(
+        f.routing
+            .account_observe(release.clone())
+            .await
+            .unwrap_err()
+            .code,
+        "routing_unavailable"
+    );
+    assert_eq!(f.row()["run_finished_answered"], false);
+    let before = f.peer.recording.calls();
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), before);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), before);
+    f.advance(100).await;
+    assert_eq!(f.peer.recording.calls().len(), 3);
+    assert_eq!(f.row()["run_finished_answered"], false);
+    f.peer.silent_finish.store(false, Ordering::Release);
+    f.advance(100).await;
+    assert_eq!(f.row()["run_finished_answered"], true);
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1..]
+        .iter()
+        .all(|(_, body)| *body == serde_json::to_value(&release).unwrap()));
+    f.routing.account_observe(release).await.unwrap();
+    assert_eq!(f.peer.recording.calls(), calls);
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_finish_stops_at_pin_lapse_and_restart_does_not_resend() {
+    let mut f = Fixture::new(500);
+    let id = f.submit(false).await.unwrap();
+    f.peer.silent_finish.store(true, Ordering::Release);
+    let _ = f
+        .routing
+        .account_observe(
+            AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
+                .with_admission_id(format!("{id}/1")),
+        )
+        .await;
+    f.advance(1000).await;
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(f.row()["run_finished_answered"], false);
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn started_switches_to_lease_and_unanswered_start_is_not_retried() {
+    let f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    let mut row = f.row();
+    row["answer"]["pin"]["lease_valid_until_ms"] = json!(2000);
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE routing_admissions SET state=?1",
+            [serde_json::to_string(&row).unwrap()],
+        )
+        .unwrap();
+    f.peer.silent_start.store(true, Ordering::Release);
+    let started =
+        AccountObserveRequest::new(format!("{id}/1/started"), ObserveKind::AdmissionStarted)
+            .with_admission_id(format!("{id}/1"));
+    assert_eq!(
+        f.routing
+            .account_observe(started.clone())
+            .await
+            .unwrap_err()
+            .code,
+        "routing_unavailable"
+    );
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(1000));
+    assert_eq!(f.row()["admission_started_answered"], false);
+    assert_eq!(
+        f.routing.account_observe(started).await.unwrap_err().code,
+        "routing_unavailable"
+    );
+    assert_eq!(f.peer.recording.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn local_work_has_no_admission_calls_or_timers_and_shutdown_disarms_timers() {
+    let mut f = Fixture::new(100);
+    f.submit(true).await.unwrap();
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    assert!(f.peer.recording.calls().is_empty());
+    f.restart().await;
+    assert!(f.peer.recording.calls().is_empty());
+    f.restart().await;
+    assert!(f.peer.recording.calls().is_empty());
+    let id = f.submit(false).await.unwrap();
+    f.routing.shutdown().await.unwrap();
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    assert_eq!(
+        f.routing.live_admission(&id).await.unwrap_err().code,
+        "routing_unavailable"
+    );
+    f.peer.recording.advance_clock(1000);
+    f.routing.fire_timer(1000).await.unwrap();
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.peer.recording.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn refused_admission_expiring_during_downtime_keeps_routing_code() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.peer.recording.refuse_renewals(true);
+    f.advance(500).await;
+    f.peer.recording.advance_clock(501);
+    f.restart().await;
+    let failure = f.status(&id).await.failure.unwrap();
+    assert_eq!(failure.code, "routing_refused");
+    assert_eq!(failure.detail.unwrap()["routing_code"], "account_hold");
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["kind"], "run_finished");
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    let original: AccountForRequest = serde_json::from_value(calls[0].1.clone()).unwrap();
+    assert_eq!(
+        f.routing.account_for(original).await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_retry_that_expired_during_downtime_is_dropped_on_both_restarts() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.peer.silent_finish.store(true, Ordering::Release);
+    let release = AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
+        .with_admission_id(format!("{id}/1"));
+    let _ = f.routing.account_observe(release.clone()).await;
+    let _ = f.routing.account_observe(release).await;
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 2);
+    f.peer.recording.advance_clock(1001);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_joins_an_in_flight_call_before_replacement_recovery() {
+    let f = Fixture::new(100);
+    f.peer.silent_for.store(true, Ordering::Release);
+    let routing = f.routing.clone();
+    let admission = tokio::spawn(async move {
+        routing
+            .account_for(AccountForRequest::new("fixture", "image", "job", "job/1"))
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(f.peer.recording.calls().len(), 1);
+    let routing = f.routing.clone();
+    let shutdown = tokio::spawn(async move { routing.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!shutdown.is_finished());
+    tokio::time::advance(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        admission.await.unwrap().unwrap_err().code,
+        "routing_unavailable"
+    );
+    shutdown.await.unwrap().unwrap();
+    assert_eq!(f.count("routing_admissions"), 0);
+}
+
+#[tokio::test]
+async fn starting_later_keeps_the_answer_midpoint_across_two_restarts() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.advance(499).await;
+    f.routing
+        .account_observe(
+            AccountObserveRequest::new(format!("{id}/1/started"), ObserveKind::AdmissionStarted)
+                .with_admission_id(format!("{id}/1")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.row()["admission_started_answered"], true);
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(500));
+    let calls = f.peer.recording.calls();
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    f.advance(1).await;
+    assert_eq!(f.peer.recording.calls().len(), 3);
+    assert_eq!(f.peer.recording.calls()[2].1["mode"], "renew");
+}
+
+struct PausingAdmissions {
+    routing: Arc<Routing>,
+    pause: AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+#[async_trait]
+impl RoutingService for PausingAdmissions {
+    async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        if self.pause.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.routing.account_for(request).await
+    }
+}
+
+struct ObservedWork {
+    jobs: Arc<Jobs>,
+    failing: tokio::sync::Notify,
+}
+#[async_trait]
+impl AdmissionWork for ObservedWork {
+    async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
+        self.jobs.admission_state(job_id).await
+    }
+    async fn fail_admission(
+        &self,
+        job_id: &str,
+        failure: cortexkit_role_media::errors::Failure,
+    ) -> Result<(), Refusal> {
+        self.failing.notify_one();
+        self.jobs.fail_admission(job_id, failure).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
+    for shutdown_before_resume in [false, true] {
+        let mut store = Store::in_memory().unwrap();
+        store.migrate(migrations()).unwrap();
+        store.migrate(crate::jobs::migrations()).unwrap();
+        store.migrate(crate::objects::migrations()).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let peer = Arc::new(Peer::default());
+        let clock = Arc::new(PeerClock(peer.recording.clone()));
+        let routing = Arc::new(Routing::new(
+            store.clone(),
+            clock.clone(),
+            peer.clone(),
+            100,
+        ));
+        let paused = Arc::new(PausingAdmissions {
+            routing: routing.clone(),
+            pause: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let engine = Engine::new(
+            Kind::Image,
+            "fixture".into(),
+            "image".into(),
+            false,
+            vec!["image/png".into()],
+            LatencyClass::Batch,
+        )
+        .with_sizes(vec!["small".into()]);
+        let jobs = Arc::new(Jobs::new(
+            store.clone(),
+            clock.clone(),
+            vec![engine],
+            LaneOptions::default(),
+            Arc::new(Objects::new(store, clock)),
+            paused.clone(),
+            None,
+        ));
+        let work = Arc::new(ObservedWork {
+            jobs: jobs.clone(),
+            failing: tokio::sync::Notify::new(),
+        });
+        routing
+            .bind_work(Arc::downgrade(&(work.clone() as Arc<dyn AdmissionWork>)))
+            .unwrap();
+        let request = |id: &str| {
+            SubmitRequest::new(
+                id.into(),
+                Kind::Image,
+                JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+                "image".into(),
+            )
+            .with_decision_id("fixture-decision".into())
+        };
+        let old = jobs
+            .submit("fixture-principal", request("old"))
+            .await
+            .unwrap()
+            .job_id;
+        peer.recording.advance_clock(1000);
+        paused.pause.store(true, Ordering::Release);
+        let submitting = jobs.clone();
+        let new_request = request("new");
+        let submit =
+            tokio::spawn(async move { submitting.submit("fixture-principal", new_request).await });
+        paused.entered.notified().await;
+        let lapsing = routing.clone();
+        let lapse = tokio::spawn(async move { lapsing.fire_timer(1000).await });
+        work.failing.notified().await;
+        assert!(!lapse.is_finished());
+        let shutdown = shutdown_before_resume.then(|| {
+            let routing = routing.clone();
+            tokio::spawn(async move { routing.shutdown().await })
+        });
+        tokio::task::yield_now().await;
+        if let Some(shutdown) = &shutdown {
+            assert!(!shutdown.is_finished());
+        }
+        paused.resume.notify_one();
+        let new = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let new = submit.await.unwrap();
+            lapse.await.unwrap().unwrap();
+            if let Some(shutdown) = shutdown {
+                shutdown.await.unwrap().unwrap();
+            }
+            new
+        })
+        .await
+        .expect("submit and lapse must not hold each other's locks");
+        assert_eq!(
+            jobs.status("fixture-principal", StatusRequest::new(old.clone()))
+                .await
+                .unwrap()
+                .failure
+                .unwrap()
+                .code,
+            "admission_lapsed"
+        );
+        if shutdown_before_resume {
+            assert_eq!(new.unwrap_err().code, "routing_unavailable");
+        } else {
+            assert_eq!(
+                jobs.status("fixture-principal", StatusRequest::new(new.unwrap().job_id))
+                    .await
+                    .unwrap()
+                    .status
+                    .as_str(),
+                "queued"
+            );
+        }
+        let calls = peer.recording.calls();
+        assert_eq!(calls.len(), if shutdown_before_resume { 2 } else { 3 });
+        assert_eq!(
+            calls.last().unwrap().1["event_id"],
+            format!("{old}/1/finished")
+        );
+    }
+}
+
+struct ReleasingWork {
+    jobs: Arc<Jobs>,
+    routing: std::sync::Weak<Routing>,
+}
+#[async_trait]
+impl AdmissionWork for ReleasingWork {
+    async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
+        self.jobs.admission_state(job_id).await
+    }
+    async fn fail_admission(
+        &self,
+        job_id: &str,
+        failure: cortexkit_role_media::errors::Failure,
+    ) -> Result<(), Refusal> {
+        self.jobs.fail_admission(job_id, failure).await?;
+        self.routing
+            .upgrade()
+            .unwrap()
+            .account_observe(
+                AccountObserveRequest::new(
+                    format!("{job_id}/1/finished"),
+                    ObserveKind::RunFinished,
+                )
+                .with_admission_id(format!("{job_id}/1")),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lapse_rechecks_state_after_job_owner_already_delivered_release() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    f.routing.shutdown().await.unwrap();
+    let routing = Arc::new(Routing::new(
+        f.store.clone(),
+        f.clock.clone(),
+        f.peer.clone(),
+        100,
+    ));
+    let work = Arc::new(ReleasingWork {
+        jobs: f.jobs.clone(),
+        routing: Arc::downgrade(&routing),
+    });
+    routing
+        .bind_work(Arc::downgrade(&(work.clone() as Arc<dyn AdmissionWork>)))
+        .unwrap();
+    f.peer.recording.advance_clock(1000);
+    tokio::time::timeout(std::time::Duration::from_secs(1), routing.fire_timer(1000))
+        .await
+        .expect("job callbacks must be able to deliver their release")
+        .unwrap();
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].1["event_id"], format!("{id}/1/finished"));
+    assert_eq!(routing.next_timer_ms().await.unwrap(), None);
+    routing.shutdown().await.unwrap();
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls(), calls);
+}

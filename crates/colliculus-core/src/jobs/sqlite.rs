@@ -2,7 +2,7 @@ use super::{audio, validate, JobService};
 use crate::{
     clock::Clock,
     objects::ObjectService,
-    routing::RoutingService,
+    routing::{AdmissionState, AdmissionWork, RoutingService},
     store::{Migration, Store},
 };
 use async_trait::async_trait;
@@ -474,6 +474,31 @@ impl Jobs {
             }
             Ok(started)
         })
+    }
+}
+
+#[async_trait]
+impl AdmissionWork for Jobs {
+    async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
+        Ok(self
+            .rows()?
+            .into_iter()
+            .find(|row| row.run.job_id == job_id)
+            .map_or(AdmissionState::Missing, |row| match row.status.as_str() {
+                "queued" => AdmissionState::Queued,
+                "running" => AdmissionState::Running,
+                _ => AdmissionState::Terminal,
+            }))
+    }
+
+    async fn fail_admission(&self, job_id: &str, failure: Failure) -> Result<(), Refusal> {
+        let _gate = self.0.gate.lock().await;
+        if self.terminal(job_id, "failed", Some(failure), None).await? {
+            self.stop_task(job_id).await?;
+        }
+        // Routing settles before the job scheduler, so do not dispatch from a
+        // lapse callback while other expired admissions still need to be stopped.
+        Ok(())
     }
 }
 
