@@ -1114,3 +1114,62 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
         );
     }
 }
+
+#[tokio::test]
+async fn admission_work_reports_lifecycle_and_lapse_stops_running_work_without_rewriting_terminal()
+{
+    let f = Fixture::new(LaneOptions::default(), true);
+    assert_eq!(
+        f.jobs.admission_state("missing").await.unwrap(),
+        AdmissionState::Missing
+    );
+    let id = f.submit("lapse-running", Kind::Image, 0).await;
+    f.jobs.settle().await.unwrap();
+    assert_eq!(
+        f.jobs.admission_state(&id).await.unwrap(),
+        AdmissionState::Running
+    );
+    let lapsed = Failure::new(
+        "routing_refused".into(),
+        RefusalClass::Transient,
+        "routing admission expired after a refusal".into(),
+    )
+    .with_detail([("routing_code".into(), "account_hold".into())].into());
+    f.jobs.fail_admission(&id, lapsed.clone()).await.unwrap();
+    assert_eq!(
+        f.jobs.admission_state(&id).await.unwrap(),
+        AdmissionState::Terminal
+    );
+    assert_eq!(f.status(&id).await.failure, Some(lapsed.clone()));
+    assert!(f.jobs.0.tasks.lock().unwrap().is_empty());
+    let cancelled = f.submit("lapse-cancelled", Kind::Image, 0).await;
+    f.jobs
+        .cancel("alice", CancelRequest::new(cancelled.clone()))
+        .await
+        .unwrap();
+    f.jobs.fail_admission(&cancelled, lapsed).await.unwrap();
+    assert_eq!(f.status(&cancelled).await.status.as_str(), "cancelled");
+    assert!(f.status(&cancelled).await.failure.is_none());
+    let queued = Fixture::new(LaneOptions::default(), false);
+    let id = queued.submit("lapse-queued", Kind::Image, 0).await;
+    assert_eq!(
+        queued.jobs.admission_state(&id).await.unwrap(),
+        AdmissionState::Queued
+    );
+    queued
+        .jobs
+        .fail_admission(
+            &id,
+            Failure::new(
+                "admission_lapsed".into(),
+                RefusalClass::Transient,
+                "routing admission expired".into(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        queued.status(&id).await.failure.unwrap().code,
+        "admission_lapsed"
+    );
+}

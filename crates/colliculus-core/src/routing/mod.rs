@@ -9,8 +9,14 @@ use cortexkit_role_routing::{
 };
 
 pub fn migrations() -> &'static [Migration] {
-    &[]
+    service::MIGRATIONS
 }
+
+mod service;
+pub use service::{AdmissionState, AdmissionWork, Routing};
+
+#[cfg(test)]
+mod tests;
 
 #[async_trait]
 pub trait RoutingService: Send + Sync {
@@ -25,6 +31,11 @@ pub trait RoutingService: Send + Sync {
     }
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("routing.startup"))
+    }
+    /// The attempt path must call this before the vault read and again before vendor send.
+    /// Use the returned account and latest pin; a lapse must never obtain a fresh admission.
+    async fn live_admission(&self, _job_id: &str) -> Result<AccountForAnswer, Refusal> {
+        Err(not_implemented("routing.live_admission"))
     }
     /// Finish immediately runnable admission work and arm its renewal and lapse timers.
     async fn settle(&self) -> Result<(), Refusal> {
