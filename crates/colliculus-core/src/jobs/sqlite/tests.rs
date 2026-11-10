@@ -1,0 +1,1116 @@
+use super::*;
+use crate::objects::{Objects, UploadAppendHead};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::{describe::LatencyClass, jobs::TranscribeOutput, objects::*};
+use cortexkit_role_routing::{
+    account::{
+        Account, AccountForAnswer, AccountMode, AccountPin, AccountReason, AccountReasonCode,
+        Admission,
+    },
+    observe::{AccountObserveAnswer, Observation},
+};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicU64;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct ManualClock(AtomicU64);
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct Router {
+    calls: AtomicUsize,
+}
+#[async_trait]
+impl RoutingService for Router {
+    async fn account_for(&self, _: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(member(
+            refusal("routing_refused", true),
+            "routing_code",
+            json!("account_hold"),
+        ))
+    }
+}
+
+struct MutatingRouter {
+    store: Arc<Mutex<Store>>,
+    objects: Arc<Objects>,
+    clock: Arc<ManualClock>,
+    object: MediaValue,
+    changed_fact: Option<&'static str>,
+    admitted: Mutex<Vec<AccountForRequest>>,
+    releases: Mutex<Vec<AccountObserveRequest>>,
+}
+
+#[async_trait]
+impl RoutingService for MutatingRouter {
+    async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        self.admitted.lock().unwrap().push(request.clone());
+        if let Some(field) = self.changed_fact {
+            let mut facts = UploadBeginRequest::new(
+                self.object.mime.clone(),
+                self.object.bytes,
+                self.object.sha256.clone(),
+            );
+            match field {
+                "mime" => facts.mime = "image/jpeg".into(),
+                "bytes" => facts.bytes += 1,
+                _ => facts.sha256 = "0".repeat(64),
+            }
+            self.store
+                .lock()
+                .unwrap()
+                .connection()
+                .execute(
+                    "UPDATE object_values SET facts=?2 WHERE id=?1",
+                    params![
+                        self.object.object_id,
+                        serde_json::to_string(&facts).unwrap()
+                    ],
+                )
+                .unwrap();
+        } else {
+            self.clock.0.store(3_600_000, Ordering::SeqCst);
+            self.objects.fire_timer(3_600_000).await.unwrap();
+        }
+        let now = self.clock.now_ms();
+        Ok(AccountForAnswer::new(
+            Admission {
+                id: request.admission_id,
+                state: "admitted".into(),
+            },
+            Account {
+                provider: "fixture".into(),
+                account_id: "test-account".into(),
+                credential_id: "test-credential".into(),
+                method: "api_key".into(),
+            },
+            AccountPin::new(
+                "test-pin",
+                1,
+                now + 1_000,
+                now + 1_000,
+                now + 1_000,
+                AccountMode::Admit,
+            ),
+            AccountReason {
+                code: AccountReasonCode::Other("fixture".into()),
+                decision_id: "decision".into(),
+                policy_version: "1".into(),
+                quota_fetched_at_ms: None,
+                quota_age_band: "fresh".into(),
+            },
+        ))
+    }
+    async fn account_observe(
+        &self,
+        request: AccountObserveRequest,
+    ) -> Result<AccountObserveAnswer, Refusal> {
+        self.releases.lock().unwrap().push(request.clone());
+        Ok(AccountObserveAnswer {
+            observation: Observation {
+                id: request.event_id,
+                duplicate: false,
+                bound: true,
+                effects: vec![],
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct PausedRunner {
+    started: Mutex<Vec<(String, String)>>,
+    changed: Notify,
+}
+#[async_trait]
+impl JobRunner for PausedRunner {
+    async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        self.started
+            .lock()
+            .unwrap()
+            .push((job.job_id, job.request.client_job_id));
+        self.changed.notify_waiters();
+        std::future::pending().await
+    }
+    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+        loop {
+            let changed = self.changed.notified();
+            if dispatched.iter().all(|id| {
+                self.started
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(started, _)| started == id)
+            }) {
+                return dispatched.to_vec();
+            }
+            changed.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct ControlledRunner {
+    states: Mutex<HashMap<String, u8>>,
+    changed: Notify,
+    alive: AtomicUsize,
+}
+
+struct RunningGuard<'a>(&'a AtomicUsize);
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ControlledRunner {
+    fn release(&self, id: &str) {
+        self.states.lock().unwrap().insert(id.into(), 1);
+        self.changed.notify_waiters();
+    }
+    async fn wait_started(&self, id: &str) {
+        loop {
+            let changed = self.changed.notified();
+            if self.states.lock().unwrap().contains_key(id) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+#[async_trait]
+impl JobRunner for ControlledRunner {
+    async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        self.alive.fetch_add(1, Ordering::SeqCst);
+        let _guard = RunningGuard(&self.alive);
+        self.states.lock().unwrap().insert(job.job_id.clone(), 0);
+        self.changed.notify_waiters();
+        loop {
+            let changed = self.changed.notified();
+            if self.states.lock().unwrap()[&job.job_id] == 1 {
+                break;
+            }
+            changed.await;
+        }
+        self.states.lock().unwrap().insert(job.job_id, 2);
+        self.changed.notify_waiters();
+        Ok(JobOutput::Synthesize(SynthesizeOutput::new(media(&wav(
+            10,
+        )))))
+    }
+    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+        loop {
+            let changed = self.changed.notified();
+            let paused = {
+                let states = self.states.lock().unwrap();
+                dispatched
+                    .iter()
+                    .all(|id| states.get(id).is_some_and(|state| *state != 1))
+                    .then(|| {
+                        dispatched
+                            .iter()
+                            .filter(|id| states[*id] == 0)
+                            .cloned()
+                            .collect()
+                    })
+            };
+            if let Some(paused) = paused {
+                return paused;
+            }
+            changed.await;
+        }
+    }
+}
+
+struct Fixture {
+    jobs: Jobs,
+    store: Arc<Mutex<Store>>,
+    clock: Arc<ManualClock>,
+    objects: Arc<Objects>,
+    router: Arc<Router>,
+    runner: Arc<PausedRunner>,
+    engines: Vec<Engine>,
+    options: LaneOptions,
+}
+
+impl Fixture {
+    fn new(options: LaneOptions, running: bool) -> Self {
+        let mut store = Store::in_memory().unwrap();
+        store.migrate(MIGRATIONS).unwrap();
+        store.migrate(crate::objects::migrations()).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let clock = Arc::new(ManualClock::default());
+        let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
+        let router = Arc::new(Router::default());
+        let runner = Arc::new(PausedRunner::default());
+        let engines = [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video]
+            .into_iter()
+            .map(|kind| {
+                Engine::new(
+                    kind.clone(),
+                    "fixture".into(),
+                    kind.as_str().into(),
+                    true,
+                    vec![match kind {
+                        Kind::Image => "image/png",
+                        Kind::Video => "video/mp4",
+                        _ => "audio/wav",
+                    }
+                    .into()],
+                    LatencyClass::Batch,
+                )
+                .with_voices(vec!["voice".into()])
+                .with_sizes(vec!["small".into()])
+                .with_resolutions(vec!["720p".into()])
+                .with_languages(vec!["en".into()])
+                .with_reference_formats(vec!["image/png".into()])
+                .with_max_input_bytes(2_097_152)
+                .with_max_duration_ms(1_000_000)
+            })
+            .collect::<Vec<_>>();
+        let jobs = Jobs::new(
+            store.clone(),
+            clock.clone(),
+            engines.clone(),
+            options.clone(),
+            objects.clone(),
+            router.clone(),
+            running.then(|| runner.clone() as Arc<dyn JobRunner>),
+        );
+        Self {
+            jobs,
+            store,
+            clock,
+            objects,
+            router,
+            runner,
+            engines,
+            options,
+        }
+    }
+    fn replacement(&self) -> Jobs {
+        Jobs::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.engines.clone(),
+            self.options.clone(),
+            self.objects.clone(),
+            self.router.clone(),
+            None,
+        )
+    }
+    async fn submit(&self, id: &str, kind: Kind, ms: u32) -> String {
+        self.jobs
+            .submit("alice", request(id, kind, ms))
+            .await
+            .unwrap()
+            .job_id
+    }
+    async fn status(&self, id: &str) -> StatusAnswer {
+        self.jobs
+            .status("alice", StatusRequest::new(id.into()))
+            .await
+            .unwrap()
+    }
+    fn now(&self, ms: u64) {
+        self.clock.0.store(ms, Ordering::SeqCst);
+    }
+    fn snapshot(&self) -> Vec<Vec<String>> {
+        let store = self.store.lock().unwrap();
+        ["SELECT quote(id)||quote(request)||quote(status)||quote(failure)||quote(output) FROM jobs ORDER BY rowid", "SELECT quote(provider)||quote(sent_at_ms) FROM job_provider_sends ORDER BY rowid", "SELECT quote(id)||quote(last_read) FROM object_values ORDER BY id", "SELECT quote(object_id)||quote(job_id)||quote(ended_at) FROM object_job_references ORDER BY job_id"].into_iter().map(|sql| store.connection().prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap()).collect()
+    }
+}
+
+fn wav(ms: u32) -> Vec<u8> {
+    let samples = ms * 8;
+    let size = samples * 2;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((size + 36).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(8_000_u32.to_le_bytes());
+    bytes.extend(16_000_u32.to_le_bytes());
+    bytes.extend(2_u16.to_le_bytes());
+    bytes.extend(16_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(size.to_le_bytes());
+    bytes.resize(size as usize + 44, 0);
+    bytes
+}
+
+fn media(bytes: &[u8]) -> MediaValue {
+    MediaValue::new(
+        "audio/wav".into(),
+        bytes.len() as u64,
+        format!("{:x}", Sha256::digest(bytes)),
+    )
+    .with_data(STANDARD.encode(bytes))
+}
+
+fn request(id: &str, kind: Kind, ms: u32) -> SubmitRequest {
+    let input = match kind {
+        Kind::Transcribe => JobInput::Transcribe(TranscribeInput::new(media(&wav(ms)))),
+        Kind::Synthesize => JobInput::Synthesize(SynthesizeInput::new(
+            "text".into(),
+            "voice".into(),
+            "audio/wav".into(),
+        )),
+        Kind::Image => JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+        Kind::Video => JobInput::Video(VideoInput::new("shape".into(), 1)),
+        _ => unreachable!(),
+    };
+    SubmitRequest::new(id.into(), kind.clone(), input, kind.as_str().into())
+}
+
+fn output() -> JobOutput {
+    JobOutput::Transcribe(TranscribeOutput::new("done".into(), vec![], false))
+}
+
+#[tokio::test]
+async fn completion_starts_queued_work_without_polling_and_settle_joins_final_writes() {
+    let mut f = Fixture::new(LaneOptions::default(), false);
+    let runner = Arc::new(ControlledRunner::default());
+    f.jobs = Jobs::new(
+        f.store.clone(),
+        f.clock.clone(),
+        f.engines.clone(),
+        f.options.clone(),
+        f.objects.clone(),
+        f.router.clone(),
+        Some(runner.clone()),
+    );
+    let first = f.submit("first", Kind::Synthesize, 10).await;
+    let second = f.submit("second", Kind::Synthesize, 10).await;
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&second).await.status, JobStatus::Queued);
+    runner.release(&first);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        runner.wait_started(&second),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.status(&first).await.status, JobStatus::Done);
+    runner.release(&second);
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&second).await.status, JobStatus::Done);
+    assert!(f.jobs.0.tasks.lock().unwrap().is_empty());
+    f.jobs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_and_shutdown_join_runners_before_the_slot_or_instance_is_reused() {
+    let mut f = Fixture::new(LaneOptions::default(), false);
+    let runner = Arc::new(ControlledRunner::default());
+    f.jobs = Jobs::new(
+        f.store.clone(),
+        f.clock.clone(),
+        f.engines.clone(),
+        f.options.clone(),
+        f.objects.clone(),
+        f.router.clone(),
+        Some(runner.clone()),
+    );
+    let first = f.submit("first", Kind::Synthesize, 10).await;
+    let second = f.submit("second", Kind::Synthesize, 10).await;
+    f.jobs.settle().await.unwrap();
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 1);
+    f.jobs
+        .cancel("alice", CancelRequest::new(first.clone()))
+        .await
+        .unwrap();
+    f.jobs.settle().await.unwrap();
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 1);
+    assert_eq!(f.status(&first).await.status, JobStatus::Cancelled);
+    assert_eq!(f.status(&second).await.status, JobStatus::Running);
+    f.jobs.shutdown().await.unwrap();
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 0);
+    let before = f.snapshot();
+    runner.release(&second);
+    assert_eq!(f.snapshot(), before);
+    let replacement = f.replacement();
+    replacement.startup().await.unwrap();
+    assert_eq!(f.status(&first).await.status, JobStatus::Cancelled);
+    assert_eq!(
+        f.status(&second).await.failure.unwrap().code,
+        "module_restarted"
+    );
+}
+
+#[tokio::test]
+async fn replay_and_reuse_are_principal_scoped_and_refusals_write_nothing() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let request = request("replay", Kind::Transcribe, 10);
+    let id = f
+        .jobs
+        .submit("alice", request.clone())
+        .await
+        .unwrap()
+        .job_id;
+    let before = f.snapshot();
+    assert_eq!(
+        f.jobs
+            .submit("alice", request.clone())
+            .await
+            .unwrap()
+            .job_id,
+        id
+    );
+    for field in ["kind", "input", "model", "decision_id", "deadline_ms"] {
+        let mut value = serde_json::to_value(&request).unwrap();
+        value[field] = match field {
+            "input" => serde_json::to_value(request::changed_input()).unwrap(),
+            "deadline_ms" => json!(5),
+            _ => json!("different"),
+        };
+        let error = f
+            .jobs
+            .submit("alice", serde_json::from_value(value).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "client_job_id_reuse");
+        assert_eq!(error.detail.members["field"], field);
+        assert_eq!(f.snapshot(), before);
+    }
+    for operation in 0..3 {
+        let call = |principal: &'static str, job: String| {
+            let jobs = f.jobs.clone();
+            async move {
+                match operation {
+                    0 => jobs
+                        .status(principal, StatusRequest::new(job))
+                        .await
+                        .map(|_| ()),
+                    1 => jobs
+                        .result(principal, ResultRequest::new(job))
+                        .await
+                        .map(|_| ()),
+                    _ => jobs
+                        .cancel(principal, CancelRequest::new(job))
+                        .await
+                        .map(|_| ()),
+                }
+            }
+        };
+        assert_eq!(
+            call("bob", id.clone()).await.unwrap_err(),
+            call("bob", "unknown".into()).await.unwrap_err()
+        );
+    }
+    assert_ne!(f.jobs.submit("bob", request).await.unwrap().job_id, id);
+}
+
+mod request {
+    use super::*;
+    pub fn changed_input() -> JobInput {
+        JobInput::Transcribe(TranscribeInput::new(media(&wav(11))))
+    }
+}
+
+#[tokio::test]
+async fn admission_checks_follow_order_and_rejected_keys_remain_free() {
+    let mut f = Fixture::new(LaneOptions::default(), false);
+    f.engines[0].local = false;
+    f.jobs = f.replacement();
+    let initial = f.snapshot();
+    let mut bad = request("retry", Kind::Transcribe, 10);
+    if let JobInput::Transcribe(input) = &mut bad.input {
+        input.audio.data = Some(STANDARD.encode(b"not audio"));
+        input.audio.bytes = 9;
+        input.audio.sha256 = format!("{:x}", Sha256::digest(b"not audio"));
+    }
+    let error = f.jobs.submit("alice", bad).await.unwrap_err();
+    assert_eq!(error.detail.members["field"], "input.audio");
+    assert_eq!(f.snapshot(), initial);
+    let error = f
+        .jobs
+        .submit("alice", request("retry", Kind::Transcribe, 10))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.members["field"], "decision_id");
+    assert_eq!(f.router.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.snapshot(), initial);
+    let error = f
+        .jobs
+        .submit(
+            "alice",
+            request("retry", Kind::Transcribe, 10).with_decision_id("decision".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "routing_refused");
+    assert_eq!(f.snapshot(), initial);
+    f.engines[0].local = true;
+    f.jobs = f.replacement();
+    assert!(f
+        .jobs
+        .submit("alice", request("retry", Kind::Transcribe, 10))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn every_unsupported_declared_fact_refuses_before_admission_without_writes() {
+    let mut f = Fixture::new(LaneOptions::default(), false);
+    for engine in &mut f.engines {
+        engine.local = false;
+    }
+    f.jobs = f.replacement();
+    let before = f.snapshot();
+    for (kind, field, value) in [
+        (Kind::Transcribe, "kind", json!("stream_transcribe")),
+        (Kind::Transcribe, "model", json!("absent")),
+        (Kind::Transcribe, "input.audio.mime", json!("audio/unknown")),
+        (Kind::Synthesize, "input.format", json!("audio/unknown")),
+        (Kind::Transcribe, "input.language", json!("fr")),
+        (Kind::Synthesize, "input.voice", json!("unknown")),
+        (Kind::Image, "input.size", json!("huge")),
+        (Kind::Video, "input.resolution", json!("8k")),
+        (Kind::Image, "input.quality", json!("unknown")),
+        (
+            Kind::Image,
+            "input.references[0]",
+            json!({"mime":"image/jpeg", "bytes":0, "sha256":format!("{:x}", Sha256::digest([])), "data":""}),
+        ),
+        (Kind::Transcribe, "input.bias", json!({"terms":[]})),
+    ] {
+        let mut request = serde_json::to_value(request(field, kind, 10)).unwrap();
+        if field == "input.references[0]" {
+            request["input"]["references"] = json!([value]);
+        } else if field == "input.audio.mime" {
+            request["input"]["audio"]["mime"] = value;
+        } else if let Some(field) = field.strip_prefix("input.") {
+            request["input"][field] = value;
+        } else {
+            request[field] = value;
+        }
+        let error = f
+            .jobs
+            .submit("alice", serde_json::from_value(request).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "unsupported", "{field}");
+        assert_eq!(error.detail.members["field"], field);
+        assert_eq!(f.snapshot(), before, "{field}");
+        assert_eq!(f.router.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn stated_byte_and_duration_limits_precede_decode_decision_and_capacity() {
+    let mut f = Fixture::new(
+        LaneOptions {
+            queue_depth: 1,
+            ..LaneOptions::default()
+        },
+        false,
+    );
+    f.submit("fill", Kind::Transcribe, 10).await;
+    for engine in &mut f.engines {
+        engine.local = false;
+        engine.max_input_bytes = Some(100);
+        engine.max_duration_ms = Some(1_000);
+    }
+    f.jobs = f.replacement();
+    let before = f.snapshot();
+    for (kind, limit, field) in [
+        (Kind::Transcribe, "max_input_bytes", "input.audio"),
+        (Kind::Synthesize, "max_input_bytes", "input.text"),
+        (Kind::Video, "max_duration_ms", "input.duration_s"),
+    ] {
+        let mut request = request(field, kind, 10);
+        match &mut request.input {
+            JobInput::Synthesize(input) => input.text = "é".repeat(51),
+            JobInput::Video(input) => input.duration_s = 2,
+            _ => {}
+        }
+        let error = f.jobs.submit("alice", request).await.unwrap_err();
+        assert_eq!(error.code, "input_too_large");
+        assert_eq!(error.detail.members["field"], field);
+        assert_eq!(error.detail.members["limit"], limit);
+        assert_eq!(f.snapshot(), before);
+    }
+    f.engines[0].max_input_bytes = Some(10_000);
+    f.jobs = f.replacement();
+    let mut request = request("stated", Kind::Transcribe, 10);
+    if let JobInput::Transcribe(input) = &mut request.input {
+        input.audio.duration_ms = Some(1_001);
+    }
+    let error = f.jobs.submit("alice", request).await.unwrap_err();
+    assert_eq!(error.detail.members["limit"], "max_duration_ms");
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(f.router.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn all_four_kinds_keep_typed_results_and_first_terminal_status() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    for kind in [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video] {
+        let id = f.submit(kind.as_str(), kind.clone(), 10).await;
+        let error = f
+            .jobs
+            .result("alice", ResultRequest::new(id.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "job_not_done");
+        assert_eq!(error.detail.class, RefusalClass::Transient);
+        assert_eq!(error.detail.members["status"], "queued");
+        let mut value = media(&[0]);
+        value.mime = match kind {
+            Kind::Image => "image/png",
+            Kind::Video => "video/mp4",
+            _ => "audio/wav",
+        }
+        .into();
+        value.width = Some(1);
+        value.height = Some(1);
+        value.duration_ms = Some(1);
+        let output = match kind {
+            Kind::Transcribe => output(),
+            Kind::Synthesize => JobOutput::Synthesize(SynthesizeOutput::new(value)),
+            Kind::Image => JobOutput::Image(ImageOutput::new(vec![value])),
+            Kind::Video => JobOutput::Video(VideoOutput::new(value)),
+            _ => unreachable!(),
+        };
+        f.jobs.finish(&id, Ok(output.clone())).await.unwrap();
+        assert_eq!(
+            f.jobs
+                .result("alice", ResultRequest::new(id.clone()))
+                .await
+                .unwrap(),
+            output
+        );
+        assert_eq!(
+            f.jobs
+                .cancel("alice", CancelRequest::new(id.clone()))
+                .await
+                .unwrap()
+                .status,
+            JobStatus::Done
+        );
+        f.jobs
+            .finish(&id, Err(failure("module_restarted")))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.jobs
+                .result("alice", ResultRequest::new(id))
+                .await
+                .unwrap(),
+            output
+        );
+    }
+    let before = f.snapshot();
+    f.jobs.startup().await.unwrap();
+    f.jobs.startup().await.unwrap();
+    assert_eq!(f.snapshot(), before);
+}
+
+#[tokio::test]
+async fn decoded_duration_reserves_interactive_slot_while_long_slots_are_full() {
+    let f = Fixture::new(
+        LaneOptions {
+            transcribe_concurrency: 2,
+            interactive_max_s: 1,
+            ..LaneOptions::default()
+        },
+        true,
+    );
+    for id in ["long-1", "long-2"] {
+        let mut long = request(id, Kind::Transcribe, 2_000);
+        if let JobInput::Transcribe(input) = &mut long.input {
+            input.audio.duration_ms = Some(1);
+        }
+        f.jobs.submit("alice", long).await.unwrap();
+    }
+    let mut short = request("short", Kind::Transcribe, 100);
+    if let JobInput::Transcribe(input) = &mut short.input {
+        input.audio.duration_ms = Some(900_000);
+    }
+    let short = f.jobs.submit("alice", short).await.unwrap().job_id;
+    let waiting = f.submit("long-3", Kind::Transcribe, 2_000).await;
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&short).await.status, JobStatus::Running);
+    assert_eq!(f.status(&waiting).await.status, JobStatus::Queued);
+    assert_eq!(
+        f.jobs.health(&Kind::Transcribe),
+        Some(LaneHealth {
+            queued: 1,
+            running: 3
+        })
+    );
+    f.jobs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn other_kinds_are_serial_and_health_is_lock_free_for_every_lane() {
+    let f = Fixture::new(LaneOptions::default(), true);
+    for kind in [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video] {
+        let first = f
+            .submit(&format!("{}-1", kind.as_str()), kind.clone(), 10)
+            .await;
+        if kind != Kind::Transcribe {
+            let second = f
+                .submit(&format!("{}-2", kind.as_str()), kind.clone(), 10)
+                .await;
+            assert_eq!(f.status(&second).await.status, JobStatus::Queued);
+        }
+        f.jobs.settle().await.unwrap();
+        assert_eq!(f.status(&first).await.status, JobStatus::Running);
+        let _lock = f.jobs.0.lanes[index(&kind).unwrap()].lock().await;
+        let jobs = f.jobs.clone();
+        let read_kind = kind.clone();
+        let health = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::task::spawn_blocking(move || jobs.health(&read_kind).unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(health.running, 1);
+        assert_eq!(health.queued, usize::from(kind != Kind::Transcribe));
+    }
+    f.jobs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_queue_refuses_before_routing_and_does_not_remember_submit() {
+    let mut f = Fixture::new(
+        LaneOptions {
+            queue_depth: 1,
+            queue_full_retry_ms: 7_123,
+            ..LaneOptions::default()
+        },
+        false,
+    );
+    f.submit("queued", Kind::Transcribe, 10).await;
+    f.engines[0].local = false;
+    f.jobs = f.replacement();
+    let before = f.snapshot();
+    let error = f
+        .jobs
+        .submit(
+            "alice",
+            request("overflow", Kind::Transcribe, 10).with_decision_id("decision".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "queue_full");
+    assert_eq!(error.detail.retry_after_ms, Some(7_123));
+    assert_eq!(f.router.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.snapshot(), before);
+}
+
+#[tokio::test]
+async fn sliding_provider_window_releases_interactive_before_older_long_work() {
+    let mut f = Fixture::new(
+        LaneOptions {
+            interactive_max_s: 1,
+            provider_rate_per_min: BTreeMap::from([("fixture".into(), 1)]),
+            ..LaneOptions::default()
+        },
+        true,
+    );
+    // Seed admitted remote jobs directly so this test isolates lane scheduling.
+    let first = f.submit("first", Kind::Transcribe, 2_000).await;
+    f.jobs.finish(&first, Ok(output())).await.unwrap();
+    let older = f.submit("older-long", Kind::Transcribe, 2_000).await;
+    let short = f.submit("waiting-short", Kind::Transcribe, 100).await;
+    {
+        let store = f.store.lock().unwrap();
+        let mut remote = f.engines[0].clone();
+        remote.local = false;
+        store
+            .connection()
+            .execute(
+                "UPDATE jobs SET status='queued',lane_slot=NULL,engine=?1 WHERE id IN (?2,?3)",
+                params![serde_json::to_string(&remote).unwrap(), older, short],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute("INSERT INTO job_provider_sends VALUES ('fixture',0)", [])
+            .unwrap();
+    }
+    f.jobs.shutdown().await.unwrap();
+    f.runner = Arc::new(PausedRunner::default());
+    f.jobs = Jobs::new(
+        f.store.clone(),
+        f.clock.clone(),
+        f.engines.clone(),
+        f.options.clone(),
+        f.objects.clone(),
+        f.router.clone(),
+        Some(f.runner.clone()),
+    );
+    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(60_000));
+    f.now(59_999);
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&short).await.status, JobStatus::Queued);
+    f.now(60_000);
+    f.jobs.fire_timer(60_000).await.unwrap();
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&short).await.status, JobStatus::Running);
+    assert_eq!(f.status(&older).await.status, JobStatus::Queued);
+    assert_eq!(
+        f.runner
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, client)| client.as_str())
+            .collect::<Vec<_>>(),
+        ["waiting-short"]
+    );
+    f.now(119_999);
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&older).await.status, JobStatus::Queued);
+    f.now(120_000);
+    f.jobs.fire_timer(120_000).await.unwrap();
+    assert_eq!(f.status(&older).await.status, JobStatus::Running);
+    f.jobs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_twice_changes_only_running_jobs_and_terminal_status_wins() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let running = f.submit("running", Kind::Transcribe, 10).await;
+    let cancelled = f.submit("cancelled", Kind::Transcribe, 10).await;
+    let queued = f.submit("queued", Kind::Transcribe, 10).await;
+    let done = f.submit("done", Kind::Transcribe, 10).await;
+    f.jobs
+        .cancel("alice", CancelRequest::new(cancelled.clone()))
+        .await
+        .unwrap();
+    f.jobs.finish(&cancelled, Ok(output())).await.unwrap();
+    f.jobs.finish(&done, Ok(output())).await.unwrap();
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute("UPDATE jobs SET status='running' WHERE id=?1", [&running])
+        .unwrap();
+    f.jobs.shutdown().await.unwrap();
+    let replacement = f.replacement();
+    replacement.startup().await.unwrap();
+    assert_eq!(
+        f.status(&running).await.failure.unwrap().code,
+        "module_restarted"
+    );
+    assert_eq!(f.status(&cancelled).await.status, JobStatus::Cancelled);
+    assert_eq!(f.status(&queued).await.status, JobStatus::Queued);
+    assert_eq!(f.status(&done).await.status, JobStatus::Done);
+    let once = f.snapshot();
+    replacement.shutdown().await.unwrap();
+    f.replacement().startup().await.unwrap();
+    assert_eq!(f.snapshot(), once);
+}
+
+#[tokio::test]
+async fn deadline_timer_includes_queue_time_and_is_consumed() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    f.now(50);
+    let id = f
+        .jobs
+        .submit(
+            "alice",
+            request("deadline", Kind::Transcribe, 10).with_deadline_ms(100),
+        )
+        .await
+        .unwrap()
+        .job_id;
+    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(150));
+    f.now(149);
+    f.jobs.fire_timer(149).await.unwrap();
+    assert_eq!(f.status(&id).await.status, JobStatus::Queued);
+    f.now(150);
+    f.jobs.fire_timer(150).await.unwrap();
+    assert_eq!(
+        f.status(&id).await.failure.unwrap().code,
+        "deadline_exceeded"
+    );
+    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn input_objects_are_pinned_at_acceptance_and_released_at_first_terminal_status() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let bytes = wav(10);
+    let value = media(&bytes);
+    let upload = f
+        .objects
+        .upload_begin(
+            "alice",
+            UploadBeginRequest::new(value.mime.clone(), value.bytes, value.sha256.clone()),
+        )
+        .await
+        .unwrap()
+        .upload_id;
+    f.objects
+        .upload_append_framed(
+            "alice",
+            UploadAppendHead {
+                upload_id: upload.clone(),
+                offset: 0,
+            },
+            &bytes,
+        )
+        .await
+        .unwrap();
+    f.objects
+        .upload_commit("alice", UploadCommitRequest::new(upload.clone()))
+        .await
+        .unwrap();
+    let mut req = request("object", Kind::Transcribe, 10);
+    if let JobInput::Transcribe(input) = &mut req.input {
+        input.audio.data = None;
+        input.audio.object_id = Some(upload.clone());
+    }
+    let id = f.jobs.submit("alice", req).await.unwrap().job_id;
+    f.now(3_600_000);
+    f.objects.fire_timer(f.clock.now_ms()).await.unwrap();
+    assert!(f
+        .objects
+        .resolve_input(
+            "alice",
+            &MediaValue::new(value.mime, value.bytes, value.sha256).with_object_id(upload),
+            "input.audio"
+        )
+        .await
+        .is_ok());
+    f.jobs
+        .cancel("alice", CancelRequest::new(id.clone()))
+        .await
+        .unwrap();
+    let before = f.snapshot();
+    f.now(3_601_000);
+    f.jobs.finish(&id, Ok(output())).await.unwrap();
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(f.objects.next_timer_ms().await.unwrap(), Some(7_200_000));
+}
+
+#[tokio::test]
+async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_refusal() {
+    for changed_fact in [None, Some("mime"), Some("bytes"), Some("sha256")] {
+        let mut f = Fixture::new(LaneOptions::default(), false);
+        f.engines[2].local = false;
+        let mut values = Vec::new();
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let mut value = media(bytes);
+            value.mime = "image/png".into();
+            let id = f
+                .objects
+                .upload_begin(
+                    "alice",
+                    UploadBeginRequest::new(value.mime.clone(), value.bytes, value.sha256.clone()),
+                )
+                .await
+                .unwrap()
+                .upload_id;
+            f.objects
+                .upload_append_framed(
+                    "alice",
+                    UploadAppendHead {
+                        upload_id: id.clone(),
+                        offset: 0,
+                    },
+                    bytes,
+                )
+                .await
+                .unwrap();
+            f.objects
+                .upload_commit("alice", UploadCommitRequest::new(id.clone()))
+                .await
+                .unwrap();
+            value.data = None;
+            value.object_id = Some(id);
+            values.push(value);
+        }
+        // Keep the first object alive so pinning it succeeds before the second
+        // object fails its post-admission check. Both pins must still roll back.
+        f.objects
+            .reference_for_job("alice", values[0].object_id.as_deref().unwrap(), "keeper")
+            .await
+            .unwrap();
+        let router = Arc::new(MutatingRouter {
+            store: f.store.clone(),
+            objects: f.objects.clone(),
+            clock: f.clock.clone(),
+            object: values[1].clone(),
+            changed_fact,
+            admitted: Mutex::default(),
+            releases: Mutex::default(),
+        });
+        f.jobs = Jobs::new(
+            f.store.clone(),
+            f.clock.clone(),
+            f.engines.clone(),
+            f.options.clone(),
+            f.objects.clone(),
+            router.clone(),
+            None,
+        );
+        let request = SubmitRequest::new(
+            "post-admission-check".into(),
+            Kind::Image,
+            JobInput::Image(
+                ImageInput::new("shape".into(), "small".into()).with_references(values),
+            ),
+            "image".into(),
+        )
+        .with_decision_id("decision".into());
+        let error = f.jobs.submit("alice", request).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            if changed_fact.is_some() {
+                "object_mismatch"
+            } else {
+                "unknown_object"
+            }
+        );
+        if changed_fact.is_some() {
+            assert_eq!(error.detail.members["field"], "input.references[1]");
+        }
+        let store = f.store.lock().unwrap();
+        assert_eq!(
+            store
+                .connection()
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .connection()
+                .query_row("SELECT count(*) FROM object_job_references", [], |row| row
+                    .get::<_, u64>(
+                    0
+                ))
+                .unwrap(),
+            1
+        );
+        let admitted = router.admitted.lock().unwrap();
+        let releases = router.releases.lock().unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].kind, ObserveKind::RunFinished);
+        assert_eq!(
+            releases[0].admission_id.as_deref(),
+            Some(admitted[0].admission_id.as_str())
+        );
+        assert_eq!(
+            releases[0].event_id,
+            format!("{}/finished", admitted[0].admission_id)
+        );
+    }
+}

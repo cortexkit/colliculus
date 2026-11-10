@@ -32,6 +32,28 @@ pub struct UploadAppendHead {
 
 #[async_trait]
 pub trait ObjectService: Send + Sync {
+    /// Re-check and pin an input in the same transaction that accepts its job.
+    /// Implementations must use this connection, not lock their store again.
+    fn reference_for_job_in_transaction(
+        &self,
+        _transaction: &rusqlite::Connection,
+        _principal: &str,
+        _value: &MediaValue,
+        _field: &str,
+        _job_id: &str,
+    ) -> Result<(), Refusal> {
+        Err(not_implemented("objects.reference_for_job_in_transaction"))
+    }
+    /// Resolve stored input facts and bytes without extending retention. Submit may
+    /// still refuse after validation, and refused submits must leave no writes.
+    async fn resolve_input(
+        &self,
+        _principal: &str,
+        _value: &MediaValue,
+        _field: &str,
+    ) -> Result<(MediaValue, Vec<u8>), Refusal> {
+        Err(not_implemented("objects.resolve_input"))
+    }
     async fn upload_begin(
         &self,
         _principal: &str,

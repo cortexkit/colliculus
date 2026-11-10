@@ -145,6 +145,28 @@ fn upload(tx: &Connection, principal: &str, id: &str) -> Result<(String, u64), R
     .ok_or_else(|| refusal("unknown_upload"))
 }
 
+fn object_facts(connection: &Connection, principal: &str, id: &str) -> Result<MediaValue, Refusal> {
+    let (state, _) = upload(connection, principal, id).map_err(|error| {
+        if error.code == "unknown_upload" {
+            refusal("unknown_object")
+        } else {
+            error
+        }
+    })?;
+    match state.as_str() {
+        "open" => return Err(refusal("upload_not_committed")),
+        "gone" => return Err(refusal("unknown_object")),
+        _ => {}
+    }
+    let facts: String = connection
+        .query_row("SELECT facts FROM object_values WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .map_err(db_error)?;
+    let facts: UploadBeginRequest = serde_json::from_str(&facts).map_err(|_| storage_error())?;
+    Ok(MediaValue::new(facts.mime, facts.bytes, facts.sha256).with_object_id(id.into()))
+}
+
 fn facts(tx: &Connection, table: &str, id: &str) -> Result<UploadBeginRequest, Refusal> {
     let encoded: String = tx
         .query_row(
@@ -165,6 +187,46 @@ const VALUE_DEADLINES: &str = "SELECT v.id, CASE
 
 #[async_trait]
 impl ObjectService for Objects {
+    fn reference_for_job_in_transaction(
+        &self,
+        transaction: &Connection,
+        principal: &str,
+        value: &MediaValue,
+        field: &str,
+        job_id: &str,
+    ) -> Result<(), Refusal> {
+        let id = value.object_id.as_deref().ok_or_else(|| invalid(field))?;
+        let stored = object_facts(transaction, principal, id)?;
+        check_object_facts(value, &stored, field).map_err(check_error)?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO object_job_references(object_id, job_id) VALUES (?1, ?2)",
+                params![id, job_id],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn resolve_input(
+        &self,
+        principal: &str,
+        value: &MediaValue,
+        field: &str,
+    ) -> Result<(MediaValue, Vec<u8>), Refusal> {
+        let id = value.object_id.as_ref().ok_or_else(|| invalid(field))?;
+        let store = self.store.lock().map_err(|_| storage_error())?;
+        let connection = store.connection();
+        let stored = object_facts(connection, principal, id)?;
+        check_object_facts(value, &stored, field).map_err(check_error)?;
+        let bytes: Vec<u8> = connection
+            .query_row(
+                "SELECT payload FROM object_values WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        Ok((stored, bytes))
+    }
     async fn upload_begin(
         &self,
         principal: &str,
@@ -318,25 +380,8 @@ impl ObjectService for Objects {
         job_id: &str,
     ) -> Result<(), Refusal> {
         self.transaction(|tx| {
-            let (state, _) = upload(tx, principal, object_id).map_err(|e| {
-                if e.code == "unknown_upload" {
-                    refusal("unknown_object")
-                } else {
-                    e
-                }
-            })?;
-            if state == "open" {
-                return Err(refusal("upload_not_committed"));
-            }
-            if state == "gone" {
-                return Err(refusal("unknown_object"));
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO object_job_references(object_id, job_id) VALUES (?1, ?2)",
-                params![object_id, job_id],
-            )
-            .map_err(db_error)?;
-            Ok(())
+            let value = object_facts(tx, principal, object_id)?;
+            self.reference_for_job_in_transaction(tx, principal, &value, "object_id", job_id)
         })
     }
 

@@ -111,6 +111,67 @@ macro_rules! unchanged {
 }
 
 #[tokio::test]
+async fn resolve_input_checks_scope_state_and_authoritative_facts_without_writes() {
+    let f = Fixture::new();
+    let value = MediaValue::new(
+        "application/octet-stream".into(),
+        BYTES.len() as u64,
+        format!("{:x}", Sha256::digest(BYTES)),
+    )
+    .with_object_id(ID.into());
+    unchanged!(
+        f,
+        f.service.resolve_input("alice", &value, "input.audio"),
+        "upload_not_committed"
+    );
+    unchanged!(
+        f,
+        f.service.resolve_input("bob", &value, "input.audio"),
+        "unknown_object"
+    );
+    let mut missing = value.clone();
+    missing.object_id = Some("absent".into());
+    unchanged!(
+        f,
+        f.service.resolve_input("alice", &missing, "input.audio"),
+        "unknown_object"
+    );
+    f.complete().await;
+    let before = f.snapshot();
+    f.now(500);
+    let (stored, bytes) = f
+        .service
+        .resolve_input("alice", &value, "input.audio")
+        .await
+        .unwrap();
+    assert_eq!(stored, value);
+    assert_eq!(bytes, BYTES);
+    assert_eq!(f.snapshot(), before);
+    for fact in ["mime", "bytes", "sha256"] {
+        let mut bad = value.clone();
+        match fact {
+            "mime" => bad.mime = "audio/wav".into(),
+            "bytes" => bad.bytes += 1,
+            _ => bad.sha256 = "0".repeat(64),
+        }
+        let error = unchanged!(
+            f,
+            f.service
+                .resolve_input("alice", &bad, "input.references[0]"),
+            "object_mismatch"
+        );
+        assert_eq!(error.detail.members["field"], "input.references[0]");
+    }
+    f.now(RETENTION_MS);
+    f.service.fire_timer(RETENTION_MS).await.unwrap();
+    unchanged!(
+        f,
+        f.service.resolve_input("alice", &value, "input.audio"),
+        "unknown_object"
+    );
+}
+
+#[tokio::test]
 async fn refusals_are_scoped_and_leave_every_row_and_byte_unchanged() {
     let f = Fixture::new();
     assert_eq!(

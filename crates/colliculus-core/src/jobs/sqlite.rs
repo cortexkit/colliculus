@@ -1,0 +1,784 @@
+use super::{audio, validate, JobService};
+use crate::{
+    clock::Clock,
+    objects::ObjectService,
+    routing::RoutingService,
+    store::{Migration, Store},
+};
+use async_trait::async_trait;
+use cortexkit_role_media::{
+    describe::{Engine, Kind},
+    errors::{truncate_failure_message, Failure, Refusal, RefusalClass, RefusalDetail},
+    jobs::*,
+};
+use cortexkit_role_routing::account::AccountForRequest;
+use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+
+pub(super) const MIGRATIONS: &[Migration] = &[Migration {
+    module: "jobs",
+    version: 1,
+    sql: include_str!("schema.sql"),
+}];
+
+#[derive(Clone, Debug)]
+pub struct LaneOptions {
+    pub transcribe_concurrency: usize,
+    pub queue_depth: usize,
+    pub queue_full_retry_ms: u64,
+    pub interactive_max_s: u64,
+    pub provider_rate_per_min: BTreeMap<String, u64>,
+}
+
+impl Default for LaneOptions {
+    fn default() -> Self {
+        Self {
+            transcribe_concurrency: 2,
+            queue_depth: 32,
+            queue_full_retry_ms: 5_000,
+            interactive_max_s: 120,
+            provider_rate_per_min: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RunJob {
+    pub job_id: String,
+    pub principal: String,
+    pub request: SubmitRequest,
+    pub engine: Engine,
+    pub decoded_duration_ms: Option<u64>,
+}
+
+/// The lane owns scheduling, not engine execution. A runner's barrier observes
+/// all calls to `run` already dispatched, returning the ids still paused once
+/// every other dispatched call has ended. The lane then joins the ended tasks
+/// so their final writes are complete before the barrier returns to its caller.
+#[async_trait]
+pub trait JobRunner: Send + Sync {
+    async fn run(&self, job: RunJob) -> Result<JobOutput, Failure>;
+    async fn settle(&self, dispatched: &[String]) -> Vec<String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneHealth {
+    pub queued: usize,
+    pub running: usize,
+}
+
+#[derive(Default)]
+struct Health {
+    queued: AtomicUsize,
+    running: AtomicUsize,
+}
+
+struct Task {
+    handle: JoinHandle<Result<(), Refusal>>,
+}
+
+struct Inner {
+    store: Arc<Mutex<Store>>,
+    clock: Arc<dyn Clock>,
+    engines: Vec<Engine>,
+    options: LaneOptions,
+    objects: Arc<dyn ObjectService>,
+    routing: Arc<dyn RoutingService>,
+    runner: Option<Arc<dyn JobRunner>>,
+    gate: AsyncMutex<()>,
+    lanes: [AsyncMutex<()>; 4],
+    health: [Health; 4],
+    tasks: Mutex<HashMap<String, Task>>,
+    stopping: AtomicBool,
+}
+
+/// Each instance owns its task handles; the store and clock survive replacement.
+#[derive(Clone)]
+pub struct Jobs(Arc<Inner>);
+
+#[derive(Clone)]
+struct Row {
+    seq: i64,
+    run: RunJob,
+    status: String,
+    slot: Option<String>,
+    deadline: Option<u64>,
+    failure: Option<Failure>,
+    output: Option<JobOutput>,
+    ended_at: Option<u64>,
+    objects_linked: bool,
+    objects_ended: bool,
+}
+
+impl Jobs {
+    pub fn new(
+        store: Arc<Mutex<Store>>,
+        clock: Arc<dyn Clock>,
+        engines: Vec<Engine>,
+        options: LaneOptions,
+        objects: Arc<dyn ObjectService>,
+        routing: Arc<dyn RoutingService>,
+        runner: Option<Arc<dyn JobRunner>>,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            store,
+            clock,
+            engines,
+            options,
+            objects,
+            routing,
+            runner,
+            gate: AsyncMutex::new(()),
+            lanes: std::array::from_fn(|_| AsyncMutex::new(())),
+            health: std::array::from_fn(|_| Health::default()),
+            tasks: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        }))
+    }
+
+    /// Health never acquires the store, admission gate or a lane lock.
+    pub fn health(&self, kind: &Kind) -> Option<LaneHealth> {
+        let health = &self.0.health[index(kind)?];
+        Some(LaneHealth {
+            queued: health.queued.load(Ordering::Acquire),
+            running: health.running.load(Ordering::Acquire),
+        })
+    }
+
+    fn rows(&self) -> Result<Vec<Row>, Refusal> {
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let mut statement = store.connection().prepare("SELECT rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended FROM jobs ORDER BY rowid").map_err(db)?;
+        let rows = statement
+            .query_map([], |row| {
+                let request: String = row.get(3)?;
+                let engine: String = row.get(4)?;
+                let failure: Option<String> = row.get(9)?;
+                let output: Option<String> = row.get(10)?;
+                let parse = |error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                };
+                Ok(Row {
+                    seq: row.get(0)?,
+                    run: RunJob {
+                        job_id: row.get(1)?,
+                        principal: row.get(2)?,
+                        request: serde_json::from_str(&request).map_err(parse)?,
+                        engine: serde_json::from_str(&engine).map_err(parse)?,
+                        decoded_duration_ms: row.get(5)?,
+                    },
+                    status: row.get(6)?,
+                    slot: row.get(7)?,
+                    deadline: row.get(8)?,
+                    failure: failure
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()
+                        .map_err(parse)?,
+                    output: output
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()
+                        .map_err(parse)?,
+                    ended_at: row.get(11)?,
+                    objects_linked: row.get(12)?,
+                    objects_ended: row.get(13)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
+        Ok(rows)
+    }
+
+    fn lookup(&self, principal: &str, id: &str) -> Result<Row, Refusal> {
+        self.rows()?
+            .into_iter()
+            .find(|row| row.run.principal == principal && row.run.job_id == id)
+            .ok_or_else(|| refusal("unknown_job", false))
+    }
+
+    fn refresh(&self) -> Result<(), Refusal> {
+        let rows = self.rows()?;
+        for (index, health) in self.0.health.iter().enumerate() {
+            health.queued.store(
+                rows.iter()
+                    .filter(|row| {
+                        self::index(&row.run.request.kind) == Some(index) && row.status == "queued"
+                    })
+                    .count(),
+                Ordering::Release,
+            );
+            health.running.store(
+                rows.iter()
+                    .filter(|row| {
+                        self::index(&row.run.request.kind) == Some(index) && row.status == "running"
+                    })
+                    .count(),
+                Ordering::Release,
+            );
+        }
+        Ok(())
+    }
+
+    fn interactive(&self, row: &Row) -> bool {
+        row.run.request.kind == Kind::Transcribe
+            && row.run.decoded_duration_ms.is_some_and(|duration| {
+                u128::from(duration) <= u128::from(self.0.options.interactive_max_s) * 1_000
+            })
+    }
+
+    fn slot(&self, row: &Row, rows: &[Row]) -> Option<&'static str> {
+        let running: Vec<_> = rows
+            .iter()
+            .filter(|other| {
+                other.status == "running" && other.run.request.kind == row.run.request.kind
+            })
+            .collect();
+        if row.run.request.kind != Kind::Transcribe {
+            return running.is_empty().then_some("single");
+        }
+        if self.interactive(row)
+            && !running
+                .iter()
+                .any(|row| row.slot.as_deref() == Some("interactive"))
+        {
+            return Some("interactive");
+        }
+        (running
+            .iter()
+            .filter(|row| row.slot.as_deref() == Some("long"))
+            .count()
+            < self.0.options.transcribe_concurrency)
+            .then_some("long")
+    }
+
+    fn rate_due(&self, row: &Row, now: u64) -> Result<Option<u64>, Refusal> {
+        if row.run.engine.local {
+            return Ok(None);
+        }
+        let Some(&limit) = self
+            .0
+            .options
+            .provider_rate_per_min
+            .get(&row.run.engine.provider)
+        else {
+            return Ok(None);
+        };
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let (count, first): (u64, Option<u64>) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![row.run.engine.provider, now.checked_sub(60_000)], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db)?;
+        Ok(if count >= limit {
+            Some(first.map_or(u64::MAX, |first| first.saturating_add(60_000)))
+        } else {
+            None
+        })
+    }
+
+    async fn sync_objects(&self, row: &Row) -> Result<(), Refusal> {
+        if !row.objects_linked {
+            for (_, value) in validate::media(&row.run.request) {
+                if let Some(id) = &value.object_id {
+                    self.0
+                        .objects
+                        .reference_for_job(&row.run.principal, id, &row.run.job_id)
+                        .await?;
+                }
+            }
+            self.0
+                .store
+                .lock()
+                .map_err(|_| storage())?
+                .connection()
+                .execute(
+                    "UPDATE jobs SET objects_linked=1 WHERE id=?1",
+                    [&row.run.job_id],
+                )
+                .map_err(db)?;
+        }
+        if let Some(ended_at) = row.ended_at.filter(|_| !row.objects_ended) {
+            self.0.objects.job_ended(&row.run.job_id, ended_at).await?;
+            self.0
+                .store
+                .lock()
+                .map_err(|_| storage())?
+                .connection()
+                .execute(
+                    "UPDATE jobs SET objects_ended=1 WHERE id=?1",
+                    [&row.run.job_id],
+                )
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    async fn stop_task(&self, id: &str) -> Result<(), Refusal> {
+        let task = self.0.tasks.lock().map_err(|_| storage())?.remove(id);
+        if let Some(task) = task {
+            task.handle.abort();
+            if let Err(error) = task.handle.await {
+                if !error.is_cancelled() {
+                    return Err(storage());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn terminal(
+        &self,
+        id: &str,
+        status: &str,
+        failure: Option<Failure>,
+        output: Option<JobOutput>,
+    ) -> Result<bool, Refusal> {
+        let now = self.0.clock.now_ms();
+        let changed = {
+            let store = self.0.store.lock().map_err(|_| storage())?;
+            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.map(|failure| serde_json::to_string(&failure)).transpose().map_err(|_| storage())?, output.map(|output| serde_json::to_string(&output)).transpose().map_err(|_| storage())?, now]).map_err(db)? != 0
+        };
+        if changed {
+            self.refresh()?;
+            if let Some(row) = self.rows()?.into_iter().find(|row| row.run.job_id == id) {
+                self.sync_objects(&row).await?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// First terminal status wins, including a cancel that beats the runner's reply.
+    pub async fn finish(
+        &self,
+        id: &str,
+        outcome: Result<JobOutput, Failure>,
+    ) -> Result<(), Refusal> {
+        let _gate = self.0.gate.lock().await;
+        let row = self
+            .rows()?
+            .into_iter()
+            .find(|row| row.run.job_id == id)
+            .ok_or_else(|| refusal("unknown_job", false))?;
+        if !matches!(row.status.as_str(), "queued" | "running") {
+            return Ok(());
+        }
+        match outcome {
+            Ok(output) => {
+                for value in validate::output_media(&output) {
+                    if let Some(object) = &value.object_id {
+                        self.0
+                            .objects
+                            .reference_for_job(&row.run.principal, object, id)
+                            .await?;
+                    }
+                }
+                self.terminal(id, "done", None, Some(output)).await?;
+            }
+            Err(mut failure) => {
+                failure.message = truncate_failure_message(&failure.message);
+                self.terminal(id, "failed", Some(failure), None).await?;
+            }
+        }
+        drop(_gate);
+        self.dispatch().await?;
+        Ok(())
+    }
+
+    // Erase the future type because completion dispatches the next queued job,
+    // whose task in turn completes through the same scheduling path.
+    fn dispatch(&self) -> Pin<Box<dyn Future<Output = Result<usize, Refusal>> + Send + '_>> {
+        Box::pin(async move {
+            let _gate = self.0.gate.lock().await;
+            if self.0.stopping.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            for row in self.rows()? {
+                self.sync_objects(&row).await?;
+            }
+            let now = self.0.clock.now_ms();
+            for row in self.rows()?.iter().filter(|row| {
+                matches!(row.status.as_str(), "queued" | "running")
+                    && row.deadline.is_some_and(|due| due <= now)
+            }) {
+                self.terminal(
+                    &row.run.job_id,
+                    "failed",
+                    Some(failure("deadline_exceeded")),
+                    None,
+                )
+                .await?;
+                self.stop_task(&row.run.job_id).await?;
+            }
+            let Some(runner) = &self.0.runner else {
+                return Ok(0);
+            };
+            let mut queued: Vec<_> = self
+                .rows()?
+                .into_iter()
+                .filter(|row| row.status == "queued")
+                .collect();
+            queued.sort_by_key(|row| (!self.interactive(row), row.seq));
+            let mut started = 0;
+            for row in queued {
+                let _lane = self.0.lanes[index(&row.run.request.kind).ok_or_else(storage)?]
+                    .lock()
+                    .await;
+                let Some(slot) = self.slot(&row, &self.rows()?) else {
+                    continue;
+                };
+                if self.rate_due(&row, now)?.is_some() {
+                    continue;
+                }
+                {
+                    let mut store = self.0.store.lock().map_err(|_| storage())?;
+                    let tx = store.transaction().map_err(db)?;
+                    tx.execute(
+                    "UPDATE jobs SET status='running',lane_slot=?2 WHERE id=?1 AND status='queued'",
+                    params![row.run.job_id, slot],
+                )
+                .map_err(db)?;
+                    if !row.run.engine.local {
+                        tx.execute(
+                            "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
+                            params![row.run.engine.provider, now],
+                        )
+                        .map_err(db)?;
+                    }
+                    tx.commit().map_err(db)?;
+                }
+                self.refresh()?;
+                let service = self.clone();
+                let runner = runner.clone();
+                let id = row.run.job_id.clone();
+                let task_id = id.clone();
+                let handle = tokio::spawn(async move {
+                    let outcome = runner.run(row.run).await;
+                    service.finish(&id, outcome).await
+                });
+                self.0
+                    .tasks
+                    .lock()
+                    .map_err(|_| storage())?
+                    .insert(task_id, Task { handle });
+                started += 1;
+            }
+            Ok(started)
+        })
+    }
+}
+
+#[async_trait]
+impl JobService for Jobs {
+    async fn submit(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitAnswer, Refusal> {
+        let gate = self.0.gate.lock().await;
+        validate::shape(&request)?;
+        if let Some(row) = self.rows()?.into_iter().find(|row| {
+            row.run.principal == principal && row.run.request.client_job_id == request.client_job_id
+        }) {
+            if let Some(field) = ["kind", "input", "model", "decision_id", "deadline_ms"]
+                .into_iter()
+                .find(|field| {
+                    serde_json::to_value(&row.run.request).unwrap()[field]
+                        != serde_json::to_value(&request).unwrap()[field]
+                })
+            {
+                return Err(field_error("client_job_id_reuse", field));
+            }
+            return Ok(SubmitAnswer::new(row.run.job_id));
+        }
+        let engine = validate::matching(&request, &self.0.engines)?;
+        validate::limits(&request, &engine)?;
+        let mut decoded_duration_ms = None;
+        for (field, value) in validate::media(&request) {
+            let bytes = if value.object_id.is_some() {
+                let (_, bytes) = self
+                    .0
+                    .objects
+                    .resolve_input(principal, value, &field)
+                    .await?;
+                bytes
+            } else {
+                validate::inline(value)?
+            };
+            if request.kind == Kind::Transcribe {
+                decoded_duration_ms = Some(
+                    audio::duration_ms(bytes, &value.mime)
+                        .ok_or_else(|| field_error("invalid_params", "input.audio"))?,
+                );
+            }
+        }
+        if request
+            .decision_id
+            .as_ref()
+            .is_some_and(|id| id.chars().count() > 256)
+            || (!engine.local && request.decision_id.as_ref().is_none_or(|id| id.is_empty()))
+        {
+            return Err(field_error("invalid_params", "decision_id"));
+        }
+        if self.0.stopping.load(Ordering::Acquire) {
+            return Err(refusal("lane_paused", true));
+        }
+        if self
+            .rows()?
+            .iter()
+            .filter(|row| row.status == "queued" && row.run.request.kind == request.kind)
+            .count()
+            >= self.0.options.queue_depth
+        {
+            let mut error = refusal("queue_full", true);
+            error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
+            return Err(error);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let admission = if engine.local {
+            None
+        } else {
+            let mut admission =
+                AccountForRequest::new(&engine.provider, &engine.model, &id, format!("{id}/1"));
+            admission.decision_id = request.decision_id.clone();
+            admission.hold_wait_max_s = Some(0);
+            Some(self.0.routing.account_for(admission).await?)
+        };
+        let now = self.0.clock.now_ms();
+        let deadline = request
+            .deadline_ms
+            .map(|duration| now.saturating_add(duration).min(i64::MAX as u64));
+        let persisted = (|| -> Result<(), Refusal> {
+            let mut store = self.0.store.lock().map_err(|_| storage())?;
+            let tx = store.transaction().map_err(db)?;
+            // Admission can wait across a retention deadline. Re-check facts and
+            // pin all inputs atomically with the job, not at the earlier resolve.
+            for (field, value) in validate::media(&request) {
+                if value.object_id.is_some() {
+                    self.0
+                        .objects
+                        .reference_for_job_in_transaction(&tx, principal, value, &field, &id)?;
+                }
+            }
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok(())
+        })();
+        if let Err(error) = persisted {
+            if let Some(admission) = admission {
+                // No job survived the refusal, but routing already allocated a
+                // pin. Routing owns delivery retries under this stable event id.
+                let release = AccountObserveRequest::new(
+                    format!("{}/finished", admission.admission.id),
+                    ObserveKind::RunFinished,
+                )
+                .with_admission_id(admission.admission.id)
+                .with_observed_at_ms(now);
+                let _ = self.0.routing.account_observe(release).await;
+            }
+            return Err(error);
+        }
+        // Persistence is the acceptance boundary. A subsequent lifecycle failure
+        // must not become a submit refusal, which promises that nothing was written.
+        let _ = self.refresh();
+        drop(gate);
+        // An execution failure after acceptance belongs to the job, never to a
+        // submit refusal which would falsely promise that nothing was persisted.
+        let _ = self.dispatch().await;
+        Ok(SubmitAnswer::new(id))
+    }
+
+    async fn status(
+        &self,
+        principal: &str,
+        request: StatusRequest,
+    ) -> Result<StatusAnswer, Refusal> {
+        let row = self.lookup(principal, &request.job_id)?;
+        let mut answer = StatusAnswer::new(JobStatus::new(row.status));
+        answer.failure = row.failure;
+        Ok(answer)
+    }
+
+    async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
+        let row = self.lookup(principal, &request.job_id)?;
+        if row.status == "done" {
+            return row.output.ok_or_else(storage);
+        }
+        Err(member(
+            refusal(
+                "job_not_done",
+                matches!(row.status.as_str(), "queued" | "running"),
+            ),
+            "status",
+            json!(row.status),
+        ))
+    }
+
+    async fn cancel(
+        &self,
+        principal: &str,
+        request: CancelRequest,
+    ) -> Result<CancelAnswer, Refusal> {
+        let _gate = self.0.gate.lock().await;
+        let row = self.lookup(principal, &request.job_id)?;
+        let changed = self
+            .terminal(&request.job_id, "cancelled", None, None)
+            .await?;
+        if changed {
+            self.stop_task(&request.job_id).await?;
+        }
+        drop(_gate);
+        let _ = self.dispatch().await;
+        Ok(CancelAnswer::new(if changed {
+            JobStatus::Cancelled
+        } else {
+            JobStatus::new(row.status)
+        }))
+    }
+
+    async fn startup(&self) -> Result<(), Refusal> {
+        let _gate = self.0.gate.lock().await;
+        for row in self.rows()?.iter().filter(|row| row.status == "running") {
+            self.terminal(
+                &row.run.job_id,
+                "failed",
+                Some(failure("module_restarted")),
+                None,
+            )
+            .await?;
+        }
+        for row in self.rows()? {
+            self.sync_objects(&row).await?;
+        }
+        self.refresh()
+    }
+
+    async fn settle(&self) -> Result<(), Refusal> {
+        loop {
+            let started = self.dispatch().await?;
+            let dispatched = self
+                .0
+                .tasks
+                .lock()
+                .map_err(|_| storage())?
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            let paused = if let Some(runner) = &self.0.runner {
+                runner.settle(&dispatched).await
+            } else {
+                vec![]
+            };
+            let finished: Vec<_> = {
+                let mut tasks = self.0.tasks.lock().map_err(|_| storage())?;
+                let ids: Vec<_> = dispatched
+                    .into_iter()
+                    .filter(|id| !paused.contains(id))
+                    .collect();
+                ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+            };
+            let ended = finished.len();
+            for task in finished {
+                task.handle.await.map_err(|_| storage())??;
+            }
+            if started == 0 && ended == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        let rows = self.rows()?;
+        let mut due = rows
+            .iter()
+            .filter(|row| matches!(row.status.as_str(), "queued" | "running"))
+            .filter_map(|row| row.deadline)
+            .min();
+        for row in rows.iter().filter(|row| row.status == "queued") {
+            if let Some(rate) = self
+                .rate_due(row, self.0.clock.now_ms())?
+                .filter(|rate| *rate != u64::MAX)
+            {
+                due = Some(due.map_or(rate, |due| due.min(rate)));
+            }
+        }
+        Ok(due)
+    }
+
+    async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
+        // At the open edge of a sliding window, recomputing the rate budget
+        // already shows capacity. Still dispatch: this callback consumes the
+        // wakeup that was armed before the clock advanced to that edge.
+        if now_ms <= self.0.clock.now_ms() {
+            self.dispatch().await?;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        let gate = self.0.gate.lock().await;
+        self.0.stopping.store(true, Ordering::Release);
+        let tasks = std::mem::take(&mut *self.0.tasks.lock().map_err(|_| storage())?);
+        for task in tasks.values() {
+            task.handle.abort();
+        }
+        drop(gate);
+        for (_, task) in tasks {
+            if let Err(error) = task.handle.await {
+                if !error.is_cancelled() {
+                    return Err(storage());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn index(kind: &Kind) -> Option<usize> {
+    match kind {
+        Kind::Transcribe => Some(0),
+        Kind::Synthesize => Some(1),
+        Kind::Image => Some(2),
+        Kind::Video => Some(3),
+        _ => None,
+    }
+}
+pub(super) fn refusal(code: &str, transient: bool) -> Refusal {
+    Refusal::new(
+        code.into(),
+        code.replace('_', " "),
+        RefusalDetail::new(if transient {
+            RefusalClass::Transient
+        } else {
+            RefusalClass::Permanent
+        }),
+    )
+}
+pub(super) fn member(mut error: Refusal, name: &str, value: Value) -> Refusal {
+    error.detail.members.insert(name.into(), value);
+    error
+}
+pub(super) fn field_error(code: &str, field: &str) -> Refusal {
+    member(refusal(code, false), "field", json!(field))
+}
+fn storage() -> Refusal {
+    refusal("job_store_unavailable", true)
+}
+fn db(_: rusqlite::Error) -> Refusal {
+    storage()
+}
+fn failure(code: &str) -> Failure {
+    Failure::new(code.into(), RefusalClass::Transient, code.replace('_', " "))
+}
+
+#[cfg(test)]
+mod tests;
