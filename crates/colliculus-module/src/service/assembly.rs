@@ -175,7 +175,9 @@ impl JobService for ManagedJobs {
     async fn shutdown(&self) -> Result<(), Refusal> {
         // Aborted shutdown work belongs to startup recovery, not cancellation.
         self.runner.stop();
-        self.jobs.shutdown().await
+        let result = self.jobs.shutdown().await;
+        self.runner.shutdown_reports().await;
+        result
     }
 }
 

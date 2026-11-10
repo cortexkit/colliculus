@@ -21,13 +21,13 @@ fn route_options(mut options: CallOptions) -> CallOptions {
     options
 }
 
-pub(super) struct RoutingTransport {
+pub(crate) struct RoutingTransport {
     peers: [Arc<dyn RouteAttempt>; 2],
     deadline: Duration,
 }
 
 impl RoutingTransport {
-    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+    pub(crate) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
         let deadline = options.route_retry_deadline.min(options.timeout);
         let options = route_options(options);
         let peers = [LEGACY_ROUTING_MODULE_ID, ROUTING_MODULE_ID].map(|module_id| {
@@ -187,6 +187,8 @@ mod tests {
         for method in [
             "route.account_for",
             "route.account_observe",
+            "route.engine_report",
+            "route.engine_eval",
             "role.describe",
         ] {
             let (transport, calls) = transport(vec![refused("unknown_module")], vec![Ok(vec![42])]);

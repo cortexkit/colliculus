@@ -204,7 +204,8 @@ async fn success_and_failure_commit_job_payload_and_one_immutable_sequence() {
     let record = f
         .record("success")
         .with_vendor_request_id(vendor_id.clone());
-    f.usage
+    let committed_success = f
+        .usage
         .finalize_attempt(record, Ok(output()))
         .await
         .unwrap();
@@ -213,7 +214,8 @@ async fn success_and_failure_commit_job_payload_and_one_immutable_sequence() {
         RefusalClass::new("future-class"),
         "界".repeat(1100),
     );
-    f.usage
+    let committed_failure = f
+        .usage
         .finalize_attempt(f.record("failure"), Err(failure))
         .await
         .unwrap();
@@ -224,6 +226,8 @@ async fn success_and_failure_commit_job_payload_and_one_immutable_sequence() {
         vec![1, 2]
     );
     let success = page.entries[0].record.as_ref().unwrap();
+    assert_eq!(&committed_success, success);
+    assert_eq!(Some(&committed_failure), page.entries[1].record.as_ref());
     assert_eq!(success.status, UsageStatus::Done);
     assert_eq!(success.started_at_ms, 12);
     assert_eq!(success.finished_at_ms, 70);
@@ -269,10 +273,12 @@ async fn success_and_failure_commit_job_payload_and_one_immutable_sequence() {
         )
         .await
         .unwrap();
-    f.usage
+    let replay = f
+        .usage
         .finalize_attempt(f.record("success"), Err(failure.clone()))
         .await
         .unwrap();
+    assert_eq!(replay, committed_success);
     assert_eq!(f.page().await, page);
     assert!(f
         .store
@@ -336,7 +342,8 @@ async fn cancellation_wins_or_loses_without_record_rewrites() {
         .unwrap();
     assert_eq!(f.state("cancel-first").0, "cancelled");
     assert!(f.page().await.entries.is_empty());
-    f.usage
+    let cancelled = f
+        .usage
         .finalize_attempt(
             f.record("cancel-first"),
             Err(Failure::new(
@@ -347,6 +354,8 @@ async fn cancellation_wins_or_loses_without_record_rewrites() {
         )
         .await
         .unwrap();
+    assert_eq!(cancelled.status, UsageStatus::Cancelled);
+    assert!(cancelled.failure.is_none());
     f.usage
         .finalize_attempt(f.record("complete-first"), Ok(output()))
         .await
@@ -370,9 +379,11 @@ async fn cancellation_wins_or_loses_without_record_rewrites() {
         usage.finalize_attempt(record, Ok(output())).await
     });
     cancel.await.unwrap().unwrap();
-    complete.await.unwrap().unwrap();
+    let raced = complete.await.unwrap().unwrap();
     let page = f.page().await;
     assert_eq!(page.entries.len(), 3);
+    assert_eq!(Some(&cancelled), page.entries[0].record.as_ref());
+    assert_eq!(Some(&raced), page.entries[2].record.as_ref());
     for entry in &page.entries {
         let record = entry.record.as_ref().unwrap();
         assert_eq!(

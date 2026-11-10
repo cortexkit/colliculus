@@ -11,8 +11,12 @@ mod manifest;
 mod routing_transport;
 pub use assembly::{assemble, AssemblyInputs};
 pub use handler::{Handler, Services};
+#[cfg(feature = "engine-eval")]
+pub(crate) use lifecycle::launch_call_options;
 pub use lifecycle::serve;
 pub use manifest::manifest;
+#[cfg(feature = "engine-eval")]
+pub(crate) use routing_transport::RoutingTransport;
 
 #[cfg(test)]
 mod tests;

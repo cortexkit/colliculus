@@ -236,6 +236,306 @@ fn measurement() -> Value {
     json!({"role":"input_audio", "unit":"token", "quantity":"17", "measure":"billed", "source":"vendor_reply"})
 }
 
+#[tokio::test]
+async fn engine_reports_follow_finalization_and_release_once_with_measured_wall_time() {
+    for behavior in [
+        FailureObservationBehavior::Answer,
+        FailureObservationBehavior::Refuse,
+        FailureObservationBehavior::NeverAnswer,
+    ] {
+        for cancelled in [false, true] {
+            let engine = Arc::new(ScriptedEngine::new());
+            engine.script_engine(
+                "fixture-model",
+                Script::new(vec![
+                    ScriptStep::Pause,
+                    ScriptStep::Output(transcript("answer")),
+                ]),
+            );
+            let fixture = Fixture::with_options(
+                engine.clone(),
+                "fixture",
+                Config::default(),
+                FixtureOptions {
+                    declared: true,
+                    ..FixtureOptions::default()
+                },
+                |peer| {
+                    peer.declare_engine_measurements(true);
+                    peer.engine_measurements(behavior);
+                    peer.client()
+                },
+            )
+            .await;
+            let id = fixture.submit().await;
+            fixture.settle().await;
+            fixture.peer.advance_clock(47);
+            if cancelled {
+                fixture
+                    .services
+                    .jobs
+                    .cancel("alice", CancelRequest::new(id.clone()))
+                    .await
+                    .unwrap();
+            } else {
+                engine.release_engine("fixture-model");
+            }
+            tokio::time::timeout(std::time::Duration::from_millis(100), fixture.settle())
+                .await
+                .expect("finishing must not wait for an engine report");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                fixture.routing_fake.measurement_started(),
+            )
+            .await
+            .unwrap();
+            let entries = fixture.entries().await;
+            assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+            let record = &entries["entries"][0]["record"];
+            assert_eq!(
+                record["status"],
+                if cancelled { "cancelled" } else { "done" }
+            );
+            let calls = fixture.peer.calls();
+            let reports: Vec<_> = calls
+                .iter()
+                .filter(|(method, _)| method == "route.engine_report")
+                .collect();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].1,
+                json!({
+                    "decision_id":"fixture-decision", "kind":"transcribe",
+                    "engine":{"provider":"fixture", "model":"fixture-model"},
+                    "outcome":if cancelled { "cancelled" } else { "done" },
+                    "input":{"duration_ms":1000, "bytes":wav().len()}, "wall_ms":47
+                })
+            );
+            let finished = calls
+                .iter()
+                .position(|(method, body)| {
+                    method == "route.account_observe" && body["kind"] == "run_finished"
+                })
+                .unwrap();
+            let reported = calls
+                .iter()
+                .position(|(method, _)| method == "route.engine_report")
+                .unwrap();
+            assert!(finished < reported);
+            assert_eq!(
+                fixture
+                    .observations()
+                    .iter()
+                    .map(|body| body["kind"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["admission_started", "run_finished"]
+            );
+            fixture
+                .services
+                .jobs
+                .cancel("alice", CancelRequest::new(id.clone()))
+                .await
+                .unwrap();
+            engine.release_engine("fixture-model");
+            fixture.settle().await;
+            assert_eq!(fixture.entries().await, entries);
+            assert_eq!(
+                fixture
+                    .peer
+                    .calls()
+                    .iter()
+                    .filter(|(method, _)| method == "route.engine_report")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                fixture.status(&id).await.status.as_str(),
+                record["status"].as_str().unwrap()
+            );
+            fixture.services.jobs.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_reports_require_startup_group_and_a_started_remote_job() {
+    for (local, declared, refused) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let engine = Arc::new(ScriptedEngine::new());
+        engine.script_engine(
+            "fixture-model",
+            Script::new(vec![ScriptStep::Output(transcript("answer"))]),
+        );
+        let fixture = Fixture::with_options(
+            engine.clone(),
+            "fixture",
+            Config::default(),
+            FixtureOptions {
+                local,
+                declared: true,
+                expire_at_vault: refused,
+                ..FixtureOptions::default()
+            },
+            |peer| {
+                peer.declare_engine_measurements(declared);
+                peer.client()
+            },
+        )
+        .await;
+        // A later discovery change cannot opt an already-running instance in.
+        fixture.routing_fake.declare_engine_measurements(true);
+        let id = fixture.submit().await;
+        fixture.settle().await;
+        assert!(!fixture
+            .peer
+            .calls()
+            .iter()
+            .any(|(method, _)| method == "route.engine_report"));
+        if refused {
+            assert!(engine.engine_inputs("fixture-model").is_empty());
+            assert_eq!(fixture.status(&id).await.status.as_str(), "failed");
+            assert!(fixture.entries().await["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_report_retains_failed_outcome_without_changing_usage() {
+    let fixture = Fixture::with_options(
+        Arc::new(ClassifiedEngine(ClassifiedOutcome::Unavailable, None, None)),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            ..FixtureOptions::default()
+        },
+        |peer| {
+            peer.declare_engine_measurements(true);
+            peer.client()
+        },
+    )
+    .await;
+    let id = fixture.submit().await;
+    fixture.settle().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        fixture.routing_fake.measurement_started(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.status(&id).await.status.as_str(), "failed");
+    let entries = fixture.entries().await;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["entries"][0]["record"]["status"], "failed");
+    let calls = fixture.peer.calls();
+    let reports: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "route.engine_report")
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].1["outcome"], "failed");
+}
+
+#[tokio::test]
+async fn unanswered_engine_report_never_blocks_cancel_or_shutdown() {
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![
+            ScriptStep::Pause,
+            ScriptStep::Output(transcript("answer")),
+        ]),
+    );
+    let fixture = Fixture::with_options(
+        engine,
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            ..FixtureOptions::default()
+        },
+        |peer| {
+            peer.declare_engine_measurements(true);
+            peer.engine_measurements(FailureObservationBehavior::NeverAnswer);
+            peer.client()
+        },
+    )
+    .await;
+    let id = fixture.submit().await;
+    fixture.settle().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        fixture
+            .services
+            .jobs
+            .cancel("alice", CancelRequest::new(id.clone())),
+    )
+    .await
+    .expect("cancel must answer while the engine report is still pending")
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        fixture.routing_fake.measurement_started(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.routing_fake.measurements_pending(), 1);
+    assert_eq!(fixture.status(&id).await.status.as_str(), "cancelled");
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        fixture.services.jobs.shutdown(),
+    )
+    .await
+    .expect("shutdown must abort rather than await a slow report")
+    .unwrap();
+    assert_eq!(fixture.routing_fake.measurements_pending(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_engine_report_times_out_without_touching_finished_job() {
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("answer"))]),
+    );
+    let fixture = Fixture::with_options(
+        engine,
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            ..FixtureOptions::default()
+        },
+        |peer| {
+            peer.declare_engine_measurements(true);
+            peer.engine_measurements(FailureObservationBehavior::NeverAnswer);
+            peer.client()
+        },
+    )
+    .await;
+    let id = fixture.submit().await;
+    fixture.settle().await;
+    fixture.routing_fake.measurement_started().await;
+    assert_eq!(fixture.status(&id).await.status.as_str(), "done");
+    let entries = fixture.entries().await;
+    assert_eq!(fixture.routing_fake.measurements_pending(), 1);
+    tokio::time::advance(std::time::Duration::from_millis(
+        Config::default().renewal_retry_ms,
+    ))
+    .await;
+    fixture.routing_fake.measurement_finished().await;
+    assert_eq!(fixture.routing_fake.measurements_pending(), 0);
+    assert_eq!(fixture.entries().await, entries);
+    assert_eq!(fixture.status(&id).await.status.as_str(), "done");
+    fixture.services.jobs.shutdown().await.unwrap();
+}
+
 #[test]
 fn every_job_output_kind_rejects_empty_content_as_a_transient_failure() {
     for value in [

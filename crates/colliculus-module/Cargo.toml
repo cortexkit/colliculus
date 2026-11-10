@@ -9,8 +9,14 @@ build = "build.rs"
 name = "ck-colliculus"
 path = "src/main.rs"
 
+[[bin]]
+name = "ck-colliculus-eval"
+path = "src/bin/engine-eval/main.rs"
+required-features = ["engine-eval"]
+
 [features]
 default = []
+engine-eval = []
 test-fakes = ["dep:cortexkit-role-media-conformance", "colliculus-engines/test-fakes"]
 
 [dependencies]

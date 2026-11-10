@@ -1,0 +1,5 @@
+model	bias	errors	words
+large-v3-turbo	off	130	895
+large-v3-turbo	on	50	895
+small.en	off	116	895
+small.en	on	51	895

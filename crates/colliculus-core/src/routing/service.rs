@@ -9,6 +9,7 @@ use cortexkit_role_media::errors::{
 };
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest, AccountMode, ExpectedPin},
+    engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveAnswer, AccountObserveRequest, ObserveKind},
 };
 use rusqlite::params;
@@ -430,6 +431,20 @@ impl Routing {
 
 #[async_trait]
 impl RoutingService for Routing {
+    async fn engine_report(
+        &self,
+        request: EngineReportRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        self.peer.engine_report(request).await
+    }
+
+    async fn engine_eval(
+        &self,
+        request: EngineEvalRequest,
+    ) -> Result<EngineMeasurementAnswer, Refusal> {
+        self.peer.engine_eval(request).await
+    }
+
     async fn live_admission(&self, job_id: &str) -> Result<AccountForAnswer, Refusal> {
         Routing::live_admission(self, job_id).await
     }

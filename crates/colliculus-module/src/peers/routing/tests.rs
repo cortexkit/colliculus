@@ -6,6 +6,43 @@ struct Transport {
     calls: Mutex<Vec<(String, Value)>>,
     reply: Result<Vec<u8>, PeerError>,
 }
+
+#[tokio::test]
+async fn engine_measurements_use_exact_contract_methods_and_payloads() {
+    use cortexkit_role_routing::engine_measurements::{
+        parse_engine_eval_request, parse_engine_report_request, EngineIdentity, EngineInput,
+        EvaluationSet,
+    };
+    let transport = Arc::new(Transport {
+        calls: Mutex::default(),
+        reply: Ok(reply_body(&json!({})).unwrap()),
+    });
+    let client = RoutingClient::new(transport.clone());
+    let report = EngineReportRequest::new(
+        "invented-decision",
+        cortexkit_role_media::describe::Kind::Transcribe,
+        EngineIdentity::new("fixture", "fixture-model"),
+        "done",
+        EngineInput::default(),
+        47,
+    );
+    client.engine_report(report.clone()).await.unwrap();
+    let evaluation = EngineEvalRequest::new(
+        cortexkit_role_media::describe::Kind::Transcribe,
+        EngineIdentity::new("fixture", "fixture-model"),
+        "wer",
+        1.0 - 130.0 / 895.0,
+        EvaluationSet::new("speech-bias-v1-synthetic", 100),
+        1234,
+    );
+    client.engine_eval(evaluation.clone()).await.unwrap();
+    let calls = transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "route.engine_report");
+    assert_eq!(parse_engine_report_request(&calls[0].1).unwrap(), report);
+    assert_eq!(calls[1].0, "route.engine_eval");
+    assert_eq!(parse_engine_eval_request(&calls[1].1).unwrap(), evaluation);
+}
 #[async_trait]
 impl PeerTransport for Transport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
