@@ -1,0 +1,398 @@
+use super::UsageService;
+use crate::{
+    jobs::{accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot},
+    store::{Migration, Store},
+};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::{
+    errors::{Failure, Refusal, RefusalClass, RefusalDetail},
+    jobs::JobOutput,
+    usage::*,
+    CheckError, MESSAGE_MAX, USAGE_RECORD_MAX,
+};
+use rusqlite::{params, OptionalExtension, Transaction};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub(super) const MIGRATIONS: &[Migration] = &[Migration {
+    module: "usage",
+    version: 1,
+    sql: include_str!("schema.sql"),
+}];
+
+/// Accounting owns no detached tasks. The lifecycle lock drains each operation
+/// before shutdown returns, so a replacement can safely sweep the shared store.
+pub struct Usage {
+    store: Arc<Mutex<Store>>,
+    reader: String,
+    stopped: Mutex<bool>,
+}
+
+impl Usage {
+    pub fn new(store: Arc<Mutex<Store>>, usage_reader: String) -> Self {
+        Self {
+            store,
+            reader: usage_reader,
+            stopped: Mutex::new(false),
+        }
+    }
+
+    fn lease(&self) -> Result<MutexGuard<'_, bool>, Refusal> {
+        let guard = self.stopped.lock().map_err(|_| storage())?;
+        if *guard {
+            return Err(refuse("usage_unavailable"));
+        }
+        Ok(guard)
+    }
+
+    fn admit(&self, principal: &str) -> Result<(), Refusal> {
+        if principal != self.reader {
+            return Err(refuse("feed_not_admitted"));
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        record: UsageRecord,
+        outcome: Option<Result<JobOutput, Failure>>,
+    ) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let job = record
+            .job_id
+            .as_deref()
+            .ok_or_else(|| field("invalid_usage_record", "job_id"))?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let mut fixed = template(&tx, job)?.ok_or_else(|| refuse("attempt_not_started"))?;
+        if fixed.principal != record.principal {
+            return Err(refuse("unknown_job"));
+        }
+        // Replays never alter bytes or consume another feed sequence.
+        if recorded(&tx, &fixed.record_id)? {
+            return Ok(());
+        }
+        let snapshot = match outcome {
+            Some(outcome) => terminal_in_transaction(&tx, job, outcome, record.finished_at_ms)?,
+            None => accounting_snapshot_in_transaction(&tx, job)?,
+        };
+        copy_terminal(&mut fixed, &snapshot)?;
+        fixed.measurements = record.measurements;
+        fixed.selectors = record.selectors;
+        if fixed.charge_basis != ChargeBasis::Local {
+            fixed.vendor_request_id = record
+                .vendor_request_id
+                .as_deref()
+                .map(bounded_vendor_request_id);
+        }
+        insert(&tx, &fixed)?;
+        tx.commit().map_err(|_| storage())
+    }
+}
+
+#[async_trait]
+impl UsageService for Usage {
+    async fn read(
+        &self,
+        principal: &str,
+        request: UsageReadRequest,
+    ) -> Result<UsageReadAnswer, Refusal> {
+        self.admit(principal)?;
+        check_usage_read(&request).map_err(check_error)?;
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        let conn = store.connection();
+        let watermark: u64 = conn
+            .query_row(
+                "SELECT through_seq FROM usage_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| storage())?;
+        let after = request.after_seq.unwrap_or(0).max(watermark);
+        if after > i64::MAX as u64 {
+            return Ok(UsageReadAnswer::new(Vec::new()));
+        }
+        let mut statement = conn
+            .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
+            .map_err(|_| storage())?;
+        let rows = statement
+            .query_map(params![after, request.limit], |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|_| storage())?;
+        let mut answer = UsageReadAnswer::new(Vec::new());
+        for row in rows {
+            let (seq, bytes) = row.map_err(|_| storage())?;
+            answer.entries.push(entry(seq, bytes));
+            answer.last_seq = Some(seq);
+            if serde_json::to_vec(&answer).map_err(|_| storage())?.len() > MESSAGE_MAX {
+                answer.entries.pop();
+                answer.last_seq = answer.entries.last().map(|entry| entry.seq);
+                break;
+            }
+        }
+        Ok(answer)
+    }
+
+    async fn ack(
+        &self,
+        principal: &str,
+        request: UsageAckRequest,
+    ) -> Result<UsageAckAnswer, Refusal> {
+        self.admit(principal)?;
+        let _lease = self.lease()?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let watermark = tx
+            .query_row(
+                "SELECT through_seq FROM usage_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| storage())?;
+        let highest = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM usage_entries",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| storage())?;
+        let answer = usage_ack(request.through_seq, watermark, highest).map_err(check_error)?;
+        tx.execute(
+            "UPDATE usage_watermark SET through_seq=?1 WHERE id=1",
+            [answer.acked_through_seq],
+        )
+        .map_err(|_| storage())?;
+        tx.commit().map_err(|_| storage())?;
+        Ok(answer)
+    }
+
+    async fn attempt_started(
+        &self,
+        principal: &str,
+        job: &str,
+        attempt: u32,
+        started_at_ms: u64,
+    ) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        if attempt == 0 {
+            return Err(field("invalid_params", "attempt"));
+        }
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let row = accounting_snapshot_in_transaction(&tx, job)?;
+        if row.principal != principal {
+            return Err(refuse("unknown_job"));
+        }
+        if let Some(existing) = template(&tx, job)? {
+            if existing.record_id == record_id(job, attempt)
+                && existing.started_at_ms == started_at_ms
+            {
+                return Ok(());
+            }
+            return Err(refuse("attempt_already_started"));
+        }
+        if row.status != "running" {
+            return Err(refuse("job_not_running"));
+        }
+        let mut record = UsageRecord::new(
+            record_id(job, attempt),
+            principal.to_owned(),
+            row.engine.provider,
+            row.engine.model,
+            if row.engine.local {
+                ChargeBasis::Local
+            } else {
+                ChargeBasis::Vendor
+            },
+            UsageStatus::Cancelled,
+        )
+        .with_job_id(job.to_owned())
+        .with_times(started_at_ms, started_at_ms);
+        record.decision_id = row.request.decision_id;
+        if !row.engine.local {
+            let admission = row.admission.ok_or_else(|| refuse("admission_missing"))?;
+            record.credential_ref = Some(admission.account.credential_id);
+            record.auth_method = Some(AuthMethod::ApiKey);
+        }
+        check_usage_record(&record).map_err(check_error)?;
+        tx.execute(
+            "INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES (?1,?2,?3,?4)",
+            params![
+                job,
+                attempt,
+                record.record_id,
+                serde_json::to_vec(&record).map_err(|_| storage())?
+            ],
+        )
+        .map_err(|_| storage())?;
+        tx.commit().map_err(|_| storage())
+    }
+
+    async fn finalize(&self, record: UsageRecord) -> Result<(), Refusal> {
+        let outcome = if record.status == UsageStatus::Failed {
+            Some(Err(record
+                .failure
+                .clone()
+                .ok_or_else(|| field("invalid_usage_record", "failure"))?))
+        } else {
+            None
+        };
+        self.finish(record, outcome)
+    }
+
+    async fn finalize_attempt(
+        &self,
+        record: UsageRecord,
+        outcome: Result<JobOutput, Failure>,
+    ) -> Result<(), Refusal> {
+        self.finish(record, Some(outcome))
+    }
+
+    async fn startup(&self) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let jobs = {
+            let mut statement = tx.prepare("SELECT job_id FROM usage_attempts WHERE NOT EXISTS (SELECT 1 FROM usage_entries WHERE usage_entries.record_id=usage_attempts.record_id) ORDER BY job_id").map_err(|_| storage())?;
+            let values = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|_| storage())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| storage())?;
+            values
+        };
+        for job in jobs {
+            let row = accounting_snapshot_in_transaction(&tx, &job)?;
+            if matches!(row.status.as_str(), "queued" | "running") {
+                continue;
+            }
+            let mut record = template(&tx, &job)?.ok_or_else(storage)?;
+            copy_terminal(&mut record, &row)?;
+            insert(&tx, &record)?;
+        }
+        tx.commit().map_err(|_| storage())
+    }
+
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        *self.stopped.lock().map_err(|_| storage())? = true;
+        Ok(())
+    }
+
+    async fn seed_usage_entry(&self, bytes: Vec<u8>) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .execute("INSERT INTO usage_entries(bytes) VALUES (?1)", [bytes])
+            .map_err(|_| storage())?;
+        Ok(())
+    }
+}
+
+fn record_id(job: &str, attempt: u32) -> String {
+    format!("{job}/{attempt}")
+}
+
+fn template(tx: &Transaction<'_>, job: &str) -> Result<Option<UsageRecord>, Refusal> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT template FROM usage_attempts WHERE job_id=?1",
+            [job],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| storage())?;
+    bytes
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| storage()))
+        .transpose()
+}
+
+fn recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, Refusal> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
+        [id],
+        |row| row.get(0),
+    )
+    .map_err(|_| storage())
+}
+
+fn copy_terminal(record: &mut UsageRecord, row: &AccountingSnapshot) -> Result<(), Refusal> {
+    record.status = match row.status.as_str() {
+        "done" => UsageStatus::Done,
+        "failed" => UsageStatus::Failed,
+        "cancelled" => UsageStatus::Cancelled,
+        _ => return Err(refuse("job_not_terminal")),
+    };
+    record.failure = row.failure.clone();
+    record.finished_at_ms = row.ended_at_ms.ok_or_else(storage)?;
+    Ok(())
+}
+
+fn insert(tx: &Transaction<'_>, record: &UsageRecord) -> Result<(), Refusal> {
+    check_usage_record(record).map_err(check_error)?;
+    tx.execute(
+        "INSERT INTO usage_entries(record_id,bytes) VALUES (?1,?2)",
+        params![
+            record.record_id,
+            serde_json::to_vec(record).map_err(|_| storage())?
+        ],
+    )
+    .map_err(|_| storage())?;
+    Ok(())
+}
+
+fn entry(seq: u64, bytes: Vec<u8>) -> UsageEntry {
+    if bytes.len() > USAGE_RECORD_MAX {
+        return UsageEntry::new(seq).with_raw(
+            RawEntry::new(String::new(), "oversize".to_owned())
+                .with_bytes(bytes.len() as u64)
+                .with_sha256(format!("{:x}", Sha256::digest(&bytes))),
+        );
+    }
+    match serde_json::from_slice::<UsageRecord>(&bytes) {
+        Ok(record) if check_usage_record(&record).is_ok() => {
+            UsageEntry::new(seq).with_record(record)
+        }
+        _ => UsageEntry::new(seq).with_raw(RawEntry::new(
+            STANDARD.encode(bytes),
+            "undecodable".to_owned(),
+        )),
+    }
+}
+
+fn check_error(error: CheckError) -> Refusal {
+    let mut refusal = refuse(&error.code);
+    if let Some(name) = error.field {
+        refusal
+            .detail
+            .members
+            .insert("field".to_owned(), name.into());
+    }
+    refusal
+}
+fn field(code: &str, field: &str) -> Refusal {
+    let mut refusal = refuse(code);
+    refusal
+        .detail
+        .members
+        .insert("field".to_owned(), field.into());
+    refusal
+}
+fn refuse(code: &str) -> Refusal {
+    Refusal::new(
+        code.to_owned(),
+        code.to_owned(),
+        RefusalDetail::new(RefusalClass::Permanent),
+    )
+}
+fn storage() -> Refusal {
+    Refusal::new(
+        "storage_unavailable".to_owned(),
+        "usage store unavailable".to_owned(),
+        RefusalDetail::new(RefusalClass::Transient),
+    )
+}
