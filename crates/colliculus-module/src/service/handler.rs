@@ -43,6 +43,7 @@ struct State {
     principals: Mutex<HashMap<RouteHandle, String>>,
     catalog: EngineCatalog,
     changed: tokio::sync::Notify,
+    evaluator: crate::eval::Evaluator,
 }
 
 #[derive(Clone)]
@@ -61,6 +62,7 @@ impl Handler {
             principals: Mutex::default(),
             catalog,
             changed: tokio::sync::Notify::new(),
+            evaluator: crate::eval::Evaluator::default(),
         }))
     }
 
@@ -178,6 +180,7 @@ impl Handler {
     pub async fn shutdown(&self) -> Result<(), Refusal> {
         self.0.ready.store(false, Ordering::Release);
         let services = &self.0.services;
+        self.0.evaluator.shutdown().await;
         let jobs = services.jobs.shutdown().await;
         let usage = services.usage.shutdown().await;
         let routing = services.routing.shutdown().await;
@@ -257,6 +260,49 @@ impl Handler {
             };
         }
         let result = match op {
+            "colliculus.eval_start" | "colliculus.eval_status" => {
+                // The daemon maps an authenticated local operator to Direct.
+                // Reserved modules and agents never inherit filesystem access.
+                if principal != "direct" {
+                    return Err(crate::eval::refusal("not_allowed"));
+                }
+                if op == "colliculus.eval_status" {
+                    let request: crate::eval::StatusRequestEval = decode(params)?;
+                    encode(self.0.evaluator.status(&request.run_id)?)
+                } else {
+                    if !self
+                        .routing_groups()
+                        .is_some_and(|groups| groups.iter().any(|group| group == "engine_evals"))
+                    {
+                        return Err(crate::eval::refusal("not_implemented"));
+                    }
+                    let request = decode(params)?;
+                    let run_id = self.0.evaluator.start(
+                        principal,
+                        request,
+                        crate::eval::Services {
+                            objects: services.objects.clone(),
+                            jobs: services.jobs.clone(),
+                            routing: services.routing.clone(),
+                            clock: services.clock.clone(),
+                            engines: self
+                                .0
+                                .catalog
+                                .facts
+                                .engines
+                                .iter()
+                                .filter(|engine| {
+                                    !engine.local
+                                        && engine.kind
+                                            == cortexkit_role_media::describe::Kind::Transcribe
+                                })
+                                .cloned()
+                                .collect(),
+                        },
+                    )?;
+                    encode(serde_json::json!({"run_id":run_id}))
+                }
+            }
             "role.describe" => encode(&self.0.catalog.facts),
             "media.upload_begin" => call!(objects, upload_begin),
             "media.upload_append" => {

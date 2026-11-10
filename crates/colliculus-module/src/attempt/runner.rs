@@ -329,6 +329,11 @@ impl AttemptRunner {
     fn report_speed(&self, value: &Pending, finalized: UsageRecord) {
         let job = &value.job;
         let Some(speed) = &value.speed else { return };
+        // Operator evaluations use admitted, accounted jobs without a selection
+        // decision; reference clips must not become production speed samples.
+        if job.origin.is_some() {
+            return;
+        }
         let Some(decision) = &job.request.decision_id else {
             return;
         };
@@ -557,6 +562,11 @@ impl AttemptRunner {
         )
         .with_job_id(job.job_id.clone())
         .with_times(started, started);
+        if job.origin.is_some() {
+            record
+                .selectors
+                .insert("origin".into(), "operator_eval".into());
+        }
         if let Some(live) = &admission {
             record.credential_ref = Some(live.account.credential_id.clone());
         }

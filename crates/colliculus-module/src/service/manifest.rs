@@ -25,6 +25,10 @@ pub const QUERIES: &[&str] = &[
     "role.describe",
 ];
 
+// Module management operations are deliberately outside the media role contract.
+pub const OPERATOR_MUTATIONS: &[&str] = &["colliculus.eval_start"];
+pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status"];
+
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
     manifest_for(&crate::describe::EngineCatalog::default())
 }
@@ -37,10 +41,12 @@ pub(super) fn manifest_for(
         serde_json::to_value(describe).map_err(|_| internal_error("describe encoding"))?;
     let operations = MUTATIONS
         .iter()
+        .chain(OPERATOR_MUTATIONS.iter())
         .map(|name| (name, ManagementOperationKind::Mutate))
         .chain(
             QUERIES
                 .iter()
+                .chain(OPERATOR_QUERIES.iter())
                 .map(|name| (name, ManagementOperationKind::Query)),
         )
         .map(|(name, kind)| ManagementOperation {

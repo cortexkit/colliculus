@@ -33,7 +33,7 @@ fn connection_path() -> Result<PathBuf, Refusal> {
     Err(internal_error("missing --subc path"))
 }
 
-pub(crate) fn launch_call_options() -> Result<CallOptions, Refusal> {
+pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
     if module_id.is_empty() {

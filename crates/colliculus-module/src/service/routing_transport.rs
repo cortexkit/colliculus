@@ -21,13 +21,13 @@ fn route_options(mut options: CallOptions) -> CallOptions {
     options
 }
 
-pub(crate) struct RoutingTransport {
+pub(super) struct RoutingTransport {
     peers: [Arc<dyn RouteAttempt>; 2],
     deadline: Duration,
 }
 
 impl RoutingTransport {
-    pub(crate) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
         let deadline = options.route_retry_deadline.min(options.timeout);
         let options = route_options(options);
         let peers = [LEGACY_ROUTING_MODULE_ID, ROUTING_MODULE_ID].map(|module_id| {

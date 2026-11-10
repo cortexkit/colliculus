@@ -1,87 +1,204 @@
-//! Opt-in, operator-run reference evaluation. No live work runs from tests.
+//! Operator-only reference evaluation through the admitted, accounted job lane.
 
 mod scoring;
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
 
-use crate::{
-    config::Config,
-    peers::{RoutingClient, RoutingPeer},
-    service::{launch_call_options, RoutingTransport},
-    vault::{ScopedVault, VaultService},
-};
-use async_trait::async_trait;
-use colliculus_core::clock::{Clock, SystemClock};
-use colliculus_engines::{
-    engine::{Engine, EngineCredential, EngineRequest},
-    gemini::Gemini,
-    openai::OpenAi,
+use crate::peers::RoutingPeer;
+use colliculus_core::{
+    clock::Clock,
+    jobs::{EvaluationSubmission, JobOrigin, JobService},
+    objects::{ObjectService, UploadAppendHead},
 };
 use cortexkit_role_media::{
-    describe::Kind,
-    jobs::{JobOutput, SubmitRequest},
+    describe::{Engine, Kind},
+    errors::{Refusal, RefusalClass, RefusalDetail},
+    jobs::{JobOutput, ResultRequest, StatusRequest},
+    objects::{MediaValue, UploadBeginRequest, UploadCommitRequest},
+    CHUNK_MAX,
 };
 use cortexkit_role_routing::engine_measurements::{
     EngineEvalRequest, EngineIdentity, EvaluationSet,
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fs::File,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use subc_client_rs::{
-    consumer::{ConsumerOptions, SubcConsumer},
-    BindDecision, HandlerOutcome, ModuleHandler, ModuleStopHandle, RequestCtx, RouteBindRequest,
-    ServeOptions,
-};
+use tokio::task::JoinHandle;
 
 const SET_ID: &str = "speech-bias-v1-synthetic";
 
-struct Options {
-    set: PathBuf,
-    output: PathBuf,
-    subc: PathBuf,
-    credentials: BTreeMap<String, String>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartRequest {
+    pub set_dir: PathBuf,
+    pub output: PathBuf,
 }
 
-impl Options {
-    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let mut set = PathBuf::from(".cortexkit/internal-docs/research/speech-bias-v1");
-        let mut output = None;
-        let mut subc = None;
-        let mut credentials = BTreeMap::new();
-        let mut args = args;
-        while let Some(arg) = args.next() {
-            let (flag, value) = match arg.split_once('=') {
-                Some((flag, value)) => (flag.to_owned(), value.to_owned()),
-                None => (arg, args.next().ok_or("every eval flag requires a value")?),
-            };
-            match flag.as_str() {
-                "--set" => set = value.into(),
-                "--output" => output = Some(PathBuf::from(value)),
-                "--subc" => subc = Some(PathBuf::from(value)),
-                "--credential" => {
-                    let (provider, id) = value
-                        .split_once('=')
-                        .ok_or("expected --credential provider=credential-id (not a key)")?;
-                    if provider.is_empty()
-                        || id.is_empty()
-                        || credentials.insert(provider.into(), id.into()).is_some()
-                    {
-                        return Err("empty or duplicate credential mapping".into());
-                    }
-                }
-                _ => return Err("unknown eval flag; see src/eval/README.md".into()),
-            }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatusRequestEval {
+    pub run_id: String,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct EngineScore {
+    provider: String,
+    model: String,
+    wer: f64,
+    engine_eval_accepted: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Status {
+    pub run_id: String,
+    pub state: String,
+    pub clips_done: usize,
+    pub clips_total: usize,
+    pub engines: Vec<EngineScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    last: Option<Status>,
+    task: Option<JoinHandle<()>>,
+    stopping: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Evaluator(Arc<Mutex<State>>);
+
+pub(crate) struct Services {
+    pub objects: Arc<dyn ObjectService>,
+    pub jobs: Arc<dyn JobService>,
+    pub routing: Arc<dyn RoutingPeer>,
+    pub clock: Arc<dyn Clock>,
+    pub engines: Vec<Engine>,
+}
+
+pub(crate) fn refusal(code: &str) -> Refusal {
+    Refusal::new(
+        code.into(),
+        "operator evaluation request refused".into(),
+        RefusalDetail::new(RefusalClass::Permanent),
+    )
+}
+
+impl Evaluator {
+    pub fn start(
+        &self,
+        principal: &str,
+        request: StartRequest,
+        services: Services,
+    ) -> Result<String, Refusal> {
+        let mut state = self.0.lock().unwrap();
+        if state.stopping {
+            return Err(refusal("not_ready"));
         }
-        Ok(Self {
-            set,
-            output: output.ok_or("--output is required (a new TSV file)")?,
-            subc: subc.ok_or("--subc is required")?,
-            credentials,
-        })
+        if state
+            .last
+            .as_ref()
+            .is_some_and(|status| status.state == "running")
+        {
+            return Err(refusal("eval_running"));
+        }
+        let phrases = scoring::phrases(
+            &std::fs::read_to_string(request.set_dir.join("phrases.tsv"))
+                .map_err(|_| refusal("eval_invalid_set"))?,
+        )
+        .map_err(|_| refusal("eval_invalid_set"))?;
+        let clips = clips(&request.set_dir, &phrases).map_err(|_| refusal("eval_invalid_set"))?;
+        if services.engines.is_empty()
+            || services
+                .engines
+                .iter()
+                .any(|engine| engine.local || engine.kind != Kind::Transcribe)
+        {
+            return Err(refusal("eval_unsupported_engine"));
+        }
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(request.output)
+            .map_err(|_| refusal("eval_invalid_output"))?;
+        writeln!(output, "model\tbias\tphrase\tvoice\ttext")
+            .map_err(|_| refusal("eval_output_failed"))?;
+        let run_id = uuid::Uuid::new_v4().to_string();
+        state.last = Some(Status {
+            run_id: run_id.clone(),
+            state: "running".into(),
+            clips_done: 0,
+            clips_total: clips.len() * services.engines.len(),
+            engines: vec![],
+            reason: None,
+        });
+        let shared = self.0.clone();
+        let principal = principal.to_owned();
+        // The owner retains the handle and joins cancellation before jobs shut
+        // down, so no evaluation can submit work into a replacement instance.
+        state.task = Some(tokio::spawn(async move {
+            let result = evaluate(
+                &principal,
+                &services,
+                &phrases,
+                &clips,
+                &mut output,
+                &shared,
+            )
+            .await;
+            let mut state = shared.lock().unwrap();
+            let status = state.last.as_mut().unwrap();
+            match result {
+                Ok(engines) => {
+                    status.state = "done".into();
+                    status.engines = engines;
+                }
+                Err(reason) => {
+                    status.state = "failed".into();
+                    status.reason = Some(reason);
+                }
+            }
+        }));
+        Ok(run_id)
+    }
+
+    pub fn status(&self, run_id: &str) -> Result<Status, Refusal> {
+        self.0
+            .lock()
+            .unwrap()
+            .last
+            .as_ref()
+            .filter(|status| status.run_id == run_id)
+            .cloned()
+            .ok_or_else(|| refusal("unknown_eval"))
+    }
+
+    pub async fn shutdown(&self) {
+        let task = {
+            let mut state = self.0.lock().unwrap();
+            state.stopping = true;
+            if let Some(status) = state
+                .last
+                .as_mut()
+                .filter(|status| status.state == "running")
+            {
+                status.state = "failed".into();
+                status.reason = Some("module_stopped".into());
+            }
+            state.task.take()
+        };
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -127,251 +244,157 @@ fn clips(set: &Path, phrases: &BTreeMap<String, String>) -> Result<Vec<Clip>, St
     Ok(clips)
 }
 
-struct EvalOnly(Arc<tokio::sync::Notify>);
-
-#[async_trait]
-impl ModuleHandler for EvalOnly {
-    async fn on_hello_ack(&self, _ack: &subc_protocol::ModuleHelloAckBody) {
-        self.0.notify_one();
+async fn store_clip(
+    objects: &dyn ObjectService,
+    principal: &str,
+    bytes: &[u8],
+) -> Result<MediaValue, String> {
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let upload = objects
+        .upload_begin(
+            principal,
+            UploadBeginRequest::new("audio/wav".into(), bytes.len() as u64, hash.clone()),
+        )
+        .await
+        .map_err(|error| error.code)?;
+    for (index, chunk) in bytes.chunks(CHUNK_MAX as usize).enumerate() {
+        objects
+            .upload_append_framed(
+                principal,
+                UploadAppendHead {
+                    upload_id: upload.upload_id.clone(),
+                    offset: index as u64 * CHUNK_MAX,
+                },
+                chunk,
+            )
+            .await
+            .map_err(|error| error.code)?;
     }
-    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        HandlerOutcome::ErrorWithDetail {
-            code: "not_ready".into(),
-            message: "reference evaluation in progress".into(),
-            detail: json!({}),
-        }
-    }
-    async fn on_bind(&self, _req: &RouteBindRequest) -> BindDecision {
-        // Keep the engine declaration registered under the verified module
-        // identity while rejecting production jobs during reference evaluation.
-        BindDecision::reject("not_ready", "reference evaluation in progress")
-    }
+    objects
+        .upload_commit(
+            principal,
+            UploadCommitRequest::new(upload.upload_id.clone()),
+        )
+        .await
+        .map_err(|error| error.code)?;
+    Ok(
+        MediaValue::new("audio/wav".into(), bytes.len() as u64, hash)
+            .with_object_id(upload.upload_id),
+    )
 }
 
-/// Run only under a supervised colliculus launch, which supplies the nonce pipe.
-pub async fn run() -> Result<(), String> {
-    if std::env::args().nth(1).as_deref() == Some("--manifest") {
-        println!(
-            "{}",
-            serde_json::to_string(&crate::service::manifest().map_err(|_| "manifest unavailable")?)
-                .map_err(|_| "manifest encoding failed")?
-        );
-        return Ok(());
-    }
-    let options = Options::parse(std::env::args().skip(1))?;
-    let config = Config::load().map_err(|_| "module configuration unavailable")?;
-    let phrases = scoring::phrases(
-        &std::fs::read_to_string(options.set.join("phrases.tsv"))
-            .map_err(|_| "phrases.tsv unavailable")?,
-    )?;
-    let clips = clips(&options.set, &phrases)?;
-    let call_options = launch_call_options()
-        .map_err(|_| "requires a supervised colliculus launch identity; see README")?;
-    if std::env::var("SUBC_MODULE_ID").as_deref() != Ok("colliculus") {
-        return Err("evaluation must run as the engine-declaring colliculus module".into());
-    }
-    let consumer = Arc::new(
-        SubcConsumer::connect(&options.subc, ConsumerOptions::default())
+async fn transcript(
+    principal: &str,
+    services: &Services,
+    engine: &Engine,
+    media: MediaValue,
+) -> Result<String, String> {
+    let job = services
+        .jobs
+        .submit_evaluation(
+            principal,
+            EvaluationSubmission {
+                input: media,
+                provider: engine.provider.clone(),
+                model: engine.model.clone(),
+                origin: JobOrigin::OperatorEval,
+            },
+        )
+        .await
+        .map_err(|error| error.code)?;
+    loop {
+        services.jobs.settle().await.map_err(|error| error.code)?;
+        let status = services
+            .jobs
+            .status(principal, StatusRequest::new(job.job_id.clone()))
             .await
-            .map_err(|_| "consumer connection unavailable")?,
-    );
-    let routing = RoutingClient::new(Arc::new(RoutingTransport::with_consumer(
-        consumer.clone(),
-        call_options.clone(),
-    )));
-    let vault = ScopedVault::with_consumer(consumer.clone(), call_options);
-    let stop = ModuleStopHandle::new();
-    let ready = Arc::new(tokio::sync::Notify::new());
-    let serving = ServeOptions::default()
-        .with_stop_handle(stop.clone())
-        .serve(
-            crate::service::manifest().map_err(|_| "manifest unavailable")?,
-            EvalOnly(ready.clone()),
-        );
-    tokio::pin!(serving);
-    let result = tokio::select! {
-        biased;
-        _ = &mut serving => Err("evaluation module connection ended".into()),
-        result = async {
-            ready.notified().await;
-            evaluate(&options, &config, &phrases, &clips, &routing, &vault).await
-        } => {
-            stop.stop();
-            let _ = serving.await;
-            result
-        },
-    };
-    consumer.close().await;
-    result
+            .map_err(|error| error.code)?;
+        match status.status.as_str() {
+            "done" => {
+                return match services
+                    .jobs
+                    .result(principal, ResultRequest::new(job.job_id))
+                    .await
+                    .map_err(|error| error.code)?
+                {
+                    JobOutput::Transcribe(output) => Ok(output.text),
+                    _ => Err("eval_unexpected_output".into()),
+                }
+            }
+            "failed" => {
+                return Err(status
+                    .failure
+                    .map_or_else(|| "eval_job_failed".into(), |error| error.code))
+            }
+            "cancelled" => return Err("eval_job_cancelled".into()),
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
 }
 
 async fn evaluate(
-    options: &Options,
-    config: &Config,
+    principal: &str,
+    services: &Services,
     phrases: &BTreeMap<String, String>,
     clips: &[Clip],
-    routing: &dyn RoutingPeer,
-    vault: &dyn VaultService,
-) -> Result<(), String> {
-    let describe = routing
-        .role_describe()
-        .await
-        .map_err(|_| "routing discovery failed")?;
-    if !describe
-        .capabilities
-        .iter()
-        .any(|group| group == "engine_evals")
-    {
-        return Err("routing does not declare engine_evals".into());
-    }
-    let facts = crate::describe::engines();
-    if facts
-        .iter()
-        .any(|fact| !options.credentials.contains_key(&fact.provider))
-    {
-        return Err("--credential is required for every declared provider".into());
-    }
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&options.output)
-        .map_err(|_| "cannot create new output TSV")?;
-    writeln!(output, "model\tbias\tphrase\tvoice\ttext").map_err(|_| "cannot write output TSV")?;
-    let mut evaluations = Vec::new();
-    for fact in facts {
-        if fact.kind != Kind::Transcribe || fact.local {
-            return Err("all declared engines must be remote transcription adapters".into());
-        }
-        let timeout = Duration::from_secs(config.vendor_timeout_s);
-        let adapter: Box<dyn Engine> = match fact.provider.as_str() {
-            "openai" => Box::new(OpenAi::new("https://api.openai.com").with_timeout(timeout)),
-            "google" => Box::new(
-                Gemini::new("https://generativelanguage.googleapis.com").with_timeout(timeout),
-            ),
-            _ => return Err("no evaluation adapter for a declared provider".into()),
-        };
+    output: &mut File,
+    shared: &Mutex<State>,
+) -> Result<Vec<EngineScore>, String> {
+    let mut scores = Vec::new();
+    for engine in &services.engines {
         let (mut errors, mut words) = (0usize, 0usize);
         for clip in clips {
-            let media = std::fs::read(&clip.path).map_err(|_| "cannot read audio clip")?;
-            let request: SubmitRequest = serde_json::from_value(json!({
-                "client_job_id":"reference-eval", "kind":"transcribe", "model":fact.model,
-                "input":{"audio":{"mime":"audio/wav", "bytes":media.len(), "sha256":format!("{:x}", Sha256::digest(&media))}, "language":"en"}
-            })).map_err(|_| "cannot construct adapter request")?;
-            let credential = vault
-                .get_scoped(&options.credentials[&fact.provider])
-                .await
-                .map_err(|_| "scoped credential unavailable")?;
-            let mut request = EngineRequest {
-                request,
-                media,
-                terms: vec![],
-                credential: Some(EngineCredential::new(credential.expose().to_vec())),
-                decoded_duration_ms: 0,
-            };
-            request.decoded_duration_ms = adapter
-                .decoded_duration_ms(&request)
-                .await
-                .map_err(|_| "audio decode failed")?;
-            let report = adapter
-                .run(request)
-                .await
-                .map_err(|_| "adapter refused evaluation input")?;
-            let text = match report.outcome {
-                Ok(JobOutput::Transcribe(output)) => output.text,
-                _ => {
-                    return Err(
-                        "engine failed reference transcription; no evaluations published".into(),
-                    )
-                }
-            };
+            let bytes = std::fs::read(&clip.path).map_err(|_| "eval_audio_unavailable")?;
+            let media = store_clip(services.objects.as_ref(), principal, &bytes).await?;
+            // Exactly one admitted job is awaited at a time. The internal origin
+            // keeps reference work out of the lane reserved for phone requests.
+            let text = transcript(principal, services, engine, media).await?;
             let (e, n) = scoring::wer(&phrases[&clip.phrase], &text);
             errors += e;
             words += n;
-            let tsv_text = text.replace(['\t', '\n', '\r'], " ");
             writeln!(
                 output,
                 "{}\toff\t{}\t{}\t{}",
-                fact.model, clip.phrase, clip.voice, tsv_text
+                engine.model,
+                clip.phrase,
+                clip.voice,
+                text.replace(['\t', '\n', '\r'], " ")
             )
-            .map_err(|_| "cannot write output TSV")?;
-            output.flush().map_err(|_| "cannot flush output TSV")?;
+            .map_err(|_| "eval_output_failed")?;
+            output.flush().map_err(|_| "eval_output_failed")?;
+            shared.lock().unwrap().last.as_mut().unwrap().clips_done += 1;
         }
-        // WER may exceed one after insertions. Do not silently clamp it and
-        // publish a score that no longer equals the documented 1 - WER.
+        // Insertions can make WER exceed one. Refuse rather than silently clamp
+        // a value that no longer equals the documented 1 - WER routing score.
         if words == 0 || errors > words {
-            return Err("WER outside reportable score range; inspect output TSV".into());
+            return Err("eval_score_out_of_range".into());
         }
-        evaluations.push(EngineEvalRequest::new(
+        scores.push(EngineScore {
+            provider: engine.provider.clone(),
+            model: engine.model.clone(),
+            wer: errors as f64 / words as f64,
+            engine_eval_accepted: false,
+        });
+    }
+    // A failed clip must publish no scores, including for earlier engines.
+    let measured_at_ms = services.clock.now_ms();
+    for score in &mut scores {
+        let evaluation = EngineEvalRequest::new(
             Kind::Transcribe,
-            EngineIdentity::new(fact.provider, fact.model),
+            EngineIdentity::new(&score.provider, &score.model),
             "wer",
-            1.0 - errors as f64 / words as f64,
+            1.0 - score.wer,
             EvaluationSet::new(SET_ID, clips.len() as u64),
-            0,
-        ));
-    }
-    let measured_at_ms = SystemClock.now_ms();
-    for mut evaluation in evaluations {
-        evaluation.measured_at_ms = measured_at_ms;
-        routing
-            .engine_eval(evaluation.clone())
-            .await
-            .map_err(|_| "routing refused evaluation; rerun every engine")?;
-        println!(
-            "{} {}: score {:.6}, {} clips, set {}",
-            evaluation.engine.provider,
-            evaluation.engine.model,
-            evaluation.score,
-            evaluation.set.items,
-            evaluation.set.id
+            measured_at_ms,
+        );
+        score.engine_eval_accepted = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                services.routing.engine_eval(evaluation)
+            )
+            .await,
+            Ok(Ok(_))
         );
     }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clip_inventory_discovers_voices_and_rejects_missing_reference_audio() {
-        std::fs::create_dir_all("target/scratch").unwrap();
-        let directory = tempfile::tempdir_in("target/scratch").unwrap();
-        let audio = directory.path().join("audio");
-        std::fs::create_dir(&audio).unwrap();
-        std::fs::write(audio.join("p01-daniel.wav"), []).unwrap();
-        std::fs::write(audio.join("p01-ufuk1.wav"), []).unwrap();
-        std::fs::write(audio.join("notes.txt"), []).unwrap();
-        let phrases = scoring::phrases("id\ttext\np01\tReference words\n").unwrap();
-        let found = clips(directory.path(), &phrases).unwrap();
-        assert_eq!(
-            found
-                .iter()
-                .map(|clip| (clip.phrase.as_str(), clip.voice.as_str()))
-                .collect::<Vec<_>>(),
-            [("p01", "daniel"), ("p01", "ufuk1")]
-        );
-        let phrases =
-            scoring::phrases("id\ttext\np01\tReference words\np02\tMissing clip\n").unwrap();
-        assert!(clips(directory.path(), &phrases).is_err());
-    }
-
-    #[test]
-    fn options_accept_daemon_socket_form_and_require_new_output_path() {
-        let options = Options::parse(
-            [
-                "--subc=socket",
-                "--output",
-                "new-results.tsv",
-                "--credential",
-                "openai=invented-credential-id",
-            ]
-            .into_iter()
-            .map(String::from),
-        )
-        .unwrap();
-        assert_eq!(options.subc, PathBuf::from("socket"));
-        assert_eq!(options.credentials["openai"], "invented-credential-id");
-        assert!(Options::parse(["--subc", "socket"].into_iter().map(String::from)).is_err());
-    }
+    Ok(scores)
 }
