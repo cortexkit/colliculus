@@ -1890,3 +1890,21 @@ async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_report
         }
     }
 }
+
+#[test]
+fn a_vendor_refusal_keeps_only_its_bounded_code_in_the_failure_detail() {
+    use colliculus_engines::engine::{ClassifiedOutcome, EngineFailure};
+    let refused = |code: Option<&str>| EngineFailure::Classified {
+        outcome: ClassifiedOutcome::Refused,
+        message: "transcription provider did not return usable text".into(),
+        provider_code: code.map(str::to_owned),
+        retry_after_ms: None,
+    };
+    let failure = super::outcome::failure(&refused(Some("INVALID_ARGUMENT")));
+    assert_eq!(failure.code, "vendor_refused");
+    assert_eq!(
+        failure.detail,
+        Some([("provider_code".to_owned(), "INVALID_ARGUMENT".to_owned())].into())
+    );
+    assert_eq!(super::outcome::failure(&refused(None)).detail, None);
+}

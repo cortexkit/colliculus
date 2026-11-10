@@ -7,15 +7,17 @@
 //! Required environment:
 //! - `COLLICULUS_SMOKE_CONNECTION`: the real daemon's connection.json path.
 //! - `COLLICULUS_SMOKE_STORE`: that colliculus instance's existing media.sqlite.
-//! - `COLLICULUS_SMOKE_DECISION_ID`: obtain a fresh decision from
-//!   `route.select_engine` for the selected model under a routing consumer you
-//!   own. Run this test under the same consumer identity. For the SDK's
-//!   environment fallback, set `SUBC_MODULE_ID` to your consumer module id and
-//!   `SUBC_LAUNCH_NONCE` to its own supervised launch nonce, with no inherited
-//!   nonce descriptor configured. Keep the nonce out of logs and fixtures; do
-//!   not borrow another module's identity. For Direct, leave the module identity
-//!   unset and also obtain the decision as Direct. Colliculus itself resolves
-//!   the admitted credential from the vault; no provider key is passed here.
+//! - `COLLICULUS_SMOKE_CONSUMER`: a routing consumer this test's identity may
+//!   select under, such as an operator consumer named in routing's settings
+//!   with no owner. The test calls `route.select_engine` itself just before
+//!   `media.submit`, as the same identity, because a decision is honoured only
+//!   for that caller and lives ten minutes. It asks for the audio format only
+//!   the chosen model declares (`audio/mp4` for gpt-transcribe, `audio/wav`,
+//!   which routing ranks cheapest on Gemini, for gemini-3.8-flash) and refuses
+//!   to submit if routing picks another engine. Run it as a Direct client: leave
+//!   `SUBC_MODULE_ID` and `SUBC_LAUNCH_NONCE` unset, and never borrow another
+//!   module's identity. Colliculus itself resolves the admitted credential from
+//!   the vault; no provider key is passed here.
 //! - `COLLICULUS_SMOKE_ACK_TIMEOUT_S`: positive seconds, long enough for
 //!   Astrocyte's next usage read *after* the new record is written, plus its
 //!   commit and ack. Astrocyte must be running as the configured usage reader.
@@ -41,6 +43,9 @@ use cortexkit_role_media::{
         MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
     },
     CHUNK_MAX,
+};
+use cortexkit_role_routing::select_engine::{
+    EngineRequirements, Kind as RoutingKind, Privacy, SelectEngineAnswer, SelectEngineRequest,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -88,15 +93,23 @@ async fn call<T: DeserializeOwned>(consumer: &SubcConsumer, method: &str, params
         .unwrap_or_else(|_| panic!("{method} returned an invalid shape"))
 }
 
-fn generate_speech(path: &std::path::Path) -> Vec<u8> {
+/// Speech in `mime`: 16 kHz PCM WAV, or AAC in an MPEG-4 container. Only macOS
+/// `say` writes MPEG-4; espeak writes WAV only.
+fn generate_speech(path: &std::path::Path, mime: &str) -> Vec<u8> {
     let phrase = "Please open the example project. This is a speech transcription check.";
+    let format = match mime {
+        "audio/mp4" => ["--file-format=m4af", "--data-format=aac"],
+        _ => ["--file-format=WAVE", "--data-format=LEI16@16000"],
+    };
     let status = if cfg!(target_os = "macos") {
         Command::new("say")
-            .args(["--file-format=WAVE", "--data-format=LEI16@16000", "-o"])
+            .args(format)
+            .arg("-o")
             .arg(path)
             .arg(phrase)
             .status()
     } else {
+        assert_eq!(mime, "audio/wav", "espeak writes WAV only");
         Command::new("espeak")
             .args(["-v", "en", "-s", "140", "-w"])
             .arg(path)
@@ -106,8 +119,52 @@ fn generate_speech(path: &std::path::Path) -> Vec<u8> {
     .expect("install the local speech generator (say on macOS, espeak elsewhere)");
     assert!(status.success(), "local speech generation failed");
     let bytes = std::fs::read(path).unwrap();
-    assert!(bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"));
+    match mime {
+        "audio/mp4" => assert_eq!(bytes.get(4..8), Some(&b"ftyp"[..])),
+        _ => assert!(bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")),
+    }
     bytes
+}
+
+/// Asks routing for a decision as this test's own identity, through the same
+/// routing module names colliculus itself tries, and returns it only when
+/// routing chose `model`.
+async fn select(consumer: &SubcConsumer, smoke_consumer: &str, model: &str, mime: &str) -> String {
+    let request = SelectEngineRequest::new(
+        smoke_consumer,
+        RoutingKind::Transcribe,
+        EngineRequirements::default().with_format(mime.into()),
+        Privacy::RemoteAllowed,
+    );
+    let body =
+        serde_json::to_vec(&json!({"method": "route.select_engine", "params": request})).unwrap();
+    let mut reply = None;
+    for module_id in ["prefrontal-routing", "striatum"] {
+        if let Ok(bytes) = consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: module_id.into(),
+                },
+                BindIdentity::new("colliculus-smoke", "routing"),
+                body.clone(),
+                CallOptions::default(),
+            )
+            .await
+        {
+            reply = Some(bytes);
+            break;
+        }
+    }
+    let answer: SelectEngineAnswer = cortexkit_role_routing::wire::read_reply(
+        &reply.expect("route.select_engine failed on both routing module names"),
+    )
+    .expect("route.select_engine returned an invalid shape");
+    assert_eq!(
+        answer.engine.model, model,
+        "routing chose {} for {mime}; adjust the requested format",
+        answer.engine.model
+    );
+    answer.decision_id
 }
 
 fn allowed_measurements(provider: &str, measurements: &[Measurement]) -> bool {
@@ -174,7 +231,7 @@ async fn live_transcription() {
     let connection = PathBuf::from(required("COLLICULUS_SMOKE_CONNECTION"));
     let path = PathBuf::from(required("COLLICULUS_SMOKE_STORE"));
     let model = required("COLLICULUS_SMOKE_MODEL");
-    let decision = required("COLLICULUS_SMOKE_DECISION_ID");
+    let smoke_consumer = required("COLLICULUS_SMOKE_CONSUMER");
     let ack_timeout = seconds("COLLICULUS_SMOKE_ACK_TIMEOUT_S", None);
     let job_timeout = seconds("COLLICULUS_SMOKE_JOB_TIMEOUT_S", Some(360));
     assert!(
@@ -204,7 +261,12 @@ async fn live_transcription() {
         .iter()
         .find(|engine| engine.model == model && engine.kind == Kind::Transcribe)
         .expect("choose a declared transcription model");
-    assert!(!engine.local && engine.formats.iter().any(|format| format == "audio/wav"));
+    let mime = if model == "gpt-transcribe" {
+        "audio/mp4"
+    } else {
+        "audio/wav"
+    };
+    assert!(!engine.local && engine.formats.iter().any(|format| format == mime));
     assert!(matches!(
         (engine.provider.as_str(), model.as_str()),
         ("openai", "gpt-transcribe") | ("google", "gemini-3.8-flash")
@@ -212,13 +274,13 @@ async fn live_transcription() {
 
     std::fs::create_dir_all("target/scratch").unwrap();
     let directory = tempfile::tempdir_in("target/scratch").unwrap();
-    let bytes = generate_speech(&directory.path().join("speech.wav"));
+    let bytes = generate_speech(&directory.path().join("speech.audio"), mime);
     let hash = format!("{:x}", Sha256::digest(&bytes));
     let upload: UploadBeginAnswer = call(
         &consumer,
         "media.upload_begin",
         json!({
-            "mime": "audio/wav", "bytes": bytes.len(), "sha256": hash,
+            "mime": mime, "bytes": bytes.len(), "sha256": hash,
         }),
     )
     .await;
@@ -246,8 +308,10 @@ async fn live_transcription() {
     assert_eq!(committed.state, UploadState::Committed);
     assert_eq!(committed.sha256, hash);
     assert_eq!(committed.bytes, bytes.len() as u64);
-    let audio =
-        MediaValue::new("audio/wav".into(), committed.bytes, hash.clone()).with_object_id(hash);
+    // A committed upload's id is its object id (media contract, objects).
+    let audio = MediaValue::new(mime.into(), committed.bytes, hash)
+        .with_object_id(upload.upload_id.clone());
+    let decision = select(&consumer, &smoke_consumer, &model, mime).await;
     let request = SubmitRequest::new(
         format!("smoke-{}", uuid::Uuid::new_v4()),
         Kind::Transcribe,

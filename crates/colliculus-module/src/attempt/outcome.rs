@@ -30,8 +30,8 @@ pub(super) fn failure(error: &EngineFailure) -> Failure {
         EngineFailure::Classified {
             outcome,
             message,
+            provider_code,
             retry_after_ms,
-            ..
         } => {
             use ClassifiedOutcome::*;
             let (code, class, retry) = match outcome {
@@ -49,6 +49,12 @@ pub(super) fn failure(error: &EngineFailure) -> Failure {
             };
             let mut failure = Failure::new(code.into(), class, truncate_failure_message(message));
             failure.retry_after_ms = retry;
+            // The vendor's bounded error code (for example Gemini's ErrorInfo reason
+            // or status) is the only trace of why a vendor refused; the message is
+            // never kept because vendors can echo submitted data in it.
+            if let Some(code) = provider_code {
+                failure.detail = Some([("provider_code".to_owned(), code.clone())].into());
+            }
             failure
         }
     }
