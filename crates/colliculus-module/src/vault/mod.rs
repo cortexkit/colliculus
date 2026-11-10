@@ -2,8 +2,16 @@
 
 use async_trait::async_trait;
 use colliculus_core::{objects::not_implemented, store::Migration};
-use cortexkit_claustrum_client::ResolvedCredential;
-use cortexkit_role_media::errors::Refusal;
+use cortexkit_claustrum_client::{
+    CredentialErrorClass, CredentialResolver, CredentialResolverError, ResolvedCredential,
+};
+use cortexkit_role_media::errors::{
+    truncate_failure_message, Refusal, RefusalClass, RefusalDetail,
+};
+use std::sync::Arc;
+use subc_client_rs::consumer::{CallOptions, SubcConsumer};
+
+mod transport;
 
 pub fn migrations() -> &'static [Migration] {
     &[]
@@ -27,3 +35,92 @@ pub trait VaultService: Send + Sync {
 #[derive(Default)]
 pub struct StubVault;
 impl VaultService for StubVault {}
+
+/// Resolves each attempt independently; only the caller owns the returned secret.
+/// `ResolvedCredential` redacts its Debug output and clears its payload on drop.
+pub struct ScopedVault {
+    resolver: Arc<dyn CredentialResolver>,
+}
+
+impl ScopedVault {
+    pub fn new(resolver: Arc<dyn CredentialResolver>) -> Self {
+        Self { resolver }
+    }
+
+    /// Reuses the module's consumer. The caller must supply the options returned by
+    /// `service::lifecycle::launch_call_options()` so the vault can authorize reads
+    /// against the grants for the module's reserved:colliculus principal.
+    pub fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        Self::new(transport::resolver(consumer, options))
+    }
+}
+
+#[async_trait]
+impl VaultService for ScopedVault {
+    async fn get_scoped(&self, credential_id: &str) -> Result<ResolvedCredential, Refusal> {
+        self.resolver
+            .get_scoped(credential_id)
+            .await
+            .map_err(|error| credential_unavailable(credential_id, error.class))
+    }
+
+    async fn report_auth_failure(
+        &self,
+        credential_id: &str,
+        record_version: u64,
+        status: u16,
+    ) -> Result<bool, Refusal> {
+        // Media adapters report only OpenAI 401, not the vault's broader 403 surface.
+        if status != 401 {
+            return Ok(false);
+        }
+        self.resolver
+            .report_auth_failure(credential_id, record_version, status)
+            .await
+            .map_err(|error| credential_unavailable(credential_id, error.class))
+    }
+}
+
+/// Reports only OpenAI's HTTP 401 and only for a numeric served record version.
+/// Other vendor failures must not mark the vault's credential as needing reauth.
+pub async fn report_provider_auth_failure(
+    vault: &dyn VaultService,
+    credential_id: &str,
+    record_version: &str,
+    provider: &str,
+    status: u16,
+) -> Result<Option<bool>, Refusal> {
+    if provider != "openai" || status != 401 {
+        return Ok(None);
+    }
+    let Ok(record_version) = record_version.parse::<u64>() else {
+        return Ok(None);
+    };
+    vault
+        .report_auth_failure(credential_id, record_version, 401)
+        .await
+        .map(Some)
+}
+
+fn credential_unavailable(credential_id: &str, class: CredentialErrorClass) -> Refusal {
+    let transient = matches!(
+        class,
+        CredentialErrorClass::Transient
+            | CredentialErrorClass::Transport
+            | CredentialErrorClass::Unavailable
+    );
+    let detail = if transient {
+        RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5_000)
+    } else {
+        RefusalDetail::new(RefusalClass::Permanent)
+    };
+    // Resolver messages may contain upstream data; expose only the credential id.
+    Refusal::new(
+        "credential_unavailable".into(),
+        truncate_failure_message(&format!("Credential {credential_id} is unavailable")),
+        detail,
+    )
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
