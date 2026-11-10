@@ -50,13 +50,17 @@ impl Gemini {
             instruction.push('\n');
             instruction.push_str(&sentence);
         }
-        // Gemini 3 Flash documents a minimal thinking level, not Gemini 2.5's zero budget.
+        // Transcription needs no reasoning, so thinking runs at the lowest level the
+        // model accepts. gemini-3.8-flash accepts low, medium and high only; its
+        // model page says `minimal` "is not supported and returns an error".
+        // Field names follow
+        // the generateContent REST reference (inlineData, mimeType).
         Ok(json!({
             "contents": [{"role":"user", "parts": [
                 {"text":instruction},
-                {"inline_data":{"mime_type":input.audio.mime,"data":STANDARD.encode(&request.media)}}
+                {"inlineData":{"mimeType":input.audio.mime,"data":STANDARD.encode(&request.media)}}
             ]}],
-            "generationConfig":{"thinkingConfig":{"thinkingLevel":"minimal"}}
+            "generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}
         }))
     }
 }

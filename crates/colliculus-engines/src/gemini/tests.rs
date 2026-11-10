@@ -43,7 +43,7 @@ async fn answer(body: Value, status: u16) -> EngineReport {
 // Error details follow Google's API error design and google.rpc RetryInfo's ProtoJSON shape:
 // https://cloud.google.com/apis/design/errors and https://protobuf.dev/programming-guides/json/
 #[tokio::test]
-async fn inline_audio_request_uses_minimal_thinking_and_only_kept_bias() {
+async fn inline_audio_request_uses_low_thinking_and_only_kept_bias() {
     for terms in [vec!["A", "B", "C"], vec![]] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -68,10 +68,10 @@ async fn inline_audio_request_uses_minimal_thinking_and_only_kept_bias() {
         let value: Value = serde_json::from_slice(&sent.body).unwrap();
         assert_eq!(value["contents"][0]["role"], "user");
         let parts = &value["contents"][0]["parts"];
-        assert_eq!(parts[1]["inline_data"]["mime_type"], "audio/wav");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "audio/wav");
         assert_eq!(
             STANDARD
-                .decode(parts[1]["inline_data"]["data"].as_str().unwrap())
+                .decode(parts[1]["inlineData"]["data"].as_str().unwrap())
                 .unwrap(),
             [0, 255, 128, 1]
         );
@@ -79,7 +79,7 @@ async fn inline_audio_request_uses_minimal_thinking_and_only_kept_bias() {
         assert!(instruction.lines().any(|line| line == "Language: en."));
         assert_eq!(
             value["generationConfig"],
-            json!({"thinkingConfig":{"thinkingLevel":"minimal"}})
+            json!({"thinkingConfig":{"thinkingLevel":"low"}})
         );
         let serialized = String::from_utf8_lossy(&sent.body);
         assert!(!serialized.contains("PACK_PROMPT_MUST_NOT_LEAVE"));
@@ -124,7 +124,7 @@ async fn maximum_audio_and_one_hundred_maximum_terms_fit_twenty_megabytes() {
     let bytes = &requests[0].body;
     assert!(bytes.len() <= 20_000_000, "{} bytes", bytes.len());
     let value: Value = serde_json::from_slice(bytes).unwrap();
-    let audio = value["contents"][0]["parts"][1]["inline_data"]["data"]
+    let audio = value["contents"][0]["parts"][1]["inlineData"]["data"]
         .as_str()
         .unwrap();
     assert_eq!(STANDARD.decode(audio).unwrap().len(), 14_680_064);
