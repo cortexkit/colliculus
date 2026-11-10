@@ -55,6 +55,7 @@ macro_rules! recording_impl {
     ($trait:ident, $( $method:ident($request:ty) -> $answer:ty = $name:literal ),* $(,)?) => {
         #[async_trait]
         impl $trait for Recording {
+            async fn shutdown(&self) -> Result<(), Refusal> { Ok(()) }
             $(async fn $method(&self, principal: &str, request: $request) -> Result<$answer, Refusal> {
                 Err(self.request($name, principal, request))
             })*
@@ -114,6 +115,15 @@ impl JobService for Recording {
     async fn startup(&self) -> Result<(), Refusal> {
         self.call("jobs.startup")
     }
+    async fn settle(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Ok(None)
+    }
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
     async fn submit(&self, p: &str, r: SubmitRequest) -> Result<SubmitAnswer, Refusal> {
         Err(self.request("media.submit", p, r))
     }
@@ -135,6 +145,9 @@ impl UsageService for Recording {
     async fn startup(&self) -> Result<(), Refusal> {
         self.call("usage.startup")
     }
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
     async fn read(&self, p: &str, r: UsageReadRequest) -> Result<UsageReadAnswer, Refusal> {
         Err(self.request("usage.read", p, r))
     }
@@ -152,6 +165,12 @@ impl RoutingService for Recording {
     }
     async fn settle(&self) -> Result<(), Refusal> {
         self.call("routing.settle")
+    }
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Ok(None)
+    }
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        Ok(())
     }
 }
 #[async_trait]

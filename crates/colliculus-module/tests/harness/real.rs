@@ -1,0 +1,32 @@
+use super::*;
+use colliculus_engines::engine::Engine as EngineAdapter;
+use colliculus_module::{
+    service::{assemble, AssemblyInputs},
+    vault::ScopedVault,
+};
+
+pub(super) fn services(fixtures: &Fixtures) -> Services {
+    let config = fixtures.config.read().unwrap().clone();
+    let clock: Arc<dyn Clock> = Arc::new(fixtures.clock.clone());
+    let facts = fixtures.catalog.read().unwrap().facts.engines.clone();
+    let engine: Arc<dyn EngineAdapter> = fixtures.engine.clone();
+    let engines = facts
+        .iter()
+        .map(|fact| (fact.model.clone(), engine.clone()))
+        .collect();
+    assemble(AssemblyInputs {
+        store: fixtures.store.clone(),
+        clock: clock.clone(),
+        routing: Arc::new(fixtures.routing.read().unwrap().client()),
+        vault: Arc::new(ScopedVault::new(fixtures.vault.clone())),
+        context: Arc::new(colliculus_module::context::with_inputs(
+            fixtures.inputs.clone(),
+            clock,
+            &config,
+        )),
+        engines,
+        facts,
+        config,
+    })
+    .expect("real service assembly")
+}

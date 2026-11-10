@@ -12,6 +12,63 @@ mod lifecycle;
 mod timers;
 
 #[tokio::test]
+async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() {
+    let subject = Harness::new().await.unwrap();
+    subject
+        .configure_engines(vec![Engine::new(
+            Kind::Synthesize,
+            "fixture".into(),
+            "fixture-model".into(),
+            false,
+            vec!["audio/wav".into()],
+            LatencyClass::Batch,
+        )
+        .with_voices(vec!["fixture voice".into()])])
+        .await
+        .unwrap();
+    let answer = subject.call_as("alice", Request::new("media.submit", json!({
+        "client_job_id":"fixture-job", "model":"fixture-model", "kind":"synthesize", "decision_id":"fixture-decision",
+        "input":{"text":"fixture text", "voice":"fixture voice", "format":"audio/wav"}
+    }))).await.unwrap();
+    subject.handler().await.settle().await.unwrap();
+    let status = subject
+        .call_as(
+            "alice",
+            Request::new("media.status", json!({"job_id":answer["job_id"]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "done");
+    let entries = subject
+        .call_as(
+            "reserved:astrocyte",
+            Request::new("usage.read", json!({"limit":100})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["entries"][0]["record"]["job_id"], answer["job_id"]);
+    assert_eq!(
+        subject.engine_inputs("fixture-model").await.unwrap().len(),
+        1
+    );
+    assert_eq!(subject.fixtures.vault.calls().len(), 1);
+    let calls = subject.fixtures.routing.read().unwrap().peer().calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(method, request)| (method.as_str(), request["kind"].as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("route.account_for", None),
+            ("route.account_observe", Some("admission_started")),
+            ("route.account_observe", Some("run_finished")),
+        ]
+    );
+    subject.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn isolated_stores_shared_peer_clock_and_capabilities() {
     let first = Harness::new().await.unwrap();
     let second = Harness::new().await.unwrap();
@@ -125,7 +182,9 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
 
 #[tokio::test]
 async fn principal_and_pack_hooks_replace_and_replay_configuration() {
-    let subject = Harness::new().await.unwrap();
+    let subject = Harness::with_factory(Arc::new(empty::services))
+        .await
+        .unwrap();
     subject
         .configure_principals(Principals::new(
             "usage-reader",
@@ -270,7 +329,9 @@ async fn requests_reach_real_handler_with_principal_and_complete_refusal() {
 
 #[tokio::test]
 async fn empty_assembly_never_fabricates_wire_success_or_hook_support() {
-    let subject = Harness::new().await.unwrap();
+    let subject = Harness::with_factory(Arc::new(empty::services))
+        .await
+        .unwrap();
     let error = subject
         .call_as(
             "alice",

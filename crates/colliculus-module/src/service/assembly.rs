@@ -1,0 +1,241 @@
+use super::Services;
+use crate::{
+    attempt::{AttemptRunner, RunnerServices},
+    config::Config,
+    peers::RoutingPeer,
+    vault::VaultService,
+};
+use async_trait::async_trait;
+use colliculus_core::{
+    clock::Clock,
+    context::ContextService,
+    jobs::{JobRunner, JobService, Jobs, LaneOptions},
+    objects::Objects,
+    routing::{AdmissionState, AdmissionWork, Routing, RoutingService},
+    store::Store,
+    usage::Usage,
+};
+use colliculus_engines::engine::Engine as EngineAdapter;
+use cortexkit_role_media::{
+    describe::Engine,
+    errors::{Failure, Refusal},
+    jobs::*,
+};
+use cortexkit_role_routing::{
+    account::{AccountForAnswer, AccountForRequest},
+    describe::RoleDescribe,
+    observe::{AccountObserveAnswer, AccountObserveRequest},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+/// Only the peer boundaries differ between supervised startup and the harness.
+pub struct AssemblyInputs {
+    pub store: Arc<Mutex<Store>>,
+    pub clock: Arc<dyn Clock>,
+    pub routing: Arc<dyn RoutingPeer>,
+    pub vault: Arc<dyn VaultService>,
+    pub context: Arc<dyn ContextService>,
+    pub engines: BTreeMap<String, Arc<dyn EngineAdapter>>,
+    pub facts: Vec<Engine>,
+    pub config: Config,
+}
+
+pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
+    let AssemblyInputs {
+        store,
+        clock,
+        routing: upstream,
+        vault,
+        context,
+        engines,
+        facts,
+        config,
+    } = inputs;
+    let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
+    let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
+    let routing = Arc::new(Routing::new(
+        store.clone(),
+        clock.clone(),
+        upstream.clone(),
+        config.renewal_retry_ms,
+    ));
+    let runner = Arc::new(AttemptRunner::new(
+        RunnerServices {
+            clock: clock.clone(),
+            objects: objects.clone(),
+            routing: routing.clone(),
+            usage: usage.clone(),
+            vault,
+        },
+        engines,
+        config.clone(),
+    ));
+    let jobs = Arc::new(ManagedJobs {
+        jobs: Jobs::new(
+            store,
+            clock.clone(),
+            facts,
+            LaneOptions {
+                transcribe_concurrency: config.transcribe_concurrency,
+                queue_depth: config.queue_depth,
+                queue_full_retry_ms: config.queue_full_retry_ms,
+                interactive_max_s: config.interactive_max_s,
+                provider_rate_per_min: config.provider_rate_per_min,
+            },
+            objects.clone(),
+            routing.clone(),
+            Some(runner.clone()),
+        ),
+        runner: runner.clone(),
+    });
+    let work: Arc<dyn AdmissionWork> = jobs.clone();
+    routing.bind_work(Arc::downgrade(&work))?;
+    Ok(Services {
+        objects,
+        jobs,
+        usage,
+        context,
+        routing: Arc::new(CoordinatedPeer {
+            upstream,
+            routing,
+            runner,
+        }),
+        clock,
+    })
+}
+
+struct ManagedJobs {
+    jobs: Jobs,
+    runner: Arc<AttemptRunner>,
+}
+
+#[async_trait]
+impl JobService for ManagedJobs {
+    async fn submit(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.jobs.submit(principal, request).await
+    }
+    async fn status(
+        &self,
+        principal: &str,
+        request: StatusRequest,
+    ) -> Result<StatusAnswer, Refusal> {
+        self.jobs.status(principal, request).await
+    }
+    async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
+        self.jobs.result(principal, request).await
+    }
+    async fn cancel(
+        &self,
+        principal: &str,
+        request: CancelRequest,
+    ) -> Result<CancelAnswer, Refusal> {
+        let answer = self.jobs.cancel(principal, request).await?;
+        self.runner.reap().await?;
+        Ok(answer)
+    }
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.jobs.startup().await
+    }
+    async fn settle(&self) -> Result<(), Refusal> {
+        self.jobs.settle().await?;
+        self.runner.reap().await?;
+        self.runner.forget_ended();
+        Ok(())
+    }
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Ok([
+            self.jobs.next_timer_ms().await?,
+            self.runner.next_timer_ms(),
+        ]
+        .into_iter()
+        .flatten()
+        .min())
+    }
+    async fn fire_timer(&self, now: u64) -> Result<(), Refusal> {
+        self.runner.fire_timer(now);
+        self.jobs.fire_timer(now).await?;
+        self.runner.reap().await
+    }
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        // Aborted shutdown work belongs to startup recovery, not cancellation.
+        self.runner.stop();
+        self.jobs.shutdown().await
+    }
+}
+
+#[async_trait]
+impl AdmissionWork for ManagedJobs {
+    async fn admission_state(&self, job: &str) -> Result<AdmissionState, Refusal> {
+        // Atomic accounting can expose terminal status while its failure
+        // observation is still pending. Keep the job's routing admission until
+        // that observation ends.
+        if self.runner.active(job) {
+            return Ok(AdmissionState::Running);
+        }
+        self.jobs.admission_state(job).await
+    }
+    async fn fail_admission(&self, job: &str, failure: Failure) -> Result<(), Refusal> {
+        // A job can already be terminal from atomic accounting while its
+        // observation retries still run. Stop and drain them before lapse releases.
+        self.runner.interrupt_observations(job);
+        self.jobs.fail_admission(job, failure).await?;
+        self.runner.reap().await?;
+        if self.runner.active(job) {
+            self.runner.settle(&[job.to_owned()]).await;
+        }
+        Ok(())
+    }
+}
+
+struct CoordinatedPeer {
+    upstream: Arc<dyn RoutingPeer>,
+    routing: Arc<Routing>,
+    runner: Arc<AttemptRunner>,
+}
+
+#[async_trait]
+impl RoutingPeer for CoordinatedPeer {
+    async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
+        let answer = self.upstream.role_describe().await?;
+        self.runner.set_routing_groups(answer.capabilities.clone());
+        Ok(answer)
+    }
+}
+
+#[async_trait]
+impl RoutingService for CoordinatedPeer {
+    async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        self.routing.account_for(request).await
+    }
+    async fn account_observe(
+        &self,
+        request: AccountObserveRequest,
+    ) -> Result<AccountObserveAnswer, Refusal> {
+        self.routing.account_observe(request).await
+    }
+    async fn live_admission(&self, job: &str) -> Result<AccountForAnswer, Refusal> {
+        self.routing.live_admission(job).await
+    }
+    async fn startup(&self) -> Result<(), Refusal> {
+        self.routing.startup().await
+    }
+    async fn settle(&self) -> Result<(), Refusal> {
+        self.routing.settle().await
+    }
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        self.routing.next_timer_ms().await
+    }
+    async fn fire_timer(&self, now: u64) -> Result<(), Refusal> {
+        self.routing.fire_timer(now).await
+    }
+    async fn shutdown(&self) -> Result<(), Refusal> {
+        self.routing.shutdown().await
+    }
+}

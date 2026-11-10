@@ -42,6 +42,7 @@ struct State {
     routing_groups: OnceLock<Vec<String>>,
     principals: Mutex<HashMap<RouteHandle, String>>,
     catalog: EngineCatalog,
+    changed: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -59,6 +60,7 @@ impl Handler {
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
             catalog,
+            changed: tokio::sync::Notify::new(),
         }))
     }
 
@@ -89,6 +91,38 @@ impl Handler {
     pub async fn settle(&self) -> Result<(), Refusal> {
         self.0.services.routing.settle().await?;
         self.0.services.jobs.settle().await
+    }
+
+    /// Supervised startup drives the same durable timers that the harness fires
+    /// through its injected clock. A request wakes the loop to discover new work.
+    pub(super) async fn drive(&self) -> Result<(), Refusal> {
+        loop {
+            let changed = self.0.changed.notified();
+            self.settle().await?;
+            let services = &self.0.services;
+            let next = [
+                services.routing.next_timer_ms().await?.map(|due| (due, 0)),
+                services.jobs.next_timer_ms().await?.map(|due| (due, 1)),
+                services.objects.next_timer_ms().await?.map(|due| (due, 2)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let now = services.clock.now_ms();
+            if let Some((_, owner)) = next.filter(|(due, _)| *due <= now) {
+                match owner {
+                    0 => services.routing.fire_timer(now).await?,
+                    1 => services.jobs.fire_timer(now).await?,
+                    _ => services.objects.fire_timer(now).await?,
+                }
+                continue;
+            }
+            let delay = next.map_or(1_000, |(due, _)| due.saturating_sub(now).min(1_000));
+            tokio::select! {
+                _ = changed => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+            }
+        }
     }
 
     /// Advance one shared clock in deadline order, settling routing and job work after every timer.
@@ -213,7 +247,7 @@ impl Handler {
                 )
             };
         }
-        match op {
+        let result = match op {
             "role.describe" => encode(&self.0.catalog.facts),
             "media.upload_begin" => call!(objects, upload_begin),
             "media.upload_append" => {
@@ -247,7 +281,9 @@ impl Handler {
                 "unknown media operation".into(),
                 RefusalDetail::new(RefusalClass::Permanent),
             )),
-        }
+        };
+        self.0.changed.notify_one();
+        result
     }
 }
 

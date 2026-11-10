@@ -4,9 +4,12 @@ use crate::config::Config;
 use colliculus_core::store::{Migration, Store};
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 
+mod assembly;
 mod handler;
 mod lifecycle;
 mod manifest;
+mod routing_transport;
+pub use assembly::{assemble, AssemblyInputs};
 pub use handler::{Handler, Services};
 pub use lifecycle::serve;
 pub use manifest::manifest;
@@ -51,7 +54,7 @@ pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
     store.migrate(&migrations)
 }
 
-pub async fn startup(_config: Config) -> Result<(), Refusal> {
+pub async fn startup(config: Config) -> Result<(), Refusal> {
     if std::env::args().nth(1).as_deref() == Some("--manifest") {
         println!(
             "{}",
@@ -59,5 +62,5 @@ pub async fn startup(_config: Config) -> Result<(), Refusal> {
         );
         return Ok(());
     }
-    lifecycle::startup().await
+    lifecycle::startup(config).await
 }
