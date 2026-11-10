@@ -2,7 +2,8 @@
 
 colliculus is the CortexKit module for non-LLM AI work. The repository is
 private and has no GitHub CI, so these local gates are the only checks a
-change gets. Run every one before you commit.
+change gets. Run every one before you commit, even where your brief says the
+full gates are left to the merge: the workspace is small, and this rule wins.
 
 ## Gates
 
