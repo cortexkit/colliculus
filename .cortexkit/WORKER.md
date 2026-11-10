@@ -22,6 +22,11 @@ SDK, so `ring`'s C build fails there before clippy runs. The command is
 Run tests and clippy with `--all-features` everywhere, so the test-only fakes
 compile and run.
 
+A `runon` job works on its own copy of the source on the build server, so it
+can never disturb your local files, and serializing cargo matters only for
+local runs. If a remote run's result is lost (`outcome_unknown`), treat it as
+lost and run it again.
+
 ## Rules
 
 - The contract crates are normative: `cortexkit-role-media` and its
