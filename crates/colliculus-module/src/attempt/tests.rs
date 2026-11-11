@@ -16,7 +16,7 @@ use colliculus_engines::engine::{
 use cortexkit_claustrum_client::{CredentialErrorClass, ResolvedCredential};
 use cortexkit_role_media::{
     describe::{Engine as Fact, Kind, LatencyClass},
-    errors::{Refusal, RefusalClass},
+    errors::{Failure, Refusal, RefusalClass},
     jobs::*,
     usage::*,
 };
@@ -1019,6 +1019,73 @@ async fn fake_success_empty_usage_and_observed_fallback_are_atomic_and_immutable
         assert_eq!(fixture.entries().await, entries);
         assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
     }
+}
+
+#[tokio::test]
+async fn object_write_refusal_preserves_billed_usage_and_vendor_request_id() {
+    let engine = Arc::new(ScriptedEngine::new());
+    let measurements = vec![
+        measurement(),
+        json!({"role":"output", "unit":"token", "quantity":"3", "measure":"billed", "source":"vendor_reply"}),
+    ];
+    // An oversized transcript takes the same object-write path as media output.
+    let output = transcript(&"a".repeat(cortexkit_role_media::MESSAGE_MAX + 1));
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(output)])
+            .with_measurements(measurements.clone())
+            .with_vendor_request_id("fixture-billed-request"),
+    );
+    let fixture = Fixture::new(engine.clone(), "fixture", false, Config::default()).await;
+    // Fail only the output commit, leaving job and usage transactions operational.
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_output_write BEFORE INSERT ON object_values
+             BEGIN SELECT RAISE(ABORT, 'injected object write failure'); END;",
+        )
+        .unwrap();
+
+    let id = fixture.submit().await;
+    fixture.settle().await;
+    let status = fixture.status(&id).await;
+    assert_eq!(status.status.as_str(), "failed");
+    let failure = Failure::new(
+        "object_store_unavailable".into(),
+        RefusalClass::Transient,
+        "object storage is unavailable".into(),
+    );
+    assert_eq!(status.failure, Some(failure.clone()));
+    let entries = fixture.entries().await;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["entries"][0]["seq"], 1);
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["status"], "failed");
+    assert_eq!(record["failure"], serde_json::to_value(failure).unwrap());
+    assert_eq!(record["measurements"], json!(measurements));
+    assert_eq!(record["vendor_request_id"], "fixture-billed-request");
+    assert_eq!(
+        fixture
+            .observations()
+            .iter()
+            .map(|value| value["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["admission_started", "run_finished"]
+    );
+
+    fixture
+        .services
+        .jobs
+        .cancel("alice", CancelRequest::new(id))
+        .await
+        .unwrap();
+    fixture.settle().await;
+    assert_eq!(fixture.entries().await, entries);
+    assert_eq!(fixture.observations().len(), 2);
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
 }
 
 #[tokio::test]

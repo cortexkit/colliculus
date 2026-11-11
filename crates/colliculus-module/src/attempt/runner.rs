@@ -1004,13 +1004,14 @@ impl AttemptRunner {
             report.outcome = match checked {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    let output = self
-                        .services
+                    // Storage can fail after the vendor has billed the reply, so
+                    // keep the report intact until its usage has been recorded.
+                    self.services
                         .objects
                         .prepare_output(&job.principal, &job.job_id, output)
                         .await
-                        .map_err(outcome::refusal)?;
-                    outcome::check_output(&output).map(|_| output)
+                        .map_err(|error| EngineFailure::Passthrough(outcome::refusal(error)))
+                        .and_then(|output| outcome::check_output(&output).map(|_| output))
                 }
             };
         }
