@@ -1,4 +1,4 @@
-//! Gemini generateContent transcription protocol.
+//! Gemini generateContent protocols for transcription and generated media.
 
 use crate::{
     engine::{Engine, EngineReport, EngineRequest},
@@ -13,8 +13,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 mod error;
+mod media;
 pub(crate) use error::classify_error;
 
+#[cfg(test)]
+mod media_tests;
 #[cfg(test)]
 mod tests;
 
@@ -89,6 +92,12 @@ impl Engine for Gemini {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        if !matches!(
+            request.request.input,
+            cortexkit_role_media::jobs::JobInput::Transcribe(_)
+        ) {
+            return self.run_media(request).await;
+        }
         let body = self.body(&request)?;
         let mut builder = self
             .client
