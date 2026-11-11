@@ -1,4 +1,4 @@
-//! OpenAI multipart transcription protocol.
+//! OpenAI transcription and image generation protocols.
 
 use crate::engine::{Engine, EngineReport, EngineRequest};
 use async_trait::async_trait;
@@ -8,6 +8,7 @@ use reqwest::{multipart, Client};
 use std::time::Duration;
 
 pub(crate) mod common;
+mod images;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -47,6 +48,12 @@ impl Engine for OpenAi {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        if matches!(
+            request.request.input,
+            cortexkit_role_media::jobs::JobInput::Image(_)
+        ) {
+            return images::run(&self.client, self.timeout, request).await;
+        }
         let input = common::input(&request)?;
         let extension = match input.audio.mime.as_str() {
             "audio/mp4" => "mp4",

@@ -7,6 +7,550 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
+// Schema-derived Images API fixtures, not captured exchanges:
+// https://developers.openai.com/api/reference/resources/images/methods/generate
+// https://developers.openai.com/api/docs/models/gpt-image-2.6-flare
+// The endpoint documents input text/image counts and output tokens, but no cached
+// token field. Cached prices alone do not identify a reply count or its modality.
+const IMAGE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const IMAGE_JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z";
+const IMAGE_WEBP: &str =
+    "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=";
+
+fn image_fixture() -> Value {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../rows/fusiform-batch1.json")).unwrap();
+    fixture["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["provider"] == "openai" && entry["model"] == "gpt-image-2.6-flare")
+        .unwrap()
+        .clone()
+}
+
+fn image_request(origin: &str, format: Option<&str>) -> EngineRequest {
+    let fixture = image_fixture();
+    let row = crate::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.engine.provider == fixture["provider"].as_str().unwrap()
+                && row.engine.model == fixture["model"].as_str().unwrap()
+        })
+        .unwrap();
+    let mut input = json!({"prompt":"A red square", "size":"auto", "quality":"high"});
+    if let Some(format) = format {
+        input["format"] = json!(format);
+    }
+    let base = reqwest::Url::parse(fixture["wire_api"].as_str().unwrap()).unwrap();
+    EngineRequest {
+        url: crate::rows::request_url(&format!("{origin}{}", base.path()), &row),
+        request: serde_json::from_value(json!({
+            "client_job_id":"synthetic-image-job", "kind":"image", "model":fixture["model"], "input":input
+        })).unwrap(),
+        media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0,
+    }
+}
+
+fn image_reply() -> Value {
+    json!({"created":1700000000,"data":[{"b64_json":IMAGE_PNG}], "size":"1x1", "output_format":"png",
+        "usage":{"input_tokens":15,"input_tokens_details":{"text_tokens":10,"image_tokens":5},
+            "output_tokens":7,"total_tokens":22}})
+}
+
+async fn image_answer(body: Value, status: u16) -> EngineReport {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .set_body_json(body)
+                .insert_header("x-request-id", "synthetic-image-request"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    OpenAi::new()
+        .run(image_request(&server.uri(), None))
+        .await
+        .unwrap()
+}
+
+#[test]
+fn flare_is_compiled_after_transcription_with_all_fixture_rate_keys() {
+    let fixture = image_fixture();
+    let rows = crate::rows::compiled_rows().unwrap();
+    assert_eq!(rows[0].engine.model, "gpt-transcribe");
+    assert_eq!(rows[1].engine.provider, fixture["provider"]);
+    assert_eq!(rows[1].engine.model, fixture["model"]);
+    assert_eq!(
+        serde_json::to_value(&rows[1].rate_keys).unwrap(),
+        fixture["rate_keys"]
+    );
+    assert_eq!(rows[1].rate_keys.len(), 4);
+    assert_eq!(
+        rows[1].engine.formats,
+        ["image/png", "image/jpeg", "image/webp"]
+    );
+}
+
+#[tokio::test]
+async fn image_request_uses_fixture_endpoint_json_and_descriptor_bearer_auth() {
+    use crate::engine::{EngineCredential, InvalidKeyRule};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(image_reply()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut input = image_request(&server.uri(), None);
+    let fixture = image_fixture();
+    let live_url = fixture["url"].as_str().unwrap();
+    assert_eq!(
+        reqwest::Url::parse(&input.url).unwrap().path(),
+        reqwest::Url::parse(live_url).unwrap().path()
+    );
+    let bytes: Vec<u8> = (65..81).collect();
+    let mut expected_header = b"Bearer ".to_vec();
+    expected_header.extend_from_slice(&bytes);
+    input.credential = Some(EngineCredential::new(
+        bytes,
+        crate::engine::legacy_descriptor("openai")
+            .unwrap()
+            .auth
+            .unwrap(),
+        InvalidKeyRule::Legacy,
+    ));
+    assert_eq!(OpenAi::new().decoded_duration_ms(&input).await.unwrap(), 0);
+    assert!(OpenAi::new().run(input).await.unwrap().outcome.is_ok());
+    let requests = server.received_requests().await.unwrap();
+    let sent = &requests[0];
+    assert!(sent.headers["authorization"].as_bytes() == expected_header);
+    assert_eq!(sent.headers["content-type"], "application/json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sent.body).unwrap(),
+        json!({
+            "model":fixture["model"], "prompt":"A red square", "size":"auto", "quality":"high", "output_format":"png", "n":1
+        })
+    );
+}
+
+#[tokio::test]
+async fn image_formats_keep_decoded_media_integrity_through_output_preparation() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use colliculus_core::{
+        clock::Clock,
+        objects::{ObjectService, Objects},
+        store::Store,
+    };
+    use cortexkit_role_media::jobs::{check_image_output, JobOutput};
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    struct ZeroClock;
+    impl Clock for ZeroClock {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+    let mut store = Store::in_memory().unwrap();
+    store
+        .migrate(colliculus_core::objects::migrations())
+        .unwrap();
+    let objects = Objects::new(Arc::new(Mutex::new(store)), Arc::new(ZeroClock));
+    for (requested, format, mime, data, signature) in [
+        (
+            None,
+            "png",
+            "image/png",
+            IMAGE_PNG,
+            &b"\x89PNG\r\n\x1a\n"[..],
+        ),
+        (
+            Some("image/png"),
+            "png",
+            "image/png",
+            IMAGE_PNG,
+            &b"\x89PNG\r\n\x1a\n"[..],
+        ),
+        (
+            Some("image/jpeg"),
+            "jpeg",
+            "image/jpeg",
+            IMAGE_JPEG,
+            &b"\xff\xd8\xff"[..],
+        ),
+        (
+            Some("image/webp"),
+            "webp",
+            "image/webp",
+            IMAGE_WEBP,
+            &b"RIFF"[..],
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let mut body = image_reply();
+        body["data"][0]["b64_json"] = json!(data);
+        body["output_format"] = json!(format);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let report = OpenAi::new()
+            .run(image_request(&server.uri(), requested))
+            .await
+            .unwrap();
+        let output = objects
+            .prepare_output(
+                "synthetic-principal",
+                "synthetic-job",
+                report.outcome.unwrap(),
+            )
+            .await
+            .unwrap();
+        let JobOutput::Image(output) = output else {
+            panic!("expected image output")
+        };
+        check_image_output(&output).unwrap();
+        assert_eq!(output.images.len(), 1);
+        let image = &output.images[0];
+        let decoded = STANDARD.decode(image.data.as_ref().unwrap()).unwrap();
+        assert!(decoded.starts_with(signature));
+        assert_eq!(decoded, STANDARD.decode(data).unwrap());
+        assert_eq!(image.mime, mime);
+        assert_eq!(image.bytes, decoded.len() as u64);
+        assert_eq!(image.sha256, format!("{:x}", Sha256::digest(&decoded)));
+        assert_eq!((image.width, image.height), (Some(1), Some(1)));
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent[0].body).unwrap()["output_format"],
+            format
+        );
+    }
+}
+
+// Image moderation uses this documented error code rather than a message:
+// https://developers.openai.com/api/docs/guides/image-generation#moderation
+#[tokio::test]
+async fn image_errors_keep_only_bounded_codes_and_exact_classification() {
+    use crate::engine::{EngineCredential, InvalidKeyEvidence, InvalidKeyRule};
+    for (status, code, rule, outcome, delay) in [
+        (
+            401,
+            "invalid_api_key",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::CredentialInvalid,
+            None,
+        ),
+        (
+            401,
+            "invalid_api_key",
+            InvalidKeyRule::Never,
+            ClassifiedOutcome::Refused,
+            None,
+        ),
+        (
+            403,
+            "invalid_api_key",
+            InvalidKeyRule::Vault(InvalidKeyEvidence {
+                status: 403,
+                error_code: Some("invalid_api_key".into()),
+                error_code_field: Some("/error/code".into()),
+            }),
+            ClassifiedOutcome::CredentialInvalid,
+            None,
+        ),
+        (
+            429,
+            "insufficient_quota",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Billing,
+            None,
+        ),
+        (
+            429,
+            "rate_limit_exceeded",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::RateLimited,
+            Some(1250),
+        ),
+        (
+            400,
+            "invalid_request",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Refused,
+            None,
+        ),
+        (
+            400,
+            "moderation_blocked",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Refused,
+            None,
+        ),
+        (
+            402,
+            "insufficient_quota",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Refused,
+            None,
+        ),
+        (
+            500,
+            "server_error",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Unavailable,
+            Some(5000),
+        ),
+        (
+            503,
+            "server_error",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Unavailable,
+            Some(5000),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(
+                        json!({"error":{"code":code,"message":"VENDOR_MESSAGE_MUST_NOT_LEAVE"}}),
+                    )
+                    .insert_header("retry-after", "1.25")
+                    .insert_header("x-request-id", "synthetic-image-request"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut input = image_request(&server.uri(), None);
+        input.credential = Some(EngineCredential::new(
+            (65..81).collect::<Vec<u8>>(),
+            crate::engine::legacy_descriptor("openai")
+                .unwrap()
+                .auth
+                .unwrap(),
+            rule,
+        ));
+        let report = OpenAi::new().run(input).await.unwrap();
+        assert_failure(&report, outcome, Some(code), delay);
+        assert!(report.measurements.is_none());
+        assert_eq!(
+            report.vendor_request_id.as_deref(),
+            Some("synthetic-image-request")
+        );
+        assert!(!format!("{report:?}").contains("VENDOR_MESSAGE_MUST_NOT_LEAVE"));
+        let Err(EngineFailure::Classified { message, .. }) = report.outcome else {
+            unreachable!()
+        };
+        assert_eq!(message, "image provider did not return a usable image");
+    }
+}
+
+#[tokio::test]
+async fn image_empty_malformed_and_missing_usage_replies_do_not_invent_measurements() {
+    let mut no_usage = image_reply();
+    no_usage.as_object_mut().unwrap().remove("usage");
+    let report = image_answer(no_usage, 200).await;
+    assert!(report.outcome.is_ok());
+    assert_eq!(report.measurements.unwrap(), vec![]);
+    for (data, outcome) in [
+        (json!([]), ClassifiedOutcome::EmptyResult),
+        (Value::Null, ClassifiedOutcome::MalformedReply),
+        (json!([{}]), ClassifiedOutcome::MalformedReply),
+        (
+            json!([{"b64_json":"not base64!"}]),
+            ClassifiedOutcome::MalformedReply,
+        ),
+        (json!([{"b64_json":""}]), ClassifiedOutcome::EmptyResult),
+    ] {
+        let mut body = image_reply();
+        body["data"] = data;
+        let report = image_answer(body, 200).await;
+        assert_failure(&report, outcome, None, None);
+        assert_eq!(
+            report.vendor_request_id.as_deref(),
+            Some("synthetic-image-request")
+        );
+        assert!(!report.measurements.unwrap().is_empty());
+    }
+    let mut wrong_format = image_reply();
+    wrong_format["output_format"] = json!("jpeg");
+    assert_failure(
+        &image_answer(wrong_format, 200).await,
+        ClassifiedOutcome::MalformedReply,
+        None,
+        None,
+    );
+}
+
+#[tokio::test]
+async fn image_reply_urls_are_never_fetched_and_redirects_are_never_followed() {
+    use crate::engine::{EngineCredential, InvalidKeyRule};
+    use wiremock::matchers::any;
+    let elsewhere = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+    for redirect in [false, true] {
+        let vendor = MockServer::start().await;
+        let response = if redirect {
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/result.png", elsewhere.uri()))
+        } else {
+            let mut body = image_reply();
+            body["data"] = json!([{"url":format!("{}/result.png", elsewhere.uri())}]);
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&vendor)
+            .await;
+        let mut input = image_request(&vendor.uri(), None);
+        input.credential = Some(EngineCredential::new(
+            (65..81).collect::<Vec<u8>>(),
+            crate::engine::legacy_descriptor("openai")
+                .unwrap()
+                .auth
+                .unwrap(),
+            InvalidKeyRule::Legacy,
+        ));
+        let report = OpenAi::new().run(input).await.unwrap();
+        assert_failure(
+            &report,
+            if redirect {
+                ClassifiedOutcome::Unavailable
+            } else {
+                ClassifiedOutcome::MalformedReply
+            },
+            None,
+            if redirect { Some(5000) } else { None },
+        );
+        assert_eq!(vendor.received_requests().await.unwrap().len(), 1);
+    }
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    elsewhere.verify().await;
+}
+
+#[tokio::test]
+async fn image_transport_timeout_and_non_json_success_have_no_usage() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let report = OpenAi::new()
+        .run(image_request(&format!("http://{address}"), None))
+        .await
+        .unwrap();
+    assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5000));
+    assert!(report.measurements.is_none());
+    for (response, expected, delay) in [
+        (
+            ResponseTemplate::new(200).set_body_string("not JSON"),
+            ClassifiedOutcome::MalformedReply,
+            None,
+        ),
+        (
+            ResponseTemplate::new(200)
+                .set_body_json(image_reply())
+                .set_delay(Duration::from_secs(2)),
+            ClassifiedOutcome::Unavailable,
+            Some(5000),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let report = OpenAi::new()
+            .with_timeout(Duration::from_millis(25))
+            .run(image_request(&server.uri(), None))
+            .await
+            .unwrap();
+        assert_failure(&report, expected, None, delay);
+        assert!(report.measurements.is_none());
+    }
+}
+
+#[tokio::test]
+async fn image_usage_maps_each_documented_count_once_without_inventing_cached_usage() {
+    for (usage, expected) in [
+        (
+            json!({"input_tokens":15,"input_tokens_details":{"text_tokens":10,"image_tokens":5},
+            "output_tokens":7,"total_tokens":22}),
+            json!([
+                billed("input", "token", "10"),
+                billed("input_image", "token", "5"),
+                billed("output_image", "token", "7")
+            ]),
+        ),
+        (
+            json!({"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens":0}),
+            json!([
+                billed("input", "token", "0"),
+                billed("input_image", "token", "0"),
+                billed("output_image", "token", "0")
+            ]),
+        ),
+        (
+            json!({"input_tokens_details":{"text_tokens":3}}),
+            json!([billed("input", "token", "3")]),
+        ),
+        (
+            json!({"input_tokens_details":{"image_tokens":4}}),
+            json!([billed("input_image", "token", "4")]),
+        ),
+        (
+            json!({"output_tokens":2}),
+            json!([billed("output_image", "token", "2")]),
+        ),
+        (json!({"input_tokens":15,"total_tokens":22}), json!([])),
+        (json!({}), json!([])),
+        (Value::Null, json!([])),
+    ] {
+        let mut body = image_reply();
+        body["usage"] = usage;
+        let report = image_answer(body, 200).await;
+        assert!(report.outcome.is_ok());
+        assert_eq!(serde_json::to_value(report.measurements).unwrap(), expected);
+        assert_eq!(
+            report.vendor_request_id.as_deref(),
+            Some("synthetic-image-request")
+        );
+    }
+}
+
+#[tokio::test]
+async fn image_empty_and_malformed_replies_keep_every_billed_modality() {
+    for (data, outcome) in [
+        (json!([]), ClassifiedOutcome::EmptyResult),
+        (
+            json!([{"b64_json":"invalid"}]),
+            ClassifiedOutcome::MalformedReply,
+        ),
+    ] {
+        let mut body = image_reply();
+        body["data"] = data;
+        let report = image_answer(body, 200).await;
+        assert_failure(&report, outcome, None, None);
+        assert_eq!(
+            serde_json::to_value(report.measurements).unwrap(),
+            json!([
+                billed("input", "token", "10"),
+                billed("input_image", "token", "5"),
+                billed("output_image", "token", "7")
+            ])
+        );
+    }
+}
+
 pub(crate) fn request(origin: &str, model: &str, terms: &[&str]) -> EngineRequest {
     let row = crate::rows::compiled_rows()
         .unwrap()
