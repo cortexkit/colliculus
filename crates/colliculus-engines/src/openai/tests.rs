@@ -260,6 +260,14 @@ async fn status_and_vendor_code_classification_are_exact() {
             None,
         ),
         (429, "insufficient_quota", ClassifiedOutcome::Billing, None),
+        // Observed live on 2026-11-11 from an OpenAI key whose prepaid credit ran
+        // out: HTTP 429 with error.code `credit_balance_exhausted`.
+        (
+            429,
+            "credit_balance_exhausted",
+            ClassifiedOutcome::Billing,
+            None,
+        ),
         (
             429,
             "Insufficient_Quota",

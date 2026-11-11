@@ -93,7 +93,16 @@ impl Engine for OpenAi {
                 _ if request.invalid_key_matches(status, &reply.body, status == 401) => {
                     common::Outcome::CredentialInvalid
                 }
-                429 if code.as_deref() == Some("insufficient_quota") => common::Outcome::Billing,
+                // Both codes mean the key's paid balance is spent, not a burst
+                // limit: retrying cannot succeed, and routing must fence the key.
+                // `credit_balance_exhausted` is what prepaid-credit keys return.
+                429 if matches!(
+                    code.as_deref(),
+                    Some("insufficient_quota" | "credit_balance_exhausted")
+                ) =>
+                {
+                    common::Outcome::Billing
+                }
                 429 => common::Outcome::RateLimited,
                 400..=499 => common::Outcome::Refused,
                 _ => common::Outcome::Unavailable,
