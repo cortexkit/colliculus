@@ -160,7 +160,7 @@ impl EngineSets {
                 skip(if matches!(inventory, InventorySnapshot::Unknown) {
                     "vault key list not read yet"
                 } else {
-                    "no active key"
+                    "no active key mapped to this provider"
                 });
                 continue;
             }

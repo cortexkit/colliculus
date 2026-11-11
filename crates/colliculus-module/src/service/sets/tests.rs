@@ -782,7 +782,7 @@ async fn an_unread_key_list_is_named_differently_from_no_key() {
     assert_eq!(reasons(&f), ["vault key list not read yet"; 2]);
     f.keys(vec![]);
     f.sets.initialize().await.unwrap();
-    assert_eq!(reasons(&f), ["no active key"; 2]);
+    assert_eq!(reasons(&f), ["no active key mapped to this provider"; 2]);
 }
 
 #[tokio::test]
@@ -793,7 +793,8 @@ async fn batch1_rows_without_keys_are_undeclared_and_named_in_health() {
         let declared = f.sets.initialize().await.unwrap();
         assert!(f.source.calls().is_empty());
         assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
-        f.assert_unavailable(declared, "no active key").await;
+        f.assert_unavailable(declared, "no active key mapped to this provider")
+            .await;
     }
 }
 
