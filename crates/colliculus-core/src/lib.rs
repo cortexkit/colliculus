@@ -1,5 +1,6 @@
 //! Persistence and media domain seams, independent of the supervisor SDK.
 
+pub mod catalog;
 pub mod clock;
 pub mod context;
 pub mod jobs;

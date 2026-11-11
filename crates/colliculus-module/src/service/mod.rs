@@ -32,6 +32,7 @@ pub fn migrations() -> &'static [Migration] {
 /// Gather each owner's migrations without moving its schema into the startup layer.
 pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
     let migrations: Vec<_> = [
+        colliculus_core::catalog::migrations(),
         colliculus_core::objects::migrations(),
         colliculus_core::jobs::migrations(),
         colliculus_core::routing::migrations(),

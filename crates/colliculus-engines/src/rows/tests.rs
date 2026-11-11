@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 
 // Seed values and catalog.get negative answers from fusiform at
 // 6ee693a6b093b0d488cfb06ec2ca3bf57bbe4925 (fusiform-protocol 0.55.0).
+// The unknown-model ERROR envelope is code and message, as emitted by
+// fusiform-module/src/route.rs (RouteError) and src/lib.rs (HandlerOutcome::Error).
 const SEED: &str = include_str!("seed-fixture.json");
 
 #[test]
@@ -25,7 +27,7 @@ fn compiled_rows_match_seed_bases_rate_keys_and_endpoints() {
     );
     assert_eq!(
         fixture["unknown"],
-        json!({"code":"no_coverage","reason":"unknown_model"})
+        json!({"code":"no_coverage","message":"unknown model \"unknown-model\" under provider \"openai\": the provider exists, so check the model id — upstream ids often carry a version suffix"})
     );
 }
 
