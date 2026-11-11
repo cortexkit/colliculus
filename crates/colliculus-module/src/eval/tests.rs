@@ -119,11 +119,14 @@ impl Fixture {
             .collect();
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
         let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
+        let vault = Arc::new(RecordingVault::new());
+        let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock: clock.clone(),
             routing: Arc::new(routing.client()),
-            vault: Arc::new(ScopedVault::new(Arc::new(RecordingVault::new()))),
+            vault: Arc::new(ScopedVault::new(vault)),
+            inventory,
             context: Arc::new(crate::context::with_inputs(
                 Arc::new(RecordingContextInputs::new()),
                 clock,

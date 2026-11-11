@@ -25,6 +25,7 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
         clock: clock.clone(),
         routing: Arc::new(fixtures.routing.read().unwrap().client()),
         vault: Arc::new(ScopedVault::new(fixtures.vault.clone())),
+        inventory: fixtures.inventory.read().unwrap().clone(),
         context: Arc::new(colliculus_module::context::with_inputs(
             fixtures.inputs.clone(),
             clock,

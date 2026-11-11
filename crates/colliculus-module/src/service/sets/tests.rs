@@ -136,6 +136,7 @@ impl Fixture {
             clock: Arc::new(SystemClock),
             routing: Arc::new(RoutingPeerFake::new(peer).client()),
             vault: Arc::new(ScopedVault::new(self.vault.clone())),
+            inventory: self.sets.inventory.clone(),
             context: Arc::new(StubContext),
             engines: self
                 .rows

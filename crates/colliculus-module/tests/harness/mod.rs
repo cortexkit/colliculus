@@ -69,6 +69,7 @@ pub struct Fixtures {
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
     pub vault: Arc<RecordingVault>,
+    pub inventory: Arc<RwLock<colliculus_module::vault::VaultInventory>>,
     pub inputs: Arc<HarnessInputs>,
     pub routing: Arc<RwLock<RoutingPeerFake>>,
     pub vendor: Arc<RwLock<RecordingVendor>>,
@@ -112,6 +113,7 @@ impl Harness {
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
             vault: Arc::new(RecordingVault::new()),
+            inventory: Default::default(),
             inputs: Arc::new(HarnessInputs::new(RecordingContextInputs::new())),
             routing,
             vendor: Arc::new(RwLock::new(RecordingVendor::new())),
@@ -129,6 +131,11 @@ impl Harness {
     }
 
     async fn start(fixtures: &Fixtures, factory: &ServiceFactory) -> SubjectResult<Handler> {
+        let facts = fixtures.catalog.read().unwrap().facts.engines.clone();
+        let (rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
+        let inventory =
+            colliculus_module::service::fake::synthetic_inventory(&fixtures.vault, &rows).await;
+        *fixtures.inventory.write().unwrap() = inventory;
         let mut services = factory(fixtures);
         services.clock = Arc::new(fixtures.clock.clone());
         let handler = Handler::with_catalog(services, fixtures.catalog.read().unwrap().clone());

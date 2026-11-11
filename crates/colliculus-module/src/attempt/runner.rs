@@ -3,12 +3,17 @@ use super::{
     tracking::{Activity, Progress, Tracked},
 };
 use crate::{
+    catalog::CatalogService,
     config::Config,
-    vault::{report_provider_auth_failure, VaultService},
+    vault::{
+        effective_key, report_provider_auth_failure, InventorySnapshot, ScopeMismatch,
+        VaultInventory, VaultService,
+    },
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
+    catalog::CatalogValue,
     clock::Clock,
     jobs::{JobOrigin, JobRunner, RunJob},
     objects::ObjectService,
@@ -16,10 +21,10 @@ use colliculus_core::{
     usage::UsageService,
 };
 use colliculus_engines::engine::{
-    legacy_descriptor, ClassifiedOutcome, Engine, EngineCredential, EngineFailure, EngineReport,
-    EngineRequest, InvalidKeyRule,
+    ClassifiedOutcome, Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
+    InvalidKeyRule,
 };
-use colliculus_engines::rows::{request_url, EngineBases, EngineKey, EngineRow};
+use colliculus_engines::rows::{request_url, EngineKey, EngineRow};
 use cortexkit_role_media::{
     bias::{privacy_for, trim_bias, BiasApplied},
     errors::{Failure, Refusal, RefusalClass},
@@ -49,11 +54,14 @@ pub struct RunnerServices {
     pub routing: Arc<dyn RoutingService>,
     pub usage: Arc<dyn UsageService>,
     pub vault: Arc<dyn VaultService>,
+    pub inventory: VaultInventory,
 }
 
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+    #[cfg(feature = "test-fakes")]
+    use crate::vault::ScopedVault;
     use colliculus_core::{clock::SystemClock, objects::StubObjects};
     use colliculus_engines::rows::compiled_rows;
     use cortexkit_role_media::jobs::SubmitRequest;
@@ -81,7 +89,7 @@ mod identity_tests {
         }
     }
 
-    struct Vault;
+    struct Vault(colliculus_engines::engine::KeyDescriptor);
     #[async_trait]
     impl VaultService for Vault {
         async fn get_scoped(&self, _: &str) -> Result<crate::vault::ScopedCredential, Refusal> {
@@ -91,8 +99,28 @@ mod identity_tests {
                     "1".into(),
                     None,
                 ),
-                descriptor: Default::default(),
+                descriptor: self.0.clone(),
             })
+        }
+        async fn list(&self) -> Result<Vec<crate::vault::ListedKey>, Refusal> {
+            Ok(vec![crate::vault::ListedKey {
+                credential_id: "fixture-credential".into(),
+                provider: Some("future-provider".into()),
+                usable: true,
+                hosts: None,
+            }])
+        }
+    }
+
+    #[async_trait]
+    impl crate::catalog::CatalogSource for Vault {
+        async fn get(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+        ) -> Result<crate::catalog::CatalogAnswer, crate::catalog::CatalogError> {
+            panic!("attempt checks must use only the stored catalog entry")
         }
     }
 
@@ -138,17 +166,24 @@ mod identity_tests {
             .enumerate()
             .map(|(index, row)| (row.key(), format!("http://127.0.0.1/prefix-{index}")))
             .collect();
+        let mut store = colliculus_core::store::Store::in_memory().unwrap();
+        crate::service::migrate(&mut store).unwrap();
+        let catalog =
+            crate::service::fake::synthetic_catalog(Arc::new(Mutex::new(store)), &rows, &bases);
+        let vault = crate::peers::fake::RecordingVault::new();
+        let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let runner = AttemptRunner::new(
             RunnerServices {
                 clock: Arc::new(SystemClock),
                 objects: Arc::new(StubObjects),
                 routing: Arc::new(Admission),
                 usage: Arc::new(Usage),
-                vault: Arc::new(Vault),
+                vault: Arc::new(ScopedVault::new(Arc::new(vault))),
+                inventory,
             },
             adapters,
             rows.clone(),
-            Arc::new(bases),
+            catalog,
             Config::default(),
         );
         for row in rows {
@@ -165,6 +200,7 @@ mod identity_tests {
                     outcome: None,
                     error: None,
                     record_version: None,
+                    invalid_key: None,
                     deadline: None,
                     timer: Arc::new(Notify::new()),
                     observation_stop: Arc::new(Notify::new()),
@@ -186,25 +222,50 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    #[cfg(not(feature = "test-fakes"))]
     async fn production_unknown_provider_never_sends_with_invented_auth() {
         let server = wiremock::MockServer::start().await;
         let mut row = compiled_rows().unwrap().remove(0);
         row.engine.provider = "future-provider".into();
         let key = row.key();
         let adapters = [(key.clone(), row.adapter(Duration::from_secs(1)))].into();
-        let bases: BTreeMap<_, String> = [(key, server.uri())].into();
+        let mut store = colliculus_core::store::Store::in_memory().unwrap();
+        crate::service::migrate(&mut store).unwrap();
+        colliculus_core::catalog::apply(
+            &store,
+            &key.0,
+            &key.1,
+            &crate::catalog::CatalogAnswer {
+                resolved_at_ms: Some(0),
+                value: CatalogValue::Entry(crate::catalog::CatalogEntry {
+                    wire_api: Some(server.uri()),
+                    price_states: row
+                        .rate_keys
+                        .iter()
+                        .map(|key| (key.clone(), "priced".into()))
+                        .collect(),
+                }),
+            },
+        )
+        .unwrap();
+        let vault = Arc::new(Vault(Default::default()));
+        let catalog = Arc::new(CatalogService::new(
+            Arc::new(Mutex::new(store)),
+            vault.clone(),
+        ));
+        let inventory = VaultInventory::default();
+        assert!(inventory.refresh(vault.as_ref()).await);
         let runner = AttemptRunner::new(
             RunnerServices {
                 clock: Arc::new(SystemClock),
                 objects: Arc::new(StubObjects),
                 routing: Arc::new(Admission),
                 usage: Arc::new(Usage),
-                vault: Arc::new(Vault),
+                vault,
+                inventory,
             },
             adapters,
             vec![row.clone()],
-            Arc::new(bases),
+            catalog,
             Config::default(),
         );
         let job = RunJob {
@@ -220,6 +281,7 @@ mod identity_tests {
                 outcome: None,
                 error: None,
                 record_version: None,
+                invalid_key: None,
                 deadline: None,
                 timer: Arc::new(Notify::new()),
                 observation_stop: Arc::new(Notify::new()),
@@ -229,10 +291,15 @@ mod identity_tests {
             },
         );
         let failure = runner.send(&job).await.unwrap_err();
-        assert_eq!(failure.code, "internal");
+        assert_eq!(failure.code, "credential_scope_mismatch");
+        assert_eq!(failure.detail.unwrap()["reason"], "no_hosts");
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "checks_tests.rs"]
+mod checks_tests;
 
 #[derive(Clone)]
 struct Pending {
@@ -241,6 +308,7 @@ struct Pending {
     outcome: Option<Result<JobOutput, Failure>>,
     error: Option<EngineFailure>,
     record_version: Option<String>,
+    invalid_key: Option<InvalidKeyRule>,
     deadline: Option<u64>,
     timer: Arc<Notify>,
     observation_stop: Arc<Notify>,
@@ -260,7 +328,7 @@ pub struct AttemptRunner {
     services: RunnerServices,
     engines: BTreeMap<EngineKey, Arc<dyn Engine>>,
     rows: BTreeMap<EngineKey, EngineRow>,
-    bases: Arc<dyn EngineBases>,
+    catalog: Arc<CatalogService>,
     config: Config,
     groups: Mutex<Vec<String>>,
     pending: Mutex<BTreeMap<String, Pending>>,
@@ -274,14 +342,14 @@ impl AttemptRunner {
         services: RunnerServices,
         engines: BTreeMap<EngineKey, Arc<dyn Engine>>,
         rows: Vec<EngineRow>,
-        bases: Arc<dyn EngineBases>,
+        catalog: Arc<CatalogService>,
         config: Config,
     ) -> Self {
         Self {
             services,
             engines,
             rows: rows.into_iter().map(|row| (row.key(), row)).collect(),
-            bases,
+            catalog,
             config,
             groups: Mutex::default(),
             pending: Mutex::default(),
@@ -425,14 +493,28 @@ impl AttemptRunner {
         if *outcome == ClassifiedOutcome::CredentialInvalid {
             if let (Some(version), Some(record)) = (&value.record_version, &value.record) {
                 if let Some(credential) = &record.credential_ref {
-                    let _ = report_provider_auth_failure(
-                        self.services.vault.as_ref(),
-                        credential,
-                        version,
-                        &job.engine.provider,
-                        401,
-                    )
-                    .await;
+                    match &value.invalid_key {
+                        Some(InvalidKeyRule::Legacy) => {
+                            let _ = report_provider_auth_failure(
+                                self.services.vault.as_ref(),
+                                credential,
+                                version,
+                                &job.engine.provider,
+                                401,
+                            )
+                            .await;
+                        }
+                        Some(InvalidKeyRule::Vault(evidence)) => {
+                            if let Ok(version) = version.parse::<u64>() {
+                                let _ = self
+                                    .services
+                                    .vault
+                                    .report_auth_failure(credential, version, evidence.status)
+                                    .await;
+                            }
+                        }
+                        Some(InvalidKeyRule::Never) | None => {}
+                    }
                 }
             }
         }
@@ -622,11 +704,58 @@ impl AttemptRunner {
         result
     }
 
+    fn remote_url(&self, key: &EngineKey) -> Result<String, Failure> {
+        let inventory = self.services.inventory.snapshot();
+        if inventory == InventorySnapshot::Unknown {
+            return Err(Failure::new(
+                "credential_unavailable".into(),
+                RefusalClass::Transient,
+                "credential inventory unavailable".into(),
+            )
+            .with_retry_after_ms(5_000));
+        }
+        if !inventory.has_usable_key(&key.0) {
+            return Err(Failure::new(
+                "credential_missing".into(),
+                RefusalClass::Permanent,
+                "no usable credential for engine provider".into(),
+            ));
+        }
+        let row = self.rows.get(key).ok_or_else(|| {
+            Failure::new(
+                "internal".into(),
+                RefusalClass::Transient,
+                "engine row unavailable".into(),
+            )
+        })?;
+        let record = self
+            .catalog
+            .record(&key.0, &key.1)
+            .map_err(|_| engine_unavailable("catalog_unavailable"))?
+            .ok_or_else(|| engine_unavailable("catalog_unavailable"))?;
+        let CatalogValue::Entry(entry) = record.value else {
+            return Err(engine_unavailable("no_catalog"));
+        };
+        let Some(base) = entry.wire_api.as_ref() else {
+            return Err(engine_unavailable("no_catalog"));
+        };
+        if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
+            return Err(engine_unavailable("unpriced"));
+        }
+        // Retain this URL across the vault read, even if a refresh replaces the entry.
+        Ok(request_url(base, row))
+    }
+
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
         let key = (job.engine.provider.clone(), job.request.model.clone());
         let engine = self.engines.get(&key).ok_or_else(|| {
             outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
         })?;
+        let url = if job.engine.local {
+            String::new()
+        } else {
+            self.remote_url(&key)?
+        };
         let media = if let JobInput::Transcribe(input) = &job.request.input {
             if input.audio.object_id.is_some() {
                 self.services
@@ -650,25 +779,7 @@ impl AttemptRunner {
             vec![]
         };
         let mut request = EngineRequest {
-            url: if job.engine.local {
-                String::new()
-            } else {
-                let row = self.rows.get(&key).ok_or_else(|| {
-                    Failure::new(
-                        "internal".into(),
-                        RefusalClass::Transient,
-                        "engine row unavailable".into(),
-                    )
-                })?;
-                let base = self.bases.base(&key.0, &key.1).ok_or_else(|| {
-                    Failure::new(
-                        "internal".into(),
-                        RefusalClass::Transient,
-                        "engine base unavailable".into(),
-                    )
-                })?;
-                request_url(&base, row)
-            },
+            url,
             request: job.request.clone(),
             media,
             terms: vec![],
@@ -724,6 +835,7 @@ impl AttemptRunner {
         }
         let mut admission = None;
         let mut version = None;
+        let mut invalid_key = None;
         if !job.engine.local {
             let live = self
                 .services
@@ -737,33 +849,25 @@ impl AttemptRunner {
                 .get_scoped(&live.account.credential_id)
                 .await
                 .map_err(outcome::refusal)?;
+            let policy =
+                effective_key(&job.engine.provider, &credential.descriptor).map_err(|reason| {
+                    scope_mismatch(match reason {
+                        ScopeMismatch::NoHosts => "no_hosts",
+                        ScopeMismatch::NoAuth => "no_auth",
+                    })
+                })?;
+            let allowed = reqwest::Url::parse(&request.url)
+                .ok()
+                .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)));
+            if !allowed {
+                return Err(scope_mismatch("host_not_allowed"));
+            }
             let credential = credential.credential;
-            let auth = match legacy_descriptor(&job.engine.provider)
-                .and_then(|descriptor| descriptor.auth)
-            {
-                Some(auth) => auth,
-                None => {
-                    #[cfg(feature = "test-fakes")]
-                    {
-                        colliculus_engines::engine::AuthDescriptor {
-                            header: "Authorization".into(),
-                            scheme: colliculus_engines::engine::AuthScheme::Bearer,
-                        }
-                    }
-                    #[cfg(not(feature = "test-fakes"))]
-                    {
-                        return Err(Failure::new(
-                            "internal".into(),
-                            RefusalClass::Transient,
-                            "engine auth descriptor unavailable".into(),
-                        ));
-                    }
-                }
-            };
+            invalid_key = Some(policy.invalid_key.clone());
             request.credential = Some(EngineCredential::new(
                 credential.expose().to_vec(),
-                auth,
-                InvalidKeyRule::Legacy,
+                policy.auth,
+                policy.invalid_key,
             ));
             version = Some(credential.record_version.clone());
             admission = Some(live);
@@ -817,6 +921,7 @@ impl AttemptRunner {
             let value = pending.get_mut(&job.job_id).unwrap();
             value.record = Some(record);
             value.record_version = version;
+            value.invalid_key = invalid_key;
         }
         if admission.is_some() {
             let id = format!("{}/1", job.job_id);
@@ -949,6 +1054,33 @@ impl AttemptRunner {
     }
 }
 
+fn engine_unavailable(reason: &str) -> Failure {
+    let transient = reason == "catalog_unavailable";
+    let mut failure = Failure::new(
+        "engine_unavailable".into(),
+        if transient {
+            RefusalClass::Transient
+        } else {
+            RefusalClass::Permanent
+        },
+        "engine catalog does not permit this attempt".into(),
+    )
+    .with_detail([("reason".into(), reason.into())].into());
+    if transient {
+        failure.retry_after_ms = Some(5_000);
+    }
+    failure
+}
+
+fn scope_mismatch(reason: &str) -> Failure {
+    Failure::new(
+        "credential_scope_mismatch".into(),
+        RefusalClass::Permanent,
+        "credential scope does not permit this request".into(),
+    )
+    .with_detail([("reason".into(), reason.into())].into())
+}
+
 #[async_trait]
 impl JobRunner for AttemptRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
@@ -960,6 +1092,7 @@ impl JobRunner for AttemptRunner {
                 outcome: None,
                 error: None,
                 record_version: None,
+                invalid_key: None,
                 deadline: None,
                 timer: Arc::new(Notify::new()),
                 observation_stop: Arc::new(Notify::new()),
