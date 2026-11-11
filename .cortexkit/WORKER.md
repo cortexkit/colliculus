@@ -45,3 +45,7 @@ lost and run it again.
 - Comments explain why, for a reader who has never seen the plan or the
   campaign. No slice ids or task ids in code or comments.
 - `docs/` is for public material only.
+- Never use `git stash push` or `git stash pop`. Every worktree of this
+  repository shares one stash ref, so two workers stashing at the same time
+  pop each other's work. To set changes aside, commit them on your own task
+  branch, or write `git diff > file` and apply it back.
