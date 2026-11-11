@@ -1,19 +1,26 @@
 use crate::peers::{PeerError, PeerTransport};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
-use subc_client_rs::consumer::{CallError, CallOptions, SubcConsumer};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_client_rs::{
+    consumer::{CallError, CallOptions, SubcConsumer},
+    CatalogEntry,
+};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::Instant;
 
-// The routing module is being renamed. Try the deployed id before its successor
-// so callers work while either side of the rollout is installed.
-const LEGACY_ROUTING_MODULE_ID: &str = "prefrontal-routing";
-const ROUTING_MODULE_ID: &str = "striatum";
+/// Routing is whichever module declares this capability, never a module id.
+/// The routing module has been renamed once already; finding it in the catalog
+/// means a rename needs no colliculus change, and no call is spent opening a
+/// route to an id that no longer serves.
+const ROUTING_CAPABILITY: &str = "routing/v1";
 
-// The pinned SDK skips route.open with a zero budget and cannot guarantee a
-// single attempt. Bound its internal route-open retries so an unavailable old
-// deployment cannot consume the whole deadline before trying the renamed one.
+// The pinned SDK retries some route-open refusals internally until this budget
+// runs out. Keep it short so a module that stopped serving (target_unavailable)
+// hands control back in time to look routing up again within the call deadline.
 const ROUTE_OPEN_BUDGET: Duration = Duration::from_millis(750);
 
 fn route_options(mut options: CallOptions) -> CallOptions {
@@ -21,30 +28,42 @@ fn route_options(mut options: CallOptions) -> CallOptions {
     options
 }
 
-pub(super) struct RoutingTransport {
-    peers: [Arc<dyn RouteAttempt>; 2],
-    deadline: Duration,
+/// The modules that may answer as routing. Only reserved modules whose launch
+/// nonce the daemon verified count: routing admits spend against vault keys,
+/// so a module that merely declares the capability must not receive admissions.
+fn routing_providers(modules: Vec<CatalogEntry>) -> Vec<String> {
+    modules
+        .into_iter()
+        .filter(|module| {
+            module.nonce_verified
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities
+                        .provides
+                        .iter()
+                        .any(|provided| provided == ROUTING_CAPABILITY)
+                })
+        })
+        .map(|module| module.module_id)
+        .collect()
 }
 
-impl RoutingTransport {
-    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
-        let deadline = options.route_retry_deadline.min(options.timeout);
-        let options = route_options(options);
-        let peers = [LEGACY_ROUTING_MODULE_ID, ROUTING_MODULE_ID].map(|module_id| {
-            Arc::new(RoutingRoute {
-                consumer: consumer.clone(),
-                module_id,
-                options: options.clone(),
-            }) as Arc<dyn RouteAttempt>
-        });
-        Self { peers, deadline }
+#[async_trait]
+trait RoutingDirectory: Send + Sync {
+    async fn routing_modules(&self) -> Result<Vec<String>, PeerError>;
+}
+
+struct DaemonCatalog(Arc<SubcConsumer>);
+
+#[async_trait]
+impl RoutingDirectory for DaemonCatalog {
+    async fn routing_modules(&self) -> Result<Vec<String>, PeerError> {
+        let list = self
+            .0
+            .catalog_list()
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(routing_providers(list.modules))
     }
-}
-
-struct RoutingRoute {
-    consumer: Arc<SubcConsumer>,
-    module_id: &'static str,
-    options: CallOptions,
 }
 
 #[derive(Debug)]
@@ -55,18 +74,33 @@ enum RouteError {
 
 #[async_trait]
 trait RouteAttempt: Send + Sync {
-    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, RouteError>;
+    async fn call(
+        &self,
+        module_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, RouteError>;
+}
+
+struct ManagementRoute {
+    consumer: Arc<SubcConsumer>,
+    options: CallOptions,
 }
 
 #[async_trait]
-impl RouteAttempt for RoutingRoute {
-    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, RouteError> {
+impl RouteAttempt for ManagementRoute {
+    async fn call(
+        &self,
+        module_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, RouteError> {
         let body = serde_json::to_vec(&serde_json::json!({"method":method, "params":params}))
             .map_err(|_| RouteError::Final(PeerError::InvalidReply))?;
         self.consumer
             .call(
                 RouteTarget::ManagementSurface {
-                    module_id: self.module_id.into(),
+                    module_id: module_id.into(),
                 },
                 BindIdentity::new("colliculus", "peers"),
                 body,
@@ -89,11 +123,68 @@ impl RouteAttempt for RoutingRoute {
     }
 }
 
-fn retryable(value: &Value) -> bool {
-    matches!(
-        value["code"].as_str(),
-        Some("unknown_module" | "target_unavailable" | "module_warming")
-    )
+pub(super) struct RoutingTransport {
+    directory: Arc<dyn RoutingDirectory>,
+    route: Arc<dyn RouteAttempt>,
+    /// The routing module found last time. Cleared when its route open says the
+    /// module is gone, so the next attempt looks routing up again.
+    resolved: Mutex<Option<String>>,
+    deadline: Duration,
+}
+
+impl RoutingTransport {
+    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        let deadline = options.route_retry_deadline.min(options.timeout);
+        Self {
+            directory: Arc::new(DaemonCatalog(consumer.clone())),
+            route: Arc::new(ManagementRoute {
+                consumer,
+                options: route_options(options),
+            }),
+            resolved: Mutex::new(None),
+            deadline,
+        }
+    }
+
+    /// One attempt: find routing (from the cache or the catalog), then call it.
+    async fn attempt(&self, method: &str, params: &Value) -> Attempt {
+        let cached = self.resolved.lock().unwrap().clone();
+        let module_id = match cached {
+            Some(module_id) => module_id,
+            None => match self.directory.routing_modules().await {
+                Ok(modules) => match <[String; 1]>::try_from(modules) {
+                    Ok([module_id]) => {
+                        *self.resolved.lock().unwrap() = Some(module_id.clone());
+                        module_id
+                    }
+                    // None registered (routing restarting) or two at once (a swap in
+                    // progress): neither may be guessed at, so wait for one provider.
+                    Err(_) => return Attempt::Retry(PeerError::Unavailable),
+                },
+                Err(error) => return Attempt::Retry(error),
+            },
+        };
+        match self.route.call(&module_id, method, params.clone()).await {
+            Ok(answer) => Attempt::Done(Ok(answer)),
+            Err(RouteError::Open(value)) => match value["code"].as_str() {
+                Some("unknown_module" | "target_unavailable") => {
+                    self.resolved
+                        .lock()
+                        .unwrap()
+                        .take_if(|resolved| *resolved == module_id);
+                    Attempt::Retry(PeerError::Refused(value))
+                }
+                Some("module_warming") => Attempt::Retry(PeerError::Refused(value)),
+                _ => Attempt::Done(Err(PeerError::Refused(value))),
+            },
+            Err(RouteError::Final(error)) => Attempt::Done(Err(error)),
+        }
+    }
+}
+
+enum Attempt {
+    Done(Result<Vec<u8>, PeerError>),
+    Retry(PeerError),
 }
 
 #[async_trait]
@@ -101,25 +192,17 @@ impl PeerTransport for RoutingTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         let until = Instant::now() + self.deadline;
         let mut delay = Duration::from_millis(100);
+        let mut last = PeerError::Unavailable;
         loop {
-            let mut last = None;
-            for peer in &self.peers {
-                let result =
-                    tokio::time::timeout_at(until, peer.call(method, params.clone())).await;
-                match result {
-                    Ok(Ok(answer)) => return Ok(answer),
-                    Ok(Err(RouteError::Open(value))) if retryable(&value) => {
-                        last = Some(PeerError::Refused(value))
-                    }
-                    Ok(Err(RouteError::Open(value))) => return Err(PeerError::Refused(value)),
-                    Ok(Err(RouteError::Final(error))) => return Err(error),
-                    Err(_) => return Err(last.unwrap_or(PeerError::Unavailable)),
-                }
+            match tokio::time::timeout_at(until, self.attempt(method, &params)).await {
+                Ok(Attempt::Done(result)) => return result,
+                Ok(Attempt::Retry(error)) => last = error,
+                Err(_) => return Err(last),
             }
-            // Warming is a fallback code too: both deployments may be warming.
-            // Only these refusal codes retry the pair; message text never decides.
+            // Only route-open codes and catalog lookups retry; a module's own
+            // refusal is its answer and never triggers another attempt.
             if Instant::now() + delay >= until {
-                return Err(last.unwrap());
+                return Err(last);
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
@@ -131,20 +214,44 @@ impl PeerTransport for RoutingTransport {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::collections::VecDeque;
+    use subc_protocol::manifest::CapabilityDeclarations;
 
-    struct Scripted {
-        id: &'static str,
-        calls: Arc<Mutex<Vec<String>>>,
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    struct Directory {
+        log: Log,
+        answers: Mutex<VecDeque<Vec<&'static str>>>,
+    }
+    #[async_trait]
+    impl RoutingDirectory for Directory {
+        async fn routing_modules(&self) -> Result<Vec<String>, PeerError> {
+            self.log.lock().unwrap().push("catalog".into());
+            let answer = self.answers.lock().unwrap().pop_front();
+            Ok(answer
+                .expect("unexpected catalog read")
+                .into_iter()
+                .map(str::to_owned)
+                .collect())
+        }
+    }
+
+    struct Route {
+        log: Log,
         replies: Mutex<VecDeque<Result<Vec<u8>, RouteError>>>,
     }
     #[async_trait]
-    impl RouteAttempt for Scripted {
-        async fn call(&self, method: &str, _: Value) -> Result<Vec<u8>, RouteError> {
-            self.calls
+    impl RouteAttempt for Route {
+        async fn call(
+            &self,
+            module_id: &str,
+            method: &str,
+            _: Value,
+        ) -> Result<Vec<u8>, RouteError> {
+            self.log
                 .lock()
                 .unwrap()
-                .push(format!("{}:{method}", self.id));
+                .push(format!("{module_id}:{method}"));
             self.replies
                 .lock()
                 .unwrap()
@@ -152,102 +259,107 @@ mod tests {
                 .expect("unexpected hidden retry")
         }
     }
+
     fn refused(code: &str) -> Result<Vec<u8>, RouteError> {
         Err(RouteError::Open(
             json!({"code":code, "message":"message deliberately unrelated to the code"}),
         ))
     }
+
     fn transport(
-        first: Vec<Result<Vec<u8>, RouteError>>,
-        second: Vec<Result<Vec<u8>, RouteError>>,
-    ) -> (RoutingTransport, Arc<Mutex<Vec<String>>>) {
-        let calls = Arc::new(Mutex::new(vec![]));
-        let peers = [
-            (LEGACY_ROUTING_MODULE_ID, first),
-            (ROUTING_MODULE_ID, second),
-        ]
-        .map(|(id, replies)| {
-            Arc::new(Scripted {
-                id,
-                calls: calls.clone(),
-                replies: Mutex::new(replies.into()),
-            }) as Arc<dyn RouteAttempt>
-        });
+        catalog: Vec<Vec<&'static str>>,
+        replies: Vec<Result<Vec<u8>, RouteError>>,
+    ) -> (RoutingTransport, Log) {
+        let log = Log::default();
         (
             RoutingTransport {
-                peers,
+                directory: Arc::new(Directory {
+                    log: log.clone(),
+                    answers: Mutex::new(catalog.into()),
+                }),
+                route: Arc::new(Route {
+                    log: log.clone(),
+                    replies: Mutex::new(replies.into()),
+                }),
+                resolved: Mutex::new(None),
                 deadline: Duration::from_secs(5),
             },
-            calls,
+            log,
         )
     }
 
+    #[test]
+    fn only_nonce_verified_routing_providers_count() {
+        let module = |id: &str, provides: &[&str], verified: bool| {
+            let mut entry = CatalogEntry::new(id, vec![], vec![]).with_capabilities(Some(
+                CapabilityDeclarations {
+                    provides: provides.iter().map(|value| value.to_string()).collect(),
+                    requires: vec![],
+                    must_never_reach: vec![],
+                },
+            ));
+            entry.nonce_verified = verified;
+            entry
+        };
+        assert_eq!(
+            routing_providers(vec![
+                module("striatum", &["routing/v1", "flow-scopes/v1"], true),
+                module("impostor", &["routing/v1"], false),
+                module("fusiform", &["model-catalog/v1"], true),
+                CatalogEntry::new("bare", vec![], vec![]),
+            ]),
+            ["striatum"]
+        );
+    }
+
     #[tokio::test]
-    async fn unknown_first_id_falls_through_for_every_routing_method() {
-        for method in [
+    async fn routing_is_found_once_and_reused_for_every_method() {
+        let methods = [
             "route.account_for",
             "route.account_observe",
             "route.engine_report",
             "route.engine_eval",
             "role.describe",
-        ] {
-            let (transport, calls) = transport(vec![refused("unknown_module")], vec![Ok(vec![42])]);
+        ];
+        let (transport, log) = transport(
+            vec![vec!["striatum"]],
+            methods.iter().map(|_| Ok(vec![42])).collect(),
+        );
+        for method in methods {
             assert_eq!(transport.call(method, json!({})).await.unwrap(), vec![42]);
+        }
+        let mut expected = vec!["catalog".to_owned()];
+        expected.extend(methods.iter().map(|method| format!("striatum:{method}")));
+        assert_eq!(*log.lock().unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gone_module_is_looked_up_again() {
+        for gone in ["unknown_module", "target_unavailable"] {
+            let (transport, log) = transport(
+                vec![vec!["prefrontal-routing"], vec!["striatum"]],
+                vec![refused(gone), Ok(vec![42])],
+            );
             assert_eq!(
-                *calls.lock().unwrap(),
+                transport.call("role.describe", json!({})).await.unwrap(),
+                vec![42]
+            );
+            assert_eq!(
+                *log.lock().unwrap(),
                 [
-                    format!("prefrontal-routing:{method}"),
-                    format!("striatum:{method}")
+                    "catalog",
+                    "prefrontal-routing:role.describe",
+                    "catalog",
+                    "striatum:role.describe"
                 ]
             );
         }
     }
 
-    #[tokio::test]
-    async fn nonretryable_first_or_second_refusal_is_final() {
-        for second in [false, true] {
-            let (transport, calls) = if second {
-                transport(
-                    vec![refused("target_unavailable")],
-                    vec![refused("unauthorized")],
-                )
-            } else {
-                transport(vec![refused("unauthorized")], vec![])
-            };
-            let PeerError::Refused(refusal) = transport
-                .call("role.describe", json!({}))
-                .await
-                .unwrap_err()
-            else {
-                panic!("expected refusal");
-            };
-            assert_eq!(refusal["code"], "unauthorized");
-            assert_eq!(calls.lock().unwrap().len(), if second { 2 } else { 1 });
-        }
-    }
-
-    #[tokio::test]
-    async fn a_routed_module_refusal_cannot_trigger_route_fallback() {
-        let value = json!({"code":"unknown_module", "message":"already reached the module"});
-        let (transport, calls) = transport(
-            vec![Err(RouteError::Final(PeerError::Refused(value.clone())))],
-            vec![],
-        );
-        let PeerError::Refused(actual) = transport
-            .call("role.describe", json!({}))
-            .await
-            .unwrap_err()
-        else {
-            panic!("expected module refusal");
-        };
-        assert_eq!(actual, value);
-        assert_eq!(calls.lock().unwrap().len(), 1);
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn both_warming_retries_the_pair_with_backoff() {
-        let (transport, calls) = transport(
-            vec![refused("module_warming"), refused("unknown_module")],
+    async fn warming_retries_the_same_module_with_backoff() {
+        let (transport, log) = transport(
+            vec![vec!["striatum"]],
             vec![refused("module_warming"), Ok(vec![42])],
         );
         let started = Instant::now();
@@ -256,14 +368,53 @@ mod tests {
             vec![42]
         );
         assert_eq!(
-            *calls.lock().unwrap(),
+            *log.lock().unwrap(),
             [
-                "prefrontal-routing:role.describe",
+                "catalog",
                 "striatum:role.describe",
-                "prefrontal-routing:role.describe",
                 "striatum:role.describe"
             ]
         );
         assert_eq!(Instant::now() - started, Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn other_refusals_are_final() {
+        let module_refusal =
+            json!({"code":"unknown_module", "message":"already reached the module"});
+        for (reply, code) in [
+            (refused("unauthorized"), "unauthorized"),
+            // A module answering unknown_module itself was reached: that is its
+            // answer, not a sign that routing moved.
+            (
+                Err(RouteError::Final(PeerError::Refused(
+                    module_refusal.clone(),
+                ))),
+                "unknown_module",
+            ),
+        ] {
+            let (transport, log) = transport(vec![vec!["striatum"]], vec![reply]);
+            let PeerError::Refused(refusal) = transport
+                .call("role.describe", json!({}))
+                .await
+                .unwrap_err()
+            else {
+                panic!("expected refusal");
+            };
+            assert_eq!(refusal["code"], code);
+            assert_eq!(log.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_provider_or_two_providers_never_calls_anyone() {
+        for providers in [vec![], vec!["striatum", "prefrontal-routing"]] {
+            let (transport, log) = transport(vec![providers; 64], vec![]);
+            assert!(matches!(
+                transport.call("role.describe", json!({})).await,
+                Err(PeerError::Unavailable)
+            ));
+            assert!(log.lock().unwrap().iter().all(|entry| entry == "catalog"));
+        }
     }
 }

@@ -11,8 +11,30 @@ use tokio::{
 
 const CHILD: &str = "service::tests::wire::supervised_child";
 
+/// Answers the transport's catalog read with the given routing providers.
+async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
+    let read = read_frame(socket).await;
+    let body: Value = serde_json::from_slice(&read.body).unwrap();
+    assert_eq!(body["op"], "catalog.list");
+    let modules: Vec<Value> = providers
+        .iter()
+        .map(|id| {
+            json!({"module_id": id, "roles": [], "control_ops": [], "nonce_verified": true,
+                   "capabilities": {"provides": ["routing/v1"]}})
+        })
+        .collect();
+    write_frame(
+        socket,
+        FrameType::Response,
+        0,
+        read.header.corr,
+        json!({"op":"catalog.list", "generation": 1, "modules": modules, "subc_ops": []}),
+    )
+    .await;
+}
+
 #[tokio::test]
-async fn routing_short_open_budget_opens_cold_routes_and_unknown_module_falls_through() {
+async fn routing_found_by_capability_opens_cold_routes_and_a_gone_module_is_looked_up_again() {
     use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};
     use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
     for refuse_first in [false, true] {
@@ -31,10 +53,16 @@ async fn routing_short_open_budget_opens_cold_routes_and_unknown_module_falls_th
             },
         );
         let task = tokio::spawn(async move { transport.call("role.describe", json!({})).await });
+        let first = if refuse_first {
+            "prefrontal-routing"
+        } else {
+            "striatum"
+        };
+        answer_catalog(&mut socket, &[first]).await;
         let open = read_frame(&mut socket).await;
         let body: Value = serde_json::from_slice(&open.body).unwrap();
         assert_eq!(body["op"], "route.open");
-        assert_eq!(body["target"]["module_id"], "prefrontal-routing");
+        assert_eq!(body["target"]["module_id"], first);
         let open = if refuse_first {
             write_frame(
                 &mut socket,
@@ -44,9 +72,11 @@ async fn routing_short_open_budget_opens_cold_routes_and_unknown_module_falls_th
                 json!({"code":"unknown_module", "message":"fixture absence"}),
             )
             .await;
+            // unknown_module is final within the SDK, so the transport looks
+            // routing up again and opens the module the catalog names now.
+            answer_catalog(&mut socket, &["striatum"]).await;
             let next = read_frame(&mut socket).await;
             let body: Value = serde_json::from_slice(&next.body).unwrap();
-            // unknown_module is final within the SDK, so fallback is immediate.
             assert_eq!(body["target"]["module_id"], "striatum");
             next
         } else {
@@ -79,7 +109,7 @@ async fn routing_short_open_budget_opens_cold_routes_and_unknown_module_falls_th
 }
 
 #[tokio::test]
-async fn routing_target_unavailable_is_bounded_before_renamed_module_is_tried() {
+async fn routing_target_unavailable_is_bounded_before_routing_is_looked_up_again() {
     use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};
     use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
     let daemon = Daemon::new().await;
@@ -98,17 +128,30 @@ async fn routing_target_unavailable_is_bounded_before_renamed_module_is_tried() 
     );
     let task = tokio::spawn(async move { transport.call("role.describe", json!({})).await });
     let started = tokio::time::Instant::now();
+    answer_catalog(&mut socket, &["prefrontal-routing"]).await;
     let mut attempts = 0;
     loop {
-        let open = read_frame(&mut socket).await;
-        let body: Value = serde_json::from_slice(&open.body).unwrap();
-        assert_eq!(body["op"], "route.open");
-        if body["target"]["module_id"] == "striatum" {
+        let frame = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        if body["op"] == "catalog.list" {
             assert!(
                 attempts >= 2,
                 "the SDK should retry target_unavailable within the short budget"
             );
             assert!(started.elapsed() >= Duration::from_millis(750));
+            write_frame(
+                &mut socket,
+                FrameType::Response,
+                0,
+                frame.header.corr,
+                json!({"op":"catalog.list", "generation": 2, "subc_ops": [], "modules": [
+                    {"module_id": "striatum", "roles": [], "control_ops": [], "nonce_verified": true,
+                     "capabilities": {"provides": ["routing/v1"]}}]}),
+            )
+            .await;
+            let open = read_frame(&mut socket).await;
+            let body: Value = serde_json::from_slice(&open.body).unwrap();
+            assert_eq!(body["target"]["module_id"], "striatum");
             write_frame(
                 &mut socket,
                 FrameType::Response,
@@ -128,13 +171,14 @@ async fn routing_target_unavailable_is_bounded_before_renamed_module_is_tried() 
             .await;
             break;
         }
+        assert_eq!(body["op"], "route.open");
         assert_eq!(body["target"]["module_id"], "prefrontal-routing");
         attempts += 1;
         write_frame(
             &mut socket,
             FrameType::Error,
             0,
-            open.header.corr,
+            frame.header.corr,
             json!({"code":"target_unavailable", "message":"fixture rollout"}),
         )
         .await;
@@ -428,9 +472,10 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
     assert_eq!(hello_body["manifest"]["module_id"], "colliculus-fixture");
     write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[]})).await;
+    answer_catalog(&mut consumer, &["striatum"]).await;
     let open = read_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
-    assert_eq!(body["target"]["module_id"], "prefrontal-routing");
+    assert_eq!(body["target"]["module_id"], "striatum");
     assert_eq!(body["consumer_identity"]["module_id"], "colliculus-fixture");
     assert_eq!(body["consumer_identity"]["launch_nonce"], daemon.nonce);
     write_frame(
