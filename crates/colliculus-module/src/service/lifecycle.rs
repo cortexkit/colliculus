@@ -1,10 +1,17 @@
-use super::{assemble, internal_error, migrate, AssemblyInputs, Handler};
-use crate::{config::Config, peers::RoutingClient, vault::ScopedVault};
+use super::{
+    assemble, internal_error, migrate, AssemblyInputs, EngineSets, Handler, UnsupportedPublisher,
+};
+use crate::{
+    catalog::{CatalogClient, CatalogService},
+    config::Config,
+    peers::RoutingClient,
+    vault::ScopedVault,
+};
 use colliculus_core::{
     clock::{Clock, SystemClock},
     store::Store,
 };
-use colliculus_engines::rows::{compiled_rows, seed_wire_api};
+use colliculus_engines::rows::compiled_rows;
 use cortexkit_role_media::errors::Refusal;
 use std::{
     collections::BTreeMap,
@@ -111,38 +118,49 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
     let timeout = Duration::from_secs(config.vendor_timeout_s);
-    let facts = rows.iter().map(|row| row.engine.clone()).collect();
     let engines: BTreeMap<_, _> = rows
         .iter()
         .map(|row| (row.key(), row.adapter(timeout)))
         .collect();
-    let bases: BTreeMap<_, String> = rows
-        .iter()
-        .map(|row| {
-            seed_wire_api(&row.engine.provider)
-                .map(|base| (row.key(), base.into()))
-                .ok_or_else(|| internal_error("compiled engine base unavailable"))
-        })
-        .collect::<Result<_, _>>()?;
     let context = Arc::new(crate::context::service(
         consumer.clone(),
         options.clone(),
         clock.clone(),
         &config,
     ));
-    let vault = Arc::new(ScopedVault::with_consumer(consumer.clone(), options));
-    let handler = Handler::new(assemble(AssemblyInputs {
-        store: Arc::new(Mutex::new(store)),
-        clock,
-        routing,
-        vault,
-        context,
-        engines,
-        rows,
-        bases: Arc::new(bases),
-        facts,
-        config,
-    })?);
+    let vault = Arc::new(ScopedVault::with_consumer(
+        consumer.clone(),
+        options.clone(),
+    ));
+    let store = Arc::new(Mutex::new(store));
+    let catalog = Arc::new(CatalogService::new(
+        store.clone(),
+        Arc::new(CatalogClient::with_consumer(consumer.clone(), options)),
+    ));
+    let sets = Arc::new(EngineSets::new(
+        rows.clone(),
+        vault.clone(),
+        catalog.clone(),
+        Arc::new(UnsupportedPublisher),
+    ));
+    let declared = sets.initialize().await?;
+    let facts = declared.facts.engines.clone();
+    let handler = Handler::with_catalog(
+        assemble(AssemblyInputs {
+            store,
+            clock,
+            routing,
+            vault,
+            context,
+            engines,
+            rows,
+            catalog,
+            facts,
+            config,
+        })?,
+        declared,
+    )
+    .with_engine_sets(sets);
     let result = serve(handler).await;
     consumer.close().await;
     result

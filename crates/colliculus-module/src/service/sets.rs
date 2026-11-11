@@ -1,0 +1,195 @@
+//! Current eligibility is separate from the facts frozen into HELLO.
+
+use super::internal_error;
+use crate::{
+    catalog::{CatalogService, CatalogValue},
+    describe::EngineCatalog,
+    vault::{InventorySnapshot, VaultInventory, VaultService},
+};
+use async_trait::async_trait;
+use colliculus_engines::rows::{request_url, EngineRow};
+use cortexkit_role_media::{
+    describe::{Engine, Kind},
+    errors::Refusal,
+};
+use serde::Serialize;
+use std::{sync::Arc, time::Duration};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishResult {
+    NotSupported,
+}
+
+/// The SDK currently cannot replace declarations without restarting the module.
+#[async_trait]
+pub trait EngineSetPublisher: Send + Sync {
+    async fn publish(&self, engines: Vec<Engine>) -> PublishResult;
+}
+
+pub struct UnsupportedPublisher;
+
+#[async_trait]
+impl EngineSetPublisher for UnsupportedPublisher {
+    async fn publish(&self, _engines: Vec<Engine>) -> PublishResult {
+        PublishResult::NotSupported
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnpricedEngine {
+    pub provider: String,
+    pub model: String,
+    pub kind: Kind,
+    pub billing_unit: String,
+}
+
+pub struct EngineSetSnapshot {
+    pub runnable: Vec<Engine>,
+    pub unpriced: Vec<UnpricedEngine>,
+}
+
+/// Shared live inputs also remain available to checks on recovered jobs.
+pub struct EngineSets {
+    pub inventory: VaultInventory,
+    pub catalog: Arc<CatalogService>,
+    rows: Vec<EngineRow>,
+    vault: Arc<dyn VaultService>,
+    publisher: Arc<dyn EngineSetPublisher>,
+}
+
+impl EngineSets {
+    pub fn new(
+        rows: Vec<EngineRow>,
+        vault: Arc<dyn VaultService>,
+        catalog: Arc<CatalogService>,
+        publisher: Arc<dyn EngineSetPublisher>,
+    ) -> Self {
+        Self {
+            rows,
+            vault,
+            catalog,
+            publisher,
+            inventory: VaultInventory::default(),
+        }
+    }
+
+    /// Source failures leave unknown inventory or the last durable catalog record.
+    pub async fn initialize(&self) -> Result<EngineCatalog, Refusal> {
+        self.inventory.refresh(self.vault.as_ref()).await;
+        let inventory = self.inventory.snapshot();
+        let reads = self
+            .rows
+            .iter()
+            .filter(|row| inventory.has_usable_key(&row.engine.provider))
+            .map(|row| self.catalog.trigger(row).wait());
+        futures_util::future::join_all(reads).await;
+        Ok(EngineCatalog::from_engines(
+            self.recompute().await?.runnable,
+        ))
+    }
+
+    pub fn snapshot(&self) -> Result<EngineSetSnapshot, Refusal> {
+        let inventory = self.inventory.snapshot();
+        self.snapshot_with(&inventory)
+    }
+
+    fn snapshot_with(&self, inventory: &InventorySnapshot) -> Result<EngineSetSnapshot, Refusal> {
+        let mut runnable = Vec::new();
+        let mut unpriced = Vec::new();
+        for row in &self.rows {
+            if row.engine.local {
+                runnable.push(row.engine.clone());
+                continue;
+            }
+            if !inventory.has_usable_key(&row.engine.provider) {
+                continue;
+            }
+            let Some(record) = self
+                .catalog
+                .record(&row.engine.provider, &row.engine.model)
+                .map_err(|_| internal_error("catalog store unavailable"))?
+            else {
+                continue;
+            };
+            let CatalogValue::Entry(entry) = record.value else {
+                continue;
+            };
+            let missing: Vec<_> = row
+                .rate_keys
+                .iter()
+                .filter(|key| !entry.is_priced(key))
+                .collect();
+            for key in &missing {
+                unpriced.push(UnpricedEngine {
+                    provider: row.engine.provider.clone(),
+                    model: row.engine.model.clone(),
+                    kind: row.engine.kind.clone(),
+                    billing_unit: (*key).clone(),
+                });
+            }
+            if !missing.is_empty() {
+                continue;
+            }
+            let Some(base) = entry.wire_api else { continue };
+            let Ok(url) = reqwest::Url::parse(&request_url(&base, row)) else {
+                continue;
+            };
+            if url.host_str().is_some_and(|host| {
+                inventory
+                    .usable_keys(&row.engine.provider)
+                    .any(|key| key.allows_host(host))
+            }) {
+                runnable.push(row.engine.clone());
+            }
+        }
+        unpriced.sort_by(|a, b| {
+            (&a.provider, &a.model, &a.billing_unit).cmp(&(&b.provider, &b.model, &b.billing_unit))
+        });
+        Ok(EngineSetSnapshot { runnable, unpriced })
+    }
+
+    async fn recompute(&self) -> Result<EngineSetSnapshot, Refusal> {
+        let snapshot = self.snapshot()?;
+        let _ = self.publisher.publish(snapshot.runnable.clone()).await;
+        Ok(snapshot)
+    }
+
+    fn refresh_all(&self) {
+        for row in &self.rows {
+            drop(self.catalog.trigger(row));
+        }
+    }
+
+    /// Dropping this future closes the inventory watch; catalog reads remain bounded.
+    pub async fn run(&self) -> Result<(), Refusal> {
+        let mut inventory = self.inventory.subscribe();
+        let mut cache = self.catalog.subscribe();
+        let hour = Duration::from_secs(3_600);
+        let mut hourly = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
+        hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let monitor = async {
+            self.recompute().await?;
+            loop {
+                tokio::select! {
+                    changed = inventory.changed() => {
+                        changed.map_err(|_| internal_error("inventory subscription closed"))?;
+                        self.recompute().await?;
+                        self.refresh_all();
+                    }
+                    changed = cache.changed() => {
+                        changed.map_err(|_| internal_error("catalog subscription closed"))?;
+                        self.recompute().await?;
+                    }
+                    _ = hourly.tick() => self.refresh_all(),
+                }
+            }
+        };
+        tokio::select! {
+            result = monitor => result,
+            _ = self.inventory.run(self.vault.clone()) => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;

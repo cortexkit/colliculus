@@ -467,10 +467,34 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("real").await;
     let (mut consumer, _) = daemon.accept().await;
+    let open = read_frame(&mut consumer).await;
+    let body: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["target"]["module_id"], "claustrum");
+    write_frame(
+        &mut consumer,
+        FrameType::Error,
+        0,
+        open.header.corr,
+        json!({"code":"unknown_module", "message":"invented vault unavailable"}),
+    )
+    .await;
     let (mut module, _) = daemon.accept().await;
     let hello = read_frame(&mut module).await;
     let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
     assert_eq!(hello_body["manifest"]["module_id"], "colliculus-fixture");
+    let mut expected = crate::describe::describe().unwrap();
+    expected.engines.clear();
+    let expected = serde_json::to_value(expected).unwrap();
+    assert_eq!(
+        hello_body["manifest"]["role_declarations"]["media-provider/v1"],
+        expected
+    );
+    assert!(hello_body["manifest"]["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("media-provider/v1")));
+    subc_protocol::manifest::validate_hello_role_declarations(&hello_body).unwrap();
+    cortexkit_role_media::describe::check_describe_value(&expected).unwrap();
     write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[]})).await;
     answer_catalog(&mut consumer, &["striatum"]).await;
     let open = read_frame(&mut consumer).await;
@@ -508,6 +532,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     .unwrap();
     bind(&mut module).await;
     let requests = [
+        ("role.describe", json!({}), None),
         (
             "media.status",
             json!({"job_id":"invented-job"}),
@@ -541,6 +566,9 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
             assert_eq!(body["code"], code);
         } else {
             assert_eq!(response.header.ty, FrameType::Response);
+            if method == "role.describe" {
+                assert_eq!(body["result"], expected);
+            }
         }
     }
     assert!(daemon

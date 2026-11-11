@@ -118,6 +118,7 @@ impl Fixture {
             })
             .collect();
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
+        let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock: clock.clone(),
@@ -139,7 +140,7 @@ impl Fixture {
                 .collect(),
             facts: facts.clone(),
             rows,
-            bases,
+            catalog,
             config,
         })
         .unwrap();

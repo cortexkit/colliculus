@@ -24,17 +24,21 @@ impl EngineCatalog {
     pub fn new(facts: Describe) -> Self {
         Self { facts }
     }
+
+    pub fn from_engines(engines: Vec<Engine>) -> Self {
+        Self::new(
+            Describe::new(
+                vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks],
+                engines,
+            )
+            .with_jobs_survive_restart(true),
+        )
+    }
 }
 
 impl Default for EngineCatalog {
     fn default() -> Self {
-        Self::new(
-            Describe::new(
-                vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks],
-                engines(),
-            )
-            .with_jobs_survive_restart(true),
-        )
+        Self::from_engines(engines())
     }
 }
 

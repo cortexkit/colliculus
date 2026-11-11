@@ -42,6 +42,7 @@ struct State {
     routing_groups: OnceLock<Vec<String>>,
     principals: Mutex<HashMap<RouteHandle, String>>,
     catalog: EngineCatalog,
+    sets: OnceLock<Arc<super::EngineSets>>,
     changed: tokio::sync::Notify,
     evaluator: crate::eval::Evaluator,
 }
@@ -61,9 +62,18 @@ impl Handler {
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
             catalog,
+            sets: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             evaluator: crate::eval::Evaluator::default(),
         }))
+    }
+
+    pub fn with_engine_sets(self, sets: Arc<super::EngineSets>) -> Self {
+        assert!(
+            self.0.sets.set(sets).is_ok(),
+            "engine sets already attached"
+        );
+        self
     }
 
     pub fn routing_groups(&self) -> Option<&[String]> {
@@ -107,6 +117,17 @@ impl Handler {
     /// Supervised startup drives the same durable timers that the harness fires
     /// through its injected clock. A request wakes the loop to discover new work.
     pub(super) async fn drive(&self) -> Result<(), Refusal> {
+        if let Some(sets) = self.0.sets.get() {
+            tokio::select! {
+                result = sets.run() => result,
+                result = self.drive_jobs() => result,
+            }
+        } else {
+            self.drive_jobs().await
+        }
+    }
+
+    async fn drive_jobs(&self) -> Result<(), Refusal> {
         loop {
             let changed = self.0.changed.notified();
             self.settle().await?;
@@ -304,6 +325,16 @@ impl Handler {
                 }
             }
             "role.describe" => encode(&self.0.catalog.facts),
+            "colliculus.unpriced_engines" => {
+                let engines = self
+                    .0
+                    .sets
+                    .get()
+                    .map(|sets| sets.snapshot().map(|snapshot| snapshot.unpriced))
+                    .transpose()?
+                    .unwrap_or_default();
+                encode(serde_json::json!({"engines": engines}))
+            }
             "media.upload_begin" => call!(objects, upload_begin),
             "media.upload_append" => {
                 if let Some(payload) = payload {

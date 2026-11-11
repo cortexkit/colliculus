@@ -1,0 +1,547 @@
+use super::*;
+use crate::{
+    catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogEntry, CatalogError},
+    config::Config,
+    peers::fake::{RecordingVault, RoutingPeerFake, VaultCall, VaultListReply},
+    service::{assemble, migrate, AssemblyInputs, Handler},
+    vault::{ListedKey, ScopedVault},
+};
+use colliculus_core::{clock::SystemClock, context::StubContext, store::Store};
+use colliculus_engines::{
+    engine::fake::ScriptedEngine,
+    rows::{compiled_rows, seed_wire_api},
+};
+use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
+use serde_json::json;
+use std::sync::Mutex;
+use tokio::sync::watch;
+
+struct Publisher {
+    calls: Mutex<Vec<Vec<Engine>>>,
+    changed: watch::Sender<usize>,
+}
+
+impl Default for Publisher {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::default(),
+            changed: watch::channel(0).0,
+        }
+    }
+}
+
+#[async_trait]
+impl EngineSetPublisher for Publisher {
+    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
+        let count = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(engines);
+            calls.len()
+        };
+        self.changed.send_replace(count);
+        PublishResult::NotSupported
+    }
+}
+
+impl Publisher {
+    async fn wait_for(&self, expected: &[Engine]) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            if self
+                .calls
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|engines| engines == expected)
+            {
+                return;
+            }
+            changed.changed().await.unwrap();
+        }
+    }
+}
+
+fn key(provider: &str) -> ListedKey {
+    ListedKey {
+        credential_id: "invented-inventory-id".into(),
+        provider: Some(provider.into()),
+        usable: true,
+        hosts: None,
+    }
+}
+
+fn priced(row: &EngineRow) -> CatalogAnswer {
+    CatalogAnswer {
+        resolved_at_ms: Some(10),
+        value: CatalogValue::Entry(CatalogEntry {
+            wire_api: Some(seed_wire_api(&row.engine.provider).unwrap().into()),
+            price_states: row
+                .rate_keys
+                .iter()
+                .map(|key| (key.clone(), "priced".into()))
+                .collect(),
+        }),
+    }
+}
+
+struct Fixture {
+    rows: Vec<EngineRow>,
+    vault: Arc<RecordingVault>,
+    source: Arc<RecordingCatalog>,
+    catalog: Arc<CatalogService>,
+    store: Arc<Mutex<Store>>,
+    publisher: Arc<Publisher>,
+    sets: Arc<EngineSets>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let rows = compiled_rows().unwrap();
+        let mut store = Store::in_memory().unwrap();
+        migrate(&mut store).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let vault = Arc::new(RecordingVault::new());
+        let source = Arc::new(RecordingCatalog::default());
+        for row in &rows {
+            source.set(&row.engine.provider, &row.engine.model, priced(row));
+        }
+        let catalog = Arc::new(CatalogService::new(store.clone(), source.clone()));
+        let publisher = Arc::new(Publisher::default());
+        let sets = Arc::new(EngineSets::new(
+            rows.clone(),
+            Arc::new(ScopedVault::new(vault.clone())),
+            catalog.clone(),
+            publisher.clone(),
+        ));
+        Self {
+            rows,
+            vault,
+            source,
+            catalog,
+            store,
+            publisher,
+            sets,
+        }
+    }
+
+    fn keys(&self, keys: Vec<ListedKey>) {
+        self.vault.script_list(vec![VaultListReply::Entries(keys)]);
+    }
+
+    fn handler(&self, declared: EngineCatalog) -> Handler {
+        let peer = RecordingRoutingPeer::new();
+        let services = assemble(AssemblyInputs {
+            store: self.store.clone(),
+            clock: Arc::new(SystemClock),
+            routing: Arc::new(RoutingPeerFake::new(peer).client()),
+            vault: Arc::new(ScopedVault::new(self.vault.clone())),
+            context: Arc::new(StubContext),
+            engines: self
+                .rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.key(),
+                        Arc::new(ScriptedEngine::new())
+                            as Arc<dyn colliculus_engines::engine::Engine>,
+                    )
+                })
+                .collect(),
+            rows: self.rows.clone(),
+            catalog: self.catalog.clone(),
+            facts: declared.facts.engines.clone(),
+            config: Config::default(),
+        })
+        .unwrap();
+        Handler::with_catalog(services, declared).with_engine_sets(self.sets.clone())
+    }
+}
+
+#[tokio::test]
+async fn seed_startup_declares_both_legacy_keyed_engines_with_no_unpriced_rates() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts, crate::describe::describe().unwrap());
+    assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+    assert_eq!(f.vault.calls(), vec![VaultCall::List]);
+    assert_eq!(f.source.calls().len(), 2);
+    let handler = f.handler(declared.clone());
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap(),
+        serde_json::to_value(declared.facts).unwrap()
+    );
+    assert_eq!(
+        handler.manifest().unwrap().role_declarations["media-provider/v1"],
+        serde_json::to_value(crate::describe::describe().unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone()
+    );
+}
+
+#[tokio::test]
+async fn no_usable_key_never_reads_catalog_or_lists_an_engine() {
+    let f = Fixture::new();
+    let mut unusable = key("openai");
+    unusable.usable = false;
+    let mut unmapped = key("google");
+    unmapped.provider = None;
+    f.keys(vec![unusable, unmapped]);
+    assert!(f.sets.initialize().await.unwrap().facts.engines.is_empty());
+    assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+    assert!(f.source.calls().is_empty());
+}
+
+#[tokio::test]
+async fn missing_and_unpriced_rate_keys_are_listed_bytewise_for_every_admitted_principal() {
+    let f = Fixture::new();
+    f.keys(vec![key("google"), key("openai")]);
+    let openai = &f.rows[0];
+    let google = &f.rows[1];
+    let mut answer = priced(openai);
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        unreachable!()
+    };
+    entry.price_states.clear();
+    f.source
+        .set(&openai.engine.provider, &openai.engine.model, answer);
+    let mut answer = priced(google);
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        unreachable!()
+    };
+    entry
+        .price_states
+        .insert(google.rate_keys[0].clone(), "unpriced".into());
+    entry.price_states.remove(&google.rate_keys[1]);
+    entry
+        .price_states
+        .insert(google.rate_keys[2].clone(), "stated_zero".into());
+    f.source
+        .set(&google.engine.provider, &google.engine.model, answer);
+    let declared = f.sets.initialize().await.unwrap();
+    assert!(declared.facts.engines.is_empty());
+    let handler = f.handler(declared);
+    let expected = json!({"engines":[
+        {"provider":"google","model":"gemini-3.8-flash","kind":"transcribe","billing_unit":"rate.input"},
+        {"provider":"google","model":"gemini-3.8-flash","kind":"transcribe","billing_unit":"rate.input_audio"},
+        {"provider":"openai","model":"gpt-transcribe","kind":"transcribe","billing_unit":"rate.input_audio.per_second"}
+    ]});
+    for principal in ["direct", "reserved:invented-module", "unverified"] {
+        assert_eq!(
+            handler
+                .dispatch(principal, "colliculus.unpriced_engines", json!({}), None)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn retirement_and_host_mismatch_exclude_engines_without_listing_priced_rates() {
+    let f = Fixture::new();
+    let mut google = key("google");
+    google.hosts = Some(vec!["outside.example".into()]);
+    f.keys(vec![key("openai"), google]);
+    let row = &f.rows[0];
+    f.source.set(
+        &row.engine.provider,
+        &row.engine.model,
+        CatalogAnswer {
+            resolved_at_ms: Some(20),
+            value: CatalogValue::Tombstone,
+        },
+    );
+    assert!(f.sets.initialize().await.unwrap().facts.engines.is_empty());
+    assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+    assert_eq!(
+        f.catalog
+            .record(&row.engine.provider, &row.engine.model)
+            .unwrap()
+            .unwrap()
+            .value,
+        CatalogValue::Tombstone
+    );
+}
+
+#[tokio::test]
+async fn a_single_host_allowed_key_and_stated_zero_are_sufficient() {
+    let f = Fixture::new();
+    let mut denied = key("openai");
+    denied.hosts = Some(vec![]);
+    let mut allowed = key("openai");
+    allowed.hosts = Some(vec!["API.OPENAI.COM".into()]);
+    f.keys(vec![denied, allowed]);
+    let row = &f.rows[0];
+    let mut answer = priced(row);
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        unreachable!()
+    };
+    entry
+        .price_states
+        .values_mut()
+        .for_each(|state| *state = "stated_zero".into());
+    f.source
+        .set(&row.engine.provider, &row.engine.model, answer);
+    assert_eq!(
+        f.sets.initialize().await.unwrap().facts.engines,
+        vec![row.engine.clone()]
+    );
+}
+
+#[tokio::test]
+async fn unreachable_catalog_uses_only_durable_records() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let row = &f.rows[0];
+    colliculus_core::catalog::apply(
+        &f.store.lock().unwrap(),
+        &row.engine.provider,
+        &row.engine.model,
+        &priced(row),
+    )
+    .unwrap();
+    f.source.push(Err(CatalogError::Unavailable));
+    f.source.push(Err(CatalogError::Unavailable));
+    assert_eq!(
+        f.sets.initialize().await.unwrap().facts.engines,
+        vec![row.engine.clone()]
+    );
+    assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_list_timeout_keeps_empty_media_role_and_refuses_both_models() {
+    let f = Fixture::new();
+    f.vault.script_list(vec![VaultListReply::Pending]);
+    let start = tokio::time::Instant::now();
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(f.sets.inventory.snapshot(), InventorySnapshot::Unknown);
+    assert!(f.source.calls().is_empty());
+    let mut expected = crate::describe::describe().unwrap();
+    expected.engines.clear();
+    assert_eq!(declared.facts, expected);
+    cortexkit_role_media::describe::check_describe(&declared.facts).unwrap();
+    let handler = f.handler(declared);
+    let manifest = serde_json::to_value(handler.manifest().unwrap()).unwrap();
+    subc_protocol::manifest::validate_hello_role_declarations(&json!({"manifest":manifest}))
+        .unwrap();
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("media-provider/v1")));
+    let expected = serde_json::to_value(expected).unwrap();
+    assert_eq!(manifest["role_declarations"]["media-provider/v1"], expected);
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap(),
+        expected
+    );
+    for model in ["gpt-transcribe", "gemini-3.8-flash"] {
+        let error = handler.dispatch("direct", "media.submit", json!({
+            "client_job_id":"invented-client-job", "kind":"transcribe", "model":model,
+            "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,
+                "sha256":"a".repeat(64),"object_id":"invented-object"}}
+        }), None).await.unwrap_err();
+        let error = serde_json::to_value(error).unwrap();
+        assert_eq!(error["code"], "unsupported");
+        assert_eq!(error["detail"]["field"], "model");
+    }
+    assert_eq!(f.vault.calls(), vec![VaultCall::List]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_catalog_reads_are_bounded_and_fall_back_to_stored_records() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let row = &f.rows[0];
+    colliculus_core::catalog::apply(
+        &f.store.lock().unwrap(),
+        &row.engine.provider,
+        &row.engine.model,
+        &priced(row),
+    )
+    .unwrap();
+    let _first = f.source.push_blocked(Err(CatalogError::Unavailable));
+    let _second = f.source.push_blocked(Err(CatalogError::Unavailable));
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        f.sets.initialize().await.unwrap().facts.engines,
+        vec![row.engine.clone()]
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(f.source.calls().len(), 2);
+}
+
+async fn settle() {
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn published(publisher: &Publisher, engines: &[Engine]) {
+    tokio::time::timeout(Duration::from_secs(1), publisher.wait_for(engines))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_and_external_cache_changes_publish_live_sets_but_describe_waits_for_restart() {
+    let f = Fixture::new();
+    f.keys(vec![]);
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let (notice, watch) = RecordingVault::watch_channel();
+    f.vault.script_watch(vec![watch]);
+    f.keys(vec![]);
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+    let calls = f.source.calls().len();
+    assert_eq!(calls, 2);
+    f.keys(vec![key("openai")]);
+    notice.send(()).unwrap();
+    published(&f.publisher, &[f.rows[0].engine.clone()]).await;
+    f.source.wait_for_calls(calls + 2).await;
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap()["engines"],
+        json!([])
+    );
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let restarted = Arc::new(EngineSets::new(
+        f.rows.clone(),
+        Arc::new(ScopedVault::new(f.vault.clone())),
+        f.catalog.clone(),
+        f.publisher.clone(),
+    ));
+    f.keys(vec![key("openai")]);
+    let declared = restarted.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines, vec![f.rows[0].engine.clone()]);
+    let expected = serde_json::to_value(declared.facts.clone()).unwrap();
+    let handler = f.handler(declared);
+    f.keys(vec![key("openai")]);
+    let (notice, watch) = RecordingVault::watch_channel();
+    f.vault.script_watch(vec![watch]);
+    let running = tokio::spawn({
+        let sets = restarted.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+    let row = &f.rows[0];
+    f.source.set(
+        &row.engine.provider,
+        &row.engine.model,
+        CatalogAnswer {
+            resolved_at_ms: Some(20),
+            value: CatalogValue::Tombstone,
+        },
+    );
+    f.catalog.refresh(row).await.unwrap();
+    published(&f.publisher, &[]).await;
+    assert!(restarted.snapshot().unwrap().runnable.is_empty());
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_json::to_value(handler.manifest().unwrap()).unwrap()["role_declarations"]
+            ["media-provider/v1"],
+        expected
+    );
+    drop(notice);
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hourly_refresh_publishes_authoritative_price_changes() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    f.sets.initialize().await.unwrap();
+    let (_notice, watch) = RecordingVault::watch_channel();
+    f.vault.script_watch(vec![watch]);
+    f.keys(vec![key("openai")]);
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+    let calls = f.source.calls().len();
+    assert_eq!(calls, 3);
+    let row = &f.rows[0];
+    let mut answer = priced(row);
+    answer.resolved_at_ms = Some(30);
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        unreachable!()
+    };
+    entry.price_states.clear();
+    f.source
+        .set(&row.engine.provider, &row.engine.model, answer);
+    tokio::time::advance(Duration::from_secs(3_599)).await;
+    settle().await;
+    assert_eq!(f.source.calls().len(), calls);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    f.source.wait_for_calls(calls + 2).await;
+    published(&f.publisher, &[]).await;
+    assert_eq!(f.sets.snapshot().unwrap().unpriced.len(), 1);
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inventory_retry_without_another_notice_reaches_catalog_and_publisher() {
+    let f = Fixture::new();
+    f.keys(vec![]);
+    f.sets.initialize().await.unwrap();
+    let (notice, watch) = RecordingVault::watch_channel();
+    f.vault.script_watch(vec![watch]);
+    f.keys(vec![]);
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+    f.vault.script_list(vec![
+        VaultListReply::Pending,
+        VaultListReply::Entries(vec![key("openai")]),
+    ]);
+    notice.send(()).unwrap();
+    settle().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert!(f.sets.snapshot().unwrap().runnable.is_empty());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    published(&f.publisher, &[f.rows[0].engine.clone()]).await;
+    f.source.wait_for_calls(4).await;
+    assert_eq!(f.source.calls().len(), 4);
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn unsupported_publisher_reports_no_wire_support() {
+    assert_eq!(
+        UnsupportedPublisher
+            .publish(crate::describe::engines())
+            .await,
+        PublishResult::NotSupported
+    );
+}
