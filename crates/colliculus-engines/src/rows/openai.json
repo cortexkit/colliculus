@@ -13,5 +13,18 @@
     "max_duration_ms": 1500000,
     "bias_limit": {"unit": "phrase", "max": 50},
     "rate_keys": ["rate.input_audio.per_second"]
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-image-2.6-flare",
+    "kind": "image",
+    "family": "openai",
+    "path": "images/generations",
+    "local": false,
+    "formats": ["image/png", "image/jpeg", "image/webp"],
+    "sizes": ["1024x1024", "1536x1024", "1024x1536", "auto"],
+    "qualities": ["auto", "low", "medium", "high"],
+    "latency_class": "interactive",
+    "rate_keys": ["rate.input", "rate.input_image", "rate.output_image", "rate.cache_read"]
   }
 ]
