@@ -94,28 +94,35 @@ fn has_signature(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
-async fn read_object(consumer: &SubcConsumer, value: &MediaValue) -> Vec<u8> {
-    let object_id = value
-        .object_id
-        .as_deref()
-        .expect("generated media is returned by object reference");
-    let mut bytes = Vec::new();
-    while (bytes.len() as u64) < value.bytes {
-        let length = (value.bytes - bytes.len() as u64).min(CHUNK_MAX);
-        let answer: ReadAnswer = call(
-            consumer,
-            "colliculus",
-            "media.read",
-            json!({"object_id": object_id, "offset": bytes.len(), "length": length}),
-        )
-        .await;
-        let chunk = STANDARD.decode(answer.data).unwrap();
-        assert!(
-            !chunk.is_empty(),
-            "media.read returned no bytes before the end"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+/// The media's bytes, whether the result carries them inline (allowed up to
+/// the contract's chunk size) or names a stored object to read in chunks.
+async fn media_bytes(consumer: &SubcConsumer, value: &MediaValue) -> Vec<u8> {
+    let bytes = if let Some(data) = &value.data {
+        STANDARD.decode(data).unwrap()
+    } else {
+        let object_id = value
+            .object_id
+            .as_deref()
+            .expect("a media value carries data or an object id");
+        let mut bytes = Vec::new();
+        while (bytes.len() as u64) < value.bytes {
+            let length = (value.bytes - bytes.len() as u64).min(CHUNK_MAX);
+            let answer: ReadAnswer = call(
+                consumer,
+                "colliculus",
+                "media.read",
+                json!({"object_id": object_id, "offset": bytes.len(), "length": length}),
+            )
+            .await;
+            let chunk = STANDARD.decode(answer.data).unwrap();
+            assert!(
+                !chunk.is_empty(),
+                "media.read returned no bytes before the end"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
+    };
     assert_eq!(bytes.len() as u64, value.bytes);
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), value.sha256);
     bytes
@@ -300,14 +307,23 @@ async fn live_generation() {
             value.mime, format,
             "stored type must be the requested format"
         );
-        let bytes = read_object(&consumer, value).await;
+        let bytes = media_bytes(&consumer, value).await;
         assert!(
             has_signature(&value.mime, &bytes),
             "{} bytes do not start with the {} signature",
             bytes.len(),
             value.mime
         );
-        println!("object {} bytes {}", value.mime, bytes.len());
+        println!(
+            "media {} bytes {} {}",
+            value.mime,
+            bytes.len(),
+            if value.data.is_some() {
+                "inline"
+            } else {
+                "object"
+            }
+        );
     }
 
     let record = record_for(&store, &submitted.job_id);
