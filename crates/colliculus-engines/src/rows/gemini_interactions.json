@@ -1,1 +1,15 @@
-[]
+[
+  {
+    "provider": "google",
+    "model": "gemini-omni-1.2-flash",
+    "kind": "video",
+    "family": "gemini_interactions",
+    "path": "interactions",
+    "local": false,
+    "formats": ["video/mp4"],
+    "resolutions": ["360p", "720p", "1080p", "4k"],
+    "latency_class": "batch",
+    "max_duration_ms": 15000,
+    "rate_keys": ["rate.input", "rate.output", "rate.output_video"]
+  }
+]
