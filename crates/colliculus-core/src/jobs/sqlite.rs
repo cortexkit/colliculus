@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
 };
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -99,7 +99,7 @@ struct Task {
 struct Inner {
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
-    engines: Vec<Engine>,
+    engines: Arc<RwLock<Vec<Engine>>>,
     options: LaneOptions,
     objects: Arc<dyn ObjectService>,
     routing: Arc<dyn RoutingService>,
@@ -135,6 +135,28 @@ impl Jobs {
         store: Arc<Mutex<Store>>,
         clock: Arc<dyn Clock>,
         engines: Vec<Engine>,
+        options: LaneOptions,
+        objects: Arc<dyn ObjectService>,
+        routing: Arc<dyn RoutingService>,
+        runner: Option<Arc<dyn JobRunner>>,
+    ) -> Self {
+        Self::with_shared_engines(
+            store,
+            clock,
+            Arc::new(RwLock::new(engines)),
+            options,
+            objects,
+            routing,
+            runner,
+        )
+    }
+
+    /// New submissions use the current declared facts; accepted jobs retain
+    /// their persisted engine even when a later declaration removes it.
+    pub fn with_shared_engines(
+        store: Arc<Mutex<Store>>,
+        clock: Arc<dyn Clock>,
+        engines: Arc<RwLock<Vec<Engine>>>,
         options: LaneOptions,
         objects: Arc<dyn ObjectService>,
         routing: Arc<dyn RoutingService>,
@@ -563,7 +585,8 @@ impl Jobs {
             }
             return Ok(SubmitAnswer::new(row.run.job_id));
         }
-        let engine = validate::matching(&request, &self.0.engines)?;
+        let engines = self.0.engines.read().map_err(|_| storage())?.clone();
+        let engine = validate::matching(&request, &engines)?;
         if pinned.is_some_and(|pin| {
             pin.provider != engine.provider || pin.model != engine.model || engine.local
         }) {

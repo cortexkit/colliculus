@@ -3,9 +3,10 @@ use crate::{
     catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogEntry, CatalogError},
     config::Config,
     peers::fake::{RecordingVault, RoutingPeerFake, VaultCall, VaultListReply},
-    service::{assemble, migrate, AssemblyInputs, Handler},
+    service::{migrate, AssemblyInputs, Handler},
     vault::{ListedKey, ScopedVault},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{clock::SystemClock, context::StubContext, store::Store};
 use colliculus_engines::{engine::fake::ScriptedEngine, rows::compiled_rows};
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
@@ -82,6 +83,7 @@ fn present_batch1_rows() -> Vec<(EngineRow, CatalogEngine)> {
 struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
     changed: watch::Sender<usize>,
+    result: Mutex<PublishResult>,
 }
 
 impl Default for Publisher {
@@ -89,6 +91,7 @@ impl Default for Publisher {
         Self {
             calls: Mutex::default(),
             changed: watch::channel(0).0,
+            result: Mutex::new(PublishResult::Accepted),
         }
     }
 }
@@ -102,7 +105,7 @@ impl EngineSetPublisher for Publisher {
             calls.len()
         };
         self.changed.send_replace(count);
-        PublishResult::NotSupported
+        *self.result.lock().unwrap()
     }
 }
 
@@ -226,29 +229,32 @@ impl Fixture {
 
     fn handler(&self, declared: EngineCatalog) -> Handler {
         let peer = RecordingRoutingPeer::new();
-        let services = assemble(AssemblyInputs {
-            store: self.store.clone(),
-            clock: Arc::new(SystemClock),
-            routing: Arc::new(RoutingPeerFake::new(peer).client()),
-            vault: Arc::new(ScopedVault::new(self.vault.clone())),
-            inventory: self.sets.inventory.clone(),
-            context: Arc::new(StubContext),
-            engines: self
-                .rows
-                .iter()
-                .map(|row| {
-                    (
-                        row.key(),
-                        Arc::new(ScriptedEngine::new())
-                            as Arc<dyn colliculus_engines::engine::Engine>,
-                    )
-                })
-                .collect(),
-            rows: self.rows.clone(),
-            catalog: self.catalog.clone(),
-            facts: declared.facts.engines.clone(),
-            config: Config::default(),
-        })
+        let services = crate::service::assembly::assemble_with_declared(
+            AssemblyInputs {
+                store: self.store.clone(),
+                clock: Arc::new(SystemClock),
+                routing: Arc::new(RoutingPeerFake::new(peer).client()),
+                vault: Arc::new(ScopedVault::new(self.vault.clone())),
+                inventory: self.sets.inventory.clone(),
+                context: Arc::new(StubContext),
+                engines: self
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.key(),
+                            Arc::new(ScriptedEngine::new())
+                                as Arc<dyn colliculus_engines::engine::Engine>,
+                        )
+                    })
+                    .collect(),
+                rows: self.rows.clone(),
+                catalog: self.catalog.clone(),
+                facts: declared.facts.engines.clone(),
+                config: Config::default(),
+            },
+            self.sets.declared(),
+        )
         .unwrap();
         Handler::with_catalog(services, declared).with_engine_sets(self.sets.clone())
     }
@@ -491,7 +497,7 @@ async fn published(publisher: &Publisher, engines: &[Engine]) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn watch_and_external_cache_changes_publish_live_sets_but_describe_waits_for_restart() {
+async fn inventory_watch_updates_declaration_describe_and_submit_together() {
     let f = Fixture::new();
     f.keys(vec![]);
     let declared = f.sets.initialize().await.unwrap();
@@ -515,57 +521,130 @@ async fn watch_and_external_cache_changes_publish_live_sets_but_describe_waits_f
             .dispatch("direct", "role.describe", json!({}), None)
             .await
             .unwrap()["engines"],
+        serde_json::to_value(vec![f.rows[0].engine.clone()]).unwrap()
+    );
+    let accepted = handler
+        .dispatch(
+            "direct",
+            "media.submit",
+            submission("invented-live-job", &f.rows[0]),
+            None,
+        )
+        .await
+        .unwrap();
+    f.keys(vec![]);
+    notice.send(()).unwrap();
+    published(&f.publisher, &[]).await;
+    assert!(f.sets.snapshot().unwrap().runnable.is_empty());
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap()["engines"],
         json!([])
     );
+    let error = handler
+        .dispatch(
+            "direct",
+            "media.submit",
+            submission("invented-removed-job", &f.rows[0]),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unsupported");
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["detail"]["field"],
+        "model"
+    );
+    assert_eq!(
+        handler
+            .dispatch(
+                "direct",
+                "media.submit",
+                submission("invented-live-job", &f.rows[0]),
+                None
+            )
+            .await
+            .unwrap(),
+        accepted
+    );
+    assert_eq!(
+        serde_json::to_value(handler.manifest().unwrap()).unwrap()["role_declarations"]
+            ["media-provider/v1"]["engines"],
+        json!([])
+    );
+    drop(notice);
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
-
-    let restarted = Arc::new(EngineSets::new(
-        f.rows.clone(),
-        Arc::new(ScopedVault::new(f.vault.clone())),
-        f.catalog.clone(),
-        f.publisher.clone(),
-    ));
-    f.keys(vec![key("openai")]);
-    let declared = restarted.initialize().await.unwrap();
-    assert_eq!(declared.facts.engines, vec![f.rows[0].engine.clone()]);
-    let expected = serde_json::to_value(declared.facts.clone()).unwrap();
-    let handler = f.handler(declared);
-    f.keys(vec![key("openai")]);
-    let (notice, watch) = RecordingVault::watch_channel();
-    f.vault.script_watch(vec![watch]);
-    let running = tokio::spawn({
-        let sets = restarted.clone();
-        async move { sets.run().await }
-    });
-    settle().await;
-    let row = &f.rows[0];
-    f.source.set(
-        &row.engine.provider,
-        &row.engine.model,
-        CatalogAnswer {
-            resolved_at_ms: Some(20),
-            value: CatalogValue::Tombstone,
-        },
+    assert_eq!(
+        handler.shutdown().await.unwrap_err().code,
+        "not_implemented"
     );
-    f.catalog.refresh(row).await.unwrap();
-    published(&f.publisher, &[]).await;
-    assert!(restarted.snapshot().unwrap().runnable.is_empty());
+}
+
+fn submission(id: &str, row: &EngineRow) -> serde_json::Value {
+    use cortexkit_role_media_conformance::fixtures::{sha256, AudioFixture};
+    let wav = AudioFixture::Silence.wav();
+    json!({"client_job_id":id, "kind":"transcribe", "model":row.engine.model,
+        "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav",
+        "bytes":wav.len(), "sha256":sha256(&wav), "data":STANDARD.encode(wav)}}})
+}
+
+#[tokio::test]
+async fn not_supported_freezes_hello_facts_and_stops_publication_until_restart() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared.clone());
+    *f.publisher.result.lock().unwrap() = PublishResult::NotSupported;
+    f.keys(vec![]);
+    f.sets.inventory.refresh(f.sets.vault.as_ref()).await;
+    f.sets.recompute().await.unwrap();
+    f.sets.recompute().await.unwrap();
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 1);
     assert_eq!(
         handler
             .dispatch("direct", "role.describe", json!({}), None)
             .await
             .unwrap(),
-        expected
+        serde_json::to_value(declared.facts).unwrap()
     );
+}
+
+#[tokio::test]
+async fn rejected_or_failed_update_keeps_facts_and_retries_next_recompute() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared.clone());
+    assert!(f.publisher.calls.lock().unwrap().is_empty());
+    f.sets.recompute().await.unwrap();
+    assert!(f.publisher.calls.lock().unwrap().is_empty());
+    *f.publisher.result.lock().unwrap() = PublishResult::Retry;
+    f.keys(vec![]);
+    f.sets.inventory.refresh(f.sets.vault.as_ref()).await;
+    f.sets.recompute().await.unwrap();
     assert_eq!(
-        serde_json::to_value(handler.manifest().unwrap()).unwrap()["role_declarations"]
-            ["media-provider/v1"],
-        expected
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap(),
+        serde_json::to_value(declared.facts).unwrap()
     );
-    drop(notice);
-    running.abort();
-    assert!(running.await.unwrap_err().is_cancelled());
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 1);
+    *f.publisher.result.lock().unwrap() = PublishResult::Accepted;
+    f.sets.recompute().await.unwrap();
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap()["engines"],
+        json!([])
+    );
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 2);
+    f.sets.recompute().await.unwrap();
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

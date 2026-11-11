@@ -1,4 +1,4 @@
-//! Current eligibility is separate from the facts frozen into HELLO.
+//! Live eligibility replaces declared facts only after the daemon accepts it.
 
 use super::internal_error;
 use crate::{
@@ -13,17 +13,50 @@ use cortexkit_role_media::{
     errors::Refusal,
 };
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock, RwLock},
+    time::Duration,
+};
+use subc_client_rs::{CatalogUpdateError, ModuleHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishResult {
+    Accepted,
     NotSupported,
+    Retry,
 }
 
-/// The SDK currently cannot replace declarations without restarting the module.
+/// Publication must acknowledge the complete replacement before facts switch.
 #[async_trait]
 pub trait EngineSetPublisher: Send + Sync {
     async fn publish(&self, engines: Vec<Engine>) -> PublishResult;
+    fn set_handle(&self, _handle: ModuleHandle) {}
+}
+
+#[derive(Default)]
+pub struct LivePublisher(OnceLock<ModuleHandle>);
+
+#[async_trait]
+impl EngineSetPublisher for LivePublisher {
+    fn set_handle(&self, handle: ModuleHandle) {
+        let _ = self.0.set(handle);
+    }
+
+    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
+        let Some(handle) = self.0.get() else {
+            return PublishResult::Retry;
+        };
+        let Ok(declarations) =
+            super::manifest::role_declarations(&EngineCatalog::from_engines(engines))
+        else {
+            return PublishResult::Retry;
+        };
+        match handle.update_role_declarations(declarations).await {
+            Ok(()) => PublishResult::Accepted,
+            Err(CatalogUpdateError::NotSupported) => PublishResult::NotSupported,
+            Err(_) => PublishResult::Retry,
+        }
+    }
 }
 
 pub struct UnsupportedPublisher;
@@ -59,6 +92,8 @@ pub struct EngineSets {
     rows: Vec<EngineRow>,
     vault: Arc<dyn VaultService>,
     publisher: Arc<dyn EngineSetPublisher>,
+    declared: Arc<RwLock<Vec<Engine>>>,
+    unsupported: tokio::sync::Mutex<bool>,
 }
 
 impl EngineSets {
@@ -74,6 +109,8 @@ impl EngineSets {
             catalog,
             publisher,
             inventory: VaultInventory::default(),
+            declared: Arc::default(),
+            unsupported: tokio::sync::Mutex::new(false),
         }
     }
 
@@ -87,9 +124,20 @@ impl EngineSets {
             .filter(|row| inventory.has_usable_key(&row.engine.provider))
             .map(|row| self.catalog.trigger(row).wait());
         futures_util::future::join_all(reads).await;
-        Ok(EngineCatalog::from_engines(
-            self.recompute().await?.runnable,
-        ))
+        let engines = self.snapshot()?.runnable;
+        *self
+            .declared
+            .write()
+            .map_err(|_| internal_error("declared facts unavailable"))? = engines.clone();
+        Ok(EngineCatalog::from_engines(engines))
+    }
+
+    pub fn declared(&self) -> Arc<RwLock<Vec<Engine>>> {
+        self.declared.clone()
+    }
+
+    pub fn set_module_handle(&self, handle: ModuleHandle) {
+        self.publisher.set_handle(handle);
     }
 
     pub fn snapshot(&self) -> Result<EngineSetSnapshot, Refusal> {
@@ -174,8 +222,29 @@ impl EngineSets {
     }
 
     async fn recompute(&self) -> Result<EngineSetSnapshot, Refusal> {
+        // Serialize publications so a slower acknowledgement cannot replace a
+        // newer set. The facts lock itself is never held across the RPC.
+        let mut unsupported = self.unsupported.lock().await;
         let snapshot = self.snapshot()?;
-        let _ = self.publisher.publish(snapshot.runnable.clone()).await;
+        if !*unsupported
+            && *self
+                .declared
+                .read()
+                .map_err(|_| internal_error("declared facts unavailable"))?
+                != snapshot.runnable
+        {
+            match self.publisher.publish(snapshot.runnable.clone()).await {
+                PublishResult::Accepted => {
+                    *self
+                        .declared
+                        .write()
+                        .map_err(|_| internal_error("declared facts unavailable"))? =
+                        snapshot.runnable.clone();
+                }
+                PublishResult::NotSupported => *unsupported = true,
+                PublishResult::Retry => {}
+            }
+        }
         Ok(snapshot)
     }
 

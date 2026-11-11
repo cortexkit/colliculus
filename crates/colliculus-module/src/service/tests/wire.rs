@@ -11,6 +11,105 @@ use tokio::{
 
 const CHILD: &str = "service::tests::wire::supervised_child";
 
+async fn live_publisher(
+    advertised: bool,
+) -> (
+    super::super::LivePublisher,
+    TcpStream,
+    tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+) {
+    use subc_client_rs::ServeOptions;
+    let daemon = Daemon::new().await;
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    let manifest = handler.manifest().unwrap();
+    let connecting = tokio::spawn({
+        let path = daemon.path.clone();
+        async move {
+            ServeOptions::default()
+                .serve_with_handle(&path, manifest, handler)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    });
+    let (mut stream, _) = daemon.accept().await;
+    let hello = read_frame(&mut stream).await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let ops = if advertised {
+        vec!["catalog.update_role_declarations"]
+    } else {
+        vec![]
+    };
+    write_frame(&mut stream, FrameType::HelloAck, 0, hello.header.corr, json!({
+        "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":ops, "subc_capabilities":[],
+    })).await;
+    let (handle, serving) = connecting.await.unwrap();
+    let publisher = super::super::LivePublisher::default();
+    publisher.set_handle(handle);
+    (publisher, stream, tokio::spawn(serving))
+}
+
+#[tokio::test]
+async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
+    use super::super::{EngineSetPublisher, PublishResult};
+    let (publisher, mut stream, serving) = live_publisher(true).await;
+    let engines = vec![crate::describe::engines()[0].clone()];
+    let expected = json!({"op":"catalog.update_role_declarations", "role_declarations":{
+        "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
+    }});
+    let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
+        let update = read_frame(&mut stream).await;
+        assert_eq!(update.header.ty, FrameType::Request);
+        assert_eq!(update.header.channel, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&update.body).unwrap(),
+            expected
+        );
+        write_frame(
+            &mut stream,
+            FrameType::Error,
+            0,
+            update.header.corr,
+            json!({"code":"invalid_role_declarations", "message":"invented rejection"}),
+        )
+        .await;
+    });
+    assert_eq!(result, PublishResult::Retry);
+    let (result, ()) = tokio::join!(publisher.publish(engines), async {
+        let update = read_frame(&mut stream).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&update.body).unwrap(),
+            expected
+        );
+        write_frame(
+            &mut stream,
+            FrameType::Response,
+            0,
+            update.header.corr,
+            json!({"op":"catalog.update_role_declarations"}),
+        )
+        .await;
+    });
+    assert_eq!(result, PublishResult::Accepted);
+    drop(stream);
+    serving.await.unwrap().unwrap();
+    assert_eq!(publisher.publish(vec![]).await, PublishResult::Retry);
+}
+
+#[tokio::test]
+async fn live_sdk_publisher_sends_nothing_without_hello_ack_operation() {
+    use super::super::{EngineSetPublisher, PublishResult};
+    let (publisher, mut stream, serving) = live_publisher(false).await;
+    assert_eq!(publisher.publish(vec![]).await, PublishResult::NotSupported);
+    // A control response is a wire barrier: an accidentally sent update would
+    // be read here instead of the response, even with no data-plane callers.
+    let report = health(&mut stream).await;
+    assert!(report["status"].is_string());
+    drop(stream);
+    serving.await.unwrap().unwrap();
+}
+
 /// Answers the transport's catalog read with the given routing providers.
 async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
     let read = read_frame(socket).await;

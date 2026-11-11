@@ -30,7 +30,7 @@ use cortexkit_role_routing::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 /// Only the peer boundaries differ between supervised startup and the harness.
@@ -49,6 +49,14 @@ pub struct AssemblyInputs {
 }
 
 pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
+    let declared = Arc::new(RwLock::new(inputs.facts.clone()));
+    assemble_with_declared(inputs, declared)
+}
+
+pub(super) fn assemble_with_declared(
+    inputs: AssemblyInputs,
+    declared: Arc<RwLock<Vec<Engine>>>,
+) -> Result<Services, Refusal> {
     let AssemblyInputs {
         store,
         clock,
@@ -59,7 +67,7 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
         engines,
         rows,
         catalog,
-        facts,
+        facts: _,
         config,
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
@@ -85,10 +93,10 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
         config.clone(),
     ));
     let jobs = Arc::new(ManagedJobs {
-        jobs: Jobs::new(
+        jobs: Jobs::with_shared_engines(
             store,
             clock.clone(),
-            facts,
+            declared,
             LaneOptions {
                 transcribe_concurrency: config.transcribe_concurrency,
                 queue_depth: config.queue_depth,

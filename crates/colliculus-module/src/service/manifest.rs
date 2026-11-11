@@ -36,9 +36,6 @@ pub fn manifest() -> Result<ModuleManifest, Refusal> {
 pub(super) fn manifest_for(
     catalog: &crate::describe::EngineCatalog,
 ) -> Result<ModuleManifest, Refusal> {
-    let describe = &catalog.facts;
-    let declaration =
-        serde_json::to_value(describe).map_err(|_| internal_error("describe encoding"))?;
     let operations = MUTATIONS
         .iter()
         .chain(OPERATOR_MUTATIONS.iter())
@@ -73,22 +70,29 @@ pub(super) fn manifest_for(
                 requires: vec![],
                 must_never_reach: vec![],
             }))
-            .role_declarations(
-                [(
-                    "media-provider/v1".into(),
-                    declaration
-                        .as_object()
-                        .cloned()
-                        .ok_or_else(|| internal_error("describe shape"))?,
-                )]
-                .into(),
-            )
+            .role_declarations(role_declarations(catalog)?)
             .operation_payload(
                 [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
             )
             .provenance(Some(provenance()))
             .build(),
     )
+}
+
+pub(super) fn role_declarations(
+    catalog: &crate::describe::EngineCatalog,
+) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
+{
+    let declaration =
+        serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
+    Ok([(
+        "media-provider/v1".into(),
+        declaration
+            .as_object()
+            .cloned()
+            .ok_or_else(|| internal_error("describe shape"))?,
+    )]
+    .into())
 }
 
 /// The commit this binary was built from, as the placement script and the
