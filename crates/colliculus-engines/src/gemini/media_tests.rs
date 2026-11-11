@@ -155,7 +155,7 @@ async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
         } else {
             json!({"contents":[{"role":"user","parts":[{"text":"A small blue square"}]}],
                 "generationConfig":{"responseModalities":["TEXT","IMAGE"],
-                    "imageConfig":{"aspectRatio":"16:9","imageSize":"2K","mimeType":"IMAGE_JPEG"},
+                    "imageConfig":{"aspectRatio":"16:9","imageSize":"2K"},
                     "thinkingConfig":{"thinkingLevel":"minimal"}}})
         };
         assert_eq!(body, expected);
@@ -185,7 +185,7 @@ fn compiled_media_rows_match_catalog_fixture_and_documented_limits() {
     assert!(voices.contains(&"Kore".into()));
     let image = row(IMAGE);
     assert_eq!(image.engine.kind.as_str(), "image");
-    assert_eq!(image.engine.formats, ["image/png", "image/jpeg"]);
+    assert_eq!(image.engine.formats, ["image/jpeg"]);
     assert_eq!(image.engine.qualities.unwrap(), ["512", "1K", "2K", "4K"]);
     assert_eq!(
         image.engine.sizes.unwrap(),
@@ -260,14 +260,18 @@ async fn image_text_and_image_tokens_are_separate_billed_measurements() {
 }
 
 #[tokio::test]
-async fn declared_image_formats_store_the_decoded_bytes_with_their_reply_mime() {
-    for (format, data, sha) in [
+async fn image_replies_store_the_decoded_bytes_with_their_reply_mime() {
+    // Google picks the format; a PNG reply to a request with no format is
+    // still stored truthfully as PNG.
+    for (requested, format, data, sha) in [
         (
+            None,
             "image/png",
             PNG,
             "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
         ),
         (
+            Some("image/jpeg"),
             "image/jpeg",
             JPEG,
             "82db60e5cacc033194702e65c89b4275c29714d51676c933c8708d661730361d",
@@ -284,7 +288,7 @@ async fn declared_image_formats_store_the_decoded_bytes_with_their_reply_mime() 
             .await;
         let report = row(IMAGE)
             .adapter(Duration::from_secs(5))
-            .run(request(&server.uri(), IMAGE, Some(format)))
+            .run(request(&server.uri(), IMAGE, requested))
             .await
             .unwrap();
         let value = media(&report, IMAGE);
@@ -301,7 +305,7 @@ async fn declared_image_formats_store_the_decoded_bytes_with_their_reply_mime() 
 }
 
 #[tokio::test]
-async fn image_without_format_uses_the_png_example_and_keeps_reply_mime() {
+async fn image_without_format_sends_no_format_and_keeps_reply_mime() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(response(IMAGE, Value::Null)))
@@ -315,7 +319,6 @@ async fn image_without_format_uses_the_png_example_and_keeps_reply_mime() {
         .unwrap();
     let value = media(&report, IMAGE);
     assert_eq!(value.mime, "image/png");
-    assert!(row(IMAGE).engine.formats.contains(&value.mime));
     let requests = server.received_requests().await.unwrap();
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(
@@ -500,4 +503,22 @@ async fn reply_urls_and_redirects_never_reach_a_second_host() {
         assert!(elsewhere.received_requests().await.unwrap().is_empty());
         elsewhere.verify().await;
     }
+}
+
+#[tokio::test]
+async fn image_request_for_an_undeclared_format_sends_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(IMAGE, Value::Null)))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let result = row(IMAGE)
+        .adapter(Duration::from_secs(5))
+        .run(request(&server.uri(), IMAGE, Some("image/png")))
+        .await;
+    assert!(
+        result.is_err(),
+        "a PNG request must be refused before sending"
+    );
 }

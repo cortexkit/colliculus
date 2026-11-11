@@ -24,10 +24,13 @@ impl Gemini {
                 if let Some(size) = &input.quality {
                     image_config["imageSize"] = json!(size);
                 }
-                match input.format.as_deref().unwrap_or("image/png") {
-                    "image/png" => {}
-                    "image/jpeg" => image_config["mimeType"] = json!("IMAGE_JPEG"),
-                    _ => return Err(common::invalid_input()),
+                // The Gemini API has no output-format option (Google's ImageConfig
+                // reference marks outputMimeType and imageOutputOptions as
+                // unsupported there), and live replies are JPEG. So this engine's
+                // definition in rows/gemini.json declares only image/jpeg, and
+                // no format is sent in the request.
+                if !matches!(input.format.as_deref(), None | Some("image/jpeg")) {
+                    return Err(common::invalid_input());
                 }
                 (
                     &input.prompt,
