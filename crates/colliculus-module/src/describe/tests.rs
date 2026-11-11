@@ -5,6 +5,16 @@ use cortexkit_role_media::{
     describe::{Kind, LatencyClass},
 };
 
+fn transcription_engines(facts: &cortexkit_role_media::describe::Describe) -> [&Engine; 2] {
+    [("openai", "gpt-transcribe"), ("google", "gemini-3.8-flash")].map(|(provider, model)| {
+        facts
+            .engines
+            .iter()
+            .find(|engine| engine.provider == provider && engine.model == model)
+            .expect("seed transcription engine must be declared")
+    })
+}
+
 #[test]
 fn default_catalog_keeps_production_groups_and_engines() {
     let catalog = EngineCatalog::default();
@@ -14,10 +24,8 @@ fn default_catalog_keeps_production_groups_and_engines() {
         [Group::Jobs, Group::UsageFeed, Group::BiasPacks]
     );
     assert_eq!(
-        catalog
-            .facts
-            .engines
-            .iter()
+        transcription_engines(&catalog.facts)
+            .into_iter()
             .map(|engine| (engine.provider.as_str(), engine.model.as_str()))
             .collect::<Vec<_>>(),
         [("openai", "gpt-transcribe"), ("google", "gemini-3.8-flash")]
@@ -34,9 +42,7 @@ fn production_facts_pass_the_contract_checker() {
         vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks]
     );
     assert_eq!(describe.jobs_survive_restart, Some(true));
-    assert_eq!(describe.engines.len(), 2);
-    let first = &describe.engines[0];
-    let second = &describe.engines[1];
+    let [first, second] = transcription_engines(&describe);
     assert_eq!(
         (&*first.provider, &*first.model),
         ("openai", "gpt-transcribe")
@@ -59,7 +65,7 @@ fn production_facts_pass_the_contract_checker() {
         second.bias_limit,
         Some(BiasLimit::new(BiasUnit::Phrase, 100))
     );
-    for engine in &describe.engines {
+    for engine in [first, second] {
         assert!(!engine.local);
         assert_eq!(engine.kind, Kind::Transcribe);
         assert_eq!(engine.latency_class, LatencyClass::Interactive);

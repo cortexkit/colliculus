@@ -62,11 +62,15 @@ fn wire_answer(row: &EngineRow, timestamp: i64, state: Value) -> Value {
 #[tokio::test]
 async fn protocol_client_reads_seed_wire_api_and_every_named_rate_key() {
     let fixture: Value = serde_json::from_str(SEED).unwrap();
-    for (row, seed) in compiled_rows()
-        .unwrap()
-        .iter()
-        .zip(fixture["engines"].as_array().unwrap())
-    {
+    let rows = compiled_rows().unwrap();
+    for seed in fixture["engines"].as_array().unwrap() {
+        let row = rows
+            .iter()
+            .find(|row| {
+                Some(row.engine.provider.as_str()) == seed["provider"].as_str()
+                    && Some(row.engine.model.as_str()) == seed["model"].as_str()
+            })
+            .expect("seed transcription row must be compiled");
         let transport = Arc::new(WireTransport::default());
         let mut body = wire_answer(row, 123, priced());
         let identity = format!("{}/{}", row.engine.provider, row.engine.model);

@@ -7,15 +7,77 @@ use crate::{
     vault::{ListedKey, ScopedVault},
 };
 use colliculus_core::{clock::SystemClock, context::StubContext, store::Store};
-use colliculus_engines::{
-    engine::fake::ScriptedEngine,
-    rows::{compiled_rows, seed_wire_api},
-};
+use colliculus_engines::{engine::fake::ScriptedEngine, rows::compiled_rows};
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Mutex;
 use subc_client_rs::ModuleHandler;
 use tokio::sync::watch;
+
+const SEED: &str = include_str!("../../../../colliculus-engines/src/rows/seed-fixture.json");
+const BATCH1: &str = include_str!("../../../../colliculus-engines/src/rows/fusiform-batch1.json");
+
+#[derive(Deserialize)]
+struct CatalogFixture {
+    engines: Vec<CatalogEngine>,
+}
+
+#[derive(Deserialize)]
+struct CatalogEngine {
+    provider: String,
+    model: String,
+    wire_api: String,
+    rate_keys: Vec<String>,
+    url: String,
+}
+
+impl CatalogEngine {
+    fn row<'a>(&self, rows: &'a [EngineRow]) -> Option<&'a EngineRow> {
+        rows.iter()
+            .find(|row| row.engine.provider == self.provider && row.engine.model == self.model)
+    }
+
+    fn priced(&self) -> CatalogAnswer {
+        CatalogAnswer {
+            resolved_at_ms: Some(10),
+            value: CatalogValue::Entry(CatalogEntry {
+                wire_api: Some(self.wire_api.clone()),
+                price_states: self
+                    .rate_keys
+                    .iter()
+                    .map(|key| (key.clone(), "priced".into()))
+                    .collect(),
+            }),
+        }
+    }
+
+    fn host_allowed_key(&self) -> ListedKey {
+        let mut listed = key(&self.provider);
+        listed.hosts = Some(vec![reqwest::Url::parse(&self.url)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .into()]);
+        listed
+    }
+}
+
+fn catalog_fixture(source: &str) -> Vec<CatalogEngine> {
+    serde_json::from_str::<CatalogFixture>(source)
+        .unwrap()
+        .engines
+}
+
+fn present_batch1_rows() -> Vec<(EngineRow, CatalogEngine)> {
+    // Some fixture entries are not compiled yet. Match by provider/model so
+    // newly compiled engines automatically use the pinned catalog facts.
+    let rows = compiled_rows().unwrap();
+    catalog_fixture(BATCH1)
+        .into_iter()
+        .filter_map(|entry| entry.row(&rows).cloned().map(|row| (row, entry)))
+        .collect()
+}
 
 struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
@@ -72,17 +134,11 @@ fn key(provider: &str) -> ListedKey {
 }
 
 fn priced(row: &EngineRow) -> CatalogAnswer {
-    CatalogAnswer {
-        resolved_at_ms: Some(10),
-        value: CatalogValue::Entry(CatalogEntry {
-            wire_api: Some(seed_wire_api(&row.engine.provider).unwrap().into()),
-            price_states: row
-                .rate_keys
-                .iter()
-                .map(|key| (key.clone(), "priced".into()))
-                .collect(),
-        }),
-    }
+    catalog_fixture(SEED)
+        .into_iter()
+        .find(|entry| entry.row(std::slice::from_ref(row)).is_some())
+        .expect("seed row must have catalog facts")
+        .priced()
 }
 
 struct Fixture {
@@ -97,14 +153,32 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let rows = compiled_rows().unwrap();
+        let compiled = compiled_rows().unwrap();
+        let entries = catalog_fixture(SEED);
+        let rows = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .row(&compiled)
+                    .expect("seed row must be compiled")
+                    .clone()
+            })
+            .collect();
+        Self::from_catalog_fixture(rows, &entries)
+    }
+
+    fn from_catalog_fixture(rows: Vec<EngineRow>, entries: &[CatalogEngine]) -> Self {
         let mut store = Store::in_memory().unwrap();
         migrate(&mut store).unwrap();
         let store = Arc::new(Mutex::new(store));
         let vault = Arc::new(RecordingVault::new());
         let source = Arc::new(RecordingCatalog::default());
         for row in &rows {
-            source.set(&row.engine.provider, &row.engine.model, priced(row));
+            let entry = entries
+                .iter()
+                .find(|entry| entry.row(std::slice::from_ref(row)).is_some())
+                .expect("row must have fixture catalog facts");
+            source.set(&row.engine.provider, &row.engine.model, entry.priced());
         }
         let catalog = Arc::new(CatalogService::new(store.clone(), source.clone()));
         let publisher = Arc::new(Publisher::default());
@@ -127,6 +201,27 @@ impl Fixture {
 
     fn keys(&self, keys: Vec<ListedKey>) {
         self.vault.script_list(vec![VaultListReply::Entries(keys)]);
+    }
+
+    fn facts(&self) -> cortexkit_role_media::describe::Describe {
+        EngineCatalog::from_engines(self.rows.iter().map(|row| row.engine.clone()).collect()).facts
+    }
+
+    async fn assert_unavailable(&self, declared: EngineCatalog, reason: &'static str) {
+        let [row] = self.rows.as_slice() else {
+            panic!("unavailable assertion requires one row")
+        };
+        let id = format!("{}/{}", row.engine.provider, row.engine.model);
+        assert!(declared.facts.engines.is_empty(), "{id}: {reason}");
+        let snapshot = self.sets.snapshot().unwrap();
+        assert!(snapshot.runnable.is_empty(), "{id}: {reason}");
+        assert_eq!(snapshot.unavailable, vec![(id.clone(), reason)]);
+        let detail = self.handler(declared).health().await.detail.unwrap();
+        assert!(detail.contains("0 engines declared"), "{detail}");
+        assert!(
+            detail.contains(&format!("{id} unavailable: {reason}")),
+            "{detail}"
+        );
     }
 
     fn handler(&self, declared: EngineCatalog) -> Handler {
@@ -164,7 +259,7 @@ async fn seed_startup_declares_both_legacy_keyed_engines_with_no_unpriced_rates(
     let f = Fixture::new();
     f.keys(vec![key("openai"), key("google")]);
     let declared = f.sets.initialize().await.unwrap();
-    assert_eq!(declared.facts, crate::describe::describe().unwrap());
+    assert_eq!(declared.facts, f.facts());
     assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
     assert_eq!(f.vault.calls(), vec![VaultCall::List]);
     assert_eq!(f.source.calls().len(), 2);
@@ -178,7 +273,7 @@ async fn seed_startup_declares_both_legacy_keyed_engines_with_no_unpriced_rates(
     );
     assert_eq!(
         handler.manifest().unwrap().role_declarations["media-provider/v1"],
-        serde_json::to_value(crate::describe::describe().unwrap())
+        serde_json::to_value(f.facts())
             .unwrap()
             .as_object()
             .unwrap()
@@ -326,7 +421,7 @@ async fn startup_list_timeout_keeps_empty_media_role_and_refuses_both_models() {
     assert_eq!(start.elapsed(), Duration::from_secs(10));
     assert_eq!(f.sets.inventory.snapshot(), InventorySnapshot::Unknown);
     assert!(f.source.calls().is_empty());
-    let mut expected = crate::describe::describe().unwrap();
+    let mut expected = f.facts();
     expected.engines.clear();
     assert_eq!(declared.facts, expected);
     cortexkit_role_media::describe::check_describe(&declared.facts).unwrap();
@@ -609,4 +704,112 @@ async fn an_unread_key_list_is_named_differently_from_no_key() {
     f.keys(vec![]);
     f.sets.initialize().await.unwrap();
     assert_eq!(reasons(&f), ["no active key"; 2]);
+}
+
+#[tokio::test]
+async fn batch1_rows_without_keys_are_undeclared_and_named_in_health() {
+    for (row, entry) in present_batch1_rows() {
+        let f = Fixture::from_catalog_fixture(vec![row], std::slice::from_ref(&entry));
+        f.keys(vec![]);
+        let declared = f.sets.initialize().await.unwrap();
+        assert!(f.source.calls().is_empty());
+        assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+        f.assert_unavailable(declared, "no active key").await;
+    }
+}
+
+#[tokio::test]
+async fn batch1_rows_with_keys_and_fixture_prices_are_declared() {
+    for (row, entry) in present_batch1_rows() {
+        let f = Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&entry));
+        f.keys(vec![entry.host_allowed_key()]);
+        let declared = f.sets.initialize().await.unwrap();
+        assert_eq!(
+            declared.facts,
+            f.facts(),
+            "{}/{}",
+            entry.provider,
+            entry.model
+        );
+        let snapshot = f.sets.snapshot().unwrap();
+        assert_eq!(snapshot.runnable, vec![row.engine]);
+        assert!(snapshot.unpriced.is_empty());
+        assert!(snapshot.unavailable.is_empty());
+        assert_eq!(
+            f.handler(declared)
+                .dispatch("direct", "colliculus.unpriced_engines", json!({}), None)
+                .await
+                .unwrap(),
+            json!({"engines":[]})
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch1_each_unpriced_fixture_rate_excludes_and_lists_its_row() {
+    for (row, entry) in present_batch1_rows() {
+        for rate_key in &entry.rate_keys {
+            let f = Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&entry));
+            f.keys(vec![entry.host_allowed_key()]);
+            let mut answer = entry.priced();
+            let CatalogValue::Entry(catalog_entry) = &mut answer.value else {
+                unreachable!()
+            };
+            catalog_entry
+                .price_states
+                .insert(rate_key.clone(), "unpriced".into());
+            f.source.set(&entry.provider, &entry.model, answer);
+            let declared = f.sets.initialize().await.unwrap();
+            assert_eq!(
+                f.handler(declared.clone())
+                    .dispatch("direct", "colliculus.unpriced_engines", json!({}), None)
+                    .await
+                    .unwrap(),
+                json!({"engines":[{
+                    "provider":entry.provider, "model":entry.model,
+                    "kind":row.engine.kind, "billing_unit":rate_key
+                }]}),
+                "{}/{}: {rate_key}",
+                entry.provider,
+                entry.model
+            );
+            f.assert_unavailable(declared, "a rate key is unpriced")
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch1_host_checks_use_the_fixture_request_url() {
+    for (row, entry) in present_batch1_rows() {
+        assert_eq!(request_url(&entry.wire_api, &row), entry.url);
+        let url = reqwest::Url::parse(&entry.url).unwrap();
+        let host = url.host_str().unwrap();
+        // OpenAI and Google have legacy host descriptors; ElevenLabs needs
+        // explicit host metadata from the vault.
+        for (hosts, runnable) in [
+            (None, entry.provider != "elevenlabs"),
+            (Some(vec![]), false),
+            (Some(vec!["outside.example".into()]), false),
+            (Some(vec![host.to_ascii_uppercase()]), true),
+        ] {
+            let f = Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&entry));
+            let mut listed = key(&entry.provider);
+            listed.hosts = hosts;
+            f.keys(vec![listed]);
+            let declared = f.sets.initialize().await.unwrap();
+            assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+            if runnable {
+                assert_eq!(declared.facts, f.facts());
+                assert_eq!(
+                    f.sets.snapshot().unwrap().runnable,
+                    vec![row.engine.clone()]
+                );
+                assert!(f.sets.snapshot().unwrap().unavailable.is_empty());
+            } else {
+                f.assert_unavailable(declared, "no key allows the wire.api host")
+                    .await;
+            }
+        }
+    }
 }
