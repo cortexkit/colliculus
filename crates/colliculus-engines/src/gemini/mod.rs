@@ -12,6 +12,9 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+mod error;
+pub(crate) use error::classify_error;
+
 #[cfg(test)]
 mod tests;
 
@@ -95,52 +98,21 @@ impl Engine for Gemini {
         if let Some(credential) = &request.credential {
             builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
-        let reply = match common::receive(builder, request.decoded_duration_ms).await {
+        let reply = match common::receive(
+            builder,
+            request.decoded_duration_ms,
+            common::TRANSCRIPTION_FAILURE,
+        )
+        .await
+        {
             Ok(reply) => reply,
             Err(report) => return Ok(*report),
         };
         if !reply.status.is_success() {
-            let details = reply.body["error"]["details"].as_array();
-            let reason = details
-                .and_then(|details| {
-                    details.iter().find(|detail| {
-                        detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
-                    })
-                })
-                .and_then(|detail| detail.get("reason"));
-            let code = match reason {
-                Some(reason) => common::provider_code(Some(reason)),
-                None => common::provider_code(reply.body.pointer("/error/status")),
-            };
-            let status = reply.status.as_u16();
-            let outcome = match status {
-                _ if request.invalid_key_matches(
-                    status,
-                    &reply.body,
-                    status == 400 && code.as_deref() == Some("API_KEY_INVALID"),
-                ) =>
-                {
-                    common::Outcome::CredentialInvalid
-                }
-                429 => common::Outcome::RateLimited,
-                400..=499 => common::Outcome::Refused,
-                _ => common::Outcome::Unavailable,
-            };
-            let hint = details
-                .and_then(|details| {
-                    details.iter().find(|detail| {
-                        detail["@type"] == "type.googleapis.com/google.rpc.RetryInfo"
-                    })
-                })
-                .and_then(|detail| detail["retryDelay"].as_str())
-                .and_then(|delay| delay.strip_suffix('s'))
-                .and_then(common::seconds_to_ms);
-            return Ok(common::error_report(
-                outcome,
-                code,
-                hint,
-                reply.request_id,
-                request.decoded_duration_ms,
+            return Ok(classify_error(
+                &request,
+                &reply,
+                common::TRANSCRIPTION_FAILURE,
             ));
         }
         let usage = &reply.body["usageMetadata"];
@@ -182,7 +154,7 @@ impl Engine for Gemini {
             .request_id
             .or_else(|| reply.body["responseId"].as_str().map(str::to_owned));
         let mut report =
-            common::success_report(text, measurements, id, request.decoded_duration_ms);
+            common::transcribe_report(text, measurements, id, request.decoded_duration_ms);
         // A 200 reply can still carry no transcript: Gemini blocks the prompt
         // (promptFeedback.blockReason) or ends the candidate for a reason other
         // than a normal stop (finishReason, for example SAFETY or RECITATION).

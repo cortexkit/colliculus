@@ -1,6 +1,9 @@
 //! Compiled engine inventory. Protocol shapes stay in the family adapters.
 
-use crate::{engine::Engine, gemini::Gemini, openai::OpenAi};
+use crate::{
+    elevenlabs::Elevenlabs, engine::Engine, gemini::Gemini,
+    gemini_interactions::GeminiInteractions, openai::OpenAi,
+};
 use cortexkit_role_media::describe::{Engine as Fact, Kind};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,7 +12,12 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: &str = include_str!("rows.json");
+pub const COMPILED_ROWS: [&str; 4] = [
+    include_str!("rows/openai.json"),
+    include_str!("rows/gemini.json"),
+    include_str!("rows/elevenlabs.json"),
+    include_str!("rows/gemini_interactions.json"),
+];
 pub type EngineKey = (String, String);
 
 /// The catalog can replace static bases without changing request construction.
@@ -28,6 +36,8 @@ impl EngineBases for BTreeMap<EngineKey, String> {
 pub enum Family {
     Openai,
     Gemini,
+    Elevenlabs,
+    GeminiInteractions,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,16 +70,32 @@ impl EngineRow {
                     .with_thinking_level(self.knobs.thinking_level.clone())
                     .with_timeout(timeout),
             ),
+            Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
+            Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
         }
     }
 }
 
-pub fn parse_rows(source: &str) -> Result<Vec<EngineRow>, String> {
-    let rows: Vec<EngineRow> =
-        serde_json::from_str(source).map_err(|_| "engine rows do not parse".to_owned())?;
+pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
+    let mut rows = Vec::new();
+    for source in sources {
+        rows.extend(
+            serde_json::from_str::<Vec<EngineRow>>(source)
+                .map_err(|_| "engine rows do not parse".to_owned())?,
+        );
+    }
     let mut keys = BTreeSet::new();
     for row in &rows {
-        if row.engine.kind != Kind::Transcribe {
+        if !matches!(
+            (row.family, &row.engine.kind),
+            (Family::Openai, Kind::Transcribe | Kind::Image)
+                | (
+                    Family::Gemini,
+                    Kind::Transcribe | Kind::Synthesize | Kind::Image
+                )
+                | (Family::Elevenlabs, Kind::Synthesize)
+                | (Family::GeminiInteractions, Kind::Video)
+        ) {
             return Err("family has no request shape for kind".into());
         }
         if !keys.insert(row.key()) {
@@ -92,7 +118,7 @@ pub fn parse_rows(source: &str) -> Result<Vec<EngineRow>, String> {
 }
 
 pub fn compiled_rows() -> Result<Vec<EngineRow>, String> {
-    parse_rows(COMPILED_ROWS)
+    parse_rows(&COMPILED_ROWS)
 }
 
 /// Preserve the catalog base's path prefix instead of URL-joining it away.

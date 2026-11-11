@@ -76,7 +76,13 @@ impl Engine for OpenAi {
         if let Some(credential) = &request.credential {
             builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
-        let reply = match common::receive(builder, request.decoded_duration_ms).await {
+        let reply = match common::receive(
+            builder,
+            request.decoded_duration_ms,
+            common::TRANSCRIPTION_FAILURE,
+        )
+        .await
+        {
             Ok(reply) => reply,
             Err(report) => return Ok(*report),
         };
@@ -103,6 +109,7 @@ impl Engine for OpenAi {
                 hint,
                 reply.request_id,
                 request.decoded_duration_ms,
+                common::TRANSCRIPTION_FAILURE,
             ));
         }
         let usage = &reply.body["usage"];
@@ -136,7 +143,7 @@ impl Engine for OpenAi {
             ),
             _ => {}
         }
-        Ok(common::success_report(
+        Ok(common::transcribe_report(
             reply.body["text"].as_str().map(str::to_owned),
             measurements,
             reply.request_id,

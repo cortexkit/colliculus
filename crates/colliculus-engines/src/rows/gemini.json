@@ -1,20 +1,5 @@
 [
   {
-    "provider": "openai",
-    "model": "gpt-transcribe",
-    "kind": "transcribe",
-    "family": "openai",
-    "path": "audio/transcriptions",
-    "local": false,
-    "formats": ["audio/mp4", "audio/mpeg", "audio/wav", "audio/flac"],
-    "languages": ["en", "tr", "de", "fr", "es", "it", "pt", "nl"],
-    "latency_class": "interactive",
-    "max_input_bytes": 26214400,
-    "max_duration_ms": 1500000,
-    "bias_limit": {"unit": "phrase", "max": 50},
-    "rate_keys": ["rate.input_audio.per_second"]
-  },
-  {
     "provider": "google",
     "model": "gemini-3.8-flash",
     "kind": "transcribe",
