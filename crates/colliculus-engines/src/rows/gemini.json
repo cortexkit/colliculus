@@ -14,5 +14,31 @@
     "bias_limit": {"unit": "phrase", "max": 100},
     "knobs": {"thinking_level": "low"},
     "rate_keys": ["rate.input_audio", "rate.input", "rate.output"]
+  },
+  {
+    "provider": "google",
+    "model": "gemini-3.8-flash-tts",
+    "kind": "synthesize",
+    "family": "gemini",
+    "path": "models",
+    "local": false,
+    "formats": ["audio/wav"],
+    "voices": ["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"],
+    "latency_class": "interactive",
+    "rate_keys": ["rate.input", "rate.output_audio"]
+  },
+  {
+    "provider": "google",
+    "model": "gemini-3.1-flash-image",
+    "kind": "image",
+    "family": "gemini",
+    "path": "models",
+    "local": false,
+    "formats": ["image/png", "image/jpeg"],
+    "sizes": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+    "qualities": ["512", "1K", "2K", "4K"],
+    "latency_class": "interactive",
+    "knobs": {"thinking_level": "minimal"},
+    "rate_keys": ["rate.input", "rate.output", "rate.output_image"]
   }
 ]
