@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use subc_client_rs::{CallOptions, SubcConsumer};
-use subc_protocol::{BindIdentity, RouteTarget};
+use subc_protocol::BindIdentity;
 use tokio::sync::watch;
 
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,11 +55,11 @@ impl CatalogClient {
     }
 
     pub fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
-        Self::new(Arc::new(SubcPeerTransport::new(
+        // Fusiform serves catalog.get on its tool surface only; a management
+        // bind is refused with target_unavailable.
+        Self::new(Arc::new(SubcPeerTransport::tool(
             consumer,
-            RouteTarget::ManagementSurface {
-                module_id: "fusiform".into(),
-            },
+            "fusiform",
             BindIdentity::new("colliculus", "peers"),
             options,
         )))
@@ -126,6 +126,16 @@ fn decode(
     rate_keys: &[String],
 ) -> Result<CatalogAnswer, CatalogError> {
     let mut body: Value = serde_json::from_slice(bytes).map_err(|_| CatalogError::InvalidReply)?;
+    // The daemon delivers a tool reply as {"result": <payload>}; fusiform's own
+    // fixtures pin the bare payload. Accept both, since the payload itself never
+    // has a `result` member.
+    if let Some(payload) = body.as_object_mut().and_then(|object| {
+        (object.len() == 1)
+            .then(|| object.remove("result"))
+            .flatten()
+    }) {
+        body = payload;
+    }
     let resolved_at_ms = timestamp(&body)?;
     // Older negative answers can omit the timestamp. Normalize only that field
     // so the protocol type still validates the rest of the response envelope.

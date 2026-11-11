@@ -187,6 +187,67 @@ async fn routing_target_unavailable_is_bounded_before_routing_is_looked_up_again
     consumer.close().await;
 }
 
+/// Fusiform answers catalog.get only on its tool surface, in the tool-call
+/// shape, and the daemon hands the answer back inside `{"result": ...}`. A
+/// management-surface read is refused live, which left an installed build with no
+/// catalog records and so no declared engines.
+#[tokio::test]
+async fn catalog_reads_use_fusiform_tool_surface_and_enveloped_reply() {
+    use crate::catalog::{CatalogClient, CatalogSource, CatalogValue};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    let daemon = Daemon::new().await;
+    let (consumer, accepted) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept()
+    );
+    let consumer = Arc::new(consumer.unwrap());
+    let (mut socket, _) = accepted;
+    let client = CatalogClient::with_consumer(consumer.clone(), CallOptions::default());
+    let key = "rate.input_audio.per_second".to_owned();
+    let task = tokio::spawn(async move { client.get("openai", "gpt-transcribe", &[key]).await });
+    let open = read_frame(&mut socket).await;
+    let body: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["op"], "route.open");
+    assert_eq!(
+        body["target"],
+        json!({"kind":"tool_provider", "module_id":"fusiform"})
+    );
+    write_frame(
+        &mut socket,
+        FrameType::Response,
+        0,
+        open.header.corr,
+        json!({"op":"route.open", "route_channel":33, "route_epoch":1}),
+    )
+    .await;
+    let request = read_frame(&mut socket).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({"name":"catalog.get",
+               "arguments":{"provider_id":"openai", "model_id":"gpt-transcribe"}})
+    );
+    write_frame(
+        &mut socket,
+        FrameType::Response,
+        33,
+        request.header.corr,
+        json!({"result": {"source":"models.dev", "catalog_version":7, "resolved_at_ms":1234,
+            "models":{"openai/gpt-transcribe":{
+                "wire.api":{"value":"https://api.openai.com/v1","from":"curated"},
+                "rate.input_audio.per_second":{"state":"priced", "units":45, "exponent":4,
+                    "currency":"USD", "unit_provenance":{"kind":"stated"}}}}}}),
+    )
+    .await;
+    let answer = task.await.unwrap().unwrap();
+    assert_eq!(answer.resolved_at_ms, Some(1234));
+    let CatalogValue::Entry(entry) = answer.value else {
+        panic!("expected a catalog entry");
+    };
+    assert_eq!(entry.wire_api.as_deref(), Some("https://api.openai.com/v1"));
+    assert!(entry.is_priced("rate.input_audio.per_second"));
+    consumer.close().await;
+}
+
 async fn read_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0; HEADER_LEN];
     timeout(Duration::from_secs(5), stream.read_exact(&mut header))

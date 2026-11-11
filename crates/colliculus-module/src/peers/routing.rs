@@ -35,6 +35,16 @@ pub struct SubcPeerTransport {
     target: RouteTarget,
     identity: BindIdentity,
     options: CallOptions,
+    envelope: Envelope,
+}
+
+/// The request body each provider role expects. A management surface takes
+/// `{"method", "params"}`; a tool provider takes the tool-call shape
+/// `{"name", "arguments"}` and refuses the management shape.
+#[derive(Clone, Copy)]
+enum Envelope {
+    Management,
+    Tool,
 }
 
 impl SubcPeerTransport {
@@ -49,6 +59,25 @@ impl SubcPeerTransport {
             target,
             identity,
             options,
+            envelope: Envelope::Management,
+        }
+    }
+
+    /// Calls a module's tool surface, where `method` is the tool name.
+    pub fn tool(
+        consumer: Arc<SubcConsumer>,
+        module_id: &str,
+        identity: BindIdentity,
+        options: CallOptions,
+    ) -> Self {
+        Self {
+            consumer,
+            target: RouteTarget::ToolProvider {
+                module_id: module_id.into(),
+            },
+            identity,
+            options,
+            envelope: Envelope::Tool,
         }
     }
 }
@@ -56,8 +85,11 @@ impl SubcPeerTransport {
 #[async_trait]
 impl PeerTransport for SubcPeerTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
-        let body = serde_json::to_vec(&json!({"method":method, "params":params}))
-            .map_err(|_| PeerError::InvalidReply)?;
+        let body = match self.envelope {
+            Envelope::Management => json!({"method":method, "params":params}),
+            Envelope::Tool => json!({"name":method, "arguments":params}),
+        };
+        let body = serde_json::to_vec(&body).map_err(|_| PeerError::InvalidReply)?;
         self.consumer
             .call(
                 self.target.clone(),
