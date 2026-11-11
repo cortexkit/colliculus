@@ -46,6 +46,10 @@ pub struct UnpricedEngine {
 pub struct EngineSetSnapshot {
     pub runnable: Vec<Engine>,
     pub unpriced: Vec<UnpricedEngine>,
+    /// Each compiled engine that is not runnable now, as `provider/model` with
+    /// the first reason found, so an operator can tell from health alone why an
+    /// engine is missing from the declaration.
+    pub unavailable: Vec<(String, &'static str)>,
 }
 
 /// Shared live inputs also remain available to checks on recovered jobs.
@@ -96,12 +100,20 @@ impl EngineSets {
     fn snapshot_with(&self, inventory: &InventorySnapshot) -> Result<EngineSetSnapshot, Refusal> {
         let mut runnable = Vec::new();
         let mut unpriced = Vec::new();
+        let mut unavailable = Vec::new();
         for row in &self.rows {
             if row.engine.local {
                 runnable.push(row.engine.clone());
                 continue;
             }
+            let id = format!("{}/{}", row.engine.provider, row.engine.model);
+            let mut skip = |reason: &'static str| unavailable.push((id.clone(), reason));
             if !inventory.has_usable_key(&row.engine.provider) {
+                skip(if matches!(inventory, InventorySnapshot::Unknown) {
+                    "vault key list not read yet"
+                } else {
+                    "no active key"
+                });
                 continue;
             }
             let Some(record) = self
@@ -109,9 +121,11 @@ impl EngineSets {
                 .record(&row.engine.provider, &row.engine.model)
                 .map_err(|_| internal_error("catalog store unavailable"))?
             else {
+                skip("no catalog read has succeeded");
                 continue;
             };
             let CatalogValue::Entry(entry) = record.value else {
+                skip("catalog has no such model");
                 continue;
             };
             let missing: Vec<_> = row
@@ -128,10 +142,15 @@ impl EngineSets {
                 });
             }
             if !missing.is_empty() {
+                skip("a rate key is unpriced");
                 continue;
             }
-            let Some(base) = entry.wire_api else { continue };
+            let Some(base) = entry.wire_api else {
+                skip("catalog serves no wire.api");
+                continue;
+            };
             let Ok(url) = reqwest::Url::parse(&request_url(&base, row)) else {
+                skip("catalog wire.api is not a valid URL");
                 continue;
             };
             if url.host_str().is_some_and(|host| {
@@ -140,12 +159,18 @@ impl EngineSets {
                     .any(|key| key.allows_host(host))
             }) {
                 runnable.push(row.engine.clone());
+            } else {
+                skip("no key allows the wire.api host");
             }
         }
         unpriced.sort_by(|a, b| {
             (&a.provider, &a.model, &a.billing_unit).cmp(&(&b.provider, &b.model, &b.billing_unit))
         });
-        Ok(EngineSetSnapshot { runnable, unpriced })
+        Ok(EngineSetSnapshot {
+            runnable,
+            unpriced,
+            unavailable,
+        })
     }
 
     async fn recompute(&self) -> Result<EngineSetSnapshot, Refusal> {

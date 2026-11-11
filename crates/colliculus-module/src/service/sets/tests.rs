@@ -14,6 +14,7 @@ use colliculus_engines::{
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 use serde_json::json;
 use std::sync::Mutex;
+use subc_client_rs::ModuleHandler;
 use tokio::sync::watch;
 
 struct Publisher {
@@ -544,4 +545,67 @@ async fn unsupported_publisher_reports_no_wire_support() {
             .await,
         PublishResult::NotSupported
     );
+}
+
+/// An engine is declared only when Fusiform's catalog serves its base URL
+/// (`wire.api`) and every rate it bills by. Health must name the first reason
+/// each engine fails, including a priced row with no base URL, so a
+/// post-install check sees why an engine is missing without reading the store.
+#[tokio::test]
+async fn health_names_each_undeclared_engine_and_why() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let (openai, google) = (&f.rows[0], &f.rows[1]);
+    let mut no_base = priced(openai);
+    let CatalogValue::Entry(entry) = &mut no_base.value else {
+        unreachable!()
+    };
+    entry.wire_api = None;
+    f.source
+        .set(&openai.engine.provider, &openai.engine.model, no_base);
+    f.source.set(
+        &google.engine.provider,
+        &google.engine.model,
+        CatalogAnswer {
+            resolved_at_ms: Some(20),
+            value: CatalogValue::Tombstone,
+        },
+    );
+    let declared = f.sets.initialize().await.unwrap();
+    assert!(declared.facts.engines.is_empty());
+    let id = |row: &EngineRow| format!("{}/{}", row.engine.provider, row.engine.model);
+    assert_eq!(
+        f.sets.snapshot().unwrap().unavailable,
+        vec![
+            (id(openai), "catalog serves no wire.api"),
+            (id(google), "catalog has no such model"),
+        ]
+    );
+    let detail = f.handler(declared).health().await.detail.unwrap();
+    assert!(detail.contains("0 engines declared"), "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "{} unavailable: catalog serves no wire.api",
+            id(openai)
+        )),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn an_unread_key_list_is_named_differently_from_no_key() {
+    let f = Fixture::new();
+    let reasons = |f: &Fixture| {
+        f.sets
+            .snapshot()
+            .unwrap()
+            .unavailable
+            .into_iter()
+            .map(|(_, reason)| reason)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reasons(&f), ["vault key list not read yet"; 2]);
+    f.keys(vec![]);
+    f.sets.initialize().await.unwrap();
+    assert_eq!(reasons(&f), ["no active key"; 2]);
 }

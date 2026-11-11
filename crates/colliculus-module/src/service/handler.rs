@@ -463,20 +463,31 @@ impl ModuleHandler for Handler {
     }
 
     async fn health(&self) -> HealthReport {
+        let ready = self.0.ready.load(Ordering::Acquire);
+        let mut detail = String::from(if ready {
+            "startup recovery complete"
+        } else {
+            "startup recovery pending"
+        });
+        // Name every engine missing from the declaration and why, so a
+        // placement check can see a dropped engine without the store or logs.
+        let declared = self.0.catalog.facts.engines.len();
+        if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
+            detail.push_str(&format!("; {declared} engines declared"));
+            for (engine, reason) in &snapshot.unavailable {
+                detail.push_str(&format!("; {engine} unavailable: {reason}"));
+            }
+        }
         HealthReport {
-            status: if self.0.ready.load(Ordering::Acquire) {
+            // Zero engines stays Ok: a machine whose vault holds no speech, image
+            // or video provider key is a valid setup, and the detail already
+            // names why each engine is missing.
+            status: if ready {
                 HealthStatus::Ok
             } else {
                 HealthStatus::Degraded
             },
-            detail: Some(
-                if self.0.ready.load(Ordering::Acquire) {
-                    "startup recovery complete"
-                } else {
-                    "startup recovery pending"
-                }
-                .into(),
-            ),
+            detail: Some(detail),
             ..HealthReport::ok()
         }
     }
