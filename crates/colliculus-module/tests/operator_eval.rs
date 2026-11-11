@@ -42,7 +42,7 @@ async fn call(consumer: &SubcConsumer, method: &str, params: Value) -> Value {
             CallOptions::default(),
         )
         .await
-        .unwrap_or_else(|_| panic!("{method} was refused; run as the local operator"));
+        .unwrap_or_else(|error| panic!("{method} was refused: {error:?}"));
     cortexkit_role_media::wire::read_reply(&reply)
         .unwrap_or_else(|_| panic!("{method} returned an invalid shape"))
 }
