@@ -1,1 +1,15 @@
-[]
+[
+  {
+    "kind": "synthesize",
+    "provider": "elevenlabs",
+    "model": "eleven_flash_v2_5",
+    "local": false,
+    "formats": ["audio/mpeg", "audio/wav"],
+    "voices": ["JBFqnCBsd6RMkjVDRZzb"],
+    "max_input_bytes": 160000,
+    "latency_class": "interactive",
+    "family": "elevenlabs",
+    "path": "text-to-speech",
+    "rate_keys": ["rate.input.per_character"]
+  }
+]
