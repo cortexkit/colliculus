@@ -94,7 +94,8 @@ impl Engine for OpenAi {
                     common::Outcome::CredentialInvalid
                 }
                 // Both codes mean the key's paid balance is spent, not a burst
-                // limit: retrying cannot succeed, and routing must fence the key.
+                // limit: retrying cannot succeed. As billing, the attempt reports
+                // the key to routing, which then stops choosing it for a while.
                 // `credit_balance_exhausted` is what prepaid-credit keys return.
                 429 if matches!(
                     code.as_deref(),
