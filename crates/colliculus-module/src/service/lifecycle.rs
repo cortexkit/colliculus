@@ -151,6 +151,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
             clock,
             routing,
             vault,
+            inventory: sets.inventory.clone(),
             context,
             engines,
             rows,

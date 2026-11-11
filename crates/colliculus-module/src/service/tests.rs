@@ -50,6 +50,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
         clock: Arc::new(PeerClock(peer.clone())),
         routing: Arc::new(RoutingPeerFake::new(peer.clone()).client()),
         vault: Arc::new(ScopedVault::new(vault.clone())),
+        inventory: fake::synthetic_inventory(&vault, &rows).await,
         context: Arc::new(StubContext),
         engines: [(
             ("fixture".into(), "image".into()),
@@ -116,7 +117,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
     services.routing.fire_timer(1_500).await.unwrap();
     services.routing.settle().await.unwrap();
     assert_eq!(peer.calls(), calls);
-    assert!(vault.calls().is_empty());
+    assert_eq!(vault.calls(), [crate::peers::fake::VaultCall::List]);
     assert!(services
         .usage
         .read("reader", UsageReadRequest::new(100))

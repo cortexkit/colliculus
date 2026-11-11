@@ -52,6 +52,7 @@ struct State {
     replies: BTreeMap<String, VecDeque<VaultReply>>,
     listings: VecDeque<VaultListReply>,
     watches: VecDeque<VaultWatchReply>,
+    default_descriptor: KeyDescriptor,
 }
 
 #[derive(Clone, Default)]
@@ -70,6 +71,9 @@ impl RecordingVault {
     }
     pub fn calls(&self) -> Vec<VaultCall> {
         self.0.lock().unwrap().calls.clone()
+    }
+    pub fn set_default_descriptor(&self, descriptor: KeyDescriptor) {
+        self.0.lock().unwrap().default_descriptor = descriptor;
     }
     pub fn script_list(&self, replies: Vec<VaultListReply>) {
         self.0.lock().unwrap().listings = replies.into();
@@ -101,11 +105,14 @@ impl KeySource for RecordingVault {
                 .pop_front()
                 .unwrap_or(VaultReply::Error(CredentialErrorClass::CredentialAbsent))
         } else if credential_id == "fixture-credential" {
-            VaultReply::Payload(ResolvedCredential::new(
-                uuid::Uuid::new_v4().as_bytes().to_vec(),
-                "1".into(),
-                None,
-            ))
+            VaultReply::Described(ScopedCredential {
+                credential: ResolvedCredential::new(
+                    uuid::Uuid::new_v4().as_bytes().to_vec(),
+                    "1".into(),
+                    None,
+                ),
+                descriptor: state.default_descriptor.clone(),
+            })
         } else {
             VaultReply::Error(CredentialErrorClass::CredentialAbsent)
         };
@@ -185,3 +192,39 @@ impl KeySource for RecordingVault {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn default_descriptor_does_not_override_explicit_key_scripts() {
+    let vault = RecordingVault::new();
+    let descriptor = KeyDescriptor {
+        hosts: Some(vec!["fixture.invalid".into()]),
+        ..Default::default()
+    };
+    vault.set_default_descriptor(descriptor.clone());
+    assert_eq!(
+        vault
+            .get_scoped("fixture-credential")
+            .await
+            .unwrap()
+            .descriptor,
+        descriptor
+    );
+    vault.script(
+        "fixture-credential",
+        vec![VaultReply::Payload(ResolvedCredential::new(
+            vec![],
+            "7".into(),
+            None,
+        ))],
+    );
+    assert_eq!(
+        vault
+            .get_scoped("fixture-credential")
+            .await
+            .unwrap()
+            .descriptor,
+        KeyDescriptor::default()
+    );
+    assert!(vault.get_scoped("fixture-credential").await.is_err());
+}

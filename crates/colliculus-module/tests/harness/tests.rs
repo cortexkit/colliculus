@@ -53,7 +53,19 @@ async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() 
         subject.engine_inputs("fixture-model").await.unwrap().len(),
         1
     );
-    assert_eq!(subject.fixtures.vault.calls().len(), 1);
+    assert_eq!(
+        subject
+            .fixtures
+            .vault
+            .calls()
+            .iter()
+            .filter(|call| matches!(
+                call,
+                colliculus_module::peers::fake::VaultCall::GetScoped { .. }
+            ))
+            .count(),
+        1
+    );
     let calls = subject.fixtures.routing.read().unwrap().peer().calls();
     assert_eq!(
         calls
@@ -412,7 +424,19 @@ async fn engine_controls_vault_and_context_input_fakes_are_wired() {
         .get_scoped("fixture-credential")
         .await
         .is_ok());
-    assert_eq!(subject.fixtures.vault.calls().len(), 1);
+    assert_eq!(
+        subject
+            .fixtures
+            .vault
+            .calls()
+            .iter()
+            .filter(|call| matches!(
+                call,
+                colliculus_module::peers::fake::VaultCall::GetScoped { .. }
+            ))
+            .count(),
+        1
+    );
     subject
         .fixtures
         .inputs

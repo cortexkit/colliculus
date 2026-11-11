@@ -4,7 +4,7 @@ use crate::{
     catalog::CatalogService,
     config::Config,
     peers::RoutingPeer,
-    vault::VaultService,
+    vault::{VaultInventory, VaultService},
 };
 use async_trait::async_trait;
 use colliculus_core::{
@@ -39,6 +39,7 @@ pub struct AssemblyInputs {
     pub clock: Arc<dyn Clock>,
     pub routing: Arc<dyn RoutingPeer>,
     pub vault: Arc<dyn VaultService>,
+    pub inventory: VaultInventory,
     pub context: Arc<dyn ContextService>,
     pub engines: BTreeMap<EngineKey, Arc<dyn EngineAdapter>>,
     pub rows: Vec<EngineRow>,
@@ -53,6 +54,7 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
         clock,
         routing: upstream,
         vault,
+        inventory,
         context,
         engines,
         rows,
@@ -75,6 +77,7 @@ pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
             routing: routing.clone(),
             usage: usage.clone(),
             vault,
+            inventory,
         },
         engines,
         rows,

@@ -43,6 +43,7 @@ struct Fixture {
     vault: Arc<RecordingVault>,
     directory: tempfile::TempDir,
     routing_fake: RoutingPeerFake,
+    inventory: crate::vault::VaultInventory,
 }
 
 #[derive(Default)]
@@ -125,11 +126,13 @@ impl Fixture {
         fact.bias_limit = options.bias_limit;
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
         let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
+        let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock,
             routing: Arc::new(client(routing.clone())),
             vault: vault_service,
+            inventory: inventory.clone(),
             context,
             engines: [((provider.into(), "fixture-model".into()), engine)].into(),
             rows,
@@ -150,6 +153,7 @@ impl Fixture {
             vault,
             directory,
             routing_fake: routing,
+            inventory,
         }
     }
 
@@ -165,6 +169,20 @@ impl Fixture {
     async fn settle(&self) {
         self.services.routing.settle().await.unwrap();
         self.services.jobs.settle().await.unwrap();
+    }
+
+    async fn settle_http(&self, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                self.settle().await;
+                if self.status(id).await.failure.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn advance_jobs(&self, ms: u64) {
@@ -206,6 +224,14 @@ impl Fixture {
             .map(|(_, request)| request)
             .collect()
     }
+
+    fn key_calls(&self) -> Vec<VaultCall> {
+        self.vault
+            .calls()
+            .into_iter()
+            .filter(|call| !matches!(call, VaultCall::List | VaultCall::Watch))
+            .collect()
+    }
 }
 
 fn wav() -> Vec<u8> {
@@ -238,6 +264,367 @@ fn transcript(text: &str) -> Value {
 
 fn measurement() -> Value {
     json!({"role":"input_audio", "unit":"token", "quantity":"17", "measure":"billed", "source":"vendor_reply"})
+}
+
+#[tokio::test]
+async fn descriptor_invalid_key_reports_vendor_status_best_effort_without_changing_observations() {
+    use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
+    use colliculus_engines::engine::{
+        AuthDescriptor, AuthScheme, InvalidKeyEvidence, KeyDescriptor,
+    };
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for status in [403, 400] {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(json!({"error":{"code":"invalid"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fixture = Fixture::new(
+            Arc::new(colliculus_engines::gemini::Gemini::new()),
+            "google",
+            false,
+            Config::default(),
+        )
+        .await;
+        apply(
+            &fixture.store.lock().unwrap(),
+            "google",
+            "fixture-model",
+            &CatalogAnswer {
+                resolved_at_ms: Some(1),
+                value: CatalogValue::Entry(CatalogEntry {
+                    wire_api: Some(server.uri()),
+                    price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
+                }),
+            },
+        )
+        .unwrap();
+        fixture.vault.script(
+            "fixture-credential",
+            vec![VaultReply::Described(crate::vault::ScopedCredential {
+                credential: ResolvedCredential::new(vec![], "7".into(), None),
+                descriptor: KeyDescriptor {
+                    hosts: Some(vec!["127.0.0.1".into()]),
+                    auth: Some(AuthDescriptor {
+                        header: "x-goog-api-key".into(),
+                        scheme: AuthScheme::Raw,
+                    }),
+                    invalid_key: Some(InvalidKeyEvidence {
+                        status,
+                        error_code: Some("invalid".into()),
+                        error_code_field: Some("/error/code".into()),
+                    }),
+                },
+            })],
+        );
+        let id = fixture.submit().await;
+        fixture.settle_http(&id).await;
+        let failure = fixture.status(&id).await.failure.unwrap();
+        assert_eq!(failure.code, "credential_invalid");
+        assert_eq!(failure.class, RefusalClass::Permanent);
+        assert_eq!(
+            fixture.key_calls(),
+            [
+                VaultCall::GetScoped {
+                    credential_id: "fixture-credential".into()
+                },
+                VaultCall::ReportAuthFailure {
+                    credential_id: "fixture-credential".into(),
+                    record_version: 7,
+                    provider_status: status
+                },
+            ]
+        );
+        assert_eq!(
+            fixture
+                .observations()
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["admission_started", "credential_refused", "run_finished"]
+        );
+        let entries = fixture.entries().await;
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            entries["entries"][0]["record"]["failure"],
+            serde_json::to_value(failure).unwrap()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn never_invalid_key_rule_preserves_billing_but_does_not_report_openai_401() {
+    use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
+    use colliculus_engines::engine::{AuthDescriptor, AuthScheme, KeyDescriptor};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    for (status, code, expected, observation) in [
+        (401, "invalid_api_key", "vendor_refused", false),
+        (429, "insufficient_quota", "vendor_billing", true),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(json!({"error":{"code":code}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fixture = Fixture::new(
+            Arc::new(colliculus_engines::openai::OpenAi::new()),
+            "openai",
+            false,
+            Config::default(),
+        )
+        .await;
+        apply(
+            &fixture.store.lock().unwrap(),
+            "openai",
+            "fixture-model",
+            &CatalogAnswer {
+                resolved_at_ms: Some(1),
+                value: CatalogValue::Entry(CatalogEntry {
+                    wire_api: Some(server.uri()),
+                    price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
+                }),
+            },
+        )
+        .unwrap();
+        fixture.vault.script(
+            "fixture-credential",
+            vec![VaultReply::Described(crate::vault::ScopedCredential {
+                credential: ResolvedCredential::new(vec![], "7".into(), None),
+                descriptor: KeyDescriptor {
+                    hosts: Some(vec!["127.0.0.1".into()]),
+                    auth: Some(AuthDescriptor {
+                        header: "Authorization".into(),
+                        scheme: AuthScheme::Bearer,
+                    }),
+                    invalid_key: None,
+                },
+            })],
+        );
+        let id = fixture.submit().await;
+        fixture.settle_http(&id).await;
+        assert_eq!(fixture.status(&id).await.failure.unwrap().code, expected);
+        assert_eq!(
+            fixture.key_calls(),
+            [VaultCall::GetScoped {
+                credential_id: "fixture-credential".into()
+            }]
+        );
+        let mut kinds = vec!["admission_started"];
+        if observation {
+            kinds.push("credential_refused");
+        }
+        kinds.push("run_finished");
+        assert_eq!(
+            fixture
+                .observations()
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            kinds
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
+    use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
+    let cases = [
+        (false, true, None, "credential_unavailable", None, true),
+        (true, false, None, "credential_missing", None, false),
+        (
+            true,
+            true,
+            None,
+            "engine_unavailable",
+            Some("catalog_unavailable"),
+            true,
+        ),
+        (
+            true,
+            true,
+            Some(CatalogValue::Tombstone),
+            "engine_unavailable",
+            Some("no_catalog"),
+            false,
+        ),
+        (
+            true,
+            true,
+            Some(CatalogValue::Entry(CatalogEntry {
+                wire_api: None,
+                price_states: Default::default(),
+            })),
+            "engine_unavailable",
+            Some("no_catalog"),
+            false,
+        ),
+        (
+            true,
+            true,
+            Some(CatalogValue::Entry(CatalogEntry {
+                wire_api: Some("http://127.0.0.1".into()),
+                price_states: Default::default(),
+            })),
+            "engine_unavailable",
+            Some("unpriced"),
+            false,
+        ),
+    ];
+    for (known, keyed, value, code, reason, transient) in cases {
+        let engine = Arc::new(ScriptedEngine::new());
+        let fixture = Fixture::new(engine.clone(), "fixture", false, Config::default()).await;
+        fixture
+            .services
+            .jobs
+            .set_model_available("fixture-model", false)
+            .await
+            .unwrap();
+        let id = fixture.submit().await;
+        assert_eq!(fixture.status(&id).await.status.as_str(), "queued");
+        fixture.services.jobs.shutdown().await.unwrap();
+        let config = Config::default();
+        let clock: Arc<dyn Clock> = Arc::new(PeerClock(fixture.peer.clone()));
+        let (rows, _) = colliculus_engines::rows::synthetic_inventory(&[Fact::new(
+            Kind::Transcribe,
+            "fixture".into(),
+            "fixture-model".into(),
+            false,
+            vec!["audio/wav".into()],
+            LatencyClass::Batch,
+        )]);
+        if let Some(value) = value {
+            apply(
+                &fixture.store.lock().unwrap(),
+                "fixture",
+                "fixture-model",
+                &CatalogAnswer {
+                    value,
+                    resolved_at_ms: Some(10),
+                },
+            )
+            .unwrap();
+        } else {
+            fixture
+                .store
+                .lock()
+                .unwrap()
+                .connection()
+                .execute("DELETE FROM catalog_records", [])
+                .unwrap();
+        }
+        // Reopen the durable store; retain the adapter but advertise an empty facts list.
+        *fixture.store.lock().unwrap() =
+            Store::open(fixture.directory.path().join("media.sqlite")).unwrap();
+        let inventory = if known {
+            if !keyed {
+                fixture
+                    .vault
+                    .script_list(vec![crate::peers::fake::VaultListReply::Entries(vec![])]);
+                assert!(
+                    fixture
+                        .inventory
+                        .refresh(&ScopedVault::new(fixture.vault.clone()))
+                        .await
+                );
+            }
+            fixture.inventory.clone()
+        } else {
+            Default::default()
+        };
+        let restarted = assemble(AssemblyInputs {
+            store: fixture.store.clone(),
+            clock: clock.clone(),
+            routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),
+            vault: Arc::new(ScopedVault::new(fixture.vault.clone())),
+            inventory,
+            context: Arc::new(crate::context::with_inputs(
+                Arc::new(RecordingContextInputs::new()),
+                clock,
+                &config,
+            )),
+            engines: [(
+                ("fixture".into(), "fixture-model".into()),
+                engine.clone() as Arc<dyn Engine>,
+            )]
+            .into(),
+            rows,
+            catalog: Arc::new(crate::catalog::CatalogService::new(
+                fixture.store.clone(),
+                Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+            )),
+            facts: vec![],
+            config,
+        })
+        .unwrap();
+        restarted.routing.role_describe().await.unwrap();
+        restarted.jobs.startup().await.unwrap();
+        restarted.usage.startup().await.unwrap();
+        restarted.routing.startup().await.unwrap();
+        restarted.jobs.settle().await.unwrap();
+        let failure = restarted
+            .jobs
+            .status("alice", StatusRequest::new(id.clone()))
+            .await
+            .unwrap()
+            .failure
+            .unwrap();
+        assert_eq!(failure.code, code);
+        assert_eq!(
+            failure.class,
+            if transient {
+                RefusalClass::Transient
+            } else {
+                RefusalClass::Permanent
+            }
+        );
+        assert_eq!(failure.retry_after_ms, transient.then_some(5_000));
+        assert_eq!(
+            failure
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("reason"))
+                .map(String::as_str),
+            reason
+        );
+        assert!(fixture.key_calls().is_empty());
+        assert!(engine.engine_inputs("fixture-model").is_empty());
+        assert_eq!(
+            fixture
+                .store
+                .lock()
+                .unwrap()
+                .connection()
+                .query_row("SELECT count(*) FROM usage_attempts", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(restarted
+            .usage
+            .read("reserved:astrocyte", UsageReadRequest::new(100))
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        assert_eq!(
+            fixture
+                .observations()
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["run_finished"]
+        );
+        restarted.jobs.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -617,7 +1004,7 @@ async fn fake_success_empty_usage_and_observed_fallback_are_atomic_and_immutable
             format!("{id}/1/finished")
         );
         assert_eq!(
-            fixture.vault.calls(),
+            fixture.key_calls(),
             [VaultCall::GetScoped {
                 credential_id: "fixture-credential".into()
             }]
@@ -654,7 +1041,7 @@ async fn local_attempt_never_calls_routing_or_vault_and_has_one_local_record() {
         assert!(record.get(key).is_none());
     }
     assert!(fixture.peer.calls().is_empty());
-    assert!(fixture.vault.calls().is_empty());
+    assert!(fixture.key_calls().is_empty());
 }
 
 #[tokio::test]
@@ -694,7 +1081,7 @@ async fn decoded_duration_and_vault_refusals_never_start_an_attempt() {
         ]
         .into()
     );
-    assert!(fixture.vault.calls().is_empty());
+    assert!(fixture.key_calls().is_empty());
     assert!(fixture.entries().await["entries"]
         .as_array()
         .unwrap()
@@ -739,7 +1126,7 @@ async fn decoded_duration_and_vault_refusals_never_start_an_attempt() {
         );
         assert_eq!(failure.retry_after_ms, transient.then_some(5_000));
         assert!(failure.message.contains("fixture-credential"));
-        assert_eq!(fixture.vault.calls().len(), 1);
+        assert_eq!(fixture.key_calls().len(), 1);
         assert!(fixture.entries().await["entries"]
             .as_array()
             .unwrap()
@@ -973,7 +1360,7 @@ async fn classified_outcome_table_preserves_codes_classes_retries_vault_and_obse
                     provider_status: 401,
                 });
             }
-            assert_eq!(fixture.vault.calls(), calls);
+            assert_eq!(fixture.key_calls(), calls);
             let observed = fixture.observations();
             let mut kinds = vec!["admission_started"];
             if declared {
@@ -1036,7 +1423,7 @@ async fn live_admission_is_checked_before_vault_and_again_after_vault_before_sta
             fixture.status(&id).await.failure.unwrap().code,
             "admission_lapsed"
         );
-        assert_eq!(fixture.vault.calls().len(), usize::from(during_vault));
+        assert_eq!(fixture.key_calls().len(), usize::from(during_vault));
         assert!(engine.engine_inputs("fixture-model").is_empty());
         assert!(fixture.entries().await["entries"]
             .as_array()
@@ -1132,7 +1519,7 @@ async fn cancelling_never_started_queued_work_has_no_record_and_only_one_finish(
         }
     }
     let queued = queued.expect("a held engine must fill the bounded lane");
-    let reads = fixture.vault.calls().len();
+    let reads = fixture.key_calls().len();
     fixture
         .services
         .jobs
@@ -1151,7 +1538,7 @@ async fn cancelling_never_started_queued_work_has_no_record_and_only_one_finish(
         .as_array()
         .unwrap()
         .is_empty());
-    assert_eq!(fixture.vault.calls().len(), reads);
+    assert_eq!(fixture.key_calls().len(), reads);
     let observed: Vec<_> = fixture
         .observations()
         .into_iter()
@@ -1190,7 +1577,7 @@ async fn opaque_vault_version_skips_auth_report_without_losing_credential_observ
         "credential_invalid"
     );
     assert_eq!(
-        fixture.vault.calls(),
+        fixture.key_calls(),
         [VaultCall::GetScoped {
             credential_id: "fixture-credential".into()
         }]
@@ -1363,6 +1750,7 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
         clock: clock.clone(),
         routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),
         vault: Arc::new(ScopedVault::new(fixture.vault.clone())),
+        inventory: fixture.inventory.clone(),
         context: Arc::new(crate::context::with_inputs(
             Arc::new(RecordingContextInputs::new()),
             clock,
@@ -1636,7 +2024,7 @@ async fn refused_and_unanswered_failure_observations_retry_three_times_then_fini
                     provider_status: 401,
                 });
             }
-            assert_eq!(fixture.vault.calls(), calls);
+            assert_eq!(fixture.key_calls(), calls);
             assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
             fixture.advance_jobs(60_000).await;
             fixture
@@ -1778,7 +2166,7 @@ async fn auth_reporting_parses_u64_versions_even_without_observation_groups() {
                 provider_status: 401,
             });
         }
-        assert_eq!(fixture.vault.calls(), expected);
+        assert_eq!(fixture.key_calls(), expected);
         assert_eq!(
             fixture.status(&id).await.failure.unwrap().code,
             "credential_invalid"
