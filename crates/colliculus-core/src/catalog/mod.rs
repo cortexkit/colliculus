@@ -1,0 +1,103 @@
+//! Durable catalog answers, including authoritative negative answers.
+
+use crate::store::{Migration, Store, StoreResult};
+use rusqlite::{params, types::Type, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub wire_api: Option<String>,
+    pub price_states: BTreeMap<String, String>,
+}
+
+impl CatalogEntry {
+    pub fn is_priced(&self, rate_key: &str) -> bool {
+        matches!(
+            self.price_states.get(rate_key).map(String::as_str),
+            Some("priced" | "stated_zero")
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CatalogValue {
+    Entry(CatalogEntry),
+    Tombstone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogAnswer {
+    pub resolved_at_ms: Option<i64>,
+    pub value: CatalogValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogRecord {
+    pub resolved_at_ms: i64,
+    pub value: CatalogValue,
+}
+
+pub fn migrations() -> &'static [Migration] {
+    &[Migration {
+        module: "catalog",
+        version: 1,
+        sql: "CREATE TABLE catalog_records (
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            resolved_at_ms INTEGER NOT NULL CHECK (resolved_at_ms >= 0),
+            answer_json TEXT NOT NULL,
+            PRIMARY KEY (provider, model)
+        );",
+    }]
+}
+
+pub fn record(store: &Store, provider: &str, model: &str) -> StoreResult<Option<CatalogRecord>> {
+    store
+        .connection()
+        .query_row(
+            "SELECT resolved_at_ms, answer_json FROM catalog_records WHERE provider=?1 AND model=?2",
+            params![provider, model],
+            |row| {
+                let json: String = row.get(1)?;
+                let value = serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                })?;
+                Ok(CatalogRecord {
+                    resolved_at_ms: row.get(0)?,
+                    value,
+                })
+            },
+        )
+        .optional()
+}
+
+/// Resolve missing timestamps and compare versions in the same atomic write.
+/// Negative timestamps mean the source has no timestamp, not an older answer.
+pub fn apply(
+    store: &Store,
+    provider: &str,
+    model: &str,
+    answer: &CatalogAnswer,
+) -> StoreResult<bool> {
+    let json = serde_json::to_string(&answer.value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let changed = store.connection().execute(
+        "INSERT INTO catalog_records (provider, model, resolved_at_ms, answer_json)
+         VALUES (?1, ?2, COALESCE(?3,
+             (SELECT resolved_at_ms FROM catalog_records WHERE provider=?1 AND model=?2), 0), ?4)
+         ON CONFLICT(provider, model) DO UPDATE SET
+             resolved_at_ms=excluded.resolved_at_ms, answer_json=excluded.answer_json
+         WHERE excluded.resolved_at_ms >= catalog_records.resolved_at_ms",
+        params![
+            provider,
+            model,
+            answer.resolved_at_ms.filter(|timestamp| *timestamp >= 0),
+            json
+        ],
+    )?;
+    Ok(changed != 0)
+}
+
+#[cfg(test)]
+mod tests;

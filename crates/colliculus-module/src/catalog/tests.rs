@@ -1,0 +1,514 @@
+use super::{fake::RecordingCatalog, *};
+use colliculus_engines::rows::compiled_rows;
+use std::collections::VecDeque;
+
+const SEED: &str = include_str!("../../../colliculus-engines/src/rows/seed-fixture.json");
+
+type WireReply = Result<Vec<u8>, PeerError>;
+
+#[derive(Default)]
+struct WireTransport {
+    replies: Mutex<VecDeque<WireReply>>,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl WireTransport {
+    fn answer(&self, body: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(serde_json::to_vec(&body).unwrap()));
+    }
+
+    fn error(&self, body: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(PeerError::Refused(body)));
+    }
+}
+
+#[async_trait]
+impl PeerTransport for WireTransport {
+    async fn call(&self, method: &str, params: Value) -> WireReply {
+        self.calls.lock().unwrap().push((method.into(), params));
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(PeerError::Unavailable))
+    }
+}
+
+fn priced() -> Value {
+    json!({"state":"priced", "units":123, "exponent":9,
+        "currency":"USD", "unit_provenance":{"kind":"stated"}})
+}
+
+fn wire_answer(row: &EngineRow, timestamp: i64, state: Value) -> Value {
+    let mut facts = serde_json::Map::new();
+    facts.insert(
+        "wire.api".into(),
+        json!({"value":"https://catalog.example/v1","from":"provider"}),
+    );
+    for key in &row.rate_keys {
+        facts.insert(key.clone(), state.clone());
+    }
+    json!({"source":"models.dev", "catalog_version":9999,
+        "resolved_at_ms":timestamp,
+        "models":{format!("{}/{}", row.engine.provider, row.engine.model): facts}})
+}
+
+#[tokio::test]
+async fn protocol_client_reads_seed_wire_api_and_every_named_rate_key() {
+    let fixture: Value = serde_json::from_str(SEED).unwrap();
+    for (row, seed) in compiled_rows()
+        .unwrap()
+        .iter()
+        .zip(fixture["engines"].as_array().unwrap())
+    {
+        let transport = Arc::new(WireTransport::default());
+        let mut body = wire_answer(row, 123, priced());
+        let identity = format!("{}/{}", row.engine.provider, row.engine.model);
+        body["models"][&identity]["wire.api"]["value"] = seed["wire_api"].clone();
+        body["models"][&identity]["rate.unused"] = json!({"state":"not_a_rate"});
+        body["models"][&identity][format!("{}.above_context.200000", row.rate_keys[0])] =
+            json!({"state":"unpriced"});
+        body["models"]["other-provider/same-model"] =
+            json!({"wire.api":{"value":"https://wrong.example"}});
+        transport.answer(body);
+        let client = CatalogClient::new(transport.clone());
+        let answer = client
+            .get(&row.engine.provider, &row.engine.model, &row.rate_keys)
+            .await
+            .unwrap();
+        assert_eq!(answer.resolved_at_ms, Some(123));
+        let CatalogValue::Entry(entry) = answer.value else {
+            panic!("expected entry")
+        };
+        assert_eq!(entry.wire_api.as_deref(), seed["wire_api"].as_str());
+        assert_eq!(
+            entry.price_states,
+            row.rate_keys
+                .iter()
+                .map(|key| (key.clone(), "priced".into()))
+                .collect()
+        );
+        assert_eq!(
+            *transport.calls.lock().unwrap(),
+            vec![(
+                "catalog.get".into(),
+                json!({"provider_id":row.engine.provider,"model_id":row.engine.model})
+            )]
+        );
+        let request: fusiform_protocol::CatalogGetRequest =
+            serde_json::from_value(transport.calls.lock().unwrap()[0].1.clone()).unwrap();
+        assert_eq!(
+            request.provider_id.as_deref(),
+            Some(row.engine.provider.as_str())
+        );
+        assert_eq!(request.model_id.as_deref(), Some(row.engine.model.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn pinned_retired_and_unknown_replies_decode_as_tombstones() {
+    let fixture: Value = serde_json::from_str(SEED).unwrap();
+    let transport = Arc::new(WireTransport::default());
+    transport.answer(fixture["retired"].clone());
+    let sdk_error: subc_protocol::ErrorBody =
+        serde_json::from_value(fixture["unknown"].clone()).unwrap();
+    assert_eq!(sdk_error.detail, None);
+    transport.error(serde_json::to_value(sdk_error).unwrap());
+    let client = CatalogClient::new(transport);
+    for (provider, model) in [("poe", "google/veo-3"), ("openai", "unknown-model")] {
+        assert_eq!(
+            client.get(provider, model, &[]).await.unwrap(),
+            retired(None)
+        );
+    }
+}
+
+#[tokio::test]
+async fn wire_timestamp_not_catalog_version_orders_authoritative_answers() {
+    for state in [
+        json!({"state":"unpriced", "reason":"missing_rate"}),
+        Value::Null,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let transport = Arc::new(WireTransport::default());
+        transport.answer(wire_answer(&row(), 10, priced()));
+        let negative = if state.is_null() {
+            json!({"source":"models.dev", "catalog_version":1,"resolved_at_ms":20,"models":{},
+                "retired":[{"model":"openai/gpt-transcribe", "retired_at_ms":99999}]})
+        } else {
+            let mut body = wire_answer(&row(), 20, state);
+            body["catalog_version"] = json!(1);
+            body
+        };
+        transport.answer(negative);
+        let catalog = service(&path, Arc::new(CatalogClient::new(transport.clone())));
+        catalog.refresh(&row()).await.unwrap();
+        catalog.refresh(&row()).await.unwrap();
+        let negative = cached(&catalog);
+        assert_eq!(negative.resolved_at_ms, 20);
+        transport.answer(wire_answer(&row(), 10, priced()));
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog), negative);
+        drop(catalog);
+        let catalog = service(&path, Arc::new(CatalogClient::new(transport.clone())));
+        assert_eq!(
+            catalog.refresh(&row()).await,
+            Err(CatalogError::Unavailable)
+        );
+        assert_eq!(cached(&catalog), negative);
+        transport.answer(wire_answer(&row(), 30, priced()));
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog).resolved_at_ms, 30);
+        assert_eq!(cached(&catalog).value, answer(None, "priced").value);
+    }
+}
+
+#[tokio::test]
+async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let transport = Arc::new(WireTransport::default());
+    let catalog = service(
+        &directory.path().join("catalog.sqlite"),
+        Arc::new(CatalogClient::new(transport.clone())),
+    );
+    transport.answer(wire_answer(&row(), 30, priced()));
+    catalog.refresh(&row()).await.unwrap();
+    let body = json!({"source":"models.dev","catalog_version":50000,
+        "models":{"openai/gpt-transcribe":{}}});
+    transport.answer(body);
+    catalog.refresh(&row()).await.unwrap();
+    assert_eq!(
+        cached(&catalog),
+        CatalogRecord {
+            resolved_at_ms: 30,
+            value: CatalogValue::Entry(CatalogEntry {
+                wire_api: None,
+                price_states: BTreeMap::new()
+            })
+        }
+    );
+    transport.error(json!({"code":"no_coverage","message":"unknown provider \"openai\": fusiform has never recorded a model under that id"}));
+    catalog.refresh(&row()).await.unwrap();
+    assert_eq!(
+        cached(&catalog),
+        CatalogRecord {
+            resolved_at_ms: 30,
+            value: CatalogValue::Tombstone
+        }
+    );
+}
+
+#[tokio::test]
+async fn stated_zero_is_priced_but_billed_as_and_absent_rates_are_not() {
+    for (state, expected) in [
+        (json!({"state":"stated_zero"}), "stated_zero"),
+        (json!({"state":"billed_as","key":"rate.input"}), "billed_as"),
+    ] {
+        let transport = Arc::new(WireTransport::default());
+        transport.answer(wire_answer(&row(), 1, state));
+        let answer = CatalogClient::new(transport)
+            .get(
+                &row().engine.provider,
+                &row().engine.model,
+                &row().rate_keys,
+            )
+            .await
+            .unwrap();
+        let CatalogValue::Entry(entry) = answer.value else {
+            panic!("expected entry")
+        };
+        assert_eq!(entry.price_states[&row().rate_keys[0]], expected);
+        assert_eq!(
+            entry.is_priced(&row().rate_keys[0]),
+            expected == "stated_zero"
+        );
+        assert!(!entry.is_priced("rate.absent"));
+    }
+}
+
+#[tokio::test]
+async fn other_refusals_and_undecodable_wire_replies_keep_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let transport = Arc::new(WireTransport::default());
+    let catalog = service(
+        &directory.path().join("catalog.sqlite"),
+        Arc::new(CatalogClient::new(transport.clone())),
+    );
+    transport.answer(wire_answer(&row(), 30, priced()));
+    catalog.refresh(&row()).await.unwrap();
+    let original = cached(&catalog);
+    for error in [
+        json!({"code":"unavailable","reason":"warming"}),
+        json!({"code":"internal"}),
+        json!({"code":"missing_grant"}),
+        json!({"code":"bad_request"}),
+        json!({"code":"catalog_changed"}),
+    ] {
+        transport.error(error);
+        assert_eq!(catalog.refresh(&row()).await, Err(CatalogError::Refused));
+        assert_eq!(cached(&catalog), original);
+    }
+    let mut bad_timestamp = wire_answer(&row(), 50, priced());
+    bad_timestamp["resolved_at_ms"] = json!("50");
+    let mut bad_wire = wire_answer(&row(), 50, priced());
+    bad_wire["models"]["openai/gpt-transcribe"]["wire.api"] = json!("https://wrong-shape.example");
+    let mut paged = wire_answer(&row(), 50, priced());
+    paged["next_page_token"] = json!("not-an-unpaged-answer");
+    for body in [
+        json!({}),
+        bad_timestamp,
+        bad_wire,
+        paged,
+        wire_answer(&row(), 50, json!({"state":"priced"})),
+        wire_answer(&row(), 50, json!({"state":"unknown"})),
+        json!({"source":"models.dev","resolved_at_ms":50,"catalog_version":1,"models":{}}),
+    ] {
+        transport.answer(body);
+        assert_eq!(
+            catalog.refresh(&row()).await,
+            Err(CatalogError::InvalidReply)
+        );
+        assert_eq!(cached(&catalog), original);
+    }
+    transport
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Ok(b"not JSON".to_vec()));
+    assert_eq!(
+        catalog.refresh(&row()).await,
+        Err(CatalogError::InvalidReply)
+    );
+    assert_eq!(cached(&catalog), original);
+}
+
+struct HangingTransport;
+
+#[async_trait]
+impl PeerTransport for HangingTransport {
+    async fn call(&self, _method: &str, _params: Value) -> WireReply {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_protocol_client_bounds_transport_to_ten_seconds() {
+    let start = tokio::time::Instant::now();
+    let client = CatalogClient::new(Arc::new(HangingTransport));
+    assert_eq!(
+        client.get("provider", "model", &[]).await,
+        Err(CatalogError::Timeout)
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+}
+
+fn row() -> EngineRow {
+    compiled_rows().unwrap().remove(0)
+}
+
+fn answer(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
+    CatalogAnswer {
+        resolved_at_ms: timestamp,
+        value: CatalogValue::Entry(CatalogEntry {
+            wire_api: Some("https://catalog.example/v1".into()),
+            price_states: BTreeMap::from([(row().rate_keys[0].clone(), state.into())]),
+        }),
+    }
+}
+
+fn retired(timestamp: Option<i64>) -> CatalogAnswer {
+    CatalogAnswer {
+        resolved_at_ms: timestamp,
+        value: CatalogValue::Tombstone,
+    }
+}
+
+fn service(path: &std::path::Path, source: Arc<dyn CatalogSource>) -> CatalogService {
+    let mut store = Store::open(path).unwrap();
+    crate::service::migrate(&mut store).unwrap();
+    CatalogService::new(Arc::new(Mutex::new(store)), source)
+}
+
+fn cached(service: &CatalogService) -> CatalogRecord {
+    service
+        .record(&row().engine.provider, &row().engine.model)
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn authoritative_unpriced_and_retired_answers_survive_unreachable_restart() {
+    for negative in [answer(Some(20), "unpriced"), retired(Some(20))] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let source = Arc::new(RecordingCatalog::default());
+        source.push(Ok(answer(Some(10), "priced")));
+        source.push(Ok(negative.clone()));
+        let catalog = service(&path, source);
+        catalog.refresh(&row()).await.unwrap();
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog).value, negative.value);
+        drop(catalog);
+
+        let catalog = service(&path, Arc::new(RecordingCatalog::default()));
+        assert_eq!(
+            catalog.refresh(&row()).await,
+            Err(CatalogError::Unavailable)
+        );
+        assert_eq!(cached(&catalog).value, negative.value);
+        assert_eq!(cached(&catalog).resolved_at_ms, 20);
+    }
+}
+
+#[tokio::test]
+async fn older_price_cannot_undo_negative_before_or_after_restart() {
+    for negative in [answer(Some(20), "unpriced"), retired(Some(20))] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let source = Arc::new(RecordingCatalog::default());
+        source.push(Ok(negative.clone()));
+        source.push(Ok(answer(Some(10), "priced")));
+        let catalog = service(&path, source);
+        catalog.refresh(&row()).await.unwrap();
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog).value, negative.value);
+        drop(catalog);
+
+        let source = Arc::new(RecordingCatalog::default());
+        source.push(Ok(answer(Some(10), "priced")));
+        source.push(Ok(answer(Some(30), "priced")));
+        let catalog = service(&path, source);
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog).value, negative.value);
+        catalog.refresh(&row()).await.unwrap();
+        assert_eq!(cached(&catalog).value, answer(None, "priced").value);
+        assert_eq!(cached(&catalog).resolved_at_ms, 30);
+    }
+}
+
+#[tokio::test]
+async fn first_untimestamped_retirement_survives_restart_and_later_price_restores() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let source = Arc::new(RecordingCatalog::default());
+    source.push(Ok(retired(None)));
+    let catalog = service(&path, source);
+    catalog.refresh(&row()).await.unwrap();
+    assert_eq!(cached(&catalog).resolved_at_ms, 0);
+    drop(catalog);
+
+    let source = Arc::new(RecordingCatalog::default());
+    source.push(Err(CatalogError::Unavailable));
+    source.push(Ok(answer(Some(10), "priced")));
+    let catalog = service(&path, source);
+    assert_eq!(
+        catalog.refresh(&row()).await,
+        Err(CatalogError::Unavailable)
+    );
+    assert_eq!(cached(&catalog).value, CatalogValue::Tombstone);
+    assert_eq!(cached(&catalog).resolved_at_ms, 0);
+    catalog.refresh(&row()).await.unwrap();
+    assert_eq!(cached(&catalog).value, answer(None, "priced").value);
+    assert_eq!(cached(&catalog).resolved_at_ms, 10);
+}
+
+#[tokio::test]
+async fn nonanswers_leave_existing_record_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(RecordingCatalog::default());
+    source.push(Ok(answer(Some(30), "priced")));
+    let catalog = service(&directory.path().join("catalog.sqlite"), source.clone());
+    catalog.refresh(&row()).await.unwrap();
+    let original = cached(&catalog);
+    for error in [
+        CatalogError::Refused,
+        CatalogError::Unavailable,
+        CatalogError::InvalidReply,
+    ] {
+        source.push(Err(error));
+        assert_eq!(catalog.refresh(&row()).await, Err(error));
+        assert_eq!(cached(&catalog), original);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_times_out_at_ten_seconds_without_losing_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(RecordingCatalog::default());
+    source.push(Ok(retired(Some(20))));
+    let catalog = service(&directory.path().join("catalog.sqlite"), source.clone());
+    catalog.refresh(&row()).await.unwrap();
+    let original = cached(&catalog);
+    let _release = source.push_blocked(Ok(answer(Some(30), "priced")));
+    let ticket = catalog.trigger(&row());
+    source.wait_for_calls(2).await;
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    assert!(ticket.completed.borrow().generation < ticket.generation);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(ticket.wait().await, Err(CatalogError::Timeout));
+    assert_eq!(cached(&catalog), original);
+}
+
+#[tokio::test]
+async fn in_flight_triggers_coalesce_and_apply_before_next_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(RecordingCatalog::default());
+    let first = source.push_blocked(Ok(retired(Some(20))));
+    let second = source.push_blocked(Ok(answer(Some(10), "priced")));
+    let catalog = service(&directory.path().join("catalog.sqlite"), source.clone());
+    let first_ticket = catalog.trigger(&row());
+    source.wait_for_calls(1).await;
+    let tickets: Vec<_> = (0..8).map(|_| catalog.trigger(&row())).collect();
+    assert_eq!(source.calls().len(), 1);
+    first.add_permits(1);
+    source.wait_for_calls(2).await;
+    first_ticket.wait().await.unwrap();
+    // The second source call has started, so this checks persistence ordering,
+    // not merely the eventual outcome after both replies have been applied.
+    assert_eq!(cached(&catalog).value, CatalogValue::Tombstone);
+    assert_eq!(cached(&catalog).resolved_at_ms, 20);
+    second.add_permits(1);
+    for ticket in tickets {
+        ticket.wait().await.unwrap();
+    }
+    assert_eq!(source.calls().len(), 2);
+    assert_eq!(cached(&catalog).value, CatalogValue::Tombstone);
+    assert_eq!(cached(&catalog).resolved_at_ms, 20);
+}
+
+#[tokio::test]
+async fn independent_engine_reads_do_not_block_each_other_and_cancelled_waiters_do_not_strand_reads(
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(RecordingCatalog::default());
+    let first = source.push_blocked(Ok(retired(Some(20))));
+    let second = source.push_blocked(Ok(retired(Some(30))));
+    let catalog = service(&directory.path().join("catalog.sqlite"), source.clone());
+    drop(catalog.trigger(&row()));
+    source.wait_for_calls(1).await;
+    let mut other = row();
+    other.engine.provider = "another-provider".into();
+    let ticket = catalog.trigger(&other);
+    source.wait_for_calls(2).await;
+    second.add_permits(1);
+    ticket.wait().await.unwrap();
+    assert_eq!(
+        catalog
+            .record(&other.engine.provider, &other.engine.model)
+            .unwrap()
+            .unwrap()
+            .resolved_at_ms,
+        30
+    );
+    let pending = catalog.trigger(&row());
+    first.add_permits(1);
+    assert_eq!(pending.wait().await, Err(CatalogError::Unavailable));
+    assert_eq!(cached(&catalog).resolved_at_ms, 20);
+}

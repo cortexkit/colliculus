@@ -24,6 +24,7 @@ cortexkit-role-media.workspace = true
 cortexkit-role-media-conformance = { workspace = true, optional = true }
 cortexkit-role-routing.workspace = true
 cortexkit-claustrum-client.workspace = true
+fusiform-protocol.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
