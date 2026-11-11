@@ -240,6 +240,24 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
     assert_batch_coverage(&rows, &seed, &batch);
 }
 
+/// The batch fixture lists engines that must ship. Tests across the workspace
+/// skip a fixture entry with no compiled row, so a missing row would leave
+/// them passing without checking anything; this test fails instead.
+#[test]
+fn every_pinned_batch_engine_has_exactly_one_compiled_row() {
+    let batch: Value = serde_json::from_str(BATCH1).unwrap();
+    let rows = compiled_rows().unwrap();
+    for pinned in batch["engines"].as_array().unwrap() {
+        assert_eq!(
+            rows.iter().filter(|row| same_key(row, pinned)).count(),
+            1,
+            "pinned engine has no compiled row: {}/{}",
+            pinned["provider"],
+            pinned["model"],
+        );
+    }
+}
+
 #[test]
 #[should_panic(expected = "non-seed row must have exactly one batch fixture entry")]
 fn reverse_check_rejects_unpinned_compiled_row() {
