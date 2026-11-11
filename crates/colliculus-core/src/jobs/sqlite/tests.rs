@@ -388,6 +388,44 @@ fn output() -> JobOutput {
     JobOutput::Transcribe(TranscribeOutput::new("done".into(), vec![], false))
 }
 
+#[tokio::test]
+async fn shared_facts_admit_new_engines_and_replay_jobs_after_removal() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let declared = Arc::new(RwLock::new(vec![]));
+    let jobs = Jobs::with_shared_engines(
+        f.store.clone(),
+        f.clock.clone(),
+        declared.clone(),
+        f.options.clone(),
+        f.objects.clone(),
+        f.router.clone(),
+        None,
+    );
+    let submission = request("invented-live-job", Kind::Transcribe, 10);
+    assert_eq!(
+        jobs.submit("alice", submission.clone())
+            .await
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
+    *declared.write().unwrap() = f.engines.clone();
+    let accepted = jobs.submit("alice", submission.clone()).await.unwrap();
+    declared.write().unwrap().clear();
+    assert_eq!(
+        jobs.submit("alice", submission).await.unwrap().job_id,
+        accepted.job_id
+    );
+    assert_eq!(
+        jobs.submit("alice", request("invented-other-job", Kind::Transcribe, 10))
+            .await
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
+    jobs.shutdown().await.unwrap();
+}
+
 // These scheduler-only runners stand in for the usage service's start transaction.
 fn persist_test_start(store: &Mutex<Store>, id: &str) {
     let mut store = store.lock().unwrap();

@@ -76,6 +76,12 @@ impl Handler {
         self
     }
 
+    pub(super) fn set_module_handle(&self, handle: subc_client_rs::ModuleHandle) {
+        if let Some(sets) = self.0.sets.get() {
+            sets.set_module_handle(handle);
+        }
+    }
+
     pub fn routing_groups(&self) -> Option<&[String]> {
         self.0.routing_groups.get().map(Vec::as_slice)
     }
@@ -90,7 +96,19 @@ impl Handler {
     }
 
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
-        super::manifest::manifest_for(&self.0.catalog)
+        super::manifest::manifest_for(&self.catalog()?)
+    }
+
+    fn catalog(&self) -> Result<EngineCatalog, Refusal> {
+        match self.0.sets.get() {
+            Some(sets) => Ok(EngineCatalog::from_engines(
+                sets.declared()
+                    .read()
+                    .map_err(|_| internal_error("declared facts unavailable"))?
+                    .clone(),
+            )),
+            None => Ok(self.0.catalog.clone()),
+        }
     }
 
     /// Test principals enter the same request decoder and dispatcher as an SDK unary call.
@@ -307,8 +325,7 @@ impl Handler {
                             routing: services.routing.clone(),
                             clock: services.clock.clone(),
                             engines: self
-                                .0
-                                .catalog
+                                .catalog()?
                                 .facts
                                 .engines
                                 .iter()
@@ -324,7 +341,7 @@ impl Handler {
                     encode(serde_json::json!({"run_id":run_id}))
                 }
             }
-            "role.describe" => encode(&self.0.catalog.facts),
+            "role.describe" => encode(&self.catalog()?.facts),
             "colliculus.unpriced_engines" => {
                 let engines = self
                     .0

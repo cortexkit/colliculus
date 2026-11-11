@@ -17,8 +17,8 @@ pub use handler::{Handler, Services};
 pub use lifecycle::serve;
 pub use manifest::manifest;
 pub use sets::{
-    EngineSetPublisher, EngineSetSnapshot, EngineSets, PublishResult, UnpricedEngine,
-    UnsupportedPublisher,
+    EngineSetPublisher, EngineSetSnapshot, EngineSets, LivePublisher, PublishResult,
+    UnpricedEngine, UnsupportedPublisher,
 };
 
 #[cfg(test)]

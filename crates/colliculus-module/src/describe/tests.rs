@@ -16,6 +16,25 @@ fn transcription_engines(facts: &cortexkit_role_media::describe::Describe) -> [&
 }
 
 #[test]
+fn compiled_kind_and_model_never_repeat_across_providers() {
+    // Routers older than role-routing 0.7.12 reject a whole declaration when
+    // two providers share a kind/model pair. Drop this guard once routing runs
+    // 0.7.12 or later everywhere that consumes these declarations.
+    let mut providers = std::collections::BTreeMap::new();
+    for row in colliculus_engines::rows::compiled_rows().unwrap() {
+        let engine = row.engine;
+        if let Some(previous) =
+            providers.insert((engine.kind, engine.model), engine.provider.clone())
+        {
+            assert_eq!(
+                previous, engine.provider,
+                "kind/model repeats across providers"
+            );
+        }
+    }
+}
+
+#[test]
 fn default_catalog_keeps_production_groups_and_engines() {
     let catalog = EngineCatalog::default();
     assert_eq!(catalog.facts, describe().unwrap());

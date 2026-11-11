@@ -1,5 +1,6 @@
 use super::{
-    assemble, internal_error, migrate, AssemblyInputs, EngineSets, Handler, UnsupportedPublisher,
+    assembly::assemble_with_declared, internal_error, migrate, AssemblyInputs, EngineSets, Handler,
+    LivePublisher,
 };
 use crate::{
     catalog::{CatalogClient, CatalogService},
@@ -141,24 +142,27 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         rows.clone(),
         vault.clone(),
         catalog.clone(),
-        Arc::new(UnsupportedPublisher),
+        Arc::new(LivePublisher::default()),
     ));
     let declared = sets.initialize().await?;
     let facts = declared.facts.engines.clone();
     let handler = Handler::with_catalog(
-        assemble(AssemblyInputs {
-            store,
-            clock,
-            routing,
-            vault,
-            inventory: sets.inventory.clone(),
-            context,
-            engines,
-            rows,
-            catalog,
-            facts,
-            config,
-        })?,
+        assemble_with_declared(
+            AssemblyInputs {
+                store,
+                clock,
+                routing,
+                vault,
+                inventory: sets.inventory.clone(),
+                context,
+                engines,
+                rows,
+                catalog,
+                facts,
+                config,
+            },
+            sets.declared(),
+        )?,
         declared,
     )
     .with_engine_sets(sets);
@@ -170,9 +174,22 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
 pub async fn serve(handler: Handler) -> Result<(), Refusal> {
     let _signals = Signals::install().map_err(|_| internal_error("signal registration failed"))?;
     let stop = ModuleStopHandle::new();
-    let serving = ServeOptions::default()
-        .with_stop_handle(stop.clone())
-        .serve(handler.manifest()?, handler.clone());
+    let manifest = handler.manifest()?;
+    let (registered, registration) = tokio::sync::oneshot::channel();
+    // Recovery still runs while connecting, so an acknowledged module does not
+    // newly reject routes merely because HELLO finished before recovery began.
+    let serving = async {
+        if let Some((handle, serving)) = ServeOptions::default()
+            .with_stop_handle(stop.clone())
+            .serve_from_env_with_handle(manifest, handler.clone())
+            .await?
+        {
+            handler.set_module_handle(handle);
+            let _ = registered.send(());
+            serving.await?;
+        }
+        Ok::<(), subc_client_rs::SubcModuleError>(())
+    };
     tokio::pin!(serving);
     let recovered = tokio::select! {
         result = &mut serving => return result.map_err(|_| internal_error("module connection failed")),
@@ -185,7 +202,12 @@ pub async fn serve(handler: Handler) -> Result<(), Refusal> {
     }
     let result = tokio::select! {
         result = &mut serving => result.map_err(|_| internal_error("module connection failed")),
-        result = handler.drive() => {
+        result = async {
+            // Inventory changes must not be consumed before a publisher has
+            // the handle needed to acknowledge their declaration replacement.
+            registration.await.map_err(|_| internal_error("module connection failed"))?;
+            handler.drive().await
+        } => {
             stop.stop();
             let _ = serving.await;
             result
