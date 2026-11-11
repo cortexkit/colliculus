@@ -379,13 +379,12 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     );
     assert_eq!(
         manifest.capabilities.as_ref().unwrap().provides,
-        ["media-provider/v1", "flow-scopes/v1"]
+        ["media-provider/v1"]
     );
-    assert_eq!(
-        manifest.flow_operations.as_ref().unwrap(),
-        &["colliculus.unpriced_engines"]
-    );
-    manifest.validate_flow_operations().unwrap();
+    // Calls made inside a Basal flow (an automation acting for an agent) must
+    // not reach colliculus until its handler refuses them on every other
+    // operation.
+    assert!(manifest.flow_operations.is_none());
 }
 
 #[test]
@@ -394,10 +393,7 @@ fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() 
     let object = manifest.as_object_mut().unwrap();
     // Provenance describes the build, not which engines are available at startup.
     assert!(object.remove("provenance").is_some());
-    assert_eq!(
-        object.remove("flow_operations"),
-        Some(json!(["colliculus.unpriced_engines"]))
-    );
+    assert_eq!(object.remove("flow_operations"), None);
     let mut operations = vec![];
     for (kind, names) in [
         (
@@ -440,7 +436,7 @@ fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() 
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"}],
-            "capabilities":{"provides":["media-provider/v1","flow-scopes/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{"media-provider/v1":crate::describe::describe().unwrap()},
             "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}}
         })

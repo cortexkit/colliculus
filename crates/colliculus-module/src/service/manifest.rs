@@ -65,11 +65,14 @@ pub(super) fn manifest_for(
                 concurrency: Concurrency::ModuleManaged,
             }])
             .capabilities(Some(CapabilityDeclarations {
-                provides: vec!["media-provider/v1".into(), "flow-scopes/v1".into()],
+                // Not `flow-scopes/v1` yet. A flow is an automation Basal runs on
+                // an agent's behalf; declaring the capability lets the daemon route
+                // calls made inside a flow here, and the handler does not yet refuse
+                // such calls on every operation except `colliculus.unpriced_engines`.
+                provides: vec!["media-provider/v1".into()],
                 requires: vec![],
                 must_never_reach: vec![],
             }))
-            .flow_operations(Some(vec!["colliculus.unpriced_engines".into()]))
             .role_declarations(
                 [(
                     "media-provider/v1".into(),
