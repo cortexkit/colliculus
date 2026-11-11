@@ -270,6 +270,15 @@ async fn image_errors_keep_only_bounded_codes_and_exact_classification() {
             ClassifiedOutcome::Billing,
             None,
         ),
+        // Images share the transcription classifier, so a spent prepaid key is
+        // billing here too.
+        (
+            429,
+            "credit_balance_exhausted",
+            InvalidKeyRule::Legacy,
+            ClassifiedOutcome::Billing,
+            None,
+        ),
         (
             429,
             "rate_limit_exceeded",

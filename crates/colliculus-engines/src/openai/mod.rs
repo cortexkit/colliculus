@@ -9,6 +9,29 @@ use std::time::Duration;
 
 pub(crate) mod common;
 mod images;
+
+/// Maps an OpenAI error reply to an outcome. Shared by every OpenAI endpoint
+/// colliculus calls, so a billing code learned on one is honoured on all.
+pub(super) fn error_outcome(status: u16, code: Option<&str>, invalid_key: bool) -> common::Outcome {
+    match status {
+        _ if invalid_key => common::Outcome::CredentialInvalid,
+        // Both codes mean the key's paid balance is spent, not a burst limit:
+        // retrying cannot succeed. As billing, the attempt reports the key to
+        // routing, which then stops choosing it for a while.
+        // `credit_balance_exhausted` is what prepaid-credit keys return.
+        429 if matches!(
+            code,
+            Some("insufficient_quota" | "credit_balance_exhausted")
+        ) =>
+        {
+            common::Outcome::Billing
+        }
+        429 => common::Outcome::RateLimited,
+        400..=499 => common::Outcome::Refused,
+        _ => common::Outcome::Unavailable,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -96,25 +119,11 @@ impl Engine for OpenAi {
         if !reply.status.is_success() {
             let code = common::provider_code(reply.body.pointer("/error/code"));
             let status = reply.status.as_u16();
-            let outcome = match status {
-                _ if request.invalid_key_matches(status, &reply.body, status == 401) => {
-                    common::Outcome::CredentialInvalid
-                }
-                // Both codes mean the key's paid balance is spent, not a burst
-                // limit: retrying cannot succeed. As billing, the attempt reports
-                // the key to routing, which then stops choosing it for a while.
-                // `credit_balance_exhausted` is what prepaid-credit keys return.
-                429 if matches!(
-                    code.as_deref(),
-                    Some("insufficient_quota" | "credit_balance_exhausted")
-                ) =>
-                {
-                    common::Outcome::Billing
-                }
-                429 => common::Outcome::RateLimited,
-                400..=499 => common::Outcome::Refused,
-                _ => common::Outcome::Unavailable,
-            };
+            let outcome = error_outcome(
+                status,
+                code.as_deref(),
+                request.invalid_key_matches(status, &reply.body, status == 401),
+            );
             let hint = reply
                 .headers
                 .get("retry-after")

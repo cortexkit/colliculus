@@ -57,15 +57,11 @@ pub(super) async fn run(
     if !reply.status.is_success() {
         let code = common::provider_code(reply.body.pointer("/error/code"));
         let status = reply.status.as_u16();
-        let outcome = match status {
-            _ if request.invalid_key_matches(status, &reply.body, status == 401) => {
-                common::Outcome::CredentialInvalid
-            }
-            429 if code.as_deref() == Some("insufficient_quota") => common::Outcome::Billing,
-            429 => common::Outcome::RateLimited,
-            400..=499 => common::Outcome::Refused,
-            _ => common::Outcome::Unavailable,
-        };
+        let outcome = super::error_outcome(
+            status,
+            code.as_deref(),
+            request.invalid_key_matches(status, &reply.body, status == 401),
+        );
         let hint = reply
             .headers
             .get("retry-after")
