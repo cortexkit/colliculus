@@ -126,9 +126,8 @@ fn generate_speech(path: &std::path::Path, mime: &str) -> Vec<u8> {
     bytes
 }
 
-/// Asks routing for a decision as this test's own identity, through the same
-/// routing module names colliculus itself tries, and returns it only when
-/// routing chose `model`.
+/// Asks routing for a decision as this test's own identity and returns it only
+/// when routing chose `model`.
 async fn select(consumer: &SubcConsumer, smoke_consumer: &str, model: &str, mime: &str) -> String {
     let request = SelectEngineRequest::new(
         smoke_consumer,
@@ -138,27 +137,19 @@ async fn select(consumer: &SubcConsumer, smoke_consumer: &str, model: &str, mime
     );
     let body =
         serde_json::to_vec(&json!({"method": "route.select_engine", "params": request})).unwrap();
-    let mut reply = None;
-    for module_id in ["prefrontal-routing", "striatum"] {
-        if let Ok(bytes) = consumer
-            .call(
-                RouteTarget::ManagementSurface {
-                    module_id: module_id.into(),
-                },
-                BindIdentity::new("colliculus-smoke", "routing"),
-                body.clone(),
-                CallOptions::default(),
-            )
-            .await
-        {
-            reply = Some(bytes);
-            break;
-        }
-    }
-    let answer: SelectEngineAnswer = cortexkit_role_routing::wire::read_reply(
-        &reply.expect("route.select_engine failed on both routing module names"),
-    )
-    .expect("route.select_engine returned an invalid shape");
+    let reply = consumer
+        .call(
+            RouteTarget::ManagementSurface {
+                module_id: "striatum".into(),
+            },
+            BindIdentity::new("colliculus-smoke", "routing"),
+            body,
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("route.select_engine failed"));
+    let answer: SelectEngineAnswer = cortexkit_role_routing::wire::read_reply(&reply)
+        .expect("route.select_engine returned an invalid shape");
     assert_eq!(
         answer.engine.model, model,
         "routing chose {} for {mime}; adjust the requested format",
