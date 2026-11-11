@@ -344,6 +344,20 @@ fn cached(service: &CatalogService) -> CatalogRecord {
 }
 
 #[tokio::test]
+async fn external_trigger_notifies_subscriber_after_persistence() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(RecordingCatalog::default());
+    source.push(Ok(answer(Some(10), "priced")));
+    let catalog = service(&directory.path().join("catalog.sqlite"), source);
+    let mut changed = catalog.subscribe();
+    catalog.trigger(&row()).wait().await.unwrap();
+    assert!(changed.has_changed().unwrap());
+    changed.changed().await.unwrap();
+    assert_eq!(*changed.borrow_and_update(), 1);
+    assert_eq!(cached(&catalog).resolved_at_ms, 10);
+}
+
+#[tokio::test]
 async fn authoritative_unpriced_and_retired_answers_survive_unreachable_restart() {
     for negative in [answer(Some(20), "unpriced"), retired(Some(20))] {
         let directory = tempfile::tempdir().unwrap();

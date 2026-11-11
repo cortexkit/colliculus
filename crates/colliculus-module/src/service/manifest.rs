@@ -27,7 +27,7 @@ pub const QUERIES: &[&str] = &[
 
 // Module management operations are deliberately outside the media role contract.
 pub const OPERATOR_MUTATIONS: &[&str] = &["colliculus.eval_start"];
-pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status"];
+pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
     manifest_for(&crate::describe::EngineCatalog::default())
@@ -65,10 +65,11 @@ pub(super) fn manifest_for(
                 concurrency: Concurrency::ModuleManaged,
             }])
             .capabilities(Some(CapabilityDeclarations {
-                provides: vec!["media-provider/v1".into()],
+                provides: vec!["media-provider/v1".into(), "flow-scopes/v1".into()],
                 requires: vec![],
                 must_never_reach: vec![],
             }))
+            .flow_operations(Some(vec!["colliculus.unpriced_engines".into()]))
             .role_declarations(
                 [(
                     "media-provider/v1".into(),

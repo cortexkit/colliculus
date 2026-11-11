@@ -223,6 +223,7 @@ pub struct CatalogService {
     store: Arc<Mutex<Store>>,
     source: Arc<dyn CatalogSource>,
     reads: Arc<Mutex<ReadSlots>>,
+    changed: watch::Sender<u64>,
 }
 
 impl CatalogService {
@@ -231,7 +232,13 @@ impl CatalogService {
             store,
             source,
             reads: Arc::default(),
+            changed: watch::channel(0).0,
         }
+    }
+
+    /// A committed answer invalidates derived engine sets, even for external refreshes.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     pub fn record(
@@ -301,8 +308,12 @@ impl CatalogService {
             .store
             .lock()
             .map_err(|_| CatalogError::StoreUnavailable)?;
-        catalog::apply(&store, &row.engine.provider, &row.engine.model, &answer)
+        let applied = catalog::apply(&store, &row.engine.provider, &row.engine.model, &answer)
             .map_err(|_| CatalogError::StoreUnavailable)?;
+        drop(store);
+        if applied {
+            self.changed.send_modify(|generation| *generation += 1);
+        }
         Ok(())
     }
 

@@ -43,8 +43,10 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
         vec!["image/png".into()],
         LatencyClass::Batch,
     )]);
+    let store = Arc::new(Mutex::new(store));
+    let catalog = fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
     let services = assemble(AssemblyInputs {
-        store: Arc::new(Mutex::new(store)),
+        store,
         clock: Arc::new(PeerClock(peer.clone())),
         routing: Arc::new(RoutingPeerFake::new(peer.clone()).client()),
         vault: Arc::new(ScopedVault::new(vault.clone())),
@@ -55,7 +57,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
         )]
         .into(),
         rows,
-        bases,
+        catalog,
         facts: vec![Engine::new(
             Kind::Image,
             "fixture".into(),
@@ -371,8 +373,77 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "context.for_agent",
             "usage.read",
             "role.describe",
-            "colliculus.eval_status"
+            "colliculus.eval_status",
+            "colliculus.unpriced_engines"
         ]
+    );
+    assert_eq!(
+        manifest.capabilities.as_ref().unwrap().provides,
+        ["media-provider/v1", "flow-scopes/v1"]
+    );
+    assert_eq!(
+        manifest.flow_operations.as_ref().unwrap(),
+        &["colliculus.unpriced_engines"]
+    );
+    manifest.validate_flow_operations().unwrap();
+}
+
+#[test]
+fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() {
+    let mut manifest = serde_json::to_value(manifest().unwrap()).unwrap();
+    let object = manifest.as_object_mut().unwrap();
+    // Provenance describes the build, not which engines are available at startup.
+    assert!(object.remove("provenance").is_some());
+    assert_eq!(
+        object.remove("flow_operations"),
+        Some(json!(["colliculus.unpriced_engines"]))
+    );
+    let mut operations = vec![];
+    for (kind, names) in [
+        (
+            "mutate",
+            vec![
+                "media.upload_begin",
+                "media.upload_append",
+                "media.upload_commit",
+                "media.submit",
+                "media.cancel",
+                "usage.ack",
+                "colliculus.eval_start",
+            ],
+        ),
+        (
+            "query",
+            vec![
+                "media.upload_status",
+                "media.read",
+                "media.status",
+                "media.result",
+                "context.for_agent",
+                "usage.read",
+                "role.describe",
+                "colliculus.eval_status",
+                "colliculus.unpriced_engines",
+            ],
+        ),
+    ] {
+        operations.extend(
+            names
+                .into_iter()
+                .map(|name| json!({"name":name,"kind":kind})),
+        );
+    }
+    assert_eq!(
+        manifest,
+        json!({
+            "module_id":"colliculus", "module_version":env!("CARGO_PKG_VERSION"),
+            "protocol_ver":subc_protocol::PROTOCOL_VERSION,
+            "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
+                "observability":[], "identity_scope":[], "concurrency":"module_managed"}],
+            "capabilities":{"provides":["media-provider/v1","flow-scopes/v1"], "requires":[],"must_never_reach":[]},
+            "role_declarations":{"media-provider/v1":crate::describe::describe().unwrap()},
+            "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}}
+        })
     );
 }
 

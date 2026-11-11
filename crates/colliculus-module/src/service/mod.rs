@@ -5,14 +5,21 @@ use colliculus_core::store::{Migration, Store};
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 
 mod assembly;
+#[cfg(feature = "test-fakes")]
+pub mod fake;
 mod handler;
 mod lifecycle;
 mod manifest;
 mod routing_transport;
+mod sets;
 pub use assembly::{assemble, AssemblyInputs};
 pub use handler::{Handler, Services};
 pub use lifecycle::serve;
 pub use manifest::manifest;
+pub use sets::{
+    EngineSetPublisher, EngineSetSnapshot, EngineSets, PublishResult, UnpricedEngine,
+    UnsupportedPublisher,
+};
 
 #[cfg(test)]
 mod tests;

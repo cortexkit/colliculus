@@ -124,6 +124,7 @@ impl Fixture {
         .with_max_duration_ms(2_000);
         fact.bias_limit = options.bias_limit;
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
+        let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
         let services = assemble(AssemblyInputs {
             store: store.clone(),
             clock,
@@ -132,7 +133,7 @@ impl Fixture {
             context,
             engines: [((provider.into(), "fixture-model".into()), engine)].into(),
             rows,
-            bases,
+            catalog,
             facts: vec![fact],
             config,
         })
@@ -1355,6 +1356,8 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
         vec!["audio/wav".into()],
         LatencyClass::Batch,
     )]);
+    let catalog =
+        crate::service::fake::synthetic_catalog(fixture.store.clone(), &rows, bases.as_ref());
     let restarted = assemble(AssemblyInputs {
         store: fixture.store.clone(),
         clock: clock.clone(),
@@ -1371,7 +1374,7 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
         )]
         .into(),
         rows,
-        bases,
+        catalog,
         facts: vec![Fact::new(
             Kind::Transcribe,
             "fixture".into(),

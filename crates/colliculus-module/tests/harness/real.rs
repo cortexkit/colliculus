@@ -15,6 +15,11 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
         .map(|fact| ((fact.provider.clone(), fact.model.clone()), engine.clone()))
         .collect();
     let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
+    let catalog = colliculus_module::service::fake::synthetic_catalog(
+        fixtures.store.clone(),
+        &rows,
+        bases.as_ref(),
+    );
     assemble(AssemblyInputs {
         store: fixtures.store.clone(),
         clock: clock.clone(),
@@ -27,7 +32,7 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
         )),
         engines,
         rows,
-        bases,
+        catalog,
         facts,
         config,
     })
