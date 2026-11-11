@@ -17,6 +17,7 @@ cortexkit-role-media-conformance = { workspace = true, optional = true }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 symphonia.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
