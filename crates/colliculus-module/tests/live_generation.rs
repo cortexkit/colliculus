@@ -36,7 +36,7 @@ use cortexkit_role_media::{
         SynthesizeInput, VideoInput,
     },
     objects::{MediaValue, ReadAnswer},
-    usage::{check_usage_record, MeasurementRole, UsageRecord, UsageStatus},
+    usage::{check_usage_record, MeasurementRole, Unit, UsageRecord, UsageStatus},
     CHUNK_MAX,
 };
 use cortexkit_role_routing::select_engine::{
@@ -74,8 +74,20 @@ async fn call<T: DeserializeOwned>(
             CallOptions::default(),
         )
         .await
-        // Do not print wire errors: provider failures can include sensitive text.
-        .unwrap_or_else(|_| panic!("{method} failed; inspect the daemon's redacted diagnostics"));
+        // Print only a module refusal's code and field: messages and other errors
+        // can carry provider text, which an operator log must not hold.
+        .unwrap_or_else(|error| match error {
+            subc_client_rs::consumer::CallError::Module(body) => panic!(
+                "{method} refused: {} {}",
+                body.code,
+                body.detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("field"))
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            ),
+            _ => panic!("{method} failed; inspect the daemon's redacted diagnostics"),
+        });
     cortexkit_role_media::wire::read_reply(&reply)
         .unwrap_or_else(|_| panic!("{method} returned an invalid shape"))
 }
@@ -214,16 +226,27 @@ async fn live_generation() {
     }
     println!("routing chose {}/{model}", selected.engine.provider);
 
+    let is_synthesize = matches!(kind, Kind::Synthesize);
     let input = match kind {
         Kind::Synthesize => {
-            let voice = if selected.engine.provider == "google" {
-                "Kore"
-            } else {
-                "default"
-            };
+            // Use a voice the chosen engine declares, so the check never depends on
+            // a vendor's default-voice naming.
+            let described: Value = call(&consumer, "colliculus", "role.describe", json!({})).await;
+            let voice = described["engines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|engine| {
+                    engine["kind"] == "synthesize"
+                        && engine["provider"] == selected.engine.provider.as_str()
+                        && engine["model"] == model.as_str()
+                })
+                .and_then(|engine| engine["voices"][0].as_str())
+                .expect("the chosen engine declares at least one voice")
+                .to_owned();
             JobInput::Synthesize(SynthesizeInput::new(
                 "This is a short speech synthesis check.".into(),
-                voice.into(),
+                voice,
                 format.clone(),
             ))
         }
@@ -343,11 +366,20 @@ async fn live_generation() {
             measurement.quantity
         );
     }
-    assert!(
-        record
+    // Token-billed engines report the generated media under its own role. A
+    // character-billed speech engine bills only its input text, so a character
+    // measurement is its whole charge.
+    let character_billed = is_synthesize
+        && record
             .measurements
             .iter()
-            .any(|measurement| measurement.role == generated_role),
+            .any(|measurement| measurement.unit == Unit::Character);
+    assert!(
+        character_billed
+            || record
+                .measurements
+                .iter()
+                .any(|measurement| measurement.role == generated_role),
         "usage must report the generated media under its own role"
     );
     consumer.close().await;
