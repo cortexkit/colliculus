@@ -128,6 +128,82 @@ async fn auth_report_refusal_is_safe_and_is_not_retried() {
     assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn sdk_read_carries_the_vault_descriptor_with_the_served_key() {
+    let (vault, _) = vault(vec![Ok(serde_json::to_vec(&json!({"result": {
+        "payload": [1, 2, 3],
+        "record_version": 4,
+        "auth": {"header": "xi-api-key", "scheme": "raw"},
+        "hosts": ["invented.invalid"],
+        "invalid_key": {"status": 401, "error_code": "invalid_api_key", "error_code_field": "/detail/status"},
+    }}))
+    .unwrap())]);
+    let credential = vault
+        .get_scoped("invented-descriptor-credential")
+        .await
+        .unwrap();
+    assert_eq!(
+        credential.descriptor,
+        KeyDescriptor {
+            auth: Some(AuthDescriptor {
+                header: "xi-api-key".into(),
+                scheme: AuthScheme::Raw,
+            }),
+            hosts: Some(vec!["invented.invalid".into()]),
+            invalid_key: Some(InvalidKeyEvidence {
+                status: 401,
+                error_code: Some("invalid_api_key".into()),
+                error_code_field: Some("/detail/status".into()),
+            }),
+        }
+    );
+    // The descriptor moves out of the client's record; it is not kept twice.
+    assert!(credential.credential.auth.is_none() && credential.credential.hosts.is_none());
+}
+
+#[tokio::test]
+async fn sdk_read_bearer_scheme_and_empty_hosts_are_preserved() {
+    let (vault, _) = vault(vec![Ok(serde_json::to_vec(&json!({"result": {
+        "payload": [1],
+        "record_version": 1,
+        "auth": {"header": "authorization", "scheme": "bearer"},
+        "hosts": [],
+        "invalid_key": null,
+    }}))
+    .unwrap())]);
+    let descriptor = vault
+        .get_scoped("invented-bearer-credential")
+        .await
+        .unwrap()
+        .descriptor;
+    assert_eq!(descriptor.auth.unwrap().scheme, AuthScheme::Bearer);
+    // An explicit empty list allows no host; it must not fall back to compiled hosts.
+    assert_eq!(descriptor.hosts, Some(vec![]));
+    assert_eq!(descriptor.invalid_key, None);
+}
+
+#[test]
+fn fusiform_provider_id_maps_any_provider_and_wins_over_routing_ids() {
+    let row = ListedCredential {
+        id: "invented-fusiform-credential".into(),
+        categories: vec!["media-provider".into()],
+        fusiform_provider_id: Some("elevenlabs".into()),
+        provider_ids: vec!["openai".into()],
+        hosts: Some(vec!["invented.invalid".into()]),
+        state: "active".into(),
+        ..ListedCredential::default()
+    };
+    assert_eq!(
+        map_listed(row),
+        vec![ListedKey {
+            credential_id: "invented-fusiform-credential".into(),
+            provider: Some("elevenlabs".into()),
+            usable: true,
+            hosts: Some(vec!["invented.invalid".into()]),
+        }]
+    );
+}
+
 #[test]
 fn legacy_listing_maps_only_explicit_openai_and_google_provider_ids() {
     let row = ListedCredential {
@@ -178,18 +254,30 @@ async fn sdk_list_sends_metadata_only_and_maps_the_scoped_rows() {
     let (vault, transport) = vault(vec![Ok(serde_json::to_vec(&json!({"result": {
         "credentials": [{ "id": "invented-listed-credential", "categories": ["media-provider"],
             "type": "api_key", "serves": [], "provider_ids": ["openai"],
-            "state": "active", "record_version": 3, "operations": ["read"] }],
+            "state": "active", "record_version": 3, "operations": ["read"] },
+            { "id": "invented-catalog-credential", "categories": ["media-provider"],
+            "type": "api_key", "serves": [], "provider_ids": [],
+            "fusiform_provider_id": "elevenlabs", "hosts": ["invented.invalid"],
+            "state": "active", "record_version": 5, "operations": ["read"] }],
         "view": "invented-view"
     }}))
     .unwrap())]);
     assert_eq!(
         vault.list().await.unwrap(),
-        vec![ListedKey {
-            credential_id: "invented-listed-credential".into(),
-            provider: Some("openai".into()),
-            usable: true,
-            hosts: None,
-        }]
+        vec![
+            ListedKey {
+                credential_id: "invented-listed-credential".into(),
+                provider: Some("openai".into()),
+                usable: true,
+                hosts: None,
+            },
+            ListedKey {
+                credential_id: "invented-catalog-credential".into(),
+                provider: Some("elevenlabs".into()),
+                usable: true,
+                hosts: Some(vec!["invented.invalid".into()]),
+            },
+        ]
     );
     assert_eq!(
         *transport.calls.lock().unwrap(),

@@ -1,9 +1,10 @@
 use super::*;
 use crate::peers::{PeerError, PeerTransport, SubcPeerTransport};
-use colliculus_engines::engine::KeyDescriptor;
+use colliculus_engines::engine::{AuthDescriptor, AuthScheme, InvalidKeyEvidence, KeyDescriptor};
 use cortexkit_claustrum_client::{
-    decode_wire_error, ClaustrumCredentialResolver, CredentialGetTarget, CredentialResolver,
-    CredentialResolverFuture, ListedCredential, WatchNotice,
+    decode_wire_error, AuthScheme as ClientAuthScheme, ClaustrumCredentialResolver,
+    CredentialGetTarget, CredentialResolver, CredentialResolverFuture, ListedCredential,
+    WatchNotice,
 };
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
@@ -41,10 +42,30 @@ impl KeySource for ClientSource {
         &self,
         credential_id: &str,
     ) -> Result<ScopedCredential, CredentialResolverError> {
+        let mut credential = self.resolver.get_scoped(credential_id).await?;
+        // Older vaults omit these fields; the default descriptor keeps such keys on
+        // the compiled per-provider settings.
+        let descriptor = KeyDescriptor {
+            auth: credential.auth.take().map(|auth| AuthDescriptor {
+                header: auth.header,
+                scheme: match auth.scheme {
+                    ClientAuthScheme::Bearer => AuthScheme::Bearer,
+                    ClientAuthScheme::Raw => AuthScheme::Raw,
+                },
+            }),
+            hosts: credential.hosts.take(),
+            invalid_key: credential
+                .invalid_key
+                .take()
+                .map(|evidence| InvalidKeyEvidence {
+                    status: evidence.status,
+                    error_code: evidence.error_code,
+                    error_code_field: evidence.error_code_field,
+                }),
+        };
         Ok(ScopedCredential {
-            credential: self.resolver.get_scoped(credential_id).await?,
-            // This client version has no descriptor fields, so it must remain legacy.
-            descriptor: KeyDescriptor::default(),
+            credential,
+            descriptor,
         })
     }
 
@@ -128,16 +149,22 @@ fn map_listed(row: ListedCredential) -> Vec<ListedKey> {
     {
         return Vec::new();
     }
-    // `serves` names model vendors, not mapped provider identities or reachability.
-    let mut providers: Vec<_> = row
-        .provider_ids
-        .iter()
-        .filter_map(|id| match id.as_str() {
-            "openai" => Some("openai"),
-            "google" => Some("google"),
-            _ => None,
-        })
-        .collect();
+    // The vault's Fusiform provider id is the same id engine rows use, so it maps
+    // any provider. Without it (older vaults), only the two providers with
+    // compiled settings are mapped from the stored routing ids. `serves` names
+    // model vendors, not mapped provider identities or reachability.
+    let mut providers: Vec<_> = match &row.fusiform_provider_id {
+        Some(id) => vec![id.as_str()],
+        None => row
+            .provider_ids
+            .iter()
+            .filter_map(|id| match id.as_str() {
+                "openai" => Some("openai"),
+                "google" => Some("google"),
+                _ => None,
+            })
+            .collect(),
+    };
     providers.sort_unstable();
     providers.dedup();
     let providers = if providers.is_empty() {
@@ -151,7 +178,7 @@ fn map_listed(row: ListedCredential) -> Vec<ListedKey> {
             credential_id: row.id.clone(),
             provider: provider.map(str::to_owned),
             usable: row.state == "active",
-            hosts: None,
+            hosts: row.hosts.clone(),
         })
         .collect()
 }

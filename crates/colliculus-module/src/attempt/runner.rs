@@ -504,7 +504,12 @@ impl AttemptRunner {
                             )
                             .await;
                         }
-                        Some(InvalidKeyRule::Vault(evidence)) => {
+                        // The vault records a key's rejection reply as an observation
+                        // but accepts reports only for 401 and 403. Google's
+                        // observation is a 400, so that key goes to routing only.
+                        Some(InvalidKeyRule::Vault(evidence))
+                            if matches!(evidence.status, 401 | 403) =>
+                        {
                             if let Ok(version) = version.parse::<u64>() {
                                 let _ = self
                                     .services
@@ -513,7 +518,7 @@ impl AttemptRunner {
                                     .await;
                             }
                         }
-                        Some(InvalidKeyRule::Never) | None => {}
+                        Some(InvalidKeyRule::Vault(_) | InvalidKeyRule::Never) | None => {}
                     }
                 }
             }

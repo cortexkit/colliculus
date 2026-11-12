@@ -267,7 +267,7 @@ fn measurement() -> Value {
 }
 
 #[tokio::test]
-async fn descriptor_invalid_key_reports_vendor_status_best_effort_without_changing_observations() {
+async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
     use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
     use colliculus_engines::engine::{
         AuthDescriptor, AuthScheme, InvalidKeyEvidence, KeyDescriptor,
@@ -326,19 +326,19 @@ async fn descriptor_invalid_key_reports_vendor_status_best_effort_without_changi
         let failure = fixture.status(&id).await.failure.unwrap();
         assert_eq!(failure.code, "credential_invalid");
         assert_eq!(failure.class, RefusalClass::Permanent);
-        assert_eq!(
-            fixture.key_calls(),
-            [
-                VaultCall::GetScoped {
-                    credential_id: "fixture-credential".into()
-                },
-                VaultCall::ReportAuthFailure {
-                    credential_id: "fixture-credential".into(),
-                    record_version: 7,
-                    provider_status: status
-                },
-            ]
-        );
+        // The vault accepts invalid-key reports for 401 and 403 only. Google's
+        // observed rejection is a 400, so it reaches routing but not the vault.
+        let mut expected = vec![VaultCall::GetScoped {
+            credential_id: "fixture-credential".into(),
+        }];
+        if status == 403 {
+            expected.push(VaultCall::ReportAuthFailure {
+                credential_id: "fixture-credential".into(),
+                record_version: 7,
+                provider_status: status,
+            });
+        }
+        assert_eq!(fixture.key_calls(), expected);
         assert_eq!(
             fixture
                 .observations()
