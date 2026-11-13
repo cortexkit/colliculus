@@ -1,7 +1,10 @@
 use super::*;
 use crate::peers::{fake::RecordingContextInputs, PeerError};
 use colliculus_core::{clock::Clock, context::ContextInputs};
-use cortexkit_role_media::bias::{BiasPack, ContextAnswer, ContextRequest, PackPurpose};
+use cortexkit_role_media::{
+    bias::{BiasPack, ContextAnswer, ContextRequest, MediaPrivacy, PackPurpose},
+    describe::Kind,
+};
 use serde_json::{json, Value};
 
 fn fleet(token: &str, name: &str) -> Value {
@@ -133,6 +136,45 @@ fn weight(pack: &BiasPack, text: &str) -> f64 {
 }
 
 #[tokio::test]
+async fn stream_transcribe_privacy_is_served_from_empty_and_transcribe_only_configs() {
+    for (text, media, bias_remote) in [
+        ("", MediaPrivacy::RemoteAllowed, true),
+        (
+            "[privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false",
+            MediaPrivacy::LocalOnly,
+            false,
+        ),
+    ] {
+        let config = crate::config::Config::from_toml(text).unwrap();
+        let fake = RecordingContextInputs::new();
+        directory(&fake, 2);
+        let service = with_inputs(Arc::new(fake), Arc::new(FixedClock), &config);
+        for purpose in [PackPurpose::Bias, PackPurpose::Front] {
+            let answer = service
+                .for_agent(
+                    "reserved:callosum",
+                    ContextRequest::new("agent".into(), purpose),
+                )
+                .await
+                .unwrap();
+            let privacy = match answer {
+                ContextAnswer::Bias(pack) => pack.privacy,
+                ContextAnswer::Front(pack) => pack.privacy,
+                answer => panic!("expected full pack, got {answer:?}"),
+            };
+            for kind in [Kind::Transcribe, Kind::StreamTranscribe] {
+                let rule = &privacy[&kind];
+                assert_eq!(rule.media, media, "{text:?}: {purpose:?}, {kind:?}");
+                assert_eq!(
+                    rule.bias_remote, bias_remote,
+                    "{text:?}: {purpose:?}, {kind:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn each_build_locates_the_current_session_and_reads_exact_magic_context_params() {
     let fake = RecordingContextInputs::new();
     directory(&fake, 2);
@@ -157,7 +199,8 @@ async fn each_build_locates_the_current_session_and_reads_exact_magic_context_pa
     assert_eq!(
         serde_json::to_value(&first.privacy).unwrap(),
         json!({
-            "transcribe": {"media": "remote_allowed", "bias_remote": true}
+            "transcribe": {"media": "remote_allowed", "bias_remote": true},
+            "stream_transcribe": {"media": "remote_allowed", "bias_remote": true}
         })
     );
     let calls = fake.calls();

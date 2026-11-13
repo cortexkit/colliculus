@@ -297,7 +297,7 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
     );
     assert_eq!(
         pack.version,
-        "552a83722dc11dbe55232f5e4c9b74ea498ecf47c19fa6fffd73be6eb4681b98"
+        "c17ad4464a016f75893ab76722a07ae30b3d7962f75ca777fe0df62c92200cd9"
     );
     assert_eq!(
         pack.version,
@@ -308,21 +308,24 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
         )
         .version
     );
-    assert_eq!(pack.privacy.len(), 1);
-    let rule = &pack.privacy[&Kind::Transcribe];
-    assert_eq!(
-        rule.media,
-        cortexkit_role_media::bias::MediaPrivacy::RemoteAllowed
-    );
-    assert!(rule.bias_remote);
+    assert_eq!(pack.privacy.len(), 2);
+    for kind in [Kind::Transcribe, Kind::StreamTranscribe] {
+        let rule = &pack.privacy[&kind];
+        assert_eq!(
+            rule.media,
+            cortexkit_role_media::bias::MediaPrivacy::RemoteAllowed
+        );
+        assert!(rule.bias_remote);
+    }
     let front = builder.build_front("Agent", 100).unwrap();
     let ContextAnswer::Front(front) = front else {
         panic!("expected front pack")
     };
     assert_eq!(
         front.version,
-        "50d674e6cf5c000297cdd1e263e657ae98d2178188faf64db7e37ef91f707d4a"
+        "210e2ba2b85209afc2c0c7b7aa5a560bdbd7ecaeab473c8dd47c1f562fd48b06"
     );
+    assert_eq!(front.privacy, pack.privacy);
     assert!(front.memories.is_empty());
     assert_eq!(front.board, serde_json::json!({}));
     assert_eq!(front.recent, serde_json::json!({}));

@@ -32,10 +32,16 @@ pub struct Config {
 }
 
 fn default_privacy() -> Privacy {
-    BTreeMap::from([(
-        Kind::Transcribe,
-        PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
-    )])
+    BTreeMap::from([
+        (
+            Kind::Transcribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+        ),
+        (
+            Kind::StreamTranscribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+        ),
+    ])
 }
 
 fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D::Error> {
@@ -46,6 +52,14 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
         bias_remote: bool,
     }
     let rules = BTreeMap::<Kind, Rule>::deserialize(deserializer)?;
+    let inherited_stream_rule = if rules.contains_key(&Kind::StreamTranscribe) {
+        None
+    } else {
+        // Older configs must tighten live microphone audio along with uploaded transcription.
+        rules
+            .get(&Kind::Transcribe)
+            .map(|rule| PrivacyRule::new(rule.media, rule.bias_remote))
+    };
     let mut privacy = default_privacy();
     for (kind, rule) in rules {
         if kind.group().is_none() {
@@ -55,6 +69,9 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
             )));
         }
         privacy.insert(kind, PrivacyRule::new(rule.media, rule.bias_remote));
+    }
+    if let Some(rule) = inherited_stream_rule {
+        privacy.insert(Kind::StreamTranscribe, rule);
     }
     Ok(privacy)
 }
@@ -175,10 +192,16 @@ mod tests {
         assert_eq!(config.bias_remote_providers, ["openai", "google"]);
         assert_eq!(config.usage_reader, "reserved:astrocyte");
         assert_eq!(config.context_readers, ["reserved:callosum"]);
-        assert_eq!(config.privacy.len(), 1);
-        let privacy = &config.privacy[&Kind::Transcribe];
-        assert_eq!(privacy.media, MediaPrivacy::RemoteAllowed);
-        assert!(privacy.bias_remote);
+        assert_eq!(config.privacy.len(), 2);
+        assert_eq!(
+            config.privacy,
+            colliculus_core::context::ContextConfig::default().privacy
+        );
+        for kind in [Kind::Transcribe, Kind::StreamTranscribe] {
+            let privacy = &config.privacy[&kind];
+            assert_eq!(privacy.media, MediaPrivacy::RemoteAllowed);
+            assert!(privacy.bias_remote);
+        }
         assert_eq!(config.transcribe_concurrency, 2);
         assert_eq!(config.queue_depth, 32);
         assert_eq!(config.queue_full_retry_ms, 5000);
@@ -192,6 +215,34 @@ mod tests {
             Config::load_path(&dir.path().join("absent.toml")).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn explicit_stream_transcribe_privacy_overrides_inheritance() {
+        for text in [
+            "[privacy.stream_transcribe]\nmedia = 'local_only'\nbias_remote = false",
+            "[privacy.transcribe]\nmedia = 'remote_allowed'\nbias_remote = true\n\
+             [privacy.stream_transcribe]\nmedia = 'local_only'\nbias_remote = false",
+        ] {
+            let config = Config::from_toml(text).unwrap();
+            let transcribe = &config.privacy[&Kind::Transcribe];
+            assert_eq!(transcribe.media, MediaPrivacy::RemoteAllowed);
+            assert!(transcribe.bias_remote);
+            let stream = &config.privacy[&Kind::StreamTranscribe];
+            assert_eq!(stream.media, MediaPrivacy::LocalOnly);
+            assert!(!stream.bias_remote);
+        }
+        let config = Config::from_toml(
+            "[privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
+             [privacy.stream_transcribe]\nmedia = 'remote_allowed'\nbias_remote = true",
+        )
+        .unwrap();
+        let stream = &config.privacy[&Kind::StreamTranscribe];
+        assert_eq!(stream.media, MediaPrivacy::RemoteAllowed);
+        assert!(stream.bias_remote);
+        let transcribe = &config.privacy[&Kind::Transcribe];
+        assert_eq!(transcribe.media, MediaPrivacy::LocalOnly);
+        assert!(!transcribe.bias_remote);
     }
 
     #[test]
