@@ -18,10 +18,16 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             context_readers: vec!["reserved:callosum".into()],
-            privacy: BTreeMap::from([(
-                Kind::Transcribe,
-                PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
-            )]),
+            privacy: BTreeMap::from([
+                (
+                    Kind::Transcribe,
+                    PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+                ),
+                (
+                    Kind::StreamTranscribe,
+                    PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+                ),
+            ]),
             pack_max_bytes: 65536,
         }
     }
