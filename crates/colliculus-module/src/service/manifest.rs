@@ -85,14 +85,48 @@ pub(super) fn role_declarations(
 {
     let declaration =
         serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
-    Ok([(
-        "media-provider/v1".into(),
-        declaration
+    let consumers = serde_json::to_value(consumer_declarations())
+        .map_err(|_| internal_error("consumer encoding"))?;
+    let object = |value: serde_json::Value, what| {
+        value
             .as_object()
             .cloned()
-            .ok_or_else(|| internal_error("describe shape"))?,
-    )]
+            .ok_or_else(|| internal_error(what))
+    };
+    Ok([
+        (
+            "media-provider/v1".into(),
+            object(declaration, "describe shape")?,
+        ),
+        ("routing/v1".into(), object(consumers, "consumer shape")?),
+    ]
     .into())
+}
+
+/// The routing names that media work is selected under. Colliculus owns them,
+/// but it never selects: the person's apps choose an engine and colliculus
+/// spends against that choice. So each name lists Callosum, which relays every
+/// phone selection under its own attested identity, as its selector. Which
+/// devices reach Callosum is Callosum's own permission list. Names for
+/// dictation and live calls arrive with those features.
+pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
+    use cortexkit_role_routing::{
+        declarations::{ConsumerDeclaration, DemandDefaults},
+        placement::Kind,
+    };
+    let consumer = |name: &str, kind| {
+        ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
+            DemandDefaults::new()
+                .with_kind(kind)
+                .with_selectors(vec!["callosum".into()]),
+        )
+    };
+    cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![
+        consumer("voice_message", Kind::Transcribe),
+        consumer("speech", Kind::Synthesize),
+        consumer("image", Kind::Image),
+        consumer("video", Kind::Video),
+    ])
 }
 
 /// The commit this binary was built from, as the placement script and the

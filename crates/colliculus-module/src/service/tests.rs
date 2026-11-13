@@ -438,10 +438,41 @@ fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() 
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"}],
             "capabilities":{"provides":["media-provider/v1"], "requires":[],"must_never_reach":[]},
-            "role_declarations":{"media-provider/v1":crate::describe::describe().unwrap()},
+            "role_declarations":{
+                "media-provider/v1":crate::describe::describe().unwrap(),
+                "routing/v1":expected_consumer_slot(),
+            },
             "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}}
         })
     );
+}
+
+/// The exact routing names colliculus declares, pinned as wire bytes so a
+/// rename or a dropped selector shows up here before it reaches routing.
+fn expected_consumer_slot() -> Value {
+    let consumer = |name: &str, kind: &str| json!({"name": format!("colliculus.{name}"), "kind": kind, "selectors": ["callosum"]});
+    json!({"consumers": [
+        consumer("voice_message", "transcribe"),
+        consumer("speech", "synthesize"),
+        consumer("image", "image"),
+        consumer("video", "video"),
+    ]})
+}
+
+#[test]
+fn consumer_slot_passes_a_declaring_routers_validation() {
+    let slot = super::manifest::consumer_declarations();
+    slot.validate_serving(&["consumer_declarations"]).unwrap();
+    let decoded = cortexkit_role_routing::parse_consumer_declarations_serving(
+        &expected_consumer_slot(),
+        &["consumer_declarations"],
+    )
+    .unwrap();
+    assert_eq!(decoded.consumers.len(), 4);
+    assert!(decoded
+        .consumers
+        .iter()
+        .all(|consumer| consumer.name.starts_with("colliculus.")));
 }
 
 #[tokio::test]

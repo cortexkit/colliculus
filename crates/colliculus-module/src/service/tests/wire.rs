@@ -57,6 +57,8 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     let engines = vec![crate::describe::engines()[0].clone()];
     let expected = json!({"op":"catalog.update_role_declarations", "role_declarations":{
         "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
+        // The update replaces the whole map, so it must carry the routing names too.
+        "routing/v1":super::expected_consumer_slot(),
     }});
     let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
         let update = read_frame(&mut stream).await;
