@@ -129,35 +129,33 @@ impl Engine for Elevenlabs {
                 outcome, code, hint, id, duration, FAILURE,
             ));
         }
-        // ElevenLabs bills text-to-speech in dollars per input character
-        // (https://elevenlabs.io/pricing/api). Its `character-cost` header is not
-        // in that unit: on Flash it reports about half the text's length, a
-        // credit count the API reference never defines. So the header is kept as
-        // unpriced evidence. The character count, which colliculus makes itself,
-        // stays an unpriced reading until usage records can carry a source meaning
-        // "computed from the request under the vendor's documented billing rule";
-        // today's sources are only the vendor's reply and colliculus's own reading.
-        let credits = headers
+        // ElevenLabs bills text-to-speech per character, and its `character-cost`
+        // header is that billed count: the request-stitching guide says it "shows
+        // the cost of the generation in characters", and the account's usage
+        // statistics for three Flash jobs matched the headers (60), not the
+        // text's length (117). Flash's discount shows up in the count, not the
+        // price. Without the header, the text's own character count is only an
+        // unpriced reading, since it can differ from what ElevenLabs bills.
+        let billed = headers
             .get("character-cost")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<i64>().ok());
-        let mut measurements = vec![Measurement::new(
+        let (quantity, measure, source) = match billed {
+            Some(count) => (count.to_string(), Measure::Billed, Source::VendorReply),
+            None => (
+                input.text.chars().count().to_string(),
+                Measure::Observed,
+                Source::ProviderMeasured,
+            ),
+        };
+        let measurements = vec![Measurement::new(
             MeasurementRole::Input,
             Unit::Character,
-            input.text.chars().count().to_string(),
-            Measure::Observed,
-            Source::ProviderMeasured,
+            quantity,
+            measure,
+            source,
         )];
-        if let Some(count) = credits {
-            measurements.push(Measurement::new(
-                MeasurementRole::Input,
-                Unit::new("credit"),
-                count.to_string(),
-                Measure::Observed,
-                Source::VendorReply,
-            ));
-        }
         let outcome = if bytes.is_empty() {
             Err(common::failure(Outcome::EmptyResult, None, None, FAILURE))
         } else {
