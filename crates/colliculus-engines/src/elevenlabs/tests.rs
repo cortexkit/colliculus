@@ -165,18 +165,30 @@ fn objects() -> Arc<Objects> {
     ))
 }
 
-fn measurement(quantity: &str, measure: Measure, source: Source) -> Vec<Measurement> {
-    vec![Measurement::new(
+/// The adapter's usage: the text's own character count as an unpriced reading,
+/// plus the `character-cost` header as unpriced credit evidence when present.
+fn measurement(characters: &str, credits: Option<&str>) -> Vec<Measurement> {
+    let mut measurements = vec![Measurement::new(
         MeasurementRole::Input,
         Unit::Character,
-        quantity.into(),
-        measure,
-        source,
-    )]
+        characters.into(),
+        Measure::Observed,
+        Source::ProviderMeasured,
+    )];
+    if let Some(credits) = credits {
+        measurements.push(Measurement::new(
+            MeasurementRole::Input,
+            Unit::new("credit"),
+            credits.into(),
+            Measure::Observed,
+            Source::VendorReply,
+        ));
+    }
+    measurements
 }
 
 #[tokio::test]
-async fn binary_formats_request_shape_billed_usage_and_stored_integrity() {
+async fn binary_formats_request_shape_unpriced_usage_and_stored_integrity() {
     for (mime, wire_format) in [("audio/mpeg", "mp3_44100_128"), ("audio/wav", "wav_24000")] {
         let vendor = MockServer::start().await;
         let bytes = audio(mime, true);
@@ -198,10 +210,8 @@ async fn binary_formats_request_shape_billed_usage_and_stored_integrity() {
         let engine = Elevenlabs::new();
         assert_eq!(engine.decoded_duration_ms(&input).await.unwrap(), 0);
         let report = engine.run(input).await.unwrap();
-        assert_eq!(
-            report.measurements.unwrap(),
-            measurement("19", Measure::Billed, Source::VendorReply)
-        );
+        // The header is not the priced unit, so it never becomes billed usage.
+        assert_eq!(report.measurements.unwrap(), measurement("13", Some("19")));
         assert_eq!(report.vendor_request_id.as_deref(), Some("speech-request"));
         let output = report.outcome.unwrap();
         let JobOutput::Synthesize(speech) = &output else {
@@ -264,7 +274,7 @@ async fn binary_formats_request_shape_billed_usage_and_stored_integrity() {
 }
 
 #[tokio::test]
-async fn missing_or_invalid_billed_count_observes_unicode_scalars_including_spaces() {
+async fn missing_or_invalid_credit_header_still_observes_unicode_scalars_including_spaces() {
     for header in [
         None,
         Some(""),
@@ -290,15 +300,12 @@ async fn missing_or_invalid_billed_count_observes_unicode_scalars_including_spac
             .await
             .unwrap();
         assert!(report.outcome.is_ok());
-        assert_eq!(
-            report.measurements.unwrap(),
-            measurement("13", Measure::Observed, Source::ProviderMeasured)
-        );
+        assert_eq!(report.measurements.unwrap(), measurement("13", None));
     }
 }
 
 #[tokio::test]
-async fn zero_billed_characters_is_not_missing_usage() {
+async fn zero_credit_header_is_kept_as_evidence() {
     let vendor = MockServer::start().await;
     Mock::given(any())
         .respond_with(
@@ -314,10 +321,7 @@ async fn zero_billed_characters_is_not_missing_usage() {
         .await
         .unwrap();
     assert!(report.outcome.is_ok());
-    assert_eq!(
-        report.measurements.unwrap(),
-        measurement("0", Measure::Billed, Source::VendorReply)
-    );
+    assert_eq!(report.measurements.unwrap(), measurement("13", Some("0")));
 }
 
 #[tokio::test]

@@ -129,26 +129,35 @@ impl Engine for Elevenlabs {
                 outcome, code, hint, id, duration, FAILURE,
             ));
         }
-        let billed = headers
+        // ElevenLabs bills text-to-speech in dollars per input character
+        // (https://elevenlabs.io/pricing/api). Its `character-cost` header is not
+        // in that unit: on Flash it reports about half the text's length, a
+        // credit count the API reference never defines. So the header is kept as
+        // unpriced evidence. The character count, which colliculus makes itself,
+        // stays an unpriced reading until usage records can carry a source meaning
+        // "computed from the request under the vendor's documented billing rule";
+        // today's sources are only the vendor's reply and colliculus's own reading.
+        let credits = headers
             .get("character-cost")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<i64>().ok());
-        let (quantity, measure, source) = match billed {
-            Some(count) => (count.to_string(), Measure::Billed, Source::VendorReply),
-            None => (
-                input.text.chars().count().to_string(),
-                Measure::Observed,
-                Source::ProviderMeasured,
-            ),
-        };
-        let measurements = vec![Measurement::new(
+        let mut measurements = vec![Measurement::new(
             MeasurementRole::Input,
             Unit::Character,
-            quantity,
-            measure,
-            source,
+            input.text.chars().count().to_string(),
+            Measure::Observed,
+            Source::ProviderMeasured,
         )];
+        if let Some(count) = credits {
+            measurements.push(Measurement::new(
+                MeasurementRole::Input,
+                Unit::new("credit"),
+                count.to_string(),
+                Measure::Observed,
+                Source::VendorReply,
+            ));
+        }
         let outcome = if bytes.is_empty() {
             Err(common::failure(Outcome::EmptyResult, None, None, FAILURE))
         } else {
