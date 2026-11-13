@@ -12,8 +12,8 @@ async-trait = "0.1"
 base64 = "0.22"
 cortexkit-agent-identity = "0.1"
 cortexkit-project-identity = "0.1"
-cortexkit-role-media = "=0.1.5"
-cortexkit-role-media-conformance = "=0.2.2"
+cortexkit-role-media = "=0.1.6"
+cortexkit-role-media-conformance = "=0.2.3"
 cortexkit-role-routing = "=0.7.21"
 cortexkit-claustrum-client = "=0.10.0"
 fusiform-protocol = "=0.59.0"
@@ -31,6 +31,7 @@ symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.8"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -20,8 +20,10 @@ serde_json.workspace = true
 sha2.workspace = true
 symphonia.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 cortexkit-role-media-conformance.workspace = true
+futures-util.workspace = true
 wiremock.workspace = true

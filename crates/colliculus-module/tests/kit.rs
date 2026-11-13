@@ -6,18 +6,67 @@ use std::collections::BTreeSet;
 
 use cortexkit_role_media_conformance::checks::{Outcome, CASES, STREAM_REALTIME_CASES};
 
+// Keep unsupported cases explicit so a new kit case cannot be silently excused.
+const EXPECTED_FAILURES: &[&str] = &[
+    "stream_reply_envelope",
+    "realtime_watch",
+    "stream_input_limits",
+    "stream_id_reuse_refused",
+    "stream_first_frame_refused",
+    "stream_restart",
+    "stream_oversize_final_splits",
+    "stream_partials_replace_finals_append",
+    "stream_empty_result_needs_speech_check",
+    "stream_remote_requires_decision",
+    "stream_id_bounds",
+    "realtime_token_uses_requested_model",
+    "realtime_token_requires_decision",
+    "realtime_token_refuses_unadmitted_principal",
+    "realtime_token_bound_to_call",
+    "realtime_token_within_max_ttl",
+    "realtime_token_refuses_recorded_call",
+    "call_started_replay_after_expiry",
+    "call_started_refuses_swapped_vendor_call",
+    "call_started_refuses_other_principal",
+    "calls_scoped_by_principal",
+    "call_ended_unrecorded",
+    "ended_call_never_reattaches",
+    "call_end_writes_one_record",
+    "call_id_bounds",
+    "stream_realtime_admission_lifecycle",
+    "stream_realtime_renewal_lapse",
+];
+
 fn expected_failure(name: &str) -> bool {
-    // Jobs, objects, usage and context are implemented; live streams and calls are not.
-    name.starts_with("stream_")
-        || name.starts_with("realtime_")
-        || name.starts_with("call_")
-        || matches!(
-            name,
-            "calls_scoped_by_principal"
-                | "ended_call_never_reattaches"
-                | "stream_realtime_admission_lifecycle"
-                | "stream_realtime_renewal_lapse"
-        )
+    EXPECTED_FAILURES.contains(&name)
+}
+
+#[test]
+fn expected_failures_match_the_contract_facts() {
+    let recorded: BTreeSet<_> = include_str!("../src/realtime/CONTRACT.md")
+        .split("## 1. ")
+        .nth(1)
+        .unwrap()
+        .split("## 2. ")
+        .next()
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
+        .collect();
+    let expected: BTreeSet<_> = EXPECTED_FAILURES.iter().copied().collect();
+    assert_eq!(EXPECTED_FAILURES.len(), 27);
+    assert_eq!(expected.len(), 27);
+    assert_eq!(recorded, expected);
+    for name in EXPECTED_FAILURES {
+        assert!(CASES.contains(name) || STREAM_REALTIME_CASES.contains(name));
+    }
+    for unlisted in [
+        "stream_future_case",
+        "realtime_future_case",
+        "call_future_case",
+    ] {
+        assert!(!expected_failure(unlisted));
+    }
 }
 
 #[test]
