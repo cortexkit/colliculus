@@ -22,6 +22,7 @@ pub struct Config {
     #[serde(deserialize_with = "read_privacy")]
     pub privacy: Privacy,
     pub transcribe_concurrency: usize,
+    pub realtime_concurrency: usize,
     pub queue_depth: usize,
     pub queue_full_retry_ms: u64,
     pub provider_rate_per_min: BTreeMap<String, u64>,
@@ -89,6 +90,7 @@ impl Default for Config {
             context_readers: vec!["reserved:callosum".into()],
             privacy: default_privacy(),
             transcribe_concurrency: 2,
+            realtime_concurrency: 4,
             queue_depth: 32,
             queue_full_retry_ms: 5000,
             provider_rate_per_min: BTreeMap::new(),
@@ -115,6 +117,7 @@ impl Config {
     fn validate(&self) -> Result<(), ConfigError> {
         for (key, value) in [
             ("transcribe_concurrency", self.transcribe_concurrency),
+            ("realtime_concurrency", self.realtime_concurrency),
             ("queue_depth", self.queue_depth),
         ] {
             if value == 0 {
@@ -203,6 +206,13 @@ mod tests {
             assert!(privacy.bias_remote);
         }
         assert_eq!(config.transcribe_concurrency, 2);
+        assert_eq!(config.realtime_concurrency, 4);
+        assert_eq!(
+            Config::from_toml("realtime_concurrency = 7")
+                .unwrap()
+                .realtime_concurrency,
+            7
+        );
         assert_eq!(config.queue_depth, 32);
         assert_eq!(config.queue_full_retry_ms, 5000);
         assert!(config.provider_rate_per_min.is_empty());
@@ -282,6 +292,8 @@ mod tests {
             ("unknown_key = 1", "unknown_key"),
             ("bias_forwarding = 'yes'", "bias_forwarding"),
             ("transcribe_concurrency = 0", "transcribe_concurrency"),
+            ("realtime_concurrency = 0", "realtime_concurrency"),
+            ("realtime_concurrency = -1", "realtime_concurrency"),
             ("queue_depth = 0", "queue_depth"),
             ("queue_depth = -1", "queue_depth"),
             ("queue_full_retry_ms = 1.5", "queue_full_retry_ms"),

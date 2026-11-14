@@ -7,6 +7,7 @@ pub mod context;
 pub mod describe;
 pub mod eval;
 pub mod peers;
+pub mod realtime;
 pub mod service;
 pub mod vault;
 pub mod version;

@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use subc_client_rs::{HealthStatus, ModuleHandler};
 
+mod realtime;
+
 #[cfg(feature = "test-fakes")]
 #[tokio::test]
 async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_records() {

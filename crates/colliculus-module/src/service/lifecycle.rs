@@ -146,7 +146,12 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     ));
     let declared = sets.initialize().await?;
     let facts = declared.facts.engines.clone();
-    let handler = Handler::with_catalog(
+    let lane = crate::realtime::Lane::new(
+        std::num::NonZeroUsize::new(config.realtime_concurrency)
+            .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
+        clock.clone(),
+    );
+    let handler = Handler::with_realtime(
         assemble_with_declared(
             AssemblyInputs {
                 store,
@@ -164,6 +169,8 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
             sets.declared(),
         )?,
         declared,
+        lane,
+        Arc::new(crate::realtime::UnavailableTokenChecks),
     )
     .with_engine_sets(sets);
     let result = serve(handler).await;
