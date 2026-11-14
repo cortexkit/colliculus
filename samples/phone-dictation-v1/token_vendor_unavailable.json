@@ -1,0 +1,22 @@
+{
+  "tag": "token_vendor_unavailable",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-phone-dictation",
+      "decision_id": "example-routing-decision",
+      "model": "gpt-live-transcribe",
+      "purpose": "dictation"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "vendor_unavailable",
+    "detail": {
+      "class": "transient",
+      "retry_after_ms": 5000
+    },
+    "message": "vendor unavailable"
+  }
+}

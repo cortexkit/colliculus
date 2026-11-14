@@ -13,9 +13,9 @@ pub struct DirectoryTokenChecks {
 
 #[async_trait]
 impl TokenChecks for DirectoryTokenChecks {
-    async fn authorize(&self, principal: &str, _: &str) -> Result<(), Refusal> {
+    async fn authorize(&self, principal: &str, agent: &str) -> Result<(), Refusal> {
         if self.readers.iter().any(|reader| reader == principal) {
-            Ok(())
+            self.members(agent).await
         } else {
             Err(permanent("unknown_agent"))
         }

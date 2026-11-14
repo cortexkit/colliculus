@@ -128,6 +128,8 @@ impl Fixture {
         let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
         let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let services = assemble(AssemblyInputs {
+            stream_engines: None,
+            realtime_engines: None,
             store: store.clone(),
             clock,
             routing: Arc::new(client(routing.clone())),
@@ -545,6 +547,8 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             Default::default()
         };
         let restarted = assemble(AssemblyInputs {
+            stream_engines: None,
+            realtime_engines: None,
             store: fixture.store.clone(),
             clock: clock.clone(),
             routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),
@@ -1817,6 +1821,8 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
     let catalog =
         crate::service::fake::synthetic_catalog(fixture.store.clone(), &rows, bases.as_ref());
     let restarted = assemble(AssemblyInputs {
+        stream_engines: None,
+        realtime_engines: None,
         store: fixture.store.clone(),
         clock: clock.clone(),
         routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),

@@ -61,6 +61,9 @@ pub struct StreamInputs {
 }
 
 pub struct Streams {
+    injected: Option<
+        std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn StreamEngine>>,
+    >,
     inputs: StreamInputs,
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
@@ -78,9 +81,16 @@ struct Live {
 
 /// Dropping the open call closes its stream, including during vendor setup.
 pub struct StreamCall {
+    pub accepted: oneshot::Receiver<Result<(), Refusal>>,
     pub events: mpsc::UnboundedReceiver<StreamEvent>,
     pub answer: oneshot::Receiver<Result<StreamAnswer, Refusal>>,
     cancel: watch::Sender<bool>,
+}
+
+impl StreamCall {
+    pub fn cancel(&self) {
+        let _ = self.cancel.send(true);
+    }
 }
 
 impl Drop for StreamCall {
@@ -90,8 +100,22 @@ impl Drop for StreamCall {
 }
 
 impl Streams {
+    pub(crate) fn with_adapters(
+        mut self,
+        adapters: Option<
+            std::collections::BTreeMap<
+                colliculus_engines::rows::EngineKey,
+                Arc<dyn colliculus_engines::engine::stream::StreamEngine>,
+            >,
+        >,
+    ) -> Self {
+        self.injected = adapters;
+        self
+    }
+
     pub fn new(inputs: StreamInputs) -> Self {
         Self {
+            injected: None,
             objects: colliculus_core::objects::Objects::new(
                 inputs.store.clone(),
                 inputs.clock.clone(),
@@ -151,8 +175,11 @@ impl Streams {
             return Err(invalid("decision_id"));
         }
 
-        let adapter = row
-            .stream_adapter(self.timeout())
+        let adapter = self
+            .injected
+            .as_ref()
+            .and_then(|engines| engines.get(&row.key()).cloned())
+            .or_else(|| row.stream_adapter(self.timeout()))
             .ok_or_else(|| unsupported("model"))?;
         #[cfg(all(test, feature = "test-fakes"))]
         let adapter = self.adapter.lock().unwrap().clone().unwrap_or(adapter);
@@ -189,11 +216,15 @@ impl Streams {
         drop(live);
         let (events, receive_events) = mpsc::unbounded_channel();
         let (answer, receive_answer) = oneshot::channel();
+        let (accepted, receive_accepted) = oneshot::channel();
         let (cancel, cancelled) = watch::channel(false);
         let service = self.clone();
         let task = tokio::spawn(async move {
             let result = service
                 .run(worker::Run {
+                    segments: Vec::new(),
+                    next_segment: 0,
+                    accepted: Some(accepted),
                     key: key.clone(),
                     request,
                     engine,
@@ -214,6 +245,7 @@ impl Streams {
         tasks.retain(|task| !task.is_finished());
         tasks.push(task);
         Ok(StreamCall {
+            accepted: receive_accepted,
             events: receive_events,
             answer: receive_answer,
             cancel,
@@ -233,10 +265,11 @@ impl Streams {
             .get(&(principal.into(), id.clone()))
             .cloned()
             .ok_or_else(|| permanent("stream_closed"))?;
-        if !live.ready.load(Ordering::Acquire) {
-            return Err(permanent("stream_closed"));
-        }
-        let receive = live.audio.lock().unwrap().insert(input)?;
+        let receive = live
+            .audio
+            .lock()
+            .unwrap()
+            .insert(input, !live.ready.load(Ordering::Acquire))?;
         live.changed.notify_one();
         receive
             .await

@@ -127,6 +127,8 @@ impl Fixture {
         let vault = Arc::new(RecordingVault::new());
         let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let services = assemble(AssemblyInputs {
+            stream_engines: None,
+            realtime_engines: None,
             store: store.clone(),
             clock: clock.clone(),
             routing: Arc::new(routing.client()),

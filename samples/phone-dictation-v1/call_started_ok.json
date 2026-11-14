@@ -1,0 +1,18 @@
+{
+  "tag": "call_started_ok",
+  "request": {
+    "method": "realtime.call_started",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "token_ref": "example-token-reference",
+      "vendor_session_id": "example-vendor-call"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-phone-dictation",
+      "vendor_session_id": "example-vendor-call"
+    }
+  }
+}

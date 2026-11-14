@@ -4,6 +4,9 @@ use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 use futures_util::FutureExt;
 
 pub(super) struct Run {
+    pub accepted: Option<oneshot::Sender<Result<(), Refusal>>>,
+    pub segments: Vec<cortexkit_role_media::streams::Segment>,
+    pub next_segment: u64,
     pub key: (String, String),
     pub request: StreamRequest,
     pub engine: Engine,
@@ -13,6 +16,33 @@ pub(super) struct Run {
     pub cancelled: watch::Receiver<bool>,
     pub events: mpsc::UnboundedSender<StreamEvent>,
     pub _permit: Option<Permit>,
+}
+
+impl Run {
+    fn emit(&mut self, event: StreamEvent) -> Result<(), Failure> {
+        let events =
+            colliculus_engines::engine::stream::normalize_event(event, &mut self.next_segment)
+                .map_err(|error| outcome::failure(&error))?;
+        for event in events {
+            if let StreamEvent::Final {
+                segment,
+                text,
+                words,
+            } = &event
+            {
+                if !text.trim().is_empty() {
+                    self.segments
+                        .push(cortexkit_role_media::streams::Segment::new(
+                            *segment,
+                            text.clone(),
+                            words.clone(),
+                        ));
+                }
+            }
+            let _ = self.events.send(event);
+        }
+        Ok(())
+    }
 }
 
 impl Streams {
@@ -41,7 +71,19 @@ impl Streams {
             self.inputs.routing.account_for(request.clone()),
         )
         .await
-        .map_err(|_| unavailable())??;
+        .map_err(|_| unavailable())?
+        .map_err(|mut error| {
+            if let Some(until) = error
+                .detail
+                .members
+                .get("until_ms")
+                .and_then(serde_json::Value::as_u64)
+            {
+                error.detail.retry_after_ms =
+                    Some(until.saturating_sub(self.inputs.clock.now_ms()));
+            }
+            error
+        })?;
         let cancelled = *run.cancelled.borrow();
         let setup = async {
             if cancelled {
@@ -90,38 +132,111 @@ impl Streams {
             let record = self
                 .store
                 .begin_stream(usage, admission.clone(), run.base.clone())?;
-            let session = run
-                .adapter
-                .open(StreamEngineRequest {
-                    base_url: run.base.clone(),
-                    credential: EngineCredential::new(
-                        credential.credential.expose().to_vec(),
-                        policy.auth,
-                        policy.invalid_key,
-                    ),
-                })
-                .await
-                .map_err(|error| refusal(outcome::failure(&error)))?;
+            let open = run.adapter.open(StreamEngineRequest {
+                base_url: run.base.clone(),
+                credential: EngineCredential::new(
+                    credential.credential.expose().to_vec(),
+                    policy.auth,
+                    policy.invalid_key,
+                ),
+            });
+            tokio::pin!(open);
+            let mut lease = Lease::new(&admission, self.inputs.clock.now_ms());
+            let session = loop {
+                let now = self.inputs.clock.now_ms();
+                if now >= admission.pin.lease_valid_until_ms {
+                    return Err(lapsed(lease.last_code.as_deref()));
+                }
+                if now >= lease.renew_at {
+                    let mut renew = request
+                        .clone()
+                        .with_mode(AccountMode::Renew)
+                        .with_expected_pin(ExpectedPin {
+                            id: admission.pin.id.clone(),
+                            generation: admission.pin.generation,
+                        });
+                    renew.decision_id = None;
+                    lease.sequence += 1;
+                    renew.admission_id =
+                        format!("{}/renew/{}", request.admission_id, lease.sequence);
+                    let remaining = Duration::from_millis(
+                        admission.pin.lease_valid_until_ms.saturating_sub(now),
+                    );
+                    match tokio::time::timeout(remaining, self.inputs.routing.account_for(renew))
+                        .await
+                    {
+                        Ok(Ok(mut renewed))
+                            if renewed.account == admission.account
+                                && self.inputs.clock.now_ms()
+                                    < admission.pin.lease_valid_until_ms =>
+                        {
+                            renewed.admission.id = request.admission_id.clone();
+                            self.store.update_admission(
+                                &record.usage.record_id,
+                                renewed.clone(),
+                                lease.sequence,
+                            )?;
+                            admission = renewed;
+                            let sequence = lease.sequence;
+                            lease = Lease::new(&admission, self.inputs.clock.now_ms());
+                            lease.sequence = sequence;
+                        }
+                        Ok(Err(error)) => {
+                            lease.last_code = Some(
+                                error
+                                    .detail
+                                    .members
+                                    .get("routing_code")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or(&error.code)
+                                    .to_owned(),
+                            );
+                            lease.renew_at =
+                                now.saturating_add(self.inputs.config.renewal_retry_ms.max(1));
+                        }
+                        _ => return Err(lapsed(None)),
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    result = &mut open => break result.map_err(|error| refusal(outcome::failure(&error)))?,
+                    _ = tokio::time::sleep(Duration::from_millis(lease.renew_at.saturating_sub(now).clamp(1, 100))) => {},
+                }
+            };
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
                 return Err(lapsed(None));
             }
             self.store.mark_stream_started(&record.usage.record_id)?;
-            Ok((record, session))
+            Ok((record, session, lease))
         };
         let setup = tokio::select! {
             result = tokio::time::timeout(self.timeout(), setup) => result.unwrap_or_else(|_| Err(unavailable())),
             _ = run.cancelled.changed() => Err(permanent("stream_closed")),
         };
-        let (record, mut session) = match setup {
+        let (record, mut session, mut lease) = match setup {
             Ok(value) => value,
             Err(error) => {
                 let _ = self.store.discard_stream_setup(&run.key.0, &run.key.1);
                 drop(run._permit.take());
                 self.release(&admission).await;
+                if let Some(accepted) = run.accepted.take() {
+                    let _ = accepted.send(Err(error.clone()));
+                }
+                if run.live.audio.lock().unwrap().has_frames()
+                    && matches!(error.code.as_str(), "routing_refused" | "admission_lapsed")
+                {
+                    return Ok(StreamAnswer::Failure(StreamFailure::new(
+                        vec![],
+                        outcome::refusal(error),
+                    )));
+                }
                 return Err(error);
             }
         };
         run.live.ready.store(true, Ordering::Release);
+        if let Some(accepted) = run.accepted.take() {
+            let _ = accepted.send(Ok(()));
+        }
         let start = AccountObserveRequest::new(
             format!("{admission_id}/started"),
             ObserveKind::AdmissionStarted,
@@ -130,7 +245,6 @@ impl Streams {
         .with_observed_at_ms(self.inputs.clock.now_ms());
         let _ =
             tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(start)).await;
-        let mut lease = Lease::new(&admission, self.inputs.clock.now_ms());
         let mut failure = self
             .read(
                 &mut run,
@@ -155,7 +269,10 @@ impl Streams {
                     }
                 }
                 Some(Some(StreamUpdate::Event(event))) => {
-                    let _ = run.events.send(event);
+                    if let Err(error) = run.emit(event) {
+                        failure = Some(error);
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -163,10 +280,18 @@ impl Streams {
         run.live.ready.store(false, Ordering::Release);
         run.live.audio.lock().unwrap().close();
         let report = session.report();
+        if run.segments.is_empty() {
+            for segment in &report.segments {
+                if let Err(error) = run.emit(StreamEvent::final_segment(segment.clone())) {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
         let failure = failure
             .or_else(|| report.failure.as_ref().map(outcome::failure))
             .or_else(|| {
-                report.segments.is_empty().then(|| {
+                run.segments.is_empty().then(|| {
                     Failure::new(
                         "engine_empty_result".into(),
                         RefusalClass::Transient,
@@ -194,10 +319,8 @@ impl Streams {
         self.answer(
             &run.key.0,
             match failure {
-                Some(failure) => {
-                    StreamAnswer::Failure(StreamFailure::new(report.segments, failure))
-                }
-                None => StreamAnswer::Success(StreamSuccess::new(report.segments, false)),
+                Some(failure) => StreamAnswer::Failure(StreamFailure::new(run.segments, failure)),
+                None => StreamAnswer::Success(StreamSuccess::new(run.segments, false)),
             },
         )
         .await
@@ -255,7 +378,15 @@ impl Streams {
                     }
                     result => {
                         lease.last_code = match result {
-                            Ok(Err(error)) => Some(error.code),
+                            Ok(Err(error)) => Some(
+                                error
+                                    .detail
+                                    .members
+                                    .get("routing_code")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or(&error.code)
+                                    .to_owned(),
+                            ),
                             _ => None,
                         };
                         lease.renew_at = self
@@ -276,13 +407,36 @@ impl Streams {
             if let Some(frame) = frame {
                 let result = if let Some(data) = &frame.data {
                     let next = bytes.saturating_add(data.len() as u64);
-                    if run.engine.max_input_bytes.is_some_and(|max| next > max)
-                        || run
-                            .engine
-                            .max_duration_ms
-                            .is_some_and(|max| u128::from(next) * 1000 > u128::from(max) * 48000)
-                    {
-                        Err(permanent("input_too_large"))
+                    let rate = run
+                        .request
+                        .format
+                        .split(';')
+                        .find_map(|member| member.strip_prefix("rate=")?.parse::<u64>().ok())
+                        .unwrap_or(24000);
+                    let channels = run
+                        .request
+                        .format
+                        .split(';')
+                        .find_map(|member| member.strip_prefix("channels=")?.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let limit = if run.engine.max_input_bytes.is_some_and(|max| next > max) {
+                        Some("max_input_bytes")
+                    } else if run.engine.max_duration_ms.is_some_and(|max| {
+                        u128::from(next) * 1000
+                            > u128::from(max) * u128::from(rate) * u128::from(channels) * 2
+                    }) {
+                        Some("max_duration_ms")
+                    } else {
+                        None
+                    };
+                    if let Some(limit) = limit {
+                        let mut refusal = permanent("input_too_large");
+                        refusal
+                            .detail
+                            .members
+                            .insert("field".into(), "audio".into());
+                        refusal.detail.members.insert("limit".into(), limit.into());
+                        Err(refusal)
                     } else {
                         bytes = next;
                         tokio::time::timeout(self.timeout(), session.append_audio(data))
@@ -328,7 +482,7 @@ impl Streams {
                 _ = tokio::time::sleep(wait) => {},
                 _ = tokio::time::sleep_until(deadline), if ending => return Some(outcome::refusal(unavailable())),
                 update = session.next_update() => match update {
-                    Some(StreamUpdate::Event(event)) => { let _ = run.events.send(event); },
+                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return Some(error); } },
                     Some(StreamUpdate::Usage(measurements)) => {
                         if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return Some(outcome::refusal(error)); }
                     }

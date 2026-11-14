@@ -35,6 +35,9 @@ mod worker;
 use reference::Reference;
 
 pub struct Calls {
+    injected: Option<
+        std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
+    >,
     inputs: StreamInputs,
     store: RealtimeStore,
     key: TokenReferenceKey,
@@ -75,6 +78,19 @@ pub struct CallWatch {
 }
 
 impl Calls {
+    pub(crate) fn with_adapters(
+        mut self,
+        adapters: Option<
+            std::collections::BTreeMap<
+                colliculus_engines::rows::EngineKey,
+                Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>,
+            >,
+        >,
+    ) -> Self {
+        self.injected = adapters;
+        self
+    }
+
     pub fn new(inputs: StreamInputs) -> Result<Self, Refusal> {
         let store = RealtimeStore::new(inputs.store.clone());
         let candidate: [u8; 32] =
@@ -82,6 +98,7 @@ impl Calls {
                 .into();
         let key = store.token_reference_key(&candidate)?;
         Ok(Self {
+            injected: None,
             inputs,
             store,
             key,
@@ -299,8 +316,11 @@ impl Calls {
             .iter()
             .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
             .ok_or_else(|| unsupported("model"))?;
-        let engine = row
-            .realtime_adapter(self.timeout())
+        let engine = self
+            .injected
+            .as_ref()
+            .and_then(|engines| engines.get(&row.key()).cloned())
+            .or_else(|| row.realtime_adapter(self.timeout()))
             .ok_or_else(|| unsupported("model"))?;
         #[cfg(all(test, feature = "test-fakes"))]
         let engine = self.adapter.lock().unwrap().clone().unwrap_or(engine);

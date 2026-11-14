@@ -105,7 +105,7 @@ impl Calls {
             tokio::select! {
                 biased;
                 _ = ended.changed() => {},
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+                _ = tokio::time::sleep(Duration::from_millis(renew_at.min(record.admission.pin.lease_valid_until_ms).saturating_sub(now).clamp(1, 100))) => {},
                 update = session.next_update() => match update {
                     Some(CallUpdate::Finished(_)) | None => break false,
                     Some(update) => {

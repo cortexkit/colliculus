@@ -1,0 +1,22 @@
+{
+  "tag": "token_realtime_lane_full",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-phone-dictation",
+      "decision_id": "example-routing-decision",
+      "model": "gpt-live-transcribe",
+      "purpose": "dictation"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "realtime_lane_full",
+    "detail": {
+      "class": "transient",
+      "retry_after_ms": 5000
+    },
+    "message": "Realtime lane is full"
+  }
+}

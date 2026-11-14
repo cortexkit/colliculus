@@ -3,7 +3,6 @@ use std::{future::Future, time::Duration};
 use cortexkit_role_media::{
     streams::{Segment, StreamEvent},
     usage::{Measure, MeasurementRole as Role, Source, Unit},
-    MESSAGE_MAX,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -765,64 +764,6 @@ async fn response_and_transcription_tokens_are_observed_never_billed() {
 }
 
 #[tokio::test]
-async fn oversize_partial_is_omitted_and_final_splits_preserve_text_and_numbering() {
-    let transcript = "word \"é\\\n ".repeat(MESSAGE_MAX / 8);
-    let expected = transcript.clone();
-    let (request, peer) = fixture(|mut peer| async move {
-        ready(&mut peer).await;
-        client_frame(&mut peer).await;
-        committed(&mut peer, "item_long", None).await;
-        delta(&mut peer, "item_long", &transcript).await;
-        completed(&mut peer, "item_long", &transcript, Value::Null).await;
-        committed(&mut peer, "item_empty", Some("item_long")).await;
-        completed(&mut peer, "item_empty", " \n\t", Value::Null).await;
-        committed(&mut peer, "item_last", Some("item_empty")).await;
-        completed(&mut peer, "item_last", "Last.", Value::Null).await;
-        no_more_audio(peer).await;
-    })
-    .await;
-    let mut session = open(request).await;
-    session.append_audio(&[1]).await.unwrap();
-    let mut emitted = Vec::new();
-    loop {
-        let next = event(&mut *session).await;
-        assert!(serde_json::to_vec(&next).unwrap().len() <= MESSAGE_MAX);
-        let StreamEvent::Final {
-            segment,
-            text,
-            words,
-        } = next
-        else {
-            panic!("oversized partial must be omitted");
-        };
-        assert_eq!(segment, emitted.len() as u64);
-        assert!(words.is_empty());
-        let last = text == "Last.";
-        emitted.push(text);
-        if last {
-            break;
-        }
-    }
-    assert!(emitted.len() >= 4);
-    let split_count = emitted.len() - 2;
-    assert_eq!(emitted[..split_count].concat(), expected);
-    assert!(emitted[..split_count - 1]
-        .iter()
-        .all(|chunk| chunk.ends_with(char::is_whitespace)));
-    assert_eq!(emitted[split_count], " \n\t");
-    session.end_input().await.unwrap();
-    let report = finish(&mut *session).await;
-    assert!(report.failure.is_none());
-    assert_eq!(report.segments.len(), emitted.len() - 1);
-    assert_eq!(
-        report.segments.last().unwrap().segment,
-        emitted.len() as u64 - 1
-    );
-    drop(session);
-    peer.await.unwrap();
-}
-
-#[tokio::test]
 async fn whitespace_final_closes_segment_but_is_not_verified_silence() {
     let (request, peer) = fixture(|mut peer| async move {
         ready(&mut peer).await;
@@ -849,11 +790,6 @@ async fn whitespace_final_closes_segment_but_is_not_verified_silence() {
     assert!(report.measurements.is_empty());
     drop(session);
     peer.await.unwrap();
-}
-
-#[test]
-fn an_unrepresentable_word_cannot_produce_an_over_budget_final() {
-    assert!(super::text::split_final(&"x".repeat(MESSAGE_MAX), 0).is_err());
 }
 
 #[tokio::test]

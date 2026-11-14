@@ -6,7 +6,7 @@ use cortexkit_role_media::{
 };
 use serde_json::Value;
 
-use super::{common, failure, text, usage, EngineFailure, Outcome, StreamUpdate};
+use super::{common, failure, usage, EngineFailure, Outcome, StreamUpdate};
 
 #[derive(Default)]
 struct Item {
@@ -126,31 +126,26 @@ impl State {
     }
 
     fn flush(&mut self, updates: &mut VecDeque<StreamUpdate>) -> Result<(), EngineFailure> {
-        // Completion can arrive out of turn. Hold later text until earlier items have closed,
-        // because splitting a long earlier final can consume more than one segment number.
+        // Completion can arrive out of turn. Preserve vendor item order before
+        // the provider applies its event budget and assigns wire segment numbers.
         while let Some(id) = self.order.front() {
             let item = self.items.get_mut(id).expect("ordered item exists");
             let Some(final_text) = item.final_text.take() else {
                 if item.partial != item.last_partial {
                     let event = StreamEvent::partial(self.next_segment, item.partial.clone());
-                    if text::fits(&event) {
-                        updates.push_back(StreamUpdate::Event(event));
-                        item.last_partial.clone_from(&item.partial);
-                    }
+                    updates.push_back(StreamUpdate::Event(event));
+                    item.last_partial.clone_from(&item.partial);
                 }
                 break;
             };
-            let chunks = text::split_final(&final_text, self.next_segment)?;
-            for chunk in chunks {
-                let segment = Segment::new(self.next_segment, chunk, vec![]);
-                updates.push_back(StreamUpdate::Event(StreamEvent::final_segment(
-                    segment.clone(),
-                )));
-                if !segment.text.trim().is_empty() {
-                    self.segments.push(segment);
-                }
-                self.next_segment += 1;
+            let segment = Segment::new(self.next_segment, final_text, vec![]);
+            updates.push_back(StreamUpdate::Event(StreamEvent::final_segment(
+                segment.clone(),
+            )));
+            if !segment.text.trim().is_empty() {
+                self.segments.push(segment);
             }
+            self.next_segment += 1;
             let id = self.order.pop_front().expect("ordered item exists");
             self.items.remove(&id);
         }

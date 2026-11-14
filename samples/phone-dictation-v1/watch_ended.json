@@ -1,0 +1,15 @@
+{
+  "tag": "watch_ended",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-phone-dictation"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 1800000000000,
+    "call_id": "example-phone-dictation",
+    "type": "ended"
+  }
+}

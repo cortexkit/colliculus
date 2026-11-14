@@ -1,0 +1,22 @@
+{
+  "tag": "token_unsupported",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-phone-dictation",
+      "decision_id": "example-routing-decision",
+      "model": "example-unsupported-model",
+      "purpose": "dictation"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "unsupported",
+    "detail": {
+      "class": "permanent",
+      "field": "model"
+    },
+    "message": "unsupported"
+  }
+}

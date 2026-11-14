@@ -110,19 +110,16 @@ impl Calls {
             if now >= admission.pin.admission_valid_until_ms {
                 return Err(permanent("admission_lapsed"));
             }
-            // A minted secret can't be revoked, so it must not outlive the admission:
-            // a call opened after the admission ends could never be attached or recorded.
-            // OpenAI's shortest secret lifetime is 10 s, so less time left refuses.
+            // Keep an irrevocable vendor secret as close to the admission as possible,
+            // with OpenAI's 10 s minimum. The reference expiry below still caps attach
+            // at admission validity even when the vendor's minimum outlives it.
             let remaining_s = (admission.pin.admission_valid_until_ms - now) / 1000;
-            if remaining_s < 10 {
-                return Err(permanent("admission_lapsed"));
-            }
             adapter
                 .mint(MintRequest {
                     base_url: base.clone(),
                     credential,
                     purpose_session: request.purpose,
-                    expires_after_s: remaining_s.min(60),
+                    expires_after_s: remaining_s.clamp(10, 60),
                 })
                 .await
                 .map_err(|error| refusal(outcome::failure(&error)))
@@ -186,7 +183,7 @@ impl Calls {
             .insert(token_ref.clone(), token.clone());
         let service = self.clone();
         self.spawn(async move {
-            let expired = loop {
+            loop {
                 let changed = token.changed.notified();
                 let done = {
                     let mut state = token.state.lock().unwrap();
@@ -197,10 +194,11 @@ impl Calls {
                         Some(expired)
                     } else { None }
                 };
-                if let Some(expired) = done { break expired; }
+                if done.is_some() { break; }
                 tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(expires_at_ms.saturating_sub(service.now()).clamp(1, 1000))) => {} }
-            };
-            if expired { service.release(&token.admission).await; }
+            }
+            // Media 0.1.8 CONTRACT.md:463: unattached admissions lapse at routing
+            // without renewals or terminal observations; only the lane slot is freed.
             service.tokens.lock().unwrap().remove(&token_ref);
         });
         Ok(answer)
@@ -308,7 +306,7 @@ impl Calls {
                     expected_session_id: token.session.clone(),
                 })
                 .await
-                .map_err(|error| refusal(outcome::failure(&error)))
+                .map_err(|_| permanent("vendor_call_mismatch"))
         };
         // The admission bounds credentials, handshake, update write and binding acknowledgement.
         // An unconfirmed socket is dropped, never hung up: its call may belong to someone else.

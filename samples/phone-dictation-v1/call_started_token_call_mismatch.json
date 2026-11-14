@@ -1,0 +1,19 @@
+{
+  "tag": "call_started_token_call_mismatch",
+  "request": {
+    "method": "realtime.call_started",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "token_ref": "example-token-reference",
+      "vendor_session_id": "example-vendor-call"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "token_call_mismatch",
+    "detail": {
+      "class": "permanent"
+    },
+    "message": "token call mismatch"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "tag": "call_ended_ok",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-phone-dictation"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-phone-dictation",
+      "status": "ended"
+    }
+  }
+}

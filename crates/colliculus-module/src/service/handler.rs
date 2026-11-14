@@ -443,6 +443,11 @@ impl Handler {
                     .initial,
             ),
             "realtime.token" => {
+                let mut params = params;
+                if let Some(members) = params.as_object_mut() {
+                    // Missing decisions follow the same admission order as empty ones.
+                    members.entry("decision_id").or_insert_with(|| json!(""));
+                }
                 let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
                 crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
                     .await?;
@@ -565,6 +570,26 @@ impl Handler {
             let _permit = self.0.realtime_lane.acquire()?;
             Err(crate::realtime::unsupported())
         }
+    }
+
+    pub fn open_watch(
+        &self,
+        principal: &str,
+        request: cortexkit_role_media::realtime::WatchRequest,
+    ) -> Result<crate::realtime::CallWatch, Refusal> {
+        self.0
+            .services
+            .calls
+            .as_ref()
+            .ok_or_else(crate::realtime::unsupported)?
+            .watch(principal, request)
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn hold_realtime_lane(&self) -> Result<Vec<crate::realtime::Permit>, Refusal> {
+        (self.0.realtime_lane.in_use()..self.0.realtime_lane.limit())
+            .map(|_| self.0.realtime_lane.acquire())
+            .collect()
     }
 }
 

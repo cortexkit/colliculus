@@ -167,6 +167,150 @@ struct Fixture {
     adapter: Arc<Adapter>,
     updates: mpsc::UnboundedSender<StreamUpdate>,
 }
+
+#[test]
+fn an_unrepresentable_word_cannot_produce_an_over_budget_final() {
+    let event = StreamEvent::final_segment(Segment::new(
+        0,
+        "x".repeat(cortexkit_role_media::MESSAGE_MAX),
+        vec![],
+    ));
+    assert!(colliculus_engines::engine::stream::normalize_event(event, &mut 0).is_err());
+}
+
+#[test]
+fn timed_word_splits_preserve_non_separator_whitespace_and_words() {
+    let words: Vec<_> = (0..4)
+        .map(|index| {
+            cortexkit_role_media::jobs::Word::new(
+                format!(
+                    "{index}{}",
+                    "é".repeat(cortexkit_role_media::MESSAGE_MAX / 12)
+                ),
+                index,
+                index + 1,
+            )
+        })
+        .collect();
+    let mut text = words[0].text.clone();
+    for (separator, word) in ["  \t\n ", "\t \n  ", " \t\n   "]
+        .into_iter()
+        .zip(&words[1..])
+    {
+        text.push_str(separator);
+        text.push_str(&word.text);
+    }
+    let events = colliculus_engines::engine::stream::normalize_event(
+        StreamEvent::final_segment(Segment::new(0, text.clone(), words.clone())),
+        &mut 0,
+    )
+    .unwrap();
+    assert!(events.len() > 1);
+    let mut chunks = Vec::new();
+    let mut observed_words = Vec::new();
+    for (index, event) in events.into_iter().enumerate() {
+        assert!(serde_json::to_vec(&event).unwrap().len() <= cortexkit_role_media::MESSAGE_MAX);
+        let StreamEvent::Final {
+            segment,
+            text,
+            words,
+        } = event
+        else {
+            panic!("only final chunks")
+        };
+        assert_eq!(segment, index as u64);
+        chunks.push(text);
+        observed_words.extend(words);
+    }
+    assert!(
+        chunks.join(" ") == text,
+        "splitting must preserve every non-separator whitespace byte"
+    );
+    assert!(
+        observed_words == words,
+        "timed words must remain unchanged and in order"
+    );
+}
+
+#[tokio::test]
+async fn pending_setup_holds_and_acknowledges_only_the_bounded_audio_window() {
+    let f = Fixture::new();
+    f.adapter.hang_setup.store(true, Ordering::SeqCst);
+    let mut call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    for seq in (0..8).rev() {
+        tokio::time::timeout(Duration::from_millis(100), f.audio(seq))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(f.audio(8).await.unwrap_err().code, "stream_seq_mismatch");
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    assert_eq!(
+        (&mut call.answer).await.unwrap().unwrap_err().code,
+        "vendor_unavailable"
+    );
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    assert_eq!(f.releases(), 1);
+    assert_eq!(f.lane.in_use(), 0);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversize_partial_is_omitted_and_final_splits_preserve_text_and_numbering() {
+    let f = Fixture::new();
+    let mut call = f.open().await;
+    let transcript = "word \"é\\\n ".repeat(cortexkit_role_media::MESSAGE_MAX / 8);
+    f.updates
+        .send(StreamUpdate::Event(StreamEvent::partial(
+            0,
+            transcript.clone(),
+        )))
+        .unwrap();
+    for (segment, text) in [
+        (0, transcript.clone()),
+        (1, " \n\t".into()),
+        (2, "Last.".into()),
+    ] {
+        f.updates
+            .send(StreamUpdate::Event(StreamEvent::final_segment(
+                Segment::new(segment, text, vec![]),
+            )))
+            .unwrap();
+    }
+    let mut emitted = Vec::new();
+    loop {
+        let event = call.events.recv().await.unwrap();
+        assert!(serde_json::to_vec(&event).unwrap().len() <= cortexkit_role_media::MESSAGE_MAX);
+        let StreamEvent::Final {
+            segment,
+            text,
+            words,
+        } = event
+        else {
+            panic!("oversized partial must be omitted")
+        };
+        assert_eq!(segment, emitted.len() as u64);
+        assert!(words.is_empty());
+        let last = text == "Last.";
+        emitted.push(text);
+        if last {
+            break;
+        }
+    }
+    assert!(emitted.len() >= 4);
+    let split_count = emitted.len() - 2;
+    assert_eq!(emitted[..split_count].concat(), transcript);
+    assert!(emitted[..split_count - 1]
+        .iter()
+        .all(|chunk| chunk.ends_with(char::is_whitespace)));
+    assert_eq!(emitted[split_count], " \n\t");
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Object(_)
+    ));
+    f.streams.shutdown().await;
+}
 impl Fixture {
     fn new() -> Self {
         let mut store = Store::in_memory().unwrap();
@@ -345,7 +489,7 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
 }
 
 #[tokio::test]
-async fn audio_orders_window_replies_after_write_and_hides_foreign_streams() {
+async fn audio_window_holds_reordered_frames_and_waits_for_contiguous_writes() {
     let fixture = Fixture::new();
     let mut call = fixture.open().await;
     fixture.adapter.blocked.store(true, Ordering::SeqCst);
@@ -388,13 +532,14 @@ async fn audio_orders_window_replies_after_write_and_hides_foreign_streams() {
             live.audio
                 .lock()
                 .unwrap()
-                .insert(Input::Audio(
-                    cortexkit_role_media::streams::StreamAudioRequest::new(
+                .insert(
+                    Input::Audio(cortexkit_role_media::streams::StreamAudioRequest::new(
                         "invented-stream".into(),
                         seq,
                         STANDARD.encode([seq as u8]),
-                    ),
-                ))
+                    )),
+                    false,
+                )
                 .unwrap(),
         );
     }
@@ -402,13 +547,14 @@ async fn audio_orders_window_replies_after_write_and_hides_foreign_streams() {
         live.audio
             .lock()
             .unwrap()
-            .insert(Input::Audio(
-                cortexkit_role_media::streams::StreamAudioRequest::new(
+            .insert(
+                Input::Audio(cortexkit_role_media::streams::StreamAudioRequest::new(
                     "invented-stream".into(),
                     8,
                     "AA==".into()
-                )
-            ))
+                )),
+                false
+            )
             .unwrap_err()
             .code,
         "stream_seq_mismatch"
@@ -416,14 +562,24 @@ async fn audio_orders_window_replies_after_write_and_hides_foreign_streams() {
     live.changed.notify_one();
     tokio::task::yield_now().await;
     assert!(fixture.adapter.writes.lock().unwrap().is_empty());
+    let mut write_reply = replies.pop().unwrap();
     assert!(replies
         .iter_mut()
-        .all(|reply| matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty))));
+        .all(|reply| matches!(reply.try_recv(), Ok(Ok(())))));
+    assert!(matches!(
+        write_reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     fixture.adapter.blocked.store(false, Ordering::SeqCst);
     fixture.adapter.block.notify_one();
-    for reply in replies {
-        reply.await.unwrap().unwrap();
-    }
+    write_reply.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while fixture.adapter.writes.lock().unwrap().len() < 8 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         *fixture.adapter.writes.lock().unwrap(),
         (0..8).map(|seq| vec![seq]).collect::<Vec<_>>()

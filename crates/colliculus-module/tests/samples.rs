@@ -1,12 +1,21 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cortexkit_role_media::{bias::*, errors::Refusal, jobs::*, objects::*};
+use cortexkit_role_media::{bias::*, errors::Refusal, jobs::*, objects::*, realtime::*};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Deserialize)]
+#[cfg(feature = "test-fakes")]
+mod harness;
+#[cfg(feature = "test-fakes")]
+#[path = "samples/served.rs"]
+mod served;
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Exchange {
     tag: String,
@@ -41,6 +50,148 @@ fn decode<T: DeserializeOwned + Serialize>(value: &Value) -> T {
     // A successful deserialize alone can silently discard fields in an answer.
     assert_eq!(serde_json::to_value(&decoded).unwrap(), *value);
     decoded
+}
+
+#[test]
+fn phone_dictation_samples_match_the_contract() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/phone-dictation-v1");
+    let mut exchanges = BTreeMap::new();
+    let mut files = BTreeSet::new();
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(path.is_file());
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name != "SHA256SUMS" {
+            assert!(files.insert(name));
+        }
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let exchange: Exchange = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(path.file_stem().unwrap().to_str().unwrap(), exchange.tag);
+        assert!(exchanges.insert(exchange.tag.clone(), exchange).is_none());
+    }
+    assert_eq!(
+        exchanges.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "call_ended_ok",
+            "call_started_call_id_reuse",
+            "call_started_ok",
+            "call_started_token_call_mismatch",
+            "call_started_vendor_call_mismatch",
+            "token_call_id_reuse",
+            "token_front_unavailable",
+            "token_ok",
+            "token_realtime_lane_full",
+            "token_unknown_agent",
+            "token_unsupported",
+            "token_vendor_unavailable",
+            "watch_ended",
+            "watch_started",
+        ]
+    );
+    for exchange in exchanges.values() {
+        let call: Call = serde_json::from_value(exchange.request.clone()).unwrap();
+        let answer = match exchange.frame.as_str() {
+            "response" => {
+                let body = exchange
+                    .answer
+                    .as_object()
+                    .expect("response body is an object");
+                assert_eq!(body.len(), 1);
+                body.get("result").expect("response has result")
+            }
+            "error" => {
+                assert!(exchange.answer.get("result").is_none());
+                let refusal: Refusal = decode(&exchange.answer);
+                let prefix = if call.method == "realtime.token" {
+                    "token_"
+                } else {
+                    "call_started_"
+                };
+                assert_eq!(
+                    exchange.tag.strip_prefix(prefix),
+                    Some(refusal.code.as_str())
+                );
+                &exchange.answer
+            }
+            "stream_data" => {
+                assert_eq!(call.method, "realtime.watch");
+                &exchange.answer
+            }
+            other => panic!("unknown frame {other}"),
+        };
+        match call.method.as_str() {
+            "realtime.token" => {
+                let request: TokenRequest = decode(&call.params);
+                if exchange.frame == "response" {
+                    assert_eq!(exchange.tag, "token_ok");
+                    assert_eq!(request.purpose, RealtimePurpose::Dictation);
+                    let token: TokenAnswer = decode(answer);
+                    assert_eq!(token.provider, "openai");
+                    assert_eq!(token.model, request.model);
+                } else {
+                    assert_eq!(exchange.frame, "error");
+                    if exchange.tag == "token_front_unavailable" {
+                        assert_eq!(request.purpose, RealtimePurpose::VoiceFront);
+                        assert_eq!(answer["detail"]["reason"], "front_not_served");
+                    }
+                }
+            }
+            "realtime.call_started" => {
+                let request: CallStartedRequest = decode(&call.params);
+                if exchange.frame == "response" {
+                    assert_eq!(exchange.tag, "call_started_ok");
+                    let started: CallStartedAnswer = decode(answer);
+                    assert_eq!(started.call_id, request.call_id);
+                    assert_eq!(started.vendor_session_id, request.vendor_session_id);
+                } else {
+                    assert_eq!(exchange.frame, "error");
+                }
+            }
+            "realtime.call_ended" => {
+                assert_eq!(exchange.frame, "response");
+                let request: CallEndedRequest = decode(&call.params);
+                let ended: CallEndedAnswer = decode(answer);
+                assert_eq!(ended.call_id, request.call_id);
+                assert_eq!(ended.status, CallStatus::Ended);
+            }
+            "realtime.watch" => {
+                assert_eq!(exchange.frame, "stream_data");
+                let request: WatchRequest = decode(&call.params);
+                let event: WatchEvent = decode(answer);
+                check_watch_event(&event).unwrap();
+                assert_eq!(event.call_id, request.call_id);
+                assert_eq!(exchange.tag, format!("watch_{}", event.event_type.as_str()));
+                assert_eq!(
+                    event.tool.is_some(),
+                    event.event_type == WatchType::ToolCall
+                );
+            }
+            other => panic!("unexpected method {other}"),
+        }
+    }
+    let sums = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+    let mut listed = BTreeSet::new();
+    for line in sums.lines() {
+        let (hash, file) = line.split_once("  ").expect("sha256sum format");
+        assert!(files.contains(file), "unrecognized checksum file {file}");
+        assert!(
+            listed.insert(file.to_owned()),
+            "duplicate checksum file {file}"
+        );
+        assert_eq!(
+            hash,
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(directory.join(file)).unwrap())
+            )
+        );
+    }
+    assert_eq!(
+        listed, files,
+        "checksums cover every file except SHA256SUMS itself"
+    );
 }
 
 #[test]

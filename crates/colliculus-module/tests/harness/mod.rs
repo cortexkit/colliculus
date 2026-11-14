@@ -29,6 +29,7 @@ use subc_client_rs::HandlerOutcome;
 
 mod empty;
 mod inputs;
+mod live;
 mod real;
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,7 @@ pub struct Fixtures {
     pub config: Arc<RwLock<Config>>,
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
+    pub live: Arc<live::Vendor>,
     pub vault: Arc<RecordingVault>,
     pub inventory: Arc<RwLock<colliculus_module::vault::VaultInventory>>,
     pub inputs: Arc<HarnessInputs>,
@@ -109,6 +111,7 @@ impl Harness {
             })),
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
+            live: Arc::default(),
             vault: Arc::new(RecordingVault::new()),
             inventory: Default::default(),
             inputs: Arc::new(HarnessInputs::new(RecordingContextInputs::new())),
@@ -135,7 +138,30 @@ impl Harness {
         *fixtures.inventory.write().unwrap() = inventory;
         let mut services = factory(fixtures);
         services.clock = Arc::new(fixtures.clock.clone());
-        let handler = Handler::with_catalog(services, fixtures.catalog.read().unwrap().clone());
+        let (owners, readers) = fixtures.access.read().unwrap().clone();
+        let authorized = owners
+            .values()
+            .cloned()
+            .chain(readers.values().flatten().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let handler = Handler::with_realtime(
+            services,
+            fixtures.catalog.read().unwrap().clone(),
+            colliculus_module::realtime::Lane::new(
+                std::num::NonZeroUsize::new(fixtures.config.read().unwrap().realtime_concurrency)
+                    .unwrap(),
+                Arc::new(fixtures.clock.clone()),
+            ),
+            Arc::new(colliculus_module::realtime::DirectoryTokenChecks {
+                readers: authorized,
+                directory: Arc::new(colliculus_module::context::DirectoryInputs::new(
+                    fixtures.inputs.clone(),
+                )),
+                store: colliculus_core::realtime::RealtimeStore::new(fixtures.store.clone()),
+            }),
+        );
         let held = fixtures.held.read().unwrap().clone();
         for model in held {
             handler
@@ -193,6 +219,142 @@ pub fn run_case(name: &str) -> Outcome {
 
 #[async_trait]
 impl MediaSubject for Harness {
+    async fn configure_voice_front(&self, _: &str, _: Option<&str>) -> SubjectResult<()> {
+        // Dictation does not configure the voice front, which remains unserved.
+        Ok(())
+    }
+
+    async fn open_stream(&self, principal: &str, params: Value) -> SubjectResult<()> {
+        let request: cortexkit_role_media::streams::StreamRequest =
+            serde_json::from_value(params).map_err(setup_error)?;
+        let wait = self
+            .fixtures
+            .live
+            .prepare(&request.model, principal, &request.stream_id);
+        let key = (principal.to_owned(), request.stream_id.clone());
+        let model = request.model.clone();
+        let handler = self.handler().await;
+        let _held = if std::mem::take(&mut *self.fixtures.live.refuse.lock().unwrap()) {
+            Some(handler.hold_realtime_lane().map_err(setup_error)?)
+        } else {
+            None
+        };
+        let mut call = handler
+            .open_stream(principal, None, request)
+            .map_err(|error| {
+                self.fixtures.live.unprepare(&model, principal, &key.1);
+                SubjectError::refused(serde_json::to_value(error).unwrap())
+            })?;
+        if wait {
+            match (&mut call.accepted).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.fixtures.live.unprepare(&model, principal, &key.1);
+                    return Err(SubjectError::refused(serde_json::to_value(error).unwrap()));
+                }
+                Err(_) => {
+                    self.fixtures.live.unprepare(&model, principal, &key.1);
+                    let result = (&mut call.answer).await.map_err(setup_error)?;
+                    return match result {
+                        Err(error) => {
+                            Err(SubjectError::refused(serde_json::to_value(error).unwrap()))
+                        }
+                        Ok(_) => Err(SubjectError::new(
+                            "stream ended before setup acknowledgement",
+                        )),
+                    };
+                }
+            }
+        } else {
+            // Settle an immediate routing refusal without waiting on a deliberately held vendor.
+            tokio::task::yield_now().await;
+            if let Ok(Err(error)) = call.answer.try_recv() {
+                self.fixtures.live.unprepare(&model, principal, &key.1);
+                return Err(SubjectError::refused(serde_json::to_value(error).unwrap()));
+            }
+        }
+        self.fixtures.live.streams.lock().await.insert(
+            key,
+            live::Observation {
+                call,
+                terminal: None,
+                closed: false,
+            },
+        );
+        Ok(())
+    }
+
+    async fn poll_stream(
+        &self,
+        principal: &str,
+        stream_id: &str,
+    ) -> SubjectResult<cortexkit_role_media_conformance::subject::StreamObservation> {
+        self.fixtures.live.observe(principal, stream_id).await
+    }
+
+    async fn stream_audio_inputs(
+        &self,
+        principal: &str,
+        stream_id: &str,
+    ) -> SubjectResult<Vec<Vec<u8>>> {
+        Ok(self.fixtures.live.audio(principal, stream_id))
+    }
+
+    async fn close_stream(&self, principal: &str, stream_id: &str) -> SubjectResult<()> {
+        if let Some(observed) = self
+            .fixtures
+            .live
+            .streams
+            .lock()
+            .await
+            .get_mut(&(principal.into(), stream_id.into()))
+        {
+            observed.call.cancel();
+        }
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+
+    async fn refuse_next_stream(&self, code: &str) -> SubjectResult<()> {
+        if code != "realtime_lane_full" {
+            return Err(SubjectError::new(
+                "refuse_next_stream only accepts realtime_lane_full",
+            ));
+        }
+        *self.fixtures.live.refuse.lock().unwrap() = true;
+        Ok(())
+    }
+
+    async fn open_watch(&self, principal: &str, call_id: &str) -> SubjectResult<()> {
+        let watch = self
+            .handler()
+            .await
+            .open_watch(
+                principal,
+                cortexkit_role_media::realtime::WatchRequest::new(call_id.into()),
+            )
+            .map_err(|error| SubjectError::refused(serde_json::to_value(error).unwrap()))?;
+        self.fixtures
+            .live
+            .watches
+            .lock()
+            .unwrap()
+            .insert((principal.into(), call_id.into()), watch);
+        Ok(())
+    }
+
+    async fn poll_watch(&self, principal: &str, call_id: &str) -> SubjectResult<Vec<Value>> {
+        tokio::task::yield_now().await;
+        let mut watches = self.fixtures.live.watches.lock().unwrap();
+        let watch = watches
+            .get_mut(&(principal.into(), call_id.into()))
+            .ok_or_else(|| SubjectError::new("watch not opened"))?;
+        let mut events = Vec::new();
+        while let Ok(event) = watch.events.try_recv() {
+            events.push(serde_json::to_value(event).map_err(setup_error)?);
+        }
+        Ok(events)
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities::new()
             .with_jobs_survive_restart(true)
@@ -274,7 +436,15 @@ impl MediaSubject for Harness {
             .map_err(setup_error)?;
         let handler = self.handler().await;
         match handler.request_as(principal, &body).await {
-            HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).map_err(setup_error),
+            HandlerOutcome::Response(bytes) => {
+                let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
+                if request.method == "realtime.token" {
+                    self.fixtures.live.token(
+                        &serde_json::from_value(reply["result"].clone()).map_err(setup_error)?,
+                    );
+                }
+                Ok(reply)
+            }
             HandlerOutcome::ErrorWithDetail {
                 code,
                 message,
@@ -312,6 +482,7 @@ impl MediaSubject for Harness {
     }
 
     async fn script_engine(&self, model: &str, script: Script) -> SubjectResult<()> {
+        self.fixtures.live.script(model, script.clone());
         self.fixtures.engine.script_engine(model, script);
         Ok(())
     }
@@ -321,6 +492,22 @@ impl MediaSubject for Harness {
     }
 
     async fn hold_engine(&self, model: &str) -> SubjectResult<()> {
+        if self
+            .fixtures
+            .catalog
+            .read()
+            .unwrap()
+            .facts
+            .engines
+            .iter()
+            .any(|engine| {
+                engine.model == model
+                    && engine.kind == cortexkit_role_media::describe::Kind::StreamTranscribe
+            })
+        {
+            self.fixtures.live.held.lock().unwrap().insert(model.into());
+            return Ok(());
+        }
         self.fixtures.held.write().unwrap().insert(model.to_owned());
         self.handler()
             .await
@@ -332,6 +519,7 @@ impl MediaSubject for Harness {
     }
 
     async fn release_engine(&self, model: &str) -> SubjectResult<()> {
+        self.fixtures.live.release(model);
         self.fixtures.engine.release_engine(model);
         self.fixtures.held.write().unwrap().remove(model);
         self.handler()
@@ -355,12 +543,37 @@ impl MediaSubject for Harness {
     }
 
     async fn advance_clock(&self, ms: u64) -> SubjectResult<()> {
-        self.instance
-            .lock()
-            .await
-            .advance_clock(ms, |delta| self.fixtures.clock.advance_by(delta))
-            .await
-            .map_err(setup_error)
+        if !self.fixtures.live.has_work().await {
+            return self
+                .handler()
+                .await
+                .advance_clock(ms, |delta| self.fixtures.clock.advance_by(delta))
+                .await
+                .map_err(setup_error);
+        }
+        // Keep asynchronous stream/call timers on the same clock as durable job timers.
+        // Small steps let renewal run before an admission's expiry, just as in real time.
+        tokio::time::pause();
+        let handler = self.handler().await;
+        let mut remaining = ms;
+        let mut result = Ok(());
+        while remaining > 0 {
+            let delta = remaining.min(10);
+            result = handler
+                .advance_clock(delta, |delta| self.fixtures.clock.advance_by(delta))
+                .await
+                .map_err(setup_error);
+            if result.is_err() {
+                break;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(delta)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            remaining -= delta;
+        }
+        tokio::time::resume();
+        result
     }
 
     async fn seed_usage_entry(&self, bytes: Vec<u8>) -> SubjectResult<()> {
