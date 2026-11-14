@@ -167,6 +167,7 @@ dependencies = [
  "symphonia",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "wiremock",
  "zeroize",
 ]
