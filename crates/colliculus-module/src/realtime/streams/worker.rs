@@ -47,6 +47,10 @@ impl Streams {
             if cancelled {
                 return Err(permanent("stream_closed"));
             }
+            // A lapsed admission reads no key; the check repeats before the vendor connection.
+            if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
+                return Err(lapsed(None));
+            }
             let credential = self
                 .inputs
                 .vault

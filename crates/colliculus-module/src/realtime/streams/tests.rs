@@ -22,6 +22,8 @@ use std::sync::atomic::AtomicUsize;
 #[derive(Default)]
 struct Peers {
     calls: Mutex<Vec<(String, Value)>>,
+    expired_admission: AtomicBool,
+    vault_reads: AtomicUsize,
 }
 #[async_trait]
 impl RoutingService for Peers {
@@ -30,10 +32,15 @@ impl RoutingService for Peers {
             .lock()
             .unwrap()
             .push(("admit".into(), serde_json::to_value(&request).unwrap()));
+        let valid_until = if self.expired_admission.load(Ordering::SeqCst) {
+            0_u64
+        } else {
+            9999999999999_u64
+        };
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
             "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
-            "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":9999999999999_u64,"lease_valid_until_ms":9999999999999_u64,"mode":"admit"},
+            "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":9999999999999_u64,"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
     }
@@ -62,6 +69,7 @@ impl RoutingPeer for Peers {
 #[async_trait]
 impl VaultService for Peers {
     async fn get_scoped(&self, _: &str) -> Result<ScopedCredential, Refusal> {
+        self.vault_reads.fetch_add(1, Ordering::SeqCst);
         Ok(ScopedCredential {
             credential: cortexkit_claustrum_client::ResolvedCredential::new(
                 vec![],
@@ -538,6 +546,27 @@ async fn vendor_failure_preserves_delivered_finals_and_provider_code() {
         answer.failure.detail.unwrap()["provider_code"],
         "invented_provider_code"
     );
+    assert_eq!(fixture.releases(), 1);
+    assert_eq!(fixture.lane.in_use(), 0);
+}
+
+#[tokio::test]
+async fn lapsed_admission_reads_no_key_and_opens_no_vendor_session() {
+    let fixture = Fixture::new();
+    fixture
+        .peers
+        .expired_admission
+        .store(true, Ordering::SeqCst);
+    let mut call = fixture
+        .streams
+        .open("direct", fixture.request(), &fixture.lane)
+        .unwrap();
+    assert_eq!(
+        (&mut call.answer).await.unwrap().unwrap_err().code,
+        "admission_lapsed"
+    );
+    assert_eq!(fixture.peers.vault_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.adapter.opens.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.releases(), 1);
     assert_eq!(fixture.lane.in_use(), 0);
 }
