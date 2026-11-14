@@ -287,7 +287,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
         json!({"consumers":[
             consumer("voice_message", "transcribe"), consumer("speech", "synthesize"),
             consumer("image", "image"), consumer("video", "video"),
-            consumer("dictation", "stream_transcribe"), consumer("dictation_token", "realtime"),
+            consumer("dictation_token", "realtime"),
         ]})
     );
     let declared = cortexkit_role_routing::parse_consumer_declarations_serving(
@@ -295,7 +295,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(declared.consumers.len(), 6);
+    assert_eq!(declared.consumers.len(), 5);
     let current = manifest().unwrap();
     assert_eq!(
         json!(current.role_declarations["routing/v1"]),

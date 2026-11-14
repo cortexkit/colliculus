@@ -989,3 +989,61 @@ async fn batch1_host_checks_use_the_fixture_request_url() {
         }
     }
 }
+
+/// Writes the full media `role.describe` reply and the `routing/v1` declaration
+/// to `COLLICULUS_DECLARATION_DIR`, for readers that check them against their own
+/// parsers. Every batch-1 and live row is priced and keyed, so the files show
+/// everything this build can declare; production declares the subset with keys.
+#[tokio::test]
+#[ignore = "maintainer generator: writes declaration goldens to a directory"]
+async fn write_declaration_goldens() {
+    let directory = std::path::PathBuf::from(
+        std::env::var("COLLICULUS_DECLARATION_DIR").expect("set COLLICULUS_DECLARATION_DIR"),
+    );
+    let compiled = compiled_rows().unwrap();
+    let mut entries = catalog_fixture(SEED);
+    entries.extend(present_batch1_rows().into_iter().map(|(_, entry)| entry));
+    entries.push(CatalogEngine {
+        provider: "openai".into(),
+        model: "gpt-live-transcribe".into(),
+        wire_api: "https://api.openai.com/v1".into(),
+        rate_keys: vec!["rate.input_audio.per_second".into()],
+        url: "https://api.openai.com/v1/realtime".into(),
+    });
+    let rows: Vec<_> = compiled
+        .into_iter()
+        .filter(|row| {
+            entries
+                .iter()
+                .any(|entry| entry.row(std::slice::from_ref(row)).is_some())
+        })
+        .collect();
+    let f = Fixture::from_catalog_fixture(rows, &entries);
+    f.keys(vec![
+        key("openai"),
+        key("google"),
+        ListedKey {
+            hosts: Some(vec!["api.elevenlabs.io".into()]),
+            ..key("elevenlabs")
+        },
+    ]);
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let describe = handler
+        .dispatch("direct", "role.describe", json!({}), None)
+        .await
+        .unwrap();
+    let manifest = handler.manifest().unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, value) in [
+        ("media-role-describe.json", describe),
+        (
+            "routing-v1-declaration.json",
+            serde_json::to_value(&manifest.role_declarations["routing/v1"]).unwrap(),
+        ),
+    ] {
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(directory.join(name), bytes).unwrap();
+    }
+}

@@ -491,7 +491,6 @@ fn expected_consumer_slot() -> Value {
         consumer("speech", "synthesize"),
         consumer("image", "image"),
         consumer("video", "video"),
-        consumer("dictation", "stream_transcribe"),
         consumer("dictation_token", "realtime"),
     ]})
 }
@@ -505,7 +504,7 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(decoded.consumers.len(), 6);
+    assert_eq!(decoded.consumers.len(), 5);
     assert!(decoded
         .consumers
         .iter()

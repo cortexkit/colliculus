@@ -138,7 +138,9 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         consumer("speech", Kind::Synthesize),
         consumer("image", Kind::Image),
         consumer("video", Kind::Video),
-        consumer("dictation", Kind::StreamTranscribe),
+        // Computer dictation has no routing name yet. Its callers must be local,
+        // and Callosum, the only selector these names list, is refused there;
+        // no local app selects today. A name is added with its first selector.
         consumer("dictation_token", Kind::Realtime),
     ])
 }
