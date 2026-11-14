@@ -17,7 +17,7 @@ fn push(out: &mut Vec<Measurement>, value: &Value, role: Role, unit: Unit, measu
     }
 }
 
-pub(super) fn transcription(usage: &Value, item_id: &str) -> Vec<Measurement> {
+pub(in crate::openai) fn transcription(usage: &Value, item_id: &str) -> Vec<Measurement> {
     let mut out = Vec::new();
     match usage["type"].as_str() {
         Some("duration") => push(
@@ -54,7 +54,7 @@ pub(super) fn transcription(usage: &Value, item_id: &str) -> Vec<Measurement> {
     out
 }
 
-pub(super) fn response(usage: &Value, id: &str) -> Vec<Measurement> {
+pub(in crate::openai) fn response(usage: &Value, id: &str) -> Vec<Measurement> {
     let mut out = Vec::new();
     input_tokens(&mut out, usage);
     let details = &usage["output_token_details"];
@@ -190,7 +190,7 @@ fn log_unknown_numbers(usage: &Value, event_type: &str, item_id: &str, model: &s
     }
 }
 
-pub(super) fn accumulate(
+pub(in crate::openai) fn accumulate(
     totals: &mut Vec<Measurement>,
     incoming: &[Measurement],
 ) -> Result<(), EngineFailure> {

@@ -13,6 +13,7 @@ mod credential;
 mod descriptor;
 #[cfg(test)]
 mod descriptor_tests;
+pub mod realtime;
 pub mod stream;
 pub use credential::EngineCredential;
 pub use descriptor::{

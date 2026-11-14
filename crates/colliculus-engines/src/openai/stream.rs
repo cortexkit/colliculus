@@ -24,7 +24,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod text;
-mod usage;
+pub(super) mod usage;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
