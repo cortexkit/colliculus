@@ -129,6 +129,60 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
     ])
 }
 
+/// Pin the future wire declarations without advertising an unserved operation.
+#[cfg(test)]
+pub(super) fn realtime_manifest_for_tests() -> ModuleManifest {
+    use cortexkit_role_routing::{
+        declarations::{ConsumerDeclaration, DemandDefaults},
+        placement::Kind,
+    };
+    use subc_protocol::manifest::OperationDelivery;
+
+    let mut manifest = manifest().unwrap();
+    let ProviderRole::ManagementSurface { operations, .. } = &mut manifest.provides[0] else {
+        panic!("management surface absent")
+    };
+    for (name, kind) in [
+        ("media.stream_transcribe", ManagementOperationKind::Mutate),
+        ("media.stream_audio", ManagementOperationKind::Mutate),
+        ("realtime.token", ManagementOperationKind::Query),
+        ("realtime.call_started", ManagementOperationKind::Mutate),
+        ("realtime.call_ended", ManagementOperationKind::Mutate),
+        ("realtime.watch", ManagementOperationKind::Query),
+    ] {
+        operations.push(ManagementOperation {
+            name: name.into(),
+            kind,
+            description: None,
+        });
+    }
+    manifest
+        .operation_delivery
+        .insert("realtime.watch".into(), OperationDelivery::Watch);
+    let mut consumers = consumer_declarations();
+    for (name, kind) in [
+        ("dictation", Kind::StreamTranscribe),
+        ("dictation_token", Kind::Realtime),
+    ] {
+        consumers.consumers.push(
+            ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
+                DemandDefaults::new()
+                    .with_kind(kind)
+                    .with_selectors(vec!["callosum".into()]),
+            ),
+        );
+    }
+    manifest.role_declarations.insert(
+        "routing/v1".into(),
+        serde_json::to_value(consumers)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    manifest
+}
+
 /// The commit this binary was built from, as the placement script and the
 /// daemon read it from the manifest. build.rs stamps either a clean 40-hex
 /// commit or `declined_dirty`; a dirty or git-less build declares the reason

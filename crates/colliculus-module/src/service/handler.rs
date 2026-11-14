@@ -49,11 +49,19 @@ struct State {
     ready: AtomicBool,
     awaiting_routing: AtomicBool,
     routing_groups: OnceLock<Vec<String>>,
-    principals: Mutex<HashMap<RouteHandle, String>>,
+    principals: Mutex<HashMap<RouteHandle, Caller>>,
+    realtime_lane: crate::realtime::Lane,
+    token_checks: Arc<dyn crate::realtime::TokenChecks>,
     catalog: EngineCatalog,
     sets: OnceLock<Arc<super::EngineSets>>,
     changed: tokio::sync::Notify,
     evaluator: crate::eval::Evaluator,
+}
+
+#[derive(Clone)]
+struct Caller {
+    principal: String,
+    scope: Option<subc_protocol::scope::ScopeStamp>,
 }
 
 #[derive(Clone)]
@@ -65,12 +73,33 @@ impl Handler {
     }
 
     pub fn with_catalog(services: Services, catalog: EngineCatalog) -> Self {
+        let lane = crate::realtime::Lane::new(
+            std::num::NonZeroUsize::new(crate::config::Config::default().realtime_concurrency)
+                .unwrap(),
+            services.clock.clone(),
+        );
+        Self::with_realtime(
+            services,
+            catalog,
+            lane,
+            Arc::new(crate::realtime::UnavailableTokenChecks),
+        )
+    }
+
+    pub fn with_realtime(
+        services: Services,
+        catalog: EngineCatalog,
+        realtime_lane: crate::realtime::Lane,
+        token_checks: Arc<dyn crate::realtime::TokenChecks>,
+    ) -> Self {
         Self(Arc::new(State {
             services,
             ready: AtomicBool::new(false),
             awaiting_routing: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
+            realtime_lane,
+            token_checks,
             catalog,
             sets: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
@@ -127,12 +156,17 @@ impl Handler {
         if !self.0.ready.load(Ordering::Acquire) {
             return outcome(Err(internal_error("startup recovery has not completed")));
         }
-        outcome(self.unary(principal, body).await)
+        outcome(self.unary(principal, None, body).await)
     }
 
-    async fn unary(&self, principal: &str, body: &[u8]) -> Result<Value, Refusal> {
+    async fn unary(
+        &self,
+        principal: &str,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+        body: &[u8],
+    ) -> Result<Value, Refusal> {
         let request: Request = serde_json::from_slice(body).map_err(|_| invalid("request"))?;
-        self.dispatch(principal, &request.method, request.params, None)
+        self.dispatch_scoped(principal, scope, &request.method, request.params, None)
             .await
     }
 
@@ -309,6 +343,7 @@ impl Handler {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn dispatch(
         &self,
         principal: &str,
@@ -316,6 +351,21 @@ impl Handler {
         params: Value,
         payload: Option<&[u8]>,
     ) -> Result<Value, Refusal> {
+        self.dispatch_scoped(principal, None, op, params, payload)
+            .await
+    }
+
+    pub(super) async fn dispatch_scoped(
+        &self,
+        principal: &str,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+        op: &str,
+        params: Value,
+        payload: Option<&[u8]>,
+    ) -> Result<Value, Refusal> {
+        if matches!(op, "media.stream_transcribe" | "media.stream_audio") {
+            crate::realtime::check_local(principal, scope)?;
+        }
         let services = &self.0.services;
         if payload.is_some() && op != "media.upload_append" {
             return Err(invalid("method"));
@@ -331,6 +381,28 @@ impl Handler {
             };
         }
         let result = match op {
+            "media.stream_transcribe" => {
+                let request: cortexkit_role_media::streams::StreamRequest = decode(params)?;
+                check_id(&request.stream_id, "stream_id")?;
+                // Runtime model validation must precede this reservation when streams are served.
+                let _permit = self.0.realtime_lane.acquire()?;
+                Err(crate::realtime::unsupported())
+            }
+            "media.stream_audio"
+            | "realtime.call_started"
+            | "realtime.call_ended"
+            | "realtime.watch" => Err(crate::realtime::unsupported()),
+            "realtime.token" => {
+                let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
+                crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
+                    .await?;
+                check_id(&request.call_id, "call_id")?;
+                if request.decision_id.is_empty() {
+                    return Err(invalid("decision_id"));
+                }
+                let _permit = self.0.realtime_lane.acquire()?;
+                Err(crate::realtime::unsupported())
+            }
             "colliculus.eval_start" | "colliculus.eval_status" => {
                 // The daemon maps an authenticated local operator to Direct.
                 // Reserved modules and agents never inherit filesystem access.
@@ -441,6 +513,9 @@ fn invalid(field: &str) -> Refusal {
         detail,
     )
 }
+fn check_id(value: &str, field: &str) -> Result<(), Refusal> {
+    cortexkit_role_media::check_caller_id(value, field).map_err(|_| invalid(field))
+}
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Refusal> {
     serde_json::from_value(value).map_err(|_| invalid("params"))
 }
@@ -468,7 +543,7 @@ fn outcome(result: Result<Value, Refusal>) -> HandlerOutcome {
 impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let result = async {
-            let principal = self
+            let caller = self
                 .0
                 .principals
                 .lock()
@@ -479,10 +554,19 @@ impl ModuleHandler for Handler {
             match ctx.request_payload().map_err(|_| invalid("payload"))? {
                 Some((head, payload)) => {
                     let request: Request = decode(head)?;
-                    self.dispatch(&principal, &request.method, request.params, Some(payload))
+                    self.dispatch_scoped(
+                        &caller.principal,
+                        caller.scope.as_ref(),
+                        &request.method,
+                        request.params,
+                        Some(payload),
+                    )
+                    .await
+                }
+                None => {
+                    self.unary(&caller.principal, caller.scope.as_ref(), &body)
                         .await
                 }
-                None => self.unary(&principal, &body).await,
             }
         }
         .await;
@@ -499,11 +583,13 @@ impl ModuleHandler for Handler {
             Some(Principal::Unverified) => "unverified".into(),
             None => return BindDecision::reject("not_admitted", "caller principal is absent"),
         };
-        self.0
-            .principals
-            .lock()
-            .unwrap()
-            .insert(req.handle, principal);
+        self.0.principals.lock().unwrap().insert(
+            req.handle,
+            Caller {
+                principal,
+                scope: req.scope.clone(),
+            },
+        );
         BindDecision::accept()
     }
 
@@ -523,6 +609,11 @@ impl ModuleHandler for Handler {
         // Name every engine missing from the declaration and why, so a
         // placement check can see a dropped engine without the store or logs.
         let declared = self.0.catalog.facts.engines.len();
+        detail.push_str(&format!(
+            "; realtime lane in-use {} limit {}",
+            self.0.realtime_lane.in_use(),
+            self.0.realtime_lane.limit()
+        ));
         if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
             detail.push_str(&format!("; {declared} engines declared"));
             for (engine, reason) in &snapshot.unavailable {
