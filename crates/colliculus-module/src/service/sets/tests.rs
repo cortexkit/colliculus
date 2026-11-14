@@ -261,6 +261,102 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn priced_live_rows_stay_undeclared_and_submit_refuses_the_model() {
+    let rows: Vec<_> = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|row| {
+            row.engine.provider == "openai"
+                && matches!(
+                    row.engine.model.as_str(),
+                    "gpt-transcribe" | "gpt-live-transcribe"
+                )
+        })
+        .collect();
+    assert_eq!(rows.len(), 3);
+    let mut entries = catalog_fixture(SEED);
+    entries.push(CatalogEngine {
+        provider: "openai".into(),
+        model: "gpt-live-transcribe".into(),
+        wire_api: "https://api.openai.com/v1".into(),
+        rate_keys: vec!["rate.input_audio.per_second".into()],
+        url: "https://api.openai.com/v1/realtime".into(),
+    });
+    let f = Fixture::from_catalog_fixture(rows, &entries);
+    f.keys(vec![key("openai")]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(
+        declared
+            .facts
+            .engines
+            .iter()
+            .map(|engine| engine.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-transcribe"]
+    );
+    assert!(
+        matches!(f.catalog.record("openai", "gpt-live-transcribe").unwrap().unwrap().value,
+        CatalogValue::Entry(entry) if entry.is_priced("rate.input_audio.per_second"))
+    );
+    assert_eq!(
+        f.sets.snapshot().unwrap().unavailable,
+        vec![
+            (
+                "openai/gpt-live-transcribe".into(),
+                "engine kind is not served"
+            ),
+            (
+                "openai/gpt-live-transcribe".into(),
+                "engine kind is not served"
+            ),
+        ]
+    );
+    cortexkit_role_media::describe::check_describe(&declared.facts).unwrap();
+    let expected = serde_json::to_value(&declared.facts).unwrap();
+    let handler = f.handler(declared);
+    assert_eq!(
+        handler.manifest().unwrap().role_declarations["media-provider/v1"],
+        *expected.as_object().unwrap()
+    );
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap(),
+        expected
+    );
+    let error = handler.dispatch("direct", "media.submit", json!({
+        "client_job_id":"invented-live-job", "kind":"transcribe", "model":"gpt-live-transcribe",
+        "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,
+            "sha256":"a".repeat(64),"object_id":"invented-object"}}
+    }), None).await.unwrap_err();
+    let error = serde_json::to_value(error).unwrap();
+    assert_eq!(error["code"], "unsupported");
+    assert_eq!(error["detail"]["field"], "model");
+    assert_eq!(
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM jobs", [], |row| row
+                .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    let defaults = crate::describe::describe().unwrap();
+    assert!(defaults
+        .engines
+        .iter()
+        .all(|engine| engine.model != "gpt-live-transcribe"
+            && engine.model != "gemini-3.5-transcribe-live"));
+    cortexkit_role_media::describe::check_describe(&defaults).unwrap();
+    assert_eq!(
+        handler.shutdown().await.unwrap_err().code,
+        "not_implemented"
+    );
+}
+
+#[tokio::test]
 async fn seed_startup_declares_both_legacy_keyed_engines_with_no_unpriced_rates() {
     let f = Fixture::new();
     f.keys(vec![key("openai"), key("google")]);

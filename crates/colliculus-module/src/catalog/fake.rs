@@ -13,7 +13,7 @@ struct Step {
 }
 
 pub struct RecordingCatalog {
-    entries: Mutex<BTreeMap<EngineKey, CatalogAnswer>>,
+    entries: Mutex<BTreeMap<CatalogKey, CatalogAnswer>>,
     steps: Mutex<VecDeque<Step>>,
     calls: Mutex<Vec<ReadCall>>,
     started: watch::Sender<usize>,

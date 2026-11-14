@@ -150,6 +150,15 @@ impl EngineSets {
         let mut unpriced = Vec::new();
         let mut unavailable = Vec::new();
         for row in &self.rows {
+            // Inventory may include kinds whose operations are not served yet.
+            // Pricing and credentials alone must not advertise those engines.
+            if !crate::describe::serves_kind(&row.engine.kind) {
+                unavailable.push((
+                    format!("{}/{}", row.engine.provider, row.engine.model),
+                    "engine kind is not served",
+                ));
+                continue;
+            }
             if row.engine.local {
                 runnable.push(row.engine.clone());
                 continue;

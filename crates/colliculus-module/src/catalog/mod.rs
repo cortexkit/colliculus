@@ -4,7 +4,8 @@ use crate::peers::{PeerError, PeerTransport, SubcPeerTransport};
 use async_trait::async_trait;
 pub use colliculus_core::catalog::{CatalogAnswer, CatalogEntry, CatalogRecord, CatalogValue};
 use colliculus_core::{catalog, store::Store};
-use colliculus_engines::rows::{EngineBases, EngineKey, EngineRow};
+use colliculus_engines::rows::{EngineBases, EngineRow};
+use cortexkit_role_media::describe::Kind;
 use fusiform_protocol::{
     money::RateValue, refusal::CODE_NO_COVERAGE, served_fact_key_matches, CatalogGetResponse,
 };
@@ -209,7 +210,9 @@ struct ReadState {
     completed: watch::Sender<Completion>,
 }
 
-type ReadSlots = BTreeMap<EngineKey, Arc<Mutex<ReadState>>>;
+// Fusiform prices a model once, shared by every kind that uses it.
+type CatalogKey = (String, String);
+type ReadSlots = BTreeMap<CatalogKey, Arc<Mutex<ReadState>>>;
 
 /// A ticket waits for the read requested by its trigger, including a coalesced read.
 pub struct Refresh {
@@ -269,7 +272,7 @@ impl CatalogService {
             .reads
             .lock()
             .expect("catalog read map poisoned")
-            .entry(row.key())
+            .entry((row.engine.provider.clone(), row.engine.model.clone()))
             .or_insert_with(|| {
                 Arc::new(Mutex::new(ReadState {
                     running: false,
@@ -347,7 +350,7 @@ impl CatalogService {
 }
 
 impl EngineBases for CatalogService {
-    fn base(&self, provider: &str, model: &str) -> Option<String> {
+    fn base(&self, _kind: &Kind, provider: &str, model: &str) -> Option<String> {
         match self.record(provider, model).ok()??.value {
             CatalogValue::Entry(entry) => entry.wire_api,
             CatalogValue::Tombstone => None,

@@ -12,7 +12,12 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
     let engine: Arc<dyn EngineAdapter> = fixtures.engine.clone();
     let engines = facts
         .iter()
-        .map(|fact| ((fact.provider.clone(), fact.model.clone()), engine.clone()))
+        .map(|fact| {
+            (
+                (fact.kind.clone(), fact.provider.clone(), fact.model.clone()),
+                engine.clone(),
+            )
+        })
         .collect();
     let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
     let catalog = colliculus_module::service::fake::synthetic_catalog(

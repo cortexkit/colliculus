@@ -26,5 +26,29 @@
     "qualities": ["auto", "low", "medium", "high"],
     "latency_class": "interactive",
     "rate_keys": ["rate.input", "rate.input_image", "rate.output_image", "rate.cache_read"]
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-live-transcribe",
+    "kind": "stream_transcribe",
+    "family": "openai",
+    "path": "realtime",
+    "local": false,
+    "formats": ["audio/L16;rate=24000;channels=1"],
+    "latency_class": "realtime",
+    "max_duration_ms": 3600000,
+    "rate_keys": ["rate.input_audio.per_second"]
+  },
+  {
+    "provider": "openai",
+    "model": "gpt-live-transcribe",
+    "kind": "realtime",
+    "family": "openai",
+    "path": "realtime/client_secrets",
+    "local": false,
+    "formats": ["audio/L16;rate=24000;channels=1"],
+    "latency_class": "realtime",
+    "max_duration_ms": 3600000,
+    "rate_keys": ["rate.input_audio.per_second"]
   }
 ]

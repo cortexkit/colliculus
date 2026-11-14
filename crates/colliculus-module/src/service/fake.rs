@@ -62,7 +62,7 @@ pub fn synthetic_catalog(
     let source = Arc::new(RecordingCatalog::default());
     for row in rows {
         let base = bases
-            .base(&row.engine.provider, &row.engine.model)
+            .base(&row.engine.kind, &row.engine.provider, &row.engine.model)
             .expect("synthetic engine base");
         source.set_priced(row, &base);
         let answer = CatalogAnswer {

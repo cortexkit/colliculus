@@ -2,7 +2,7 @@
 
 use colliculus_core::store::Migration;
 use cortexkit_role_media::{
-    describe::{Describe, Engine, Group},
+    describe::{Describe, Engine, Group, Kind},
     errors::Refusal,
 };
 
@@ -46,8 +46,17 @@ pub fn engines() -> Vec<Engine> {
     colliculus_engines::rows::compiled_rows()
         .expect("compiled engine rows must parse")
         .into_iter()
+        .filter(|row| serves_kind(&row.engine.kind))
         .map(|row| row.engine)
         .collect()
+}
+
+/// Compiled inventory is not a declaration until its operations are served.
+pub(crate) fn serves_kind(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video
+    )
 }
 
 #[cfg(test)]

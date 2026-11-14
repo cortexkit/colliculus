@@ -53,7 +53,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
         inventory: fake::synthetic_inventory(&vault, &rows).await,
         context: Arc::new(StubContext),
         engines: [(
-            ("fixture".into(), "image".into()),
+            (Kind::Image, "fixture".into(), "image".into()),
             Arc::new(ScriptedEngine::new()) as Arc<dyn colliculus_engines::engine::Engine>,
         )]
         .into(),
