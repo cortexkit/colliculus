@@ -26,7 +26,10 @@ fn source_row(provider: &str, model: &str) -> Value {
 fn compiled_rows_match_seed_bases_rate_keys_and_endpoints() {
     let fixture: Value = serde_json::from_str(SEED).unwrap();
     let rows = compiled_rows().unwrap();
-    assert_eq!(rows[0].key(), ("openai".into(), "gpt-transcribe".into()));
+    assert_eq!(
+        rows[0].key(),
+        (Kind::Transcribe, "openai".into(), "gpt-transcribe".into())
+    );
     for pinned in fixture["engines"].as_array().unwrap() {
         let row = selected(
             &rows,
@@ -72,7 +75,7 @@ fn row_validation_rejects_invalid_inventory() {
     assert!(parse_rows(&[&duplicate.to_string()]).is_err());
     assert_eq!(
         parse_rows(&[&rows.to_string(), &rows.to_string()]).unwrap_err(),
-        "duplicate provider and model"
+        "duplicate kind, provider and model"
     );
     for path in [
         "https://elsewhere/path",
@@ -132,6 +135,8 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
     for (family, kind) in [
         ("openai", "transcribe"),
         ("openai", "image"),
+        ("openai", "stream_transcribe"),
+        ("openai", "realtime"),
         ("gemini", "transcribe"),
         ("gemini", "synthesize"),
         ("gemini", "image"),
@@ -188,7 +193,11 @@ fn same_key(row: &EngineRow, pinned: &Value) -> bool {
 }
 
 fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
-    for row in rows {
+    // Live inventory is pinned separately because it is not part of the batch catalog fixture.
+    for row in rows
+        .iter()
+        .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
+    {
         if seed["engines"]
             .as_array()
             .unwrap()
@@ -208,6 +217,75 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
             "non-seed row must have exactly one batch fixture entry: {}/{}",
             row.engine.provider,
             row.engine.model,
+        );
+    }
+}
+
+#[test]
+fn live_transcription_rows_are_distinct_and_pin_only_documented_facts() {
+    let rows = compiled_rows().unwrap();
+    let live: Vec<_> = rows
+        .iter()
+        .filter(|row| matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
+        .collect();
+    assert_eq!(
+        live.iter().map(|row| row.key()).collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            (
+                Kind::StreamTranscribe,
+                "openai".into(),
+                "gpt-live-transcribe".into()
+            ),
+            (
+                Kind::Realtime,
+                "openai".into(),
+                "gpt-live-transcribe".into()
+            ),
+        ])
+    );
+    assert_eq!(live.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row.engine.model != "gemini-3.5-transcribe-live"));
+    for row in &live {
+        assert_eq!(row.family, Family::Openai);
+        assert!(!row.engine.local);
+        assert_eq!(row.rate_keys, ["rate.input_audio.per_second"]);
+        // VENDOR.md items 6 and 8 document PCM and the 60-minute session cap,
+        // but no total input-byte allowance, exhaustive language list or numeric bias limit.
+        assert_eq!(row.engine.formats, ["audio/L16;rate=24000;channels=1"]);
+        assert_eq!(
+            row.engine.latency_class,
+            cortexkit_role_media::describe::LatencyClass::Realtime
+        );
+        assert_eq!(row.engine.max_duration_ms, Some(3_600_000));
+        assert_eq!(row.engine.max_input_bytes, None);
+        assert_eq!(row.engine.languages, None);
+        assert_eq!(row.engine.bias_limit, None);
+        assert_eq!(
+            row.path,
+            if row.engine.kind == Kind::StreamTranscribe {
+                "realtime"
+            } else {
+                "realtime/client_secrets"
+            }
+        );
+        let duplicate = serde_json::to_string(&vec![(*row).clone(), (*row).clone()]).unwrap();
+        assert_eq!(
+            parse_rows(&[&duplicate]).unwrap_err(),
+            "duplicate kind, provider and model"
+        );
+    }
+    let bases: BTreeMap<EngineKey, String> = live
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.key(), format!("http://127.0.0.1/kind-{index}")))
+        .collect();
+    assert_eq!(bases.len(), 2);
+    for (index, row) in live.iter().enumerate() {
+        assert_eq!(
+            bases.base(&row.engine.kind, "openai", "gpt-live-transcribe"),
+            Some(format!("http://127.0.0.1/kind-{index}"))
         );
     }
 }

@@ -18,16 +18,17 @@ pub const COMPILED_ROWS: [&str; 4] = [
     include_str!("rows/elevenlabs.json"),
     include_str!("rows/gemini_interactions.json"),
 ];
-pub type EngineKey = (String, String);
+pub type EngineKey = (Kind, String, String);
 
 /// The catalog can replace static bases without changing request construction.
 pub trait EngineBases: Send + Sync {
-    fn base(&self, provider: &str, model: &str) -> Option<String>;
+    fn base(&self, kind: &Kind, provider: &str, model: &str) -> Option<String>;
 }
 
 impl EngineBases for BTreeMap<EngineKey, String> {
-    fn base(&self, provider: &str, model: &str) -> Option<String> {
-        self.get(&(provider.into(), model.into())).cloned()
+    fn base(&self, kind: &Kind, provider: &str, model: &str) -> Option<String> {
+        self.get(&(kind.clone(), provider.into(), model.into()))
+            .cloned()
     }
 }
 
@@ -59,7 +60,11 @@ pub struct EngineRow {
 
 impl EngineRow {
     pub fn key(&self) -> EngineKey {
-        (self.engine.provider.clone(), self.engine.model.clone())
+        (
+            self.engine.kind.clone(),
+            self.engine.provider.clone(),
+            self.engine.model.clone(),
+        )
     }
 
     pub fn adapter(&self, timeout: Duration) -> Arc<dyn Engine> {
@@ -88,18 +93,19 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
     for row in &rows {
         if !matches!(
             (row.family, &row.engine.kind),
-            (Family::Openai, Kind::Transcribe | Kind::Image)
-                | (
-                    Family::Gemini,
-                    Kind::Transcribe | Kind::Synthesize | Kind::Image
-                )
-                | (Family::Elevenlabs, Kind::Synthesize)
+            (
+                Family::Openai,
+                Kind::Transcribe | Kind::Image | Kind::StreamTranscribe | Kind::Realtime
+            ) | (
+                Family::Gemini,
+                Kind::Transcribe | Kind::Synthesize | Kind::Image
+            ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Video)
         ) {
             return Err("family has no request shape for kind".into());
         }
         if !keys.insert(row.key()) {
-            return Err("duplicate provider and model".into());
+            return Err("duplicate kind, provider and model".into());
         }
         if row.rate_keys.is_empty() {
             return Err("engine has no rate keys".into());

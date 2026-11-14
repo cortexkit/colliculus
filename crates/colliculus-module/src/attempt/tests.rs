@@ -134,7 +134,11 @@ impl Fixture {
             vault: vault_service,
             inventory: inventory.clone(),
             context,
-            engines: [((provider.into(), "fixture-model".into()), engine)].into(),
+            engines: [(
+                (fact.kind.clone(), provider.into(), "fixture-model".into()),
+                engine,
+            )]
+            .into(),
             rows,
             catalog,
             facts: vec![fact],
@@ -552,7 +556,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
                 &config,
             )),
             engines: [(
-                ("fixture".into(), "fixture-model".into()),
+                (Kind::Transcribe, "fixture".into(), "fixture-model".into()),
                 engine.clone() as Arc<dyn Engine>,
             )]
             .into(),
@@ -1824,7 +1828,7 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
             &config,
         )),
         engines: [(
-            ("fixture".into(), "fixture-model".into()),
+            (Kind::Transcribe, "fixture".into(), "fixture-model".into()),
             Arc::new(ScriptedEngine::new()) as Arc<dyn Engine>,
         )]
         .into(),

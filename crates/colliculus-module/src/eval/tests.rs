@@ -56,6 +56,10 @@ fn wav() -> Vec<u8> {
 
 impl Fixture {
     async fn new(hold: bool) -> Self {
+        Self::with_additional_engines(hold, vec![]).await
+    }
+
+    async fn with_additional_engines(hold: bool, additional: Vec<Engine>) -> Self {
         std::fs::create_dir_all("target/scratch").unwrap();
         let directory = tempfile::tempdir_in("target/scratch").unwrap();
         std::fs::create_dir(directory.path().join("audio")).unwrap();
@@ -85,7 +89,7 @@ impl Fixture {
             ..Config::default()
         };
         let engine = Arc::new(ScriptedEngine::new());
-        let facts: Vec<_> = ["model-a", "model-b"]
+        let mut facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
             .map(|model| {
                 let text = if model == "model-a" {
@@ -117,6 +121,7 @@ impl Fixture {
                 .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, 2))
             })
             .collect();
+        facts.extend(additional);
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
         let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
         let vault = Arc::new(RecordingVault::new());
@@ -136,7 +141,7 @@ impl Fixture {
                 .iter()
                 .map(|fact| {
                     (
-                        (fact.provider.clone(), fact.model.clone()),
+                        (fact.kind.clone(), fact.provider.clone(), fact.model.clone()),
                         engine.clone() as Arc<dyn colliculus_engines::engine::Engine>,
                     )
                 })
@@ -147,10 +152,27 @@ impl Fixture {
             config,
         })
         .unwrap();
-        let handler = Handler::with_catalog(
-            services,
-            EngineCatalog::new(Describe::new(vec![Group::Jobs, Group::UsageFeed], facts)),
-        );
+        let mut described = Describe::new(vec![Group::Jobs, Group::UsageFeed], facts);
+        if described
+            .engines
+            .iter()
+            .any(|engine| engine.kind == Kind::StreamTranscribe)
+        {
+            described.groups.push(Group::StreamTranscribe);
+        }
+        if described
+            .engines
+            .iter()
+            .any(|engine| engine.kind == Kind::Realtime)
+        {
+            described.groups.push(Group::Realtime);
+            described = described
+                .with_token_max_ttl_ms(60_000)
+                .with_call_silence_timeout_s(60);
+        }
+        described = described.with_jobs_survive_restart(true);
+        cortexkit_role_media::describe::check_describe(&described).unwrap();
+        let handler = Handler::with_catalog(services, EngineCatalog::new(described));
         handler.recover().await.unwrap();
         Self {
             handler,
@@ -257,6 +279,41 @@ async fn operator_admission_refuses_agents_callosum_and_unverified_before_paths(
         }
     }
     assert!(!fixture.directory.path().join("results.tsv").exists());
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn evaluation_does_not_list_live_transcription_even_if_declared() {
+    let live: Vec<_> = colliculus_engines::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.engine.model == "gpt-live-transcribe")
+        .map(|row| row.engine)
+        .collect();
+    assert_eq!(live.len(), 2);
+    // Inject both future declarations so this tests the evaluation kind filter,
+    // independently of the production gate that keeps unserved kinds undeclared.
+    let fixture = Fixture::with_additional_engines(false, live).await;
+    assert_eq!(fixture.call("direct", "media.submit", json!({
+        "client_job_id":"invented-live-model-job", "kind":"transcribe", "model":"gpt-live-transcribe",
+        "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,
+            "sha256":"a".repeat(64),"object_id":"invented-object"}}
+    })).await.unwrap_err(), "unsupported");
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_total"], 4);
+    assert_eq!(
+        status["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|engine| engine["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["model-a", "model-b"]
+    );
+    let output = std::fs::read_to_string(fixture.directory.path().join("results.tsv")).unwrap();
+    assert!(!output.contains("gpt-live-transcribe"));
     fixture.handler.shutdown().await.unwrap();
 }
 

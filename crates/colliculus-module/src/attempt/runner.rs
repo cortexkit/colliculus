@@ -232,8 +232,8 @@ mod identity_tests {
         crate::service::migrate(&mut store).unwrap();
         colliculus_core::catalog::apply(
             &store,
-            &key.0,
             &key.1,
+            &key.2,
             &crate::catalog::CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(crate::catalog::CatalogEntry {
@@ -719,7 +719,7 @@ impl AttemptRunner {
             )
             .with_retry_after_ms(5_000));
         }
-        if !inventory.has_usable_key(&key.0) {
+        if !inventory.has_usable_key(&key.1) {
             return Err(Failure::new(
                 "credential_missing".into(),
                 RefusalClass::Permanent,
@@ -735,7 +735,7 @@ impl AttemptRunner {
         })?;
         let record = self
             .catalog
-            .record(&key.0, &key.1)
+            .record(&key.1, &key.2)
             .map_err(|_| engine_unavailable("catalog_unavailable"))?
             .ok_or_else(|| engine_unavailable("catalog_unavailable"))?;
         let CatalogValue::Entry(entry) = record.value else {
@@ -752,7 +752,11 @@ impl AttemptRunner {
     }
 
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
-        let key = (job.engine.provider.clone(), job.request.model.clone());
+        let key = (
+            job.request.kind.clone(),
+            job.engine.provider.clone(),
+            job.request.model.clone(),
+        );
         let engine = self.engines.get(&key).ok_or_else(|| {
             outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
         })?;
