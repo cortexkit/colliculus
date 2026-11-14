@@ -11,6 +11,10 @@ const EXPECTED_FAILURES: &[&str] = &[
     "stream_reply_envelope",
     "realtime_watch",
     "stream_input_limits",
+    "stream_audio_reorders_window",
+    "stream_audio_outside_window",
+    "stream_audio_principal_scope",
+    "stream_audio_crossing_frame",
     "stream_id_reuse_refused",
     "stream_first_frame_refused",
     "stream_restart",
@@ -20,11 +24,15 @@ const EXPECTED_FAILURES: &[&str] = &[
     "stream_remote_requires_decision",
     "stream_id_bounds",
     "realtime_token_uses_requested_model",
+    "realtime_dictation_requires_realtime_engine",
     "realtime_token_requires_decision",
     "realtime_token_refuses_unadmitted_principal",
     "realtime_token_bound_to_call",
     "realtime_token_within_max_ttl",
     "realtime_token_refuses_recorded_call",
+    "realtime_front_unavailable",
+    "realtime_front_check_order",
+    "realtime_front_dictation",
     "call_started_replay_after_expiry",
     "call_started_refuses_swapped_vendor_call",
     "call_started_refuses_other_principal",
@@ -54,8 +62,8 @@ fn expected_failures_match_the_contract_facts() {
         .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
         .collect();
     let expected: BTreeSet<_> = EXPECTED_FAILURES.iter().copied().collect();
-    assert_eq!(EXPECTED_FAILURES.len(), 27);
-    assert_eq!(expected.len(), 27);
+    assert_eq!(EXPECTED_FAILURES.len(), 35);
+    assert_eq!(expected.len(), 35);
     assert_eq!(recorded, expected);
     for name in EXPECTED_FAILURES {
         assert!(CASES.contains(name) || STREAM_REALTIME_CASES.contains(name));

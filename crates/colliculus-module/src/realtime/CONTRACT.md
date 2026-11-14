@@ -1,25 +1,31 @@
 # Realtime contract facts
 
-Registry sources inspected: `cortexkit-role-media-0.1.6`,
-`cortexkit-role-media-conformance-0.2.3`, `cortexkit-role-routing-0.7.21`
+Registry sources inspected: `cortexkit-role-media-0.1.8`,
+`cortexkit-role-media-conformance-0.2.5`, `cortexkit-role-routing-0.7.28`
 and `subc-client-rs-0.38.5`. Paths below are relative to those unpacked
 registry crate directories, not to a source checkout. Owner resolutions are
-explicitly distinguished from registry facts; they do not change the pins.
+explicitly distinguished from registry facts.
 
-**Transport is blocked.** The pinned SDK cannot receive a multi-frame request.
-No wire shim is authorized. Dependency preparation and these facts do not
+**Transport is supported.** Media 0.1.8 uses an open `media.stream_transcribe`
+request and ordinary, individually answered `media.stream_audio` requests,
+including an explicit end request. No inbound multi-frame receiver or wire shim
+is needed. Dependency preparation and these facts do not
 advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Source: `cortexkit-role-media-conformance-0.2.3/src/checks/stream_realtime.rs:4-35`
+Source: `cortexkit-role-media-conformance-0.2.5/src/checks/stream_realtime.rs:4-43`
 and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). The current build does
 not serve streams, tokens or calls. The expected-failure predicate matches
-exactly these 27 cases, not prefixes:
+exactly these 35 cases, not prefixes:
 
 - `stream_reply_envelope`
 - `realtime_watch`
 - `stream_input_limits`
+- `stream_audio_reorders_window`
+- `stream_audio_outside_window`
+- `stream_audio_principal_scope`
+- `stream_audio_crossing_frame`
 - `stream_id_reuse_refused`
 - `stream_first_frame_refused`
 - `stream_restart`
@@ -29,11 +35,15 @@ exactly these 27 cases, not prefixes:
 - `stream_remote_requires_decision`
 - `stream_id_bounds`
 - `realtime_token_uses_requested_model`
+- `realtime_dictation_requires_realtime_engine`
 - `realtime_token_requires_decision`
 - `realtime_token_refuses_unadmitted_principal`
 - `realtime_token_bound_to_call`
 - `realtime_token_within_max_ttl`
 - `realtime_token_refuses_recorded_call`
+- `realtime_front_unavailable`
+- `realtime_front_check_order`
+- `realtime_front_dictation`
 - `call_started_replay_after_expiry`
 - `call_started_refuses_swapped_vendor_call`
 - `call_started_refuses_other_principal`
@@ -47,27 +57,31 @@ exactly these 27 cases, not prefixes:
 
 The same exported stream/realtime list includes `bias_trim_phrase_limit`,
 `context_pack_admission` and `context_pack_if_version`; these must pass, as must
-every other case. `NotApplicable` is never an expected failure. The 0.2.3
-changelog adds request-derived usage preservation, not another live hook or
-another expected failure.
+every other case. `NotApplicable` is never an expected failure. Compared with
+0.2.3, the eight added failures exercise ordinary stream audio requests,
+realtime-kind dictation matching and voice-front availability/check order.
 
 ## 2. Kit hooks and vendor seam
 
-Sources: `cortexkit-role-media-conformance-0.2.3/src/subject.rs:118-287` and
-`src/peers.rs:97-137`; comparison source:
-`cortexkit-role-media-conformance-0.2.2/src/subject.rs:195-287`.
+Sources: `cortexkit-role-media-conformance-0.2.5/src/subject.rs:118-308` and
+`src/peers.rs:97-137`.
 
 The available `MediaSubject` hooks are:
 
-- `open_stream(principal, first_frame)`, `send_stream_frame(principal,
-  stream_id, frame)`, `poll_stream(principal, stream_id)` and
-  `close_stream(principal, stream_id)`;
+- `open_stream(principal, params)`, `poll_stream(principal, stream_id)` and
+  `close_stream(principal, stream_id)`; audio and end requests go through
+  `call_as` as ordinary `media.stream_audio` calls. `send_stream_frame` remains
+  available but is deprecated in 0.2.5;
+- `stream_audio_inputs(principal, stream_id)` observes decoded audio actually
+  forwarded to the engine, in consumption order, excluding refused frames;
+- `configure_voice_front(agent_id, unavailable_reason)` configures fork
+  readiness (`None`, `fork_unsupported` or `fork_refused`);
 - `refuse_next_stream(code)`, allowing only `realtime_lane_full` as a
   pre-acceptance refusal, not an engine failure;
 - `open_watch(principal, call_id)` and nonblocking
   `poll_watch(principal, call_id)`;
-- `call_as(principal, Request)` for token, attach and end requests, returning
-  the unmodified RESPONSE envelope or a complete ERROR refusal;
+- `call_as(principal, Request)` for audio/end, token, attach and call-end
+  requests, returning the unmodified RESPONSE envelope or a complete ERROR refusal;
 - `configure_peers(RecordingRoutingPeer, RecordingVendor)`, `script_engine`,
   `engine_inputs`, `hold_engine`, `release_engine`, `advance_clock` and `restart`.
 
@@ -80,35 +94,44 @@ synthetic binding/usage; `session` reads it back. `push_tool_call` and
 `take_tool_calls` supply watch notifications. Adapter-hook errors must not
 become wire refusals.
 
-These hooks already existed in 0.2.2: **0.2.3 adds no `MediaSubject` hook**.
-They describe the available seam, not a claim that the production assembly
+The new hooks have default unsupported implementations. They describe the
+available seam, not a claim that the production assembly
 already connects the recording peer to a live engine.
 
 ## 3. Unserved purpose and voice front
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:407-429` and
-`src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.3/src/checks/stream_realtime.rs:636-645`.
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:23-53,434-454` and
+`src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.5/src/subject.rs:196-204`.
 
 **Stop check: passed.** Media defines closed purposes `voice_front` and
-`dictation`, but names no refusal for an unserved purpose. The kit's token
-request helper uses `dictation`; no case requires a successful `voice_front`
-token. The campaign's `invalid_params {field: "purpose"}` for `voice_front`
-is an owner-selected policy, not a refusal named by the media contract.
+`dictation`, and permanent `front_unavailable {reason}` with an open reason
+string. It therefore admits `front_not_served`. The owner requires every
+`voice_front` token to receive that reason while the voice front is unserved;
+no `voice-front/v1` group is declared. Check owner/context readers, then
+`call_id_reuse`, then members, then this availability refusal, before routing.
+It holds no admission or slot, writes nothing, records no call and does not
+consume `call_id`. Dictation never receives it. The kit now exercises
+voice-front availability and its ordering; unsupported hooks remain explicit
+expected failures until the token implementation serves them.
 
 ## 4. SDK transport and watch wire shape
 
 Sources: `subc-client-rs-0.38.5/src/lib.rs:1921-1925,2089-2189,2983-3048`,
 `src/consumer.rs:2723-2740`; watch body source:
-`cortexkit-role-media-0.1.6/CONTRACT.md:8-14,438-441` and
-`src/realtime.rs:86-107`.
+`cortexkit-role-media-0.1.8/CONTRACT.md:8-14,381-404,472-484` and
+`src/realtime.rs:86-123`.
 
-**Stop check: failed; owner retained the blocker.** Blocked:
-`subc-client-rs` 0.38.5 serves one request body per call and drops inbound
-`StreamData`/`StreamEnd` (`src/lib.rs:1921-1925,2128-2140,2983-3048`);
-the owner is asking SUBC for a release with inbound multi-frame support,
-and no wire shim is authorized. `RequestCtx::request_payload` decodes one
-FLAG_BINARY framed body; it is not an input-stream receiver. Sending several
-unary calls is not an authorized replacement.
+**Stop check: passed.** `subc-client-rs` 0.38.5 serves one request body per
+call and drops inbound `StreamData`/`StreamEnd`
+(`src/lib.rs:1921-1925,2128-2140,2983-3048`). Media 0.1.8 requires no such
+inbound frames: keep the stream-open call alive and accept separate ordinary
+`media.stream_audio` requests, each answered `{"result":{}}` once the provider
+holds its frame. Audio is base64 JSON, not a FLAG_BINARY payload;
+`RequestCtx::request_payload` is not used for it. An end is another audio
+request with `{stream_id, seq, end: true}`; it is acknowledged separately
+from the open call's terminal transcription answer. Cancelling the open
+request closes the stream. Lookup is by principal and stream id, never route
+or connection, so another connection by that principal can send audio.
 
 Outbound events and watch delivery **are supported**: keep the handler open,
 call `RequestCtx::emit` for correlated `STREAM_DATA`, and observe cancellation.
@@ -118,8 +141,9 @@ instead needs `HandlerOutcome::Response` with `{"result": answer}`, following
 the media contract. Events are never result-wrapped.
 
 For `realtime.watch`, the pushed frame is `STREAM_DATA`, with body
-`{"type":"started"|"tool_call"|"ended", "call_id":string, "at_ms":integer}`.
-`type` is open, so readers retain unknown strings. This is correlated with the
+`{"type":"started"|"tool_call"|"ended", "call_id":string, "at_ms":integer, "tool"?:string}`.
+`type` and `tool` are open; `tool` is present only for `tool_call`, with known
+values `ask` and `hand_off`. Readers retain unknown strings. This is correlated with the
 held watch request, not `ModuleHandle::push`'s uncorrelated `PUSH` frame.
 Declare management `operation_delivery["realtime.watch"] = "watch"` and
 non-serial concurrency. The SDK's re-exported manifest types support this;
@@ -128,36 +152,54 @@ hint to a query. No SDK or protocol pin is moved here.
 
 ## 5. Operations, limits and check order
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:127-134,157-174,243-279,377-441`,
-`src/lib.rs:71-74`, `src/streams.rs`, `src/realtime.rs`.
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:23-29,131-138,161-178,245-283,379-484`,
+`src/lib.rs:71-74`, `src/streams.rs:12-35`, `src/realtime.rs`.
 
-**Open-kind stop check: failed, then resolved by the owner.** Media 0.1.6
-does not choose the management kind of `media.stream_transcribe`. The owner
-chose **mutate** because remembered stream ids, admissions and usage outlive
-the call and a repeat gives `stream_id_reuse`. This is not a registry rule.
+**Open-kind stop check: passed.** Media 0.1.8 explicitly makes both stream
+operations **mutate**, confirming the owner's earlier stream-open resolution.
 The declarations below are future implementation requirements, not operations
 advertised by the current build:
 
 | Operation | Management kind | Delivery | Payload bound |
 | --- | --- | --- | --- |
-| `media.stream_transcribe` | mutate (owner resolution) | multi-frame call; correlated events and terminal RESPONSE, not watch | audio frame: 2,097,152 decoded bytes (`CHUNK_MAX`); params/events/answer: 3,145,728 encoded bytes (`MESSAGE_MAX`) |
+| `media.stream_transcribe` | mutate | open request; correlated STREAM_DATA and terminal RESPONSE, not watch | params/events/answer: 3,145,728 encoded bytes (`MESSAGE_MAX`); no separate binary payload |
+| `media.stream_audio` | mutate | ordinary request; unary RESPONSE acknowledging `{}` | data: 2,097,152 decoded bytes (`CHUNK_MAX`); JSON params/result: 3,145,728 encoded bytes; no separate binary payload |
 | `realtime.token` | query (contract explicitly forbids mutation replay) | unary RESPONSE | JSON params/result: 3,145,728 bytes; no separate binary payload |
 | `realtime.call_started` | mutate (record/replay answer) | unary RESPONSE | same JSON budget; no separate binary payload |
 | `realtime.call_ended` | mutate (record/replay answer) | unary RESPONSE | same JSON budget; no separate binary payload |
 | `realtime.watch` | query (watch manifest requirement) | `delivery: watch`, correlated STREAM_DATA | same message budget; no separate binary payload |
 
-Media 0.1.6 has no per-operation manifest `OperationPayload` descriptors or
-binary stream-head encoding. The audio cap is not evidence that the pinned SDK
-can transport those frames. The blocked transport work must pin the final
-descriptor/encoding once the SDK can receive them; do not invent it here.
+All six operations use JSON and need no manifest `OperationPayload` binary
+descriptor. Stream events and the terminal answer keep their separate budgets;
+the audio cap is on decoded data, not its base64 representation.
 
-- Stream: validate first frame and submit-equivalent model/format/language/bias,
+- Locality first, for both stream operations: the owner's `stream_not_local`
+  (permanent) rejects `reserved:callosum` or any route with a federated scope,
+  before validation, lookup, window/size or lane checks; no admission or vendor
+  connection is made. Media 0.1.8 pins computer-only local callers but does not
+  name this provider code.
+- Stream: validate open params and submit-equivalent model/format/language/bias,
   id and decision rules; a refused first frame is ERROR, opens/writes nothing
   and remembers no id. Accepted ids survive restart for at least 3,600 seconds;
-  repeats give `stream_id_reuse`. Seq starts at zero without gaps/repeats.
+  repeats give `stream_id_reuse`.
+- Audio: `{stream_id, seq, data}` or `{stream_id, seq, end: true}`; seq begins
+  at zero. At most eight requests may await replies. Buffer/reorder within
+  next-expected seq through next-expected seq + 7; duplicates, repeats or an outside-window
+  ninth chunk give permanent `stream_seq_mismatch`. Buffered frames do not
+  advance the next expected seq until all predecessors arrive. Acknowledgement
+  means the provider holds the frame, not necessarily that the vendor has
+  consumed it. Unknown, closed or another principal's streams all give permanent
+  `stream_closed`. Neither refusal writes audio to the vendor.
+- Oversize chunk: 0.1.8 names the 2 MiB bound but no refusal code
+  (`CONTRACT.md:388-393`). The owner selects permanent
+  `invalid_params {field: "data"}`, using the shared malformed-input rule
+  (`CONTRACT.md:23-29`). Refuse only that request: no vendor append, cumulative
+  counter increment or seq advance; the stream stays open. This is distinct
+  from crossing a cumulative engine limit, which ends the stream (entry 9).
 - Token: admit owner/context readers first, otherwise `unknown_agent` without
   any read/admission; then `call_id_reuse`; then members (decision required,
-  unsupported model names `model`); then admission.
+  unsupported model names `model`); then voice-front availability (entry 3);
+  then admission.
 - Attach: first replay equal recorded requests, otherwise recorded/ended calls
   give `call_id_reuse`; then authenticate and check call/principal/expiry;
   then confirm vendor binding. Entry 6 gives the outcomes.
@@ -170,12 +212,12 @@ contract does not fix its relative position among other validation failures or
 explicitly list it in Realtime. The owner's lane policy applies it to streams
 and tokens: take a slot after validation, **before admission, store write or
 vendor request**; full means none of those effects. Attach consumes its token's
-existing in-memory slot; entry 6 gives the restart exception. No total order of unrelated
+existing in-memory slot; entry 6 gives the restart refusal. No total order of unrelated
 submit-equivalent validations is specified by this registry version.
 
 ## 6. Token lifetime and attach ordering
 
-Source: `cortexkit-role-media-0.1.6/CONTRACT.md:407-437`.
+Source: `cortexkit-role-media-0.1.8/CONTRACT.md:434-471`.
 
 The reference carries authenticated call/principal/agent/purpose/provider/model/
 decision, expiry, token fingerprint and admission/account/credential pin facts.
@@ -188,11 +230,16 @@ Unattached tokens write no usage.
 
 **Owner resolution of the persistence conflict:** no durable record of an
 unattached token is permitted, including non-secret lifecycle bookkeeping.
-Its lane slot and expiry timer are in memory only. On expiry that timer sends
-`run_finished` once from memory. After restart no unattached tokens or their
+Its lane slot, expiry timer, minted session id, base, credential id and admission
+are in memory only. On expiry, once no in-time attach is waiting or running,
+the timer sends `run_finished` once from memory. After restart no unattached tokens or their
 slots are restored; their unrenewed admissions lapse at routing on their own.
-A still-valid authenticated reference can attach after restart using its
-embedded facts, taking a lane slot then. Durable state begins at attach:
+Under recorded supplied ruling 3 item 2, binding compares the mint's held
+session id with `session.updated` from a no-op `session.update` on the
+server-side connection (VENDOR.md item 1). After restart that held id is gone:
+even a still-valid reference is refused `vendor_call_mismatch` with no slot,
+connection, hangup or record. This supersedes the earlier restart-attach
+exception. Durable state begins at attach:
 recorded calls, admissions, vendor session, recorded answers and the
 reference-authentication key survive restart. This replaces the earlier
 durable-unattached-token recovery requirement; the minted vendor client secret
@@ -207,7 +254,9 @@ Attach order is:
    `token_call_mismatch`. Thus an attach arriving after reference expiry uses
    that code, not `vendor_call_mismatch`.
 3. Confirm the vendor session was opened with the token fingerprint;
-   otherwise `vendor_call_mismatch`.
+   otherwise `vendor_call_mismatch`. The owner-selected proof is session-id
+   equality as above; a different id closes only colliculus's connection and
+   sends no hangup, because that is not colliculus's call.
 4. Success records principal, answer and the original token admission, sends
    started, and renews it. The contract names **no refusal ordered after the
    binding check**. A failed terminal store write is the campaign's test path
@@ -219,12 +268,14 @@ and an in-time binding check cannot outlive admission validity.
 
 ## 7. Realtime refusal codes and sample boundary
 
-Source: `cortexkit-role-media-0.1.6/CONTRACT.md:407-441` (Realtime), with shared
+Source: `cortexkit-role-media-0.1.8/CONTRACT.md:434-484` (Realtime), with shared
 `invalid_params {field}` in `CONTRACT.md:23-29`.
 
 Realtime explicitly names these token refusals: `unknown_agent`,
-`call_id_reuse`, `unsupported {field: "model"}`. Member validation additionally
-uses the shared `invalid_params` rule (including missing `decision_id`).
+`call_id_reuse`, `unsupported {field: "model"}` and permanent
+`front_unavailable {reason}` (open reason; entry 3 pins `front_not_served`).
+Member validation additionally uses the shared `invalid_params` rule
+(including missing `decision_id`).
 Its admission can return `routing_refused` under Routing admissions; Realtime
 does not enumerate the job path's catalog, credential, vault or storage codes.
 
@@ -236,7 +287,7 @@ Watch uses `unknown_call` and has open event types `started`, `tool_call`,
 
 For the owner's phone sample policy, the resulting tags are `token_ok`,
 `token_unknown_agent`, `token_call_id_reuse`, `token_unsupported`,
-`token_realtime_lane_full`, `token_invalid_params` (only the refused
+`token_realtime_lane_full`, `token_front_unavailable` (only the refused
 `voice_front` request), `token_vendor_unavailable`, `call_started_ok`,
 `call_started_call_id_reuse`, `call_started_token_call_mismatch`,
 `call_started_vendor_call_mismatch`, `call_ended_ok`, `watch_started`,
@@ -247,8 +298,8 @@ refusals. Every example must use invented values.
 
 ## 8. Describe and token bias
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:56-106,407-408` and
-`src/describe.rs`, `src/realtime.rs:9-18`.
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:55-110,434-447` and
+`src/describe.rs:5-45,54-146`, `src/realtime.rs:9-18`.
 
 An engine serving tokens is **kind `realtime`**, remote, with informative
 call-audio formats; token matching does not compare those formats. It requires
@@ -264,9 +315,10 @@ authorize adding that member to a token request.
 
 ## 9. Stream text budget, ending limits and failure
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:107-115,127-134,375-403`,
-`src/lib.rs:71-74`, `src/streams.rs:67-92`;
-`cortexkit-role-media-conformance-0.2.3/src/checks/stream_realtime.rs:436-499`.
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:111-119,131-138,379-430`,
+`src/lib.rs:71-74`, `src/streams.rs:61-127`;
+`cortexkit-role-media-conformance-0.2.5/src/checks/stream_realtime.rs`
+(`stream_input_limits`, `stream_audio_crossing_frame`, `stream_oversize_final_splits`).
 
 The split limit is an **encoded message budget of 3,145,728 bytes**, not a
 character count on `text`. Include event type, segment, words/timings and JSON
@@ -277,13 +329,16 @@ answer to be an application/json output object. Partials replace within a
 segment, finals append; numbering starts at zero. Empty/whitespace finals close
 their segment with empty words but do not enter the nonempty answer segments.
 
-Per-frame decoded audio is capped at 2,097,152 bytes; seq must be contiguous
-from zero. Cumulative decoded bytes count against the engine's
+Per-request decoded audio is capped at 2,097,152 bytes; seq is reordered within
+the eight-frame window from zero (entry 5). Cumulative decoded bytes count against the engine's
 `max_input_bytes`; decoded PCM duration counts against `max_duration_ms`.
-A frame crossing either cumulative limit is not transcribed and ends the
-stream with `input_too_large {field: "audio", limit}`. The contract adds no
-fixed overall stream duration independent of those engine facts. Caller close
-cancels; restart drops open streams without an answer and remembers their ids.
+A frame crossing either cumulative limit is refused in its own audio reply,
+is not transcribed and ends the open request with
+`input_too_large {field: "audio", limit}` and prior finals. The contract adds no
+fixed overall stream duration independent of those engine facts. A caller ends
+with an ordinary audio request `{stream_id, seq, end: true}`; cancelling the
+open request closes the stream. Restart drops open streams without an answer
+and remembers their ids.
 
 After acceptance a failure is a terminal RESPONSE with
 `{"result":{"segments":[prior nonempty finals],"failure":failure}}`, no
@@ -296,7 +351,7 @@ after restart; unstarted streams write no record.
 
 ## 10. Usage records without jobs or measurements
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:283-304`,
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:287-361`,
 `src/usage.rs:59-145,167-254`, `src/errors.rs:86-112`.
 
 **Stop check: passed**, also exercised by
@@ -319,9 +374,9 @@ keys (`stream:`/`call:` hashes) are not a prescribed usage-record-id format.
 
 ## 11. Routing kinds and dual-kind engine resolution
 
-Sources: `cortexkit-role-routing-0.7.21/src/placement.rs:1-16`,
+Sources: `cortexkit-role-routing-0.7.28/src/placement.rs:1-16`,
 `src/select_engine.rs:451-474`, `src/engine_declarations.rs`;
-`cortexkit-role-media-0.1.6/CONTRACT.md:70-74,99-106`.
+`cortexkit-role-media-0.1.8/CONTRACT.md:68-76,100-110`.
 
 **Stop check: both kinds exist, but reachability failed; owner resolved the
 declaration.** `placement::Kind` has `stream_transcribe` and `realtime`.
@@ -355,10 +410,10 @@ unreviewed prerequisite.
 
 ## 12. Unattached admission validity and attach deadline
 
-Sources: `cortexkit-role-media-0.1.6/CONTRACT.md:251-260,407-429`;
-`cortexkit-role-routing-0.7.21/CONTRACT.md:1100-1102,1172-1189` and
+Sources: `cortexkit-role-media-0.1.8/CONTRACT.md:247-264,434-463`;
+`cortexkit-role-routing-0.7.28/CONTRACT.md:1137-1144,1216-1232` and
 `src/account.rs:309-335`;
-`cortexkit-role-media-conformance-0.2.3/src/peers.rs:43-46,86-93`.
+`cortexkit-role-media-conformance-0.2.5/src/peers.rs:43-46,86-93`.
 
 **Stop check: failed for the fixed 10-second grace; owner replaced that policy.**
 Unattached token admissions are never renewed. A never-started pin lasts only
