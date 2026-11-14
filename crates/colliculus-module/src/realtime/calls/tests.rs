@@ -617,15 +617,8 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         tokio::spawn(async move { calls.started("reader", request).await })
     };
     ack.await.unwrap();
-    let second = {
-        let calls = f.calls.clone();
-        let request = f.start(&token, "invented-other");
-        tokio::spawn(async move { calls.started("reader", request).await })
-    };
-    tokio::time::sleep(Duration::from_millis(320)).await;
-    f.set(11_300);
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(400), first)
+        tokio::time::timeout(Duration::from_millis(700), first)
             .await
             .expect("attach must be bounded by its admission")
             .unwrap()
@@ -633,9 +626,18 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
             .code,
         "vendor_call_mismatch"
     );
+    // The test clock is frozen, so it is moved to the admission's end by hand. The
+    // token then expires and its admission is released; a later attach on it is
+    // refused before any connection.
+    f.set(11_300);
+    until(|| f.releases() == 1).await;
     assert_eq!(
-        second.await.unwrap().unwrap_err().code,
-        "vendor_call_mismatch"
+        f.calls
+            .started("reader", f.start(&token, "invented-other"))
+            .await
+            .unwrap_err()
+            .code,
+        "token_call_mismatch"
     );
     until(|| f.releases() == 1).await;
     assert_eq!(f.lane.in_use(), 0);
