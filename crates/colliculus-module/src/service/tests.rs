@@ -316,6 +316,7 @@ impl crate::peers::RoutingPeer for Recording {
 
 fn assembly(recording: &Arc<Recording>) -> Handler {
     Handler::new(Services {
+        calls: None,
         streams: None,
         objects: recording.clone(),
         jobs: recording.clone(),
@@ -376,6 +377,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
         [
             "media.stream_transcribe",
             "media.stream_audio",
+            "realtime.call_started",
+            "realtime.call_ended",
             "media.upload_begin",
             "media.upload_append",
             "media.upload_commit",
@@ -388,6 +391,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     assert_eq!(
         queries,
         [
+            "realtime.token",
+            "realtime.watch",
             "media.upload_status",
             "media.read",
             "media.status",
@@ -423,6 +428,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             vec![
                 "media.stream_transcribe",
                 "media.stream_audio",
+                "realtime.call_started",
+                "realtime.call_ended",
                 "media.upload_begin",
                 "media.upload_append",
                 "media.upload_commit",
@@ -435,6 +442,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         (
             "query",
             vec![
+                "realtime.token",
+                "realtime.watch",
                 "media.upload_status",
                 "media.read",
                 "media.status",
@@ -465,7 +474,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(),
             },
-            "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}}
+            "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}},
+            "operation_delivery":{"realtime.watch":"watch"}
         })
     );
 }

@@ -2,7 +2,7 @@ use super::*;
 use colliculus_core::{context::ContextService, jobs::JobService};
 use colliculus_module::peers::ContextInputs;
 use cortexkit_role_media::{
-    describe::{Kind, LatencyClass},
+    describe::{Group, Kind, LatencyClass},
     errors::{RefusalClass, RefusalDetail},
     jobs::{StatusAnswer, StatusRequest},
 };
@@ -155,7 +155,13 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
     assert_eq!(describe["engines"], json!([engine.clone()]));
     assert_eq!(
         describe["groups"],
-        json!(["jobs", "usage_feed", "bias_packs", "stream_transcribe"])
+        json!([
+            "jobs",
+            "usage_feed",
+            "bias_packs",
+            "stream_transcribe",
+            "realtime"
+        ])
     );
     let manifest = serde_json::to_value(subject.handler().await.manifest().unwrap()).unwrap();
     assert_eq!(manifest["role_declarations"]["media-provider/v1"], describe);
@@ -193,7 +199,8 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
             Group::Jobs,
             Group::UsageFeed,
             Group::BiasPacks,
-            Group::StreamTranscribe
+            Group::StreamTranscribe,
+            Group::Realtime
         ]
     );
     subject.shutdown().await.unwrap();

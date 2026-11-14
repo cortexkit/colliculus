@@ -1,0 +1,385 @@
+//! Token proofs stay in memory until a confirmed call can be recorded durably.
+
+use super::{permanent, Lane, Permit, StreamInputs};
+use crate::{attempt::outcome, catalog::CatalogValue, vault::effective_key};
+use colliculus_core::realtime::{CallBinding, RealtimeStore, Record, TokenReferenceKey, Work};
+use colliculus_engines::engine::{
+    realtime::{
+        AttachRequest, CallSession, CallUpdate, HangupRequest, MintRequest, RealtimeEngine,
+    },
+    EngineCredential,
+};
+use cortexkit_role_media::{
+    describe::{Engine, Kind},
+    errors::{Refusal, RefusalClass, RefusalDetail},
+    realtime::*,
+    usage::{ChargeBasis, UsageRecord, UsageStatus},
+};
+use cortexkit_role_routing::{
+    account::{AccountForAnswer, AccountForRequest},
+    observe::{AccountObserveRequest, ObserveKind},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{broadcast, oneshot, watch, Notify};
+
+mod reference;
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
+mod tokens;
+mod worker;
+use reference::Reference;
+
+pub struct Calls {
+    inputs: StreamInputs,
+    store: RealtimeStore,
+    key: TokenReferenceKey,
+    tokens: Mutex<HashMap<String, Arc<Token>>>,
+    live: Mutex<HashMap<(String, String), Arc<Live>>>,
+    recovery: Mutex<Vec<Record>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    #[cfg(all(test, feature = "test-fakes"))]
+    adapter: Mutex<Option<Arc<dyn RealtimeEngine>>>,
+}
+
+struct Token {
+    reference: Reference,
+    session: String,
+    base: String,
+    admission: AccountForAnswer,
+    request: AccountForRequest,
+    deadline: tokio::time::Instant,
+    engine: Arc<dyn RealtimeEngine>,
+    turn: tokio::sync::Mutex<()>,
+    state: Mutex<TokenState>,
+    changed: Notify,
+}
+struct TokenState {
+    permit: Option<Permit>,
+    attaches: usize,
+    spent: bool,
+}
+struct Live {
+    end: watch::Sender<bool>,
+    answer: watch::Sender<Option<Result<CallEndedAnswer, Refusal>>>,
+    events: broadcast::Sender<WatchEvent>,
+}
+
+pub struct CallWatch {
+    pub initial: WatchEvent,
+    pub events: broadcast::Receiver<WatchEvent>,
+}
+
+impl Calls {
+    pub fn new(inputs: StreamInputs) -> Result<Self, Refusal> {
+        let store = RealtimeStore::new(inputs.store.clone());
+        let candidate: [u8; 32] =
+            Sha256::digest(format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()).as_bytes())
+                .into();
+        let key = store.token_reference_key(&candidate)?;
+        Ok(Self {
+            inputs,
+            store,
+            key,
+            tokens: Mutex::default(),
+            live: Mutex::default(),
+            recovery: Mutex::default(),
+            tasks: Mutex::default(),
+            #[cfg(all(test, feature = "test-fakes"))]
+            adapter: Mutex::default(),
+        })
+    }
+
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(tokio::spawn(future));
+    }
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.inputs.config.vendor_timeout_s)
+    }
+    fn now(&self) -> u64 {
+        self.inputs.clock.now_ms()
+    }
+
+    pub fn available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
+        if self.store.call(principal, call)?.is_some()
+            || self.store.call_ended_answer(principal, call)?.is_some()
+        {
+            return Err(permanent("call_id_reuse"));
+        }
+        Ok(())
+    }
+
+    fn replay(
+        &self,
+        principal: &str,
+        request: &CallStartedRequest,
+    ) -> Result<Option<CallStartedAnswer>, Refusal> {
+        if let Some(record) = self.store.call(principal, &request.call_id)? {
+            if let Work::Call { binding, .. } = record.work {
+                if binding.request == *request {
+                    return Ok(Some(binding.answer));
+                }
+            }
+            return Err(permanent("call_id_reuse"));
+        }
+        if self
+            .store
+            .call_ended_answer(principal, &request.call_id)?
+            .is_some()
+        {
+            return Err(permanent("call_id_reuse"));
+        }
+        Ok(None)
+    }
+
+    pub async fn ended(
+        &self,
+        principal: &str,
+        request: CallEndedRequest,
+    ) -> Result<CallEndedAnswer, Refusal> {
+        id(&request.call_id, "call_id")?;
+        let live = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&(principal.into(), request.call_id.clone()))
+            .cloned();
+        if let Some(live) = live {
+            let mut answer = live.answer.subscribe();
+            let _ = live.end.send(true);
+            loop {
+                if let Some(result) = answer.borrow().clone() {
+                    return result;
+                }
+                answer.changed().await.map_err(|_| storage())?;
+            }
+        }
+        self.store.end_call(principal, &request.call_id, self.now())
+    }
+
+    pub fn watch(&self, principal: &str, request: WatchRequest) -> Result<CallWatch, Refusal> {
+        id(&request.call_id, "call_id")?;
+        // Subscribe before reading the row so an end concurrent with this read is not lost.
+        let live = self
+            .live
+            .lock()
+            .unwrap()
+            .get(&(principal.into(), request.call_id.clone()))
+            .cloned();
+        let events = live.as_ref().map(|live| live.events.subscribe());
+        let record = self
+            .store
+            .call(principal, &request.call_id)?
+            .ok_or_else(|| permanent("unknown_call"))?;
+        let event = if record.terminal {
+            WatchType::Ended
+        } else {
+            WatchType::Started
+        };
+        let initial = WatchEvent::new(
+            event,
+            request.call_id,
+            if record.terminal {
+                record.usage.finished_at_ms
+            } else {
+                record.usage.started_at_ms
+            },
+        );
+        Ok(CallWatch {
+            initial,
+            events: events.unwrap_or_else(|| {
+                let (_, receive) = broadcast::channel(1);
+                receive
+            }),
+        })
+    }
+
+    async fn credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        url: &str,
+        valid_until: Option<u64>,
+    ) -> Result<EngineCredential, Refusal> {
+        let valid = || {
+            if valid_until.is_some_and(|until| self.now() >= until) {
+                Err(permanent("admission_lapsed"))
+            } else {
+                Ok(())
+            }
+        };
+        valid()?;
+        let credential = self.inputs.vault.get_scoped(credential_id).await?;
+        let policy = effective_key(provider, &credential.descriptor).map_err(|reason| {
+            scope(match reason {
+                crate::vault::ScopeMismatch::NoHosts => "no_hosts",
+                crate::vault::ScopeMismatch::NoAuth => "no_auth",
+            })
+        })?;
+        if !reqwest::Url::parse(url)
+            .ok()
+            .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)))
+        {
+            return Err(scope("host_not_allowed"));
+        }
+        valid()?;
+        Ok(EngineCredential::new(
+            credential.credential.expose().to_vec(),
+            policy.auth,
+            policy.invalid_key,
+        ))
+    }
+
+    async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) {
+        let request =
+            AccountObserveRequest::new(format!("{}/{suffix}", admission.admission.id), kind)
+                .with_admission_id(&admission.admission.id)
+                .with_observed_at_ms(self.now());
+        let _ = tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(request))
+            .await;
+    }
+    async fn release(&self, admission: &AccountForAnswer) {
+        self.observe(admission, ObserveKind::RunFinished, "finished")
+            .await;
+    }
+
+    async fn hangup(&self, record: &Record) {
+        let Work::Call { binding, .. } = &record.work else {
+            return;
+        };
+        if let Some(engine) = self
+            .engine(&record.usage.model)
+            .ok()
+            .map(|(_, engine)| engine)
+        {
+            self.hangup_at(
+                &record.base_url,
+                &record.usage.provider,
+                &record.admission.account.credential_id,
+                &binding.request.vendor_session_id,
+                engine,
+            )
+            .await;
+        }
+    }
+    async fn hangup_at(
+        &self,
+        base: &str,
+        provider: &str,
+        credential_id: &str,
+        call_id: &str,
+        engine: Arc<dyn RealtimeEngine>,
+    ) {
+        let attempt = async {
+            let url = colliculus_engines::openai::realtime::hangup_url(base, call_id)
+                .map_err(|_| unavailable())?;
+            let credential = self.credential(provider, credential_id, &url, None).await?;
+            engine
+                .hangup(HangupRequest {
+                    base_url: base.into(),
+                    credential,
+                    call_id: call_id.into(),
+                })
+                .await
+                .map_err(|error| refusal(outcome::failure(&error)))
+        };
+        let _ = tokio::time::timeout(self.timeout(), attempt).await;
+    }
+
+    fn engine(&self, model: &str) -> Result<(Engine, Arc<dyn RealtimeEngine>), Refusal> {
+        let row = self
+            .inputs
+            .rows
+            .iter()
+            .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
+            .ok_or_else(|| unsupported("model"))?;
+        let engine = row
+            .realtime_adapter(self.timeout())
+            .ok_or_else(|| unsupported("model"))?;
+        #[cfg(all(test, feature = "test-fakes"))]
+        let engine = self.adapter.lock().unwrap().clone().unwrap_or(engine);
+        Ok((row.engine.clone(), engine))
+    }
+
+    pub async fn recover(&self) -> Result<(), Refusal> {
+        let records = self.store.recover(self.now())?;
+        for record in records
+            .into_iter()
+            .filter(|record| matches!(record.work, Work::Call { .. }))
+        {
+            self.release(&record.admission).await;
+            self.recovery.lock().unwrap().push(record);
+        }
+        Ok(())
+    }
+    pub fn settled(self: &Arc<Self>) {
+        for record in std::mem::take(&mut *self.recovery.lock().unwrap()) {
+            let service = self.clone();
+            self.spawn(async move {
+                service.hangup(&record).await;
+                let _ = service.store.clear_cleanup(&record.usage.record_id);
+            });
+        }
+    }
+    pub async fn shutdown(&self) {
+        // A worker may have spawned cleanup just before being aborted; drain its children too.
+        loop {
+            let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+            if tasks.is_empty() {
+                break;
+            }
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+        self.tokens.lock().unwrap().clear();
+        self.live.lock().unwrap().clear();
+    }
+}
+
+fn id(value: &str, field: &str) -> Result<(), Refusal> {
+    cortexkit_role_media::check_caller_id(value, field).map_err(|_| super::audio::invalid(field))
+}
+fn unsupported(field: &str) -> Refusal {
+    let mut error = permanent("unsupported");
+    error.detail.members.insert("field".into(), field.into());
+    error
+}
+fn scope(reason: &str) -> Refusal {
+    let mut error = permanent("credential_scope_mismatch");
+    error.detail.members.insert("reason".into(), reason.into());
+    error
+}
+fn unavailable() -> Refusal {
+    Refusal::new(
+        "vendor_unavailable".into(),
+        "vendor unavailable".into(),
+        RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
+    )
+}
+fn storage() -> Refusal {
+    let mut error = unavailable();
+    error.code = "storage_unavailable".into();
+    error.message = "storage unavailable".into();
+    error
+}
+fn refusal(failure: cortexkit_role_media::errors::Failure) -> Refusal {
+    let mut detail = RefusalDetail::new(failure.class);
+    detail.retry_after_ms = failure.retry_after_ms;
+    detail.members = failure
+        .detail
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| (key, value.into()))
+        .collect();
+    Refusal::new(failure.code, failure.message, detail)
+}

@@ -123,9 +123,11 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         .iter()
         .map(|row| (row.key(), row.adapter(timeout)))
         .collect();
-    let context = Arc::new(crate::context::service(
-        consumer.clone(),
-        options.clone(),
+    let directory = Arc::new(crate::context::DirectoryInputs::new(Arc::new(
+        crate::context::SubcContextInputs::new(consumer.clone(), options.clone()),
+    )));
+    let context = Arc::new(crate::context::with_directory(
+        directory.clone(),
         clock.clone(),
         &config,
     ));
@@ -134,6 +136,11 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         options.clone(),
     ));
     let store = Arc::new(Mutex::new(store));
+    let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks {
+        readers: config.context_readers.clone(),
+        directory,
+        store: colliculus_core::realtime::RealtimeStore::new(store.clone()),
+    });
     let catalog = Arc::new(CatalogService::new(
         store.clone(),
         Arc::new(CatalogClient::with_consumer(consumer.clone(), options)),
@@ -170,7 +177,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         )?,
         declared,
         lane,
-        Arc::new(crate::realtime::UnavailableTokenChecks),
+        token_checks,
     )
     .with_engine_sets(sets);
     let result = serve(handler).await;

@@ -36,6 +36,7 @@ const ROUTING_RETRY_MIN_MS: u64 = 250;
 const ROUTING_RETRY_MAX_MS: u64 = 5_000;
 
 pub struct Services {
+    pub calls: Option<Arc<crate::realtime::Calls>>,
     pub streams: Option<Arc<crate::realtime::Streams>>,
     pub objects: Arc<dyn ObjectService>,
     pub jobs: Arc<dyn JobService>,
@@ -268,6 +269,9 @@ impl Handler {
         if let Some(streams) = &services.streams {
             streams.shutdown().await;
         }
+        if let Some(calls) = &services.calls {
+            calls.shutdown().await;
+        }
         let jobs = services.jobs.shutdown().await;
         let usage = services.usage.shutdown().await;
         let routing = services.routing.shutdown().await;
@@ -319,10 +323,16 @@ impl Handler {
         if let Some(streams) = &services.streams {
             streams.recover().await?;
         }
+        if let Some(calls) = &services.calls {
+            calls.recover().await?;
+        }
         // Routing startup reports finished jobs to release their router admissions.
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
         services.routing.settle().await?;
+        if let Some(calls) = &services.calls {
+            calls.settled();
+        }
         services.objects.startup().await?;
         self.0.ready.store(true, Ordering::Release);
         Ok(())
@@ -408,9 +418,30 @@ impl Handler {
                     .await?;
                 Ok(json!({}))
             }
-            "realtime.call_started" | "realtime.call_ended" | "realtime.watch" => {
-                Err(crate::realtime::unsupported())
-            }
+            "realtime.call_started" => encode(
+                services
+                    .calls
+                    .as_ref()
+                    .ok_or_else(crate::realtime::unsupported)?
+                    .started(principal, decode(params)?)
+                    .await?,
+            ),
+            "realtime.call_ended" => encode(
+                services
+                    .calls
+                    .as_ref()
+                    .ok_or_else(crate::realtime::unsupported)?
+                    .ended(principal, decode(params)?)
+                    .await?,
+            ),
+            "realtime.watch" => encode(
+                services
+                    .calls
+                    .as_ref()
+                    .ok_or_else(crate::realtime::unsupported)?
+                    .watch(principal, decode(params)?)?
+                    .initial,
+            ),
             "realtime.token" => {
                 let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
                 crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
@@ -419,8 +450,16 @@ impl Handler {
                 if request.decision_id.is_empty() {
                     return Err(invalid("decision_id"));
                 }
-                let _permit = self.0.realtime_lane.acquire()?;
-                Err(crate::realtime::unsupported())
+                if let Some(calls) = &services.calls {
+                    encode(
+                        calls
+                            .token(principal, request, &self.0.realtime_lane)
+                            .await?,
+                    )
+                } else {
+                    let _permit = self.0.realtime_lane.acquire()?;
+                    Err(crate::realtime::unsupported())
+                }
             }
             "colliculus.eval_start" | "colliculus.eval_status" => {
                 // The daemon maps an authenticated local operator to Direct.
@@ -611,6 +650,21 @@ impl ModuleHandler for Handler {
                                 },
                                 answer = &mut call.answer => break encode(answer.map_err(|_| internal_error("stream stopped"))??),
                                 _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
+                            }
+                        };
+                    }
+                    if request.method == "realtime.watch" {
+                        let mut watch = self.0.services.calls.as_ref().ok_or_else(crate::realtime::unsupported)?.watch(&caller.principal, decode(request.params)?)?;
+                        ctx.emit(serde_json::to_vec(&watch.initial).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
+                        if watch.initial.event_type == cortexkit_role_media::realtime::WatchType::Ended { return Ok(json!({})); }
+                        return loop {
+                            tokio::select! {
+                                event = watch.events.recv() => {
+                                    let event = event.map_err(|_| internal_error("watch ended"))?;
+                                    ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
+                                    if event.event_type == cortexkit_role_media::realtime::WatchType::Ended { break Ok(json!({})); }
+                                },
+                                _ = ctx.cancelled() => break Ok(json!({})),
                             }
                         };
                     }

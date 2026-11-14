@@ -110,6 +110,7 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
         packs: fixtures.packs.clone(),
     });
     Services {
+        calls: None,
         objects: empty.clone(),
         streams: None,
         jobs: empty.clone(),

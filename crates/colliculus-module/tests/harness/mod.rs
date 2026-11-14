@@ -16,10 +16,7 @@ use colliculus_module::{
     peers::fake::{RecordingContextInputs, RecordingVault, RoutingPeerFake},
     service::{migrate, Handler, Services},
 };
-use cortexkit_role_media::{
-    describe::{Describe, Engine, Group},
-    errors::Refusal,
-};
+use cortexkit_role_media::{describe::Engine, errors::Refusal};
 use cortexkit_role_media_conformance::{
     checks::{run_case as kit_run_case, Outcome},
     peers::{RecordingRoutingPeer, RecordingVendor},
@@ -209,18 +206,7 @@ impl MediaSubject for Harness {
             .map(|engine| engine.provider.clone())
             .chain(["fixture".into(), "local".into()])
             .collect::<BTreeSet<_>>();
-        let catalog = EngineCatalog::new(
-            Describe::new(
-                vec![
-                    Group::Jobs,
-                    Group::UsageFeed,
-                    Group::BiasPacks,
-                    Group::StreamTranscribe,
-                ],
-                engines,
-            )
-            .with_jobs_survive_restart(true),
-        );
+        let catalog = EngineCatalog::from_engines(engines);
         let mut instance = self.instance.lock().await;
         instance.shutdown().await.map_err(setup_error)?;
         self.fixtures.config.write().unwrap().bias_remote_providers =

@@ -10,6 +10,8 @@ use cortexkit_role_media::errors::Refusal;
 pub const MUTATIONS: &[&str] = &[
     "media.stream_transcribe",
     "media.stream_audio",
+    "realtime.call_started",
+    "realtime.call_ended",
     "media.upload_begin",
     "media.upload_append",
     "media.upload_commit",
@@ -18,6 +20,8 @@ pub const MUTATIONS: &[&str] = &[
     "usage.ack",
 ];
 pub const QUERIES: &[&str] = &[
+    "realtime.token",
+    "realtime.watch",
     "media.upload_status",
     "media.read",
     "media.status",
@@ -76,6 +80,13 @@ pub(super) fn manifest_for(
             .operation_payload(
                 [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
             )
+            .operation_delivery(
+                [(
+                    "realtime.watch".into(),
+                    subc_protocol::manifest::OperationDelivery::Watch,
+                )]
+                .into(),
+            )
             .provenance(Some(provenance()))
             .build(),
     )
@@ -130,70 +141,6 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         consumer("dictation", Kind::StreamTranscribe),
         consumer("dictation_token", Kind::Realtime),
     ])
-}
-
-/// Pin the future wire declarations without advertising an unserved operation.
-#[cfg(test)]
-pub(super) fn realtime_manifest_for_tests() -> ModuleManifest {
-    use cortexkit_role_routing::{
-        declarations::{ConsumerDeclaration, DemandDefaults},
-        placement::Kind,
-    };
-    use subc_protocol::manifest::OperationDelivery;
-
-    let mut manifest = manifest().unwrap();
-    let ProviderRole::ManagementSurface { operations, .. } = &mut manifest.provides[0] else {
-        panic!("management surface absent")
-    };
-    for (name, kind) in [
-        ("media.stream_transcribe", ManagementOperationKind::Mutate),
-        ("media.stream_audio", ManagementOperationKind::Mutate),
-        ("realtime.token", ManagementOperationKind::Query),
-        ("realtime.call_started", ManagementOperationKind::Mutate),
-        ("realtime.call_ended", ManagementOperationKind::Mutate),
-        ("realtime.watch", ManagementOperationKind::Query),
-    ] {
-        if operations.iter().any(|operation| operation.name == name) {
-            continue;
-        }
-        operations.push(ManagementOperation {
-            name: name.into(),
-            kind,
-            description: None,
-        });
-    }
-    manifest
-        .operation_delivery
-        .insert("realtime.watch".into(), OperationDelivery::Watch);
-    let mut consumers = consumer_declarations();
-    for (name, kind) in [
-        ("dictation", Kind::StreamTranscribe),
-        ("dictation_token", Kind::Realtime),
-    ] {
-        if consumers
-            .consumers
-            .iter()
-            .any(|consumer| consumer.name == format!("colliculus.{name}"))
-        {
-            continue;
-        }
-        consumers.consumers.push(
-            ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
-                DemandDefaults::new()
-                    .with_kind(kind)
-                    .with_selectors(vec!["callosum".into()]),
-            ),
-        );
-    }
-    manifest.role_declarations.insert(
-        "routing/v1".into(),
-        serde_json::to_value(consumers)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    manifest
 }
 
 /// The commit this binary was built from, as the placement script and the
