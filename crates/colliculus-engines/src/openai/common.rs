@@ -186,7 +186,7 @@ pub(crate) async fn receive(
 
 // Preserve numeric lexemes for usage: serde_json's default floating-point representation
 // can round a vendor's decimal quantity. Validate first, then quote only unquoted numbers.
-fn exact_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+pub(crate) fn exact_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<Value>(bytes)?;
     let mut output = Vec::with_capacity(bytes.len());
     let (mut i, mut quoted, mut escaped) = (0, false, false);

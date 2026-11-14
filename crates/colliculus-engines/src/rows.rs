@@ -79,6 +79,18 @@ impl EngineRow {
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
         }
     }
+
+    /// Live transcription uses a separate boundary from finite media jobs.
+    pub fn stream_adapter(
+        &self,
+        timeout: Duration,
+    ) -> Option<Arc<dyn crate::engine::stream::StreamEngine>> {
+        if self.family == Family::Openai && self.engine.kind == Kind::StreamTranscribe {
+            Some(Arc::new(OpenAi::new().with_timeout(timeout)))
+        } else {
+            None
+        }
+    }
 }
 
 pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
