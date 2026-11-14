@@ -11,9 +11,9 @@
   "frame": "error",
   "answer": {
     "code": "token_call_mismatch",
-    "message": "Illustrative refusal",
     "detail": {
       "class": "permanent"
-    }
+    },
+    "message": "token call mismatch"
   }
 }

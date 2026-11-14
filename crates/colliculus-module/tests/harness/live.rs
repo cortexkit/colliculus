@@ -283,6 +283,22 @@ impl StreamSession for Session {
 #[async_trait]
 impl RealtimeEngine for Adapter {
     async fn mint(&self, request: MintRequest) -> Result<Minted, EngineFailure> {
+        let script = self
+            .state
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&self.model)
+            .and_then(VecDeque::pop_front);
+        if let Some(script) = script {
+            return match script.steps.as_slice() {
+                [ScriptStep::Pause] => std::future::pending().await,
+                [ScriptStep::Failure(value)] => Err(EngineFailure::Passthrough(
+                    serde_json::from_value(value.clone()).expect("script mint failure"),
+                )),
+                _ => Err(failed(ClassifiedOutcome::MalformedReply)),
+            };
+        }
         let secret = format!("invented-secret-{}", uuid::Uuid::new_v4());
         let session = format!("invented-session-{}", uuid::Uuid::new_v4());
         self.state

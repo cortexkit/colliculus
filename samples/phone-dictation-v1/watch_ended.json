@@ -8,8 +8,8 @@
   },
   "frame": "stream_data",
   "answer": {
-    "type": "ended",
+    "at_ms": 1800000000000,
     "call_id": "example-phone-dictation",
-    "at_ms": 1800000002000
+    "type": "ended"
   }
 }

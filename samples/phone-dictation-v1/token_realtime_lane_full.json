@@ -3,19 +3,20 @@
   "request": {
     "method": "realtime.token",
     "params": {
-      "call_id": "example-phone-dictation",
       "agent_id": "example-agent",
-      "purpose": "dictation",
+      "call_id": "example-phone-dictation",
+      "decision_id": "example-routing-decision",
       "model": "gpt-live-transcribe",
-      "decision_id": "example-routing-decision"
+      "purpose": "dictation"
     }
   },
   "frame": "error",
   "answer": {
     "code": "realtime_lane_full",
-    "message": "Illustrative refusal",
     "detail": {
-      "class": "transient"
-    }
+      "class": "transient",
+      "retry_after_ms": 5000
+    },
+    "message": "Realtime lane is full"
   }
 }

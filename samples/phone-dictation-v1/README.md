@@ -1,6 +1,7 @@
 # Phone dictation exchanges
 
-Each JSON file is one illustrative management exchange. `request` is the
+Each JSON file is one management exchange generated from the served handler.
+`request` is the
 Callosum body, with the contract's qualified `method` and its `params`.
 `frame` names the frame and `answer` is its body exactly as on the wire:
 `response` carries `{"result": <answer>}` and `error` carries the bare refusal
@@ -9,7 +10,7 @@ Callosum body, with the contract's qualified `method` and its `params`.
 its body is the watch event itself, without a `result` envelope, and `request`
 is the watch call that receives it.
 
-The fixed illustrative tags are:
+The fixed generated tags are:
 
 - `token_ok`
 - `token_unknown_agent`
@@ -24,13 +25,43 @@ The fixed illustrative tags are:
 - `call_started_vendor_call_mismatch`
 - `call_ended_ok`
 - `watch_started`
-- `watch_tool_call`
 - `watch_ended`
 
 These are independent snapshots, not a sequence to replay. Every id and secret
 is invented. The successful token is for dictation; the `voice_front` refusal
-illustrates an unserved purpose. `watch_tool_call` illustrates an open contract
-event shape, not voice-front support or a tool the phone should execute.
+demonstrates an unserved purpose. `tool_call` watch events come with the deferred
+voice-front implementation in step 5b; the dictation handler does not serve
+them, so none is sampled.
+
+`crates/colliculus-module/tests/samples/served.rs` prepares an isolated real
+assembly for each request, with the same scripted vendor boundary as the
+`cortexkit-role-media-conformance` kit exercised by
+`crates/colliculus-module/tests/kit.rs`.
+Refusal scenarios use actual ended-call state, another call's
+token or vendor binding, a full lane, or a vendor mint that never replies.
+Watch samples capture the real handler's initial pushed event for an attached
+or ended call. No answer or reply envelope is constructed by the generator.
+
+All replies pass through one documented normalization step,
+`Normalization::apply`: minted secrets and authenticated token references
+become `invented-not-a-valid-secret` and `example-token-reference`; timestamps
+are shifted from the fixture's zero epoch to `1800000000000`, preserving their
+relative values. Caller-supplied call, agent and vendor ids are already fixed
+by the requests. To replay an attach, fixture setup expands only the documented
+`example-token-reference` placeholder into its freshly minted authenticated
+reference. No envelope, refusal code, message, class or other answer field is
+rewritten. The replay test compares the normalized answer bytes and the whole
+canonical exchange file byte for byte with the committed sample.
+
+To regenerate the answers and `SHA256SUMS`, run from the repository root:
+
+```sh
+cargo test --locked --all-features -p colliculus-module --test samples served::regenerate_phone_dictation_samples -- --ignored --exact
+```
+
+This maintainer command rewrites the samples in place and never contacts a
+vendor. Run `cargo test --locked --all-features -p colliculus-module --test samples`
+afterward to verify replay, contract types, the exact tag list and checksums.
 
 The phone opens its vendor session using the minted secret and reports the
 vendor call id with `realtime.call_started`. **The phone must close its own

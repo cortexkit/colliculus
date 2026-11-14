@@ -9,7 +9,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-#[derive(Deserialize)]
+#[cfg(feature = "test-fakes")]
+mod harness;
+#[cfg(feature = "test-fakes")]
+#[path = "samples/served.rs"]
+mod served;
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Exchange {
     tag: String,
@@ -82,7 +88,6 @@ fn phone_dictation_samples_match_the_contract() {
             "token_vendor_unavailable",
             "watch_ended",
             "watch_started",
-            "watch_tool_call",
         ]
     );
     for exchange in exchanges.values() {

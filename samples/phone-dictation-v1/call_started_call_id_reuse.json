@@ -11,9 +11,9 @@
   "frame": "error",
   "answer": {
     "code": "call_id_reuse",
-    "message": "Illustrative refusal",
     "detail": {
       "class": "permanent"
-    }
+    },
+    "message": "call id reuse"
   }
 }

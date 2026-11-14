@@ -11,9 +11,9 @@
   "frame": "error",
   "answer": {
     "code": "vendor_call_mismatch",
-    "message": "Illustrative refusal",
     "detail": {
       "class": "permanent"
-    }
+    },
+    "message": "vendor call mismatch"
   }
 }

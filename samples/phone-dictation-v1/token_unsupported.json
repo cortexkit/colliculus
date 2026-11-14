@@ -3,20 +3,20 @@
   "request": {
     "method": "realtime.token",
     "params": {
-      "call_id": "example-phone-dictation",
       "agent_id": "example-agent",
-      "purpose": "dictation",
+      "call_id": "example-phone-dictation",
+      "decision_id": "example-routing-decision",
       "model": "example-unsupported-model",
-      "decision_id": "example-routing-decision"
+      "purpose": "dictation"
     }
   },
   "frame": "error",
   "answer": {
     "code": "unsupported",
-    "message": "Illustrative refusal",
     "detail": {
       "class": "permanent",
       "field": "model"
-    }
+    },
+    "message": "unsupported"
   }
 }
