@@ -1,6 +1,6 @@
 //! One-attempt engine execution and atomic accounting, shared by live and scripted engines.
 
-mod outcome;
+pub(crate) mod outcome;
 mod runner;
 mod tracking;
 

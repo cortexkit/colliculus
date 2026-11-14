@@ -189,7 +189,12 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
     );
     assert_eq!(
         colliculus_module::describe::describe().unwrap().groups,
-        [Group::Jobs, Group::UsageFeed, Group::BiasPacks]
+        [
+            Group::Jobs,
+            Group::UsageFeed,
+            Group::BiasPacks,
+            Group::StreamTranscribe
+        ]
     );
     subject.shutdown().await.unwrap();
 }

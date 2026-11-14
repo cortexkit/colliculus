@@ -1,7 +1,7 @@
 use colliculus_engines::engine::{ClassifiedOutcome, EngineFailure};
 use cortexkit_role_media::errors::{truncate_failure_message, Failure, Refusal, RefusalClass};
 
-pub(super) fn refusal(value: Refusal) -> Failure {
+pub(crate) fn refusal(value: Refusal) -> Failure {
     let mut failure = Failure::new(value.code, value.detail.class, value.message);
     failure.retry_after_ms = value.detail.retry_after_ms;
     if !value.detail.members.is_empty() {
@@ -24,7 +24,7 @@ pub(super) fn refusal(value: Refusal) -> Failure {
     failure
 }
 
-pub(super) fn failure(error: &EngineFailure) -> Failure {
+pub(crate) fn failure(error: &EngineFailure) -> Failure {
     match error {
         EngineFailure::Passthrough(failure) => failure.clone(),
         EngineFailure::Classified {

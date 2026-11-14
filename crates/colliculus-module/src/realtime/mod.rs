@@ -1,7 +1,10 @@
 //! Shared capacity and pre-admission checks for live media.
 
+mod audio;
 mod lane;
+mod streams;
 pub use lane::{Lane, Permit};
+pub use streams::{StreamCall, StreamInputs, Streams};
 
 use async_trait::async_trait;
 use cortexkit_role_media::{

@@ -8,6 +8,8 @@ use super::internal_error;
 use cortexkit_role_media::errors::Refusal;
 
 pub const MUTATIONS: &[&str] = &[
+    "media.stream_transcribe",
+    "media.stream_audio",
     "media.upload_begin",
     "media.upload_append",
     "media.upload_commit",
@@ -107,8 +109,7 @@ pub(super) fn role_declarations(
 /// but it never selects: the person's apps choose an engine and colliculus
 /// spends against that choice. So each name lists Callosum, which relays every
 /// phone selection under its own attested identity, as its selector. Which
-/// devices reach Callosum is Callosum's own permission list. Names for
-/// dictation and live calls arrive with those features.
+/// devices reach Callosum is Callosum's own permission list.
 pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
@@ -126,6 +127,8 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         consumer("speech", Kind::Synthesize),
         consumer("image", Kind::Image),
         consumer("video", Kind::Video),
+        consumer("dictation", Kind::StreamTranscribe),
+        consumer("dictation_token", Kind::Realtime),
     ])
 }
 
@@ -150,6 +153,9 @@ pub(super) fn realtime_manifest_for_tests() -> ModuleManifest {
         ("realtime.call_ended", ManagementOperationKind::Mutate),
         ("realtime.watch", ManagementOperationKind::Query),
     ] {
+        if operations.iter().any(|operation| operation.name == name) {
+            continue;
+        }
         operations.push(ManagementOperation {
             name: name.into(),
             kind,
@@ -164,6 +170,13 @@ pub(super) fn realtime_manifest_for_tests() -> ModuleManifest {
         ("dictation", Kind::StreamTranscribe),
         ("dictation_token", Kind::Realtime),
     ] {
+        if consumers
+            .consumers
+            .iter()
+            .any(|consumer| consumer.name == format!("colliculus.{name}"))
+        {
+            continue;
+        }
         consumers.consumers.push(
             ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
                 DemandDefaults::new()

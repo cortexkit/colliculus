@@ -261,7 +261,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn priced_live_rows_stay_undeclared_and_submit_refuses_the_model() {
+async fn priced_stream_row_is_declared_but_token_row_is_not_and_submit_refuses_the_model() {
     let rows: Vec<_> = compiled_rows()
         .unwrap()
         .into_iter()
@@ -292,7 +292,7 @@ async fn priced_live_rows_stay_undeclared_and_submit_refuses_the_model() {
             .iter()
             .map(|engine| engine.model.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-transcribe"]
+        ["gpt-transcribe", "gpt-live-transcribe"]
     );
     assert!(
         matches!(f.catalog.record("openai", "gpt-live-transcribe").unwrap().unwrap().value,
@@ -300,16 +300,10 @@ async fn priced_live_rows_stay_undeclared_and_submit_refuses_the_model() {
     );
     assert_eq!(
         f.sets.snapshot().unwrap().unavailable,
-        vec![
-            (
-                "openai/gpt-live-transcribe".into(),
-                "engine kind is not served"
-            ),
-            (
-                "openai/gpt-live-transcribe".into(),
-                "engine kind is not served"
-            ),
-        ]
+        vec![(
+            "openai/gpt-live-transcribe".into(),
+            "engine kind is not served"
+        )]
     );
     cortexkit_role_media::describe::check_describe(&declared.facts).unwrap();
     let expected = serde_json::to_value(&declared.facts).unwrap();
@@ -344,11 +338,12 @@ async fn priced_live_rows_stay_undeclared_and_submit_refuses_the_model() {
         0
     );
     let defaults = crate::describe::describe().unwrap();
-    assert!(defaults
-        .engines
-        .iter()
-        .all(|engine| engine.model != "gpt-live-transcribe"
-            && engine.model != "gemini-3.5-transcribe-live"));
+    assert!(defaults.engines.iter().any(
+        |engine| engine.model == "gpt-live-transcribe" && engine.kind == Kind::StreamTranscribe
+    ));
+    assert!(defaults.engines.iter().all(
+        |engine| engine.kind != Kind::Realtime && engine.model != "gemini-3.5-transcribe-live"
+    ));
     cortexkit_role_media::describe::check_describe(&defaults).unwrap();
     assert_eq!(
         handler.shutdown().await.unwrap_err().code,

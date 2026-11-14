@@ -111,6 +111,7 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
     });
     Services {
         objects: empty.clone(),
+        streams: None,
         jobs: empty.clone(),
         usage: empty.clone(),
         context: empty,

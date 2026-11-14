@@ -77,6 +77,7 @@ impl RoutingPeer for InactiveRouting {
 fn services(fixtures: &harness::Fixtures) -> Services {
     let inactive = Arc::new(Inactive);
     Services {
+        streams: None,
         objects: inactive.clone(),
         jobs: inactive.clone(),
         usage: inactive,
