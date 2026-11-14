@@ -1,0 +1,550 @@
+use super::*;
+use crate::{
+    store::Store,
+    usage::{Usage, UsageService},
+};
+use cortexkit_role_media::{
+    errors::{Failure, RefusalClass},
+    realtime::{CallStartedAnswer, CallStartedRequest, CallStatus},
+    usage::*,
+};
+use cortexkit_role_routing::account::*;
+use rusqlite::params;
+use std::sync::{Arc, Mutex};
+
+struct Fixture {
+    db: Arc<Mutex<Store>>,
+    live: RealtimeStore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::open(Store::in_memory().unwrap())
+    }
+
+    fn open(mut db: Store) -> Self {
+        db.migrate(crate::jobs::migrations()).unwrap();
+        db.migrate(crate::routing::migrations()).unwrap();
+        db.migrate(crate::usage::migrations()).unwrap();
+        db.migrate(migrations()).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        Self {
+            live: RealtimeStore::new(db.clone()),
+            db,
+        }
+    }
+
+    fn stream(&self, id: &str, started: bool) -> Record {
+        let row = self
+            .live
+            .begin_stream(template(id, false), admission(), base())
+            .unwrap();
+        if started {
+            self.live.mark_stream_started(&row.usage.record_id).unwrap()
+        } else {
+            row
+        }
+    }
+
+    fn call(&self, id: &str) -> Record {
+        self.live
+            .attach_call(template(id, true), admission(), base(), binding(id))
+            .unwrap()
+    }
+
+    fn entries(&self) -> Vec<(u64, UsageRecord)> {
+        let db = self.db.lock().unwrap();
+        let mut statement = db
+            .connection()
+            .prepare("SELECT seq,bytes FROM usage_entries ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .unwrap()
+            .map(|row| {
+                let (seq, bytes) = row.unwrap();
+                (seq, serde_json::from_slice(&bytes).unwrap())
+            })
+            .collect()
+    }
+}
+
+fn base() -> String {
+    "http://127.0.0.1:8123/v1".into()
+}
+
+fn admission() -> AccountForAnswer {
+    AccountForAnswer::new(
+        Admission {
+            id: "invented-admission".into(),
+            state: "admitted".into(),
+        },
+        Account {
+            provider: "openai".into(),
+            account_id: "invented-account".into(),
+            credential_id: "invented-credential".into(),
+            method: "api_key".into(),
+        },
+        AccountPin::new(
+            "invented-pin",
+            1,
+            20_000,
+            10_000,
+            10_000,
+            AccountMode::Admit,
+        ),
+        AccountReason {
+            code: AccountReasonCode::Decision,
+            decision_id: "invented-decision".into(),
+            policy_version: "1".into(),
+            quota_fetched_at_ms: None,
+            quota_age_band: "fresh".into(),
+        },
+    )
+}
+
+fn template(id: &str, call: bool) -> UsageRecord {
+    let mut record = UsageRecord::new(
+        format!("record-{id}"),
+        "alice".into(),
+        "openai".into(),
+        "gpt-live-transcribe".into(),
+        ChargeBasis::Vendor,
+        UsageStatus::Cancelled,
+    )
+    .with_times(10, 10)
+    .with_decision_id("invented-decision".into())
+    .with_credential_ref("invented-credential".into())
+    .with_auth_method(AuthMethod::ApiKey);
+    if call {
+        record.call_id = Some(id.into());
+    } else {
+        record.stream_id = Some(id.into());
+    }
+    record
+}
+
+fn binding(id: &str) -> CallBinding {
+    CallBinding {
+        request: CallStartedRequest::new(
+            id.into(),
+            "invented-opaque-reference".into(),
+            "invented-vendor-call".into(),
+        ),
+        answer: CallStartedAnswer::new(id.into(), "invented-vendor-call".into()),
+        vendor_session_id: "invented-vendor-session".into(),
+    }
+}
+
+fn seconds(quantity: &str) -> Measurement {
+    Measurement::new(
+        MeasurementRole::InputAudio,
+        Unit::Second,
+        quantity.into(),
+        Measure::Billed,
+        Source::VendorReply,
+    )
+}
+
+#[test]
+fn terminal_call_usage_and_cleanup_mark_are_one_transaction() {
+    let f = Fixture::new();
+    let attached = f.call("call");
+    f.live
+        .record_usage(&attached.usage.record_id, &[seconds("2.5")])
+        .unwrap();
+    f.db.lock().unwrap().connection().execute_batch(
+        "CREATE TRIGGER fail_usage AFTER INSERT ON usage_entries BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+    ).unwrap();
+    let error = f.live.end_call("alice", "call", 20).unwrap_err();
+    assert_eq!(error.code, "storage_unavailable");
+    assert_eq!(error.detail.class, RefusalClass::Transient);
+    let still_attached = f.live.call("alice", "call").unwrap().unwrap();
+    assert!(!still_attached.terminal);
+    assert!(!still_attached.cleanup_pending);
+    assert!(f.live.call_ended_answer("alice", "call").unwrap().is_none());
+    assert!(f.entries().is_empty());
+    f.db.lock()
+        .unwrap()
+        .connection()
+        .execute_batch("DROP TRIGGER fail_usage")
+        .unwrap();
+    let answer = f.live.end_call("alice", "call", 21).unwrap();
+    assert_eq!(answer.status, CallStatus::Ended);
+    let ended = f.live.call("alice", "call").unwrap().unwrap();
+    assert!(ended.terminal && ended.cleanup_pending);
+    assert_eq!(ended.usage.status, UsageStatus::Ended);
+    assert_eq!(ended.usage.finished_at_ms, 21);
+    let entries = f.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 1);
+    assert_eq!(entries[0].1.measurements, vec![seconds("2.5")]);
+    assert_eq!(entries[0].1, ended.usage);
+    assert_eq!(f.live.end_call("alice", "call", 30).unwrap(), answer);
+    assert_eq!(f.entries(), entries);
+}
+
+#[test]
+fn restart_ends_streams_from_persisted_reports_not_audio_or_elapsed_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let f = Fixture::open(Store::open(&path).unwrap());
+        f.stream("without-report", true);
+        f.stream("with-report", true);
+        f.stream("unstarted", false);
+        f.live
+            .record_usage("record-with-report", &[seconds("1.25")])
+            .unwrap();
+        assert!(f.entries().is_empty());
+    }
+    let f = Fixture::open(Store::open(&path).unwrap());
+    let pending = f.live.recover(500).unwrap();
+    assert_eq!(pending.len(), 3);
+    let entries = f.entries();
+    assert_eq!(entries.len(), 2);
+    for (_, entry) in &entries {
+        assert_eq!(entry.status, UsageStatus::Failed);
+        assert_eq!(entry.failure.as_ref().unwrap().code, "module_restarted");
+        assert_eq!(entry.finished_at_ms, 500);
+        check_usage_record(entry).unwrap();
+    }
+    let empty = entries
+        .iter()
+        .find(|(_, entry)| entry.stream_id.as_deref() == Some("without-report"))
+        .unwrap();
+    assert!(empty.1.measurements.is_empty());
+    let reported = entries
+        .iter()
+        .find(|(_, entry)| entry.stream_id.as_deref() == Some("with-report"))
+        .unwrap();
+    assert_eq!(reported.1.measurements, vec![seconds("1.25")]);
+    assert!(f
+        .live
+        .begin_stream(template("without-report", false), admission(), base())
+        .is_err());
+    assert_eq!(f.live.recover(900).unwrap(), pending);
+    assert_eq!(f.entries(), entries);
+    for record in pending {
+        f.live.clear_cleanup(&record.usage.record_id).unwrap();
+    }
+    assert!(f.live.recover(1000).unwrap().is_empty());
+}
+
+#[test]
+fn vendor_report_deltas_sum_exactly_and_preserve_observed_dimensions() {
+    let f = Fixture::new();
+    f.call("call");
+    let observed = Measurement::new(
+        MeasurementRole::Input,
+        Unit::Token,
+        "7".into(),
+        Measure::Observed,
+        Source::VendorReply,
+    );
+    f.live
+        .record_usage("record-call", &[seconds("1.20"), observed.clone()])
+        .unwrap();
+    f.live
+        .record_usage("record-call", &[seconds("2.003")])
+        .unwrap();
+    let persisted = f.live.call("alice", "call").unwrap().unwrap();
+    assert_eq!(
+        persisted.usage.measurements,
+        vec![seconds("3.203"), observed.clone()]
+    );
+    assert!(f.entries().is_empty());
+    f.live.end_call("alice", "call", 900_000).unwrap();
+    assert_eq!(
+        f.entries()[0].1.measurements,
+        vec![seconds("3.203"), observed]
+    );
+    assert!(f
+        .live
+        .record_usage("record-call", &[seconds("10")])
+        .is_err());
+}
+
+#[test]
+fn malformed_or_overflowing_report_leaves_prior_totals_unchanged() {
+    let f = Fixture::new();
+    f.call("call");
+    f.live
+        .record_usage("record-call", &[seconds("9223372036854775807")])
+        .unwrap();
+    let before = f.live.call("alice", "call").unwrap().unwrap();
+    for invalid in ["1", "-1", "01", "0.0000000001"] {
+        assert!(f
+            .live
+            .record_usage("record-call", &[seconds(invalid)])
+            .is_err());
+        assert_eq!(f.live.call("alice", "call").unwrap().unwrap(), before);
+    }
+}
+
+#[test]
+fn calls_without_usage_keep_measurements_empty_on_restart() {
+    let f = Fixture::new();
+    f.call("call");
+    let pending = f.live.recover(80_000).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].usage.status, UsageStatus::Ended);
+    assert!(f.entries()[0].1.measurements.is_empty());
+    assert!(pending[0].cleanup_pending);
+    f.live.clear_cleanup("record-call").unwrap();
+    assert!(f.live.recover(80_001).unwrap().is_empty());
+    assert_eq!(f.entries().len(), 1);
+}
+
+#[test]
+fn recovery_repairs_missing_usage_by_record_id_and_retains_terminal_bytes() {
+    let f = Fixture::new();
+    let mut old = f.call("call");
+    old.usage.status = UsageStatus::Ended;
+    old.usage.finished_at_ms = 40;
+    old.usage.measurements = vec![seconds("4.125")];
+    old.terminal = true;
+    old.cleanup_pending = true;
+    if let Work::Call { ended_answer, .. } = &mut old.work {
+        *ended_answer = Some(CallEndedAnswer::new("call".into(), CallStatus::Ended));
+    }
+    // Simulate a durable terminal row from a writer that omitted the feed entry.
+    f.db.lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE realtime_records SET body=?1 WHERE record_id='record-call'",
+            [serde_json::to_vec(&old).unwrap()],
+        )
+        .unwrap();
+    assert!(f.entries().is_empty());
+    assert_eq!(f.live.recover(100).unwrap(), vec![old.clone()]);
+    assert_eq!(f.entries(), vec![(1, old.usage.clone())]);
+    assert_eq!(f.live.recover(200).unwrap(), vec![old.clone()]);
+    assert_eq!(f.entries(), vec![(1, old.usage)]);
+}
+
+#[test]
+fn cleanup_survives_repeated_stops_and_replays_do_not_clear_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let f = Fixture::open(Store::open(&path).unwrap());
+        f.call("call");
+        f.live.end_call("alice", "call", 20).unwrap();
+    }
+    for now in [30, 40] {
+        let f = Fixture::open(Store::open(&path).unwrap());
+        let pending = f.live.recover(now).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].cleanup_pending);
+        assert_eq!(pending[0].usage.finished_at_ms, 20);
+        assert_eq!(pending[0].base_url, base());
+        assert_eq!(
+            pending[0].admission.account.credential_id,
+            "invented-credential"
+        );
+        assert_eq!(
+            f.live.end_call("alice", "call", now).unwrap().status,
+            CallStatus::Ended
+        );
+        assert!(
+            f.live
+                .call("alice", "call")
+                .unwrap()
+                .unwrap()
+                .cleanup_pending
+        );
+        assert_eq!(f.entries().len(), 1);
+    }
+    let f = Fixture::open(Store::open(&path).unwrap());
+    f.live.clear_cleanup("record-call").unwrap();
+    assert!(f.live.recover(50).unwrap().is_empty());
+    assert_eq!(
+        f.live
+            .call_ended_answer("alice", "call")
+            .unwrap()
+            .unwrap()
+            .status,
+        CallStatus::Ended
+    );
+}
+
+#[test]
+fn unknown_end_is_scoped_tombstone_without_usage_admission_or_cleanup() {
+    let f = Fixture::new();
+    let answer = f.live.end_call("bob", "call", 10).unwrap();
+    assert_eq!(answer, f.live.end_call("bob", "call", 99).unwrap());
+    assert!(f.live.call("bob", "call").unwrap().is_none());
+    assert!(f.entries().is_empty());
+    assert!(f.live.recover(100).unwrap().is_empty());
+    let mut other = template("call", true);
+    other.principal = "bob".into();
+    assert_eq!(
+        f.live
+            .attach_call(other, admission(), base(), binding("call"))
+            .unwrap_err()
+            .code,
+        "call_id_reuse"
+    );
+    f.call("call");
+    assert!(f.live.call("alice", "call").unwrap().is_some());
+    assert!(f.live.call_ended_answer("alice", "call").unwrap().is_none());
+}
+
+#[test]
+fn confirmed_binding_and_key_survive_without_any_unattached_token_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let random = || {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        bytes
+    };
+    let key;
+    {
+        let f = Fixture::open(Store::open(&path).unwrap());
+        key = f.live.token_reference_key(&random()).unwrap();
+        assert_eq!(format!("{key:?}"), "TokenReferenceKey([REDACTED])");
+        let count: u64 =
+            f.db.lock()
+                .unwrap()
+                .connection()
+                .query_row("SELECT count(*) FROM realtime_records", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+        assert_eq!(count, 0);
+        assert!(f.live.recover(20).unwrap().is_empty());
+        assert!(f.entries().is_empty());
+        f.call("call");
+    }
+    let f = Fixture::open(Store::open(&path).unwrap());
+    assert!(key.as_bytes() == f.live.token_reference_key(&random()).unwrap().as_bytes());
+    let record = f.live.call("alice", "call").unwrap().unwrap();
+    assert_eq!(
+        record.work,
+        Work::Call {
+            binding: Box::new(binding("call")),
+            ended_answer: None
+        }
+    );
+    let stored = serde_json::to_value(&record).unwrap();
+    assert!(stored.get("token").is_none());
+    assert!(f.live.call("bob", "call").unwrap().is_none());
+    f.live.end_call("alice", "call", 20).unwrap();
+    assert_eq!(
+        f.live.call("alice", "call").unwrap().unwrap().work,
+        Work::Call {
+            binding: Box::new(binding("call")),
+            ended_answer: Some(CallEndedAnswer::new("call".into(), CallStatus::Ended))
+        }
+    );
+}
+
+#[test]
+fn refused_setup_is_discarded_but_started_streams_and_scopes_are_retained() {
+    let f = Fixture::new();
+    f.stream("stream", false);
+    assert!(f
+        .live
+        .record_usage("record-stream", &[seconds("1")])
+        .is_err());
+    f.live.discard_stream_setup("alice", "stream").unwrap();
+    assert!(f.live.stream("alice", "stream").unwrap().is_none());
+    assert!(f.entries().is_empty());
+    f.stream("stream", true);
+    assert!(f.live.stream("bob", "stream").unwrap().is_none());
+    assert!(f.live.discard_stream_setup("alice", "stream").is_err());
+    let done = f
+        .live
+        .finish_stream("alice", "stream", UsageStatus::Done, None, 40)
+        .unwrap();
+    assert!(done.terminal && done.cleanup_pending);
+    assert_eq!(done.usage.status, UsageStatus::Done);
+    assert!(f.entries()[0].1.measurements.is_empty());
+    let failed = Failure::new(
+        "vendor_unavailable".into(),
+        RefusalClass::Transient,
+        "vendor unavailable".into(),
+    );
+    assert_eq!(
+        f.live
+            .finish_stream("alice", "stream", UsageStatus::Failed, Some(failed), 50)
+            .unwrap(),
+        done
+    );
+    assert_eq!(f.entries().len(), 1);
+}
+
+#[test]
+fn renewal_preserves_original_admission_and_pinned_base() {
+    let f = Fixture::new();
+    f.call("call");
+    let mut renewed = admission();
+    renewed.pin.generation = 2;
+    renewed.pin.lease_valid_until_ms = 30_000;
+    f.live
+        .update_admission("record-call", renewed.clone(), 1)
+        .unwrap();
+    assert!(f
+        .live
+        .update_admission("record-call", renewed.clone(), 1)
+        .is_err());
+    let pending = f.live.recover(80).unwrap();
+    assert_eq!(pending[0].admission, renewed);
+    assert_eq!(pending[0].renewal_sequence, 1);
+    assert_eq!(pending[0].base_url, base());
+}
+
+#[tokio::test]
+async fn usage_finalize_accepts_non_job_records_without_job_templates() {
+    let f = Fixture::new();
+    let usage = Usage::new(f.db.clone(), "reader".into());
+    let call = template("call", true).with_times(10, 40);
+    let mut ended = call.clone();
+    ended.status = UsageStatus::Ended;
+    usage.finalize(ended.clone()).await.unwrap();
+    ended.measurements = vec![seconds("100")];
+    usage.finalize(ended).await.unwrap();
+    let mut stream = template("stream", false).with_times(10, 50);
+    stream.status = UsageStatus::Done;
+    usage.finalize(stream.clone()).await.unwrap();
+    assert_eq!(f.entries().len(), 2);
+    assert!(f.entries()[0].1.measurements.is_empty());
+    assert_eq!(f.entries()[1].1, stream);
+    assert_eq!(
+        usage
+            .read("reader", UsageReadRequest::new(10))
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+    assert!(usage.finalize(call).await.is_err());
+    let attempts: u64 =
+        f.db.lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM usage_attempts", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(attempts, 0);
+    // A record id cannot be replayed by another principal to shadow their work.
+    let mut wrong = template("call", true);
+    wrong.status = UsageStatus::Ended;
+    wrong.principal = "bob".into();
+    assert!(usage.finalize(wrong).await.is_err());
+    let count: u64 =
+        f.db.lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM usage_entries WHERE record_id=?1",
+                params!["record-call"],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(count, 1);
+}

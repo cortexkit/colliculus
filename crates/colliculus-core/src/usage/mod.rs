@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, usage::*};
 
 mod service;
+pub(crate) use service::insert_record_in_transaction;
 pub use service::Usage;
 
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub trait UsageService: Send + Sync {
     ) -> Result<(), Refusal> {
         Err(not_implemented("usage.attempt_started"))
     }
+    /// Publish terminal usage, including stream and call records with no job.
     async fn finalize(&self, _record: UsageRecord) -> Result<(), Refusal> {
         Err(not_implemented("usage.finalize"))
     }
