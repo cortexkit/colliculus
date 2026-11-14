@@ -106,7 +106,15 @@ impl Calls {
                 )
                 .await?;
             // No await separates the final validity check from starting the vendor request.
-            if self.now() >= admission.pin.admission_valid_until_ms {
+            let now = self.now();
+            if now >= admission.pin.admission_valid_until_ms {
+                return Err(permanent("admission_lapsed"));
+            }
+            // A minted secret can't be revoked, so it must not outlive the admission:
+            // a call opened after the admission ends could never be attached or recorded.
+            // OpenAI's shortest secret lifetime is 10 s, so less time left refuses.
+            let remaining_s = (admission.pin.admission_valid_until_ms - now) / 1000;
+            if remaining_s < 10 {
                 return Err(permanent("admission_lapsed"));
             }
             adapter
@@ -114,7 +122,7 @@ impl Calls {
                     base_url: base.clone(),
                     credential,
                     purpose_session: request.purpose,
-                    expires_after_s: 60,
+                    expires_after_s: remaining_s.min(60),
                 })
                 .await
                 .map_err(|error| refusal(outcome::failure(&error)))

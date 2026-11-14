@@ -107,6 +107,7 @@ struct Adapter {
     updates: Mutex<Option<mpsc::UnboundedReceiver<CallUpdate>>>,
     headers: Mutex<Vec<String>>,
     bases: Mutex<Vec<String>>,
+    lifetimes: Mutex<Vec<u64>>,
     attaches: AtomicUsize,
     hangups: AtomicUsize,
     checks: AtomicUsize,
@@ -124,7 +125,7 @@ impl RealtimeEngine for Adapter {
             .unwrap()
             .push(request.credential.auth.header);
         self.bases.lock().unwrap().push(request.base_url);
-        assert_eq!(request.expires_after_s, 60);
+        self.lifetimes.lock().unwrap().push(request.expires_after_s);
         Ok(Minted {
             secret: ClientSecret::new(uuid::Uuid::new_v4().to_string()),
             session_id: "invented-session".into(),
@@ -228,6 +229,7 @@ impl Fixture {
             updates: Mutex::new(Some(receive)),
             headers: Mutex::default(),
             bases: Mutex::default(),
+            lifetimes: Mutex::default(),
             attaches: AtomicUsize::new(0),
             hangups: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
@@ -344,6 +346,7 @@ async fn token_is_ephemeral_authenticated_and_each_repeat_holds_its_own_admissio
     let second = f.mint().await;
     assert_ne!(first.token_ref, second.token_ref);
     assert_eq!(first.expires_at_ms, 61000);
+    assert_eq!(*f.adapter.lifetimes.lock().unwrap(), [60, 60]);
     assert_eq!(f.lane.in_use(), 2);
     assert!(f
         .calls
@@ -370,6 +373,30 @@ async fn token_is_ephemeral_authenticated_and_each_repeat_holds_its_own_admissio
     f.set(61000);
     until(|| f.releases() == 2).await;
     assert_eq!(f.lane.in_use(), 0);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_lifetime_never_outlives_the_admission() {
+    let f = Fixture::new();
+    // The clock reads 1000 ms; 25.5 s of admission left mints a 25 s secret.
+    f.peers.valid.store(26_500, Ordering::SeqCst);
+    let token = f.mint().await;
+    assert_eq!(*f.adapter.lifetimes.lock().unwrap(), [25]);
+    assert_eq!(token.expires_at_ms, 26_500);
+    // Under 10 s left is below OpenAI's shortest lifetime: no mint, one release.
+    f.peers.valid.store(10_999, Ordering::SeqCst);
+    let releases = f.releases();
+    assert_eq!(
+        f.calls
+            .token("reader", f.request(), &f.lane)
+            .await
+            .unwrap_err()
+            .code,
+        "admission_lapsed"
+    );
+    assert_eq!(f.adapter.lifetimes.lock().unwrap().len(), 1);
+    assert_eq!(f.releases(), releases + 1);
     f.calls.shutdown().await;
 }
 
@@ -524,7 +551,9 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     replace_catalog(&f, &base, true);
     *f.calls.adapter.lock().unwrap() = None;
-    f.peers.valid.store(1300, Ordering::SeqCst);
+    // Ten seconds is the shortest admission that can mint; the clock then jumps
+    // to leave 300 ms, which bounds the attach below.
+    f.peers.valid.store(11_300, Ordering::SeqCst);
     let (accepted, ack) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut http, _) = listener.accept().await.unwrap();
@@ -581,6 +610,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         );
     });
     let token = f.mint().await;
+    f.set(11_000);
     let first = {
         let calls = f.calls.clone();
         let request = f.start(&token, "invented-vendor");
@@ -593,7 +623,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         tokio::spawn(async move { calls.started("reader", request).await })
     };
     tokio::time::sleep(Duration::from_millis(320)).await;
-    f.set(1300);
+    f.set(11_300);
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(400), first)
             .await
