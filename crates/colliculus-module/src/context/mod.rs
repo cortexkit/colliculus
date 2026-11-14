@@ -36,8 +36,16 @@ pub fn with_inputs(
     clock: Arc<dyn Clock>,
     config: &crate::config::Config,
 ) -> PackContextService {
+    with_directory(Arc::new(DirectoryInputs::new(inputs)), clock, config)
+}
+
+pub fn with_directory(
+    inputs: Arc<dyn colliculus_core::context::ContextInputs>,
+    clock: Arc<dyn Clock>,
+    config: &crate::config::Config,
+) -> PackContextService {
     PackContextService::new(
-        Arc::new(DirectoryInputs::new(inputs)),
+        inputs,
         clock,
         ContextConfig {
             context_readers: config.context_readers.clone(),

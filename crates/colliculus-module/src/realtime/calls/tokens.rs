@@ -1,0 +1,381 @@
+use super::*;
+
+impl Calls {
+    pub async fn token(
+        self: &Arc<Self>,
+        principal: &str,
+        request: TokenRequest,
+        lane: &Lane,
+    ) -> Result<TokenAnswer, Refusal> {
+        id(&request.call_id, "call_id")?;
+        id(&request.agent_id, "agent_id")?;
+        id(&request.decision_id, "decision_id")?;
+        self.available(principal, &request.call_id)?;
+        let (engine, adapter) = self.engine(&request.model)?;
+        let entry = self
+            .inputs
+            .catalog
+            .record(&engine.provider, &engine.model)
+            .map_err(|_| availability("catalog_unavailable"))?
+            .ok_or_else(|| availability("no_catalog"))?;
+        let CatalogValue::Entry(entry) = entry.value else {
+            return Err(availability("no_catalog"));
+        };
+        let row = self
+            .inputs
+            .rows
+            .iter()
+            .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == request.model)
+            .unwrap();
+        if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
+            return Err(availability("unpriced"));
+        }
+        if !self
+            .inputs
+            .declared
+            .read()
+            .map_err(|_| unavailable())?
+            .iter()
+            .any(|declared| {
+                declared.kind == Kind::Realtime
+                    && declared.model == request.model
+                    && declared.provider == engine.provider
+            })
+        {
+            return Err(availability("credential_unavailable"));
+        }
+        let base = entry.wire_api.ok_or_else(|| availability("no_catalog"))?;
+        let permit = lane.acquire()?;
+        let (send, receive) = oneshot::channel();
+        let service = self.clone();
+        let principal = principal.to_owned();
+        self.spawn(async move {
+            let result = service
+                .mint(principal, request, engine, adapter, base, permit)
+                .await;
+            let _ = send.send(result);
+        });
+        receive.await.map_err(|_| unavailable())?
+    }
+
+    async fn mint(
+        self: &Arc<Self>,
+        principal: String,
+        request: TokenRequest,
+        engine: Engine,
+        adapter: Arc<dyn RealtimeEngine>,
+        base: String,
+        permit: Permit,
+    ) -> Result<TokenAnswer, Refusal> {
+        let conversation = format!(
+            "call:{:x}",
+            Sha256::digest(
+                serde_json::to_vec(
+                    &serde_json::json!({"principal":principal,"call_id":request.call_id})
+                )
+                .map_err(|_| storage())?
+            )
+        );
+        let admission_request = AccountForRequest::new(
+            &engine.provider,
+            &engine.model,
+            &conversation,
+            format!("{conversation}/t/{}", uuid::Uuid::new_v4().simple()),
+        )
+        .with_decision_id(&request.decision_id)
+        .with_hold_wait_max_s(0);
+        let admission = tokio::time::timeout(
+            self.timeout(),
+            self.inputs.routing.account_for(admission_request.clone()),
+        )
+        .await
+        .map_err(|_| unavailable())??;
+        let issue = self.now();
+        // All attaches share one monotonic bound, including time spent minting and queued.
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(admission.pin.admission_valid_until_ms.saturating_sub(issue));
+        let mint = async {
+            let url = colliculus_engines::openai::realtime::mint_url(&base)
+                .map_err(|error| refusal(outcome::failure(&error)))?;
+            let credential = self
+                .credential(
+                    &engine.provider,
+                    &admission.account.credential_id,
+                    &url,
+                    Some(admission.pin.admission_valid_until_ms),
+                )
+                .await?;
+            // No await separates the final validity check from starting the vendor request.
+            if self.now() >= admission.pin.admission_valid_until_ms {
+                return Err(permanent("admission_lapsed"));
+            }
+            adapter
+                .mint(MintRequest {
+                    base_url: base.clone(),
+                    credential,
+                    purpose_session: request.purpose,
+                    expires_after_s: 60,
+                })
+                .await
+                .map_err(|error| refusal(outcome::failure(&error)))
+        };
+        let minted = match tokio::time::timeout(self.timeout(), mint)
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+        {
+            Ok(minted) => minted,
+            Err(error) => {
+                drop(permit);
+                self.release(&admission).await;
+                return Err(error);
+            }
+        };
+        let expires_at_ms = issue
+            .saturating_add(60000)
+            .min(admission.pin.admission_valid_until_ms)
+            .min(minted.expires_at.saturating_mul(1000));
+        if self.now() >= expires_at_ms {
+            drop(permit);
+            self.release(&admission).await;
+            return Err(permanent("admission_lapsed"));
+        }
+        let reference = Reference {
+            nonce: uuid::Uuid::new_v4().to_string(),
+            principal,
+            request,
+            provider: engine.provider.clone(),
+            expires_at_ms,
+            fingerprint: format!("{:x}", Sha256::digest(minted.secret.expose().as_bytes())),
+            admission: admission.clone(),
+        };
+        let token_ref = reference.encode(&self.key)?;
+        let answer = TokenAnswer::new(
+            minted.secret.expose().into(),
+            token_ref.clone(),
+            expires_at_ms,
+            engine.provider,
+            engine.model,
+        );
+        let token = Arc::new(Token {
+            reference,
+            session: minted.session_id,
+            base,
+            admission,
+            request: admission_request,
+            deadline,
+            engine: adapter,
+            turn: tokio::sync::Mutex::new(()),
+            state: Mutex::new(TokenState {
+                permit: Some(permit.into_token(expires_at_ms)?),
+                attaches: 0,
+                spent: false,
+            }),
+            changed: Notify::new(),
+        });
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(token_ref.clone(), token.clone());
+        let service = self.clone();
+        self.spawn(async move {
+            let expired = loop {
+                let changed = token.changed.notified();
+                let done = {
+                    let mut state = token.state.lock().unwrap();
+                    if service.now() >= expires_at_ms && state.attaches == 0 {
+                        let expired = !state.spent;
+                        state.spent = true;
+                        state.permit.take();
+                        Some(expired)
+                    } else { None }
+                };
+                if let Some(expired) = done { break expired; }
+                tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(expires_at_ms.saturating_sub(service.now()).clamp(1, 1000))) => {} }
+            };
+            if expired { service.release(&token.admission).await; }
+            service.tokens.lock().unwrap().remove(&token_ref);
+        });
+        Ok(answer)
+    }
+
+    pub async fn started(
+        self: &Arc<Self>,
+        principal: &str,
+        request: CallStartedRequest,
+    ) -> Result<CallStartedAnswer, Refusal> {
+        id(&request.call_id, "call_id")?;
+        id(&request.vendor_session_id, "vendor_session_id")?;
+        if let Some(answer) = self.replay(principal, &request)? {
+            return Ok(answer);
+        }
+        let reference = Reference::decode(&request.token_ref, &self.key)?;
+        if reference.principal != principal
+            || reference.request.call_id != request.call_id
+            || self.now() >= reference.expires_at_ms
+        {
+            return Err(permanent("token_call_mismatch"));
+        }
+        let token = self
+            .tokens
+            .lock()
+            .unwrap()
+            .get(&request.token_ref)
+            .cloned()
+            .ok_or_else(|| permanent("vendor_call_mismatch"))?;
+        {
+            let mut state = token.state.lock().unwrap();
+            if state.spent {
+                return Err(permanent("token_call_mismatch"));
+            }
+            state
+                .permit
+                .as_ref()
+                .ok_or_else(|| permanent("token_call_mismatch"))?
+                .begin_attach()?;
+            state.attaches += 1;
+        }
+        let service = self.clone();
+        let principal = principal.to_owned();
+        let (send, receive) = oneshot::channel();
+        self.spawn(async move {
+            let result = service.attach(&principal, &request, &token).await;
+            {
+                let mut state = token.state.lock().unwrap();
+                state.attaches -= 1;
+                if let Some(permit) = &state.permit {
+                    permit.finish_unconfirmed_attach();
+                }
+            }
+            token.changed.notify_one();
+            let _ = send.send(result);
+        });
+        receive.await.map_err(|_| unavailable())?
+    }
+
+    async fn attach(
+        self: &Arc<Self>,
+        principal: &str,
+        request: &CallStartedRequest,
+        token: &Arc<Token>,
+    ) -> Result<CallStartedAnswer, Refusal> {
+        let until = token.admission.pin.admission_valid_until_ms;
+        let deadline = token.deadline.min(
+            tokio::time::Instant::now() + Duration::from_millis(until.saturating_sub(self.now())),
+        );
+        let _turn = tokio::time::timeout_at(deadline, token.turn.lock())
+            .await
+            .map_err(|_| permanent("vendor_call_mismatch"))?;
+        if let Some(answer) = self.replay(principal, request)? {
+            return Ok(answer);
+        }
+        if token.state.lock().unwrap().spent {
+            return Err(permanent("token_call_mismatch"));
+        }
+        if self.now() >= until || tokio::time::Instant::now() >= deadline {
+            return Err(permanent("vendor_call_mismatch"));
+        }
+        let check = async {
+            let url = colliculus_engines::openai::realtime::attach_url(
+                &token.base,
+                &request.vendor_session_id,
+            )
+            .map_err(|error| refusal(outcome::failure(&error)))?;
+            let credential = self
+                .credential(
+                    &token.reference.provider,
+                    &token.admission.account.credential_id,
+                    &url,
+                    Some(until),
+                )
+                .await?;
+            if self.now() >= until || tokio::time::Instant::now() >= deadline {
+                return Err(permanent("vendor_call_mismatch"));
+            }
+            token
+                .engine
+                .attach(AttachRequest {
+                    base_url: token.base.clone(),
+                    credential,
+                    call_id: request.vendor_session_id.clone(),
+                    expected_session_id: token.session.clone(),
+                })
+                .await
+                .map_err(|error| refusal(outcome::failure(&error)))
+        };
+        // The admission bounds credentials, handshake, update write and binding acknowledgement.
+        // An unconfirmed socket is dropped, never hung up: its call may belong to someone else.
+        // The phone closes its WebRTC call if call_started is refused or unanswered for five seconds.
+        let checked = tokio::time::timeout_at(deadline, check).await;
+        if self.now() >= until || tokio::time::Instant::now() >= deadline {
+            return Err(permanent("vendor_call_mismatch"));
+        }
+        let session = checked.map_err(|_| permanent("vendor_call_mismatch"))??;
+        let now = self.now();
+        let answer =
+            CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
+        let usage = UsageRecord::new(
+            uuid::Uuid::new_v4().to_string(),
+            principal.into(),
+            token.reference.provider.clone(),
+            token.reference.request.model.clone(),
+            ChargeBasis::Vendor,
+            UsageStatus::Ended,
+        )
+        .with_call_id(request.call_id.clone())
+        .with_decision_id(token.reference.request.decision_id.clone())
+        .with_credential_ref(token.admission.account.credential_id.clone())
+        .with_times(now, now);
+        let written = self.store.attach_call(
+            usage,
+            token.admission.clone(),
+            token.base.clone(),
+            CallBinding {
+                request: request.clone(),
+                answer: answer.clone(),
+                vendor_session_id: token.session.clone(),
+            },
+        );
+        let permit = {
+            let mut state = token.state.lock().unwrap();
+            state.spent = true;
+            state.permit.take().unwrap()
+        };
+        match written {
+            Ok(record) => {
+                let permit = permit.into_call()?;
+                self.start_call(record, token.request.clone(), session, permit);
+                Ok(answer)
+            }
+            Err(error) => {
+                drop(session);
+                drop(permit);
+                drop(_turn);
+                let service = self.clone();
+                let cleanup = token.clone();
+                let vendor = request.vendor_session_id.clone();
+                self.spawn(async move {
+                    service
+                        .hangup_at(
+                            &cleanup.base,
+                            &cleanup.reference.provider,
+                            &cleanup.admission.account.credential_id,
+                            &vendor,
+                            cleanup.engine.clone(),
+                        )
+                        .await;
+                });
+                self.release(&token.admission).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn availability(reason: &str) -> Refusal {
+    let mut error = permanent("engine_unavailable");
+    if reason == "catalog_unavailable" {
+        error.detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000);
+    }
+    error.detail.members.insert("reason".into(), reason.into());
+    error
+}

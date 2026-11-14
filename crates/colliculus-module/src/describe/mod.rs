@@ -33,10 +33,13 @@ impl EngineCatalog {
                     Group::UsageFeed,
                     Group::BiasPacks,
                     Group::StreamTranscribe,
+                    Group::Realtime,
                 ],
                 engines,
             )
-            .with_jobs_survive_restart(true),
+            .with_jobs_survive_restart(true)
+            .with_token_max_ttl_ms(60000)
+            .with_call_silence_timeout_s(60),
         )
     }
 }
@@ -60,7 +63,12 @@ pub fn engines() -> Vec<Engine> {
 pub(crate) fn serves_kind(kind: &Kind) -> bool {
     matches!(
         kind,
-        Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video | Kind::StreamTranscribe
+        Kind::Transcribe
+            | Kind::Synthesize
+            | Kind::Image
+            | Kind::Video
+            | Kind::StreamTranscribe
+            | Kind::Realtime
     )
 }
 

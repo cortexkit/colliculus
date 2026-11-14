@@ -40,6 +40,7 @@ fn fixture(limit: usize) -> (Handler, Lane, Arc<Recording>) {
     let lane = Lane::new(NonZeroUsize::new(limit).unwrap(), Arc::new(SystemClock));
     let handler = Handler::with_realtime(
         Services {
+            calls: None,
             streams: None,
             objects: recording.clone(),
             jobs: recording.clone(),
@@ -236,9 +237,9 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
 }
 
 #[test]
-fn future_manifest_pins_six_operations_without_exposing_them_in_production() {
+fn served_manifest_pins_six_operations_and_realtime_limits() {
     use subc_protocol::manifest::{Concurrency, ProviderRole};
-    let future = super::super::manifest::realtime_manifest_for_tests();
+    let future = manifest().unwrap();
     let ProviderRole::ManagementSurface {
         operations,
         concurrency,
@@ -271,9 +272,9 @@ fn future_manifest_pins_six_operations_without_exposing_them_in_production() {
         vec![
             ("media.stream_transcribe", json!("mutate"), None, None),
             ("media.stream_audio", json!("mutate"), None, None),
-            ("realtime.token", json!("query"), None, None),
             ("realtime.call_started", json!("mutate"), None, None),
             ("realtime.call_ended", json!("mutate"), None, None),
+            ("realtime.token", json!("query"), None, None),
             ("realtime.watch", json!("query"), Some("watch"), None),
         ]
     );
@@ -300,14 +301,22 @@ fn future_manifest_pins_six_operations_without_exposing_them_in_production() {
         json!(current.role_declarations["routing/v1"]),
         expected_consumer_slot()
     );
-    assert!(current.operation_delivery.is_empty());
+    assert_eq!(current.operation_delivery.len(), 1);
     let facts = crate::describe::describe().unwrap();
     assert_eq!(
         json!(facts.groups),
-        json!(["jobs", "usage_feed", "bias_packs", "stream_transcribe"])
+        json!([
+            "jobs",
+            "usage_feed",
+            "bias_packs",
+            "stream_transcribe",
+            "realtime"
+        ])
     );
     assert!(facts
         .engines
         .iter()
-        .all(|engine| !matches!(engine.kind, cortexkit_role_media::describe::Kind::Realtime)));
+        .any(|engine| matches!(engine.kind, cortexkit_role_media::describe::Kind::Realtime)));
+    assert_eq!(facts.token_max_ttl_ms, Some(60000));
+    assert_eq!(facts.call_silence_timeout_s, Some(60));
 }

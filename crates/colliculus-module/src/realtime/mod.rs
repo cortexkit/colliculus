@@ -1,8 +1,12 @@
 //! Shared capacity and pre-admission checks for live media.
 
 mod audio;
+mod calls;
+mod checks;
 mod lane;
 mod streams;
+pub use calls::{CallWatch, Calls};
+pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};
 pub use streams::{StreamCall, StreamInputs, Streams};
 
@@ -58,6 +62,13 @@ pub async fn check_token(
 ) -> Result<(), Refusal> {
     checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
+    for (value, field) in [
+        (&request.call_id, "call_id"),
+        (&request.agent_id, "agent_id"),
+        (&request.decision_id, "decision_id"),
+    ] {
+        cortexkit_role_media::check_caller_id(value, field).map_err(|_| audio::invalid(field))?;
+    }
     checks.members(&request.agent_id).await?;
     if request.purpose == RealtimePurpose::VoiceFront {
         let mut refusal = permanent("front_unavailable");

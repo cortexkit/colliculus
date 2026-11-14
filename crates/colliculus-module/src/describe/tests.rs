@@ -44,7 +44,8 @@ fn default_catalog_keeps_production_groups_and_engines() {
             Group::Jobs,
             Group::UsageFeed,
             Group::BiasPacks,
-            Group::StreamTranscribe
+            Group::StreamTranscribe,
+            Group::Realtime
         ]
     );
     assert_eq!(
@@ -67,7 +68,8 @@ fn production_facts_pass_the_contract_checker() {
             Group::Jobs,
             Group::UsageFeed,
             Group::BiasPacks,
-            Group::StreamTranscribe
+            Group::StreamTranscribe,
+            Group::Realtime
         ]
     );
     assert_eq!(describe.jobs_survive_restart, Some(true));
