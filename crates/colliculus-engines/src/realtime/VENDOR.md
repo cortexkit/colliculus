@@ -86,9 +86,12 @@ body plus `expires_after: {anchor: "created_at", seconds: 60}`. The WebRTC
 route accepts realtime sessions only, not transcription sessions (recorded
 supplied ruling 3). The routed engine remains `openai/gpt-live-transcribe`,
 kind `realtime`; `gpt-realtime-2.1` is the session model, not another engine row.
-The same session over the computer WebSocket delivered 174 transcription
-deltas and 15 completed items over 75 s of speech: recorded supplied ruling 3,
-live test 2026-11-13, applied to computer dictation by owner ruling 8.
+In the live test (recorded supplied ruling 3, live test 2026-11-13), this
+session delivered 174 transcription deltas and 15 completed items over 75 s of
+speech. Audio went over WebRTC, and the events were read on the server-side
+`?call_id=` WebSocket. Owner ruling 8 applies the same session to computer
+dictation, whose audio goes over the WebSocket instead; that transport was not
+part of the live test.
 
 Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 <https://developers.openai.com/api/reference/resources/realtime/client-events#session.update>;
