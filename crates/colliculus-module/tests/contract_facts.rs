@@ -1,5 +1,11 @@
 use cortexkit_role_media::{
     describe::{Engine, Kind as MediaKind, LatencyClass},
+    errors::Refusal,
+    realtime::{check_watch_event, WatchEvent},
+    streams::{
+        StreamAudioAnswer, StreamAudioRequest, StreamEndRequest, STREAM_AUDIO_OP,
+        STREAM_AUDIO_WINDOW, STREAM_TRANSCRIBE_OP,
+    },
     usage::{check_usage_record, UsageRecord},
 };
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
@@ -11,6 +17,63 @@ use cortexkit_role_routing::{
     },
 };
 use serde_json::json;
+
+#[test]
+fn stream_audio_and_end_are_ordinary_scoped_json_requests() {
+    assert_eq!(STREAM_TRANSCRIBE_OP, "media.stream_transcribe");
+    assert_eq!(STREAM_AUDIO_OP, "media.stream_audio");
+    assert_eq!(STREAM_AUDIO_WINDOW, 8);
+    assert_eq!(cortexkit_role_media::CHUNK_MAX, 2_097_152);
+    assert_eq!(cortexkit_role_media::MESSAGE_MAX, 3_145_728);
+
+    let audio = json!({"stream_id":"invented-stream","seq":0,"data":"AAE="});
+    let request: StreamAudioRequest = serde_json::from_value(audio.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), audio);
+    let end = json!({"stream_id":"invented-stream","seq":1,"end":true});
+    let request: StreamEndRequest = serde_json::from_value(end.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), end);
+    assert_eq!(
+        serde_json::to_value(StreamAudioAnswer::new()).unwrap(),
+        json!({})
+    );
+    assert!(serde_json::from_value::<StreamAudioRequest>(end.clone()).is_err());
+    assert!(serde_json::from_value::<StreamEndRequest>(audio.clone()).is_err());
+    for mut invalid in [audio, end] {
+        invalid.as_object_mut().unwrap().remove("stream_id");
+        assert!(serde_json::from_value::<StreamAudioRequest>(invalid.clone()).is_err());
+        assert!(serde_json::from_value::<StreamEndRequest>(invalid).is_err());
+    }
+}
+
+#[test]
+fn front_unavailable_preserves_the_unserved_reason() {
+    let value = json!({
+        "code":"front_unavailable", "message":"Voice front is not served",
+        "detail":{"class":"permanent","reason":"front_not_served"}
+    });
+    let refusal: Refusal = serde_json::from_value(value.clone()).unwrap();
+    assert!(!refusal.detail.class.is_retryable());
+    assert_eq!(refusal.detail.members["reason"], "front_not_served");
+    assert_eq!(serde_json::to_value(refusal).unwrap(), value);
+}
+
+#[test]
+fn watch_preserves_tools_only_on_tool_call_events() {
+    for tool in ["ask", "hand_off", "invented-future-tool"] {
+        let value = json!({
+            "type":"tool_call", "call_id":"invented-call", "at_ms":1, "tool":tool
+        });
+        let event: WatchEvent = serde_json::from_value(value.clone()).unwrap();
+        check_watch_event(&event).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+
+        let mut invalid = value;
+        invalid["type"] = json!("started");
+        let error = check_watch_event(&serde_json::from_value(invalid).unwrap()).unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.field.as_deref(), Some("tool"));
+    }
+}
 
 #[test]
 fn usage_checker_accepts_empty_non_job_restart_and_call_records() {

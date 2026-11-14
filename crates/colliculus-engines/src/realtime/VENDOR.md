@@ -2,24 +2,26 @@
 
 Documentation read: 2026-11-13.
 
-This record distinguishes vendor-documented behavior from implementation choices.
-The sources are the vendor documentation linked with each fact; no real vendor
-session or phone call was used to fill gaps. **Not documented** means that the
-cited documentation does not establish the fact, not that the vendor cannot do
-it. Configuration examples are not proof of token provenance.
+This record distinguishes vendor-documented behavior, live-test facts and
+implementation choices. Documentation is linked with each fact. **Live-test
+facts** are attributed to recorded supplied ruling 3, live test 2026-11-13;
+they are not documentation guarantees. **Not documented** means the cited
+documentation does not establish the fact, not that the vendor cannot do it.
+Configuration examples alone are not proof of token provenance.
 
-**Binding decision:** no documented token-to-call binding fact was found. Token
-minting and phone-call handling implementations do not start. A session
-identifier is not, without a documented provenance guarantee, proof that a call
-used a particular minted secret. The individual facts below remain useful for stream implementations;
-missing facts and their consequences are collected at the end of this record.
+**Binding decision:** recorded supplied ruling 3 accepts session-id equality
+from the live test as the token-to-call proof, lifting the token/call stop.
+Hold the mint's `session.id` in memory with the unattached token, then compare
+it with `session.updated` on the call's server-side connection. A different id
+closes only colliculus's connection: refuse `vendor_call_mismatch`, with no
+hangup of a call that is not colliculus's. Nothing attaches on caller trust.
 
 ## OpenAI Realtime — `gpt-live-transcribe`
 
 ### 1. Binding a minted client secret to a phone call
 
-**Not documented.** The client-secret response has `expires_at`, `value` (the
-secret), and an effective `session` object. Its Realtime-session variant exposes
+**Documented shape; provenance not documented.** The client-secret response has
+`expires_at`, `value` (the secret), and an effective `session` object. Its Realtime-session variant exposes
 `session.id`, described as a unique session identifier. `session.created` also
 exposes a session ID. However, the documentation does not promise that the ID
 returned at mint equals the ID read over a later call's server-side connection,
@@ -30,23 +32,47 @@ The WebRTC offer response's `Location` header gives a `call_id`; a server can
 connect with `?call_id=...` to the same call's session. This locates the call but
 does not connect it to a particular mint. Neither a caller-supplied call ID nor
 matching model/configuration substitutes for that missing provenance. Do not
-store the secret or use it as the binding value. **Token minting and phone-call
-handling implementations do not start.**
+store the secret or use it as the binding value.
+
+**Live-test facts:** the mint's `session.id` equalled the id of the WebRTC call
+opened with that secret; a second call with the same secret was refused HTTP
+401 `ephemeral_token_already_used`. An attach emitted no `session.created`,
+but `session.updated` answered a no-op `session.update`. These observations,
+including the difference from the documented multiple-session statement, are
+from recorded supplied ruling 3, live test 2026-11-13.
+
+**Campaign choice:** after checking the token reference, connect the
+provider-key WebSocket with `?call_id=...` and send exactly
+`{"type":"session.update","session":{"type":"realtime"}}`. The session-update
+reference documents the update and acknowledgement, not these chosen no-op
+bytes. Compare the returned `session.updated.session.id` with the held mint id.
+Equality confirms binding; a different id closes only this connection and
+refuses `vendor_call_mismatch`, with no hangup. While the token is unattached,
+the held id is never persisted; after restart an unattached reference has no
+proof and cannot attach.
 
 Sources: <https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#session.created>;
+<https://developers.openai.com/api/reference/resources/realtime/client-events#session.update>;
+<https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated>;
 <https://developers.openai.com/api/docs/guides/realtime-server-controls>.
 
 ### 2. Transcription configuration and setup acknowledgement
 
-For a computer stream, the transcription guide specifies a WebSocket connection
-with `intent=transcription`, followed by `session.update` with
-`session.type: "transcription"`, `audio.input.transcription.model:
-"gpt-live-transcribe"` and `audio.input.turn_detection: null` (or omitted).
-The example uses `audio.input.format: {type: "audio/pcm", rate: 24000}`.
-This model supports neither `server_vad` nor `semantic_vad`. Audio is sent as
-base64 PCM in `input_audio_buffer.append`; the client sends
-`input_audio_buffer.commit` at the end of each audio turn. Incremental text is
+Both phone dictation and computer streams use a **realtime session that only
+transcribes**, selected by recorded supplied ruling 3 item 3 and owner ruling
+8. The session body is exactly:
+
+```json
+{"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}
+```
+
+The computer opens `realtime?model=gpt-realtime-2.1` and sends this body as
+`session` in a `session.update` event. It appends base64 24 kHz PCM with
+`input_audio_buffer.append`. Server VAD commits the buffer at pauses; no
+mid-stream client commit is sent. At end send one commit only if audio was
+appended since the last `input_audio_buffer.committed`, never an empty commit
+(item 9). Incremental text is
 `conversation.item.input_audio_transcription.delta`; final text is
 `conversation.item.input_audio_transcription.completed`. Completion order across
 turns is not guaranteed: match `item_id`, not arrival order.
@@ -55,18 +81,20 @@ turns is not guaranteed: match `item_id`, not arrival order.
 `session.updated` acknowledges the effective configuration unless the update
 errors. The initial event alone does not acknowledge the later update.
 
-For a phone, the client-secret endpoint accepts a transcription session with
-the same `session.type` and `audio.input` configuration. The transcription guide
-directs browser audio to WebRTC. It does not prescribe a different
-`gpt-live-transcribe` phone turn-detection setting or a phone-side automatic
-commit mechanism. In particular, do not enable server VAD for the phone while
-leaving the computer on the documented no-VAD configuration. The token/call
-binding stop in item 1 still applies.
+For a phone, `POST /v1/realtime/client_secrets` carries that same `session`
+body plus `expires_after: {anchor: "created_at", seconds: 60}`. The WebRTC
+route accepts realtime sessions only, not transcription sessions (recorded
+supplied ruling 3). The routed engine remains `openai/gpt-live-transcribe`,
+kind `realtime`; `gpt-realtime-2.1` is the session model, not another engine row.
+The same session over the computer WebSocket delivered 174 transcription
+deltas and 15 completed items over 75 s of speech: recorded supplied ruling 3,
+live test 2026-11-13, applied to computer dictation by owner ruling 8.
 
 Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 <https://developers.openai.com/api/reference/resources/realtime/client-events#session.update>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#session.created>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated>;
+<https://developers.openai.com/api/docs/guides/realtime-websocket>;
 <https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create>.
 
 ### 3. Server-side audio-activity frames for a phone call
@@ -75,14 +103,14 @@ The documented `conversation.item.input_audio_transcription.delta` and
 `conversation.item.input_audio_transcription.completed` frames identify
 transcribed audio and are audio-activity evidence when received.
 `input_audio_buffer.speech_started` and
-`input_audio_buffer.speech_stopped` are specifically server-VAD events, so they
-cannot be assumed for `gpt-live-transcribe`, which does not support server VAD.
-A speech-start/stop pair for this model is **not documented**. Nor do these
-sources promise an interval between deltas or explicitly establish their
-delivery during a phone's uncommitted continuous speech. Session/configuration
-frames are not evidence of audio activity. A phone silence implementation must
-not substitute server-VAD fixtures from another model for missing activity
-evidence.
+`input_audio_buffer.speech_stopped` are specifically server-VAD events,
+produced by the realtime session's `server_vad` setting in item 2. Both pairs
+and transcription deltas/completions count as activity. The campaign restarts
+its 60-second silence clock on them and pauses the clock between a speech
+start and stop, without a separate speech-duration cap. The documentation
+does not promise an interval between deltas. Session/configuration frames
+are not evidence of audio activity. The live session's incremental delivery
+is recorded supplied ruling 3, live test 2026-11-13, not a cadence guarantee.
 
 Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#input_audio_buffer.speech_started>;
@@ -125,8 +153,28 @@ reason to discard the reported seconds.
 `content_index`, but no documented usage field. A failure closes transcription
 without supplying a measurement; absence of usage is not zero usage.
 
+**Live-test fact:** this transcription-only realtime session billed only
+`gpt-live-transcribe` seconds, with no `gpt-realtime-2.1` billing, as checked
+against OpenAI's usage and costs APIs (recorded supplied ruling 3, live test
+2026-11-13). Sum completed `usage.seconds` as billed `input_audio` / `second`
+from `vendor_reply` against the routed transcription engine, on both streams
+and calls. Attached time is never a substitute for vendor usage.
+
+`response.done` optionally carries `response.usage` with token fields
+`total_tokens`, `input_tokens`, `output_tokens`,
+`input_token_details: {audio_tokens?, text_tokens?, image_tokens?,
+cached_tokens?, cached_tokens_details?: {audio_tokens?, text_tokens?, image_tokens?}}`
+and `output_token_details: {audio_tokens?, text_tokens?}`. These integer
+fields are optional. Cached tokens are a subset of input tokens, not an
+additional input total. With `create_response: false` no response usage is
+expected. If it arrives, record vendor-named roles/units as unpriced
+`Observed` measurements from `VendorReply`, never `Billed` and never priced
+at the transcription model's duration rate. The same applies to any other
+unpriced usage; a missing measurement remains absent, not zero.
+
 Sources: <https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.completed>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.failed>;
+<https://developers.openai.com/api/reference/resources/realtime/server-events#response.done>;
 <https://platform.openai.com/docs/models/gpt-live-transcribe>.
 
 ### 6. Engine-row facts
@@ -174,7 +222,7 @@ HTTPS to WSS for a WebSocket. Query parameters are separate from the path.
 
 | Purpose | Method / scheme | Vendor path and query | Suffix below `/v1` |
 | --- | --- | --- | --- |
-| Computer transcription | WebSocket / WSS | `/v1/realtime?intent=transcription` (no `model` query) | `realtime?intent=transcription` |
+| Computer transcription | WebSocket / WSS | `/v1/realtime?model=gpt-realtime-2.1` | `realtime?model=gpt-realtime-2.1` |
 | Client-secret mint | POST / HTTPS | `/v1/realtime/client_secrets` | `realtime/client_secrets` |
 | WebRTC SDP offer | POST / HTTPS | `/v1/realtime/calls` | `realtime/calls` |
 | WebRTC server-side connection | WebSocket / WSS | `/v1/realtime?call_id={call_id}` | `realtime?call_id={call_id}` |
@@ -184,11 +232,12 @@ HTTPS to WSS for a WebSocket. Query parameters are separate from the path.
 The WebRTC offer with an ephemeral credential uses raw SDP,
 `Content-Type: application/sdp`, and `Authorization: Bearer ...`; its answer
 exposes the call locator in `Location`. The general client-secret endpoint can
-mint a transcription configuration and accepts
+mint item 2's realtime session configuration and accepts
 `expires_after: {anchor: "created_at", seconds: 60}`. Its documented range is
 10–7,200 seconds and default is 600 seconds. Expiry prevents new sessions, not
-continuation of an existing session; the secret can create multiple sessions
-before expiry. The distinct `transcription_sessions` mint documents one-minute
+continuation of an existing session; the docs say the secret can create multiple
+sessions before expiry, whereas the live test's second call was refused as
+item 1 records. The distinct `transcription_sessions` mint documents one-minute
 ephemeral credentials, but must not silently replace the specified
 `client_secrets` API or be treated as evidence of token-to-call binding.
 
@@ -200,6 +249,7 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 <https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create>;
 <https://developers.openai.com/api/reference/resources/realtime/subresources/transcription_sessions/methods/create>;
 <https://developers.openai.com/api/reference/resources/realtime/subresources/calls>;
+<https://developers.openai.com/api/docs/guides/realtime-websocket>;
 <https://developers.openai.com/api/docs/guides/realtime-server-controls>;
 <https://developers.openai.com/api/reference/resources/realtime/subresources/calls/methods/hangup>;
 <https://developers.openai.com/api/docs/models/gpt-live-transcribe>.
@@ -209,11 +259,11 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 The Realtime conversations guide states a **60-minute maximum Realtime session
 duration**. This is a generic Realtime statement, not a separate
 `gpt-live-transcribe` model-specific duration guarantee. A distinct maximum or
-idle timeout for this model's transcription session is **not documented** in
+idle timeout for item 2's transcription-only realtime session is **not documented** in
 the transcription guide, model page or dedicated session reference. Do not
 confuse the client-secret mint's expiry with the lifetime of a started session,
-or a configurable server-VAD idle timeout with a supported timeout for this
-no-VAD model.
+or a configurable server-VAD idle timeout with the campaign's own 60-second
+silence rule. Both phone and computer use item 2's server-VAD realtime session.
 
 Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
 <https://developers.openai.com/api/docs/guides/realtime-transcription>;
@@ -223,7 +273,11 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
 
 ### 9. Owed transcription items and stream end
 
-- **End message:** with pending audio, send
+- **Server VAD:** item 2's session commits at pauses with
+  `input_audio_buffer.committed`; this can open an owed item while the stream
+  remains open. Do not send mid-stream client commits.
+- **End message:** only if audio was appended since the last
+  `input_audio_buffer.committed`, send
   `{type: "input_audio_buffer.commit"}`. Appends alone receive no confirmation.
   A commit creates a user message item, clears the audio buffer, and triggers
   transcription without creating a model response.
@@ -239,6 +293,18 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
   `conversation.item.input_audio_transcription.failed` for that item/content
   carries an error and no documented usage. Deltas and generic conversation or
   response completion frames are not transcription completion.
+- **Server error:** `{"type":"error","event_id":string,"error":{...}}`
+  has required `error.type` and `error.message`; `error.code`, `error.param`
+  and `error.event_id` are optional strings or null. The nested event id names
+  the client event that caused the error, if any. Do not assume a code exists
+  or persist the vendor's message. In the campaign an error ends its current
+  wait immediately; it is not a reason to wait for an acknowledgement that
+  will never arrive. An error after an end commit but before its `committed`
+  opens no new owed item; only previously owed items remain. A setup error
+  refuses `vendor_refused`; an error on an open stream after setup or after
+  the end commit's `committed` fails `vendor_refused`, preserving prior finals.
+  Attach errors leave binding unconfirmed (`vendor_call_mismatch`). Carry
+  `error.code`, when present, as `provider_code`, never the message.
 - **No pending audio:** the commit reference explicitly says an empty input
   buffer produces an error. An exact error code/payload is **not documented**
   there. Send no empty commit and wait for no newly created item; existing owed
@@ -249,9 +315,9 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
   100 ms minimum or an `input_audio_buffer_commit_empty` error code. Do not build
   fixtures from an assumed error string. The documented empty-buffer error is
   not a documented answer for every nonempty but short buffer.
-- **Phone call:** for the same transcription configuration, committed audio
+- **Phone call:** for the same realtime session configuration, committed audio
   items use the same item-correlated completed/failed events. Server-VAD speech
-  events are not an alternative opening rule for this model. No additional
+  events show activity, not an alternative item-opening rule. No additional
   phone-specific transcription/usage closing frame is documented in these
   event definitions.
 
@@ -260,9 +326,15 @@ Sources: <https://developers.openai.com/api/reference/resources/realtime/client-
 <https://developers.openai.com/api/reference/resources/realtime/server-events#input_audio_buffer.committed>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.completed>;
 <https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.failed>;
+<https://developers.openai.com/api/reference/resources/realtime/server-events#error>;
 <https://developers.openai.com/api/docs/guides/realtime-transcription>.
 
 ## Gemini Live Transcription — `gemini-3.5-transcribe-live`
+
+**Outside this campaign.** Recorded supplied ruling 3 item 5 removes Gemini
+Live computer dictation: the documented API key travels in a URL and usage
+aggregation is not specified. The historical facts below authorize no row,
+declaration, fixture, kit expectation, sample or smoke run in this campaign.
 
 ### 1. Token-to-phone-call binding
 
@@ -507,9 +579,9 @@ behavior from a similar model or to probe a real vendor session:
 
 | Vendor / item | Not documented in the cited sources | Consequence |
 | --- | --- | --- |
-| OpenAI 1 | Mint-to-call identity/provenance guarantee | **Token minting and phone-call handling implementations do not start.** Matching session IDs or configuration is not an authorized substitute. |
-| OpenAI 2–3 | A distinct phone automatic-commit mechanism; speech-start/stop frames for this no-VAD model; a guarantee of deltas during uncommitted continuous phone speech or their cadence | Do not invent phone VAD fixtures; the silence implementation must establish documented ongoing-audio evidence before proceeding. |
-| OpenAI 4 | Hangup success status/body and the already-ended reply | No documented replay-safe cleanup response can be pinned. Call work already stops at item 1. |
+| OpenAI 1 | Mint-to-call identity/provenance guarantee | Recorded supplied ruling 3, live test 2026-11-13 accepts the observed session-id equality as proof and lifts the token/call stop; item 1 pins the no-op update. Different id: close own connection, no hangup. |
+| OpenAI 2–3 | Guaranteed delta cadence | Ruling 3 and owner ruling 8 select the server-VAD realtime session for both transports. Use documented speech-start/stop and transcription events as activity; the live test demonstrates incremental delivery, not a cadence bound. |
+| OpenAI 4 | Hangup success status/body and the already-ended reply | No reply shape/status is invented. The owner requires a bounded best-effort hangup; any answer, failure or timeout changes neither terminal records nor release, and release never waits for it. |
 | OpenAI 6 | Exhaustive language-code list, total session audio-byte allowance, numeric prompt/keyword bias limit | Do not invent row limits; bias remains unsupported without a documented numeric limit. |
 | OpenAI 8 | Distinct model-specific maximum and idle timeout beyond the generic Realtime maximum | Record the generic 60-minute statement as such; secret expiry is not a call-duration bound. |
 | OpenAI 9 | Exact empty-commit error payload/code; numeric nonempty minimum; below-minimum reply | Avoid empty commits; no special short-buffer refusal fixture is justified. Absence of a documented refusal does not itself stop the stream: its end remains time-bounded. |
