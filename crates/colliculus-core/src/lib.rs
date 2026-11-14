@@ -5,6 +5,7 @@ pub mod clock;
 pub mod context;
 pub mod jobs;
 pub mod objects;
+pub mod realtime;
 pub mod routing;
 pub mod store;
 pub mod usage;

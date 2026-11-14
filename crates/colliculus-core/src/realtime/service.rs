@@ -1,0 +1,530 @@
+use super::{CallBinding, Record, TokenReferenceKey, Work};
+use crate::{store::Store, usage::insert_record_in_transaction};
+use cortexkit_role_media::{
+    errors::{Failure, Refusal, RefusalClass, RefusalDetail},
+    realtime::{CallEndedAnswer, CallStatus},
+    usage::{check_usage_record, ChargeBasis, Measurement, UsageRecord, UsageStatus},
+};
+use cortexkit_role_routing::account::AccountForAnswer;
+use rusqlite::{params, OptionalExtension, Transaction};
+use std::sync::{Arc, Mutex};
+
+/// This store owns no background work and has no API for an unattached token.
+/// Callers migrate both realtime and usage before creating live work.
+pub struct RealtimeStore {
+    store: Arc<Mutex<Store>>,
+}
+
+impl RealtimeStore {
+    pub fn new(store: Arc<Mutex<Store>>) -> Self {
+        Self { store }
+    }
+
+    fn transaction<T>(
+        &self,
+        action: impl FnOnce(&Transaction<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let result = action(&tx)?;
+        tx.commit().map_err(|_| storage())?;
+        Ok(result)
+    }
+
+    /// Initialize once with cryptographically random bytes supplied by the token
+    /// codec. Subsequent calls return the original key, including after restart.
+    pub fn token_reference_key(&self, candidate: &[u8; 32]) -> Result<TokenReferenceKey, Refusal> {
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO realtime_key(id,bytes) VALUES (1,?1)",
+                [candidate.as_slice()],
+            )
+            .map_err(|_| storage())?;
+            let bytes: Vec<u8> = tx
+                .query_row("SELECT bytes FROM realtime_key WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|_| storage())?;
+            Ok(TokenReferenceKey(bytes.try_into().map_err(|_| storage())?))
+        })
+    }
+
+    /// Persist setup before opening the vendor connection. Only a started
+    /// stream can later publish usage. A refused setup must be discarded.
+    pub fn begin_stream(
+        &self,
+        usage: UsageRecord,
+        admission: AccountForAnswer,
+        base_url: String,
+    ) -> Result<Record, Refusal> {
+        if usage.stream_id.is_none() || usage.call_id.is_some() {
+            return Err(invalid());
+        }
+        let record = new_record(usage, admission, base_url, Work::Stream { started: false })?;
+        self.transaction(|tx| {
+            if lookup(tx, "stream", &record.usage.principal, work_id(&record))?.is_some() {
+                return Err(refuse("stream_id_reuse"));
+            }
+            insert(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// The caller must confirm the vendor binding before entering this method;
+    /// no durable call or token reference exists before that confirmation.
+    pub fn attach_call(
+        &self,
+        usage: UsageRecord,
+        admission: AccountForAnswer,
+        base_url: String,
+        binding: CallBinding,
+    ) -> Result<Record, Refusal> {
+        if usage.call_id.as_deref() != Some(&binding.request.call_id)
+            || usage.stream_id.is_some()
+            || binding.answer.call_id != binding.request.call_id
+            || binding.answer.vendor_session_id != binding.request.vendor_session_id
+            || binding.vendor_session_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        let record = new_record(
+            usage,
+            admission,
+            base_url,
+            Work::Call {
+                binding: Box::new(binding),
+                ended_answer: None,
+            },
+        )?;
+        self.transaction(|tx| {
+            if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
+                || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
+            {
+                return Err(refuse("call_id_reuse"));
+            }
+            insert(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    pub fn stream(&self, principal: &str, stream_id: &str) -> Result<Option<Record>, Refusal> {
+        self.transaction(|tx| lookup(tx, "stream", principal, stream_id))
+    }
+
+    pub fn call(&self, principal: &str, call_id: &str) -> Result<Option<Record>, Refusal> {
+        self.transaction(|tx| lookup(tx, "call", principal, call_id))
+    }
+
+    pub fn call_ended_answer(
+        &self,
+        principal: &str,
+        call_id: &str,
+    ) -> Result<Option<CallEndedAnswer>, Refusal> {
+        self.transaction(|tx| ended_answer(tx, principal, call_id))
+    }
+
+    pub fn mark_stream_started(&self, record_id: &str) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("stream_closed"));
+            }
+            match &mut record.work {
+                Work::Stream { started } => *started = true,
+                _ => return Err(invalid()),
+            }
+            save(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// A refused open consumes neither the stream id nor a usage record.
+    /// Started streams must use finish_stream instead, retaining their id.
+    pub fn discard_stream_setup(&self, principal: &str, stream_id: &str) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            if let Some(record) = lookup(tx, "stream", principal, stream_id)? {
+                if record.terminal || !matches!(record.work, Work::Stream { started: false }) {
+                    return Err(invalid());
+                }
+                tx.execute(
+                    "DELETE FROM realtime_records WHERE record_id=?1",
+                    [&record.usage.record_id],
+                )
+                .map_err(|_| storage())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Add one vendor usage report, not audio frames or wall-clock estimates.
+    /// The caller delivers each report once; equal measurement dimensions sum
+    /// exactly as decimals without changing their role, unit, measure or source.
+    pub fn record_usage(
+        &self,
+        record_id: &str,
+        measurements: &[Measurement],
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal || matches!(record.work, Work::Stream { started: false }) {
+                return Err(refuse("work_not_running"));
+            }
+            for measurement in measurements {
+                // Validate every delta before combining it with persisted totals.
+                let check = record
+                    .usage
+                    .clone()
+                    .with_measurements(vec![measurement.clone()]);
+                check_usage_record(&check).map_err(|_| invalid())?;
+                if let Some(total) = record.usage.measurements.iter_mut().find(|total| {
+                    total.role == measurement.role
+                        && total.unit == measurement.unit
+                        && total.measure == measurement.measure
+                        && total.source == measurement.source
+                }) {
+                    total.quantity = add_decimal(&total.quantity, &measurement.quantity)?;
+                } else {
+                    record.usage.measurements.push(measurement.clone());
+                }
+            }
+            check_usage_record(&record.usage).map_err(|_| invalid())?;
+            save(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// Persist a successful renewal with its ordinal so restart cleanup retains
+    /// the original admission id and routing's latest account lease and generation.
+    pub fn update_admission(
+        &self,
+        record_id: &str,
+        admission: AccountForAnswer,
+        renewal_sequence: u64,
+    ) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal
+                || record.admission.admission.id != admission.admission.id
+                || record.admission.account != admission.account
+                || renewal_sequence <= record.renewal_sequence
+            {
+                return Err(invalid());
+            }
+            record.admission = admission;
+            record.renewal_sequence = renewal_sequence;
+            save(tx, &record)
+        })
+    }
+
+    pub fn finish_stream(
+        &self,
+        principal: &str,
+        stream_id: &str,
+        status: UsageStatus,
+        failure: Option<Failure>,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        if !matches!(
+            status,
+            UsageStatus::Done | UsageStatus::Failed | UsageStatus::Cancelled
+        ) || (status == UsageStatus::Failed) != failure.is_some()
+        {
+            return Err(invalid());
+        }
+        self.transaction(|tx| {
+            let mut record = lookup(tx, "stream", principal, stream_id)?
+                .ok_or_else(|| refuse("stream_closed"))?;
+            if !record.terminal {
+                record.usage.status = status;
+                record.usage.failure = failure;
+                finish(tx, &mut record, now_ms)?;
+            }
+            Ok(record)
+        })
+    }
+
+    /// Commit the answer, ended record, usage and cleanup mark together. An
+    /// unknown call creates only a tombstone, never a usage entry or cleanup.
+    pub fn end_call(
+        &self,
+        principal: &str,
+        call_id: &str,
+        now_ms: u64,
+    ) -> Result<CallEndedAnswer, Refusal> {
+        self.transaction(|tx| {
+            if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
+                if !record.terminal {
+                    finish(tx, &mut record, now_ms)?;
+                }
+            }
+            let answer = ended_answer(tx, principal, call_id)?
+                .unwrap_or_else(|| CallEndedAnswer::new(call_id.to_owned(), CallStatus::Ended));
+            remember_end(tx, principal, &answer, now_ms)?;
+            Ok(answer)
+        })
+    }
+
+    /// Run after usage startup and before routing startup. The returned records
+    /// require releases before ready; calls also require hangups after routing's
+    /// startup observations have settled.
+    /// Keep their marks until both actions finish, even when hangup fails.
+    pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
+        self.transaction(|tx| {
+            let records = {
+                let mut statement = tx
+                    .prepare("SELECT body FROM realtime_records ORDER BY record_id")
+                    .map_err(|_| storage())?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                    .map_err(|_| storage())?;
+                rows.map(|row| decode(&row.map_err(|_| storage())?))
+                    .collect::<Result<Vec<Record>, Refusal>>()?
+            };
+            let mut pending = Vec::new();
+            for mut record in records {
+                if !record.terminal {
+                    if matches!(record.work, Work::Stream { .. }) {
+                        record.usage.status = UsageStatus::Failed;
+                        record.usage.failure = Some(Failure::new(
+                            "module_restarted".into(),
+                            RefusalClass::Transient,
+                            "module restarted during stream".into(),
+                        ));
+                    }
+                    finish(tx, &mut record, now_ms)?;
+                } else if has_usage(&record) {
+                    let exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
+                            [&record.usage.record_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| storage())?;
+                    if !exists {
+                        record.usage = insert_record_in_transaction(tx, &record.usage)?;
+                        record.cleanup_pending = true;
+                        save(tx, &record)?;
+                    }
+                }
+                if record.cleanup_pending {
+                    pending.push(record);
+                }
+            }
+            Ok(pending)
+        })
+    }
+
+    /// Call only after the admission release and, for calls, the bounded hangup
+    /// attempt have ended. Never clear this mark merely to replay an answer.
+    pub fn clear_cleanup(&self, record_id: &str) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if !record.terminal {
+                return Err(invalid());
+            }
+            record.cleanup_pending = false;
+            save(tx, &record)
+        })
+    }
+}
+
+fn new_record(
+    mut usage: UsageRecord,
+    admission: AccountForAnswer,
+    base_url: String,
+    work: Work,
+) -> Result<Record, Refusal> {
+    if usage.job_id.is_some()
+        || usage.charge_basis != ChargeBasis::Vendor
+        || !usage.measurements.is_empty()
+        || usage.credential_ref.as_deref() != Some(&admission.account.credential_id)
+    {
+        return Err(invalid());
+    }
+    usage.status = UsageStatus::Cancelled;
+    usage.failure = None;
+    usage.finished_at_ms = usage.started_at_ms;
+    check_usage_record(&usage).map_err(|_| invalid())?;
+    Ok(Record {
+        usage,
+        admission,
+        base_url,
+        renewal_sequence: 0,
+        work,
+        terminal: false,
+        cleanup_pending: false,
+    })
+}
+
+fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+    record.usage.finished_at_ms = now_ms;
+    if let Work::Call { ended_answer, .. } = &mut record.work {
+        record.usage.status = UsageStatus::Ended;
+        record.usage.failure = None;
+        let answer = CallEndedAnswer::new(
+            record.usage.call_id.clone().ok_or_else(storage)?,
+            CallStatus::Ended,
+        );
+        remember_end(tx, &record.usage.principal, &answer, now_ms)?;
+        *ended_answer = Some(answer);
+    }
+    record.terminal = true;
+    record.cleanup_pending = true;
+    // Save first so a failing feed insertion proves the entire transition rolls back.
+    save(tx, record)?;
+    if has_usage(record) {
+        record.usage = insert_record_in_transaction(tx, &record.usage)?;
+        save(tx, record)?;
+    }
+    Ok(())
+}
+
+fn has_usage(record: &Record) -> bool {
+    !matches!(record.work, Work::Stream { started: false })
+}
+
+fn kind(record: &Record) -> &'static str {
+    match record.work {
+        Work::Stream { .. } => "stream",
+        Work::Call { .. } => "call",
+    }
+}
+
+fn work_id(record: &Record) -> &str {
+    record
+        .usage
+        .stream_id
+        .as_deref()
+        .or(record.usage.call_id.as_deref())
+        .unwrap_or_default()
+}
+
+fn insert(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
+    tx.execute(
+        "INSERT INTO realtime_records(kind,principal,work_id,record_id,body) VALUES (?1,?2,?3,?4,?5)",
+        params![kind(record), record.usage.principal, work_id(record), record.usage.record_id,
+            serde_json::to_vec(record).map_err(|_| storage())?],
+    ).map_err(|_| storage())?;
+    Ok(())
+}
+
+fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
+    tx.execute(
+        "UPDATE realtime_records SET body=?1 WHERE record_id=?2",
+        params![
+            serde_json::to_vec(record).map_err(|_| storage())?,
+            record.usage.record_id
+        ],
+    )
+    .map_err(|_| storage())?;
+    Ok(())
+}
+
+fn lookup(
+    tx: &Transaction<'_>,
+    kind: &str,
+    principal: &str,
+    id: &str,
+) -> Result<Option<Record>, Refusal> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT body FROM realtime_records WHERE kind=?1 AND principal=?2 AND work_id=?3",
+            params![kind, principal, id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| storage())?;
+    bytes.map(|bytes| decode(&bytes)).transpose()
+}
+
+fn by_id(tx: &Transaction<'_>, record_id: &str) -> Result<Record, Refusal> {
+    let bytes: Vec<u8> = tx
+        .query_row(
+            "SELECT body FROM realtime_records WHERE record_id=?1",
+            [record_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| storage())?;
+    decode(&bytes)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Refusal> {
+    serde_json::from_slice(bytes).map_err(|_| storage())
+}
+
+fn ended_answer(
+    tx: &Transaction<'_>,
+    principal: &str,
+    call_id: &str,
+) -> Result<Option<CallEndedAnswer>, Refusal> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT answer FROM realtime_ended_calls WHERE principal=?1 AND call_id=?2",
+            params![principal, call_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| storage())?;
+    bytes.map(|bytes| decode(&bytes)).transpose()
+}
+
+fn remember_end(
+    tx: &Transaction<'_>,
+    principal: &str,
+    answer: &CallEndedAnswer,
+    now_ms: u64,
+) -> Result<(), Refusal> {
+    tx.execute(
+        "INSERT OR IGNORE INTO realtime_ended_calls(principal,call_id,answer,ended_at_ms) VALUES (?1,?2,?3,?4)",
+        params![principal, answer.call_id, serde_json::to_vec(answer).map_err(|_| storage())?, now_ms],
+    ).map_err(|_| storage())?;
+    Ok(())
+}
+
+fn add_decimal(left: &str, right: &str) -> Result<String, Refusal> {
+    fn parts(value: &str) -> (i128, u32) {
+        let scale = value
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len() as u32);
+        // Both operands have passed the contract's decimal validator.
+        (
+            value.replace('.', "").parse().expect("validated decimal"),
+            scale,
+        )
+    }
+    let (left, ls) = parts(left);
+    let (right, rs) = parts(right);
+    let mut scale = ls.max(rs);
+    let mut sum = left * 10_i128.pow(scale - ls) + right * 10_i128.pow(scale - rs);
+    while sum > i64::MAX as i128 && scale > 0 && sum % 10 == 0 {
+        sum /= 10;
+        scale -= 1;
+    }
+    let coefficient = i64::try_from(sum).map_err(|_| invalid())?;
+    if scale == 0 {
+        return Ok(coefficient.to_string());
+    }
+    let digits = format!("{:0width$}", coefficient, width = scale as usize + 1);
+    let at = digits.len() - scale as usize;
+    Ok(format!("{}.{}", &digits[..at], &digits[at..]))
+}
+
+fn invalid() -> Refusal {
+    refuse("invalid_usage_record")
+}
+
+fn refuse(code: &str) -> Refusal {
+    Refusal::new(
+        code.into(),
+        code.into(),
+        RefusalDetail::new(RefusalClass::Permanent),
+    )
+}
+
+fn storage() -> Refusal {
+    Refusal::new(
+        "storage_unavailable".into(),
+        "realtime store unavailable".into(),
+        RefusalDetail::new(RefusalClass::Transient),
+    )
+}

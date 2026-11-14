@@ -238,6 +238,13 @@ impl UsageService for Usage {
     }
 
     async fn finalize(&self, record: UsageRecord) -> Result<(), Refusal> {
+        if record.job_id.is_none() {
+            let _lease = self.lease()?;
+            let mut store = self.store.lock().map_err(|_| storage())?;
+            let tx = store.transaction().map_err(|_| storage())?;
+            insert_record_in_transaction(&tx, &record)?;
+            return tx.commit().map_err(|_| storage());
+        }
         let outcome = if record.status == UsageStatus::Failed {
             Some(Err(record
                 .failure
@@ -349,6 +356,42 @@ fn insert(tx: &Transaction<'_>, record: &UsageRecord) -> Result<(), Refusal> {
     )
     .map_err(|_| storage())?;
     Ok(())
+}
+
+/// Stream and call owners share their terminal transaction with the usage feed.
+/// Record ids are stable across recovery; a replay must not allocate a sequence.
+pub(crate) fn insert_record_in_transaction(
+    tx: &Transaction<'_>,
+    record: &UsageRecord,
+) -> Result<UsageRecord, Refusal> {
+    check_usage_record(record).map_err(check_error)?;
+    if record.job_id.is_some() {
+        return Err(field("invalid_usage_record", "job_id"));
+    }
+    if (record.call_id.is_some()) != (record.status == UsageStatus::Ended) {
+        return Err(field("invalid_usage_record", "status"));
+    }
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT bytes FROM usage_entries WHERE record_id=?1",
+            [&record.record_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| storage())?;
+    if let Some(bytes) = bytes {
+        let fixed: UsageRecord = serde_json::from_slice(&bytes).map_err(|_| storage())?;
+        if fixed.principal != record.principal
+            || fixed.stream_id != record.stream_id
+            || fixed.call_id != record.call_id
+            || fixed.job_id.is_some()
+        {
+            return Err(field("invalid_usage_record", "record_id"));
+        }
+        return Ok(fixed);
+    }
+    insert(tx, record)?;
+    Ok(record.clone())
 }
 
 fn entry(seq: u64, bytes: Vec<u8>) -> UsageEntry {
