@@ -243,7 +243,8 @@ async fn pending_setup_holds_and_acknowledges_only_the_bounded_audio_window() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(f.audio(8).await.unwrap_err().code, "stream_seq_mismatch");
+    // The window follows arrival: 0-7 arrived, so 8-15 are inside it and 16 is not.
+    assert_eq!(f.audio(16).await.unwrap_err().code, "stream_seq_mismatch");
     assert!(f.adapter.writes.lock().unwrap().is_empty());
     assert_eq!(
         (&mut call.answer).await.unwrap().unwrap_err().code,
@@ -550,7 +551,7 @@ async fn audio_window_holds_reordered_frames_and_waits_for_contiguous_writes() {
             .insert(
                 Input::Audio(cortexkit_role_media::streams::StreamAudioRequest::new(
                     "invented-stream".into(),
-                    8,
+                    16,
                     "AA==".into()
                 )),
                 false

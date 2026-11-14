@@ -124,9 +124,7 @@ async fn live_stream() {
                         CallOptions::default(),
                     )
                     .await
-                    .unwrap_or_else(|_| {
-                        panic!("stream audio refused; inspect redacted diagnostics")
-                    });
+                    .unwrap_or_else(|error| panic!("stream audio refused: {error}"));
                 let _: StreamAudioAnswer = cortexkit_role_media::wire::read_reply(&reply)
                     .expect("audio acknowledgement shape");
                 seq += 1;

@@ -457,8 +457,10 @@ impl Streams {
                         })
                 };
                 let failure = result.as_ref().err().cloned();
-                let _ = frame.reply.send(result);
-                run.live.audio.lock().unwrap().answered();
+                if let Some(reply) = frame.reply {
+                    let _ = reply.send(result);
+                    run.live.audio.lock().unwrap().answered();
+                }
                 if let Some(error) = failure {
                     return Some(outcome::refusal(error));
                 }
