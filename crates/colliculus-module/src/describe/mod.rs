@@ -28,7 +28,12 @@ impl EngineCatalog {
     pub fn from_engines(engines: Vec<Engine>) -> Self {
         Self::new(
             Describe::new(
-                vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks],
+                vec![
+                    Group::Jobs,
+                    Group::UsageFeed,
+                    Group::BiasPacks,
+                    Group::StreamTranscribe,
+                ],
                 engines,
             )
             .with_jobs_survive_restart(true),
@@ -55,7 +60,7 @@ pub fn engines() -> Vec<Engine> {
 pub(crate) fn serves_kind(kind: &Kind) -> bool {
     matches!(
         kind,
-        Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video
+        Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video | Kind::StreamTranscribe
     )
 }
 

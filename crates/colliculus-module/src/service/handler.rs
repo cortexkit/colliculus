@@ -36,6 +36,7 @@ const ROUTING_RETRY_MIN_MS: u64 = 250;
 const ROUTING_RETRY_MAX_MS: u64 = 5_000;
 
 pub struct Services {
+    pub streams: Option<Arc<crate::realtime::Streams>>,
     pub objects: Arc<dyn ObjectService>,
     pub jobs: Arc<dyn JobService>,
     pub usage: Arc<dyn UsageService>,
@@ -264,6 +265,9 @@ impl Handler {
         self.0.ready.store(false, Ordering::Release);
         let services = &self.0.services;
         self.0.evaluator.shutdown().await;
+        if let Some(streams) = &services.streams {
+            streams.shutdown().await;
+        }
         let jobs = services.jobs.shutdown().await;
         let usage = services.usage.shutdown().await;
         let routing = services.routing.shutdown().await;
@@ -312,6 +316,9 @@ impl Handler {
         // for attempts whose start was persisted before shutdown.
         services.jobs.startup().await?;
         services.usage.startup().await?;
+        if let Some(streams) = &services.streams {
+            streams.recover().await?;
+        }
         // Routing startup reports finished jobs to release their router admissions.
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
@@ -383,15 +390,27 @@ impl Handler {
         let result = match op {
             "media.stream_transcribe" => {
                 let request: cortexkit_role_media::streams::StreamRequest = decode(params)?;
-                check_id(&request.stream_id, "stream_id")?;
-                // Runtime model validation must precede this reservation when streams are served.
-                let _permit = self.0.realtime_lane.acquire()?;
+                let mut call = self.open_stream(principal, scope, request)?;
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(_) = call.events.recv() => {},
+                        answer = &mut call.answer => break encode(answer.map_err(|_| internal_error("stream stopped"))??),
+                    }
+                }
+            }
+            "media.stream_audio" => {
+                services
+                    .streams
+                    .as_ref()
+                    .ok_or_else(crate::realtime::unsupported)?
+                    .audio(principal, params)
+                    .await?;
+                Ok(json!({}))
+            }
+            "realtime.call_started" | "realtime.call_ended" | "realtime.watch" => {
                 Err(crate::realtime::unsupported())
             }
-            "media.stream_audio"
-            | "realtime.call_started"
-            | "realtime.call_ended"
-            | "realtime.watch" => Err(crate::realtime::unsupported()),
             "realtime.token" => {
                 let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
                 crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
@@ -492,6 +511,22 @@ impl Handler {
         self.0.changed.notify_one();
         result
     }
+
+    pub fn open_stream(
+        &self,
+        principal: &str,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+        request: cortexkit_role_media::streams::StreamRequest,
+    ) -> Result<crate::realtime::StreamCall, Refusal> {
+        crate::realtime::check_local(principal, scope)?;
+        if let Some(streams) = &self.0.services.streams {
+            streams.open(principal, request, &self.0.realtime_lane)
+        } else {
+            check_id(&request.stream_id, "stream_id")?;
+            let _permit = self.0.realtime_lane.acquire()?;
+            Err(crate::realtime::unsupported())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -564,6 +599,21 @@ impl ModuleHandler for Handler {
                     .await
                 }
                 None => {
+                    let request: Request = serde_json::from_slice(&body).map_err(|_| invalid("request"))?;
+                    if request.method == "media.stream_transcribe" {
+                        crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
+                        let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), decode(request.params)?)?;
+                        return loop {
+                            tokio::select! {
+                                biased;
+                                Some(event) = call.events.recv() => {
+                                    ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("stream event encoding"))?).await.map_err(|_| internal_error("stream caller closed"))?;
+                                },
+                                answer = &mut call.answer => break encode(answer.map_err(|_| internal_error("stream stopped"))??),
+                                _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
+                            }
+                        };
+                    }
                     self.unary(&caller.principal, caller.scope.as_ref(), &body)
                         .await
                 }

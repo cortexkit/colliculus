@@ -72,6 +72,18 @@ pub(super) fn assemble_with_declared(
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
     let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
+    let streams = Arc::new(crate::realtime::Streams::new(
+        crate::realtime::StreamInputs {
+            store: store.clone(),
+            clock: clock.clone(),
+            routing: upstream.clone(),
+            vault: vault.clone(),
+            catalog: catalog.clone(),
+            declared: declared.clone(),
+            rows: rows.clone(),
+            config: config.clone(),
+        },
+    ));
     let routing = Arc::new(Routing::new(
         store.clone(),
         clock.clone(),
@@ -114,6 +126,7 @@ pub(super) fn assemble_with_declared(
     let work: Arc<dyn AdmissionWork> = jobs.clone();
     routing.bind_work(Arc::downgrade(&work))?;
     Ok(Services {
+        streams: Some(streams),
         objects,
         jobs,
         usage,

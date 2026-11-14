@@ -40,6 +40,7 @@ fn fixture(limit: usize) -> (Handler, Lane, Arc<Recording>) {
     let lane = Lane::new(NonZeroUsize::new(limit).unwrap(), Arc::new(SystemClock));
     let handler = Handler::with_realtime(
         Services {
+            streams: None,
             objects: recording.clone(),
             jobs: recording.clone(),
             usage: recording.clone(),
@@ -303,11 +304,10 @@ fn future_manifest_pins_six_operations_without_exposing_them_in_production() {
     let facts = crate::describe::describe().unwrap();
     assert_eq!(
         json!(facts.groups),
-        json!(["jobs", "usage_feed", "bias_packs"])
+        json!(["jobs", "usage_feed", "bias_packs", "stream_transcribe"])
     );
-    assert!(facts.engines.iter().all(|engine| !matches!(
-        engine.kind,
-        cortexkit_role_media::describe::Kind::StreamTranscribe
-            | cortexkit_role_media::describe::Kind::Realtime
-    )));
+    assert!(facts
+        .engines
+        .iter()
+        .all(|engine| !matches!(engine.kind, cortexkit_role_media::describe::Kind::Realtime)));
 }

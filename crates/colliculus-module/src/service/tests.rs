@@ -316,6 +316,7 @@ impl crate::peers::RoutingPeer for Recording {
 
 fn assembly(recording: &Arc<Recording>) -> Handler {
     Handler::new(Services {
+        streams: None,
         objects: recording.clone(),
         jobs: recording.clone(),
         usage: recording.clone(),
@@ -373,6 +374,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     assert_eq!(
         mutations,
         [
+            "media.stream_transcribe",
+            "media.stream_audio",
             "media.upload_begin",
             "media.upload_append",
             "media.upload_commit",
@@ -407,7 +410,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
 }
 
 #[test]
-fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() {
+fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
     let mut manifest = serde_json::to_value(manifest().unwrap()).unwrap();
     let object = manifest.as_object_mut().unwrap();
     // Provenance describes the build, not which engines are available at startup.
@@ -418,6 +421,8 @@ fn static_manifest_keeps_legacy_fields_with_only_unpriced_discovery_additions() 
         (
             "mutate",
             vec![
+                "media.stream_transcribe",
+                "media.stream_audio",
                 "media.upload_begin",
                 "media.upload_append",
                 "media.upload_commit",
@@ -474,6 +479,8 @@ fn expected_consumer_slot() -> Value {
         consumer("speech", "synthesize"),
         consumer("image", "image"),
         consumer("video", "video"),
+        consumer("dictation", "stream_transcribe"),
+        consumer("dictation_token", "realtime"),
     ]})
 }
 
@@ -486,7 +493,7 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(decoded.consumers.len(), 4);
+    assert_eq!(decoded.consumers.len(), 6);
     assert!(decoded
         .consumers
         .iter()

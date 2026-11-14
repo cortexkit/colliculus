@@ -40,7 +40,12 @@ fn default_catalog_keeps_production_groups_and_engines() {
     assert_eq!(catalog.facts, describe().unwrap());
     assert_eq!(
         catalog.facts.groups,
-        [Group::Jobs, Group::UsageFeed, Group::BiasPacks]
+        [
+            Group::Jobs,
+            Group::UsageFeed,
+            Group::BiasPacks,
+            Group::StreamTranscribe
+        ]
     );
     assert_eq!(
         transcription_engines(&catalog.facts)
@@ -58,7 +63,12 @@ fn production_facts_pass_the_contract_checker() {
     check_describe(&describe).unwrap();
     assert_eq!(
         describe.groups,
-        vec![Group::Jobs, Group::UsageFeed, Group::BiasPacks]
+        vec![
+            Group::Jobs,
+            Group::UsageFeed,
+            Group::BiasPacks,
+            Group::StreamTranscribe
+        ]
     );
     assert_eq!(describe.jobs_survive_restart, Some(true));
     let [first, second] = transcription_engines(&describe);

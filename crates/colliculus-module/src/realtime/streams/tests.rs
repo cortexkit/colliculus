@@ -1,0 +1,693 @@
+use super::*;
+use crate::vault::ScopedCredential;
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::{
+    catalog::{apply, CatalogAnswer, CatalogEntry},
+    clock::SystemClock,
+    routing::RoutingService,
+};
+use colliculus_engines::engine::{
+    stream::{StreamEngineReport, StreamUpdate},
+    AuthDescriptor, AuthScheme, EngineFailure, KeyDescriptor,
+};
+use cortexkit_role_media::{
+    streams::Segment,
+    usage::{Measure, Measurement, MeasurementRole as Role, Source, Unit},
+};
+use cortexkit_role_routing::observe::AccountObserveAnswer;
+use serde_json::json;
+use std::sync::atomic::AtomicUsize;
+
+#[derive(Default)]
+struct Peers {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+#[async_trait]
+impl RoutingService for Peers {
+    async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("admit".into(), serde_json::to_value(&request).unwrap()));
+        Ok(serde_json::from_value(json!({
+            "admission":{"id":request.admission_id,"state":"active"},
+            "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
+            "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":9999999999999_u64,"lease_valid_until_ms":9999999999999_u64,"mode":"admit"},
+            "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
+        })).unwrap())
+    }
+    async fn account_observe(
+        &self,
+        request: AccountObserveRequest,
+    ) -> Result<AccountObserveAnswer, Refusal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("observe".into(), serde_json::to_value(request).unwrap()));
+        Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
+    }
+}
+#[async_trait]
+impl RoutingPeer for Peers {
+    async fn role_describe(
+        &self,
+    ) -> Result<cortexkit_role_routing::describe::RoleDescribe, Refusal> {
+        Ok(cortexkit_role_routing::describe::RoleDescribe::new(
+            vec![],
+            false,
+        ))
+    }
+}
+#[async_trait]
+impl VaultService for Peers {
+    async fn get_scoped(&self, _: &str) -> Result<ScopedCredential, Refusal> {
+        Ok(ScopedCredential {
+            credential: cortexkit_claustrum_client::ResolvedCredential::new(
+                vec![],
+                "1".into(),
+                None,
+            ),
+            descriptor: KeyDescriptor {
+                hosts: Some(vec!["127.0.0.1".into()]),
+                auth: Some(AuthDescriptor {
+                    header: "Authorization".into(),
+                    scheme: AuthScheme::Bearer,
+                }),
+                invalid_key: None,
+            },
+        })
+    }
+}
+
+struct Adapter {
+    updates: Mutex<Option<mpsc::UnboundedReceiver<StreamUpdate>>>,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    block: Arc<Notify>,
+    blocked: Arc<AtomicBool>,
+    opens: AtomicUsize,
+    hang_setup: AtomicBool,
+}
+#[async_trait]
+impl StreamEngine for Adapter {
+    async fn open(&self, _: StreamEngineRequest) -> Result<Box<dyn StreamSession>, EngineFailure> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        if self.hang_setup.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        Ok(Box::new(Session {
+            updates: self.updates.lock().unwrap().take().unwrap(),
+            report: StreamEngineReport {
+                segments: vec![],
+                measurements: vec![],
+                failure: None,
+            },
+            writes: self.writes.clone(),
+            block: self.block.clone(),
+            blocked: self.blocked.clone(),
+        }))
+    }
+}
+struct Session {
+    updates: mpsc::UnboundedReceiver<StreamUpdate>,
+    report: StreamEngineReport,
+    writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    block: Arc<Notify>,
+    blocked: Arc<AtomicBool>,
+}
+#[async_trait]
+impl StreamSession for Session {
+    async fn append_audio(&mut self, data: &[u8]) -> Result<(), EngineFailure> {
+        if self.blocked.load(Ordering::SeqCst) {
+            self.block.notified().await;
+        }
+        self.writes.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+    async fn end_input(&mut self) -> Result<(), EngineFailure> {
+        Ok(())
+    }
+    async fn next_update(&mut self) -> Option<StreamUpdate> {
+        let update = self.updates.recv().await?;
+        match &update {
+            StreamUpdate::Event(StreamEvent::Final {
+                segment,
+                text,
+                words,
+            }) if !text.trim().is_empty() => {
+                self.report
+                    .segments
+                    .push(Segment::new(*segment, text.clone(), words.clone()))
+            }
+            StreamUpdate::Usage(measurements) => {
+                self.report.measurements.extend(measurements.clone())
+            }
+            StreamUpdate::Finished(report) => self.report.failure = report.failure.clone(),
+            _ => {}
+        }
+        Some(update)
+    }
+    fn report(&self) -> StreamEngineReport {
+        self.report.clone()
+    }
+}
+
+struct Fixture {
+    streams: Arc<Streams>,
+    lane: Lane,
+    peers: Arc<Peers>,
+    adapter: Arc<Adapter>,
+    updates: mpsc::UnboundedSender<StreamUpdate>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut store = Store::in_memory().unwrap();
+        crate::service::migrate(&mut store).unwrap();
+        let row = colliculus_engines::rows::compiled_rows()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.engine.kind == Kind::StreamTranscribe)
+            .unwrap();
+        apply(
+            &store,
+            &row.engine.provider,
+            &row.engine.model,
+            &CatalogAnswer {
+                resolved_at_ms: Some(0),
+                value: CatalogValue::Entry(CatalogEntry {
+                    wire_api: Some("http://127.0.0.1/v1".into()),
+                    price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
+                }),
+            },
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let peers = Arc::new(Peers::default());
+        let (updates, receive) = mpsc::unbounded_channel();
+        let adapter = Arc::new(Adapter {
+            updates: Mutex::new(Some(receive)),
+            writes: Arc::default(),
+            block: Arc::default(),
+            blocked: Arc::new(AtomicBool::new(false)),
+            opens: AtomicUsize::new(0),
+            hang_setup: AtomicBool::new(false),
+        });
+        let clock = Arc::new(SystemClock);
+        let streams = Arc::new(Streams::new(StreamInputs {
+            store: store.clone(),
+            clock: clock.clone(),
+            routing: peers.clone(),
+            vault: peers.clone(),
+            catalog: Arc::new(CatalogService::new(
+                store,
+                Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+            )),
+            declared: Arc::new(RwLock::new(vec![row.engine.clone()])),
+            rows: vec![row],
+            config: Config {
+                vendor_timeout_s: 1,
+                ..Config::default()
+            },
+        }));
+        *streams.adapter.lock().unwrap() = Some(adapter.clone());
+        Self {
+            streams,
+            lane: Lane::new(std::num::NonZeroUsize::new(1).unwrap(), clock),
+            peers,
+            adapter,
+            updates,
+        }
+    }
+    fn request(&self) -> StreamRequest {
+        StreamRequest::new(
+            "invented-stream".into(),
+            "gpt-live-transcribe".into(),
+            "audio/L16;rate=24000;channels=1".into(),
+        )
+        .with_decision_id("invented-decision".into())
+    }
+    async fn open(&self) -> StreamCall {
+        let call = self
+            .streams
+            .open("direct", self.request(), &self.lane)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if self
+                    .streams
+                    .live
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|live| live.ready.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        call
+    }
+    async fn audio(&self, seq: u64) -> Result<(), Refusal> {
+        self.streams
+            .audio(
+                "direct",
+                json!({"stream_id":"invented-stream","seq":seq,"data":"AA=="}),
+            )
+            .await
+    }
+    fn usage(&self) {
+        self.updates
+            .send(StreamUpdate::Usage(vec![Measurement::new(
+                Role::InputAudio,
+                Unit::Second,
+                "1.25".into(),
+                Measure::Billed,
+                Source::VendorReply,
+            )]))
+            .unwrap();
+    }
+    fn final_text(&self) {
+        self.updates
+            .send(StreamUpdate::Event(StreamEvent::final_segment(
+                Segment::new(0, "a final".into(), vec![]),
+            )))
+            .unwrap();
+    }
+    fn finish(&self) {
+        self.updates
+            .send(StreamUpdate::Finished(StreamEngineReport {
+                segments: vec![],
+                measurements: vec![],
+                failure: None,
+            }))
+            .unwrap();
+    }
+    fn releases(&self) -> usize {
+        self.peers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, value)| value["kind"] == "run_finished")
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
+    let fixture = Fixture::new();
+    let mut language = fixture.request();
+    language.language = Some("en".into());
+    assert_eq!(
+        fixture
+            .streams
+            .open("direct", language, &fixture.lane)
+            .err()
+            .unwrap()
+            .code,
+        "unsupported"
+    );
+    let mut bias = fixture.request();
+    bias.bias =
+        Some(serde_json::from_value(json!({"terms":[{"text":"invented","weight":1.0}]})).unwrap());
+    assert_eq!(
+        fixture
+            .streams
+            .open("direct", bias, &fixture.lane)
+            .err()
+            .unwrap()
+            .code,
+        "unsupported"
+    );
+    let _held = fixture.lane.acquire().unwrap();
+    assert_eq!(
+        fixture
+            .streams
+            .open("direct", fixture.request(), &fixture.lane)
+            .err()
+            .unwrap()
+            .code,
+        "realtime_lane_full"
+    );
+    assert!(fixture.peers.calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.adapter.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn audio_orders_window_replies_after_write_and_hides_foreign_streams() {
+    let fixture = Fixture::new();
+    let mut call = fixture.open().await;
+    fixture.adapter.blocked.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .streams
+            .audio(
+                "other",
+                json!({"stream_id":"invented-stream","seq":0,"data":"AA=="})
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "stream_closed"
+    );
+    assert_eq!(
+        fixture
+            .streams
+            .audio(
+                "direct",
+                json!({"stream_id":"unknown","seq":0,"data":"AA=="})
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "stream_closed"
+    );
+    let live = fixture
+        .streams
+        .live
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let mut replies = vec![];
+    for seq in (0..8).rev() {
+        replies.push(
+            live.audio
+                .lock()
+                .unwrap()
+                .insert(Input::Audio(
+                    cortexkit_role_media::streams::StreamAudioRequest::new(
+                        "invented-stream".into(),
+                        seq,
+                        STANDARD.encode([seq as u8]),
+                    ),
+                ))
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        live.audio
+            .lock()
+            .unwrap()
+            .insert(Input::Audio(
+                cortexkit_role_media::streams::StreamAudioRequest::new(
+                    "invented-stream".into(),
+                    8,
+                    "AA==".into()
+                )
+            ))
+            .unwrap_err()
+            .code,
+        "stream_seq_mismatch"
+    );
+    live.changed.notify_one();
+    tokio::task::yield_now().await;
+    assert!(fixture.adapter.writes.lock().unwrap().is_empty());
+    assert!(replies
+        .iter_mut()
+        .all(|reply| matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty))));
+    fixture.adapter.blocked.store(false, Ordering::SeqCst);
+    fixture.adapter.block.notify_one();
+    for reply in replies {
+        reply.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        *fixture.adapter.writes.lock().unwrap(),
+        (0..8).map(|seq| vec![seq]).collect::<Vec<_>>()
+    );
+    assert_eq!(fixture.streams.audio("direct", json!({"stream_id":"invented-stream","seq":8,"data":STANDARD.encode(vec![0;2_097_153])})).await.unwrap_err().code, "invalid_params");
+    assert_eq!(fixture.adapter.writes.lock().unwrap().len(), 8);
+    fixture.final_text();
+    fixture.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    assert_eq!(fixture.releases(), 1);
+    assert_eq!(fixture.lane.in_use(), 0);
+}
+
+#[tokio::test]
+async fn live_partials_and_finals_precede_end_and_usage_is_persisted_once() {
+    let fixture = Fixture::new();
+    let mut call = fixture.open().await;
+    fixture.audio(0).await.unwrap();
+    fixture
+        .updates
+        .send(StreamUpdate::Event(StreamEvent::partial(0, "a par".into())))
+        .unwrap();
+    assert!(matches!(
+        call.events.recv().await.unwrap(),
+        StreamEvent::Partial { .. }
+    ));
+    fixture.usage();
+    fixture.usage();
+    fixture.final_text();
+    assert!(matches!(
+        call.events.recv().await.unwrap(),
+        StreamEvent::Final { .. }
+    ));
+    assert!(matches!(
+        call.answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    fixture
+        .streams
+        .audio(
+            "direct",
+            json!({"stream_id":"invented-stream","seq":1,"end":true}),
+        )
+        .await
+        .unwrap();
+    fixture.finish();
+    let answer = (&mut call.answer).await.unwrap().unwrap();
+    cortexkit_role_media::streams::check_stream_answer(&answer).unwrap();
+    let record = fixture
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.usage.measurements.len(), 1);
+    assert_eq!(record.usage.measurements[0].quantity, "2.50");
+    assert_eq!(record.usage.measurements[0].measure, Measure::Billed);
+    assert_eq!(record.usage.model, "gpt-live-transcribe");
+    assert_eq!(record.usage.status, UsageStatus::Done);
+    assert_eq!(fixture.releases(), 1);
+}
+
+#[tokio::test]
+async fn empty_final_result_fails_without_inventing_measurements() {
+    let fixture = Fixture::new();
+    let mut call = fixture.open().await;
+    fixture
+        .streams
+        .audio(
+            "direct",
+            json!({"stream_id":"invented-stream","seq":0,"end":true}),
+        )
+        .await
+        .unwrap();
+    fixture.finish();
+    let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+        panic!("empty stream succeeded")
+    };
+    assert_eq!(answer.failure.code, "engine_empty_result");
+    let record = fixture
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap();
+    assert!(record.usage.measurements.is_empty());
+    assert_eq!(record.usage.status, UsageStatus::Failed);
+    assert_eq!(fixture.releases(), 1);
+}
+
+#[tokio::test]
+async fn vendor_failure_preserves_delivered_finals_and_provider_code() {
+    let fixture = Fixture::new();
+    let mut call = fixture.open().await;
+    fixture.usage();
+    fixture.final_text();
+    let _ = call.events.recv().await.unwrap();
+    fixture
+        .updates
+        .send(StreamUpdate::Finished(StreamEngineReport {
+            segments: vec![],
+            measurements: vec![],
+            failure: Some(EngineFailure::Classified {
+                outcome: colliculus_engines::engine::ClassifiedOutcome::Refused,
+                message: "provider refused".into(),
+                provider_code: Some("invented_provider_code".into()),
+                retry_after_ms: None,
+            }),
+        }))
+        .unwrap();
+    let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+        panic!("failure became success")
+    };
+    assert_eq!(answer.segments[0].text, "a final");
+    assert_eq!(answer.failure.code, "vendor_refused");
+    assert_eq!(
+        answer.failure.detail.unwrap()["provider_code"],
+        "invented_provider_code"
+    );
+    assert_eq!(fixture.releases(), 1);
+    assert_eq!(fixture.lane.in_use(), 0);
+}
+
+#[tokio::test]
+async fn bounded_setup_releases_and_remembers_no_refused_id() {
+    let fixture = Fixture::new();
+    fixture.adapter.hang_setup.store(true, Ordering::SeqCst);
+    let mut call = fixture
+        .streams
+        .open("direct", fixture.request(), &fixture.lane)
+        .unwrap();
+    assert_eq!(
+        (&mut call.answer).await.unwrap().unwrap_err().code,
+        "vendor_unavailable"
+    );
+    assert_eq!(fixture.releases(), 1);
+    assert_eq!(fixture.lane.in_use(), 0);
+    assert!(fixture
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn bounded_write_and_end_fail_with_prior_finals_and_one_release() {
+    for write in [false, true] {
+        let fixture = Fixture::new();
+        let mut call = fixture.open().await;
+        fixture.final_text();
+        let _ = call.events.recv().await.unwrap();
+        if write {
+            fixture.adapter.blocked.store(true, Ordering::SeqCst);
+            assert_eq!(
+                fixture.audio(0).await.unwrap_err().code,
+                "vendor_unavailable"
+            );
+        } else {
+            fixture
+                .streams
+                .audio(
+                    "direct",
+                    json!({"stream_id":"invented-stream","seq":0,"end":true}),
+                )
+                .await
+                .unwrap();
+        }
+        let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+            panic!("timeout succeeded")
+        };
+        assert_eq!(answer.failure.code, "vendor_unavailable");
+        assert_eq!(answer.segments[0].text, "a final");
+        assert_eq!(fixture.releases(), 1);
+        assert_eq!(fixture.lane.in_use(), 0);
+    }
+}
+
+#[tokio::test]
+async fn restart_records_only_persisted_usage_and_releases_once() {
+    for usage in [false, true] {
+        let fixture = Fixture::new();
+        let mut call = fixture.open().await;
+        if usage {
+            fixture.usage();
+        }
+        fixture.final_text();
+        let _ = call.events.recv().await.unwrap();
+        fixture.streams.shutdown().await;
+        assert_eq!(fixture.lane.in_use(), 0);
+        assert!(fixture
+            .peers
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, value)| value["kind"] != "run_finished"));
+        fixture.streams.recover().await.unwrap();
+        fixture.streams.recover().await.unwrap();
+        let record = fixture
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.usage.status, UsageStatus::Failed);
+        assert_eq!(record.usage.failure.unwrap().code, "module_restarted");
+        if usage {
+            assert_eq!(record.usage.measurements[0].quantity, "1.25");
+        } else {
+            assert!(record.usage.measurements.is_empty());
+        }
+        assert_eq!(fixture.releases(), 1);
+        assert!(fixture
+            .streams
+            .open("direct", fixture.request(), &fixture.lane)
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn oversized_terminal_answer_is_preserved_as_a_json_object() {
+    use colliculus_core::objects::ObjectService;
+    let fixture = Fixture::new();
+    let answer = StreamAnswer::Success(StreamSuccess::new(
+        vec![Segment::new(0, "word ".repeat(700_000), vec![])],
+        false,
+    ));
+    let expected = serde_json::to_vec(&answer).unwrap();
+    let StreamAnswer::Object(object) = fixture.streams.answer("direct", answer).await.unwrap()
+    else {
+        panic!("oversize answer stayed inline")
+    };
+    assert_eq!(object.output_object.mime, "application/json");
+    let (media, bytes) = fixture
+        .streams
+        .objects
+        .resolve_input("direct", &object.output_object, "output_object")
+        .await
+        .unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(media.bytes, expected.len() as u64);
+}
+
+#[tokio::test]
+async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed() {
+    let fixture = Fixture::new();
+    fixture.streams.inputs.declared.write().unwrap().clear();
+    apply(
+        &fixture.streams.inputs.store.lock().unwrap(),
+        "openai",
+        "gpt-live-transcribe",
+        &CatalogAnswer {
+            resolved_at_ms: Some(1),
+            value: CatalogValue::Entry(CatalogEntry {
+                wire_api: Some("http://127.0.0.1/v1".into()),
+                price_states: [("rate.input_audio.per_second".into(), "unpriced".into())].into(),
+            }),
+        },
+    )
+    .unwrap();
+    let error = fixture
+        .streams
+        .open("direct", fixture.request(), &fixture.lane)
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "engine_unavailable");
+    assert_eq!(error.detail.class, RefusalClass::Permanent);
+    assert_eq!(error.detail.members["reason"], "unpriced");
+    assert_eq!(fixture.lane.in_use(), 0);
+    assert!(fixture.peers.calls.lock().unwrap().is_empty());
+}

@@ -44,6 +44,7 @@ pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
         colliculus_core::jobs::migrations(),
         colliculus_core::routing::migrations(),
         colliculus_core::usage::migrations(),
+        colliculus_core::realtime::migrations(),
         colliculus_core::context::migrations(),
         colliculus_engines::engine::migrations(),
         colliculus_engines::openai::migrations(),
