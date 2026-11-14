@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub(crate) mod common;
 mod images;
+pub mod realtime;
 pub mod stream;
 
 /// Maps an OpenAI error reply to an outcome. Shared by every OpenAI endpoint

@@ -91,6 +91,18 @@ impl EngineRow {
             None
         }
     }
+
+    /// Phone calls mint and observe sessions rather than submitting finite jobs.
+    pub fn realtime_adapter(
+        &self,
+        timeout: Duration,
+    ) -> Option<Arc<dyn crate::engine::realtime::RealtimeEngine>> {
+        if self.family == Family::Openai && self.engine.kind == Kind::Realtime {
+            Some(Arc::new(OpenAi::new().with_timeout(timeout)))
+        } else {
+            None
+        }
+    }
 }
 
 pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
