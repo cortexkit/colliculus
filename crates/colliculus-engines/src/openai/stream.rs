@@ -74,7 +74,12 @@ impl StreamEngine for OpenAi {
                 .map_err(|_| failure(Outcome::MalformedReply, None))?;
             let header = common::auth_header(&request.credential)
                 .map_err(|_| failure(Outcome::Refused, None))?;
-            handshake.headers_mut().insert("Authorization", header);
+            // The vault's credential descriptor names the header, as for the HTTP endpoints.
+            let name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(
+                request.credential.auth.header.as_bytes(),
+            )
+            .map_err(|_| failure(Outcome::Refused, None))?;
+            handshake.headers_mut().insert(name, header);
             let (mut socket, _) = connect_async(handshake)
                 .await
                 .map_err(|_| failure(Outcome::Unavailable, None))?;

@@ -899,3 +899,43 @@ async fn blocked_audio_write_is_bounded_and_terminates_with_the_held_totals() {
     drop(session);
     peer.await.unwrap();
 }
+
+#[tokio::test]
+async fn handshake_uses_the_header_the_credential_descriptor_names() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        // The WebSocket callback requires an owned HTTP response as its error type.
+        #[allow(clippy::result_large_err)]
+        fn check(
+            request: &Request,
+            response: Response,
+        ) -> Result<Response, tokio_tungstenite::tungstenite::handshake::server::ErrorResponse>
+        {
+            assert!(request.headers().get("authorization").is_none());
+            assert!(request
+                .headers()
+                .get("x-fixture-key")
+                .is_some_and(|value| value.as_bytes() == b"invented-fixture"));
+            Ok(response)
+        }
+        let mut peer = accept_hdr_async(tcp, check).await.unwrap();
+        let setup = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(setup.as_str(), EXPECTED_SETUP);
+        ready(&mut peer).await;
+    });
+    let request = StreamEngineRequest {
+        base_url: format!("http://{address}/v1/"),
+        credential: EngineCredential::new(
+            b"invented-fixture".to_vec(),
+            crate::engine::AuthDescriptor {
+                header: "x-fixture-key".into(),
+                scheme: crate::engine::AuthScheme::Raw,
+            },
+            InvalidKeyRule::Legacy,
+        ),
+    };
+    open(request).await;
+    task.await.unwrap();
+}
