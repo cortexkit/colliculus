@@ -1,0 +1,23 @@
+{
+  "tag": "token_ok",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "agent_id": "example-agent",
+      "purpose": "dictation",
+      "model": "gpt-live-transcribe",
+      "decision_id": "example-routing-decision"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "token": "invented-not-a-valid-secret",
+      "token_ref": "example-token-reference",
+      "expires_at_ms": 1800000060000,
+      "provider": "openai",
+      "model": "gpt-live-transcribe"
+    }
+  }
+}

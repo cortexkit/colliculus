@@ -231,6 +231,8 @@ impl Fixture {
         let peer = RecordingRoutingPeer::new();
         let services = crate::service::assembly::assemble_with_declared(
             AssemblyInputs {
+                stream_engines: None,
+                realtime_engines: None,
                 store: self.store.clone(),
                 clock: Arc::new(SystemClock),
                 routing: Arc::new(RoutingPeerFake::new(peer).client()),

@@ -161,6 +161,8 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let handler = Handler::with_realtime(
         assemble_with_declared(
             AssemblyInputs {
+                stream_engines: None,
+                realtime_engines: None,
                 store,
                 clock,
                 routing,

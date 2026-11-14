@@ -371,32 +371,31 @@ async fn token_is_ephemeral_authenticated_and_each_repeat_holds_its_own_admissio
     );
     assert_eq!(f.adapter.attaches.load(Ordering::SeqCst), 0);
     f.set(61000);
-    until(|| f.releases() == 2).await;
+    until(|| f.calls.tokens.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        f.releases(),
+        0,
+        "unattached admissions lapse without terminal observations"
+    );
     assert_eq!(f.lane.in_use(), 0);
     f.calls.shutdown().await;
 }
 
 #[tokio::test]
-async fn secret_lifetime_never_outlives_the_admission() {
+async fn secret_lifetime_follows_admission_with_a_ten_second_floor() {
     let f = Fixture::new();
     // The clock reads 1000 ms; 25.5 s of admission left mints a 25 s secret.
     f.peers.valid.store(26_500, Ordering::SeqCst);
     let token = f.mint().await;
     assert_eq!(*f.adapter.lifetimes.lock().unwrap(), [25]);
     assert_eq!(token.expires_at_ms, 26_500);
-    // Under 10 s left is below OpenAI's shortest lifetime: no mint, one release.
+    // A shorter admission can still attach immediately, despite the vendor's floor.
     f.peers.valid.store(10_999, Ordering::SeqCst);
     let releases = f.releases();
-    assert_eq!(
-        f.calls
-            .token("reader", f.request(), &f.lane)
-            .await
-            .unwrap_err()
-            .code,
-        "admission_lapsed"
-    );
-    assert_eq!(f.adapter.lifetimes.lock().unwrap().len(), 1);
-    assert_eq!(f.releases(), releases + 1);
+    let token = f.calls.token("reader", f.request(), &f.lane).await.unwrap();
+    assert_eq!(*f.adapter.lifetimes.lock().unwrap(), [25, 10]);
+    assert_eq!(token.expires_at_ms, 10_999);
+    assert_eq!(f.releases(), releases);
     f.calls.shutdown().await;
 }
 
@@ -551,7 +550,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     replace_catalog(&f, &base, true);
     *f.calls.adapter.lock().unwrap() = None;
-    // Ten seconds is the shortest admission that can mint; the clock then jumps
+    // The vendor secret has a ten-second floor; the clock then jumps
     // to leave 300 ms, which bounds the attach below.
     f.peers.valid.store(11_300, Ordering::SeqCst);
     let (accepted, ack) = oneshot::channel();
@@ -627,10 +626,10 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         "vendor_call_mismatch"
     );
     // The test clock is frozen, so it is moved to the admission's end by hand. The
-    // token then expires and its admission is released; a later attach on it is
+    // token then expires and its admission lapses; a later attach on it is
     // refused before any connection.
     f.set(11_300);
-    until(|| f.releases() == 1).await;
+    until(|| f.calls.tokens.lock().unwrap().is_empty()).await;
     assert_eq!(
         f.calls
             .started("reader", f.start(&token, "invented-other"))
@@ -639,7 +638,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
             .code,
         "token_call_mismatch"
     );
-    until(|| f.releases() == 1).await;
+    assert_eq!(f.releases(), 0);
     assert_eq!(f.lane.in_use(), 0);
     assert!(f
         .calls
@@ -989,7 +988,12 @@ async fn expiry_during_vault_read_sends_no_mint_or_attach_request() {
         "vendor_call_mismatch"
     );
     assert_eq!(f.adapter.attaches.load(Ordering::SeqCst), 0);
-    until(|| f.releases() == 1).await;
+    until(|| f.calls.tokens.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        f.releases(),
+        0,
+        "an unconfirmed token admission lapses at routing"
+    );
     let reads = f.peers.reads.load(Ordering::SeqCst);
     assert_eq!(
         f.calls

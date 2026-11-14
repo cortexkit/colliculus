@@ -23,7 +23,6 @@ use super::{common, OpenAi};
 mod state;
 #[cfg(test)]
 mod tests;
-mod text;
 pub(super) mod usage;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;

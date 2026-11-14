@@ -31,9 +31,13 @@ pub(super) struct Audio {
 }
 
 impl Audio {
+    pub fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
     pub fn insert(
         &mut self,
         input: Input,
+        setup_pending: bool,
     ) -> Result<oneshot::Receiver<Result<(), Refusal>>, Refusal> {
         if self.closed {
             return Err(permanent("stream_closed"));
@@ -67,6 +71,13 @@ impl Audio {
         let (reply, receive) = oneshot::channel();
         self.frames.insert(seq, Frame { data, reply });
         self.in_flight += 1;
+        if setup_pending || seq != self.next {
+            // A held frame is already owned by the provider, even while setup or
+            // an earlier sequence is pending. The window still bounds its memory.
+            let (held, receive) = oneshot::channel();
+            let _ = held.send(Ok(()));
+            return Ok(receive);
+        }
         Ok(receive)
     }
 

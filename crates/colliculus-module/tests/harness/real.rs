@@ -6,6 +6,10 @@ use colliculus_module::{
 };
 
 pub(super) fn services(fixtures: &Fixtures) -> Services {
+    services_with_injection(fixtures, true)
+}
+
+pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Services {
     let config = fixtures.config.read().unwrap().clone();
     let clock: Arc<dyn Clock> = Arc::new(fixtures.clock.clone());
     let facts = fixtures.catalog.read().unwrap().facts.engines.clone();
@@ -26,6 +30,50 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
         bases.as_ref(),
     );
     assemble(AssemblyInputs {
+        stream_engines: inject.then(|| {
+            facts
+                .iter()
+                .filter(|engine| {
+                    engine.kind == cortexkit_role_media::describe::Kind::StreamTranscribe
+                })
+                .map(|engine| {
+                    (
+                        (
+                            engine.kind.clone(),
+                            engine.provider.clone(),
+                            engine.model.clone(),
+                        ),
+                        Arc::new(super::live::Adapter {
+                            model: engine.model.clone(),
+                            state: fixtures.live.clone(),
+                            fixtures: fixtures.clone(),
+                        })
+                            as Arc<dyn colliculus_engines::engine::stream::StreamEngine>,
+                    )
+                })
+                .collect()
+        }),
+        realtime_engines: inject.then(|| {
+            facts
+                .iter()
+                .filter(|engine| engine.kind == cortexkit_role_media::describe::Kind::Realtime)
+                .map(|engine| {
+                    (
+                        (
+                            engine.kind.clone(),
+                            engine.provider.clone(),
+                            engine.model.clone(),
+                        ),
+                        Arc::new(super::live::Adapter {
+                            model: engine.model.clone(),
+                            state: fixtures.live.clone(),
+                            fixtures: fixtures.clone(),
+                        })
+                            as Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>,
+                    )
+                })
+                .collect()
+        }),
         store: fixtures.store.clone(),
         clock: clock.clone(),
         routing: Arc::new(fixtures.routing.read().unwrap().client()),

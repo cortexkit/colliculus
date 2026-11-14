@@ -15,51 +15,16 @@ advertise streams or tokens before their implementations can serve them.
 ## 1. Expected kit failures
 
 Source: `cortexkit-role-media-conformance-0.2.5/src/checks/stream_realtime.rs:4-43`
-and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). The current build does
-not serve streams, tokens or calls. The expected-failure predicate matches
-exactly these 35 cases, not prefixes:
+and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams and dictation
+now run through the production assembly. Three cases await the voice-front
+implementation (step 5b); the current provider always refuses that purpose `front_not_served`,
+and dictation sessions declare no tools:
 
-- `stream_reply_envelope`
 - `realtime_watch`
-- `stream_input_limits`
-- `stream_audio_reorders_window`
-- `stream_audio_outside_window`
-- `stream_audio_principal_scope`
-- `stream_audio_crossing_frame`
-- `stream_id_reuse_refused`
-- `stream_first_frame_refused`
-- `stream_restart`
-- `stream_oversize_final_splits`
-- `stream_partials_replace_finals_append`
-- `stream_empty_result_needs_speech_check`
-- `stream_remote_requires_decision`
-- `stream_id_bounds`
-- `realtime_token_uses_requested_model`
-- `realtime_dictation_requires_realtime_engine`
-- `realtime_token_requires_decision`
-- `realtime_token_refuses_unadmitted_principal`
-- `realtime_token_bound_to_call`
-- `realtime_token_within_max_ttl`
-- `realtime_token_refuses_recorded_call`
 - `realtime_front_unavailable`
 - `realtime_front_check_order`
-- `realtime_front_dictation`
-- `call_started_replay_after_expiry`
-- `call_started_refuses_swapped_vendor_call`
-- `call_started_refuses_other_principal`
-- `calls_scoped_by_principal`
-- `call_ended_unrecorded`
-- `ended_call_never_reattaches`
-- `call_end_writes_one_record`
-- `call_id_bounds`
-- `stream_realtime_admission_lifecycle`
-- `stream_realtime_renewal_lapse`
 
-The same exported stream/realtime list includes `bias_trim_phrase_limit`,
-`context_pack_admission` and `context_pack_if_version`; these must pass, as must
-every other case. `NotApplicable` is never an expected failure. Compared with
-0.2.3, the eight added failures exercise ordinary stream audio requests,
-realtime-kind dictation matching and voice-front availability/check order.
+Every other case must pass. `NotApplicable` is never an expected failure.
 
 ## 2. Kit hooks and vendor seam
 
@@ -232,7 +197,9 @@ Unattached tokens write no usage.
 unattached token is permitted, including non-secret lifecycle bookkeeping.
 Its lane slot, expiry timer, minted session id, base, credential id and admission
 are in memory only. On expiry, once no in-time attach is waiting or running,
-the timer sends `run_finished` once from memory. After restart no unattached tokens or their
+the timer frees the slot and forgets the token, without `run_finished`:
+unattached admissions lapse at routing (`cortexkit-role-media-0.1.8/CONTRACT.md:463`).
+After restart no unattached tokens or their
 slots are restored; their unrenewed admissions lapse at routing on their own.
 Under recorded supplied ruling 3 item 2, binding compares the mint's held
 session id with `session.updated` from a no-op `session.update` on the

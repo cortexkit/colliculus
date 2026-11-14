@@ -1,0 +1,21 @@
+{
+  "tag": "token_call_id_reuse",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "agent_id": "example-agent",
+      "purpose": "dictation",
+      "model": "gpt-live-transcribe",
+      "decision_id": "example-routing-decision"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "call_id_reuse",
+    "message": "Illustrative refusal",
+    "detail": {
+      "class": "permanent"
+    }
+  }
+}

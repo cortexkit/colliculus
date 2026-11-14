@@ -1,0 +1,21 @@
+{
+  "tag": "token_unknown_agent",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "agent_id": "example-unknown-agent",
+      "purpose": "dictation",
+      "model": "gpt-live-transcribe",
+      "decision_id": "example-routing-decision"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "unknown_agent",
+    "message": "Illustrative refusal",
+    "detail": {
+      "class": "permanent"
+    }
+  }
+}

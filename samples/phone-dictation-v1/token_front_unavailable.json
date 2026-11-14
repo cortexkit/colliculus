@@ -1,0 +1,22 @@
+{
+  "tag": "token_front_unavailable",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "call_id": "example-phone-dictation",
+      "agent_id": "example-agent",
+      "purpose": "voice_front",
+      "model": "gpt-live-transcribe",
+      "decision_id": "example-routing-decision"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "front_unavailable",
+    "message": "Illustrative refusal",
+    "detail": {
+      "class": "permanent",
+      "reason": "front_not_served"
+    }
+  }
+}

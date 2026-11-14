@@ -42,6 +42,11 @@ pub struct AssemblyInputs {
     pub inventory: VaultInventory,
     pub context: Arc<dyn ContextService>,
     pub engines: BTreeMap<EngineKey, Arc<dyn EngineAdapter>>,
+    /// Vendor-only overrides for in-process conformance; startup always supplies None.
+    pub stream_engines:
+        Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::stream::StreamEngine>>>,
+    pub realtime_engines:
+        Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>>>,
     pub rows: Vec<EngineRow>,
     pub catalog: Arc<CatalogService>,
     pub facts: Vec<Engine>,
@@ -65,6 +70,8 @@ pub(super) fn assemble_with_declared(
         inventory,
         context,
         engines,
+        stream_engines,
+        realtime_engines,
         rows,
         catalog,
         facts: _,
@@ -72,8 +79,8 @@ pub(super) fn assemble_with_declared(
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
     let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
-    let calls = Arc::new(crate::realtime::Calls::new(
-        crate::realtime::StreamInputs {
+    let calls = Arc::new(
+        crate::realtime::Calls::new(crate::realtime::StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
             routing: upstream.clone(),
@@ -82,10 +89,11 @@ pub(super) fn assemble_with_declared(
             declared: declared.clone(),
             rows: rows.clone(),
             config: config.clone(),
-        },
-    )?);
-    let streams = Arc::new(crate::realtime::Streams::new(
-        crate::realtime::StreamInputs {
+        })?
+        .with_adapters(realtime_engines),
+    );
+    let streams = Arc::new(
+        crate::realtime::Streams::new(crate::realtime::StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
             routing: upstream.clone(),
@@ -94,8 +102,9 @@ pub(super) fn assemble_with_declared(
             declared: declared.clone(),
             rows: rows.clone(),
             config: config.clone(),
-        },
-    ));
+        })
+        .with_adapters(stream_engines),
+    );
     let routing = Arc::new(Routing::new(
         store.clone(),
         clock.clone(),

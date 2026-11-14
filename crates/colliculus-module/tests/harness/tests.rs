@@ -9,6 +9,7 @@ use cortexkit_role_media::{
 use cortexkit_role_media_conformance::subject::Agent;
 
 mod lifecycle;
+mod live;
 mod timers;
 
 #[tokio::test]
