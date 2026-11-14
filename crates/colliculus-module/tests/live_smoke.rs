@@ -9,9 +9,9 @@
 //! - `COLLICULUS_SMOKE_STORE`: that colliculus instance's existing media.sqlite.
 //! - `COLLICULUS_SMOKE_CONSUMER`: a routing consumer this test's identity may
 //!   select under, such as an operator consumer named in routing's settings
-//!   with no owner. The test calls `route.select_engine` itself just before
-//!   `media.submit`, as the same identity, because a decision is honoured only
-//!   for that caller and lives ten minutes. It asks for the audio format only
+//!   with no owner. The test calls `route.select` with `kind: "transcribe"`
+//!   just before `media.submit`, as the same identity: a decision is honoured
+//!   only for that caller and lives ten minutes. It asks for the audio format only
 //!   the chosen model declares (`audio/mp4` for gpt-transcribe, `audio/wav`,
 //!   which routing ranks cheapest on Gemini, for gemini-3.8-flash) and refuses
 //!   to submit if routing picks another engine. Run it as a Direct client: leave
@@ -44,8 +44,9 @@ use cortexkit_role_media::{
     },
     CHUNK_MAX,
 };
-use cortexkit_role_routing::select_engine::{
-    EngineRequirements, Kind as RoutingKind, Privacy, SelectEngineAnswer, SelectEngineRequest,
+use cortexkit_role_routing::{
+    select_engine::{EngineRequirements, Kind as RoutingKind, Privacy},
+    select_media::{MediaRequirements, SelectMediaAnswer, SelectMediaRequest},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -129,14 +130,13 @@ fn generate_speech(path: &std::path::Path, mime: &str) -> Vec<u8> {
 /// Asks routing for a decision as this test's own identity and returns it only
 /// when routing chose `model`.
 async fn select(consumer: &SubcConsumer, smoke_consumer: &str, model: &str, mime: &str) -> String {
-    let request = SelectEngineRequest::new(
+    let request = SelectMediaRequest::new(
         smoke_consumer,
         RoutingKind::Transcribe,
-        EngineRequirements::default().with_format(mime.into()),
+        MediaRequirements::new(EngineRequirements::default().with_format(mime.into())),
         Privacy::RemoteAllowed,
     );
-    let body =
-        serde_json::to_vec(&json!({"method": "route.select_engine", "params": request})).unwrap();
+    let body = serde_json::to_vec(&json!({"method": "route.select", "params": request})).unwrap();
     let reply = consumer
         .call(
             RouteTarget::ManagementSurface {
@@ -147,9 +147,9 @@ async fn select(consumer: &SubcConsumer, smoke_consumer: &str, model: &str, mime
             CallOptions::default(),
         )
         .await
-        .unwrap_or_else(|_| panic!("route.select_engine failed"));
-    let answer: SelectEngineAnswer = cortexkit_role_routing::wire::read_reply(&reply)
-        .expect("route.select_engine returned an invalid shape");
+        .unwrap_or_else(|_| panic!("route.select failed"));
+    let answer: SelectMediaAnswer = cortexkit_role_routing::wire::read_reply(&reply)
+        .expect("route.select returned an invalid shape");
     assert_eq!(
         answer.engine.model, model,
         "routing chose {} for {mime}; adjust the requested format",
