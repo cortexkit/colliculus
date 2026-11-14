@@ -39,8 +39,9 @@ use cortexkit_role_media::{
     usage::{check_usage_record, MeasurementRole, Unit, UsageRecord, UsageStatus},
     CHUNK_MAX,
 };
-use cortexkit_role_routing::select_engine::{
-    EngineRequirements, Kind as RoutingKind, Privacy, SelectEngineAnswer, SelectEngineRequest,
+use cortexkit_role_routing::{
+    select_engine::{EngineRequirements, Kind as RoutingKind, Privacy},
+    select_media::{MediaRequirements, SelectMediaAnswer, SelectMediaRequest},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -197,28 +198,27 @@ async fn live_generation() {
     let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
         .await
         .unwrap_or_else(|_| panic!("could not connect to the real daemon"));
-    let request = SelectEngineRequest::new(
+    let request = SelectMediaRequest::new(
         smoke_consumer,
         routing_kind,
-        EngineRequirements::default().with_format(format.clone()),
+        MediaRequirements::new(EngineRequirements::default().with_format(format.clone())),
         Privacy::RemoteAllowed,
     );
-    let selected: SelectEngineAnswer = {
+    let selected: SelectMediaAnswer = {
         let reply = consumer
             .call(
                 RouteTarget::ManagementSurface {
                     module_id: "striatum".into(),
                 },
                 BindIdentity::new("colliculus-smoke", "routing"),
-                serde_json::to_vec(&json!({"method": "route.select_engine", "params": request}))
-                    .unwrap(),
+                serde_json::to_vec(&json!({"method": "route.select", "params": request})).unwrap(),
                 CallOptions::default(),
             )
             .await
             // Routing's refusals carry no vendor text, so the code is safe to show.
-            .unwrap_or_else(|error| panic!("route.select_engine refused: {error}"));
+            .unwrap_or_else(|error| panic!("route.select refused: {error}"));
         cortexkit_role_routing::wire::read_reply(&reply)
-            .expect("route.select_engine returned an invalid shape")
+            .expect("route.select returned an invalid shape")
     };
     let model = selected.engine.model.clone();
     if let Some(wanted) = &wanted_model {
