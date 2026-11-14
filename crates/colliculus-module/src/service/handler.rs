@@ -15,6 +15,7 @@ use colliculus_core::{
     usage::UsageService,
 };
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
+use cortexkit_role_routing::describe::RoleDescribe;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_client_rs::{
@@ -26,6 +27,13 @@ use subc_protocol::Principal;
 use super::internal_error;
 use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
+
+/// Startup retries of routing's describe double from the first delay up to the
+/// second. A local peer that is still starting answers within seconds, so the
+/// retries start short instead of using the refusal's own `retry_after_ms`
+/// (5 s for an unreachable peer).
+const ROUTING_RETRY_MIN_MS: u64 = 250;
+const ROUTING_RETRY_MAX_MS: u64 = 5_000;
 
 pub struct Services {
     pub objects: Arc<dyn ObjectService>,
@@ -39,6 +47,7 @@ pub struct Services {
 struct State {
     services: Services,
     ready: AtomicBool,
+    awaiting_routing: AtomicBool,
     routing_groups: OnceLock<Vec<String>>,
     principals: Mutex<HashMap<RouteHandle, String>>,
     catalog: EngineCatalog,
@@ -59,6 +68,7 @@ impl Handler {
         Self(Arc::new(State {
             services,
             ready: AtomicBool::new(false),
+            awaiting_routing: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
             catalog,
@@ -259,7 +269,7 @@ impl Handler {
     /// Recovery hooks have distinct owners and run before any caller is admitted.
     pub async fn recover(&self) -> Result<(), Refusal> {
         let services = &self.0.services;
-        let describe = services.routing.role_describe().await?;
+        let describe = self.describe_routing().await?;
         self.0
             .routing_groups
             .set(describe.capabilities)
@@ -275,6 +285,28 @@ impl Handler {
         services.objects.startup().await?;
         self.0.ready.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Routing is often still starting when this module starts, for example
+    /// after a daemon restart brings every module up at once. Exiting then
+    /// would spend the daemon's restart budget on a wait, so a transient
+    /// refusal is retried until routing answers. Callers are still refused
+    /// meanwhile, and health names the wait. Any other refusal ends startup.
+    async fn describe_routing(&self) -> Result<RoleDescribe, Refusal> {
+        let mut delay_ms = ROUTING_RETRY_MIN_MS;
+        loop {
+            match self.0.services.routing.role_describe().await {
+                Err(refusal) if refusal.detail.class == RefusalClass::Transient => {
+                    self.0.awaiting_routing.store(true, Ordering::Release);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms * 2).min(ROUTING_RETRY_MAX_MS);
+                }
+                result => {
+                    self.0.awaiting_routing.store(false, Ordering::Release);
+                    return result;
+                }
+            }
+        }
     }
 
     pub(super) async fn dispatch(
@@ -483,6 +515,8 @@ impl ModuleHandler for Handler {
         let ready = self.0.ready.load(Ordering::Acquire);
         let mut detail = String::from(if ready {
             "startup recovery complete"
+        } else if self.0.awaiting_routing.load(Ordering::Acquire) {
+            "startup recovery pending; waiting for routing to answer"
         } else {
             "startup recovery pending"
         });

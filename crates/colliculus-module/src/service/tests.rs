@@ -136,6 +136,7 @@ struct Recording {
     block_job: tokio::sync::Mutex<()>,
     job_entered: tokio::sync::Notify,
     fail_at: Mutex<Option<String>>,
+    describe_unavailable: Mutex<u32>,
 }
 
 impl Recording {
@@ -291,7 +292,22 @@ impl RoutingService for Recording {
 #[async_trait]
 impl crate::peers::RoutingPeer for Recording {
     async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
-        self.call("routing.describe")?;
+        let mut unavailable = self.describe_unavailable.lock().unwrap();
+        if *unavailable > 0 {
+            *unavailable -= 1;
+            self.calls.lock().unwrap().push("routing.describe".into());
+            return Err(internal_error("routing still starting"));
+        }
+        drop(unavailable);
+        // A transient describe refusal is retried, so a scripted failure here
+        // must be permanent to stop recovery.
+        self.call("routing.describe").map_err(|refusal| {
+            Refusal::new(
+                refusal.code,
+                refusal.message,
+                RefusalDetail::new(RefusalClass::Permanent),
+            )
+        })?;
         Ok(RoleDescribe::new(vec![], false).with_capability("future-group"))
     }
 }
@@ -520,6 +536,45 @@ async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
 }
 
 mod wire;
+
+#[tokio::test(start_paused = true)]
+async fn recovery_waits_for_routing_that_is_still_starting() {
+    let recording = Arc::new(Recording::default());
+    *recording.describe_unavailable.lock().unwrap() = 3;
+    let handler = assembly(&recording);
+    let recovery = tokio::spawn({
+        let handler = handler.clone();
+        async move { handler.recover().await }
+    });
+    // Paused time advances only when every task is idle, so the recovery task
+    // has reached its first retry wait by the time this sleep returns.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let health = handler.health().await;
+    assert_eq!(health.status, HealthStatus::Degraded);
+    assert!(health.detail.unwrap().contains("waiting for routing"));
+    let started = tokio::time::Instant::now();
+    recovery.await.unwrap().unwrap();
+    // Three refusals wait 250, 500 and 1000 ms before the fourth describe.
+    assert_eq!(
+        started.elapsed() + std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(1750)
+    );
+    let calls = recording.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "routing.describe")
+            .count(),
+        4
+    );
+    assert_eq!(calls.last().map(String::as_str), Some("objects.startup"));
+    let health = handler.health().await;
+    assert_eq!(health.status, HealthStatus::Ok);
+    assert!(health
+        .detail
+        .unwrap()
+        .starts_with("startup recovery complete"));
+}
 
 #[tokio::test]
 async fn unqualified_operation_names_are_not_wire_aliases() {
