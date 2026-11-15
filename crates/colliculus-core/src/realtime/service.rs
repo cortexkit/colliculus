@@ -6,8 +6,8 @@ use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::{CallEndedAnswer, CallStatus},
     usage::{
-        check_call_usage_records, check_usage_record, ChargeBasis, Measure, Measurement,
-        MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
+        check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
+        Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
     },
 };
 use cortexkit_role_routing::account::AccountForAnswer;
@@ -472,6 +472,10 @@ fn new_record(
     {
         return Err(invalid());
     }
+    // Every realtime credential is a vault media API key (the same rule the job
+    // lane applies in `usage::service`). Astrocyte prices a vendor record only
+    // when it names how the vendor was paid; without this it stays unpriced.
+    usage.auth_method = Some(AuthMethod::ApiKey);
     usage.status = UsageStatus::Cancelled;
     usage.failure = None;
     usage.finished_at_ms = usage.started_at_ms;

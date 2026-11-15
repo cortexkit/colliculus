@@ -827,3 +827,20 @@ async fn usage_finalize_accepts_non_job_records_without_job_templates() {
             .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn realtime_records_name_their_api_key_payment_whatever_the_caller_set() {
+    // Astrocyte leaves a vendor record unpriced unless it says how the vendor was paid.
+    let f = Fixture::new();
+    let mut stream = template("auth-stream", false);
+    stream.auth_method = None;
+    let mut call = template("auth-call", true);
+    call.auth_method = None;
+    let stream = f.live.begin_stream(stream, admission(), base()).unwrap();
+    let call = f
+        .live
+        .attach_call(call, admission(), base(), binding("auth-call"))
+        .unwrap();
+    assert_eq!(stream.usage.auth_method, Some(AuthMethod::ApiKey));
+    assert_eq!(call.usage.auth_method, Some(AuthMethod::ApiKey));
+}
