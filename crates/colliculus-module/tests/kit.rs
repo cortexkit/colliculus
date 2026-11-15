@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use cortexkit_role_media_conformance::checks::{Outcome, CASES, STREAM_REALTIME_CASES};
 
-const EXPECTED_FAILURES: &[&str] = &["realtime_watch"];
+const EXPECTED_FAILURES: &[&str] = &[];
 
 fn expected_failure(name: &str) -> bool {
     EXPECTED_FAILURES.contains(&name)
@@ -118,8 +118,7 @@ fn expected_failures_match_the_contract_facts() {
         .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
         .collect();
     let expected: BTreeSet<_> = EXPECTED_FAILURES.iter().copied().collect();
-    assert_eq!(EXPECTED_FAILURES, ["realtime_watch"]);
-    assert_eq!(expected.len(), 1);
+    assert!(EXPECTED_FAILURES.is_empty());
     assert_eq!(recorded, expected);
     for name in EXPECTED_FAILURES {
         assert!(CASES.contains(name) || STREAM_REALTIME_CASES.contains(name));
@@ -152,15 +151,12 @@ fn every_kit_case_matches_implemented_support() {
             Outcome::NotApplicable(reason) => {
                 unexpected.push(format!("{name}: must run, not NotApplicable: {reason}"));
             }
-            Outcome::Failed(reason)
-                if expected_failure(name)
-                    && reason == "realtime_watch: watch did not push tool_call" => {}
             Outcome::Failed(reason) => unexpected.push(reason),
             outcome => unexpected.push(format!("{name}: unknown outcome: {outcome:?}")),
         }
     }
     println!(
-        "{} kit cases: {passed} passed, 1 expected failure, {} unexpected outcomes",
+        "{} kit cases: {passed} passed, {} unexpected outcomes",
         cases.len(),
         unexpected.len()
     );

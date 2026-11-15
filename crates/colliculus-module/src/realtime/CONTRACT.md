@@ -1,7 +1,7 @@
 # Realtime contract facts
 
-Registry sources inspected: `cortexkit-role-media-0.1.10`,
-`cortexkit-role-media-conformance-0.2.7`, `cortexkit-role-routing-0.7.28`
+Registry sources inspected: `cortexkit-role-media-0.1.11`,
+`cortexkit-role-media-conformance-0.2.8`, `cortexkit-role-routing-0.7.28`
 and `subc-client-rs-0.38.5`. Paths below are relative to those unpacked
 registry crate directories, not to a source checkout. Owner resolutions are
 explicitly distinguished from registry facts.
@@ -14,17 +14,13 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Source: `cortexkit-role-media-conformance-0.2.7/src/checks/stream_realtime.rs:4-49`
+Source: `cortexkit-role-media-conformance-0.2.8/src/checks/stream_realtime.rs`
 and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams, dictation
 and voice front run through the production assembly, with only vendor, core
-and runner boundaries scripted. One kit defect remains: kit 0.2.7 mints
-dictation for a tool_call case. This repository pins 0.2.7. Its
-`src/checks/stream_realtime.rs:946-947,1402-1428` mints a dictation token then
-expects a voice-front tool notification. Dictation sessions have no tools;
-production must not report a tool call that cannot occur. Only this exact
-failure is expected; every other case must pass:
-
-- `realtime_watch`
+and runner boundaries scripted. Kit 0.2.8 mints its `realtime_watch` case as a
+voice-front call and checks that a dictation call pushes no `tool_call`, so no
+case is expected to fail. The list below is empty on purpose; the kit test
+keeps it equal to the code's list:
 
 `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
