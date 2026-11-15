@@ -27,8 +27,9 @@ impl SubcContextInputs {
     /// `options` must come from `service::lifecycle::launch_call_options()`.
     /// The Magic Context route declares that it speaks `mc-context-read/v1`;
     /// launch identity and transport policy are preserved on all three routes.
-    pub fn new(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
-        let head_timeout = options.timeout;
+    /// `head_timeout` bounds only the calls to core (head lookup, lease end),
+    /// which sit on a live call's path; the other routes keep `options`.
+    pub fn new(consumer: Arc<SubcConsumer>, options: CallOptions, head_timeout: Duration) -> Self {
         let transport = |target, options| -> Arc<dyn PeerTransport> {
             Arc::new(SubcPeerTransport::new(
                 consumer.clone(),

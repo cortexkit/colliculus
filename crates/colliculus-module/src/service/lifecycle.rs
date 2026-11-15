@@ -123,10 +123,8 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         .iter()
         .map(|row| (row.key(), row.adapter(timeout)))
         .collect();
-    let mut context_options = options.clone();
-    context_options.timeout = timeout;
     let directory = Arc::new(crate::context::DirectoryInputs::new(Arc::new(
-        crate::context::SubcContextInputs::new(consumer.clone(), context_options),
+        crate::context::SubcContextInputs::new(consumer.clone(), options.clone(), timeout),
     )));
     let context = Arc::new(crate::context::with_directory(
         directory.clone(),

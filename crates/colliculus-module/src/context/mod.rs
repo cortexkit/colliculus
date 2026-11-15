@@ -24,7 +24,11 @@ pub fn service(
     config: &crate::config::Config,
 ) -> PackContextService {
     with_inputs(
-        Arc::new(SubcContextInputs::new(consumer, options)),
+        Arc::new(SubcContextInputs::new(
+            consumer,
+            options,
+            std::time::Duration::from_secs(config.vendor_timeout_s),
+        )),
         clock,
         config,
     )
