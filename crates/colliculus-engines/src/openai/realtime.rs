@@ -1,17 +1,30 @@
-//! Client-secret minting and server-side observation of phone dictation calls.
+//! Client-secret minting and server-side connections to phone calls.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
     realtime::RealtimePurpose,
 };
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    FutureExt, SinkExt, StreamExt,
+};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::{watch, Mutex},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message},
@@ -21,8 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::engine::{
     realtime::{
-        AttachRequest, CallReport, CallSession, CallUpdate, ClientSecret, HangupRequest,
-        MintRequest, Minted, RealtimeEngine,
+        AttachRequest, CallReport, CallSender, CallSession, CallUpdate, ClientEvent, ClientSecret,
+        HangupRequest, MintRequest, Minted, RealtimeEngine, SessionConfig,
     },
     ClassifiedOutcome as Outcome, EngineFailure,
 };
@@ -117,17 +130,13 @@ struct MintSession {
 #[async_trait]
 impl RealtimeEngine for OpenAi {
     async fn mint(&self, request: MintRequest) -> Result<Minted, EngineFailure> {
-        match request.purpose_session {
-            RealtimePurpose::Dictation => {}
-            RealtimePurpose::VoiceFront => return Err(unsupported("purpose")),
-            _ => return Err(unsupported("purpose")),
-        }
         if !(10..=60).contains(&request.expires_after_s) {
             return Err(unsupported("expires_after_s"));
         }
         let mint = async {
+            let session = session_body(request.session)?;
             let body = format!(
-                r#"{{"session":{DICTATION_SESSION},"expires_after":{{"anchor":"created_at","seconds":{}}}}}"#,
+                r#"{{"session":{session},"expires_after":{{"anchor":"created_at","seconds":{}}}}}"#,
                 request.expires_after_s
             );
             let mut response = self
@@ -210,13 +219,18 @@ impl RealtimeEngine for OpenAi {
                 .map_err(|_| failure(Outcome::Refused, None))?,
         );
         let (mut socket, _) = connect_async(handshake).await.map_err(|_| mismatch(None))?;
+        let binding = if request.purpose == RealtimePurpose::VoiceFront {
+            serde_json::json!({"event_id": next_event_id(), "type": "session.update", "session": {"type": "realtime"}}).to_string()
+        } else {
+            BINDING_UPDATE.into()
+        };
         socket
-            .send(Message::text(BINDING_UPDATE))
+            .send(Message::text(binding))
             .await
             .map_err(|_| mismatch(None))?;
         // The caller's routing deadline, not vendor_timeout_s, bounds this attach.
         // Dropping this future at that deadline drops its owned connection too.
-        let mut state = state::State::default();
+        let mut state = state::State::new(request.purpose);
         let mut updates = VecDeque::new();
         loop {
             let frame = match read_frame(&mut socket).await {
@@ -228,8 +242,16 @@ impl RealtimeEngine for OpenAi {
                     if frame.pointer("/session/id").and_then(Value::as_str)
                         == Some(request.expected_session_id.as_str())
                     {
+                        let (sink, stream) = socket.split();
+                        let (alive, closed) = watch::channel(());
                         return Ok(Box::new(Session {
-                            socket,
+                            socket: stream,
+                            sender: Arc::new(Sender {
+                                sink: Mutex::new(sink),
+                                timeout: self.timeout,
+                                closed,
+                            }),
+                            _alive: alive,
                             client: self.client.clone(),
                             timeout: self.timeout,
                             hangup_request: Some(HangupRequest {
@@ -264,6 +286,36 @@ impl RealtimeEngine for OpenAi {
 
     async fn hangup(&self, request: HangupRequest) -> Result<(), EngineFailure> {
         hangup(&self.client, self.timeout, request).await
+    }
+}
+
+fn session_body(config: SessionConfig) -> Result<String, EngineFailure> {
+    match config {
+        // This string is intentionally not round-tripped through a JSON map: the
+        // already deployed dictation session keeps its exact wire representation.
+        SessionConfig::Dictation => Ok(DICTATION_SESSION.into()),
+        SessionConfig::VoiceFront(config) => {
+            let tools: Vec<_> = config
+                .tools
+                .into_iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "type": "function", "name": tool.name, "description": tool.description,
+                        "parameters": tool.parameters,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&serde_json::json!({
+                "type": "realtime", "model": "gpt-realtime-2.1",
+                "audio": {
+                    "input": {"transcription": {"model": "gpt-live-transcribe"},
+                              "turn_detection": {"type": "server_vad"}},
+                    "output": {"voice": config.voice},
+                },
+                "instructions": config.instructions, "tools": tools, "tool_choice": "auto",
+            }))
+            .map_err(|_| failure(Outcome::MalformedReply, None))
+        }
     }
 }
 
@@ -329,7 +381,10 @@ async fn read_frame(socket: &mut Socket) -> Result<Option<Value>, EngineFailure>
 }
 
 struct Session {
-    socket: Socket,
+    socket: SplitStream<Socket>,
+    sender: Arc<Sender>,
+    // When the receiving session is dropped, every sender clone is cancelled.
+    _alive: watch::Sender<()>,
     client: Client,
     timeout: Duration,
     hangup_request: Option<HangupRequest>,
@@ -341,6 +396,10 @@ struct Session {
 
 #[async_trait]
 impl CallSession for Session {
+    fn sender(&self) -> Arc<dyn CallSender> {
+        self.sender.clone()
+    }
+
     async fn next_update(&mut self) -> Option<CallUpdate> {
         if self.finished {
             return None;
@@ -349,7 +408,7 @@ impl CallSession for Session {
             if let Some(update) = self.updates.pop_front() {
                 return Some(update);
             }
-            let result = match read_frame(&mut self.socket).await {
+            let result = match read_update_frame(&mut self.socket).await {
                 Ok(Some(frame)) => self.state.ingest(frame, &mut self.updates),
                 Ok(None) => {
                     self.finished = true;
@@ -374,5 +433,72 @@ impl CallSession for Session {
             self.hangup_result = Some(hangup(&self.client, self.timeout, request).await);
         }
         self.hangup_result.clone().unwrap_or(Ok(()))
+    }
+}
+
+struct Sender {
+    sink: Mutex<SplitSink<Socket, Message>>,
+    timeout: Duration,
+    closed: watch::Receiver<()>,
+}
+
+#[async_trait]
+impl CallSender for Sender {
+    async fn send(&self, event: ClientEvent) -> Result<String, EngineFailure> {
+        let event_id = next_event_id();
+        let body = match event {
+            ClientEvent::FunctionOutput { call_id, output } => serde_json::json!({
+                "event_id": event_id, "type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": call_id, "output": output},
+            }),
+            ClientEvent::ResponseCreate => serde_json::json!({
+                "event_id": event_id, "type": "response.create",
+            }),
+            ClientEvent::SessionUpdate { instructions } => serde_json::json!({
+                "event_id": event_id, "type": "session.update",
+                "session": {"type": "realtime", "instructions": instructions},
+            }),
+        };
+        let mut closed = self.closed.clone();
+        let write = async {
+            self.sink
+                .lock()
+                .await
+                .send(Message::text(body.to_string()))
+                .await
+                .map_err(|_| failure(Outcome::Unavailable, None))
+        };
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(failure(Outcome::Unavailable, None)),
+            result = tokio::time::timeout(self.timeout, write) => {
+                result.map_err(|_| failure(Outcome::Unavailable, None))??;
+                Ok(event_id)
+            }
+        }
+    }
+}
+
+fn next_event_id() -> String {
+    static NEXT_EVENT: AtomicU64 = AtomicU64::new(1);
+    format!("ck_{}", NEXT_EVENT.fetch_add(1, Ordering::Relaxed))
+}
+
+async fn read_update_frame(
+    socket: &mut SplitStream<Socket>,
+) -> Result<Option<Value>, EngineFailure> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return common::exact_json(text.as_bytes())
+                    .map(Some)
+                    .map_err(|_| failure(Outcome::MalformedReply, None))
+            }
+            Some(Ok(Message::Close(_))) | None => return Ok(None),
+            Some(Err(_)) => return Err(failure(Outcome::Unavailable, None)),
+            // Tungstenite queues the automatic pong and flushes it while reading.
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            _ => return Err(failure(Outcome::MalformedReply, None)),
+        }
     }
 }

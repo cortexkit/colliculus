@@ -1,4 +1,4 @@
-# Realtime transcription vendor facts
+# Realtime transcription and voice-session vendor facts
 
 Documentation read: 2026-11-13.
 
@@ -332,6 +332,172 @@ Sources: <https://developers.openai.com/api/reference/resources/realtime/client-
 <https://developers.openai.com/api/reference/resources/realtime/server-events#error>;
 <https://developers.openai.com/api/docs/guides/realtime-transcription>.
 
+## OpenAI voice sessions — `gpt-realtime-2.1`
+
+This section applies only to `voice_front`. Dictation retains the preceding
+section's exact mint body, terminal-error behavior and observed response usage.
+Fixtures live in `openai/realtime/tests/voice.rs`, with a source URL beside each
+wire shape. They are local HTTP/WebSocket fakes, not evidence from a live voice
+session. This section does not enable `voice_front` in production.
+
+### 1. Mint configuration and the nested transcription ambiguity
+
+The [client-secret create schema](https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create)
+accepts a `session` of type `RealtimeSessionCreateRequest`, whose discriminator
+is `type: "realtime"`. Its nested input-transcription model enum includes
+`gpt-live-transcribe`. The voice fixture uses `model: "gpt-realtime-2.1"`,
+`audio.input.transcription.model: "gpt-live-transcribe"`,
+`audio.input.turn_detection: {type: "server_vad"}`, `audio.output.voice`,
+`instructions`, function `tools` and `tool_choice: "auto"`. Server VAD's
+`create_response` and `interrupt_response` default to true; the voice session
+does not override them. The supplied voice/instructions/tools belong to the
+module, not a second set of engine defaults. The fixture supplies `marin`.
+
+**Accepted documentation ambiguity:** the specialized
+[transcription guide](https://developers.openai.com/api/docs/guides/realtime-transcription)
+describes `gpt-live-transcribe` in `type: "transcription"` without VAD, while
+the [model page](https://developers.openai.com/api/docs/models/gpt-live-transcribe)
+lists the main Realtime endpoint as unsupported and the transcription endpoint
+as supported. These do not clearly reconcile with the client-secret schema's
+nested ASR field. Owner policy accepts that schema plus the live WebRTC
+observation already recorded in the dictation section: the same nested field
+worked with `create_response: false`. That observation does not prove it works
+in a responding voice session. The final voice smoke **must confirm nested
+`gpt-live-transcribe` transcription and duration usage in a responding session**
+before enabling `voice_front` in production.
+
+The [session-update schema](https://developers.openai.com/api/reference/resources/realtime/client-events#session.update)
+documents the function tools' `name`, `description`, `parameters` JSON schema
+and `type: "function"`. The boundary accepts typed `SessionConfig::VoiceFront`
+with those fields; it does not decide the persona template or tool behavior.
+Client-secret lifetime remains clamped to 10–60 seconds by the caller and
+checked by the engine. A started session is not bounded by secret expiry.
+
+The [WebRTC media guide](https://platform.openai.com/docs/guides/realtime-webrtc#handle-media-and-events)
+says: “WebRTC negotiates the audio format through SDP, so omit `audio.format`
+from session configuration.” Both input/output format fields are optional in
+the [Realtime schema](https://developers.openai.com/api/reference/resources/realtime).
+The voice body omits both; WebSocket PCM format examples are not imposed on
+the phone's media track.
+
+### 2. Binding, session updates and server-side tools
+
+The [client-event reference](https://developers.openai.com/api/reference/resources/realtime/client-events#session.update)
+says: “Only the fields that are present in the `session.update` are updated.”
+An empty string clears instructions, and an empty array clears tools. Thus the
+existing binding update `session: {type: "realtime"}` omits, rather than clears,
+both. Voice binding adds its own client `event_id`; dictation's no-op bytes stay
+unchanged. Every error during binding still refuses attach, regardless of id.
+The preceding live observation, not a new vendor provenance guarantee, remains
+the reason that a matching session id proves binding for this module.
+
+The same reference allows updates at any time except changing the model; voice
+can change only before audio output. Mid-call updates here change instructions
+only. Successful updates yield
+[`session.updated`](https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated),
+containing the effective configuration; an error is not an acknowledgement.
+The call runtime tracks the installed context-pack version and correlates
+rejected updates with the client event id it sent.
+
+The [server-controls WebRTC guide](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)
+uses the call id in `wss://api.openai.com/v1/realtime?call_id=...` and says the
+server can “listen for events and configure the session” as with a typical
+Realtime WebSocket, adding tools and server business logic. Combined with the
+[function-calling guide](https://developers.openai.com/api/docs/guides/realtime-conversations#function-calling),
+this supports the server-side function loop. The two documented call shapes are
+[`response.function_call_arguments.done`](https://developers.openai.com/api/reference/resources/realtime/server-events#response.function_call_arguments.done)
+and function-call output items on
+[`response.done`](https://developers.openai.com/api/reference/resources/realtime/server-events#response.done).
+Both expose `call_id`, `name` and JSON-encoded `arguments`; dispatch deduplicates
+the call id. The engine deliberately preserves malformed JSON argument text.
+Outputs are sent as
+[`conversation.item.create`](https://developers.openai.com/api/reference/resources/realtime/client-events#conversation.item.create)
+with a `function_call_output` item, followed by
+[`response.create`](https://developers.openai.com/api/reference/resources/realtime/client-events#response.create)
+only once that response's `response.done` arrived, every function output was
+sent, and no response is active. Each write gets its own event id,
+including instruction updates. Writes are independently bounded and cancelled
+when the receiving session is dropped, so receiving never awaits a write lock.
+
+### 3. Transcripts and front speech
+
+[`response.output_audio_transcript.done`](https://developers.openai.com/api/reference/resources/realtime/server-events#response.output_audio_transcript.done)
+supplies the front's transcript, including on interrupted/incomplete/cancelled
+responses. It is not evidence that playback has finished. WebRTC/SIP-only
+[`output_audio_buffer.started`](https://developers.openai.com/api/reference/resources/realtime/server-events#output_audio_buffer.started)
+marks the server beginning to stream audio;
+[`output_audio_buffer.stopped`](https://developers.openai.com/api/reference/resources/realtime/server-events#output_audio_buffer.stopped)
+marks the drained buffer after response completion;
+[`output_audio_buffer.cleared`](https://developers.openai.com/api/reference/resources/realtime/server-events#output_audio_buffer.cleared)
+marks interrupted/manually cleared audio. Both latter events stop front speech
+activity. They describe server streaming, not proof a person heard the audio.
+
+**Accepted documentation ambiguity:** generic sideband event reception does not
+individually guarantee that these WebRTC-only events reach the server-side
+WebSocket. Owner policy parses them when seen, but never requires them. The final
+voice smoke **must confirm output-buffer event visibility on the server-side
+connection** before enabling `voice_front` in production.
+
+The person's words remain item-correlated
+[`conversation.item.input_audio_transcription.completed`](https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.completed)
+and [failed](https://developers.openai.com/api/reference/resources/realtime/server-events#conversation.item.input_audio_transcription.failed)
+events. Completion carries final `transcript` and optional token or duration
+usage; the duration variant is `{type: "duration", seconds: number}` for that
+transcription, not elapsed call time. Failure has no documented usage. The
+boundary emits distinct input/front transcripts and transcription-usage updates
+before item closure, preserving existing dictation usage rules.
+
+### 4. Raw response usage; no totals-only estimation
+
+The [response.done schema](https://developers.openai.com/api/reference/resources/realtime/server-events#response.done)
+defines `input_tokens` as “including text and audio tokens” and `output_tokens`
+as “including text and audio tokens”. Its input-details description says cached
+tokens “are counted as a subset of input tokens”, so input includes cached and
+uncached tokens. Both `input_token_details` and `output_token_details` are
+optional. Nothing conditions their omission on absence of audio/cache usage.
+Consequently totals-only reports cannot safely be assigned to text roles.
+
+Owner policy: `ResponseDone` exposes raw `TokenUsage`, preserving totals and
+whatever detail objects are present, all optional, with no role assignment,
+subtraction, cache clamping or estimate. Quantities are exact integer strings;
+absent fields stay absent, reported zero stays zero. A report with any totals
+but a missing input or output detail object has `totals_without_details: true`
+and logs `count: 1` only. No response id, spoken text or token totals are logged
+by that diagnostic. The policy for turning these ambiguous reports into usage
+records remains unresolved; this boundary does not resolve it.
+Dictation still uses its original `Observed` response measurements.
+
+### 5. Errors and session length: documented envelope, owner policy
+
+The [error reference](https://developers.openai.com/api/reference/resources/realtime/server-events#error)
+says “Most errors are recoverable and the session will stay open”, not every
+error. The top-level `event_id` identifies the server event; optional nested
+`error.event_id` identifies the client event that caused it, “if applicable”.
+The [response.create reference](https://developers.openai.com/api/reference/resources/realtime/client-events#response.create)
+allows only one response to write to the default conversation at a time; it does
+not pin a rejection code/payload for a second one. Fixtures use the generic
+documented error envelope, not an invented active-response error code.
+
+**Owner policy, not a vendor recovery guarantee:** after voice binding, an error
+event never ends the call by itself and is never assumed recovered. Log only its
+type, code and nested event id, never its message or parameter. The runtime
+marks a colliculus-originated event's tool call failed/answered once. Other end
+paths remain: socket close, failed bounded write, silence timeout, phone end or
+the session limit. Dictation and unconfirmed attach keep their terminal-error
+rules. This policy replaces the earlier voice rule that an uncorrelated error
+ends the call.
+
+The [WebRTC error example](https://developers.openai.com/api/docs/guides/realtime-conversations#error-handling)
+shows a data-channel event causing a correlated error, but the
+[sideband guide](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)
+does not guarantee that error is copied to the server-side connection. Owner
+policy parses any error seen there without relying on reflection of phone
+events, or treating absence of an error as success.
+
+The [conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations)
+states: “The maximum duration of a Realtime session is **60 minutes**.” This is
+the generic session limit, not the token lifetime or a separate nested-ASR limit.
+
 ## Gemini Live Transcription — `gemini-3.5-transcribe-live`
 
 **Outside this campaign.** Recorded supplied ruling 3 item 5 removes Gemini
@@ -594,5 +760,5 @@ behavior from a similar model or to probe a real vendor session:
 | Gemini 8 | Distinct idle timeout | Keep the documented 10-minute continuous-stream limit; do not use general Live Agent limits instead. |
 | Gemini 9 | Owed-item opening/identifier, usage/no-usage/failure closing contract, empty-end answer, minimum pending audio and below-minimum reply | **Stream engine stops** on the missing owed-item lifecycle. Chunk advice and final text alone do not supply it. |
 
-No code, production engine registration, token mint, call attachment or
-live-network test is part of this documentation change.
+Gemini Live streaming and phone calls remain unsupported because the sources
+above do not settle authentication, usage aggregation or the owed-item lifecycle.

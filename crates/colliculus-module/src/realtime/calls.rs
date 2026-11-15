@@ -6,6 +6,7 @@ use colliculus_core::realtime::{CallBinding, RealtimeStore, Record, TokenReferen
 use colliculus_engines::engine::{
     realtime::{
         AttachRequest, CallSession, CallUpdate, HangupRequest, MintRequest, RealtimeEngine,
+        SessionConfig,
     },
     EngineCredential,
 };

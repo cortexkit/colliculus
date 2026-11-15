@@ -343,6 +343,9 @@ struct Call {
 }
 #[async_trait]
 impl CallSession for Call {
+    fn sender(&self) -> Arc<dyn colliculus_engines::engine::realtime::CallSender> {
+        panic!("dictation does not send client events")
+    }
     async fn next_update(&mut self) -> Option<CallUpdate> {
         if let Some(usage) = self.usage.take() {
             return Some(CallUpdate::Usage(usage));

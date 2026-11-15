@@ -2,13 +2,17 @@ use std::collections::{BTreeSet, VecDeque};
 
 use serde_json::Value;
 
-use crate::engine::realtime::{CallReport, CallUpdate};
+use crate::engine::realtime::{
+    CallReport, CallUpdate, FunctionCall, InputTokenDetails, TokenDetails, TokenUsage, VendorError,
+};
+use cortexkit_role_media::realtime::RealtimePurpose;
 
 use super::{common, failure, EngineFailure, Outcome};
 use crate::openai::stream::usage;
 
 #[derive(Default)]
 pub(super) struct State {
+    voice_front: bool,
     pending: BTreeSet<String>,
     closed: BTreeSet<String>,
     completed: BTreeSet<(String, u64)>,
@@ -32,6 +36,13 @@ fn content_index(frame: &Value) -> Result<u64, EngineFailure> {
 }
 
 impl State {
+    pub fn new(purpose: RealtimePurpose) -> Self {
+        Self {
+            voice_front: purpose == RealtimePurpose::VoiceFront,
+            ..Self::default()
+        }
+    }
+
     pub fn report(&self) -> CallReport {
         CallReport {
             measurements: self.measurements.clone(),
@@ -78,10 +89,23 @@ impl State {
                     let measurements = usage::transcription(&frame["usage"], item);
                     usage::accumulate(&mut self.measurements, &measurements)?;
                     updates.push_back(CallUpdate::TranscriptionActivity);
+                    if self.voice_front {
+                        updates.push_back(CallUpdate::InputTranscript {
+                            item_id: item.into(),
+                            text: frame["transcript"]
+                                .as_str()
+                                .ok_or_else(|| failure(Outcome::MalformedReply, None))?
+                                .into(),
+                        });
+                    }
                     // Deliver usage before closure so a consumer that stops reading
                     // at ItemClosed cannot miss the final increment.
                     if !measurements.is_empty() {
-                        updates.push_back(CallUpdate::Usage(measurements));
+                        updates.push_back(if self.voice_front {
+                            CallUpdate::TranscriptionUsage(measurements)
+                        } else {
+                            CallUpdate::Usage(measurements)
+                        });
                     }
                     self.close(item, updates);
                 }
@@ -89,7 +113,12 @@ impl State {
             "conversation.item.input_audio_transcription.failed" => {
                 let item = id(&frame, "item_id")?;
                 let index = content_index(&frame)?;
-                self.completed.insert((item.into(), index));
+                let first = self.completed.insert((item.into(), index));
+                if self.voice_front && first {
+                    updates.push_back(CallUpdate::InputTranscriptionFailed {
+                        item_id: item.into(),
+                    });
+                }
                 // A failed item has no vendor measurement, even if an unexpected
                 // payload member resembles usage. Missing is not zero.
                 self.close(item, updates);
@@ -98,12 +127,81 @@ impl State {
                 let response = &frame["response"];
                 let response_id = id(response, "id")?;
                 if self.responses.insert(response_id.into()) {
+                    if self.voice_front {
+                        if let Some(items) = response["output"].as_array() {
+                            for item in items {
+                                if item["type"].as_str() == Some("function_call") {
+                                    updates.push_back(CallUpdate::FunctionCall(function_call(
+                                        item,
+                                        response_id,
+                                    )?));
+                                }
+                            }
+                        }
+                        let usage = raw_usage(&response["usage"]);
+                        if usage
+                            .as_ref()
+                            .is_some_and(|usage| usage.totals_without_details)
+                        {
+                            tracing::warn!(count = 1_u64, "realtime totals-only usage report");
+                        }
+                        updates.push_back(CallUpdate::ResponseDone {
+                            response_id: response_id.into(),
+                            usage: usage.map(Box::new),
+                        });
+                        return Ok(());
+                    }
                     let measurements = usage::response(&response["usage"], response_id);
                     usage::accumulate(&mut self.measurements, &measurements)?;
                     if !measurements.is_empty() {
                         updates.push_back(CallUpdate::Usage(measurements));
                     }
                 }
+            }
+            "response.function_call_arguments.done" if self.voice_front => {
+                updates.push_back(CallUpdate::FunctionCall(function_call(
+                    &frame,
+                    id(&frame, "response_id")?,
+                )?));
+            }
+            "response.created" if self.voice_front => {
+                updates.push_back(CallUpdate::ResponseCreated {
+                    response_id: id(&frame["response"], "id")?.into(),
+                });
+            }
+            "response.output_audio_transcript.done" if self.voice_front => {
+                updates.push_back(CallUpdate::FrontTranscript {
+                    item_id: id(&frame, "item_id")?.into(),
+                    text: frame["transcript"]
+                        .as_str()
+                        .ok_or_else(|| failure(Outcome::MalformedReply, None))?
+                        .into(),
+                });
+            }
+            "output_audio_buffer.started" if self.voice_front => {
+                updates.push_back(CallUpdate::FrontSpeechStarted {
+                    response_id: id(&frame, "response_id")?.into(),
+                });
+            }
+            "output_audio_buffer.stopped" | "output_audio_buffer.cleared" if self.voice_front => {
+                updates.push_back(CallUpdate::FrontSpeechStopped {
+                    response_id: id(&frame, "response_id")?.into(),
+                });
+            }
+            "session.updated" if self.voice_front => updates.push_back(CallUpdate::SessionUpdated),
+            "error" if self.voice_front => {
+                let error = VendorError {
+                    event_id: common::provider_code(frame.pointer("/error/event_id")),
+                    error_type: common::provider_code(frame.pointer("/error/type")),
+                    code: common::provider_code(frame.pointer("/error/code")),
+                };
+                tracing::warn!(
+                    error_type = error.error_type,
+                    code = error.code,
+                    event_id = error.event_id,
+                    "realtime vendor error"
+                );
+                updates.push_back(CallUpdate::VendorError(error));
             }
             "error" => {
                 return Err(failure(
@@ -115,4 +213,59 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn function_call(frame: &Value, response_id: &str) -> Result<FunctionCall, EngineFailure> {
+    Ok(FunctionCall {
+        response_id: response_id.into(),
+        call_id: id(frame, "call_id")?.into(),
+        name: frame["name"]
+            .as_str()
+            .ok_or_else(|| failure(Outcome::MalformedReply, None))?
+            .into(),
+        arguments: frame["arguments"]
+            .as_str()
+            .ok_or_else(|| failure(Outcome::MalformedReply, None))?
+            .into(),
+    })
+}
+
+fn count(value: &Value) -> Option<String> {
+    value
+        .get("numeric_lexeme")?
+        .as_str()
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+fn details(value: &Value) -> Option<TokenDetails> {
+    value.is_object().then(|| TokenDetails {
+        text_tokens: count(&value["text_tokens"]),
+        audio_tokens: count(&value["audio_tokens"]),
+        image_tokens: count(&value["image_tokens"]),
+    })
+}
+
+fn raw_usage(value: &Value) -> Option<TokenUsage> {
+    if !value.is_object() {
+        return None;
+    }
+    let input = &value["input_token_details"];
+    let mut usage = TokenUsage {
+        total_tokens: count(&value["total_tokens"]),
+        input_tokens: count(&value["input_tokens"]),
+        output_tokens: count(&value["output_tokens"]),
+        input_token_details: details(input).map(|tokens| InputTokenDetails {
+            tokens,
+            cached_tokens: count(&input["cached_tokens"]),
+            cached_tokens_details: details(&input["cached_tokens_details"]),
+        }),
+        output_token_details: details(&value["output_token_details"]),
+        totals_without_details: false,
+    };
+    usage.totals_without_details = (usage.total_tokens.is_some()
+        || usage.input_tokens.is_some()
+        || usage.output_tokens.is_some())
+        && (usage.input_token_details.is_none() || usage.output_token_details.is_none());
+    Some(usage)
 }

@@ -118,7 +118,7 @@ impl Calls {
                 .mint(MintRequest {
                     base_url: base.clone(),
                     credential,
-                    purpose_session: request.purpose,
+                    session: SessionConfig::Dictation,
                     expires_after_s: remaining_s.clamp(10, 60),
                 })
                 .await
@@ -304,6 +304,7 @@ impl Calls {
                     credential,
                     call_id: request.vendor_session_id.clone(),
                     expected_session_id: token.session.clone(),
+                    purpose: token.reference.request.purpose,
                 })
                 .await
                 .map_err(|_| permanent("vendor_call_mismatch"))

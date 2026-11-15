@@ -172,6 +172,9 @@ struct Session {
 }
 #[async_trait]
 impl CallSession for Session {
+    fn sender(&self) -> Arc<dyn colliculus_engines::engine::realtime::CallSender> {
+        panic!("dictation does not send client events")
+    }
     async fn next_update(&mut self) -> Option<CallUpdate> {
         self.updates.recv().await
     }

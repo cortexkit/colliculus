@@ -11,6 +11,8 @@ use wiremock::{
 };
 
 use super::*;
+
+mod voice;
 use crate::engine::{AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyRule};
 use cortexkit_role_media::usage::{Measure, MeasurementRole as Role, Source, Unit};
 
@@ -29,7 +31,7 @@ fn mint_request(base: String) -> MintRequest {
     MintRequest {
         base_url: base,
         credential: credential(),
-        purpose_session: RealtimePurpose::Dictation,
+        session: SessionConfig::Dictation,
         expires_after_s: 60,
     }
 }
@@ -40,6 +42,7 @@ fn attach_request(base: String) -> AttachRequest {
         credential: credential(),
         call_id: "call_invented".into(),
         expected_session_id: "session_invented".into(),
+        purpose: RealtimePurpose::Dictation,
     }
 }
 
@@ -134,7 +137,7 @@ async fn mint_pins_body_and_descriptor_header_and_redacts_secret() {
 }
 
 #[tokio::test]
-async fn mint_rejects_unserved_purpose_and_lifetime_without_request() {
+async fn mint_rejects_invalid_lifetime_without_request() {
     let server = MockServer::start().await;
     let engine = OpenAi::new();
     for seconds in [0, 9, 61, u64::MAX] {
@@ -144,11 +147,6 @@ async fn mint_rejects_unserved_purpose_and_lifetime_without_request() {
             matches!(engine.mint(request).await, Err(EngineFailure::Passthrough(error)) if error.code == "unsupported")
         );
     }
-    let mut request = mint_request(server.uri());
-    request.purpose_session = RealtimePurpose::VoiceFront;
-    assert!(
-        matches!(engine.mint(request).await, Err(EngineFailure::Passthrough(error)) if error.code == "unsupported" && error.detail.as_ref().unwrap()["field"] == "purpose")
-    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
