@@ -17,7 +17,14 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::observe::AccountObserveAnswer;
 use serde_json::json;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+struct TestClock(AtomicU64);
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 #[derive(Default)]
 struct Peers {
@@ -314,6 +321,9 @@ async fn oversize_partial_is_omitted_and_final_splits_preserve_text_and_numberin
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+    fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()
@@ -345,7 +355,6 @@ impl Fixture {
             opens: AtomicUsize::new(0),
             hang_setup: AtomicBool::new(false),
         });
-        let clock = Arc::new(SystemClock);
         let streams = Arc::new(Streams::new(StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
@@ -447,6 +456,244 @@ impl Fixture {
             .filter(|(_, value)| value["kind"] == "run_finished")
             .count()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_before_open_is_held_then_processed_in_sequence_order() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    let mut second = Box::pin(f.streams.audio(
+        "direct",
+        json!({"stream_id":"invented-stream","seq":1,"data":"AQ=="}),
+    ));
+    let mut first = Box::pin(f.audio(0));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    clock.0.store(2999, Ordering::SeqCst);
+    let _call = f.open().await;
+    first.await.unwrap();
+    second.await.unwrap();
+    assert_eq!(*f.adapter.writes.lock().unwrap(), vec![vec![0], vec![1]]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn preopen_frames_count_toward_eight_and_apply_the_window_at_acceptance() {
+    let f = Fixture::new();
+    let mut frames = Vec::new();
+    for seq in (0..8).rev() {
+        let mut frame = Box::pin(f.streams.audio(
+            "direct",
+            json!({
+                "stream_id":"invented-stream","seq":seq,"data":STANDARD.encode([seq as u8])
+            }),
+        ));
+        assert!(futures_util::poll!(&mut frame).is_pending());
+        frames.push(frame);
+    }
+    assert_eq!(f.audio(8).await.unwrap_err().code, "stream_seq_mismatch");
+    let _call = f.open().await;
+    for frame in frames {
+        frame.await.unwrap();
+    }
+    assert_eq!(
+        *f.adapter.writes.lock().unwrap(),
+        (0..8).map(|seq| vec![seq]).collect::<Vec<_>>()
+    );
+    f.streams.shutdown().await;
+
+    let f = Fixture::new();
+    let mut outside = Box::pin(f.audio(8));
+    assert!(futures_util::poll!(&mut outside).is_pending());
+    let _call = f.open().await;
+    assert_eq!(outside.await.unwrap_err().code, "stream_seq_mismatch");
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    f.audio(0).await.unwrap();
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn grace_expires_all_frames_from_the_first_frames_deadline() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    let mut first = Box::pin(f.audio(0));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    clock.0.store(2500, Ordering::SeqCst);
+    let mut later = Box::pin(f.audio(1));
+    assert!(futures_util::poll!(&mut later).is_pending());
+    clock.0.store(2999, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut later).is_pending());
+    clock.0.store(3000, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(first.await.unwrap_err().code, "stream_closed");
+    assert_eq!(later.await.unwrap_err().code, "stream_closed");
+    assert!(f.streams.pending.lock().unwrap().is_empty());
+    assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(f.releases(), 0);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn acceptance_at_the_grace_deadline_does_not_process_expired_frames() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    let mut frame = Box::pin(f.audio(0));
+    assert!(futures_util::poll!(&mut frame).is_pending());
+    clock.0.store(3000, Ordering::SeqCst);
+    let _call = f.open().await;
+    assert_eq!(frame.await.unwrap_err().code, "stream_closed");
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    f.audio(0).await.unwrap();
+    assert_eq!(*f.adapter.writes.lock().unwrap(), vec![vec![0]]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_opens_close_held_frames_without_consuming_the_id() {
+    for refusal in ["validation", "lane"] {
+        let f = Fixture::new();
+        let mut frame = Box::pin(f.audio(0));
+        assert!(futures_util::poll!(&mut frame).is_pending());
+        let mut request = f.request();
+        let permit = (refusal == "lane").then(|| f.lane.acquire().unwrap());
+        if refusal == "validation" {
+            request.language = Some("en".into());
+        }
+        let result = f.streams.open("direct", request, &f.lane);
+        match result {
+            Ok(mut call) => assert!((&mut call.answer).await.unwrap().is_err()),
+            Err(error) => assert!(matches!(
+                error.code.as_str(),
+                "unsupported" | "realtime_lane_full"
+            )),
+        }
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut frame) else {
+            panic!("refused open left audio waiting for grace expiry: {refusal}");
+        };
+        assert_eq!(result.unwrap_err().code, "stream_closed", "{refusal}");
+        assert!(f
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .is_none());
+        assert!(f.adapter.writes.lock().unwrap().is_empty());
+        drop(permit);
+        let _call = f.open().await;
+        f.audio(0).await.unwrap();
+        f.streams.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_ids_are_bounded_per_principal_and_never_share_frames() {
+    let f = Fixture::new();
+    let mut frames = Vec::new();
+    for id in ["invented-stream", "two", "three", "four"] {
+        let mut frame = Box::pin(
+            f.streams
+                .audio("direct", json!({"stream_id":id,"seq":0,"data":"AA=="})),
+        );
+        assert!(futures_util::poll!(&mut frame).is_pending());
+        frames.push(frame);
+    }
+    let mut refused = Box::pin(
+        f.streams
+            .audio("direct", json!({"stream_id":"five","seq":0,"data":"AA=="})),
+    );
+    let std::task::Poll::Ready(result) = futures_util::poll!(&mut refused) else {
+        panic!("a fifth pending id received a grace period");
+    };
+    assert_eq!(result.unwrap_err().code, "stream_closed");
+    let mut foreign = Box::pin(f.streams.audio(
+        "other",
+        json!({"stream_id":"invented-stream","seq":0,"data":"AQ=="}),
+    ));
+    assert!(futures_util::poll!(&mut foreign).is_pending());
+    let _call = f.open().await;
+    frames.remove(0).await.unwrap();
+    assert!(futures_util::poll!(&mut foreign).is_pending());
+    assert_eq!(*f.adapter.writes.lock().unwrap(), vec![vec![0]]);
+    // Accepting one id frees one of this principal's four waiting slots.
+    let mut fifth = Box::pin(
+        f.streams
+            .audio("direct", json!({"stream_id":"five","seq":0,"data":"AA=="})),
+    );
+    assert!(futures_util::poll!(&mut fifth).is_pending());
+    f.streams.shutdown().await;
+    for frame in frames {
+        assert_eq!(frame.await.unwrap_err().code, "stream_closed");
+    }
+    assert_eq!(foreign.await.unwrap_err().code, "stream_closed");
+    assert_eq!(fifth.await.unwrap_err().code, "stream_closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_and_recovered_ids_refuse_audio_without_grace() {
+    let f = Fixture::new();
+    let mut call = f.open().await;
+    f.final_text();
+    f.finish();
+    (&mut call.answer).await.unwrap().unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            f.streams.shutdown().await;
+            f.streams.recover().await.unwrap();
+        }
+        let mut frame = Box::pin(f.audio(0));
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut frame) else {
+            panic!("accepted ended id received a grace period");
+        };
+        assert_eq!(result.unwrap_err().code, "stream_closed");
+        assert!(f.streams.pending.lock().unwrap().is_empty());
+    }
+    f.streams.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_audio_does_not_consume_seq_or_close_the_stream() {
+    let f = Fixture::new();
+    let mut call = f.open().await;
+    for data in [
+        STANDARD.encode(vec![0; 2_097_153]),
+        "%%%=".into(),
+        "AA".into(),
+        "AB==".into(),
+    ] {
+        let error = f
+            .streams
+            .audio(
+                "direct",
+                json!({"stream_id":"invented-stream","seq":0,"data":data}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail.members["field"], "data");
+        assert!(f.adapter.writes.lock().unwrap().is_empty());
+    }
+    f.streams.audio("direct", json!({"stream_id":"invented-stream","seq":0,"data":STANDARD.encode(vec![0; 2_097_152])})).await.unwrap();
+    f.audio(1).await.unwrap();
+    assert_eq!(
+        f.adapter
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [2_097_152, 1]
+    );
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    f.streams.shutdown().await;
 }
 
 #[tokio::test]

@@ -42,6 +42,48 @@ fn local_vendor(subject: &Harness, base: &str) {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn malformed_open_closes_held_audio_before_grace_expires() {
+    let subject = Harness::new().await.unwrap();
+    subject
+        .configure_engines(vec![Engine::new(
+            Kind::StreamTranscribe,
+            "openai".into(),
+            "stream".into(),
+            false,
+            vec!["audio/L16;rate=24000;channels=1".into()],
+            LatencyClass::Realtime,
+        )])
+        .await
+        .unwrap();
+    let handler = subject.handler().await;
+    for params in [
+        json!({"stream_id":"invented-stream"}),
+        json!({"stream_id":"invented-stream","model":false,"format":"audio/L16"}),
+        json!({"stream_id":"invented-stream","model":"stream","format":"audio/L16","extra":true}),
+    ] {
+        let mut audio = Box::pin(handler.request_as("alice", br#"{"method":"media.stream_audio","params":{"stream_id":"invented-stream","seq":0,"data":"AA=="}}"#));
+        assert!(futures_util::poll!(&mut audio).is_pending());
+        let response = handler
+            .request_as(
+                "alice",
+                &serde_json::to_vec(&json!({"method":"media.stream_transcribe","params":params}))
+                    .unwrap(),
+            )
+            .await;
+        assert!(
+            matches!(response, HandlerOutcome::ErrorWithDetail { code, .. } if code == "invalid_params")
+        );
+        let std::task::Poll::Ready(response) = futures_util::poll!(&mut audio) else {
+            panic!("refused open left audio waiting for grace expiry");
+        };
+        assert!(
+            matches!(response, HandlerOutcome::ErrorWithDetail { code, .. } if code == "stream_closed")
+        );
+    }
+    subject.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn production_assembly_without_vendor_injection_uses_openai() {
     let subject = Harness::with_factory(Arc::new(|fixtures| {

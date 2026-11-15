@@ -60,6 +60,8 @@ pub struct StreamInputs {
     pub config: Config,
 }
 
+type PendingStreams = HashMap<(String, String), Arc<Mutex<Pending>>>;
+
 pub struct Streams {
     injected: Option<
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn StreamEngine>>,
@@ -68,6 +70,7 @@ pub struct Streams {
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
+    pending: Mutex<PendingStreams>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(all(test, feature = "test-fakes"))]
     adapter: Mutex<Option<Arc<dyn StreamEngine>>>,
@@ -77,6 +80,24 @@ struct Live {
     ready: AtomicBool,
     audio: Mutex<Audio>,
     changed: Notify,
+}
+
+struct HeldFrame {
+    input: Input,
+    reply: oneshot::Sender<Result<(), Refusal>>,
+}
+
+struct Pending {
+    deadline: u64,
+    frames: Vec<HeldFrame>,
+}
+
+impl Pending {
+    fn close(&mut self) {
+        for frame in self.frames.drain(..) {
+            let _ = frame.reply.send(Err(permanent("stream_closed")));
+        }
+    }
 }
 
 /// Dropping the open call closes its stream, including during vendor setup.
@@ -123,6 +144,7 @@ impl Streams {
             store: RealtimeStore::new(inputs.store.clone()),
             inputs,
             live: Mutex::default(),
+            pending: Mutex::default(),
             tasks: Mutex::default(),
             #[cfg(all(test, feature = "test-fakes"))]
             adapter: Mutex::default(),
@@ -130,6 +152,20 @@ impl Streams {
     }
 
     pub fn open(
+        self: &Arc<Self>,
+        principal: &str,
+        request: StreamRequest,
+        lane: &Lane,
+    ) -> Result<StreamCall, Refusal> {
+        let key = (principal.to_owned(), request.stream_id.clone());
+        let result = self.open_inner(principal, request, lane);
+        if result.is_err() {
+            self.close_pending(&key);
+        }
+        result
+    }
+
+    fn open_inner(
         self: &Arc<Self>,
         principal: &str,
         request: StreamRequest,
@@ -213,6 +249,9 @@ impl Streams {
             changed: Notify::new(),
         });
         live.insert(key.clone(), state.clone());
+        // Registration accepts audio once validation and lane reservation pass;
+        // vendor readiness is a later signal and keeps the existing setup buffer.
+        self.accept_pending(&key, &state);
         drop(live);
         let (events, receive_events) = mpsc::unbounded_channel();
         let (answer, receive_answer) = oneshot::channel();
@@ -236,9 +275,11 @@ impl Streams {
                     _permit: Some(permit),
                 })
                 .await;
-            state.ready.store(false, Ordering::Release);
             state.audio.lock().unwrap().close();
-            service.live.lock().unwrap().remove(&key);
+            let mut live = service.live.lock().unwrap();
+            service.close_pending(&key);
+            live.remove(&key);
+            drop(live);
             let _ = answer.send(result);
         });
         let mut tasks = self.tasks.lock().unwrap();
@@ -252,28 +293,138 @@ impl Streams {
         })
     }
 
-    pub async fn audio(&self, principal: &str, params: Value) -> Result<(), Refusal> {
+    pub async fn audio(self: &Arc<Self>, principal: &str, params: Value) -> Result<(), Refusal> {
         let input: Input = serde_json::from_value(params).map_err(|_| invalid("params"))?;
         let id = match &input {
             Input::Audio(request) => &request.stream_id,
             Input::End(request) => &request.stream_id,
         };
-        let live = self
-            .live
-            .lock()
-            .unwrap()
-            .get(&(principal.into(), id.clone()))
-            .cloned()
-            .ok_or_else(|| permanent("stream_closed"))?;
-        let receive = live
-            .audio
-            .lock()
-            .unwrap()
-            .insert(input, !live.ready.load(Ordering::Acquire))?;
-        live.changed.notify_one();
+        let key = (principal.to_owned(), id.clone());
+        let receive = {
+            // Registration and acceptance use this same lock so new audio cannot
+            // overtake frames that arrived before the open.
+            let live = self.live.lock().unwrap();
+            match live.get(&key) {
+                Some(state) => {
+                    let receive = state
+                        .audio
+                        .lock()
+                        .unwrap()
+                        .insert(input, !state.ready.load(Ordering::Acquire))?;
+                    state.changed.notify_one();
+                    receive
+                }
+                None => {
+                    if self.store.stream(principal, id)?.is_some() {
+                        return Err(permanent("stream_closed"));
+                    }
+                    self.hold(key, input)?
+                }
+            }
+        };
         receive
             .await
             .unwrap_or_else(|_| Err(permanent("stream_closed")))
+    }
+
+    fn hold(
+        self: &Arc<Self>,
+        key: (String, String),
+        input: Input,
+    ) -> Result<oneshot::Receiver<Result<(), Refusal>>, Refusal> {
+        let now = self.inputs.clock.now_ms();
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|_, held| {
+            let mut held = held.lock().unwrap();
+            if now >= held.deadline {
+                held.close();
+                false
+            } else {
+                true
+            }
+        });
+        let held = match pending.get(&key) {
+            Some(held) => held.clone(),
+            None => {
+                if pending.keys().filter(|id| id.0 == key.0).count() >= 4 {
+                    return Err(permanent("stream_closed"));
+                }
+                // The contract leaves the clock's start open. One deadline from
+                // the first frame bounds retention even if later frames arrive.
+                let held = Arc::new(Mutex::new(Pending {
+                    deadline: now.saturating_add(2000),
+                    frames: Vec::new(),
+                }));
+                pending.insert(key.clone(), held.clone());
+                let service = Arc::downgrade(self);
+                let timer_held = held.clone();
+                let task = tokio::spawn(async move {
+                    loop {
+                        let Some(service) = service.upgrade() else {
+                            break;
+                        };
+                        let remaining = {
+                            let mut pending = service.pending.lock().unwrap();
+                            if !pending
+                                .get(&key)
+                                .is_some_and(|entry| Arc::ptr_eq(entry, &timer_held))
+                            {
+                                break;
+                            }
+                            let remaining = timer_held
+                                .lock()
+                                .unwrap()
+                                .deadline
+                                .saturating_sub(service.inputs.clock.now_ms());
+                            if remaining == 0 {
+                                pending.remove(&key);
+                                timer_held.lock().unwrap().close();
+                                break;
+                            }
+                            remaining
+                        };
+                        drop(service);
+                        tokio::time::sleep(Duration::from_millis(remaining.min(100))).await;
+                    }
+                });
+                let mut tasks = self.tasks.lock().unwrap();
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(task);
+                held
+            }
+        };
+        let mut held = held.lock().unwrap();
+        if held.frames.len() >= 8 {
+            return Err(permanent("stream_seq_mismatch"));
+        }
+        let (reply, receive) = oneshot::channel();
+        held.frames.push(HeldFrame { input, reply });
+        Ok(receive)
+    }
+
+    fn close_pending(&self, key: &(String, String)) {
+        if let Some(held) = self.pending.lock().unwrap().remove(key) {
+            held.lock().unwrap().close();
+        }
+    }
+
+    pub(crate) fn refuse_open(&self, principal: &str, stream_id: &str) {
+        self.close_pending(&(principal.to_owned(), stream_id.to_owned()));
+    }
+
+    fn accept_pending(&self, key: &(String, String), state: &Live) {
+        if let Some(held) = self.pending.lock().unwrap().remove(key) {
+            let mut held = held.lock().unwrap();
+            if self.inputs.clock.now_ms() >= held.deadline {
+                held.close();
+                return;
+            }
+            held.frames.sort_by_key(|frame| frame.input.seq());
+            let mut audio = state.audio.lock().unwrap();
+            for frame in held.frames.drain(..) {
+                let _ = audio.insert_reply(frame.input, true, frame.reply);
+            }
+        }
     }
 
     fn timeout(&self) -> Duration {
@@ -290,6 +441,9 @@ impl Streams {
         }
         for (_, live) in self.live.lock().unwrap().drain() {
             live.audio.lock().unwrap().close();
+        }
+        for (_, held) in self.pending.lock().unwrap().drain() {
+            held.lock().unwrap().close();
         }
     }
 

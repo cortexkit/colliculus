@@ -108,10 +108,8 @@ async fn live_stream() {
         )
         .await
         .unwrap_or_else(|_| panic!("could not open dictation stream"));
-    // The open is a separate request from the audio; give colliculus time to
-    // register the stream before the first chunk (see the readiness gap noted
-    // with the media contract owner).
-    sleep(Duration::from_millis(500)).await;
+    // Open and audio are separate requests. The provider's open grace holds
+    // early chunks until acceptance, so start sending without a readiness pause.
 
     let (sent, events, answer) = timeout(Duration::from_secs(120), async {
         let send = async {

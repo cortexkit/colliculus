@@ -53,6 +53,12 @@ impl PeerClock {
     fn advance_by(&self, ms: u64) {
         self.0.read().unwrap().peer().advance_clock(ms);
     }
+
+    fn advance_to(&self, at_ms: u64) {
+        let routing = self.0.write().unwrap();
+        let peer = routing.peer();
+        peer.advance_clock(at_ms.saturating_sub(peer.now_ms()));
+    }
 }
 
 type Packs = BTreeMap<(String, String), Value>;
@@ -435,7 +441,23 @@ impl MediaSubject for Harness {
         let body = serde_json::to_vec(&json!({"method":request.method, "params":request.params}))
             .map_err(setup_error)?;
         let handler = self.handler().await;
-        match handler.request_as(principal, &body).await {
+        let response = handler.request_as(principal, &body);
+        tokio::pin!(response);
+        let began = std::time::Instant::now();
+        let clock_start = self.fixtures.clock.now_ms();
+        let outcome = loop {
+            tokio::select! {
+                result = &mut response => break result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)),
+                    if request.method == "media.stream_audio" => {
+                    // The grace case measures real elapsed time without calling
+                    // advance_clock. Keep the injected clock moving while audio
+                    // waits, without accelerating concurrent requests' deadlines.
+                    self.fixtures.clock.advance_to(clock_start.saturating_add(began.elapsed().as_millis() as u64));
+                }
+            }
+        };
+        match outcome {
             HandlerOutcome::Response(bytes) => {
                 let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
                 if request.method == "realtime.token" {

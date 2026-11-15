@@ -277,7 +277,6 @@ impl Streams {
                 _ => break,
             }
         }
-        run.live.ready.store(false, Ordering::Release);
         run.live.audio.lock().unwrap().close();
         let report = session.report();
         if run.segments.is_empty() {

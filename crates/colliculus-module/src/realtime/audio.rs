@@ -17,6 +17,15 @@ pub(super) enum Input {
     End(StreamEndRequest),
 }
 
+impl Input {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Audio(request) => request.seq,
+            Self::End(request) => request.seq,
+        }
+    }
+}
+
 pub(super) struct Frame {
     pub data: Option<Vec<u8>>,
     /// None when the frame was answered on arrival because it was buffered.
@@ -45,6 +54,42 @@ impl Audio {
         input: Input,
         setup_pending: bool,
     ) -> Result<oneshot::Receiver<Result<(), Refusal>>, Refusal> {
+        let (reply, receive) = oneshot::channel();
+        self.insert_reply(input, setup_pending, reply)?;
+        Ok(receive)
+    }
+
+    pub fn insert_reply(
+        &mut self,
+        input: Input,
+        setup_pending: bool,
+        reply: oneshot::Sender<Result<(), Refusal>>,
+    ) -> Result<(), Refusal> {
+        let result = self.insert_frame(input, setup_pending);
+        match result {
+            Ok((seq, data, answer_now)) => {
+                let reply = if answer_now {
+                    let _ = reply.send(Ok(()));
+                    None
+                } else {
+                    self.unanswered += 1;
+                    Some(reply)
+                };
+                self.frames.insert(seq, Frame { data, reply });
+                Ok(())
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    fn insert_frame(
+        &mut self,
+        input: Input,
+        setup_pending: bool,
+    ) -> Result<(u64, Option<Vec<u8>>, bool), Refusal> {
         if self.closed {
             return Err(permanent("stream_closed"));
         }
@@ -83,26 +128,10 @@ impl Audio {
         } else {
             self.ahead.insert(seq);
         }
-        let (reply, receive) = oneshot::channel();
-        if setup_pending || !in_order {
-            // Held while setup is pending or ahead of a gap, the frame is already
-            // the provider's, so it is answered now. A gap bounds the second case
-            // to the window; setup's deadline bounds the first. A contiguous frame
-            // behind an unfinished write keeps its reply until its own write, so
-            // the eight-request limit bounds what waits behind a stalled vendor.
-            let _ = reply.send(Ok(()));
-            self.frames.insert(seq, Frame { data, reply: None });
-            return Ok(receive);
-        }
-        self.frames.insert(
-            seq,
-            Frame {
-                data,
-                reply: Some(reply),
-            },
-        );
-        self.unanswered += 1;
-        Ok(receive)
+        // Setup-buffered frames and frames ahead of a gap are held already.
+        // Once ready, contiguous frames keep their replies until forwarding,
+        // bounding writes behind a stalled vendor.
+        Ok((seq, data, setup_pending || !in_order))
     }
 
     pub fn pop(&mut self) -> Option<Frame> {
@@ -162,6 +191,29 @@ mod tests {
             "stream_seq_mismatch"
         );
         for seq in 0..20 {
+            assert_eq!(audio.pop().unwrap().data, Some(vec![seq as u8]));
+        }
+    }
+
+    #[test]
+    fn reordered_buffering_advances_only_after_the_gap_is_filled() {
+        let mut audio = Audio::default();
+        for seq in (1..8).rev() {
+            let mut reply = audio.insert(frame(seq), false).unwrap();
+            assert!(matches!(reply.try_recv(), Ok(Ok(()))), "seq {seq}");
+        }
+        assert_eq!(audio.unanswered, 0);
+        assert_eq!(
+            audio.insert(frame(8), false).unwrap_err().code,
+            "stream_seq_mismatch"
+        );
+        assert!(audio.pop().is_none());
+        let _first = audio.insert(frame(0), false).unwrap();
+        assert_eq!(
+            audio.insert(frame(7), false).unwrap_err().code,
+            "stream_seq_mismatch"
+        );
+        for seq in 0..8 {
             assert_eq!(audio.pop().unwrap().data, Some(vec![seq as u8]));
         }
     }

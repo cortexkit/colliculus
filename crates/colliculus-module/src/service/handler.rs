@@ -385,6 +385,9 @@ impl Handler {
         }
         let services = &self.0.services;
         if payload.is_some() && op != "media.upload_append" {
+            if op == "media.stream_transcribe" {
+                self.refuse_stream_open(principal, &params);
+            }
             return Err(invalid("method"));
         }
         macro_rules! call {
@@ -399,7 +402,7 @@ impl Handler {
         }
         let result = match op {
             "media.stream_transcribe" => {
-                let request: cortexkit_role_media::streams::StreamRequest = decode(params)?;
+                let request = self.decode_stream_open(principal, params)?;
                 let mut call = self.open_stream(principal, scope, request)?;
                 loop {
                     tokio::select! {
@@ -556,6 +559,23 @@ impl Handler {
         result
     }
 
+    fn refuse_stream_open(&self, principal: &str, params: &Value) {
+        if let (Some(streams), Some(id)) = (
+            &self.0.services.streams,
+            params.get("stream_id").and_then(Value::as_str),
+        ) {
+            streams.refuse_open(principal, id);
+        }
+    }
+
+    fn decode_stream_open(
+        &self,
+        principal: &str,
+        params: Value,
+    ) -> Result<cortexkit_role_media::streams::StreamRequest, Refusal> {
+        decode(params.clone()).inspect_err(|_| self.refuse_stream_open(principal, &params))
+    }
+
     pub fn open_stream(
         &self,
         principal: &str,
@@ -666,7 +686,7 @@ impl ModuleHandler for Handler {
                     let request: Request = serde_json::from_slice(&body).map_err(|_| invalid("request"))?;
                     if request.method == "media.stream_transcribe" {
                         crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
-                        let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), decode(request.params)?)?;
+                        let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
                         return loop {
                             tokio::select! {
                                 biased;

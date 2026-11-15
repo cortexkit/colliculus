@@ -24,6 +24,21 @@ fn held_and_running_streams_renew_through_the_production_assembly() {
 }
 
 #[test]
+fn stream_open_grace_and_invalid_frames_use_the_production_assembly() {
+    for name in [
+        "stream_audio_before_open",
+        "stream_audio_open_grace",
+        "stream_audio_ended_no_grace",
+        "stream_audio_invalid_data",
+    ] {
+        assert!(STREAM_REALTIME_CASES.contains(&name));
+        assert!(!expected_failure(name));
+        let outcome = harness::run_case(name);
+        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
+    }
+}
+
+#[test]
 fn expected_failures_match_the_contract_facts() {
     let recorded: BTreeSet<_> = include_str!("../src/realtime/CONTRACT.md")
         .split("## 1. ")
