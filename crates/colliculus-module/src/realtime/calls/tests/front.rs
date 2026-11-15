@@ -10,6 +10,7 @@ use colliculus_core::context::{
 use cortexkit_role_media::bias::{ContextAnswer, ContextRequest, FrontPack};
 
 mod runtime;
+mod usage;
 
 #[derive(Default)]
 struct Directory {
@@ -429,12 +430,20 @@ impl FrontFixture {
         Self::with_relocation(staged, None)
     }
     fn with_relocation(staged: bool, relocated: Option<RunnerFake>) -> Self {
+        Self::with_transcription_model(staged, relocated, "gpt-live-transcribe")
+    }
+    fn with_transcription_model(
+        staged: bool,
+        relocated: Option<RunnerFake>,
+        transcription_model: &str,
+    ) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
         let mut voice = rows[0].clone();
         voice.engine.model = "gpt-realtime-2.1".into();
         voice.purposes = vec![RealtimePurpose::VoiceFront];
+        voice.transcription_model = Some(transcription_model.into());
         voice.rate_keys = [
             "input",
             "cache_read",

@@ -56,6 +56,8 @@ pub struct EngineRow {
     pub rate_keys: Vec<String>,
     #[serde(default)]
     pub purposes: Vec<cortexkit_role_media::realtime::RealtimePurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_model: Option<String>,
     #[serde(default)]
     pub knobs: FamilyKnobs,
 }
@@ -119,6 +121,20 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
     for row in &rows {
         if row.engine.kind == Kind::Realtime && row.purposes.is_empty() {
             return Err("realtime engine has no purposes".into());
+        }
+        let voice_front = row.engine.kind == Kind::Realtime
+            && row
+                .purposes
+                .contains(&cortexkit_role_media::realtime::RealtimePurpose::VoiceFront);
+        if voice_front != row.transcription_model.is_some()
+            || row
+                .transcription_model
+                .as_ref()
+                .is_some_and(|model| model.trim().is_empty())
+        {
+            return Err(
+                "transcription model is required only for voice-front realtime rows".into(),
+            );
         }
         if !matches!(
             (row.family, &row.engine.kind),
@@ -192,6 +208,8 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
                 vec![]
             },
             knobs: FamilyKnobs::default(),
+            transcription_model: (fact.kind == Kind::Realtime)
+                .then(|| "gpt-live-transcribe".into()),
         })
         .collect();
     let bases: BTreeMap<_, _> = rows

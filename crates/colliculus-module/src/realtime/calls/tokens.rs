@@ -35,7 +35,10 @@ impl Calls {
             let transcription = self
                 .inputs
                 .catalog
-                .record(&engine.provider, "gpt-live-transcribe")
+                .record(
+                    &engine.provider,
+                    row.transcription_model.as_deref().ok_or_else(storage)?,
+                )
                 .map_err(|_| availability("catalog_unavailable"))?
                 .ok_or_else(|| availability("no_catalog"))?;
             let CatalogValue::Entry(transcription) = transcription.value else {
@@ -391,7 +394,12 @@ impl Calls {
         let answer =
             CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
         let usage = UsageRecord::new(
-            uuid::Uuid::new_v4().to_string(),
+            colliculus_core::realtime::call_record_id(
+                principal,
+                &request.call_id,
+                &token.reference.provider,
+                &token.reference.request.model,
+            ),
             principal.into(),
             token.reference.provider.clone(),
             token.reference.request.model.clone(),
@@ -420,6 +428,18 @@ impl Calls {
                 vendor_session_id: token.session.clone(),
             },
             forks,
+            (token.reference.request.purpose == RealtimePurpose::VoiceFront)
+                .then(|| {
+                    self.inputs
+                        .rows
+                        .iter()
+                        .find(|row| {
+                            row.engine.kind == Kind::Realtime
+                                && row.engine.model == token.reference.request.model
+                        })
+                        .and_then(|row| row.transcription_model.clone())
+                })
+                .flatten(),
         );
         let permit = {
             let mut state = token.state.lock().unwrap();

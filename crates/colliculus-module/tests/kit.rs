@@ -11,6 +11,8 @@ const EXPECTED_FAILURES: &[&str] = &[
     "realtime_watch", // The deferred voice front (step 5b) supplies tool notifications.
     "realtime_front_unavailable", // The deferred voice front (step 5b) checks runner readiness.
     "realtime_front_check_order", // The deferred voice front (step 5b) admits ready sessions.
+    "call_usage_per_billed_model", // Production voice-front admission is not enabled yet.
+    "call_usage_duplicate_model", // Production voice-front admission is not enabled yet.
 ];
 
 fn expected_failure(name: &str) -> bool {
@@ -56,10 +58,12 @@ fn expected_failures_match_the_contract_facts() {
         [
             "realtime_watch",
             "realtime_front_unavailable",
-            "realtime_front_check_order"
+            "realtime_front_check_order",
+            "call_usage_per_billed_model",
+            "call_usage_duplicate_model"
         ]
     );
-    assert_eq!(expected.len(), 3);
+    assert_eq!(expected.len(), 5);
     assert_eq!(recorded, expected);
     for name in EXPECTED_FAILURES {
         assert!(CASES.contains(name) || STREAM_REALTIME_CASES.contains(name));
@@ -89,8 +93,14 @@ fn every_kit_case_matches_implemented_support() {
             (false, Outcome::Passed) => passed += 1,
             (true, Outcome::Failed(reason)) => {
                 let expected_reason = match *name {
-                    "realtime_watch" => "watch did not push tool_call",
-                    _ => "front refusal lost its reason",
+                    "realtime_watch" => "watch did not push tool_call".to_owned(),
+                    "call_usage_per_billed_model" | "call_usage_duplicate_model" => format!(
+                        "realtime.token: wire refusal; {:?}",
+                        Some(
+                            serde_json::json!({"code":"front_unavailable","message":"front unavailable","detail":{"class":"permanent","reason":"front_not_served"}})
+                        )
+                    ),
+                    _ => "front refusal lost its reason".to_owned(),
                 };
                 if reason == format!("{name}: {expected_reason}") {
                     expected_failures += 1;

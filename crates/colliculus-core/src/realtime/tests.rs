@@ -73,12 +73,241 @@ fn base() -> String {
     "http://127.0.0.1:8123/v1".into()
 }
 
+fn voice(f: &Fixture) -> Record {
+    let mut usage = template("voice", true);
+    usage.model = "invented-voice-model".into();
+    usage.record_id = call_record_id(&usage.principal, "voice", &usage.provider, &usage.model);
+    f.live
+        .attach_call_with_forks(
+            usage,
+            admission(),
+            base(),
+            binding("voice"),
+            vec![],
+            Some("invented-transcription-model".into()),
+        )
+        .unwrap()
+}
+
+#[test]
+fn companion_feed_failure_rolls_back_both_records_and_ended_answer() {
+    let f = Fixture::new();
+    let call = voice(&f);
+    f.live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("2.5")])
+        .unwrap();
+    f.db.lock().unwrap().connection().execute_batch(
+        "CREATE TRIGGER fail_companion AFTER INSERT ON usage_entries WHEN json_extract(NEW.bytes, '$.model') = 'invented-transcription-model' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+    ).unwrap();
+    assert_eq!(
+        f.live.end_call("alice", "voice", 20).unwrap_err().code,
+        "storage_unavailable"
+    );
+    assert!(f.entries().is_empty());
+    assert!(f
+        .live
+        .call_ended_answer("alice", "voice")
+        .unwrap()
+        .is_none());
+    assert!(!f.live.call("alice", "voice").unwrap().unwrap().terminal);
+    f.db.lock()
+        .unwrap()
+        .connection()
+        .execute_batch("DROP TRIGGER fail_companion")
+        .unwrap();
+    f.live.end_call("alice", "voice", 21).unwrap();
+    let entries = f.entries();
+    assert_eq!(entries.len(), 2);
+    for (_, usage) in &entries {
+        assert_eq!(usage.status, UsageStatus::Ended);
+        assert_eq!(usage.finished_at_ms, 21);
+        assert_eq!(usage.decision_id, call.usage.decision_id);
+        assert_eq!(usage.credential_ref, call.usage.credential_ref);
+    }
+    assert!(entries[0].1.measurements.is_empty());
+    assert_eq!(entries[1].1.model, "invented-transcription-model");
+    assert_eq!(entries[1].1.measurements, vec![seconds("2.5")]);
+}
+
+#[test]
+fn restart_publishes_both_models_and_repairs_missing_companion_without_changing_bytes() {
+    let f = Fixture::new();
+    let call = voice(&f);
+    f.live
+        .record_usage(
+            &call.usage.record_id,
+            &[Measurement::new(
+                MeasurementRole::Input,
+                Unit::Token,
+                "7".into(),
+                Measure::Billed,
+                Source::VendorReply,
+            )],
+        )
+        .unwrap();
+    f.live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("1.20")])
+        .unwrap();
+    f.live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("2.003")])
+        .unwrap();
+    assert!(f.entries().is_empty());
+    RealtimeStore::new(f.db.clone()).recover(100).unwrap();
+    let before = f.entries();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].1.measurements.len(), 1);
+    assert_eq!(before[1].1.measurements, vec![seconds("3.203")]);
+    assert!(f
+        .live
+        .call_ended_answer("alice", "voice")
+        .unwrap()
+        .is_some());
+    f.live.recover(200).unwrap();
+    assert_eq!(f.entries(), before);
+    // An older writer may have persisted a terminal call but omitted its companion feed entry.
+    f.db.lock().unwrap().connection().execute_batch("DROP TRIGGER usage_entries_no_delete; DELETE FROM usage_entries WHERE json_extract(bytes, '$.model') = 'invented-transcription-model';").unwrap();
+    assert_eq!(f.entries().len(), 1);
+    f.live.recover(300).unwrap();
+    let repaired = f.entries();
+    assert_eq!(repaired.len(), 2);
+    assert_eq!(repaired[0], before[0]);
+    assert_eq!(repaired[1].1, before[1].1);
+    f.live.recover(400).unwrap();
+    assert_eq!(f.entries(), repaired);
+}
+
+#[test]
+fn transcription_record_needs_positive_billed_seconds_and_invalid_deltas_are_atomic() {
+    let f = Fixture::new();
+    let call = voice(&f);
+    f.live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("0.000")])
+        .unwrap();
+    assert!(f
+        .live
+        .call("alice", "voice")
+        .unwrap()
+        .unwrap()
+        .transcription_usage
+        .is_none());
+    let mut observed = seconds("2");
+    observed.measure = Measure::Observed;
+    assert!(f
+        .live
+        .record_transcription_usage(&call.usage.record_id, &[observed])
+        .is_err());
+    f.live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("1.25")])
+        .unwrap();
+    let before = f.live.call("alice", "voice").unwrap().unwrap();
+    assert!(f
+        .live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("-1")])
+        .is_err());
+    assert_eq!(f.live.call("alice", "voice").unwrap().unwrap(), before);
+    f.live.end_call("alice", "voice", 10).unwrap();
+    assert!(f
+        .live
+        .record_transcription_usage(&call.usage.record_id, &[seconds("1")])
+        .is_err());
+}
+
+#[test]
+fn response_side_degradation_and_total_history_survive_store_recreation() {
+    let f = Fixture::new();
+    let call = voice(&f);
+    let billed = [
+        Measurement::new(
+            MeasurementRole::InputAudio,
+            Unit::Token,
+            "6".into(),
+            Measure::Billed,
+            Source::VendorReply,
+        ),
+        Measurement::new(
+            MeasurementRole::OutputAudio,
+            Unit::Token,
+            "5".into(),
+            Measure::Billed,
+            Source::VendorReply,
+        ),
+    ];
+    f.live
+        .record_response_usage(
+            &call.usage.record_id,
+            ResponseReport {
+                measurements: &billed,
+                input_tokens: Some("6"),
+                output_tokens: Some("5"),
+                input_details: true,
+                output_details: true,
+            },
+        )
+        .unwrap();
+    let recreated = RealtimeStore::new(f.db.clone());
+    recreated
+        .record_response_usage(
+            &call.usage.record_id,
+            ResponseReport {
+                measurements: &[],
+                input_tokens: Some("8"),
+                output_tokens: Some("7"),
+                input_details: false,
+                output_details: false,
+            },
+        )
+        .unwrap();
+    recreated.recover(50).unwrap();
+    let records = f.entries();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].1.measurements,
+        vec![
+            Measurement::new(
+                MeasurementRole::Input,
+                Unit::Token,
+                "14".into(),
+                Measure::Observed,
+                Source::VendorReply
+            ),
+            Measurement::new(
+                MeasurementRole::Output,
+                Unit::Token,
+                "12".into(),
+                Measure::Observed,
+                Source::VendorReply
+            )
+        ]
+    );
+    assert!(recreated
+        .record_response_usage(
+            &call.usage.record_id,
+            ResponseReport {
+                measurements: &[],
+                input_tokens: Some("1"),
+                output_tokens: Some("1"),
+                input_details: true,
+                output_details: true
+            }
+        )
+        .is_err());
+}
+
 #[test]
 fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
     let f = Fixture::new();
     let row = f.call("fork-call");
     let mut legacy = serde_json::to_value(&row).unwrap();
     legacy.as_object_mut().unwrap().remove("forks");
+    legacy.as_object_mut().unwrap().remove("response_totals");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("transcription_model");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("transcription_usage");
     assert!(serde_json::from_value::<Record>(legacy)
         .unwrap()
         .forks

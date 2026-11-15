@@ -283,6 +283,58 @@ impl Calls {
                 self.store
                     .record_usage(&record.usage.record_id, &measurements)?;
             }
+            CallUpdate::ResponseDone {
+                usage: Some(report),
+                ..
+            } => {
+                let recorded = self.store.record_response_usage(
+                    &record.usage.record_id,
+                    colliculus_core::realtime::ResponseReport {
+                        measurements: &usage::response(&report),
+                        input_tokens: report.input_tokens.as_deref(),
+                        output_tokens: report.output_tokens.as_deref(),
+                        input_details: report.input_token_details.is_some(),
+                        output_details: report.output_token_details.is_some(),
+                    },
+                )?;
+                let missing = [
+                    &recorded.response_totals.input,
+                    &recorded.response_totals.output,
+                ]
+                .into_iter()
+                .filter(|side| side.degraded && side.missing_total)
+                .count();
+                if missing > 0 {
+                    tracing::warn!(
+                        missing_usage_sides = missing,
+                        "incomplete degraded response total omitted"
+                    );
+                }
+            }
+            CallUpdate::TranscriptionUsage(measurements) => {
+                let seconds: Vec<_> = measurements
+                    .into_iter()
+                    .filter(|measurement| {
+                        use cortexkit_role_media::usage::{Measure, MeasurementRole, Source, Unit};
+                        let billed = measurement.role == MeasurementRole::InputAudio
+                            && measurement.unit == Unit::Second
+                            && measurement.measure == Measure::Billed
+                            && measurement.source == Source::VendorReply;
+                        if !billed {
+                            tracing::warn!(
+                                report_type = "transcription",
+                                dropped_measurements = 1,
+                                "unpriced transcription report dropped"
+                            );
+                        }
+                        billed
+                    })
+                    .collect();
+                if !seconds.is_empty() {
+                    self.store
+                        .record_transcription_usage(&record.usage.record_id, &seconds)?;
+                }
+            }
             _ => {}
         }
         Ok(())

@@ -1,7 +1,7 @@
 # Realtime contract facts
 
-Registry sources inspected: `cortexkit-role-media-0.1.9`,
-`cortexkit-role-media-conformance-0.2.6`, `cortexkit-role-routing-0.7.28`
+Registry sources inspected: `cortexkit-role-media-0.1.10`,
+`cortexkit-role-media-conformance-0.2.7`, `cortexkit-role-routing-0.7.28`
 and `subc-client-rs-0.38.5`. Paths below are relative to those unpacked
 registry crate directories, not to a source checkout. Owner resolutions are
 explicitly distinguished from registry facts.
@@ -14,15 +14,17 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Source: `cortexkit-role-media-conformance-0.2.6/src/checks/stream_realtime.rs:4-47`
+Source: `cortexkit-role-media-conformance-0.2.7/src/checks/stream_realtime.rs:4-49`
 and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams and dictation
-now run through the production assembly. Three cases await the voice-front
+now run through the production assembly. Five cases await the voice-front
 implementation (step 5b); the current provider always refuses that purpose `front_not_served`,
 and dictation sessions declare no tools:
 
 - `realtime_watch`
 - `realtime_front_unavailable`
 - `realtime_front_check_order`
+- `call_usage_per_billed_model`
+- `call_usage_duplicate_model`
 
 Every other case must pass. `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
@@ -32,7 +34,7 @@ through the production stream service, with only the vendor boundary scripted.
 
 ## 2. Kit hooks and vendor seam
 
-Sources: `cortexkit-role-media-conformance-0.2.6/src/subject.rs:118-308` and
+Sources: `cortexkit-role-media-conformance-0.2.7/src/subject.rs:118-308` and
 `src/peers.rs:97-137`.
 
 The available `MediaSubject` hooks are:
@@ -69,8 +71,8 @@ already connects the recording peer to a live engine.
 
 ## 3. Unserved purpose and voice front
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:23-53,452-478` and
-`src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.6/src/subject.rs:196-204`.
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:23-53,462-488` and
+`src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.7/src/subject.rs:196-204`.
 
 **Stop check: passed.** Media defines closed purposes `voice_front` and
 `dictation`, and permanent `front_unavailable {reason}` with an open reason
@@ -87,7 +89,7 @@ expected failures until the token implementation serves them.
 
 Sources: `subc-client-rs-0.38.5/src/lib.rs:1921-1925,2089-2189,2983-3048`,
 `src/consumer.rs:2723-2740`; watch body source:
-`cortexkit-role-media-0.1.9/CONTRACT.md:8-14,381-419,496-508` and
+`cortexkit-role-media-0.1.10/CONTRACT.md:8-14,391-429,507-519` and
 `src/realtime.rs:86-123`.
 
 **Stop check: passed.** `subc-client-rs` 0.38.5 serves one request body per
@@ -121,7 +123,7 @@ hint to a query. No SDK or protocol pin is moved here.
 
 ## 5. Operations, limits and check order
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:23-29,131-138,161-178,245-283,379-508`,
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:23-29,131-138,161-178,245-283,389-519`,
 `src/lib.rs:71-74`, `src/streams.rs:12-35`, `src/realtime.rs`.
 
 **Both stream operations are mutations:** media 0.1.9 explicitly makes both
@@ -159,7 +161,7 @@ the audio cap is on decoded data, not its base64 representation.
   consumed it. Pre-open held requests count toward the same eight-unanswered
   window; acceptance processes them in seq order under the normal window and
   cumulative limits.
-- Open grace (`media.stream.scope`, `CONTRACT.md:410-419`): an id never accepted
+- Open grace (`media.stream.scope`, `CONTRACT.md:420-429`): an id never accepted
   for this principal holds audio unanswered for up to 2,000 ms. Acceptance in
   time processes the held frames; a refused open or expiry answers each frame
   permanent `stream_closed`, without vendor audio or usage. Accepted, ended ids
@@ -177,7 +179,7 @@ the audio cap is on decoded data, not its base64 representation.
   `accepted` signal still reports vendor readiness. Later setup failures retain
   their existing failure handling; only pre-registration refusals reject the
   pre-open held requests as `stream_closed`.
-- Invalid audio (`media.stream.audio`, `CONTRACT.md:388-400`): a frame above
+- Invalid audio (`media.stream.audio`, `CONTRACT.md:398-410`): a frame above
   2,097,152 decoded bytes, or invalid standard padded base64, receives permanent
   `invalid_params {field: "data"}`. Refuse only that request: no vendor append,
   cumulative counter increment or seq advance; the stream stays open and that
@@ -204,7 +206,7 @@ submit-equivalent validations is specified by this registry version.
 
 ## 6. Token lifetime and attach ordering
 
-Source: `cortexkit-role-media-0.1.9/CONTRACT.md:452-495`.
+Source: `cortexkit-role-media-0.1.10/CONTRACT.md:462-506`.
 
 The reference carries authenticated call/principal/agent/purpose/provider/model/
 decision, expiry, token fingerprint and admission/account/credential pin facts.
@@ -215,7 +217,7 @@ reference and admission, keeps older tokens valid until expiry, and is not
 mutation-replay cached. The contract says the token request "stores nothing".
 Unattached tokens write no usage. Served token replies and the phone-dictation
 samples include media 0.1.9's optional `connect_url`, now accepted by the phone
-reader (`media.realtime.token`, `CONTRACT.md:452-459`). It is the WebRTC offer
+reader (`media.realtime.token`, `CONTRACT.md:462-469`). It is the WebRTC offer
 address from the same catalog base used to mint the key: `<base>/realtime/calls`
 for OpenAI. The member is omitted unless the URL is HTTPS with a host and at
 most 2,048 bytes.
@@ -225,7 +227,7 @@ unattached token is permitted, including non-secret lifecycle bookkeeping.
 Its lane slot, expiry timer, minted session id, base, credential id and admission
 are in memory only. On expiry, once no in-time attach is waiting or running,
 the timer frees the slot and forgets the token, without `run_finished`:
-unattached admissions lapse at routing (`cortexkit-role-media-0.1.9/CONTRACT.md:487`).
+unattached admissions lapse at routing (`cortexkit-role-media-0.1.10/CONTRACT.md:497`).
 After restart no unattached tokens or their
 slots are restored; their unrenewed admissions lapse at routing on their own.
 Under recorded supplied ruling 3 item 2, binding compares the mint's held
@@ -260,9 +262,20 @@ A refusal records, observes and releases nothing. Entry 12 records the owner's
 replacement of the fixed attach grace; the expiry judgment occurs on arrival,
 and an in-time binding check cannot outlive admission validity.
 
+**Owner reading of media 0.1.10:303:** attached-call record ids include
+`(principal, call_id, provider, model)`. Call ids are principal-scoped (:488),
+while record ids must never identify different content (:303-304). Including
+principal preserves both rules without a cross-principal refusal or revealing
+another caller's call id. Colliculus hashes the canonical JSON object with
+these four keys using SHA-256 and the existing `call:` prefix. Token and attach
+reuse checks remain principal-scoped; no new refusal follows binding. Two
+principals may attach the same call id, with distinct records stable across
+feed redelivery. Kit 0.2.7's `calls_scoped_by_principal` uses dictation; its new
+voice usage cases compare distinctness and stability, not exact id bytes.
+
 ## 7. Realtime refusal codes and sample boundary
 
-Source: `cortexkit-role-media-0.1.9/CONTRACT.md:452-508` (Realtime), with shared
+Source: `cortexkit-role-media-0.1.10/CONTRACT.md:462-519` (Realtime), with shared
 `invalid_params {field}` in `CONTRACT.md:23-29`.
 
 Realtime explicitly names these token refusals: `unknown_agent`,
@@ -293,7 +306,7 @@ refusals. Every example must use invented values.
 
 ## 8. Describe and token bias
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:55-110,452-470` and
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:55-110,462-480` and
 `src/describe.rs:5-45,54-146`, `src/realtime.rs:9-18`.
 
 An engine serving tokens is **kind `realtime`**, remote, with informative
@@ -310,9 +323,9 @@ authorize adding that member to a token request.
 
 ## 9. Stream text budget, ending limits and failure
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:111-119,131-138,379-448`,
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:111-119,131-138,389-458`,
 `src/lib.rs:71-74`, `src/streams.rs:61-127`;
-`cortexkit-role-media-conformance-0.2.6/src/checks/stream_realtime.rs`
+`cortexkit-role-media-conformance-0.2.7/src/checks/stream_realtime.rs`
 (`stream_input_limits`, `stream_audio_crossing_frame`, `stream_oversize_final_splits`).
 
 The split limit is an **encoded message budget of 3,145,728 bytes**, not a
@@ -346,7 +359,7 @@ after restart; unstarted streams write no record.
 
 ## 10. Usage records without jobs or measurements
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:287-361`,
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:287-371`,
 `src/usage.rs:59-145,167-254`, `src/errors.rs:86-112`.
 
 **Stop check: passed**, also exercised by
@@ -363,15 +376,48 @@ redelivery, `principal` equal to the caller, and exactly the corresponding
 `stream_id` or `call_id` (no job id). They carry `decision_id` exactly when
 admission carried it, provider/model, charge basis, times, terminal status,
 selectors and measurements. Different attempts have different record ids.
-Every started remote attempt writes exactly one immutable record after stop;
+Every started remote job, stream and dictation call writes one immutable record after stop;
 unattached tokens and refused/unstarted work write none. Contract admission
 keys (`stream:`/`call:` hashes) are not a prescribed usage-record-id format.
+
+Voice-front calls always write the routed model's ended record, even with no
+measurements, plus one companion record only for positive billed transcription
+seconds (`media.usage.attempt`, :287-297). The realtime row's
+`transcription_model` supplies the companion model, its price check and the
+vendor session's input transcription model. Both records share the admission's
+decision id and credential ref. `check_call_usage_records` (:268-289 of
+`src/usage.rs`) validates distinct provider/model pairs, and the feed accepts an
+empty ended record. Finish and recovery publish both records atomically with
+the ended answer, retaining already reported spend across restart.
+
+Detailed response reports become the six billed vendor-reply token roles.
+Cached counts are clamped per kind before subtraction; without cached-kind
+details, the cached total fills text then audio up to their input counts.
+Images and cached images are dropped with count-only diagnostics. Missing roles
+stay absent; reported and derived zeroes are retained. Transcription events,
+not units alone, select the companion record; token-typed transcription usage
+is dropped, and zero seconds do not create a companion.
+
+**Owner policy replacing the spec's billed totals fallback:** a missing detail
+object degrades that side of the whole call, independently for input and output.
+Detailed input reports are billed in four roles and detailed output in two
+roles only while every report on that side has details. After degradation,
+all billed roles on that side are removed and replaced with one observed
+`vendor_reply` measurement under `input` or `output`, summing that side's total
+from every report, including the detailed ones. If any report omitted that
+total, the degraded side has no measurement at all: a partial sum would imply
+complete usage. Totals are never reconstructed from details. The accumulated
+totals, missing-total flags and degradation flags are durable across restart.
+Vendor totals can contain audio and cached tokens, so applying text prices
+would misprice the report. ASTRO permits only one measurement per (role, unit),
+regardless of measure, so billed and observed versions of one role cannot
+coexist. Totals-only and omitted-total diagnostics contain counts only.
 
 ## 11. Routing kinds and dual-kind engine resolution
 
 Sources: `cortexkit-role-routing-0.7.28/src/placement.rs:1-16`,
 `src/select_engine.rs:451-474`, `src/engine_declarations.rs`;
-`cortexkit-role-media-0.1.9/CONTRACT.md:68-76,100-110`.
+`cortexkit-role-media-0.1.10/CONTRACT.md:68-76,100-110`.
 
 **Stop check: both kinds exist, but reachability failed; owner resolved the
 declaration.** `placement::Kind` has `stream_transcribe` and `realtime`.
@@ -405,10 +451,10 @@ unreviewed prerequisite.
 
 ## 12. Unattached admission validity and attach deadline
 
-Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:247-264,452-487`;
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:247-264,462-497`;
 `cortexkit-role-routing-0.7.28/CONTRACT.md:1137-1144,1216-1232` and
 `src/account.rs:309-335`;
-`cortexkit-role-media-conformance-0.2.6/src/peers.rs:43-46,86-93`.
+`cortexkit-role-media-conformance-0.2.7/src/peers.rs:43-46,86-93`.
 
 **Stop check: failed for the fixed 10-second grace; owner replaced that policy.**
 Unattached token admissions are never renewed. A never-started pin lasts only

@@ -49,6 +49,12 @@ pub enum Work {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub usage: UsageRecord,
+    #[serde(default)]
+    pub transcription_model: Option<String>,
+    #[serde(default)]
+    pub transcription_usage: Option<UsageRecord>,
+    #[serde(default)]
+    pub response_totals: ResponseTotals,
     pub admission: AccountForAnswer,
     pub base_url: String,
     pub renewal_sequence: u64,
@@ -57,6 +63,38 @@ pub struct Record {
     pub cleanup_pending: bool,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResponseTotals {
+    pub input: ResponseSide,
+    pub output: ResponseSide,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResponseSide {
+    pub total: Option<String>,
+    pub missing_total: bool,
+    pub degraded: bool,
+}
+
+pub struct ResponseReport<'a> {
+    pub measurements: &'a [cortexkit_role_media::usage::Measurement],
+    pub input_tokens: Option<&'a str>,
+    pub output_tokens: Option<&'a str>,
+    pub input_details: bool,
+    pub output_details: bool,
+}
+
+/// Principal is part of the identity because callers choose call ids in their own scope.
+pub fn call_record_id(principal: &str, call_id: &str, provider: &str, model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // These fixed ASCII keys sort canonically; serde_json escapes every value.
+    let identity = serde_json::json!({"call_id": call_id, "model": model, "principal": principal, "provider": provider});
+    format!(
+        "call:{:x}",
+        Sha256::digest(serde_json::to_vec(&identity).expect("string identity serializes"))
+    )
 }
 
 /// A fork keeps the session where it was prepared, even after head relocation.

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 fn voice_config() -> SessionConfig {
     SessionConfig::VoiceFront(VoiceSessionConfig {
         model: "invented-routed-model".into(),
+        transcription_model: "invented-transcription-model".into(),
         voice: "marin".into(),
         instructions: "Invented front instructions".into(),
         tools: vec![
@@ -48,7 +49,7 @@ async fn voice_mint_uses_supplied_model_instructions_voice_and_tool_schemas() {
             "session": {
                 "type":"realtime","model":"invented-routed-model",
                 "instructions":"Invented front instructions","tool_choice":"auto",
-                "audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},
+                "audio":{"input":{"transcription":{"model":"invented-transcription-model"},
                                   "turn_detection":{"type":"server_vad"}},
                          "output":{"voice":"marin"}},
                 "tools":[

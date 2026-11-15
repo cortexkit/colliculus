@@ -308,7 +308,7 @@ fn session_body(config: SessionConfig) -> Result<String, EngineFailure> {
             serde_json::to_string(&serde_json::json!({
                 "type": "realtime", "model": config.model,
                 "audio": {
-                    "input": {"transcription": {"model": "gpt-live-transcribe"},
+                    "input": {"transcription": {"model": config.transcription_model},
                               "turn_detection": {"type": "server_vad"}},
                     "output": {"voice": config.voice},
                 },

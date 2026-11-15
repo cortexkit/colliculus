@@ -382,3 +382,46 @@ fn realtime_rows_require_explicit_purposes() {
     value["purposes"] = serde_json::json!([]);
     assert!(super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()]).is_err());
 }
+
+#[test]
+fn transcription_model_is_required_exactly_for_voice_front_rows() {
+    let rows = super::compiled_rows().unwrap();
+    let dictation = rows
+        .iter()
+        .find(|row| row.engine.kind == Kind::Realtime)
+        .unwrap();
+    let mut value = serde_json::to_value(dictation).unwrap();
+    let parse = |value: &serde_json::Value| {
+        super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()])
+    };
+    assert!(parse(&value).is_ok());
+    value["transcription_model"] = serde_json::json!("invented-transcription-model");
+    assert!(
+        parse(&value).is_err(),
+        "dictation cannot carry a transcription model"
+    );
+    value["purposes"] = serde_json::json!(["voice_front"]);
+    assert_eq!(
+        parse(&value).unwrap()[0].transcription_model.as_deref(),
+        Some("invented-transcription-model")
+    );
+    for model in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("  "),
+    ] {
+        value["transcription_model"] = model;
+        assert!(
+            parse(&value).is_err(),
+            "voice front requires a nonempty transcription model"
+        );
+    }
+    value.as_object_mut().unwrap().remove("transcription_model");
+    assert!(parse(&value).is_err());
+    value["transcription_model"] = serde_json::json!("invented-transcription-model");
+    value["kind"] = serde_json::json!("transcribe");
+    assert!(
+        parse(&value).is_err(),
+        "non-realtime rows cannot carry a transcription model"
+    );
+}

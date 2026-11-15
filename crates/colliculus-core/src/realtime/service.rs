@@ -1,9 +1,14 @@
-use super::{CallBinding, ForkRecord, Record, TokenReferenceKey, Work};
+use super::{
+    CallBinding, ForkRecord, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
+};
 use crate::{store::Store, usage::insert_record_in_transaction};
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::{CallEndedAnswer, CallStatus},
-    usage::{check_usage_record, ChargeBasis, Measurement, UsageRecord, UsageStatus},
+    usage::{
+        check_call_usage_records, check_usage_record, ChargeBasis, Measure, Measurement,
+        MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
+    },
 };
 use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -79,9 +84,10 @@ impl RealtimeStore {
         base_url: String,
         binding: CallBinding,
     ) -> Result<Record, Refusal> {
-        self.attach_call_with_forks(usage, admission, base_url, binding, Vec::new())
+        self.attach_call_with_forks(usage, admission, base_url, binding, Vec::new(), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_call_with_forks(
         &self,
         usage: UsageRecord,
@@ -89,6 +95,7 @@ impl RealtimeStore {
         base_url: String,
         binding: CallBinding,
         forks: Vec<ForkRecord>,
+        transcription_model: Option<String>,
     ) -> Result<Record, Refusal> {
         if usage.call_id.as_deref() != Some(&binding.request.call_id)
             || usage.stream_id.is_some()
@@ -108,6 +115,7 @@ impl RealtimeStore {
             },
         )?;
         record.forks = forks;
+        record.transcription_model = transcription_model;
         self.transaction(|tx| {
             if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
                 || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
@@ -181,22 +189,121 @@ impl RealtimeStore {
             if record.terminal || matches!(record.work, Work::Stream { started: false }) {
                 return Err(refuse("work_not_running"));
             }
+            accumulate(&mut record.usage, measurements)?;
+            save(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// Only billed transcription seconds belong to the companion model.
+    pub fn record_transcription_usage(
+        &self,
+        record_id: &str,
+        measurements: &[Measurement],
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("work_not_running"));
+            }
+            let model = record.transcription_model.as_ref().ok_or_else(invalid)?;
             for measurement in measurements {
-                // Validate every delta before combining it with persisted totals.
-                let check = record
-                    .usage
-                    .clone()
-                    .with_measurements(vec![measurement.clone()]);
-                check_usage_record(&check).map_err(|_| invalid())?;
-                if let Some(total) = record.usage.measurements.iter_mut().find(|total| {
-                    total.role == measurement.role
-                        && total.unit == measurement.unit
-                        && total.measure == measurement.measure
-                        && total.source == measurement.source
-                }) {
-                    total.quantity = add_decimal(&total.quantity, &measurement.quantity)?;
-                } else {
-                    record.usage.measurements.push(measurement.clone());
+                if measurement.role != MeasurementRole::InputAudio
+                    || measurement.unit != Unit::Second
+                    || measurement.measure != Measure::Billed
+                    || measurement.source != Source::VendorReply
+                {
+                    return Err(invalid());
+                }
+                check_usage_record(
+                    &record
+                        .usage
+                        .clone()
+                        .with_measurements(vec![measurement.clone()]),
+                )
+                .map_err(|_| invalid())?;
+            }
+            if record.transcription_usage.is_none()
+                && measurements
+                    .iter()
+                    .any(|m| m.quantity.chars().any(|c| matches!(c, '1'..='9')))
+            {
+                let mut usage = record.usage.clone();
+                usage.model = model.clone();
+                usage.record_id = super::call_record_id(
+                    &usage.principal,
+                    usage.call_id.as_deref().ok_or_else(invalid)?,
+                    &usage.provider,
+                    model,
+                );
+                usage.measurements.clear();
+                record.transcription_usage = Some(usage);
+            }
+            if let Some(usage) = &mut record.transcription_usage {
+                accumulate(usage, measurements)?;
+            }
+            save(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// Keep totals from every report so a later ambiguous report can unprice the whole side.
+    pub fn record_response_usage(
+        &self,
+        record_id: &str,
+        report: ResponseReport<'_>,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal || !matches!(record.work, Work::Call { .. }) {
+                return Err(refuse("work_not_running"));
+            }
+            update_side(
+                &mut record.response_totals.input,
+                report.input_tokens,
+                report.input_details,
+            )?;
+            update_side(
+                &mut record.response_totals.output,
+                report.output_tokens,
+                report.output_details,
+            )?;
+            let measurements: Vec<_> = report
+                .measurements
+                .iter()
+                .filter(|m| {
+                    !(input_role(&m.role) && record.response_totals.input.degraded
+                        || output_role(&m.role) && record.response_totals.output.degraded)
+                })
+                .cloned()
+                .collect();
+            accumulate(&mut record.usage, &measurements)?;
+            for (side, role, matches) in [
+                (
+                    &record.response_totals.input,
+                    MeasurementRole::Input,
+                    input_role as fn(&MeasurementRole) -> bool,
+                ),
+                (
+                    &record.response_totals.output,
+                    MeasurementRole::Output,
+                    output_role,
+                ),
+            ] {
+                if side.degraded {
+                    record
+                        .usage
+                        .measurements
+                        .retain(|m| !(m.unit == Unit::Token && matches(&m.role)));
+                    if let Some(total) = side.total.as_ref().filter(|_| !side.missing_total) {
+                        record.usage.measurements.push(Measurement::new(
+                            role,
+                            Unit::Token,
+                            total.clone(),
+                            Measure::Observed,
+                            Source::VendorReply,
+                        ));
+                    }
                 }
             }
             check_usage_record(&record.usage).map_err(|_| invalid())?;
@@ -304,19 +411,9 @@ impl RealtimeStore {
                         ));
                     }
                     finish(tx, &mut record, now_ms)?;
-                } else if has_usage(&record) {
-                    let exists: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
-                            [&record.usage.record_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(|_| storage())?;
-                    if !exists {
-                        record.usage = insert_record_in_transaction(tx, &record.usage)?;
-                        record.cleanup_pending = true;
-                        save(tx, &record)?;
-                    }
+                } else if has_usage(&record) && publish(tx, &mut record)? {
+                    record.cleanup_pending = true;
+                    save(tx, &record)?;
                 }
                 if record.cleanup_pending {
                     pending.push(record);
@@ -381,6 +478,9 @@ fn new_record(
     check_usage_record(&usage).map_err(|_| invalid())?;
     Ok(Record {
         usage,
+        transcription_model: None,
+        transcription_usage: None,
+        response_totals: Default::default(),
         admission,
         base_url,
         renewal_sequence: 0,
@@ -405,13 +505,93 @@ fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), 
     }
     record.terminal = true;
     record.cleanup_pending = true;
+    if let Some(usage) = &mut record.transcription_usage {
+        usage.finished_at_ms = now_ms;
+        usage.status = UsageStatus::Ended;
+        usage.failure = None;
+    }
     // Save first so a failing feed insertion proves the entire transition rolls back.
     save(tx, record)?;
     if has_usage(record) {
-        record.usage = insert_record_in_transaction(tx, &record.usage)?;
+        publish(tx, record)?;
         save(tx, record)?;
     }
     Ok(())
+}
+
+fn accumulate(usage: &mut UsageRecord, measurements: &[Measurement]) -> Result<(), Refusal> {
+    for measurement in measurements {
+        check_usage_record(&usage.clone().with_measurements(vec![measurement.clone()]))
+            .map_err(|_| invalid())?;
+        if let Some(total) = usage.measurements.iter_mut().find(|total| {
+            total.role == measurement.role
+                && total.unit == measurement.unit
+                && total.measure == measurement.measure
+                && total.source == measurement.source
+        }) {
+            total.quantity = add_decimal(&total.quantity, &measurement.quantity)?;
+        } else {
+            usage.measurements.push(measurement.clone());
+        }
+    }
+    check_usage_record(usage).map_err(|_| invalid())
+}
+
+fn input_role(role: &MeasurementRole) -> bool {
+    matches!(
+        role,
+        MeasurementRole::Input
+            | MeasurementRole::InputAudio
+            | MeasurementRole::CacheRead
+            | MeasurementRole::CachedInputAudio
+    )
+}
+
+fn output_role(role: &MeasurementRole) -> bool {
+    matches!(role, MeasurementRole::Output | MeasurementRole::OutputAudio)
+}
+
+fn update_side(
+    side: &mut ResponseSide,
+    total: Option<&str>,
+    detailed: bool,
+) -> Result<(), Refusal> {
+    side.degraded |= !detailed;
+    if let Some(total) = total {
+        if !cortexkit_role_media::usage::decimal_is_valid(total) {
+            return Err(invalid());
+        }
+        side.total = Some(match &side.total {
+            Some(prior) => add_decimal(prior, total)?,
+            None => total.into(),
+        });
+    } else {
+        side.missing_total = true;
+    }
+    Ok(())
+}
+
+fn publish(tx: &Transaction<'_>, record: &mut Record) -> Result<bool, Refusal> {
+    let mut records = vec![record.usage.clone()];
+    records.extend(record.transcription_usage.clone());
+    if matches!(record.work, Work::Call { .. }) {
+        check_call_usage_records(&records).map_err(|_| invalid())?;
+    }
+    let mut repaired = false;
+    for usage in std::iter::once(&mut record.usage).chain(record.transcription_usage.iter_mut()) {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
+                [&usage.record_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| storage())?;
+        if !exists {
+            *usage = insert_record_in_transaction(tx, usage)?;
+            repaired = true;
+        }
+    }
+    Ok(repaired)
 }
 
 fn has_usage(record: &Record) -> bool {

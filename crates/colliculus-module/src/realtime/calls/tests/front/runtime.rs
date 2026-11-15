@@ -60,7 +60,7 @@ impl CallSession for VoiceSession {
 }
 
 impl FrontFixture {
-    async fn attach_runtime(&self) -> mpsc::UnboundedSender<CallUpdate> {
+    pub(super) async fn attach_runtime(&self) -> mpsc::UnboundedSender<CallUpdate> {
         let token = self.token("reader", self.request()).await.unwrap();
         self.f
             .calls
@@ -137,7 +137,7 @@ impl FrontFixture {
             .map(|call| call.params)
             .collect()
     }
-    async fn end_runtime(&self) {
+    pub(super) async fn end_runtime(&self) {
         self.f
             .calls
             .ended("reader", CallEndedRequest::new(self.request().call_id))
@@ -171,12 +171,12 @@ fn answer(text: &str, finish: &str) -> RunnerReply {
         json!({"answer":text,"finish":finish,"usage":{"steps":0,"unreported_steps":0}}),
     )
 }
-async fn turns() {
+pub(super) async fn turns() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
 }
-async fn until(mut predicate: impl FnMut() -> bool) {
+pub(super) async fn until(mut predicate: impl FnMut() -> bool) {
     for _ in 0..10_000 {
         if predicate() {
             return;
