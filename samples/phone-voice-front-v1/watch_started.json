@@ -1,0 +1,15 @@
+{
+  "answer": {
+    "at_ms": 1000,
+    "call_id": "invented-call",
+    "type": "started"
+  },
+  "frame": "stream_data",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "invented-call"
+    }
+  },
+  "tag": "watch_started"
+}

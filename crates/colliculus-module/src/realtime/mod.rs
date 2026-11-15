@@ -13,7 +13,7 @@ pub use streams::{StreamCall, StreamInputs, Streams};
 use async_trait::async_trait;
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
-    realtime::{RealtimePurpose, TokenRequest},
+    realtime::TokenRequest,
 };
 
 /// Checks that must complete without routing admission, vendor work or writes.
@@ -54,20 +54,11 @@ pub fn check_local(
     Ok(())
 }
 
-/// Keep voice-front refusal after identity, reuse and membership, but before admission.
+/// Admit identity, call-id reuse and membership before engine or routing work.
 pub async fn check_token(
     checks: &dyn TokenChecks,
     principal: &str,
     request: &TokenRequest,
-) -> Result<(), Refusal> {
-    check_token_staged(checks, principal, request, false).await
-}
-
-pub(crate) async fn check_token_staged(
-    checks: &dyn TokenChecks,
-    principal: &str,
-    request: &TokenRequest,
-    voice_front: bool,
 ) -> Result<(), Refusal> {
     checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
@@ -79,14 +70,6 @@ pub(crate) async fn check_token_staged(
         cortexkit_role_media::check_caller_id(value, field).map_err(|_| audio::invalid(field))?;
     }
     checks.members(&request.agent_id).await?;
-    if request.purpose == RealtimePurpose::VoiceFront && !voice_front {
-        let mut refusal = permanent("front_unavailable");
-        refusal
-            .detail
-            .members
-            .insert("reason".into(), "front_not_served".into());
-        return Err(refusal);
-    }
     Ok(())
 }
 

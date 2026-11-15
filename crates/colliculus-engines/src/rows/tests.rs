@@ -230,6 +230,7 @@ fn live_transcription_rows_are_distinct_and_pin_only_documented_facts() {
     let live: Vec<_> = rows
         .iter()
         .filter(|row| matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
+        .filter(|row| row.engine.model == "gpt-live-transcribe")
         .collect();
     assert_eq!(
         live.iter().map(|row| row.key()).collect::<BTreeSet<_>>(),
@@ -381,6 +382,39 @@ fn realtime_rows_require_explicit_purposes() {
     );
     value["purposes"] = serde_json::json!([]);
     assert!(super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()]).is_err());
+}
+
+#[test]
+fn production_voice_front_row_pins_purpose_transcription_and_six_rates() {
+    let rows = super::compiled_rows().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| {
+            row.engine.kind == Kind::Realtime
+                && row.engine.provider == "openai"
+                && row.engine.model == "gpt-realtime-2.1"
+        })
+        .unwrap();
+    assert_eq!(
+        row.purposes,
+        [cortexkit_role_media::realtime::RealtimePurpose::VoiceFront]
+    );
+    assert_eq!(
+        row.transcription_model.as_deref(),
+        Some("gpt-live-transcribe")
+    );
+    assert_eq!(
+        row.rate_keys,
+        [
+            "rate.input",
+            "rate.cache_read",
+            "rate.output",
+            "rate.input_audio",
+            "rate.cached_input_audio",
+            "rate.output_audio"
+        ]
+    );
+    assert_eq!(row.path, "realtime/client_secrets");
 }
 
 #[test]

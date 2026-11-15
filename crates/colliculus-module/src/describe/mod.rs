@@ -34,6 +34,7 @@ impl EngineCatalog {
                     Group::BiasPacks,
                     Group::StreamTranscribe,
                     Group::Realtime,
+                    Group::VoiceFront,
                 ],
                 engines,
             )

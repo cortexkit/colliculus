@@ -46,14 +46,14 @@ fn stream_audio_and_end_are_ordinary_scoped_json_requests() {
 }
 
 #[test]
-fn front_unavailable_preserves_the_unserved_reason() {
+fn front_unavailable_preserves_the_no_head_reason() {
     let value = json!({
-        "code":"front_unavailable", "message":"Voice front is not served",
-        "detail":{"class":"permanent","reason":"front_not_served"}
+        "code":"front_unavailable", "message":"Voice front has no head",
+        "detail":{"class":"permanent","reason":"no_head"}
     });
     let refusal: Refusal = serde_json::from_value(value.clone()).unwrap();
     assert!(!refusal.detail.class.is_retryable());
-    assert_eq!(refusal.detail.members["reason"], "front_not_served");
+    assert_eq!(refusal.detail.members["reason"], "no_head");
     assert_eq!(serde_json::to_value(refusal).unwrap(), value);
 }
 

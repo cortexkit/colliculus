@@ -1,0 +1,24 @@
+{
+  "answer": {
+    "result": {
+      "connect_url": "https://127.0.0.1/v1/realtime/calls",
+      "expires_at_ms": 61000,
+      "model": "gpt-realtime-2.1",
+      "provider": "openai",
+      "token": "invented-not-a-valid-secret",
+      "token_ref": "example-token-reference"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "invented-agent",
+      "call_id": "invented-call",
+      "decision_id": "invented-decision",
+      "model": "gpt-realtime-2.1",
+      "purpose": "voice_front"
+    }
+  },
+  "tag": "token_ok"
+}

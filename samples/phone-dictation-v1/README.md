@@ -1,5 +1,7 @@
 # Phone dictation exchanges
 
+Tag: `phone-dictation-v1.1`. Token success includes `connect_url`.
+
 Each JSON file is one management exchange generated from the served handler.
 `request` is the
 Callosum body, with the contract's qualified `method` and its `params`.
@@ -17,7 +19,6 @@ The fixed generated tags are:
 - `token_call_id_reuse`
 - `token_unsupported`
 - `token_realtime_lane_full`
-- `token_front_unavailable`
 - `token_vendor_unavailable`
 - `call_started_ok`
 - `call_started_call_id_reuse`
@@ -28,10 +29,9 @@ The fixed generated tags are:
 - `watch_ended`
 
 These are independent snapshots, not a sequence to replay. Every id and secret
-is invented. The successful token is for dictation; the `voice_front` refusal
-demonstrates an unserved purpose. `tool_call` watch events come with the deferred
-voice-front implementation in step 5b; the dictation handler does not serve
-them, so none is sampled.
+is invented. The successful token is for dictation. Voice-front token success,
+readiness refusals and `tool_call` watch events are in `phone-voice-front-v1`.
+Dictation sessions have no tools, so none is sampled here.
 
 `crates/colliculus-module/tests/samples/served.rs` prepares an isolated real
 assembly for each request, with the same scripted vendor boundary as the

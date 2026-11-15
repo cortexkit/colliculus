@@ -80,7 +80,6 @@ fn phone_dictation_samples_match_the_contract() {
             "call_started_token_call_mismatch",
             "call_started_vendor_call_mismatch",
             "token_call_id_reuse",
-            "token_front_unavailable",
             "token_ok",
             "token_realtime_lane_full",
             "token_unknown_agent",
@@ -136,10 +135,6 @@ fn phone_dictation_samples_match_the_contract() {
                     );
                 } else {
                     assert_eq!(exchange.frame, "error");
-                    if exchange.tag == "token_front_unavailable" {
-                        assert_eq!(request.purpose, RealtimePurpose::VoiceFront);
-                        assert_eq!(answer["detail"]["reason"], "front_not_served");
-                    }
                 }
             }
             "realtime.call_started" => {

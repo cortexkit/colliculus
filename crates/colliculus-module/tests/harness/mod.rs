@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
 
 mod empty;
+mod front;
 mod inputs;
 mod live;
 mod real;
@@ -73,6 +74,7 @@ pub struct Fixtures {
     pub routing: Arc<RwLock<RoutingPeerFake>>,
     pub vendor: Arc<RwLock<RecordingVendor>>,
     pub catalog: Arc<RwLock<EngineCatalog>>,
+    pub runner: colliculus_module::peers::fake::RunnerFake,
     access: Arc<RwLock<Access>>,
     packs: Arc<RwLock<Packs>>,
     held: Arc<RwLock<BTreeSet<String>>>,
@@ -118,6 +120,7 @@ impl Harness {
             routing,
             vendor: Arc::new(RwLock::new(RecordingVendor::new())),
             catalog: Arc::new(RwLock::new(EngineCatalog::default())),
+            runner: colliculus_module::peers::fake::RunnerFake::new(),
             access: Arc::default(),
             packs: Arc::default(),
             held: Arc::default(),
@@ -219,8 +222,8 @@ pub fn run_case(name: &str) -> Outcome {
 
 #[async_trait]
 impl MediaSubject for Harness {
-    async fn configure_voice_front(&self, _: &str, _: Option<&str>) -> SubjectResult<()> {
-        // Dictation does not configure the voice front, which remains unserved.
+    async fn configure_voice_front(&self, _: &str, reason: Option<&str>) -> SubjectResult<()> {
+        front::configure(&self.fixtures, reason);
         Ok(())
     }
 
@@ -426,6 +429,20 @@ impl MediaSubject for Harness {
                 .collect();
         }
         self.fixtures.inputs.configure_agents(&principals.agents);
+        front::configure(&self.fixtures, None);
+        for agent in &principals.agents {
+            self.fixtures
+                .packs
+                .write()
+                .unwrap()
+                .entry((agent.agent_id.clone(), "front".into()))
+                .or_insert_with(|| {
+                    json!({
+                        "version":"invented-front-v1", "persona":"Invented agent persona",
+                        "memories":[], "board":{}, "recent":[], "built_at_ms":0, "privacy":{}
+                    })
+                });
+        }
         *self.fixtures.access.write().unwrap() = (owners, readers);
         *instance = Self::start(&self.fixtures, &self.factory).await?;
         Ok(())

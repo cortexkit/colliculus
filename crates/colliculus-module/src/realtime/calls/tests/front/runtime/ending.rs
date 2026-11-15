@@ -41,6 +41,68 @@ fn held(reply: RunnerReply) -> (RunnerReply, Arc<Notify>, Arc<Notify>) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn restart_during_fork_cleanup_does_not_release_an_acknowledged_admission_again() {
+    let f = FrontFixture::new();
+    let (end, entered, _) = held(RunnerReply::Answer(
+        json!({"fork_id":"fork-1","ended":true}),
+    ));
+    f.runner.script("session.fork_end", vec![end]);
+    let _updates = f.attach_runtime().await;
+    f.end_runtime().await;
+    entered.notified().await;
+    until(|| f.f.releases() == 1).await;
+    assert!(f.f.row().cleanup_pending);
+    assert_eq!(f.f.row().forks.len(), 1);
+    f.f.calls.shutdown().await;
+    f.f.calls.recover().await.unwrap();
+    assert_eq!(
+        f.f.releases(),
+        1,
+        "fork cleanup must not replay an acknowledged admission release"
+    );
+    f.f.calls.settled();
+    turns().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_before_release_marker_write_retries_the_same_event_id() {
+    let f = FrontFixture::new();
+    let _updates = f.attach_runtime().await;
+    f.f.sql("CREATE TRIGGER fail_release_marker BEFORE UPDATE ON realtime_records WHEN json_extract(NEW.body, '$.admission_released') = 1 BEGIN SELECT RAISE(FAIL, 'injected release marker failure'); END;");
+    f.end_runtime().await;
+    until(|| f.f.releases() == 1).await;
+    turns().await;
+    assert!(!f.f.row().admission_released);
+    assert!(f.f.row().cleanup_pending);
+    assert!(
+        f.ends().is_empty(),
+        "fork cleanup must wait for the durable release marker"
+    );
+    f.f.calls.shutdown().await;
+    f.f.sql("DROP TRIGGER fail_release_marker");
+    f.f.calls.recover().await.unwrap();
+    assert_eq!(f.f.releases(), 2);
+    assert!(f.f.row().admission_released);
+    let ids: Vec<_> =
+        f.f.peers
+            .observations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|value| value["kind"] == "run_finished")
+            .map(|value| value["event_id"].clone())
+            .collect();
+    assert_eq!(
+        ids[0], ids[1],
+        "recovery retries an uncommitted release under its stable id"
+    );
+    f.f.calls.settled();
+    turns().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn answer_waits_for_final_read_but_cleanup_never_blocks_transcript_or_lease() {
     let f = FrontFixture::new();
     f.adapter.hangup_blocked.store(true, Ordering::SeqCst);
@@ -306,7 +368,7 @@ async fn prepare_returning_at_closing_is_recorded_and_transport_failure_survives
 #[tokio::test(start_paused = true)]
 async fn restart_tries_every_recorded_target_once_and_does_not_wait_in_recover() {
     let b = RunnerFake::new();
-    let f = FrontFixture::with_relocation(true, Some(b.clone()));
+    let f = FrontFixture::with_relocation(Some(b.clone()));
     f.describe(true);
     let updates = f.attach_runtime().await;
     let current = live(&f);
@@ -363,7 +425,7 @@ async fn restart_tries_every_recorded_target_once_and_does_not_wait_in_recover()
 #[tokio::test(start_paused = true)]
 async fn runner_ended_retiring_fork_keeps_same_id_on_relocated_target() {
     let b = RunnerFake::new();
-    let f = FrontFixture::with_relocation(true, Some(b.clone()));
+    let f = FrontFixture::with_relocation(Some(b.clone()));
     let (ask, entered, release) = held(answer("Invented answer", "tool_call_refused"));
     f.runner.script("session.fork_ask", vec![ask]);
     let updates = f.attach_runtime().await;

@@ -161,7 +161,8 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
             "usage_feed",
             "bias_packs",
             "stream_transcribe",
-            "realtime"
+            "realtime",
+            "voice-front/v1"
         ])
     );
     let manifest = serde_json::to_value(subject.handler().await.manifest().unwrap()).unwrap();
@@ -201,7 +202,8 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
             Group::UsageFeed,
             Group::BiasPacks,
             Group::StreamTranscribe,
-            Group::Realtime
+            Group::Realtime,
+            Group::VoiceFront
         ]
     );
     subject.shutdown().await.unwrap();

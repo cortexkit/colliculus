@@ -15,18 +15,18 @@ advertise streams or tokens before their implementations can serve them.
 ## 1. Expected kit failures
 
 Source: `cortexkit-role-media-conformance-0.2.7/src/checks/stream_realtime.rs:4-49`
-and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams and dictation
-now run through the production assembly. Five cases await the voice-front
-implementation (step 5b); the current provider always refuses that purpose `front_not_served`,
-and dictation sessions declare no tools:
+and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams, dictation
+and voice front run through the production assembly, with only vendor, core
+and runner boundaries scripted. One kit defect remains: kit 0.2.7 mints
+dictation for a tool_call case. This repository pins 0.2.7. Its
+`src/checks/stream_realtime.rs:946-947,1402-1428` mints a dictation token then
+expects a voice-front tool notification. Dictation sessions have no tools;
+production must not report a tool call that cannot occur. Only this exact
+failure is expected; every other case must pass:
 
 - `realtime_watch`
-- `realtime_front_unavailable`
-- `realtime_front_check_order`
-- `call_usage_per_billed_model`
-- `call_usage_duplicate_model`
 
-Every other case must pass. `NotApplicable` is never an expected failure.
+`NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
 `stream_audio_ended_no_grace`; `stream_audio_invalid_data` also checks invalid
 base64 and oversize retries against exact cumulative limits. All four run
@@ -69,21 +69,20 @@ The new hooks have default unsupported implementations. They describe the
 available seam, not a claim that the production assembly
 already connects the recording peer to a live engine.
 
-## 3. Unserved purpose and voice front
+## 3. Voice-front readiness
 
 Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:23-53,462-488` and
 `src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.7/src/subject.rs:196-204`.
 
-**Stop check: passed.** Media defines closed purposes `voice_front` and
-`dictation`, and permanent `front_unavailable {reason}` with an open reason
-string. It therefore admits `front_not_served`. The owner requires every
-`voice_front` token to receive that reason while the voice front is unserved;
-no `voice-front/v1` group is declared. Check owner/context readers, then
-`call_id_reuse`, then members, then this availability refusal, before routing.
-It holds no admission or slot, writes nothing, records no call and does not
-consume `call_id`. Dictation never receives it. The kit now exercises
-voice-front availability and its ordering; unsupported hooks remain explicit
-expected failures until the token implementation serves them.
+Media defines closed purposes `voice_front` and `dictation`, and permanent
+`front_unavailable {reason}` with an open reason string. Production declares
+`voice-front/v1`. After reader, reuse, member, purpose/model, catalog, price
+and credential checks, voice-front tokens locate the head and describe its
+runner. No head gives `no_head`, missing `fork_answer` gives `fork_unsupported`,
+and a refused prepare gives `fork_refused`. A transport, timeout or failure to
+build the agent's front context pack is transient `vendor_unavailable` with a
+5,000 ms retry hint. None holds
+a lane slot or admission. Dictation skips the core and runner readiness work.
 
 ## 4. SDK transport and watch wire shape
 
@@ -187,8 +186,9 @@ the audio cap is on decoded data, not its base64 representation.
   cumulative engine limit, which ends the stream (entry 9).
 - Token: admit owner/context readers first, otherwise `unknown_agent` without
   any read/admission; then `call_id_reuse`; then members (decision required,
-  unsupported model names `model`); then voice-front availability (entry 3);
-  then admission.
+  unsupported model names `model`); then purpose/model compatibility, catalog,
+  all row prices (including the row's transcription model), credential and
+  voice-front readiness (entry 3); then lane capacity, admission and mint.
 - Attach: first replay equal recorded requests, otherwise recorded/ended calls
   give `call_id_reuse`; then authenticate and check call/principal/expiry;
   then confirm vendor binding. Entry 6 gives the outcomes.
@@ -199,8 +199,9 @@ the audio cap is on decoded data, not its base64 representation.
 `realtime_lane_full` is a transient first-frame refusal in Streaming. The media
 contract does not fix its relative position among other validation failures or
 explicitly list it in Realtime. The owner's lane policy applies it to streams
-and tokens: take a slot after validation, **before admission, store write or
-vendor request**; full means none of those effects. Attach consumes its token's
+and tokens: take a slot after validation and voice-front runner work, **before
+admission, store write or vendor mint**. No slot is held across a runner call;
+if the lane is full after prepare, the token's fork is ended. Attach consumes its token's
 existing in-memory slot; entry 6 gives the restart refusal. No total order of unrelated
 submit-equivalent validations is specified by this registry version.
 
@@ -214,7 +215,10 @@ Expiry is no later than issue plus the described `token_max_ttl_ms` **and** no
 later than admission validity. The registry does not set a numeric TTL; the
 owner selects `token_max_ttl_ms = 60,000`. Each repeat mints a new token,
 reference and admission, keeps older tokens valid until expiry, and is not
-mutation-replay cached. The contract says the token request "stores nothing".
+mutation-replay cached. Every voice-front repeat prepares its own fork, named
+by its own reference; attach uses that reference's fork. A never-attached fork
+is ended best effort at token expiry once no in-time attach is binding. The
+contract says the token request "stores nothing".
 Unattached tokens write no usage. Served token replies and the phone-dictation
 samples include media 0.1.9's optional `connect_url`, now accepted by the phone
 reader (`media.realtime.token`, `CONTRACT.md:462-469`). It is the WebRTC offer
@@ -280,7 +284,7 @@ Source: `cortexkit-role-media-0.1.10/CONTRACT.md:462-519` (Realtime), with share
 
 Realtime explicitly names these token refusals: `unknown_agent`,
 `call_id_reuse`, `unsupported {field: "model"}` and permanent
-`front_unavailable {reason}` (open reason; entry 3 pins `front_not_served`).
+`front_unavailable {reason}` (open reason; entry 3 lists readiness outcomes).
 Member validation additionally uses the shared `invalid_params` rule
 (including missing `decision_id`).
 Its admission can return `routing_refused` under Routing admissions; Realtime
@@ -390,6 +394,14 @@ decision id and credential ref. `check_call_usage_records` (:268-289 of
 empty ended record. Finish and recovery publish both records atomically with
 the ended answer, retaining already reported spend across restart.
 
+A call's acknowledged `run_finished` release is durably marked separately from
+hangup and fork cleanup. The marker is written before call-end fork cleanup
+starts. Recovery skips an already acknowledged release while still retrying
+pending fork ends. If the acknowledgement was lost or the marker write failed,
+recovery resends the same stable event id; this is the at-least-once window.
+Legacy records without the marker decode as not released. The marker is local
+lifecycle state and is never part of the usage-feed record.
+
 Detailed response reports become the six billed vendor-reply token roles.
 Cached counts are subtracted only when their attribution is exact. Without
 cached-kind details, a cached total can be split only when it is zero or one
@@ -432,28 +444,25 @@ A realtime demand selects only declared realtime engines (then requirements,
 privacy and reachability filters), never a stream_transcribe engine. Media
 likewise says streams match stream_transcribe and tokens match realtime.
 
-The owner therefore requires two distinct future OpenAI declarations:
+The shipped OpenAI declarations distinguish stream and token work:
 
 | kind | provider | model | purpose |
 | --- | --- | --- | --- |
 | `stream_transcribe` | `openai` | `gpt-live-transcribe` | computer transcription stream |
 | `realtime` | `openai` | `gpt-live-transcribe` | dictation token/call |
+| `realtime` | `openai` | `gpt-realtime-2.1` | voice-front token/call |
 
-Both price against the same Fusiform row's `rate.input_audio.per_second`.
+The first two price against the same Fusiform row's `rate.input_audio.per_second`.
+The voice-front row declares all six token rate keys and names
+`gpt-live-transcribe` as its transcription model for seconds pricing and usage.
 Realtime formats are informative call audio. Identity/duplicate checks use
 `(kind, provider, model)`, so these are distinct engines. The token consumer
-remains `colliculus.dictation_token` of kind `realtime`. The focused routing
+names are `colliculus.dictation_token` and `colliculus.voice_front_token`, both
+kind `realtime`, with `callosum` as selector. Colliculus checks row purposes
+itself because routing filters by kind, not purpose. The focused routing
 test in `tests/contract_facts.rs` proves exact-kind filtering and accepts the
-two declarations without advertising unsupported production engines.
-
-Repository migration warning: `EngineRow::key` and the `EngineKey` alias in
-`crates/colliculus-engines/src/rows.rs:21,60-63` currently use
-`(provider, model)`. The engine implementation must migrate these keys and
-their consumers to `(kind, provider, model)` before adding the realtime-kind
-row. There is no `EngineKey` definition in colliculus-core at this revision;
-any core changes discovered during that migration must be explicitly included
-in the engine implementation's approved scope rather than added as an
-unreviewed prerequisite.
+dual-kind declarations. `EngineRow::key` and `EngineKey` use
+`(kind, provider, model)`, so both transcription paths coexist without collision.
 
 ## 12. Unattached admission validity and attach deadline
 

@@ -10,6 +10,7 @@ use colliculus_core::context::{
 use cortexkit_role_media::bias::{ContextAnswer, ContextRequest, FrontPack};
 
 mod runtime;
+mod samples;
 mod usage;
 
 #[derive(Default)]
@@ -23,7 +24,7 @@ struct Directory {
 }
 
 #[tokio::test]
-async fn staged_token_checks_precede_catalog_runner_and_capacity() {
+async fn token_checks_precede_catalog_runner_and_capacity() {
     for (principal, call, agent, purpose, model, expected, checks) in [
         (
             "stranger",
@@ -88,18 +89,6 @@ async fn staged_token_checks_precede_catalog_runner_and_capacity() {
         assert_eq!(fixture.f.lane.in_use(), 0);
         fixture.f.calls.shutdown().await;
     }
-    let fixture = FrontFixture::staged(false);
-    fixture
-        .f
-        .sql("DELETE FROM catalog_records WHERE model='gpt-realtime-2.1'");
-    let error = fixture
-        .token("reader", fixture.request())
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "front_unavailable");
-    assert_eq!(error.detail.members["reason"], "front_not_served");
-    assert!(fixture.runner.calls().is_empty());
-    fixture.f.calls.shutdown().await;
 }
 
 #[tokio::test]
@@ -424,19 +413,12 @@ struct FrontFixture {
 }
 impl FrontFixture {
     fn new() -> Self {
-        Self::staged(true)
+        Self::with_relocation(None)
     }
-    fn staged(staged: bool) -> Self {
-        Self::with_relocation(staged, None)
+    fn with_relocation(relocated: Option<RunnerFake>) -> Self {
+        Self::with_transcription_model(relocated, "gpt-live-transcribe")
     }
-    fn with_relocation(staged: bool, relocated: Option<RunnerFake>) -> Self {
-        Self::with_transcription_model(staged, relocated, "gpt-live-transcribe")
-    }
-    fn with_transcription_model(
-        staged: bool,
-        relocated: Option<RunnerFake>,
-        transcription_model: &str,
-    ) -> Self {
+    fn with_transcription_model(relocated: Option<RunnerFake>, transcription_model: &str) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
@@ -492,7 +474,7 @@ impl FrontFixture {
         };
         let adapter = Arc::new(VoiceAdapter::default());
         let services = crate::service::assemble(crate::service::AssemblyInputs {
-            voice_front: staged.then_some(front),
+            voice_front: Some(front),
             stream_engines: None,
             realtime_engines: Some(
                 rows.iter()

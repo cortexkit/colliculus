@@ -185,7 +185,7 @@ async fn replay(sample: &Exchange) -> Exchange {
     let call_id = call.params["call_id"].as_str().unwrap().to_owned();
 
     match sample.tag.as_str() {
-        "token_ok" | "token_unknown_agent" | "token_unsupported" | "token_front_unavailable" => {}
+        "token_ok" | "token_unknown_agent" | "token_unsupported" => {}
         "token_call_id_reuse" => end(&subject, &call_id).await,
         "token_realtime_lane_full" => {
             let limit = subject.fixtures.config.read().unwrap().realtime_concurrency;

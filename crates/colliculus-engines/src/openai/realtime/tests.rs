@@ -603,11 +603,26 @@ fn only_realtime_rows_offer_the_call_boundary() {
         .iter()
         .filter(|row| row.realtime_adapter(Duration::from_secs(1)).is_some())
         .collect::<Vec<_>>();
-    assert_eq!(served.len(), 1);
     assert_eq!(
-        served[0].engine.kind,
-        cortexkit_role_media::describe::Kind::Realtime
+        served
+            .iter()
+            .map(|row| (
+                row.engine.kind.clone(),
+                row.engine.provider.as_str(),
+                row.engine.model.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                cortexkit_role_media::describe::Kind::Realtime,
+                "openai",
+                "gpt-live-transcribe"
+            ),
+            (
+                cortexkit_role_media::describe::Kind::Realtime,
+                "openai",
+                "gpt-realtime-2.1"
+            ),
+        ]
     );
-    assert_eq!(served[0].engine.provider, "openai");
-    assert_eq!(served[0].engine.model, "gpt-live-transcribe");
 }

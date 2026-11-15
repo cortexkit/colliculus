@@ -338,7 +338,8 @@ This section applies only to `voice_front`. Dictation retains the preceding
 section's exact mint body, terminal-error behavior and observed response usage.
 Fixtures live in `openai/realtime/tests/voice.rs`, with a source URL beside each
 wire shape. They are local HTTP/WebSocket fakes, not evidence from a live voice
-session. This section does not enable `voice_front` in production.
+session. Production declares this model only with the voice-front runtime and
+its two-model usage accounting present.
 
 ### 1. Mint configuration and the nested transcription ambiguity
 
@@ -502,6 +503,57 @@ events, or treating absence of an error as success.
 The [conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations)
 states: “The maximum duration of a Realtime session is **60 minutes**.” This is
 the generic session limit, not the token lifetime or a separate nested-ASR limit.
+
+### 6. Operator live-smoke checklist
+
+Only the phone opens voice-front calls. An operator using a Direct client
+(a daemon connection without a module launch identity) is not the phone's
+context-reader identity and cannot reliably mint its token, watch its call, or
+query sends made as colliculus. Do not borrow module credentials, weaken the
+principal checks, or treat a Direct-client refusal as a vendor failure. The
+automated assembly tests use fake peers; they do not replace this live check.
+
+Before the first voice-front rollout, give Astrocyte the generated
+`samples/astrocyte-voice-call-v1/` request, exact served usage page and
+SHA256SUMS digest. Obtain its confirmation that both records are understood.
+Then, with the candidate placed for an operator-supervised phone check:
+
+1. The person calls an agent with a real head on a runner declaring
+   `fork_answer`. Note the exact `call_id` and attested phone principal without
+   recording a key or token. The person makes one `ask`, then one `hand_off`,
+   and ends the call. The phone verifies one `tool_call` watch event for each,
+   carrying `tool: "ask"` and `tool: "hand_off"`, and the `ended` event.
+2. The operator reads colliculus's existing SQLite store in read-only mode.
+   Decode `usage_entries.bytes` for that principal and call id. Require exactly
+   two distinct `ended` records sharing the call and decision: `gpt-realtime-2.1`
+   with token roles actually reported, including `input_audio` and
+   `output_audio`, and `gpt-live-transcribe` with billed `input_audio` seconds.
+   For detailed response usage, check all six token roles, including
+   `cached_input_audio` when reported. Do not infer missing usage from call
+   duration or require a positive cached count on a cache miss.
+3. Wait for the configured Astrocyte reader's `usage.ack` watermark in
+   `usage_watermark.through_seq` (row `id = 1`) to reach the higher of the two entry sequence
+   numbers. Do not call `usage.ack` as the operator. Send both record ids, model
+   names and measurements to Astrocyte's owner for a priced-entry confirmation
+   from its own ledger; ingestion acknowledgement alone does not prove pricing.
+4. Derive the first hand-off id with media's
+   `hand_off_send_id(call_id, principal, 1)`. Remove its final `-1` to obtain
+   the shared prefix, and append `-end` for the transcript id. The head checks
+   the target session's chat for the framed person's hand-off and the end
+   transcript under those ids (or their single `-r2` retry ids). Runner
+   `send.status` is caller-scoped: an operator must not query colliculus's
+   sends as another identity. Confirm delivery or accepted pending delivery
+   with the runner owner when the chat has not shown the message yet.
+5. Confirm the documentation ambiguities against the real responding session:
+   nested `audio.input.transcription.model: "gpt-live-transcribe"` works and
+   produces duration usage; server-side WebRTC output-buffer speech events are
+   visible; and `session.updated` echoes the effective instructions after an
+   update. Record only event types, counts and a boolean echo comparison, never
+   spoken text, instructions, questions, answers, audio or credentials.
+
+Keep the record ids, derived send ids, acknowledgement and each owner's
+confirmation in the operator's private verification record. None of these
+manual observations is claimed by a passing local fake or by the sample hashes.
 
 ## Gemini Live Transcription — `gemini-3.5-transcribe-live`
 

@@ -47,8 +47,7 @@ pub struct AssemblyInputs {
         Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::stream::StreamEngine>>>,
     pub realtime_engines:
         Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>>>,
-    /// Only test-fake builds can enable voice-front tokens; production startup supplies None.
-    #[cfg(feature = "test-fakes")]
+    /// Session-bound core and runner peers for the voice front.
     pub voice_front: Option<crate::realtime::VoiceFrontInputs>,
     pub rows: Vec<EngineRow>,
     pub catalog: Arc<CatalogService>,
@@ -65,7 +64,6 @@ pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<Engine>>>,
 ) -> Result<Services, Refusal> {
-    #[cfg(feature = "test-fakes")]
     let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {
         store,
@@ -96,7 +94,6 @@ pub(super) fn assemble_with_declared(
         config: config.clone(),
     })?
     .with_adapters(realtime_engines);
-    #[cfg(feature = "test-fakes")]
     let calls = calls.with_voice_front(voice_front);
     let calls = Arc::new(calls);
     let streams = Arc::new(

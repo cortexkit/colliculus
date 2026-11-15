@@ -1,0 +1,16 @@
+{
+  "answer": {
+    "result": {
+      "call_id": "invented-call",
+      "status": "ended"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "invented-call"
+    }
+  },
+  "tag": "call_ended"
+}

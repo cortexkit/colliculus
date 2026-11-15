@@ -452,16 +452,8 @@ impl Handler {
                     members.entry("decision_id").or_insert_with(|| json!(""));
                 }
                 let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
-                crate::realtime::check_token_staged(
-                    self.0.token_checks.as_ref(),
-                    principal,
-                    &request,
-                    services
-                        .calls
-                        .as_ref()
-                        .is_some_and(|calls| calls.serves_voice_front()),
-                )
-                .await?;
+                crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
+                    .await?;
                 check_id(&request.call_id, "call_id")?;
                 if request.decision_id.is_empty() {
                     return Err(invalid("decision_id"));

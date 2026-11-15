@@ -979,7 +979,11 @@ async fn hanging_hangup_or_vault_never_delays_answer_release_or_restart_ready() 
         f.calls.settled();
         assert!(f.row().cleanup_pending);
         until(|| !f.row().cleanup_pending).await;
-        assert_eq!(f.releases(), 2);
+        assert_eq!(
+            f.releases(),
+            1,
+            "an acknowledged release survives pending hangup cleanup"
+        );
         f.calls.shutdown().await;
     }
 }

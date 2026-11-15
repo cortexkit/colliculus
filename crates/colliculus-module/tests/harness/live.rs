@@ -322,14 +322,38 @@ impl RealtimeEngine for Adapter {
         {
             return Err(failed(ClassifiedOutcome::Refused));
         }
-        let measurements: Vec<Measurement> =
-            serde_json::from_value(usage).expect("recording vendor measurements");
+        let (measurements, transcription): (Vec<Measurement>, Vec<Measurement>) =
+            if let Some(models) = usage.get("models").and_then(Value::as_array) {
+                let routed = models
+                    .iter()
+                    .find(|model| model["model"] == self.model)
+                    .unwrap();
+                let companion = models
+                    .iter()
+                    .find(|model| model["model"] != self.model)
+                    .unwrap();
+                (
+                    serde_json::from_value(routed["measurements"].clone()).unwrap(),
+                    serde_json::from_value(companion["measurements"].clone()).unwrap(),
+                )
+            } else {
+                (
+                    serde_json::from_value(usage).expect("recording vendor measurements"),
+                    vec![],
+                )
+            };
+        let mut updates = VecDeque::from([CallUpdate::Usage(measurements.clone())]);
+        if request.purpose == cortexkit_role_media::realtime::RealtimePurpose::VoiceFront {
+            updates.push_back(CallUpdate::TranscriptionUsage(transcription));
+        }
         Ok(Box::new(Call {
             report: CallReport {
                 measurements: measurements.clone(),
                 ..CallReport::default()
             },
-            usage: Some(measurements),
+            updates,
+            vendor,
+            session: request.call_id,
         }))
     }
     async fn hangup(&self, _: HangupRequest) -> Result<(), EngineFailure> {
@@ -339,23 +363,43 @@ impl RealtimeEngine for Adapter {
 
 struct Call {
     report: CallReport,
-    usage: Option<Vec<Measurement>>,
+    updates: VecDeque<CallUpdate>,
+    vendor: RecordingVendor,
+    session: String,
 }
 #[async_trait]
 impl CallSession for Call {
     fn sender(&self) -> Arc<dyn colliculus_engines::engine::realtime::CallSender> {
-        panic!("dictation does not send client events")
+        Arc::new(Sender)
     }
     async fn next_update(&mut self) -> Option<CallUpdate> {
-        if let Some(usage) = self.usage.take() {
-            return Some(CallUpdate::Usage(usage));
+        if let Some(update) = self.updates.pop_front() {
+            return Some(update);
         }
-        std::future::pending().await
+        loop {
+            if self.vendor.take_tool_calls(&self.session) > 0 {
+                return Some(CallUpdate::FunctionCall(FunctionCall {
+                    response_id: "invented-response".into(),
+                    call_id: "invented-tool-call".into(),
+                    name: "ask".into(),
+                    arguments: "{\"question\":\"Invented question\"}".into(),
+                }));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
     fn report(&self) -> CallReport {
         self.report.clone()
     }
     async fn hangup(&mut self) -> Result<(), EngineFailure> {
         Ok(())
+    }
+}
+
+struct Sender;
+#[async_trait]
+impl CallSender for Sender {
+    async fn send(&self, _: ClientEvent) -> Result<String, EngineFailure> {
+        Ok(format!("invented-event-{}", uuid::Uuid::new_v4()))
     }
 }

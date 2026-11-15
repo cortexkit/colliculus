@@ -193,14 +193,14 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
             "owner",
             "invented-agent",
             "invented-call",
-            "front_unavailable",
+            "realtime_lane_full",
             vec!["token.authorize", "token.reuse", "token.members"],
         ),
         (
             "reader",
             "invented-agent",
             "invented-call",
-            "front_unavailable",
+            "realtime_lane_full",
             vec!["token.authorize", "token.reuse", "token.members"],
         ),
     ] {
@@ -213,10 +213,6 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
             .await
             .unwrap_err();
         assert_eq!(refusal.code, expected);
-        if expected == "front_unavailable" {
-            assert_eq!(refusal.detail.members["reason"], "front_not_served");
-            assert_eq!(refusal.detail.class, RefusalClass::Permanent);
-        }
         assert_eq!(
             *recording.calls.lock().unwrap(),
             checks,
@@ -288,6 +284,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
             consumer("voice_message", "transcribe"), consumer("speech", "synthesize"),
             consumer("image", "image"), consumer("video", "video"),
             consumer("dictation_token", "realtime"),
+            consumer("voice_front_token", "realtime"),
         ]})
     );
     let declared = cortexkit_role_routing::parse_consumer_declarations_serving(
@@ -295,7 +292,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(declared.consumers.len(), 5);
+    assert_eq!(declared.consumers.len(), 6);
     let current = manifest().unwrap();
     assert_eq!(
         json!(current.role_declarations["routing/v1"]),
@@ -310,7 +307,8 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
             "usage_feed",
             "bias_packs",
             "stream_transcribe",
-            "realtime"
+            "realtime",
+            "voice-front/v1"
         ])
     );
     assert!(facts

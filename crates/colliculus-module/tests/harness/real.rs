@@ -23,14 +23,55 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
             )
         })
         .collect();
-    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
+    let (mut rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
+    for row in &mut rows {
+        if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
+            && row.engine.provider == "fixture"
+        {
+            row.transcription_model = Some("companion-transcribe".into());
+        }
+    }
+    let mut priced_rows = rows.clone();
+    for row in rows
+        .iter()
+        .filter(|row| row.engine.kind == cortexkit_role_media::describe::Kind::Realtime)
+    {
+        let mut transcription = row.clone();
+        transcription.engine.model = row.transcription_model.clone().unwrap();
+        transcription.rate_keys = vec!["rate.input_audio.per_second".into()];
+        priced_rows.push(transcription);
+    }
+    let bases: BTreeMap<_, _> = priced_rows
+        .iter()
+        .map(|row| {
+            (
+                row.key(),
+                colliculus_engines::rows::seed_wire_api(&row.engine.provider)
+                    .unwrap_or("http://127.0.0.1")
+                    .to_owned(),
+            )
+        })
+        .collect();
     let catalog = colliculus_module::service::fake::synthetic_catalog(
         fixtures.store.clone(),
-        &rows,
-        bases.as_ref(),
+        &priced_rows,
+        &bases,
     );
+    let context = Arc::new(colliculus_module::context::with_inputs(
+        fixtures.inputs.clone(),
+        clock.clone(),
+        &config,
+    ));
+    let runner = fixtures.runner.clone();
     assemble(AssemblyInputs {
-        voice_front: None,
+        voice_front: Some(colliculus_module::realtime::VoiceFrontInputs {
+            directory: Arc::new(colliculus_module::context::DirectoryInputs::new(
+                fixtures.inputs.clone(),
+            )),
+            context: context.clone(),
+            runner: Arc::new(move |_| runner.client(std::time::Duration::from_secs(1))),
+            leases: fixtures.inputs.clone(),
+        }),
         stream_engines: inject.then(|| {
             facts
                 .iter()
@@ -80,11 +121,7 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         routing: Arc::new(fixtures.routing.read().unwrap().client()),
         vault: Arc::new(ScopedVault::new(fixtures.vault.clone())),
         inventory: fixtures.inventory.read().unwrap().clone(),
-        context: Arc::new(colliculus_module::context::with_inputs(
-            fixtures.inputs.clone(),
-            clock,
-            &config,
-        )),
+        context,
         engines,
         rows,
         catalog,

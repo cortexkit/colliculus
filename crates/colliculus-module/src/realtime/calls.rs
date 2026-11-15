@@ -133,14 +133,9 @@ impl Calls {
         })
     }
 
-    #[cfg(feature = "test-fakes")]
     pub(crate) fn with_voice_front(mut self, front: Option<VoiceFrontInputs>) -> Self {
         self.front = front;
         self
-    }
-
-    pub(crate) fn serves_voice_front(&self) -> bool {
-        self.front.is_some()
     }
 
     pub(crate) fn check_purpose_model(&self, request: &TokenRequest) -> Result<(), Refusal> {
@@ -297,17 +292,31 @@ impl Calls {
         ))
     }
 
-    async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) {
+    async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) -> bool {
         let request =
             AccountObserveRequest::new(format!("{}/{suffix}", admission.admission.id), kind)
                 .with_admission_id(&admission.admission.id)
                 .with_observed_at_ms(self.now());
-        let _ = tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(request))
-            .await;
+        matches!(
+            tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(request))
+                .await,
+            Ok(Ok(_))
+        )
     }
     async fn release(&self, admission: &AccountForAnswer) {
         self.observe(admission, ObserveKind::RunFinished, "finished")
             .await;
+    }
+
+    async fn release_record(&self, record: &Record) -> bool {
+        record.admission_released
+            || (self
+                .observe(&record.admission, ObserveKind::RunFinished, "finished")
+                .await
+                && self
+                    .store
+                    .mark_admission_released(&record.usage.record_id)
+                    .is_ok())
     }
 
     async fn hangup(&self, record: &Record) {
@@ -373,11 +382,11 @@ impl Calls {
 
     pub async fn recover(&self) -> Result<(), Refusal> {
         let records = self.store.recover(self.now())?;
-        for record in records
+        for mut record in records
             .into_iter()
             .filter(|record| matches!(record.work, Work::Call { .. }))
         {
-            self.release(&record.admission).await;
+            record.admission_released = self.release_record(&record).await;
             self.recovery.lock().unwrap().push(record);
         }
         Ok(())
@@ -389,7 +398,7 @@ impl Calls {
                 let hangup = service.hangup(&record);
                 let forks = async {
                     let mut attempts = futures_util::stream::FuturesUnordered::new();
-                    for fork in &record.forks {
+                    for fork in record.forks.iter().filter(|_| record.admission_released) {
                         attempts.push(async {
                             if let Some(front) = &service.front {
                                 let runner = (front.runner)(&fork.target);
@@ -402,7 +411,9 @@ impl Calls {
                     while attempts.next().await.is_some() {}
                 };
                 tokio::join!(hangup, forks);
-                let _ = service.store.clear_cleanup(&record.usage.record_id);
+                if record.admission_released {
+                    let _ = service.store.clear_cleanup(&record.usage.record_id);
+                }
             });
         }
     }

@@ -123,9 +123,12 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         .iter()
         .map(|row| (row.key(), row.adapter(timeout)))
         .collect();
-    let directory = Arc::new(crate::context::DirectoryInputs::new(Arc::new(
-        crate::context::SubcContextInputs::new(consumer.clone(), options.clone(), timeout),
-    )));
+    let core = Arc::new(crate::context::SubcContextInputs::new(
+        consumer.clone(),
+        options.clone(),
+        timeout,
+    ));
+    let directory = Arc::new(crate::context::DirectoryInputs::new(core.clone()));
     let context = Arc::new(crate::context::with_directory(
         directory.clone(),
         clock.clone(),
@@ -138,12 +141,15 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let store = Arc::new(Mutex::new(store));
     let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks {
         readers: config.context_readers.clone(),
-        directory,
+        directory: directory.clone(),
         store: colliculus_core::realtime::RealtimeStore::new(store.clone()),
     });
     let catalog = Arc::new(CatalogService::new(
         store.clone(),
-        Arc::new(CatalogClient::with_consumer(consumer.clone(), options)),
+        Arc::new(CatalogClient::with_consumer(
+            consumer.clone(),
+            options.clone(),
+        )),
     ));
     let sets = Arc::new(EngineSets::new(
         rows.clone(),
@@ -161,8 +167,22 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     let handler = Handler::with_realtime(
         assemble_with_declared(
             AssemblyInputs {
-                #[cfg(feature = "test-fakes")]
-                voice_front: None,
+                voice_front: Some(crate::realtime::VoiceFrontInputs {
+                    directory,
+                    context: context.clone(),
+                    leases: core,
+                    runner: Arc::new({
+                        let consumer = consumer.clone();
+                        move |head| {
+                            crate::peers::runner::RunnerClient::live(
+                                consumer.clone(),
+                                head,
+                                options.clone(),
+                                timeout,
+                            )
+                        }
+                    }),
+                }),
                 stream_engines: None,
                 realtime_engines: None,
                 store,

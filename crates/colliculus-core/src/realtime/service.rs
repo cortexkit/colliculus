@@ -436,6 +436,16 @@ impl RealtimeStore {
         })
     }
 
+    /// Persist only after routing acknowledged the call's stable run_finished event.
+    /// A failed write leaves recovery free to resend that same event id.
+    pub fn mark_admission_released(&self, record_id: &str) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            record.admission_released = true;
+            save(tx, &record)
+        })
+    }
+
     /// Persist a new fork before sending it questions or beginning its cleanup.
     pub fn add_fork(&self, record_id: &str, fork: ForkRecord) -> Result<(), Refusal> {
         self.transaction(|tx| {
@@ -491,6 +501,7 @@ fn new_record(
         work,
         terminal: false,
         cleanup_pending: false,
+        admission_released: false,
         forks: Vec::new(),
     })
 }

@@ -10,7 +10,6 @@ use cortexkit_role_media::bias::{ContextAnswer, ContextRequest, FrontPack, PackP
 type RunnerFactory = dyn Fn(&HeadSession) -> RunnerClient + Send + Sync;
 
 /// The same directory, context service and session-bound runner client used by live peers.
-/// Only the test assembly can install this path; production refuses voice-front tokens.
 #[derive(Clone)]
 pub struct VoiceFrontInputs {
     pub directory: Arc<dyn ContextInputs>,
@@ -84,7 +83,7 @@ impl Calls {
         let inputs = self
             .front
             .as_ref()
-            .ok_or_else(|| front_unavailable("front_not_served"))?;
+            .ok_or_else(|| front_unavailable("no_head"))?;
         let head = tokio::time::timeout(self.timeout(), inputs.directory.locate_head(agent))
             .await
             .map_err(|_| unavailable())?

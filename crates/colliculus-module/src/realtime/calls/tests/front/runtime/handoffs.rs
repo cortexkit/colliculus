@@ -449,7 +449,7 @@ async fn relocation_keeps_ask_end_retry_and_polls_on_old_target_but_resend_uses_
     );
     b.script("session.fork_ask", vec![answer("new target", "end_turn")]);
     b.script("session.send", vec![receipt("pending")]);
-    let f = FrontFixture::with_relocation(true, Some(b.clone()));
+    let f = FrontFixture::with_relocation(Some(b.clone()));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     f.runner.script(
@@ -542,7 +542,7 @@ async fn failed_or_unsupported_relocation_keeps_old_fork_and_send_target() {
             "session.fork_prepare",
             vec![RunnerReply::Refused(json!({"code":"unavailable"}))],
         );
-        let f = FrontFixture::with_relocation(true, Some(b.clone()));
+        let f = FrontFixture::with_relocation(Some(b.clone()));
         f.runner
             .script("session.fork_ask", vec![answer("old target", "end_turn")]);
         f.runner.script("session.send", vec![receipt("pending")]);

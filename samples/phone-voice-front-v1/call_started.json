@@ -1,0 +1,18 @@
+{
+  "answer": {
+    "result": {
+      "call_id": "invented-call",
+      "vendor_session_id": "invented-vendor-call"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "realtime.call_started",
+    "params": {
+      "call_id": "invented-call",
+      "token_ref": "example-token-reference",
+      "vendor_session_id": "invented-vendor-call"
+    }
+  },
+  "tag": "call_started"
+}

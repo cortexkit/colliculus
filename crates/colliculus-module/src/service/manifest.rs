@@ -72,7 +72,10 @@ pub(super) fn manifest_for(
                 // an agent's behalf; declaring the capability lets the daemon route
                 // calls made inside a flow here, and the handler does not yet refuse
                 // such calls on every operation except `colliculus.unpriced_engines`.
-                provides: vec!["media-provider/v1".into()],
+                provides: vec![
+                    "media-provider/v1".into(),
+                    "head-session-voice-front/v1".into(),
+                ],
                 requires: vec![],
                 must_never_reach: vec![],
             }))
@@ -142,6 +145,7 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         // and Callosum, the only selector these names list, is refused there;
         // no local app selects today. A name is added with its first selector.
         consumer("dictation_token", Kind::Realtime),
+        consumer("voice_front_token", Kind::Realtime),
     ])
 }
 

@@ -61,6 +61,9 @@ pub struct Record {
     pub work: Work,
     pub terminal: bool,
     pub cleanup_pending: bool,
+    /// An acknowledged call-admission release must not replay while fork cleanup remains.
+    #[serde(default)]
+    pub admission_released: bool,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
 }

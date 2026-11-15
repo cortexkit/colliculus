@@ -409,7 +409,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     );
     assert_eq!(
         manifest.capabilities.as_ref().unwrap().provides,
-        ["media-provider/v1"]
+        ["media-provider/v1", "head-session-voice-front/v1"]
     );
     // Calls made inside a Basal flow (an automation acting for an agent) must
     // not reach colliculus until its handler refuses them on every other
@@ -472,7 +472,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"}],
-            "capabilities":{"provides":["media-provider/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1", "head-session-voice-front/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(),
@@ -493,6 +493,7 @@ fn expected_consumer_slot() -> Value {
         consumer("image", "image"),
         consumer("video", "video"),
         consumer("dictation_token", "realtime"),
+        consumer("voice_front_token", "realtime"),
     ]})
 }
 
@@ -505,7 +506,7 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(decoded.consumers.len(), 5);
+    assert_eq!(decoded.consumers.len(), 6);
     assert!(decoded
         .consumers
         .iter()

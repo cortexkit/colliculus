@@ -90,6 +90,35 @@ fn voice(f: &Fixture) -> Record {
 }
 
 #[test]
+fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
+    let f = Fixture::new();
+    let call = f.call("release-marker");
+    assert!(!call.admission_released);
+    let mut legacy = serde_json::to_value(&call).unwrap();
+    legacy.as_object_mut().unwrap().remove("admission_released");
+    let legacy: Record = serde_json::from_value(legacy).unwrap();
+    assert!(!legacy.admission_released);
+    f.live
+        .mark_admission_released(&call.usage.record_id)
+        .unwrap();
+    let reopened = RealtimeStore::new(f.db.clone());
+    let stored = reopened.call("alice", "release-marker").unwrap().unwrap();
+    assert!(stored.admission_released);
+    assert_eq!(stored.usage, call.usage);
+    assert_eq!(stored.forks, call.forks);
+    reopened
+        .mark_admission_released(&call.usage.record_id)
+        .unwrap();
+    assert!(
+        reopened
+            .call("alice", "release-marker")
+            .unwrap()
+            .unwrap()
+            .admission_released
+    );
+}
+
+#[test]
 fn companion_feed_failure_rolls_back_both_records_and_ended_answer() {
     let f = Fixture::new();
     let call = voice(&f);

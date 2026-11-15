@@ -200,17 +200,17 @@ impl Calls {
         let fork = live.fork.lock().unwrap().take();
         let service = self.clone();
         let fork_live = live.clone();
-        self.spawn(async move {
-            if let Some(fork) = fork {
-                service.end_live_fork(&fork_live, fork).await;
-            }
-        });
-        let service = self.clone();
-        let admission = record.admission.clone();
+        let cleanup = record.clone();
         let (released, release_done) = oneshot::channel();
         self.spawn(async move {
-            service.release(&admission).await;
-            let _ = released.send(());
+            let acknowledged = service.release_record(&cleanup).await;
+            let _ = released.send(acknowledged);
+            // Admission release is durable before cleanup can strand a fork across restart.
+            if acknowledged {
+                if let Some(fork) = fork {
+                    service.end_live_fork(&fork_live, fork).await;
+                }
+            }
         });
         {
             let record_agent = live
@@ -254,12 +254,14 @@ impl Calls {
             }
         }
         let _ = done.await;
-        let _ = release_done.await;
+        let acknowledged = release_done.await.unwrap_or(false);
         // A prepare already sent before closing may still return a fork to record and end.
         let _preparing = live.preparing.lock().await;
-        live.cleanup_ready
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.store.clear_cleanup(&record.usage.record_id);
+        if acknowledged {
+            live.cleanup_ready
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.store.clear_cleanup(&record.usage.record_id);
+        }
         self.live
             .lock()
             .unwrap()

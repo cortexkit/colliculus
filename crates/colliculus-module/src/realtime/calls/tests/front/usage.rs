@@ -2,6 +2,8 @@ use super::*;
 use colliculus_engines::engine::realtime::{InputTokenDetails, TokenDetails, TokenUsage};
 use cortexkit_role_media::usage::{Measure, MeasurementRole as Role, Source, Unit};
 
+mod samples;
+
 fn response(id: &str) -> CallUpdate {
     CallUpdate::ResponseDone {
         response_id: id.into(),
@@ -64,7 +66,7 @@ fn entries(f: &FrontFixture) -> Vec<UsageRecord> {
 
 #[tokio::test(start_paused = true)]
 async fn configured_transcription_model_controls_price_session_and_usage() {
-    let f = FrontFixture::with_transcription_model(true, None, "invented-transcription-model");
+    let f = FrontFixture::with_transcription_model(None, "invented-transcription-model");
     let error = f.token("reader", f.request()).await.unwrap_err();
     assert_eq!(error.detail.members["reason"], "no_catalog");
     assert!(f.runner.calls().is_empty());
