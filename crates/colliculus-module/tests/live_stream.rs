@@ -108,6 +108,10 @@ async fn live_stream() {
         )
         .await
         .unwrap_or_else(|_| panic!("could not open dictation stream"));
+    // The open is a separate request from the audio; give colliculus time to
+    // register the stream before the first chunk (see the readiness gap noted
+    // with the media contract owner).
+    sleep(Duration::from_millis(500)).await;
 
     let (sent, events, answer) = timeout(Duration::from_secs(120), async {
         let send = async {
@@ -124,7 +128,10 @@ async fn live_stream() {
                         CallOptions::default(),
                     )
                     .await
-                    .unwrap_or_else(|error| panic!("stream audio refused: {error}"));
+                    .map_err(|error| format!("stream audio refused: {error}"));
+                let Ok(reply) = reply else {
+                    return reply.map(|_| seq);
+                };
                 let _: StreamAudioAnswer = cortexkit_role_media::wire::read_reply(&reply)
                     .expect("audio acknowledgement shape");
                 seq += 1;
@@ -143,7 +150,7 @@ async fn live_stream() {
                 .unwrap_or_else(|_| panic!("stream end refused; inspect redacted diagnostics"));
             let _: StreamAudioAnswer =
                 cortexkit_role_media::wire::read_reply(&reply).expect("end acknowledgement shape");
-            seq
+            Ok(seq)
         };
         let receive = async {
             let mut count = 0;
@@ -151,14 +158,16 @@ async fn live_stream() {
                 let _: StreamEvent = serde_json::from_slice(&bytes).expect("stream event shape");
                 count += 1;
             }
-            let SubscriptionEnd::Response(reply) = stream.ended().await else {
-                panic!("stream ended without a response; inspect redacted diagnostics")
+            let end = stream.ended().await;
+            let SubscriptionEnd::Response(reply) = end else {
+                panic!("stream ended without a response: {end:?}")
             };
             let answer: StreamAnswer = cortexkit_role_media::wire::read_reply(&reply)
                 .expect("terminal stream answer shape");
             (count, answer)
         };
         let (sent, (events, answer)) = tokio::join!(send, receive);
+        let sent = sent.unwrap_or_else(|refusal| panic!("{refusal}; stream answer: {answer:?}"));
         (sent, events, answer)
     })
     .await
