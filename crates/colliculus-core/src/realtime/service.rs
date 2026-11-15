@@ -384,23 +384,44 @@ impl RealtimeStore {
     }
 
     /// Run after usage startup and before routing startup. The returned records
-    /// require releases before ready; calls also require hangups after routing's
-    /// startup observations have settled.
+    /// require a bounded release attempt before admitting callers, with failed retries
+    /// in the background. Calls also require hangups after routing startup settles.
     /// Keep their marks until both actions finish, even when hangup fails.
     pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
         self.transaction(|tx| {
             let records = {
                 let mut statement = tx
-                    .prepare("SELECT body FROM realtime_records ORDER BY record_id")
+                    .prepare("SELECT kind, body FROM realtime_records ORDER BY record_id")
                     .map_err(|_| storage())?;
                 let rows = statement
-                    .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })
                     .map_err(|_| storage())?;
-                rows.map(|row| decode(&row.map_err(|_| storage())?))
-                    .collect::<Result<Vec<Record>, Refusal>>()?
+                let mut records: Vec<Record> = Vec::new();
+                for row in rows {
+                    let (kind, body) = row.map_err(|_| storage())?;
+                    match decode(&body) {
+                        Ok(record) => records.push(record),
+                        // Unreadable legacy streams cannot safely name a routing admission.
+                        Err(_) if kind == "stream" => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                records
             };
             let mut pending = Vec::new();
             for mut record in records {
+                // Older stream writers cleared cleanup even when release was not acknowledged.
+                if record.terminal
+                    && matches!(record.work, Work::Stream { .. })
+                    && !record.admission_released
+                    && !record.cleanup_pending
+                {
+                    record.admission_release_attempted = true;
+                    record.cleanup_pending = true;
+                    save(tx, &record)?;
+                }
                 if !record.terminal {
                     if matches!(record.work, Work::Stream { .. }) {
                         record.usage.status = UsageStatus::Failed;
@@ -436,7 +457,16 @@ impl RealtimeStore {
         })
     }
 
-    /// Persist only after routing acknowledged the call's stable run_finished event.
+    /// Persist after a finish attempt; a crash before this write may resend its run_finished event id.
+    pub fn mark_admission_release_attempted(&self, record_id: &str) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            record.admission_release_attempted = true;
+            save(tx, &record)
+        })
+    }
+
+    /// Persist after routing acknowledged the stable run_finished event or retries expired.
     /// A failed write leaves recovery free to resend that same event id.
     pub fn mark_admission_released(&self, record_id: &str) -> Result<(), Refusal> {
         self.transaction(|tx| {
@@ -502,6 +532,7 @@ fn new_record(
         terminal: false,
         cleanup_pending: false,
         admission_released: false,
+        admission_release_attempted: false,
         forks: Vec::new(),
     })
 }

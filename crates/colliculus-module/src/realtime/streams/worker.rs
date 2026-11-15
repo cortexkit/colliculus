@@ -218,7 +218,7 @@ impl Streams {
             Err(error) => {
                 let _ = self.store.discard_stream_setup(&run.key.0, &run.key.1);
                 drop(run._permit.take());
-                self.release(&admission).await;
+                self.release(admission);
                 if let Some(accepted) = run.accepted.take() {
                     let _ = accepted.send(Err(error.clone()));
                 }
@@ -237,14 +237,12 @@ impl Streams {
         if let Some(accepted) = run.accepted.take() {
             let _ = accepted.send(Ok(()));
         }
-        let start = AccountObserveRequest::new(
-            format!("{admission_id}/started"),
-            ObserveKind::AdmissionStarted,
-        )
-        .with_admission_id(&admission_id)
-        .with_observed_at_ms(self.inputs.clock.now_ms());
-        let _ =
-            tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(start)).await;
+        let delivery = super::super::observations::Observations::new(&self.inputs);
+        let mut started = record.clone();
+        // Setup may have renewed while the vendor connection was pending.
+        started.admission = admission.clone();
+        let (released, release_done) = watch::channel(false);
+        self.spawn(async move { delivery.start(&started, release_done).await });
         let mut failure = self
             .read(
                 &mut run,
@@ -312,9 +310,15 @@ impl Streams {
             self.inputs.clock.now_ms(),
         );
         drop(run._permit.take());
-        self.release(&admission).await;
-        let written = written?;
-        self.store.clear_cleanup(&written.usage.record_id)?;
+        match written {
+            Ok(written) => self.release_record(written, Some(released)),
+            Err(error) => {
+                let mut cleanup = record;
+                cleanup.admission = admission;
+                self.release_record(cleanup, Some(released));
+                return Err(error);
+            }
+        }
         self.answer(
             &run.key.0,
             match failure {

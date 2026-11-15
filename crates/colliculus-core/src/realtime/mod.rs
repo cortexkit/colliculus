@@ -61,7 +61,10 @@ pub struct Record {
     pub work: Work,
     pub terminal: bool,
     pub cleanup_pending: bool,
-    /// An acknowledged call-admission release must not replay while fork cleanup remains.
+    /// An expired admission still owes its first finish, but not a second.
+    #[serde(default)]
+    pub admission_release_attempted: bool,
+    /// Routing acknowledged release, or a finish was attempted and its lease lapsed.
     #[serde(default)]
     pub admission_released: bool,
     #[serde(default)]

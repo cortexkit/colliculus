@@ -15,9 +15,11 @@ use cortexkit_role_media::{
     streams::Segment,
     usage::{Measure, Measurement, MeasurementRole as Role, Source, Unit},
 };
-use cortexkit_role_routing::observe::AccountObserveAnswer;
+use cortexkit_role_routing::observe::{AccountObserveAnswer, AccountObserveRequest, ObserveKind};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+mod release;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -31,6 +33,10 @@ struct Peers {
     calls: Mutex<Vec<(String, Value)>>,
     expired_admission: AtomicBool,
     vault_reads: AtomicUsize,
+    lease: AtomicU64,
+    admission_valid_until: AtomicU64,
+    finish: crate::realtime::observations::fake::Script,
+    start: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
@@ -42,12 +48,19 @@ impl RoutingService for Peers {
         let valid_until = if self.expired_admission.load(Ordering::SeqCst) {
             0_u64
         } else {
-            9999999999999_u64
+            match self.admission_valid_until.load(Ordering::SeqCst) {
+                0 => 9999999999999_u64,
+                value => value,
+            }
+        };
+        let lease = match self.lease.load(Ordering::SeqCst) {
+            0 => 9999999999999_u64,
+            value => value,
         };
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
             "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
-            "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":9999999999999_u64,"mode":"admit"},
+            "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":lease,"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
     }
@@ -58,7 +71,12 @@ impl RoutingService for Peers {
         self.calls
             .lock()
             .unwrap()
-            .push(("observe".into(), serde_json::to_value(request).unwrap()));
+            .push(("observe".into(), serde_json::to_value(&request).unwrap()));
+        match request.kind {
+            ObserveKind::RunFinished => self.finish.observe().await?,
+            ObserveKind::AdmissionStarted => self.start.observe().await?,
+            _ => {}
+        }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
     }
 }
@@ -368,6 +386,7 @@ impl Fixture {
             rows: vec![row],
             config: Config {
                 vendor_timeout_s: 1,
+                renewal_retry_ms: 100,
                 ..Config::default()
             },
         }));
@@ -1056,6 +1075,9 @@ async fn restart_records_only_persisted_usage_and_releases_once() {
             .iter()
             .all(|(_, value)| value["kind"] != "run_finished"));
         fixture.streams.recover().await.unwrap();
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
         fixture.streams.recover().await.unwrap();
         let record = fixture
             .streams

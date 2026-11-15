@@ -4,6 +4,7 @@ mod audio;
 mod calls;
 mod checks;
 mod lane;
+mod observations;
 mod streams;
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;

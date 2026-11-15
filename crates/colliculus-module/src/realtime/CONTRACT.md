@@ -390,13 +390,35 @@ decision id and credential ref. `check_call_usage_records` (:268-289 of
 empty ended record. Finish and recovery publish both records atomically with
 the ended answer, retaining already reported spend across restart.
 
-A call's acknowledged `run_finished` release is durably marked separately from
-hangup and fork cleanup. The marker is written before call-end fork cleanup
-starts. Recovery skips an already acknowledged release while still retrying
-pending fork ends. If the acknowledgement was lost or the marker write failed,
-recovery resends the same stable event id; this is the at-least-once window.
-Legacy records without the marker decode as not released. The marker is local
-lifecycle state and is never part of the usage-feed record.
+Stream and call `run_finished` releases retry in tracked background tasks until
+routing acknowledges them or retries expire at `lease_valid_until_ms`. Attempts
+and retries do not delay media answers, hangup, transcript delivery or the
+voice-front head-reader lease end. Each attempt is bounded by
+`renewal_retry_ms.max(1)` and, while still valid,
+the remaining lease; failed attempts wait that retry interval before trying
+again, stopping at expiry.
+During startup, recovery awaits one bounded attempt per pending record before
+admitting callers; failed retries remain background work.
+Every admission gets a first finish attempt even when it ends after expiry;
+there are no further sends after expiry. The durable
+`admission_release_attempted` marker distinguishes an expired first attempt from
+an expired retry after restart. Acknowledged and exhausted releases share the
+durable `admission_released` marker: neither needs further routing delivery.
+The marker is written before call-end fork cleanup starts, and stream cleanup
+is retained until the marker is written. Recovery skips marked releases while
+still retrying pending fork ends. If the acknowledgement was lost or the marker
+write failed, recovery resends the same stable event id; this is the at-least-once
+window. Legacy terminal streams whose cleanup was already cleared are also
+recovered when unmarked. These legacy streams already attempted release when
+they ended, so expired ones are marked without another send. Unreadable stream
+records are skipped because their admissions cannot be identified safely.
+Legacy records without the marker decode
+as not released. The marker is local lifecycle state, never usage-feed state.
+
+Stream `admission_started` observations also retry independently in the
+background, with a stable event id and the same retry interval. They stop on
+acknowledgement, `admission_valid_until_ms`, or acknowledged finish. Starts do
+not survive restart because streams cannot resume; only their releases recover.
 
 Detailed response reports become the six billed vendor-reply token roles.
 Cached counts are subtracted only when their attribution is exact. Without

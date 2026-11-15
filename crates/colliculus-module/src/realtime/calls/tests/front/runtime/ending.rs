@@ -82,6 +82,7 @@ async fn restart_before_release_marker_write_retries_the_same_event_id() {
     f.f.calls.shutdown().await;
     f.f.sql("DROP TRIGGER fail_release_marker");
     f.f.calls.recover().await.unwrap();
+    turns().await;
     assert_eq!(f.f.releases(), 2);
     assert!(f.f.row().admission_released);
     let ids: Vec<_> =

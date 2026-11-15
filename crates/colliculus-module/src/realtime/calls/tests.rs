@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 mod front;
+mod release;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -40,6 +41,7 @@ struct Peers {
     block_vault: AtomicBool,
     bad_host: AtomicBool,
     advance_on_read: AtomicU64,
+    finish: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
@@ -62,7 +64,10 @@ impl RoutingService for Peers {
         self.observations
             .lock()
             .unwrap()
-            .push(serde_json::to_value(request).unwrap());
+            .push(serde_json::to_value(&request).unwrap());
+        if request.kind == ObserveKind::RunFinished {
+            self.finish.observe().await?;
+        }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
     }
 }
@@ -247,6 +252,7 @@ impl Fixture {
             block_vault: AtomicBool::new(false),
             bad_host: AtomicBool::new(false),
             advance_on_read: AtomicU64::new(0),
+            finish: Default::default(),
         });
         let (updates, receive) = mpsc::unbounded_channel();
         let adapter = Arc::new(Adapter {
@@ -760,7 +766,7 @@ async fn catalog_refresh_changes_new_work_not_minted_attach_or_recovery_hangup()
     );
     f.calls.shutdown().await;
     f.calls.recover().await.unwrap();
-    assert_eq!(f.releases(), 1);
+    until(|| f.releases() == 1).await;
     assert_eq!(
         f.adapter.hangups.load(Ordering::SeqCst),
         0,
@@ -936,7 +942,7 @@ async fn failed_end_write_retries_without_duplicate_hangup_or_release() {
     f.updates.send(usage()).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     f.set(999999999);
-    until(|| f.releases() == 1 && f.adapter.hangups.load(Ordering::SeqCst) == 1).await;
+    until(|| f.row().admission_released && f.adapter.hangups.load(Ordering::SeqCst) == 1).await;
     assert!(!f.row().terminal);
     assert_eq!(
         f.calls.ended("reader", f.end()).await.unwrap_err().code,

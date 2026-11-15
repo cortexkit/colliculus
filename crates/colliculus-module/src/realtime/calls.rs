@@ -53,7 +53,7 @@ pub struct Calls {
     key: TokenReferenceKey,
     tokens: Mutex<HashMap<String, Arc<Token>>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
-    recovery: Mutex<Vec<Record>>,
+    recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(all(test, feature = "test-fakes"))]
     adapter: Mutex<Option<Arc<dyn RealtimeEngine>>>,
@@ -309,14 +309,10 @@ impl Calls {
     }
 
     async fn release_record(&self, record: &Record) -> bool {
-        record.admission_released
-            || (self
-                .observe(&record.admission, ObserveKind::RunFinished, "finished")
-                .await
-                && self
-                    .store
-                    .mark_admission_released(&record.usage.record_id)
-                    .is_ok())
+        super::observations::Observations::new(&self.inputs)
+            .release_record(record, None)
+            .await;
+        true
     }
 
     async fn hangup(&self, record: &Record) {
@@ -382,23 +378,30 @@ impl Calls {
 
     pub async fn recover(&self) -> Result<(), Refusal> {
         let records = self.store.recover(self.now())?;
-        for mut record in records
+        for record in records
             .into_iter()
             .filter(|record| matches!(record.work, Work::Call { .. }))
         {
-            record.admission_released = self.release_record(&record).await;
-            self.recovery.lock().unwrap().push(record);
+            let delivery = super::observations::Observations::new(&self.inputs);
+            let release = delivery.begin_release(&record, None).await;
+            let (released, release_done) = oneshot::channel();
+            self.spawn(async move {
+                delivery.retry_release(release).await;
+                let _ = released.send(());
+            });
+            self.recovery.lock().unwrap().push((record, release_done));
         }
         Ok(())
     }
     pub fn settled(self: &Arc<Self>) {
-        for record in std::mem::take(&mut *self.recovery.lock().unwrap()) {
+        for (record, release_done) in std::mem::take(&mut *self.recovery.lock().unwrap()) {
             let service = self.clone();
             self.spawn(async move {
                 let hangup = service.hangup(&record);
                 let forks = async {
+                    let released = release_done.await.is_ok();
                     let mut attempts = futures_util::stream::FuturesUnordered::new();
-                    for fork in record.forks.iter().filter(|_| record.admission_released) {
+                    for fork in record.forks.iter().filter(|_| released) {
                         attempts.push(async {
                             if let Some(front) = &service.front {
                                 let runner = (front.runner)(&fork.target);
@@ -409,9 +412,10 @@ impl Calls {
                     }
                     use futures_util::StreamExt;
                     while attempts.next().await.is_some() {}
+                    released
                 };
-                tokio::join!(hangup, forks);
-                if record.admission_released {
+                let (_, released) = tokio::join!(hangup, forks);
+                if released {
                     let _ = service.store.clear_cleanup(&record.usage.record_id);
                 }
             });

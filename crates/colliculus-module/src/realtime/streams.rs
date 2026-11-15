@@ -27,10 +27,7 @@ use cortexkit_role_media::{
     streams::{StreamAnswer, StreamEvent, StreamFailure, StreamRequest, StreamSuccess},
     usage::{ChargeBasis, UsageRecord, UsageStatus},
 };
-use cortexkit_role_routing::{
-    account::{AccountForAnswer, AccountForRequest},
-    observe::{AccountObserveRequest, ObserveKind},
-};
+use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -420,13 +417,33 @@ impl Streams {
         Duration::from_secs(self.inputs.config.vendor_timeout_s)
     }
 
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(tokio::spawn(future));
+    }
+
+    fn release_record(&self, record: Record, released: Option<watch::Sender<bool>>) {
+        let delivery = super::observations::Observations::new(&self.inputs);
+        let store = RealtimeStore::new(self.inputs.store.clone());
+        self.spawn(async move {
+            delivery.release_record(&record, released).await;
+            let _ = store.clear_cleanup(&record.usage.record_id);
+        });
+    }
+
     pub async fn shutdown(&self) {
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
+        loop {
+            let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+            if tasks.is_empty() {
+                break;
+            }
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
         }
         for (_, live) in self.live.lock().unwrap().drain() {
             live.audio.lock().unwrap().close();
@@ -439,22 +456,21 @@ impl Streams {
     pub async fn recover(&self) -> Result<(), Refusal> {
         for record in self.store.recover(self.inputs.clock.now_ms())? {
             if matches!(record.work, Work::Stream { .. }) {
-                self.release(&record.admission).await;
-                self.store.clear_cleanup(&record.usage.record_id)?;
+                let delivery = super::observations::Observations::new(&self.inputs);
+                let release = delivery.begin_release(&record, None).await;
+                let store = RealtimeStore::new(self.inputs.store.clone());
+                self.spawn(async move {
+                    delivery.retry_release(release).await;
+                    let _ = store.clear_cleanup(&record.usage.record_id);
+                });
             }
         }
         Ok(())
     }
 
-    async fn release(&self, admission: &AccountForAnswer) {
-        let request = AccountObserveRequest::new(
-            format!("{}/finished", admission.admission.id),
-            ObserveKind::RunFinished,
-        )
-        .with_admission_id(&admission.admission.id)
-        .with_observed_at_ms(self.inputs.clock.now_ms());
-        let _ = tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(request))
-            .await;
+    fn release(&self, admission: AccountForAnswer) {
+        let delivery = super::observations::Observations::new(&self.inputs);
+        self.spawn(async move { delivery.release(&admission).await });
     }
 
     async fn answer(&self, principal: &str, answer: StreamAnswer) -> Result<StreamAnswer, Refusal> {

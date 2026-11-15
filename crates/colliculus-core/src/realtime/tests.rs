@@ -90,20 +90,113 @@ fn voice(f: &Fixture) -> Record {
 }
 
 #[test]
+fn recovery_rearms_only_unreleased_terminal_legacy_stream_cleanup() {
+    let f = Fixture::new();
+    let old = f.stream("legacy", true);
+    f.live
+        .finish_stream("alice", "legacy", UsageStatus::Done, None, 20)
+        .unwrap();
+    f.live.clear_cleanup(&old.usage.record_id).unwrap();
+    let released = f.stream("released", true);
+    f.live
+        .finish_stream("alice", "released", UsageStatus::Done, None, 20)
+        .unwrap();
+    f.live
+        .mark_admission_released(&released.usage.record_id)
+        .unwrap();
+    f.live.clear_cleanup(&released.usage.record_id).unwrap();
+    let running = f.stream("interrupted", true);
+    assert!(!running.terminal);
+    assert!(!running.cleanup_pending);
+    let before = f.live.stream("alice", "legacy").unwrap().unwrap();
+    let pending = f.live.recover(30).unwrap();
+    assert_eq!(pending.len(), 2);
+    let legacy = pending
+        .iter()
+        .find(|record| record.usage.stream_id.as_deref() == Some("legacy"))
+        .expect("cleared legacy cleanup must be re-armed");
+    assert!(legacy.cleanup_pending);
+    assert!(legacy.admission_release_attempted);
+    assert_eq!(legacy.usage, before.usage);
+    let interrupted = pending
+        .iter()
+        .find(|record| record.usage.stream_id.as_deref() == Some("interrupted"))
+        .unwrap();
+    assert!(interrupted.terminal);
+    assert_eq!(
+        interrupted.usage.failure.as_ref().unwrap().code,
+        "module_restarted",
+        "the terminal-only legacy selector must preserve running-stream restart handling"
+    );
+    assert!(
+        !f.live
+            .stream("alice", "released")
+            .unwrap()
+            .unwrap()
+            .cleanup_pending
+    );
+}
+
+#[test]
+fn recovery_skips_unreadable_or_admissionless_streams_but_not_malformed_calls() {
+    let f = Fixture::new();
+    let bad = f.stream("unreadable", true);
+    let missing = f.stream("admissionless", true);
+    let mut body = serde_json::to_value(&missing).unwrap();
+    body.as_object_mut().unwrap().remove("admission");
+    {
+        let db = f.db.lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE realtime_records SET body=?1 WHERE record_id=?2",
+                params![b"not json".as_slice(), bad.usage.record_id],
+            )
+            .unwrap();
+        db.connection()
+            .execute(
+                "UPDATE realtime_records SET body=?1 WHERE record_id=?2",
+                params![serde_json::to_vec(&body).unwrap(), missing.usage.record_id],
+            )
+            .unwrap();
+    }
+    assert!(f.live.recover(30).unwrap().is_empty());
+    let call = f.call("malformed");
+    f.db.lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE realtime_records SET body=?1 WHERE record_id=?2",
+            params![b"not json".as_slice(), call.usage.record_id],
+        )
+        .unwrap();
+    assert_eq!(f.live.recover(40).unwrap_err().code, "storage_unavailable");
+}
+
+#[test]
 fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
     let f = Fixture::new();
     let call = f.call("release-marker");
     assert!(!call.admission_released);
+    assert!(!call.admission_release_attempted);
     let mut legacy = serde_json::to_value(&call).unwrap();
     legacy.as_object_mut().unwrap().remove("admission_released");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_release_attempted");
     let legacy: Record = serde_json::from_value(legacy).unwrap();
     assert!(!legacy.admission_released);
+    assert!(!legacy.admission_release_attempted);
+    f.live
+        .mark_admission_release_attempted(&call.usage.record_id)
+        .unwrap();
     f.live
         .mark_admission_released(&call.usage.record_id)
         .unwrap();
     let reopened = RealtimeStore::new(f.db.clone());
     let stored = reopened.call("alice", "release-marker").unwrap().unwrap();
     assert!(stored.admission_released);
+    assert!(stored.admission_release_attempted);
     assert_eq!(stored.usage, call.usage);
     assert_eq!(stored.forks, call.forks);
     reopened
@@ -534,6 +627,9 @@ fn restart_ends_streams_from_persisted_reports_not_audio_or_elapsed_time() {
     assert_eq!(f.live.recover(900).unwrap(), pending);
     assert_eq!(f.entries(), entries);
     for record in pending {
+        f.live
+            .mark_admission_released(&record.usage.record_id)
+            .unwrap();
         f.live.clear_cleanup(&record.usage.record_id).unwrap();
     }
     assert!(f.live.recover(1000).unwrap().is_empty());
