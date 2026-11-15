@@ -469,6 +469,11 @@ Dictation still uses its original `Observed` response measurements.
 
 ### 5. Errors and session length: documented envelope, owner policy
 
+The final voice smoke must also confirm that `session.updated` echoes our
+instructions byte for byte. Runtime context confirmation uses exact text, not
+the write's completion or an unrelated phone-side update. A changed or missing
+echo must fail the smoke: it would prevent a sent pack version being installed.
+
 The [error reference](https://developers.openai.com/api/reference/resources/realtime/server-events#error)
 says “Most errors are recoverable and the session will stay open”, not every
 error. The top-level `event_id` identifies the server event; optional nested

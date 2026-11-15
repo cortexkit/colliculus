@@ -30,6 +30,7 @@ use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod front;
 mod reference;
+mod runtime;
 pub use front::VoiceFrontInputs;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;

@@ -188,7 +188,15 @@ impl State {
                     response_id: id(&frame, "response_id")?.into(),
                 });
             }
-            "session.updated" if self.voice_front => updates.push_back(CallUpdate::SessionUpdated),
+            "session.updated" if self.voice_front => {
+                updates.push_back(CallUpdate::SessionUpdated {
+                    instructions: frame
+                        .pointer("/session/instructions")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+            }
             "error" if self.voice_front => {
                 let error = VendorError {
                     event_id: common::provider_code(frame.pointer("/error/event_id")),

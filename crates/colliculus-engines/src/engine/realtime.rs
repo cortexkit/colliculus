@@ -139,7 +139,10 @@ pub enum CallUpdate {
         response_id: String,
         usage: Option<Box<TokenUsage>>,
     },
-    SessionUpdated,
+    SessionUpdated {
+        /// Effective instructions echoed by the vendor, for exact confirmation.
+        instructions: String,
+    },
     VendorError(VendorError),
     Finished(Option<EngineFailure>),
 }
@@ -164,7 +167,7 @@ impl fmt::Debug for CallUpdate {
             Self::FrontSpeechStopped { .. } => "FrontSpeechStopped",
             Self::ResponseCreated { .. } => "ResponseCreated",
             Self::ResponseDone { .. } => "ResponseDone",
-            Self::SessionUpdated => "SessionUpdated",
+            Self::SessionUpdated { .. } => "SessionUpdated",
             Self::VendorError(_) => "VendorError",
             Self::Finished(_) => "Finished",
         };

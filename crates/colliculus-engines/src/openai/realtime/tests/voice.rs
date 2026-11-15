@@ -280,7 +280,7 @@ async fn voice_peer() -> (String, JoinHandle<Vec<Value>>) {
             );
         }
         // https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated
-        socket.send(Message::text(BOUND)).await.unwrap();
+        socket.send(Message::text(r#"{"type":"session.updated","session":{"id":"sess_minted","instructions":"Invented new persona"}}"#)).await.unwrap();
         events
     });
     (base, task)
@@ -312,7 +312,7 @@ async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
         .unwrap();
     assert!(matches!(
         session.next_update().await,
-        Some(CallUpdate::SessionUpdated)
+        Some(CallUpdate::SessionUpdated { instructions }) if instructions == "Invented new persona"
     ));
     let events = task.await.unwrap();
     let ids: BTreeSet<_> = events
@@ -395,7 +395,7 @@ async fn writes_are_bounded_nonblocking_and_cancelled_with_session() {
         tokio::time::timeout(Duration::from_secs(2), session.next_update())
             .await
             .unwrap(),
-        Some(CallUpdate::SessionUpdated)
+        Some(CallUpdate::SessionUpdated { .. })
     ));
     assert!(tokio::time::timeout(Duration::from_secs(2), write)
         .await

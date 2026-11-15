@@ -23,6 +23,8 @@ pub(super) struct Fork {
     pub id: String,
     // The client is bound to the target at prepare, even if the head later moves.
     pub runner: RunnerClient,
+    pub version: String,
+    pub agent: String,
 }
 
 impl Calls {
@@ -32,18 +34,33 @@ impl Calls {
         request: &TokenRequest,
         model: &str,
     ) -> Result<(Fork, SessionConfig), Refusal> {
+        let mut fork = self.prepare_fork(&request.agent_id).await?;
+        let pack = self.front_pack(principal, &request.agent_id, model);
+        match tokio::time::timeout(self.timeout(), pack)
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+        {
+            Ok((version, session)) => {
+                fork.version = version;
+                Ok((fork, SessionConfig::VoiceFront(session)))
+            }
+            Err(error) => {
+                self.end_fork(Some(fork)).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn prepare_fork(&self, agent: &str) -> Result<Fork, Refusal> {
         let inputs = self
             .front
             .as_ref()
             .ok_or_else(|| front_unavailable("front_not_served"))?;
-        let head = tokio::time::timeout(
-            self.timeout(),
-            inputs.directory.locate_head(&request.agent_id),
-        )
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?
-        .ok_or_else(|| front_unavailable("no_head"))?;
+        let head = tokio::time::timeout(self.timeout(), inputs.directory.locate_head(agent))
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| front_unavailable("no_head"))?;
         let runner = (inputs.runner)(&head);
         let description = runner.describe().await.map_err(|_| unavailable())?;
         if !description.declares(cortexkit_role_llm_runner::capabilities::FORK_ANSWER) {
@@ -53,50 +70,47 @@ impl Calls {
             RunnerError::Peer(PeerError::Refused(_)) => front_unavailable("fork_refused"),
             _ => unavailable(),
         })?;
-        let fork = Fork {
+        Ok(Fork {
             id: prepared.fork_id,
             runner,
-        };
-        let pack = async {
-            let pack = inputs
-                .context
-                .for_agent(
-                    principal,
-                    ContextRequest::new(request.agent_id.clone(), PackPurpose::Front),
-                )
-                .await
-                .map_err(|_| unavailable())?;
-            let ContextAnswer::Front(pack) = pack else {
-                return Err(unavailable());
-            };
-            let names = inputs
-                .directory
-                .registered_names()
-                .await
-                .map_err(|_| unavailable())?;
-            let agent = names
-                .agents
-                .iter()
-                .find(|agent| agent.agent_id == request.agent_id && !agent.display_name.is_empty())
-                .map(|agent| agent.display_name.as_str())
-                .unwrap_or(&request.agent_id);
-            Ok(SessionConfig::VoiceFront(voice_session(
-                model,
-                &self.inputs.config.voice_front_voice,
-                agent,
-                &pack,
-            )))
-        };
-        match tokio::time::timeout(self.timeout(), pack)
+            version: String::new(),
+            agent: agent.to_owned(),
+        })
+    }
+
+    pub(super) async fn front_pack(
+        &self,
+        principal: &str,
+        agent_id: &str,
+        model: &str,
+    ) -> Result<(String, VoiceSessionConfig), Refusal> {
+        let inputs = self.front.as_ref().ok_or_else(unavailable)?;
+        let pack = inputs
+            .context
+            .for_agent(
+                principal,
+                ContextRequest::new(agent_id.to_owned(), PackPurpose::Front),
+            )
             .await
-            .unwrap_or_else(|_| Err(unavailable()))
-        {
-            Ok(session) => Ok((fork, session)),
-            Err(error) => {
-                self.end_fork(Some(fork)).await;
-                Err(error)
-            }
-        }
+            .map_err(|_| unavailable())?;
+        let ContextAnswer::Front(pack) = pack else {
+            return Err(unavailable());
+        };
+        let names = inputs
+            .directory
+            .registered_names()
+            .await
+            .map_err(|_| unavailable())?;
+        let agent = names
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == agent_id && !agent.display_name.is_empty())
+            .map(|agent| agent.display_name.as_str())
+            .unwrap_or(agent_id);
+        Ok((
+            pack.version.clone(),
+            voice_session(model, &self.inputs.config.voice_front_voice, agent, &pack),
+        ))
     }
 
     pub(super) async fn end_fork(&self, fork: Option<Fork>) {

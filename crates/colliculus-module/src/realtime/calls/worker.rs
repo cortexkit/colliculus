@@ -50,12 +50,15 @@ impl Calls {
         let mut pending = HashSet::new();
         let mut speech = false;
         let mut activity = self.now();
+        let sender = live.fork.lock().unwrap().as_ref().map(|_| session.sender());
+        let mut runtime =
+            runtime::Runtime::new(sender, live.fork.lock().unwrap().as_ref(), self.now());
         let mut renew_at = halfway(&record.admission, self.now());
         let connected = loop {
             let now = self.now();
             if *ended.borrow()
                 || now >= record.admission.pin.lease_valid_until_ms
-                || (!speech && now >= activity.saturating_add(60000))
+                || (!speech && !runtime.activity() && now >= activity.saturating_add(60000))
             {
                 break true;
             }
@@ -104,9 +107,22 @@ impl Calls {
                 }
                 continue;
             }
+            runtime.advance(&self, &live, &record);
             tokio::select! {
                 biased;
                 _ = ended.changed() => {},
+                result = runtime::wait(&mut runtime.write) => {
+                    match result {
+                        Ok((id, write)) => {
+                            let active = runtime.activity();
+                            runtime.written(id, write);
+                            if active && !runtime.activity() { activity = self.now(); }
+                        },
+                        Err(()) => break true,
+                    }
+                },
+                result = runtime::wait(&mut runtime.ask) => runtime.answered(result),
+                result = runtime::wait(&mut runtime.pack) => runtime.rebuilt(result),
                 _ = tokio::time::sleep(Duration::from_millis(renew_at.min(record.admission.pin.lease_valid_until_ms).saturating_sub(now).clamp(1, 100))) => {},
                 update = session.next_update() => match update {
                     Some(CallUpdate::Finished(_)) | None => break false,
@@ -115,13 +131,17 @@ impl Calls {
                             CallUpdate::SpeechStarted => { speech = true; activity = self.now(); },
                             CallUpdate::SpeechStopped => { speech = false; activity = self.now(); },
                             CallUpdate::TranscriptionActivity => activity = self.now(),
+                            CallUpdate::FrontSpeechStarted { .. } | CallUpdate::FrontSpeechStopped { .. } => activity = self.now(),
                             _ => {},
                         }
+                        if !runtime.update(&update, &live, &call, self.now()) { break true; }
                         if self.update(&record, update, &mut pending).is_err() { break true; }
                     }
                 }
             }
         };
+        // No receive during the final read may dispatch tools or start a client write.
+        drop(runtime);
         if connected {
             // Only items already open at the start of ending may prolong the final read.
             let mut owed = pending;

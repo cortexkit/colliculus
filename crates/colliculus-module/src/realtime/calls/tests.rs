@@ -177,10 +177,20 @@ impl RealtimeEngine for Adapter {
 struct Session {
     updates: mpsc::UnboundedReceiver<CallUpdate>,
 }
+struct NoClientEvents;
+#[async_trait]
+impl colliculus_engines::engine::realtime::CallSender for NoClientEvents {
+    async fn send(
+        &self,
+        _: colliculus_engines::engine::realtime::ClientEvent,
+    ) -> Result<String, EngineFailure> {
+        panic!("the binding fake does not send client events")
+    }
+}
 #[async_trait]
 impl CallSession for Session {
     fn sender(&self) -> Arc<dyn colliculus_engines::engine::realtime::CallSender> {
-        panic!("dictation does not send client events")
+        Arc::new(NoClientEvents)
     }
     async fn next_update(&mut self) -> Option<CallUpdate> {
         self.updates.recv().await

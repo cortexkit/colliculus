@@ -1,0 +1,844 @@
+use super::*;
+use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall, VendorError};
+
+#[derive(Default)]
+pub(super) struct Sender {
+    events: Mutex<Vec<(String, ClientEvent)>>,
+    blocked: AtomicBool,
+    fail: AtomicBool,
+    entered: AtomicUsize,
+    cancelled: AtomicUsize,
+    gate: Notify,
+}
+struct Cancel<'a>(&'a Sender, bool);
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+#[async_trait]
+impl CallSender for Sender {
+    async fn send(&self, event: ClientEvent) -> Result<String, EngineFailure> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let mut cancel = Cancel(self, true);
+        if self.blocked.load(Ordering::SeqCst) {
+            self.gate.notified().await;
+        }
+        cancel.1 = false;
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(EngineFailure::Passthrough(outcome::refusal(unavailable())));
+        }
+        let mut events = self.events.lock().unwrap();
+        let id = format!("event-{}", events.len() + 1);
+        events.push((id.clone(), event));
+        Ok(id)
+    }
+}
+pub(super) struct VoiceSession {
+    pub updates: mpsc::UnboundedReceiver<CallUpdate>,
+    pub sender: Arc<Sender>,
+}
+#[async_trait]
+impl CallSession for VoiceSession {
+    fn sender(&self) -> Arc<dyn CallSender> {
+        self.sender.clone()
+    }
+    async fn next_update(&mut self) -> Option<CallUpdate> {
+        self.updates.recv().await
+    }
+    fn report(&self) -> CallReport {
+        CallReport::default()
+    }
+    async fn hangup(&mut self) -> Result<(), EngineFailure> {
+        unreachable!()
+    }
+}
+
+impl FrontFixture {
+    async fn attach_runtime(&self) -> mpsc::UnboundedSender<CallUpdate> {
+        let token = self.token("reader", self.request()).await.unwrap();
+        self.f
+            .calls
+            .started(
+                "reader",
+                CallStartedRequest::new(
+                    self.request().call_id,
+                    token.token_ref,
+                    "runtime-vendor".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        self.adapter.calls.lock().unwrap().last().unwrap().2.clone()
+    }
+    fn outputs(&self) -> Vec<(String, String)> {
+        self.adapter
+            .sender
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ClientEvent::FunctionOutput { call_id, output } => {
+                    Some((call_id.clone(), output.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn creates(&self) -> Vec<String> {
+        self.adapter
+            .sender
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, ClientEvent::ResponseCreate))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    fn contexts(&self) -> Vec<String> {
+        self.adapter
+            .sender
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| matches!(event, ClientEvent::SessionUpdate { .. }))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    fn context_ack(&self, index: usize) -> CallUpdate {
+        let instructions = self
+            .adapter
+            .sender
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ClientEvent::SessionUpdate { instructions } => Some(instructions.clone()),
+                _ => None,
+            })
+            .nth(index)
+            .unwrap();
+        CallUpdate::SessionUpdated { instructions }
+    }
+    fn asks(&self) -> Vec<Value> {
+        self.runner
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == "session.fork_ask")
+            .map(|call| call.params)
+            .collect()
+    }
+    async fn end_runtime(&self) {
+        self.f
+            .calls
+            .ended("reader", CallEndedRequest::new(self.request().call_id))
+            .await
+            .unwrap();
+    }
+}
+fn function(id: &str, name: &str, arguments: &str) -> CallUpdate {
+    CallUpdate::FunctionCall(FunctionCall {
+        response_id: "response-1".into(),
+        call_id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    })
+}
+fn done() -> CallUpdate {
+    CallUpdate::ResponseDone {
+        response_id: "response-1".into(),
+        usage: None,
+    }
+}
+fn error(id: Option<&str>) -> CallUpdate {
+    CallUpdate::VendorError(VendorError {
+        event_id: id.map(str::to_owned),
+        error_type: Some("invalid_request_error".into()),
+        code: Some("invented-code".into()),
+    })
+}
+fn answer(text: &str, finish: &str) -> RunnerReply {
+    RunnerReply::Answer(
+        json!({"answer":text,"finish":finish,"usage":{"steps":0,"unreported_steps":0}}),
+    )
+}
+async fn turns() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+async fn until(mut predicate: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if predicate() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        predicate(),
+        "fake boundary did not reach the expected state"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_deduplicates_answers_invalid_calls_and_waits_for_done() {
+    let fixture = FrontFixture::new();
+    fixture
+        .runner
+        .script("session.fork_ask", vec![answer("Looked up", "end_turn")]);
+    let updates = fixture.attach_runtime().await;
+    let mut watch = fixture
+        .f
+        .calls
+        .watch("reader", WatchRequest::new(fixture.request().call_id))
+        .unwrap();
+    let ask = function("tool-1", "ask", r#"{"question":"What changed?"}"#);
+    updates.send(ask.clone()).unwrap();
+    updates.send(ask).unwrap();
+    updates.send(function("tool-2", "unknown", "{}")).unwrap();
+    updates
+        .send(function("tool-3", "ask", r#"{"question":4}"#))
+        .unwrap();
+    updates
+        .send(function("tool-4", "hand_off", r#"{"urgent":true}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 4).await;
+    assert!(fixture.creates().is_empty());
+    assert_eq!(fixture.asks().len(), 1);
+    assert_eq!(
+        fixture.asks()[0]["ask_id"],
+        format!("{}/1", fixture.request().call_id)
+    );
+    assert!(fixture
+        .outputs()
+        .contains(&("tool-1".into(), "Looked up".into())));
+    assert!(fixture
+        .outputs()
+        .contains(&("tool-2".into(), "could not do that".into())));
+    assert!(fixture
+        .outputs()
+        .contains(&("tool-4".into(), "could not pass it on".into())));
+    assert_eq!(watch.events.try_recv().unwrap().tool, Some(WatchTool::Ask));
+    assert_eq!(
+        watch.events.try_recv().unwrap().tool,
+        Some(WatchTool::HandOff)
+    );
+    assert!(watch.events.try_recv().is_err());
+    assert!(!fixture
+        .runner
+        .calls()
+        .iter()
+        .any(|c| c.method == "session.send"));
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+    updates.send(done()).unwrap();
+    turns().await;
+    assert_eq!(fixture.creates().len(), 1);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_does_not_wait_behind_serial_asks() {
+    let fixture = FrontFixture::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    fixture.runner.script(
+        "session.fork_ask",
+        vec![
+            RunnerReply::Held {
+                entered: entered.clone(),
+                release: release.clone(),
+                reply: Box::new(answer("one", "end_turn")),
+            },
+            answer("two", "max_tokens"),
+        ],
+    );
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"one"}"#))
+        .unwrap();
+    entered.notified().await;
+    updates
+        .send(function("two", "ask", r#"{"question":"two"}"#))
+        .unwrap();
+    updates
+        .send(function("handoff", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    assert_eq!(fixture.outputs()[0].0, "handoff");
+    assert_eq!(fixture.asks().len(), 1);
+    release.notify_one();
+    until(|| fixture.outputs().len() == 3).await;
+    assert_eq!(
+        fixture.asks()[1]["ask_id"],
+        format!("{}/2", fixture.request().call_id)
+    );
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn vendor_event_errors_preserve_outputs_and_retry_create_only_once() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    updates.send(function("one", "unknown", "{}")).unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+    let first = fixture.creates()[0].clone();
+    updates.send(error(Some("phone-event"))).unwrap();
+    updates.send(error(Some(&first))).unwrap();
+    until(|| fixture.creates().len() == 2).await;
+    updates.send(error(Some(&fixture.creates()[1]))).unwrap();
+    updates.send(error(Some(&first))).unwrap();
+    turns().await;
+    assert_eq!(fixture.creates().len(), 2);
+    assert_eq!(fixture.outputs().len(), 1);
+    assert!(
+        !fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    updates.send(error(None)).unwrap();
+    turns().await;
+    assert!(
+        !fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    updates.send(CallUpdate::Finished(None)).unwrap();
+    until(|| {
+        fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    })
+    .await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_waits_for_other_active_response_and_skips_redundant_retry() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(CallUpdate::ResponseCreated {
+            response_id: "other".into(),
+        })
+        .unwrap();
+    updates.send(function("one", "unknown", "{}")).unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    turns().await;
+    assert!(fixture.creates().is_empty());
+    updates
+        .send(CallUpdate::ResponseDone {
+            response_id: "other".into(),
+            usage: None,
+        })
+        .unwrap();
+    until(|| fixture.creates().len() == 1).await;
+    updates
+        .send(CallUpdate::ResponseCreated {
+            response_id: "carrying-outputs".into(),
+        })
+        .unwrap();
+    updates.send(error(Some(&fixture.creates()[0]))).unwrap();
+    updates
+        .send(CallUpdate::ResponseDone {
+            response_id: "carrying-outputs".into(),
+            usage: None,
+        })
+        .unwrap();
+    turns().await;
+    assert_eq!(fixture.creates().len(), 1);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_rebuild_installs_only_confirmed_versions_and_retries_rejection() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    fixture.f.peers.now.0.store(121_000, Ordering::SeqCst);
+    turns().await;
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| {
+        fixture
+            .directory
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == "pack")
+            .count()
+            == 2
+    })
+    .await;
+    turns().await;
+    assert!(fixture.contexts().is_empty());
+    fixture.directory.version.store(2, Ordering::SeqCst);
+    fixture.f.peers.now.0.store(241_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 1).await;
+    updates.send(error(Some(&fixture.contexts()[0]))).unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(361_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 2).await;
+    updates.send(fixture.context_ack(1)).unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(481_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| {
+        fixture
+            .directory
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == "pack")
+            .count()
+            == 5
+    })
+    .await;
+    turns().await;
+    assert_eq!(fixture.contexts().len(), 2);
+    fixture.directory.version.store(3, Ordering::SeqCst);
+    fixture.f.peers.now.0.store(601_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 3).await;
+    fixture.f.peers.now.0.store(721_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 4).await;
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_client_write_times_out_but_closing_cancels_without_waiting() {
+    for closing in [false, true] {
+        let fixture = FrontFixture::new();
+        let updates = fixture.attach_runtime().await;
+        fixture.adapter.sender.blocked.store(true, Ordering::SeqCst);
+        updates
+            .send(function("one", "hand_off", r#"{"urgent":false}"#))
+            .unwrap();
+        until(|| fixture.adapter.sender.entered.load(Ordering::SeqCst) == 1).await;
+        updates
+            .send(CallUpdate::ItemOpened("input".into()))
+            .unwrap();
+        updates
+            .send(CallUpdate::ItemClosed("input".into()))
+            .unwrap();
+        turns().await;
+        let start = tokio::time::Instant::now();
+        if closing {
+            fixture.end_runtime().await;
+            assert_eq!(tokio::time::Instant::now(), start);
+        } else {
+            tokio::time::advance(fixture.f.calls.timeout()).await;
+            turns().await;
+            assert!(
+                fixture
+                    .f
+                    .calls
+                    .store
+                    .call("reader", &fixture.request().call_id)
+                    .unwrap()
+                    .unwrap()
+                    .terminal
+            );
+        }
+        assert_eq!(fixture.adapter.sender.cancelled.load(Ordering::SeqCst), 1);
+        assert!(fixture.outputs().is_empty());
+        fixture.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn client_write_failure_is_terminal() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    fixture.adapter.sender.fail.store(true, Ordering::SeqCst);
+    updates.send(function("one", "unknown", "{}")).unwrap();
+    until(|| {
+        fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    })
+    .await;
+    assert!(fixture.creates().is_empty());
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_drain_never_dispatches_or_sends_deferred_client_events() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    let mut watch = fixture
+        .f
+        .calls
+        .watch("reader", WatchRequest::new(fixture.request().call_id))
+        .unwrap();
+    updates
+        .send(CallUpdate::ItemOpened("input".into()))
+        .unwrap();
+    updates.send(function("one", "unknown", "{}")).unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    let calls = fixture.f.calls.clone();
+    let call_id = fixture.request().call_id;
+    let ending =
+        tokio::spawn(async move { calls.ended("reader", CallEndedRequest::new(call_id)).await });
+    turns().await;
+    fixture.directory.version.store(2, Ordering::SeqCst);
+    fixture.f.peers.now.0.store(121_000, Ordering::SeqCst);
+    updates.send(done()).unwrap();
+    updates
+        .send(function("two", "ask", r#"{"question":"late"}"#))
+        .unwrap();
+    updates
+        .send(CallUpdate::ItemClosed("input".into()))
+        .unwrap();
+    ending.await.unwrap().unwrap();
+    assert_eq!(fixture.outputs().len(), 1);
+    assert!(fixture.creates().is_empty());
+    assert!(fixture.contexts().is_empty());
+    assert!(fixture.asks().is_empty());
+    assert_eq!(
+        watch.events.try_recv().unwrap().event_type,
+        WatchType::Ended
+    );
+    assert!(watch.events.try_recv().is_err());
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn ask_finishes_and_tool_refused_fork_is_never_ended() {
+    for (finish, text, expected) in [
+        ("end_turn", "answer", "answer"),
+        ("max_tokens", "partial", "partial"),
+        ("tool_call_refused", "answer", "answer"),
+        ("model_error", "hidden", "could not look that up"),
+        ("future-finish", "hidden", "could not look that up"),
+        ("end_turn", "", "could not look that up"),
+    ] {
+        let fixture = FrontFixture::new();
+        fixture
+            .runner
+            .script("session.fork_ask", vec![answer(text, finish)]);
+        let updates = fixture.attach_runtime().await;
+        updates
+            .send(function("one", "ask", r#"{"question":"question"}"#))
+            .unwrap();
+        until(|| fixture.outputs().len() == 1).await;
+        assert_eq!(fixture.outputs()[0].1, expected);
+        fixture.end_runtime().await;
+        turns().await;
+        assert_eq!(
+            fixture.ends().contains(&"fork-1".into()),
+            finish != "tool_call_refused"
+        );
+        fixture.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gone_fork_prepares_once_and_lost_replies_keep_each_ask_id() {
+    for code in ["fork_ended", "unknown_fork", "fork_base_unavailable"] {
+        let fixture = FrontFixture::new();
+        fixture.runner.script(
+            "session.fork_ask",
+            vec![
+                RunnerReply::Unavailable,
+                RunnerReply::Refused(json!({"code":code})),
+                RunnerReply::Unavailable,
+                RunnerReply::Unavailable,
+                answer("recovered", "end_turn"),
+            ],
+        );
+        let updates = fixture.attach_runtime().await;
+        updates
+            .send(function("one", "ask", r#"{"question":"question"}"#))
+            .unwrap();
+        until(|| fixture.outputs().len() == 1).await;
+        let asks = fixture.asks();
+        assert_eq!(asks.len(), 5);
+        assert_eq!(asks[0]["ask_id"], asks[1]["ask_id"]);
+        assert_eq!(asks[2]["ask_id"], asks[4]["ask_id"]);
+        assert_ne!(asks[0]["ask_id"], asks[2]["ask_id"]);
+        assert_eq!(asks[2]["fork_id"], "fork-2");
+        assert_eq!(fixture.outputs()[0].1, "recovered");
+        fixture.end_runtime().await;
+        fixture.f.calls.shutdown().await;
+    }
+    let fixture = FrontFixture::new();
+    fixture.runner.script(
+        "session.fork_ask",
+        (0..3)
+            .map(|_| RunnerReply::Refused(json!({"code":"unknown_fork"})))
+            .collect(),
+    );
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"question"}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    assert_eq!(fixture.asks().len(), 2);
+    assert_eq!(
+        fixture
+            .runner
+            .calls()
+            .iter()
+            .filter(|c| c.method == "session.fork_prepare")
+            .count(),
+        2
+    );
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn third_lost_reply_stops_before_a_fourth_attempt() {
+    let fixture = FrontFixture::new();
+    fixture.runner.script(
+        "session.fork_ask",
+        vec![
+            RunnerReply::Unavailable,
+            RunnerReply::Unavailable,
+            RunnerReply::Unavailable,
+            answer("must not appear", "end_turn"),
+        ],
+    );
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"question"}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    assert_eq!(fixture.outputs()[0].1, "could not look that up");
+    let asks = fixture.asks();
+    assert_eq!(asks.len(), 3);
+    assert!(asks.iter().all(|a| a["ask_id"] == asks[0]["ask_id"]));
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_deadline_is_45_seconds_and_busy_after_abandonment_recovers() {
+    let fixture = FrontFixture::new();
+    let mut replies = vec![RunnerReply::Delayed(
+        Duration::from_secs(60),
+        Box::new(answer("too late", "end_turn")),
+    )];
+    replies.extend((0..15).map(|_| RunnerReply::Refused(json!({"code":"fork_busy"}))));
+    replies.push(RunnerReply::Refused(json!({"code":"fork_busy"})));
+    replies.push(answer("new fork", "end_turn"));
+    fixture.runner.script("session.fork_ask", replies);
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"question"}"#))
+        .unwrap();
+    until(|| fixture.asks().len() == 1).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    turns().await;
+    assert!(fixture.outputs().is_empty());
+    for _ in 0..14 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        turns().await;
+    }
+    assert!(fixture.outputs().is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    until(|| fixture.outputs().len() == 1).await;
+    assert_eq!(fixture.outputs()[0].1, "could not look that up");
+    updates
+        .send(function("two", "ask", r#"{"question":"next"}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 2).await;
+    assert_eq!(fixture.outputs()[1].1, "new fork");
+    assert_eq!(fixture.asks().last().unwrap()["fork_id"], "fork-2");
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_tool_and_front_speech_hold_silence_until_their_end() {
+    let fixture = FrontFixture::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    fixture.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(answer("done", "end_turn")),
+        }],
+    );
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"question"}"#))
+        .unwrap();
+    entered.notified().await;
+    fixture.f.peers.now.0.store(91_000, Ordering::SeqCst);
+    updates.send(CallUpdate::ItemClosed("wake".into())).unwrap();
+    turns().await;
+    assert!(
+        !fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    release.notify_one();
+    until(|| fixture.outputs().len() == 1).await;
+    fixture.f.peers.now.0.store(150_999, Ordering::SeqCst);
+    updates
+        .send(CallUpdate::FrontSpeechStarted {
+            response_id: "speech".into(),
+        })
+        .unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(250_000, Ordering::SeqCst);
+    updates.send(CallUpdate::ItemClosed("wake".into())).unwrap();
+    turns().await;
+    assert!(
+        !fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    updates
+        .send(CallUpdate::FrontSpeechStopped {
+            response_id: "speech".into(),
+        })
+        .unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(309_999, Ordering::SeqCst);
+    updates.send(CallUpdate::ItemClosed("wake".into())).unwrap();
+    turns().await;
+    assert!(
+        !fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
+    fixture.f.peers.now.0.store(310_000, Ordering::SeqCst);
+    updates.send(CallUpdate::ItemClosed("wake".into())).unwrap();
+    until(|| {
+        fixture
+            .f
+            .calls
+            .store
+            .call("reader", &fixture.request().call_id)
+            .unwrap()
+            .unwrap()
+            .terminal
+    })
+    .await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn dictation_still_ends_on_correlated_and_uncorrelated_errors() {
+    for id in [Some("phone-event"), None] {
+        let fixture = Fixture::new();
+        fixture.attach().await;
+        fixture.updates.send(error(id)).unwrap();
+        until(|| {
+            fixture
+                .calls
+                .store
+                .call("reader", &fixture.request().call_id)
+                .unwrap()
+                .unwrap()
+                .terminal
+        })
+        .await;
+        fixture.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn late_context_acknowledgement_cannot_install_a_newer_pending_version() {
+    let fixture = FrontFixture::new();
+    let updates = fixture.attach_runtime().await;
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    fixture.directory.version.store(2, Ordering::SeqCst);
+    fixture.f.peers.now.0.store(121_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 1).await;
+    fixture.directory.version.store(3, Ordering::SeqCst);
+    fixture.f.peers.now.0.store(241_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 2).await;
+    updates.send(fixture.context_ack(0)).unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(361_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 3).await;
+    updates
+        .send(CallUpdate::SessionUpdated {
+            instructions: "phone-side instructions".into(),
+        })
+        .unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(481_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| fixture.contexts().len() == 4).await;
+    updates.send(fixture.context_ack(3)).unwrap();
+    turns().await;
+    fixture.f.peers.now.0.store(601_000, Ordering::SeqCst);
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    until(|| {
+        fixture
+            .directory
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == "pack")
+            .count()
+            == 6
+    })
+    .await;
+    turns().await;
+    assert_eq!(fixture.contexts().len(), 4);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}

@@ -9,6 +9,8 @@ use colliculus_core::context::{
 };
 use cortexkit_role_media::bias::{ContextAnswer, ContextRequest, FrontPack};
 
+mod runtime;
+
 #[derive(Default)]
 struct Directory {
     locate: AtomicUsize,
@@ -16,6 +18,7 @@ struct Directory {
     named: AtomicBool,
     sections: AtomicBool,
     checks: Mutex<Vec<&'static str>>,
+    version: AtomicUsize,
 }
 
 #[tokio::test]
@@ -311,8 +314,16 @@ impl ContextService for Directory {
             return Err(unavailable());
         }
         Ok(ContextAnswer::Front(FrontPack::new(
-            "not-in-instructions".into(),
-            "Invented persona".into(),
+            if self.version.load(Ordering::SeqCst) == 0 {
+                "not-in-instructions".into()
+            } else {
+                format!("v{}", self.version.load(Ordering::SeqCst))
+            },
+            if self.version.load(Ordering::SeqCst) == 0 {
+                "Invented persona".into()
+            } else {
+                format!("Invented persona {}", self.version.load(Ordering::SeqCst))
+            },
             vec![],
             if self.sections.load(Ordering::SeqCst) {
                 json!({"status":"invented board"})
@@ -361,6 +372,7 @@ impl TokenChecks for Directory {
 struct VoiceAdapter {
     sessions: Mutex<Vec<SessionConfig>>,
     calls: Mutex<Vec<(String, RealtimePurpose, mpsc::UnboundedSender<CallUpdate>)>>,
+    sender: Arc<runtime::Sender>,
 }
 #[async_trait]
 impl RealtimeEngine for VoiceAdapter {
@@ -378,7 +390,10 @@ impl RealtimeEngine for VoiceAdapter {
             .lock()
             .unwrap()
             .push((request.call_id, request.purpose, send));
-        Ok(Box::new(Session { updates: receive }))
+        Ok(Box::new(runtime::VoiceSession {
+            updates: receive,
+            sender: self.sender.clone(),
+        }))
     }
     async fn hangup(&self, _: HangupRequest) -> Result<(), EngineFailure> {
         Ok(())
