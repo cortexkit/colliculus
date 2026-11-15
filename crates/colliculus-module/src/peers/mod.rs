@@ -9,6 +9,7 @@ mod routing;
 pub use routing::{PeerError, PeerTransport, RoutingClient, RoutingPeer, SubcPeerTransport};
 mod inputs;
 pub use inputs::ContextInputs;
+pub mod runner;
 
 #[cfg(feature = "test-fakes")]
 pub mod fake;

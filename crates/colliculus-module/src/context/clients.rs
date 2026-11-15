@@ -1,7 +1,7 @@
 use crate::peers::{ContextInputs, PeerError, PeerTransport, SubcPeerTransport};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use subc_client_rs::consumer::{CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -20,6 +20,7 @@ pub struct SubcContextInputs {
     directory: Arc<dyn PeerTransport>,
     heads: Arc<dyn PeerTransport>,
     magic: Arc<dyn PeerTransport>,
+    head_timeout: Duration,
 }
 
 impl SubcContextInputs {
@@ -27,6 +28,7 @@ impl SubcContextInputs {
     /// The Magic Context route declares that it speaks `mc-context-read/v1`;
     /// launch identity and transport policy are preserved on all three routes.
     pub fn new(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        let head_timeout = options.timeout;
         let transport = |target, options| -> Arc<dyn PeerTransport> {
             Arc::new(SubcPeerTransport::new(
                 consumer.clone(),
@@ -45,6 +47,7 @@ impl SubcContextInputs {
             directory,
             heads,
             magic,
+            head_timeout,
         }
     }
 }
@@ -87,6 +90,17 @@ async fn read(
     serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidReply)
 }
 
+async fn head_read(
+    transport: &dyn PeerTransport,
+    timeout: Duration,
+    method: &str,
+    params: Value,
+) -> Result<Value, PeerError> {
+    tokio::time::timeout(timeout, read(transport, method, params))
+        .await
+        .map_err(|_| PeerError::Unavailable)?
+}
+
 #[async_trait]
 impl ContextInputs for SubcContextInputs {
     async fn fleet_identity(&self, params: Value) -> Result<Value, PeerError> {
@@ -96,7 +110,22 @@ impl ContextInputs for SubcContextInputs {
         read(self.directory.as_ref(), "enumerate", params).await
     }
     async fn runner_head_locate(&self, params: Value) -> Result<Value, PeerError> {
-        read(self.heads.as_ref(), "runner_head.locate", params).await
+        head_read(
+            self.heads.as_ref(),
+            self.head_timeout,
+            "runner_head.locate",
+            params,
+        )
+        .await
+    }
+    async fn head_reader_end(&self, params: Value) -> Result<Value, PeerError> {
+        head_read(
+            self.heads.as_ref(),
+            self.head_timeout,
+            "head_reader.end",
+            params,
+        )
+        .await
     }
     async fn memories(&self, params: Value) -> Result<Value, PeerError> {
         read(self.magic.as_ref(), "context.memories", params).await
@@ -122,6 +151,46 @@ impl ContextInputs for SubcContextInputs {
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, time::Duration};
+
+    #[cfg(feature = "test-fakes")]
+    #[tokio::test(start_paused = true)]
+    async fn core_management_calls_are_bounded_and_end_names_only_agent_and_purpose() {
+        use crate::peers::fake::{RunnerFake, RunnerReply};
+        let transport = RunnerFake::new();
+        let params = json!({"agent_id":"invented-agent", "purpose":"voice_front"});
+        transport.script(
+            "head_reader.end",
+            vec![RunnerReply::Raw(
+                serde_json::to_vec(&json!({"ended":true})).unwrap(),
+            )],
+        );
+        assert_eq!(
+            head_read(
+                &transport,
+                Duration::from_secs(2),
+                "head_reader.end",
+                params.clone()
+            )
+            .await
+            .unwrap(),
+            json!({"ended":true})
+        );
+        assert_eq!(transport.calls()[0].method, "head_reader.end");
+        assert_eq!(transport.calls()[0].params, params);
+        for method in ["head_reader.end", "runner_head.locate"] {
+            transport.script(
+                method,
+                vec![RunnerReply::Delayed(
+                    Duration::from_secs(10),
+                    Box::new(RunnerReply::Unavailable),
+                )],
+            );
+            assert!(matches!(
+                head_read(&transport, Duration::from_secs(2), method, json!({})).await,
+                Err(PeerError::Unavailable)
+            ));
+        }
+    }
 
     #[test]
     fn context_routes_use_the_deployed_modules_and_explicit_magic_context_role_version() {

@@ -62,6 +62,9 @@ impl ContextInputs for RecordingContextInputs {
     async fn runner_head_locate(&self, params: Value) -> Result<Value, PeerError> {
         self.read("runner_head.locate", params)
     }
+    async fn head_reader_end(&self, params: Value) -> Result<Value, PeerError> {
+        self.read("head_reader.end", params)
+    }
     async fn memories(&self, params: Value) -> Result<Value, PeerError> {
         self.read("context.memories", params)
     }
@@ -133,5 +136,27 @@ mod tests {
             fake.memories(params).await,
             Err(PeerError::Unavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn core_lease_end_uses_the_existing_context_script_and_keeps_failures() {
+        let fake = RecordingContextInputs::new();
+        fake.script(
+            "head_reader.end",
+            vec![Ok(json!({"ended":true})), Err(PeerError::Unavailable)],
+        );
+        let params = json!({"agent_id":"invented-agent", "purpose":"voice_front"});
+        assert_eq!(
+            fake.head_reader_end(params.clone()).await.unwrap(),
+            json!({"ended":true})
+        );
+        assert!(matches!(
+            fake.head_reader_end(params.clone()).await,
+            Err(PeerError::Unavailable)
+        ));
+        assert!(fake
+            .calls()
+            .iter()
+            .all(|call| call.method == "head_reader.end" && call.params == params));
     }
 }

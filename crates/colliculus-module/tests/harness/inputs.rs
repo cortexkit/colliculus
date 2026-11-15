@@ -71,6 +71,9 @@ impl ContextInputs for HarnessInputs {
     async fn runner_head_locate(&self, params: Value) -> Result<Value, PeerError> {
         self.recording.runner_head_locate(params).await
     }
+    async fn head_reader_end(&self, params: Value) -> Result<Value, PeerError> {
+        self.recording.head_reader_end(params).await
+    }
     async fn memories(&self, params: Value) -> Result<Value, PeerError> {
         self.recording.memories(params).await
     }
