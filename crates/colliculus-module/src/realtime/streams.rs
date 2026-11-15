@@ -33,7 +33,10 @@ use cortexkit_role_routing::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::{
+    sync::{mpsc, oneshot, watch, Notify},
+    time::Instant,
+};
 
 use super::{
     audio::{invalid, Audio, Input},
@@ -88,7 +91,7 @@ struct HeldFrame {
 }
 
 struct Pending {
-    deadline: u64,
+    deadline: Instant,
     frames: Vec<HeldFrame>,
 }
 
@@ -332,7 +335,7 @@ impl Streams {
         key: (String, String),
         input: Input,
     ) -> Result<oneshot::Receiver<Result<(), Refusal>>, Refusal> {
-        let now = self.inputs.clock.now_ms();
+        let now = Instant::now();
         let mut pending = self.pending.lock().unwrap();
         pending.retain(|_, held| {
             let mut held = held.lock().unwrap();
@@ -349,42 +352,28 @@ impl Streams {
                 if pending.keys().filter(|id| id.0 == key.0).count() >= 4 {
                     return Err(permanent("stream_closed"));
                 }
-                // The contract leaves the clock's start open. One deadline from
-                // the first frame bounds retention even if later frames arrive.
+                // Audio grace bounds wall-time retention independently of routing
+                // leases. Later frames share the first frame's monotonic deadline.
+                let deadline = now + Duration::from_millis(2000);
                 let held = Arc::new(Mutex::new(Pending {
-                    deadline: now.saturating_add(2000),
+                    deadline,
                     frames: Vec::new(),
                 }));
                 pending.insert(key.clone(), held.clone());
                 let service = Arc::downgrade(self);
                 let timer_held = held.clone();
                 let task = tokio::spawn(async move {
-                    loop {
-                        let Some(service) = service.upgrade() else {
-                            break;
-                        };
-                        let remaining = {
-                            let mut pending = service.pending.lock().unwrap();
-                            if !pending
-                                .get(&key)
-                                .is_some_and(|entry| Arc::ptr_eq(entry, &timer_held))
-                            {
-                                break;
-                            }
-                            let remaining = timer_held
-                                .lock()
-                                .unwrap()
-                                .deadline
-                                .saturating_sub(service.inputs.clock.now_ms());
-                            if remaining == 0 {
-                                pending.remove(&key);
-                                timer_held.lock().unwrap().close();
-                                break;
-                            }
-                            remaining
-                        };
-                        drop(service);
-                        tokio::time::sleep(Duration::from_millis(remaining.min(100))).await;
+                    tokio::time::sleep_until(deadline).await;
+                    let Some(service) = service.upgrade() else {
+                        return;
+                    };
+                    let mut pending = service.pending.lock().unwrap();
+                    if pending
+                        .get(&key)
+                        .is_some_and(|entry| Arc::ptr_eq(entry, &timer_held))
+                    {
+                        pending.remove(&key);
+                        timer_held.lock().unwrap().close();
                     }
                 });
                 let mut tasks = self.tasks.lock().unwrap();
@@ -415,7 +404,7 @@ impl Streams {
     fn accept_pending(&self, key: &(String, String), state: &Live) {
         if let Some(held) = self.pending.lock().unwrap().remove(key) {
             let mut held = held.lock().unwrap();
-            if self.inputs.clock.now_ms() >= held.deadline {
+            if Instant::now() >= held.deadline {
                 held.close();
                 return;
             }

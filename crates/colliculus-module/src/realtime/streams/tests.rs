@@ -470,7 +470,8 @@ async fn audio_before_open_is_held_then_processed_in_sequence_order() {
     assert!(futures_util::poll!(&mut second).is_pending());
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(f.adapter.writes.lock().unwrap().is_empty());
-    clock.0.store(2999, Ordering::SeqCst);
+    clock.0.store(1_000_000, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(1999)).await;
     let _call = f.open().await;
     first.await.unwrap();
     second.await.unwrap();
@@ -519,17 +520,21 @@ async fn grace_expires_all_frames_from_the_first_frames_deadline() {
     let f = Fixture::with_clock(clock.clone());
     let mut first = Box::pin(f.audio(0));
     assert!(futures_util::poll!(&mut first).is_pending());
-    clock.0.store(2500, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(1500)).await;
     let mut later = Box::pin(f.audio(1));
     assert!(futures_util::poll!(&mut later).is_pending());
-    clock.0.store(2999, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::time::advance(Duration::from_millis(499)).await;
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(futures_util::poll!(&mut later).is_pending());
-    clock.0.store(3000, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_millis(100)).await;
-    assert_eq!(first.await.unwrap_err().code, "stream_closed");
-    assert_eq!(later.await.unwrap_err().code, "stream_closed");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    for mut frame in [first, later] {
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut frame) else {
+            panic!("held frame did not expire at the first frame's monotonic deadline");
+        };
+        assert_eq!(result.unwrap_err().code, "stream_closed");
+    }
+    assert_eq!(clock.now_ms(), 1000);
     assert!(f.streams.pending.lock().unwrap().is_empty());
     assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
     assert_eq!(f.releases(), 0);
@@ -538,11 +543,12 @@ async fn grace_expires_all_frames_from_the_first_frames_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn acceptance_at_the_grace_deadline_does_not_process_expired_frames() {
-    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
-    let f = Fixture::with_clock(clock.clone());
+    let f = Fixture::new();
     let mut frame = Box::pin(f.audio(0));
     assert!(futures_util::poll!(&mut frame).is_pending());
-    clock.0.store(3000, Ordering::SeqCst);
+    // Acceptance must enforce expiry even if the timer has not been scheduled.
+    f.streams.tasks.lock().unwrap().last().unwrap().abort();
+    tokio::time::advance(Duration::from_millis(2000)).await;
     let _call = f.open().await;
     assert_eq!(frame.await.unwrap_err().code, "stream_closed");
     assert!(f.adapter.writes.lock().unwrap().is_empty());

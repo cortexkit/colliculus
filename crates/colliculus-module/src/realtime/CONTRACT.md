@@ -168,9 +168,10 @@ the audio cap is on decoded data, not its base64 representation.
   principal's id behaves exactly like an unknown id.
   **Owner resolution:** the contract leaves the deadline's start open. Each
   pending id uses one deadline, 2,000 ms from its first held frame; later frames
-  share that deadline rather than extending retention. The injected clock and
-  bounded timer sleeps drive expiry. For audio grace, acceptance is registration
-  after synchronous validation and lane reservation, not vendor readiness.
+  share that deadline rather than extending retention. Tokio monotonic time
+  (`Instant` and `sleep_until`) drives expiry independently of routing lease
+  deadlines. For audio grace, acceptance is registration after synchronous
+  validation and lane reservation, not vendor readiness.
   Registration transfers the held frames into the existing setup buffer, which
   acknowledges held frames while the vendor connects. The open call's separate
   `accepted` signal still reports vendor readiness. Later setup failures retain
