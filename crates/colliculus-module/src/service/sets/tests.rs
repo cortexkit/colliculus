@@ -1011,6 +1011,22 @@ async fn write_declaration_goldens() {
         rate_keys: vec!["rate.input_audio.per_second".into()],
         url: "https://api.openai.com/v1/realtime".into(),
     });
+    entries.push(CatalogEngine {
+        provider: "openai".into(),
+        model: "gpt-realtime-2.1".into(),
+        wire_api: "https://api.openai.com/v1".into(),
+        rate_keys: [
+            "rate.input",
+            "rate.cache_read",
+            "rate.output",
+            "rate.input_audio",
+            "rate.cached_input_audio",
+            "rate.output_audio",
+        ]
+        .map(String::from)
+        .into(),
+        url: "https://api.openai.com/v1/realtime/client_secrets".into(),
+    });
     let rows: Vec<_> = compiled
         .into_iter()
         .filter(|row| {
