@@ -391,8 +391,14 @@ empty ended record. Finish and recovery publish both records atomically with
 the ended answer, retaining already reported spend across restart.
 
 Detailed response reports become the six billed vendor-reply token roles.
-Cached counts are clamped per kind before subtraction; without cached-kind
-details, the cached total fills text then audio up to their input counts.
+Cached counts are subtracted only when their attribution is exact. Without
+cached-kind details, a cached total can be split only when it is zero or one
+input kind is zero or absent, forcing all cached tokens into the other kind.
+Otherwise the report lacks usable input details and degrades the call's input
+side to observed totals. A cached count exceeding its kind's input tokens is
+also contradictory and degrades input rather than being clamped. Ambiguous
+and contradictory cache diagnostics contain counts only. Allocating a mixed
+cached total by kind would guess which prices apply.
 Images and cached images are dropped with count-only diagnostics. Missing roles
 stay absent; reported and derived zeroes are retained. Transcription events,
 not units alone, select the companion record; token-typed transcription usage

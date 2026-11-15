@@ -15,7 +15,7 @@ fn response(id: &str) -> CallUpdate {
                     ..Default::default()
                 },
                 cached_tokens_details: Some(TokenDetails {
-                    text_tokens: Some("3".into()),
+                    text_tokens: Some("2".into()),
                     audio_tokens: Some("1".into()),
                     ..Default::default()
                 }),
@@ -378,6 +378,94 @@ async fn degraded_side_with_any_missing_total_is_omitted_not_partially_summed() 
             .measurements
             .iter()
             .all(|m| m.measure == Measure::Billed));
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambiguous_cached_total_degrades_the_whole_input_side_without_repricing_audio() {
+    let f = FrontFixture::new();
+    let updates = f.attach_runtime().await;
+    updates.send(response("detailed-first")).unwrap();
+    let mut ambiguous = response("ambiguous-cache");
+    if let CallUpdate::ResponseDone {
+        usage: Some(report),
+        ..
+    } = &mut ambiguous
+    {
+        let input = report.input_token_details.as_mut().unwrap();
+        input.cached_tokens_details = None;
+        input.cached_tokens = Some("5".into());
+    }
+    updates.send(ambiguous).unwrap();
+    updates.send(response("detailed-last")).unwrap();
+    runtime::until(|| row(&f).response_totals.input.total.as_deref() == Some("18")).await;
+    f.end_runtime().await;
+    let records = entries(&f);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0]
+            .measurements
+            .iter()
+            .map(|m| (m.role.clone(), m.quantity.as_str(), m.measure))
+            .collect::<Vec<_>>(),
+        vec![
+            (Role::Output, "0", Measure::Billed),
+            (Role::OutputAudio, "15", Measure::Billed),
+            (Role::Input, "18", Measure::Observed)
+        ]
+    );
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn contradictory_cached_counts_degrade_input_and_missing_totals_stay_omitted() {
+    for missing_total in [false, true] {
+        let f = FrontFixture::new();
+        let updates = f.attach_runtime().await;
+        updates.send(response("detailed-first")).unwrap();
+        let mut contradiction = response("contradictory-cache");
+        if let CallUpdate::ResponseDone {
+            usage: Some(report),
+            ..
+        } = &mut contradiction
+        {
+            report
+                .input_token_details
+                .as_mut()
+                .unwrap()
+                .cached_tokens_details
+                .as_mut()
+                .unwrap()
+                .audio_tokens = Some("5".into());
+            if missing_total {
+                report.input_tokens = None;
+            }
+        }
+        updates.send(contradiction).unwrap();
+        runtime::until(|| row(&f).response_totals.output.total.as_deref() == Some("10")).await;
+        f.end_runtime().await;
+        let records = entries(&f);
+        let expected = if missing_total {
+            vec![
+                (Role::Output, "0", Measure::Billed),
+                (Role::OutputAudio, "10", Measure::Billed),
+            ]
+        } else {
+            vec![
+                (Role::Output, "0", Measure::Billed),
+                (Role::OutputAudio, "10", Measure::Billed),
+                (Role::Input, "12", Measure::Observed),
+            ]
+        };
+        assert_eq!(
+            records[0]
+                .measurements
+                .iter()
+                .map(|m| (m.role.clone(), m.quantity.as_str(), m.measure))
+                .collect::<Vec<_>>(),
+            expected
+        );
         f.f.calls.shutdown().await;
     }
 }

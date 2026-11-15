@@ -287,13 +287,14 @@ impl Calls {
                 usage: Some(report),
                 ..
             } => {
+                let mapped = usage::response(&report);
                 let recorded = self.store.record_response_usage(
                     &record.usage.record_id,
                     colliculus_core::realtime::ResponseReport {
-                        measurements: &usage::response(&report),
+                        measurements: &mapped.measurements,
                         input_tokens: report.input_tokens.as_deref(),
                         output_tokens: report.output_tokens.as_deref(),
-                        input_details: report.input_token_details.is_some(),
+                        input_details: mapped.input_details,
                         output_details: report.output_token_details.is_some(),
                     },
                 )?;
