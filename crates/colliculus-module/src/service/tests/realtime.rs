@@ -283,8 +283,10 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
         json!({"consumers":[
             consumer("voice_message", "transcribe"), consumer("speech", "synthesize"),
             consumer("image", "image"), consumer("video", "video"),
-            consumer("dictation_token", "realtime"),
-            consumer("voice_front_token", "realtime"),
+            json!({"name":"colliculus.dictation_token","kind":"realtime","selectors":["callosum"],
+                "ladder":["openai/gpt-live-transcribe"]}),
+            json!({"name":"colliculus.voice_front_token","kind":"realtime","selectors":["callosum"],
+                "ladder":["openai/gpt-realtime-2.1"]}),
         ]})
     );
     let declared = cortexkit_role_routing::parse_consumer_declarations_serving(

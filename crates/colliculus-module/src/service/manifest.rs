@@ -125,6 +125,7 @@ pub(super) fn role_declarations(
 /// phone selection under its own attested identity, as its selector. Which
 /// devices reach Callosum is Callosum's own permission list.
 pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
+    use cortexkit_role_media::{describe::Kind as MediaKind, realtime::RealtimePurpose};
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
         placement::Kind,
@@ -136,6 +137,25 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
                 .with_selectors(vec!["callosum".into()]),
         )
     };
+    // Both realtime purposes are kind `realtime`, and routing matches kinds, not
+    // purposes. Each token consumer therefore declares a ladder of exactly the
+    // engines whose rows serve its purpose, so routing never offers dictation the
+    // voice model or the reverse; with no such row the ladder is empty and
+    // routing refuses rather than widening.
+    let realtime = |name: &str, purpose: RealtimePurpose| {
+        let ladder = colliculus_engines::rows::compiled_rows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.engine.kind == MediaKind::Realtime && row.purposes.contains(&purpose))
+            .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
+            .collect();
+        ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
+            DemandDefaults::new()
+                .with_kind(Kind::Realtime)
+                .with_selectors(vec!["callosum".into()])
+                .with_ladder(ladder),
+        )
+    };
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![
         consumer("voice_message", Kind::Transcribe),
         consumer("speech", Kind::Synthesize),
@@ -144,8 +164,8 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         // Computer dictation has no routing name yet. Its callers must be local,
         // and Callosum, the only selector these names list, is refused there;
         // no local app selects today. A name is added with its first selector.
-        consumer("dictation_token", Kind::Realtime),
-        consumer("voice_front_token", Kind::Realtime),
+        realtime("dictation_token", RealtimePurpose::Dictation),
+        realtime("voice_front_token", RealtimePurpose::VoiceFront),
     ])
 }
 
