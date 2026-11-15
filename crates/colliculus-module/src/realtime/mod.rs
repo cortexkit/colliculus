@@ -5,7 +5,7 @@ mod calls;
 mod checks;
 mod lane;
 mod streams;
-pub use calls::{CallWatch, Calls};
+pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};
 pub use streams::{StreamCall, StreamInputs, Streams};
@@ -60,6 +60,15 @@ pub async fn check_token(
     principal: &str,
     request: &TokenRequest,
 ) -> Result<(), Refusal> {
+    check_token_staged(checks, principal, request, false).await
+}
+
+pub(crate) async fn check_token_staged(
+    checks: &dyn TokenChecks,
+    principal: &str,
+    request: &TokenRequest,
+    voice_front: bool,
+) -> Result<(), Refusal> {
     checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
     for (value, field) in [
@@ -70,7 +79,7 @@ pub async fn check_token(
         cortexkit_role_media::check_caller_id(value, field).map_err(|_| audio::invalid(field))?;
     }
     checks.members(&request.agent_id).await?;
-    if request.purpose == RealtimePurpose::VoiceFront {
+    if request.purpose == RealtimePurpose::VoiceFront && !voice_front {
         let mut refusal = permanent("front_unavailable");
         refusal
             .detail

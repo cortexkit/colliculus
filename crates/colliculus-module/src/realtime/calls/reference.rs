@@ -11,6 +11,8 @@ pub(super) struct Reference {
     pub expires_at_ms: u64,
     pub fingerprint: String,
     pub admission: AccountForAnswer,
+    #[serde(default)]
+    pub fork_id: Option<String>,
 }
 
 impl Reference {

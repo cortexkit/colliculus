@@ -47,6 +47,9 @@ pub struct AssemblyInputs {
         Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::stream::StreamEngine>>>,
     pub realtime_engines:
         Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>>>,
+    /// Only test-fake builds can enable voice-front tokens; production startup supplies None.
+    #[cfg(feature = "test-fakes")]
+    pub voice_front: Option<crate::realtime::VoiceFrontInputs>,
     pub rows: Vec<EngineRow>,
     pub catalog: Arc<CatalogService>,
     pub facts: Vec<Engine>,
@@ -62,6 +65,8 @@ pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<Engine>>>,
 ) -> Result<Services, Refusal> {
+    #[cfg(feature = "test-fakes")]
+    let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {
         store,
         clock,
@@ -76,22 +81,24 @@ pub(super) fn assemble_with_declared(
         catalog,
         facts: _,
         config,
+        ..
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
     let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
-    let calls = Arc::new(
-        crate::realtime::Calls::new(crate::realtime::StreamInputs {
-            store: store.clone(),
-            clock: clock.clone(),
-            routing: upstream.clone(),
-            vault: vault.clone(),
-            catalog: catalog.clone(),
-            declared: declared.clone(),
-            rows: rows.clone(),
-            config: config.clone(),
-        })?
-        .with_adapters(realtime_engines),
-    );
+    let calls = crate::realtime::Calls::new(crate::realtime::StreamInputs {
+        store: store.clone(),
+        clock: clock.clone(),
+        routing: upstream.clone(),
+        vault: vault.clone(),
+        catalog: catalog.clone(),
+        declared: declared.clone(),
+        rows: rows.clone(),
+        config: config.clone(),
+    })?
+    .with_adapters(realtime_engines);
+    #[cfg(feature = "test-fakes")]
+    let calls = calls.with_voice_front(voice_front);
+    let calls = Arc::new(calls);
     let streams = Arc::new(
         crate::realtime::Streams::new(crate::realtime::StreamInputs {
             store: store.clone(),

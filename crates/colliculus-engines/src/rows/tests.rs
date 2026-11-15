@@ -146,6 +146,9 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);
         row["kind"] = json!(kind);
+        if kind == "realtime" {
+            row["purposes"] = json!(["dictation"]);
+        }
         assert!(
             parse_rows(&[&json!([row]).to_string()]).is_ok(),
             "rejected {family}/{kind}"
@@ -358,4 +361,24 @@ fn reverse_check_rejects_duplicate_batch_fixture_entries() {
     row.engine.model = pinned["model"].as_str().unwrap().into();
     batch["engines"].as_array_mut().unwrap().push(pinned);
     assert_batch_coverage(&[row], &serde_json::from_str(SEED).unwrap(), &batch);
+}
+#[test]
+fn realtime_rows_require_explicit_purposes() {
+    let rows = super::compiled_rows().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.engine.kind == Kind::Realtime)
+        .unwrap();
+    assert_eq!(
+        row.purposes,
+        vec![cortexkit_role_media::realtime::RealtimePurpose::Dictation]
+    );
+    let mut value = serde_json::to_value(row).unwrap();
+    value.as_object_mut().unwrap().remove("purposes");
+    assert_eq!(
+        super::parse_rows(&[&serde_json::to_string(&vec![value.clone()]).unwrap()]).unwrap_err(),
+        "realtime engine has no purposes"
+    );
+    value["purposes"] = serde_json::json!([]);
+    assert!(super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()]).is_err());
 }

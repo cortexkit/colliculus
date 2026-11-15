@@ -43,6 +43,7 @@
     "provider": "openai",
     "model": "gpt-live-transcribe",
     "kind": "realtime",
+    "purposes": ["dictation"],
     "family": "openai",
     "path": "realtime/client_secrets",
     "local": false,

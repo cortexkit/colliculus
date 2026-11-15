@@ -55,6 +55,8 @@ pub struct EngineRow {
     pub path: String,
     pub rate_keys: Vec<String>,
     #[serde(default)]
+    pub purposes: Vec<cortexkit_role_media::realtime::RealtimePurpose>,
+    #[serde(default)]
     pub knobs: FamilyKnobs,
 }
 
@@ -115,6 +117,9 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
     }
     let mut keys = BTreeSet::new();
     for row in &rows {
+        if row.engine.kind == Kind::Realtime && row.purposes.is_empty() {
+            return Err("realtime engine has no purposes".into());
+        }
         if !matches!(
             (row.family, &row.engine.kind),
             (
@@ -180,6 +185,12 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
             family: Family::Openai,
             path: "fake".into(),
             rate_keys: vec!["rate.input_audio.per_second".into()],
+            purposes: if fact.kind == Kind::Realtime {
+                use cortexkit_role_media::realtime::RealtimePurpose;
+                vec![RealtimePurpose::Dictation, RealtimePurpose::VoiceFront]
+            } else {
+                vec![]
+            },
             knobs: FamilyKnobs::default(),
         })
         .collect();

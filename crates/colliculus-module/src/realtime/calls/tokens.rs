@@ -11,6 +11,7 @@ impl Calls {
         id(&request.agent_id, "agent_id")?;
         id(&request.decision_id, "decision_id")?;
         self.available(principal, &request.call_id)?;
+        self.check_purpose_model(&request)?;
         let (engine, adapter) = self.engine(&request.model)?;
         let entry = self
             .inputs
@@ -30,6 +31,20 @@ impl Calls {
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(availability("unpriced"));
         }
+        if request.purpose == RealtimePurpose::VoiceFront {
+            let transcription = self
+                .inputs
+                .catalog
+                .record(&engine.provider, "gpt-live-transcribe")
+                .map_err(|_| availability("catalog_unavailable"))?
+                .ok_or_else(|| availability("no_catalog"))?;
+            let CatalogValue::Entry(transcription) = transcription.value else {
+                return Err(availability("no_catalog"));
+            };
+            if !transcription.is_priced("rate.input_audio.per_second") {
+                return Err(availability("unpriced"));
+            }
+        }
         if !self
             .inputs
             .declared
@@ -45,19 +60,58 @@ impl Calls {
             return Err(availability("credential_unavailable"));
         }
         let base = entry.wire_api.ok_or_else(|| availability("no_catalog"))?;
-        let permit = lane.acquire()?;
         let (send, receive) = oneshot::channel();
         let service = self.clone();
         let principal = principal.to_owned();
+        let lane = lane.clone();
         self.spawn(async move {
             let result = service
-                .mint(principal, request, engine, adapter, base, permit)
+                .issue(principal, request, engine, adapter, base, lane)
                 .await;
             let _ = send.send(result);
         });
         receive.await.map_err(|_| unavailable())?
     }
 
+    async fn issue(
+        self: &Arc<Self>,
+        principal: String,
+        request: TokenRequest,
+        engine: Engine,
+        adapter: Arc<dyn RealtimeEngine>,
+        base: String,
+        lane: Lane,
+    ) -> Result<TokenAnswer, Refusal> {
+        let (fork, session) = if request.purpose == RealtimePurpose::VoiceFront {
+            let (fork, session) = self
+                .prepare_front(&principal, &request, &engine.model)
+                .await?;
+            (Some(fork), session)
+        } else {
+            (None, SessionConfig::Dictation)
+        };
+        let result = async {
+            let permit = lane.acquire()?;
+            self.mint(
+                principal,
+                request,
+                engine,
+                adapter,
+                base,
+                permit,
+                session,
+                fork.clone(),
+            )
+            .await
+        }
+        .await;
+        if result.is_err() {
+            self.end_fork(fork).await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn mint(
         self: &Arc<Self>,
         principal: String,
@@ -66,6 +120,8 @@ impl Calls {
         adapter: Arc<dyn RealtimeEngine>,
         base: String,
         permit: Permit,
+        session: SessionConfig,
+        fork: Option<front::Fork>,
     ) -> Result<TokenAnswer, Refusal> {
         let conversation = format!(
             "call:{:x}",
@@ -118,7 +174,7 @@ impl Calls {
                 .mint(MintRequest {
                     base_url: base.clone(),
                     credential,
-                    session: SessionConfig::Dictation,
+                    session,
                     expires_after_s: remaining_s.clamp(10, 60),
                 })
                 .await
@@ -152,8 +208,16 @@ impl Calls {
             expires_at_ms,
             fingerprint: format!("{:x}", Sha256::digest(minted.secret.expose().as_bytes())),
             admission: admission.clone(),
+            fork_id: fork.as_ref().map(|fork| fork.id.clone()),
         };
-        let token_ref = reference.encode(&self.key)?;
+        let token_ref = match reference.encode(&self.key) {
+            Ok(reference) => reference,
+            Err(error) => {
+                drop(permit);
+                self.release(&admission).await;
+                return Err(error);
+            }
+        };
         let mut answer = TokenAnswer::new(
             minted.secret.expose().into(),
             token_ref.clone(),
@@ -177,6 +241,7 @@ impl Calls {
                 permit: Some(permit.into_token(expires_at_ms)?),
                 attaches: 0,
                 spent: false,
+                fork,
             }),
             changed: Notify::new(),
         });
@@ -200,6 +265,8 @@ impl Calls {
                 if done.is_some() { break; }
                 tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(expires_at_ms.saturating_sub(service.now()).clamp(1, 1000))) => {} }
             }
+            let fork = token.state.lock().unwrap().fork.take();
+            service.end_fork(fork).await;
             // Media 0.1.8 CONTRACT.md:463: unattached admissions lapse at routing
             // without renewals or terminal observations; only the lane slot is freed.
             service.tokens.lock().unwrap().remove(&token_ref);
@@ -352,8 +419,9 @@ impl Calls {
         };
         match written {
             Ok(record) => {
+                let fork = token.state.lock().unwrap().fork.take();
                 let permit = permit.into_call()?;
-                self.start_call(record, token.request.clone(), session, permit);
+                self.start_call(record, token.request.clone(), session, permit, fork);
                 Ok(answer)
             }
             Err(error) => {
@@ -363,6 +431,11 @@ impl Calls {
                 let service = self.clone();
                 let cleanup = token.clone();
                 let vendor = request.vendor_session_id.clone();
+                let fork = token.state.lock().unwrap().fork.take();
+                self.spawn(async move {
+                    service.end_fork(fork).await;
+                });
+                let service = self.clone();
                 self.spawn(async move {
                     service
                         .hangup_at(

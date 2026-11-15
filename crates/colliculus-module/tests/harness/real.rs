@@ -30,6 +30,7 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         bases.as_ref(),
     );
     assemble(AssemblyInputs {
+        voice_front: None,
         stream_engines: inject.then(|| {
             facts
                 .iter()

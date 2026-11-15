@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 // WebRTC negotiates its media format through SDP; both format fields are omitted.
 fn voice_config() -> SessionConfig {
     SessionConfig::VoiceFront(VoiceSessionConfig {
+        model: "invented-routed-model".into(),
         voice: "marin".into(),
         instructions: "Invented front instructions".into(),
         tools: vec![
@@ -27,7 +28,7 @@ fn voice_config() -> SessionConfig {
 }
 
 #[tokio::test]
-async fn voice_mint_uses_supplied_instructions_voice_and_tool_schemas() {
+async fn voice_mint_uses_supplied_model_instructions_voice_and_tool_schemas() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/realtime/client_secrets"))
@@ -45,7 +46,7 @@ async fn voice_mint_uses_supplied_instructions_voice_and_tool_schemas() {
         serde_json::json!({
             "expires_after":{"anchor":"created_at","seconds":60},
             "session": {
-                "type":"realtime","model":"gpt-realtime-2.1",
+                "type":"realtime","model":"invented-routed-model",
                 "instructions":"Invented front instructions","tool_choice":"auto",
                 "audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},
                                   "turn_detection":{"type":"server_vad"}},

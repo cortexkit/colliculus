@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
+mod front;
+
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
     fn now_ms(&self) -> u64 {
@@ -33,6 +35,7 @@ struct Peers {
     lease: AtomicU64,
     reads: AtomicUsize,
     observations: Mutex<Vec<Value>>,
+    admissions: Mutex<Vec<Value>>,
     header: Mutex<String>,
     block_vault: AtomicBool,
     bad_host: AtomicBool,
@@ -41,6 +44,10 @@ struct Peers {
 #[async_trait]
 impl RoutingService for Peers {
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        self.admissions
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(&request).unwrap());
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
             "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
@@ -225,6 +232,7 @@ impl Fixture {
             lease: AtomicU64::new(999999999),
             reads: AtomicUsize::new(0),
             observations: Mutex::default(),
+            admissions: Mutex::default(),
             header: Mutex::new("X-Invented-Auth".into()),
             block_vault: AtomicBool::new(false),
             bad_host: AtomicBool::new(false),

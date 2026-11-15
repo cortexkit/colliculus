@@ -28,7 +28,9 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
+mod front;
 mod reference;
+pub use front::VoiceFrontInputs;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
 mod tokens;
@@ -40,6 +42,7 @@ pub struct Calls {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
     >,
     inputs: StreamInputs,
+    front: Option<VoiceFrontInputs>,
     store: RealtimeStore,
     key: TokenReferenceKey,
     tokens: Mutex<HashMap<String, Arc<Token>>>,
@@ -66,11 +69,13 @@ struct TokenState {
     permit: Option<Permit>,
     attaches: usize,
     spent: bool,
+    fork: Option<front::Fork>,
 }
 struct Live {
     end: watch::Sender<bool>,
     answer: watch::Sender<Option<Result<CallEndedAnswer, Refusal>>>,
     events: broadcast::Sender<WatchEvent>,
+    fork: Mutex<Option<front::Fork>>,
 }
 
 pub struct CallWatch {
@@ -101,6 +106,7 @@ impl Calls {
         Ok(Self {
             injected: None,
             inputs,
+            front: None,
             store,
             key,
             tokens: Mutex::default(),
@@ -110,6 +116,28 @@ impl Calls {
             #[cfg(all(test, feature = "test-fakes"))]
             adapter: Mutex::default(),
         })
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn with_voice_front(mut self, front: Option<VoiceFrontInputs>) -> Self {
+        self.front = front;
+        self
+    }
+
+    pub(crate) fn serves_voice_front(&self) -> bool {
+        self.front.is_some()
+    }
+
+    pub(crate) fn check_purpose_model(&self, request: &TokenRequest) -> Result<(), Refusal> {
+        if self.inputs.rows.iter().any(|row| {
+            row.engine.kind == Kind::Realtime
+                && row.engine.model == request.model
+                && !row.purposes.contains(&request.purpose)
+        }) {
+            return Err(unsupported("model"));
+        }
+        // Unknown models go through the existing engine lookup, not purpose inference.
+        Ok(())
     }
 
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {

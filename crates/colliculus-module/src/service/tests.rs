@@ -48,6 +48,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
     let store = Arc::new(Mutex::new(store));
     let catalog = fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
     let services = assemble(AssemblyInputs {
+        voice_front: None,
         stream_engines: None,
         realtime_engines: None,
         store,

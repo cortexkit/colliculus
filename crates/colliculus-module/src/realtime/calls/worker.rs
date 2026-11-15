@@ -9,6 +9,7 @@ impl Calls {
         request: AccountForRequest,
         session: Box<dyn CallSession>,
         permit: Permit,
+        fork: Option<front::Fork>,
     ) {
         let (end, ended) = watch::channel(false);
         let (answer, _) = watch::channel(None);
@@ -17,6 +18,7 @@ impl Calls {
             end,
             answer,
             events,
+            fork: Mutex::new(fork),
         });
         self.live.lock().unwrap().insert(
             (
@@ -156,6 +158,11 @@ impl Calls {
             let _ = hangup_done.send(());
         });
         drop(permit);
+        let fork = live.fork.lock().unwrap().take();
+        let service = self.clone();
+        self.spawn(async move {
+            service.end_fork(fork).await;
+        });
         self.release(&record.admission).await;
         if written.is_err() {
             loop {

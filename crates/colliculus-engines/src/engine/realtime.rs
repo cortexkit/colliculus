@@ -51,6 +51,7 @@ pub enum SessionConfig {
 }
 
 pub struct VoiceSessionConfig {
+    pub model: String,
     pub voice: String,
     pub instructions: String,
     pub tools: Vec<VoiceTool>,
