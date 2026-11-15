@@ -213,10 +213,12 @@ later than admission validity. The registry does not set a numeric TTL; the
 owner selects `token_max_ttl_ms = 60,000`. Each repeat mints a new token,
 reference and admission, keeps older tokens valid until expiry, and is not
 mutation-replay cached. The contract says the token request "stores nothing".
-Unattached tokens write no usage. Media 0.1.9 adds optional `connect_url`;
-the provider leaves it absent until the phone reader accepts the member
-(`media.realtime.token`, `CONTRACT.md:452-459`). Served token replies and the
-phone-dictation samples therefore remain unchanged.
+Unattached tokens write no usage. Served token replies and the phone-dictation
+samples include media 0.1.9's optional `connect_url`, now accepted by the phone
+reader (`media.realtime.token`, `CONTRACT.md:452-459`). It is the WebRTC offer
+address from the same catalog base used to mint the key: `<base>/realtime/calls`
+for OpenAI. The member is omitted unless the URL is HTTPS with a host and at
+most 2,048 bytes.
 
 **Owner resolution of the persistence conflict:** no durable record of an
 unattached token is permitted, including non-secret lifecycle bookkeeping.

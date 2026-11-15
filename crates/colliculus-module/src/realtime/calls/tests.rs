@@ -194,6 +194,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_base("http://127.0.0.1/v1")
+    }
+    fn with_base(base: &str) -> Self {
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()
@@ -208,7 +211,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
-                    wire_api: Some("http://127.0.0.1/v1".into()),
+                    wire_api: Some(base.into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
                 }),
             },
@@ -340,6 +343,40 @@ async fn until(mut condition: impl FnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn dictation_token_connect_url_uses_mint_catalog_base_with_https_and_byte_bounds() {
+    let boundary_base = format!("https://127.0.0.1/{}", "a".repeat(2015));
+    let boundary_url = format!("https://127.0.0.1/{}/realtime/calls", "a".repeat(2015));
+    assert_eq!(boundary_url.len(), 2048);
+    for (base, expected) in [
+        (
+            "https://127.0.0.1/v1".to_owned(),
+            Some("https://127.0.0.1/v1/realtime/calls".to_owned()),
+        ),
+        (
+            "https://127.0.0.1/catalog/v1/".to_owned(),
+            Some("https://127.0.0.1/catalog/v1/realtime/calls".to_owned()),
+        ),
+        (boundary_base.clone(), Some(boundary_url)),
+        (format!("{boundary_base}a"), None),
+        ("http://127.0.0.1/v1".to_owned(), None),
+        (format!("https://127.0.0.1/{}", "é".repeat(400)), None),
+    ] {
+        let f = Fixture::with_base(&base);
+        let answer = f.mint().await;
+        assert_eq!(*f.adapter.bases.lock().unwrap(), [base]);
+        assert_eq!(answer.connect_url, expected);
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire.get("connect_url").cloned(),
+            expected.clone().map(Value::String)
+        );
+        let decoded: TokenAnswer = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.connect_url, expected);
+        f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test]

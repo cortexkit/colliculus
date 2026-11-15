@@ -154,13 +154,16 @@ impl Calls {
             admission: admission.clone(),
         };
         let token_ref = reference.encode(&self.key)?;
-        let answer = TokenAnswer::new(
+        let mut answer = TokenAnswer::new(
             minted.secret.expose().into(),
             token_ref.clone(),
             expires_at_ms,
             engine.provider,
             engine.model,
         );
+        if let Some(url) = connect_url(&base) {
+            answer = answer.with_connect_url(url);
+        }
         let token = Arc::new(Token {
             reference,
             session: minted.session_id,
@@ -378,6 +381,19 @@ impl Calls {
     }
 }
 
+fn connect_url(base: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return None;
+    }
+    url.set_path(&format!(
+        "{}/realtime/calls",
+        url.path().trim_end_matches('/')
+    ));
+    let url = String::from(url);
+    (url.len() <= 2048).then_some(url)
+}
+
 fn availability(reason: &str) -> Refusal {
     let mut error = permanent("engine_unavailable");
     if reason == "catalog_unavailable" {
@@ -385,4 +401,23 @@ fn availability(reason: &str) -> Refusal {
     }
     error.detail.members.insert("reason".into(), reason.into());
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_url;
+
+    #[test]
+    fn connect_url_omits_non_https_hostless_and_malformed_bases() {
+        for base in [
+            "http://127.0.0.1/v1",
+            "wss://example.invalid/v1",
+            "file:///v1",
+            "https://",
+            "https://?query",
+            "not a URL",
+        ] {
+            assert_eq!(connect_url(base), None, "base: {base}");
+        }
+    }
 }

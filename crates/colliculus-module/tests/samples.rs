@@ -130,6 +130,10 @@ fn phone_dictation_samples_match_the_contract() {
                     let token: TokenAnswer = decode(answer);
                     assert_eq!(token.provider, "openai");
                     assert_eq!(token.model, request.model);
+                    assert_eq!(
+                        token.connect_url.as_deref(),
+                        Some("https://api.openai.com/v1/realtime/calls")
+                    );
                 } else {
                     assert_eq!(exchange.frame, "error");
                     if exchange.tag == "token_front_unavailable" {

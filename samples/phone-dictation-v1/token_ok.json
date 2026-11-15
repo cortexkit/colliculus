@@ -13,6 +13,7 @@
   "frame": "response",
   "answer": {
     "result": {
+      "connect_url": "https://api.openai.com/v1/realtime/calls",
       "expires_at_ms": 1800000060000,
       "model": "gpt-live-transcribe",
       "provider": "openai",
