@@ -2,7 +2,9 @@
 
 use super::{permanent, Lane, Permit, StreamInputs};
 use crate::{attempt::outcome, catalog::CatalogValue, vault::effective_key};
-use colliculus_core::realtime::{CallBinding, RealtimeStore, Record, TokenReferenceKey, Work};
+use colliculus_core::realtime::{
+    CallBinding, ForkRecord, RealtimeStore, Record, TokenReferenceKey, Work,
+};
 use colliculus_engines::engine::{
     realtime::{
         AttachRequest, CallSession, CallUpdate, HangupRequest, MintRequest, RealtimeEngine,
@@ -75,6 +77,8 @@ struct TokenState {
     fork: Option<front::Fork>,
 }
 struct Live {
+    record_id: String,
+    cleanup_ready: std::sync::atomic::AtomicBool,
     end: watch::Sender<bool>,
     answer: watch::Sender<Option<Result<CallEndedAnswer, Refusal>>>,
     events: broadcast::Sender<WatchEvent>,
@@ -82,7 +86,7 @@ struct Live {
     target: Mutex<Option<front::Fork>>,
     preparing: tokio::sync::Mutex<u64>,
     prepare_epoch: std::sync::atomic::AtomicU64,
-    asking: Mutex<Option<String>>,
+    asking: Mutex<Option<ForkRecord>>,
     retiring: Mutex<Vec<front::Fork>>,
     closing: std::sync::atomic::AtomicBool,
     refresh_on_ask: std::sync::atomic::AtomicBool,
@@ -381,7 +385,22 @@ impl Calls {
         for record in std::mem::take(&mut *self.recovery.lock().unwrap()) {
             let service = self.clone();
             self.spawn(async move {
-                service.hangup(&record).await;
+                let hangup = service.hangup(&record);
+                let forks = async {
+                    let mut attempts = futures_util::stream::FuturesUnordered::new();
+                    for fork in &record.forks {
+                        attempts.push(async {
+                            if let Some(front) = &service.front {
+                                let runner = (front.runner)(&fork.target);
+                                let _ = runner.fork_end(&fork.fork_id).await;
+                            }
+                            let _ = service.store.remove_fork(&record.usage.record_id, fork);
+                        });
+                    }
+                    use futures_util::StreamExt;
+                    while attempts.next().await.is_some() {}
+                };
+                tokio::join!(hangup, forks);
                 let _ = service.store.clear_cleanup(&record.usage.record_id);
             });
         }

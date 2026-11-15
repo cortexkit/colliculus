@@ -73,6 +73,56 @@ fn base() -> String {
     "http://127.0.0.1:8123/v1".into()
 }
 
+#[test]
+fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
+    let f = Fixture::new();
+    let row = f.call("fork-call");
+    let mut legacy = serde_json::to_value(&row).unwrap();
+    legacy.as_object_mut().unwrap().remove("forks");
+    assert!(serde_json::from_value::<Record>(legacy)
+        .unwrap()
+        .forks
+        .is_empty());
+    let forks: Vec<_> = ["runner-a", "runner-b"]
+        .into_iter()
+        .map(|runner| ForkRecord {
+            fork_id: "same-id-on-different-runners".into(),
+            target: crate::context::HeadSession {
+                runner_module: runner.into(),
+                harness: "invented-harness".into(),
+                session: "invented-session".into(),
+                residence_epoch: 1,
+            },
+        })
+        .collect();
+    for fork in &forks {
+        f.live.add_fork(&row.usage.record_id, fork.clone()).unwrap();
+    }
+    f.live.end_call("alice", "fork-call", 100).unwrap();
+    f.live.clear_cleanup(&row.usage.record_id).unwrap();
+    assert!(
+        f.live
+            .call("alice", "fork-call")
+            .unwrap()
+            .unwrap()
+            .cleanup_pending
+    );
+    f.live.remove_fork(&row.usage.record_id, &forks[0]).unwrap();
+    let pending = f.live.recover(200).unwrap();
+    assert_eq!(pending[0].forks, vec![forks[1].clone()]);
+    f.live.clear_cleanup(&row.usage.record_id).unwrap();
+    assert!(
+        f.live
+            .call("alice", "fork-call")
+            .unwrap()
+            .unwrap()
+            .cleanup_pending
+    );
+    f.live.remove_fork(&row.usage.record_id, &forks[1]).unwrap();
+    f.live.clear_cleanup(&row.usage.record_id).unwrap();
+    assert!(f.live.recover(300).unwrap().is_empty());
+}
+
 fn admission() -> AccountForAnswer {
     AccountForAnswer::new(
         Admission {

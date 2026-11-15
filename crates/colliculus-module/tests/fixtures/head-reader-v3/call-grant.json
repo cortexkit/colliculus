@@ -1,0 +1,37 @@
+{
+  "operator_route": "phone",
+  "reply": {
+    "result": {
+      "lease": {
+        "agent_id": "head-reader-test",
+        "app_route": "phone",
+        "call_id": "call-one",
+        "end_reason": null,
+        "ended_at": null,
+        "ended_route": null,
+        "expires_at": 120100,
+        "granted_at": 100,
+        "last_renewed_at": null,
+        "lease_id": 1,
+        "purpose": "voice_front",
+        "reader_module": "speech-bias",
+        "renewal_count": 0,
+        "revoked_on_runner": false
+      },
+      "refresh": {
+        "applies_from_next_run": true,
+        "generation": 1,
+        "outcome": "accepted",
+        "policy": "immediately"
+      }
+    }
+  },
+  "request": {
+    "method": "head_reader.grant",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "call-one",
+      "purpose": "voice_front"
+    }
+  }
+}

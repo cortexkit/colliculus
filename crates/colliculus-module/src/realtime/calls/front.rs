@@ -16,11 +16,13 @@ pub struct VoiceFrontInputs {
     pub directory: Arc<dyn ContextInputs>,
     pub context: Arc<dyn ContextService>,
     pub runner: Arc<RunnerFactory>,
+    pub leases: Arc<dyn crate::peers::ContextInputs>,
 }
 
 #[derive(Clone)]
 pub(super) struct Fork {
     pub id: String,
+    pub target: HeadSession,
     // The client is bound to the target at prepare, even if the head later moves.
     pub runner: RunnerClient,
     pub description: crate::peers::runner::RunnerDescription,
@@ -28,7 +30,33 @@ pub(super) struct Fork {
     pub agent: String,
 }
 
+impl Fork {
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id && self.target == other.target
+    }
+
+    pub fn record(&self) -> ForkRecord {
+        ForkRecord {
+            fork_id: self.id.clone(),
+            target: self.target.clone(),
+        }
+    }
+}
+
 impl Calls {
+    pub(super) async fn end_lease(&self, agent: &str, call: &str) {
+        if let Some(front) = &self.front {
+            // The head-lease service ignores stale call identities, so a late end cannot end a redial.
+            let _ = tokio::time::timeout(
+                self.timeout(),
+                front.leases.head_reader_end(
+                    serde_json::json!({"agent_id":agent,"purpose":"voice_front","call_id":call}),
+                ),
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn prepare_front(
         &self,
         principal: &str,
@@ -73,6 +101,7 @@ impl Calls {
         })?;
         Ok(Fork {
             id: prepared.fork_id,
+            target: head,
             runner,
             description,
             version: String::new(),
@@ -120,6 +149,26 @@ impl Calls {
             let _ = fork.runner.fork_end(&fork.id).await;
         }
     }
+
+    pub(super) async fn end_live_fork(&self, live: &Live, fork: Fork) {
+        let result = fork.runner.fork_end(&fork.id).await;
+        if result.is_ok() || matches!(result, Err(RunnerError::Peer(PeerError::Refused(_)))) {
+            self.fork_gone(live, &fork);
+        }
+    }
+
+    pub(super) fn fork_gone(&self, live: &Live, fork: &Fork) {
+        if self
+            .store
+            .remove_fork(&live.record_id, &fork.record())
+            .is_err()
+        {
+            let _ = live.end.send(true);
+        }
+        if live.cleanup_ready.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.store.clear_cleanup(&live.record_id);
+        }
+    }
 }
 
 // Prepare work outlives its local waiter so a fork returned during closing can
@@ -143,8 +192,22 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
         let prepared = owner.prepare_fork(&agent).await.ok();
         *generation += 1;
         live.prepare_epoch.store(*generation, SeqCst);
+        if let Some(fork) = &prepared {
+            if owner
+                .store
+                .add_fork(&live.record_id, fork.record())
+                .is_err()
+            {
+                let _ = live.end.send(true);
+                owner.end_fork(prepared).await;
+                let _ = tx.send(None);
+                return;
+            }
+        }
         if live.closing.load(SeqCst) {
-            owner.end_fork(prepared).await;
+            if let Some(fork) = prepared {
+                owner.end_live_fork(&live, fork).await;
+            }
             let _ = tx.send(None);
             return;
         }
@@ -160,7 +223,9 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
                 }
             };
             let Some(old) = old else {
-                owner.end_fork(prepared).await;
+                if let Some(fork) = prepared {
+                    owner.end_live_fork(&live, fork).await;
+                }
                 let _ = tx.send(None);
                 return;
             };
@@ -173,16 +238,17 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
     rx.await.ok().flatten()
 }
 
-pub(super) fn retire(service: &Arc<Calls>, live: &Live, fork: Fork) {
-    if live.asking.lock().unwrap().as_ref() == Some(&fork.id) {
+pub(super) fn retire(service: &Arc<Calls>, live: &Arc<Live>, fork: Fork) {
+    if live.asking.lock().unwrap().as_ref() == Some(&fork.record()) {
         live.retiring.lock().unwrap().push(fork);
     } else {
         let owner = service.clone();
-        service.spawn(async move { owner.end_fork(Some(fork)).await });
+        let live = live.clone();
+        service.spawn(async move { owner.end_live_fork(&live, fork).await });
     }
 }
 
-pub(super) fn asked(service: &Arc<Calls>, live: &Live) {
+pub(super) fn asked(service: &Arc<Calls>, live: &Arc<Live>) {
     *live.asking.lock().unwrap() = None;
     let retiring = std::mem::take(&mut *live.retiring.lock().unwrap());
     for fork in retiring {
@@ -190,13 +256,13 @@ pub(super) fn asked(service: &Arc<Calls>, live: &Live) {
     }
 }
 
-pub(super) fn for_ask(service: &Arc<Calls>, live: &Live) -> Option<Fork> {
+pub(super) fn for_ask(service: &Arc<Calls>, live: &Arc<Live>) -> Option<Fork> {
     asked(service, live);
     let current = live.fork.lock().unwrap();
     let fork = current.clone();
     // Mark the selected fork while holding the same lock used to replace it,
     // so a concurrent refresh cannot end it before the ask starts.
-    *live.asking.lock().unwrap() = fork.as_ref().map(|fork| fork.id.clone());
+    *live.asking.lock().unwrap() = fork.as_ref().map(Fork::record);
     fork
 }
 

@@ -1,0 +1,18 @@
+{
+  "operator_route": "phone",
+  "reply": {
+    "error": {
+      "code": "head_reader_call_ended",
+      "detail": null,
+      "message": "That call's lease has already ended (a newer call replaced it, it was ended, or it expired), so it can't be renewed. Start a new call to grant again."
+    }
+  },
+  "request": {
+    "method": "head_reader.grant",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "call-one",
+      "purpose": "voice_front"
+    }
+  }
+}

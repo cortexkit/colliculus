@@ -1,0 +1,17 @@
+{
+  "module_principal": "speech-bias",
+  "operator_route": null,
+  "reply": {
+    "result": {
+      "outcome": "not_current_call"
+    }
+  },
+  "request": {
+    "method": "head_reader.end",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "call-three",
+      "purpose": "voice_front"
+    }
+  }
+}

@@ -1,6 +1,7 @@
 use super::*;
 use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall, VendorError};
 
+mod ending;
 mod handoffs;
 
 #[derive(Default)]

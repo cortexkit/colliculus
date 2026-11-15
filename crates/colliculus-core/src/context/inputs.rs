@@ -32,7 +32,7 @@ pub struct OwnedRepository {
     pub repo: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeadSession {
     pub runner_module: String,
     pub harness: String,

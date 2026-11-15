@@ -1,0 +1,63 @@
+{
+  "operator_route": "phone",
+  "reply": {
+    "result": {
+      "leases": [
+        {
+          "agent_id": "head-reader-test",
+          "app_route": "phone",
+          "call_id": "call-three",
+          "end_reason": "expired",
+          "ended_at": 121000,
+          "ended_route": null,
+          "expires_at": 121000,
+          "granted_at": 1000,
+          "last_renewed_at": null,
+          "lease_id": 3,
+          "purpose": "voice_front",
+          "reader_module": "speech-bias",
+          "renewal_count": 0,
+          "revoked_on_runner": true
+        },
+        {
+          "agent_id": "head-reader-test",
+          "app_route": "phone",
+          "call_id": "call-two",
+          "end_reason": "ended",
+          "ended_at": 600,
+          "ended_route": null,
+          "expires_at": 120300,
+          "granted_at": 300,
+          "last_renewed_at": null,
+          "lease_id": 2,
+          "purpose": "voice_front",
+          "reader_module": "speech-bias",
+          "renewal_count": 0,
+          "revoked_on_runner": true
+        },
+        {
+          "agent_id": "head-reader-test",
+          "app_route": "phone",
+          "call_id": "call-one",
+          "end_reason": "replaced_by_call",
+          "ended_at": 300,
+          "ended_route": null,
+          "expires_at": 120200,
+          "granted_at": 100,
+          "last_renewed_at": 200,
+          "lease_id": 1,
+          "purpose": "voice_front",
+          "reader_module": "speech-bias",
+          "renewal_count": 1,
+          "revoked_on_runner": false
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "head_reader.list",
+    "params": {
+      "agent_id": "head-reader-test"
+    }
+  }
+}

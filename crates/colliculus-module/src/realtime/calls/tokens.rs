@@ -402,7 +402,15 @@ impl Calls {
         .with_decision_id(token.reference.request.decision_id.clone())
         .with_credential_ref(token.admission.account.credential_id.clone())
         .with_times(now, now);
-        let written = self.store.attach_call(
+        let forks = token
+            .state
+            .lock()
+            .unwrap()
+            .fork
+            .iter()
+            .map(front::Fork::record)
+            .collect();
+        let written = self.store.attach_call_with_forks(
             usage,
             token.admission.clone(),
             token.base.clone(),
@@ -411,6 +419,7 @@ impl Calls {
                 answer: answer.clone(),
                 vendor_session_id: token.session.clone(),
             },
+            forks,
         );
         let permit = {
             let mut state = token.state.lock().unwrap();

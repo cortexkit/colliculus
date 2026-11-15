@@ -378,6 +378,9 @@ struct VoiceAdapter {
     sessions: Mutex<Vec<SessionConfig>>,
     calls: Mutex<Vec<(String, RealtimePurpose, mpsc::UnboundedSender<CallUpdate>)>>,
     sender: Arc<runtime::Sender>,
+    hangups: AtomicUsize,
+    hangup_blocked: AtomicBool,
+    hangup_gate: Notify,
 }
 #[async_trait]
 impl RealtimeEngine for VoiceAdapter {
@@ -401,6 +404,10 @@ impl RealtimeEngine for VoiceAdapter {
         }))
     }
     async fn hangup(&self, _: HangupRequest) -> Result<(), EngineFailure> {
+        self.hangups.fetch_add(1, Ordering::SeqCst);
+        if self.hangup_blocked.load(Ordering::SeqCst) {
+            self.hangup_gate.notified().await;
+        }
         Ok(())
     }
 }
@@ -412,6 +419,7 @@ struct FrontFixture {
     adapter: Arc<VoiceAdapter>,
     handler: crate::service::Handler,
     recovered: tokio::sync::OnceCell<()>,
+    leases: Arc<crate::peers::fake::RecordingContextInputs>,
 }
 impl FrontFixture {
     fn new() -> Self {
@@ -459,7 +467,9 @@ impl FrontFixture {
         directory.named.store(true, Ordering::SeqCst);
         let runner = RunnerFake::new();
         let factory = runner.clone();
+        let leases = Arc::new(crate::peers::fake::RecordingContextInputs::new());
         let front = VoiceFrontInputs {
+            leases: leases.clone(),
             directory: directory.clone(),
             context: directory.clone(),
             runner: Arc::new(move |head| {
@@ -507,6 +517,7 @@ impl FrontFixture {
             adapter,
             handler,
             recovered: tokio::sync::OnceCell::new(),
+            leases,
         };
         fixture.describe(true);
         fixture.runner.script(

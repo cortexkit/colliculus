@@ -154,11 +154,58 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     #[cfg(feature = "test-fakes")]
+    #[tokio::test]
+    async fn pinned_v3_module_ends_decode_current_expired_and_replaced_calls() {
+        use crate::peers::fake::{RunnerFake, RunnerReply};
+        use sha2::{Digest, Sha256};
+        // head_reader.end request/reply samples from prefrontal-core's repository,
+        // frozen at d34ce024748f75f4d0a986659964b0f03e07a9e7.
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/head-reader-v3");
+        let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+        for line in sums.lines() {
+            let (expected, name) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{name}");
+        }
+        for (name, current) in [
+            ("call-module-end-current.json", true),
+            ("call-module-end-expired.json", false),
+            ("call-module-end-replaced.json", false),
+        ] {
+            let sample: Value =
+                serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+            let transport = RunnerFake::new();
+            transport.script(
+                "head_reader.end",
+                vec![RunnerReply::Raw(
+                    serde_json::to_vec(&sample["reply"]).unwrap(),
+                )],
+            );
+            let reply = head_read(
+                &transport,
+                Duration::from_secs(1),
+                "head_reader.end",
+                sample["request"]["params"].clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply, sample["reply"]);
+            if current {
+                assert_eq!(reply["result"]["ended"], 1);
+            } else {
+                assert_eq!(reply["result"]["outcome"], "not_current_call");
+            }
+            assert!(transport.calls()[0].params["call_id"].is_string());
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
     #[tokio::test(start_paused = true)]
-    async fn core_management_calls_are_bounded_and_end_names_only_agent_and_purpose() {
+    async fn core_management_calls_are_bounded_and_end_names_call_identity() {
         use crate::peers::fake::{RunnerFake, RunnerReply};
         let transport = RunnerFake::new();
-        let params = json!({"agent_id":"invented-agent", "purpose":"voice_front"});
+        let params = json!({"agent_id":"invented-agent", "purpose":"voice_front", "call_id":"invented-call"});
         transport.script(
             "head_reader.end",
             vec![RunnerReply::Raw(

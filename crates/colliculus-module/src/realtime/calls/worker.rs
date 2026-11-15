@@ -15,6 +15,8 @@ impl Calls {
         let (answer, _) = watch::channel(None);
         let (events, _) = broadcast::channel(32);
         let live = Arc::new(Live {
+            record_id: record.usage.record_id.clone(),
+            cleanup_ready: std::sync::atomic::AtomicBool::new(false),
             end,
             answer,
             events,
@@ -152,14 +154,18 @@ impl Calls {
         // No receive during the final read may dispatch tools or start a client write.
         runtime.close(&live);
         if connected {
-            // Only items already open at the start of ending may prolong the final read.
+            // Only input items and responses already open at closing may prolong the final read.
             let mut owed = pending;
+            let mut response_owed = runtime.response_active();
             let read = async {
-                while !owed.is_empty() {
+                while !owed.is_empty() || response_owed {
                     match session.next_update().await {
                         Some(CallUpdate::Finished(_)) | None => break,
                         Some(CallUpdate::ItemOpened(_)) => {}
                         Some(update) => {
+                            if matches!(update, CallUpdate::ResponseDone { .. }) {
+                                response_owed = false;
+                            }
                             runtime.transcript.observe(&update);
                             if self.update(&record, update, &mut owed).is_err() {
                                 break;
@@ -169,6 +175,9 @@ impl Calls {
                 }
             };
             let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+            if response_owed {
+                tracing::warn!(missed_reports = 1, "voice response usage missed at closing");
+            }
         }
         drop(session);
         let written = self
@@ -190,16 +199,38 @@ impl Calls {
         drop(permit);
         let fork = live.fork.lock().unwrap().take();
         let service = self.clone();
+        let fork_live = live.clone();
         self.spawn(async move {
-            service.end_fork(fork).await;
+            if let Some(fork) = fork {
+                service.end_live_fork(&fork_live, fork).await;
+            }
         });
-        self.release(&record.admission).await;
-        if let Some(message) = runtime.transcript.message(&runtime.handoffs.passed()) {
+        let service = self.clone();
+        let admission = record.admission.clone();
+        let (released, release_done) = oneshot::channel();
+        self.spawn(async move {
+            service.release(&admission).await;
+            let _ = released.send(());
+        });
+        {
+            let record_agent = live
+                .target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|fork| fork.agent.clone());
+            let message = runtime.transcript.message(&runtime.handoffs.passed());
             let live = live.clone();
             let call = call.clone();
             let principal = record.usage.principal.clone();
+            let service = self.clone();
             self.spawn(async move {
-                handoffs::end(live, call, principal, message).await;
+                if let Some(message) = message {
+                    handoffs::end(live, call.clone(), principal, message).await;
+                }
+                if let Some(agent) = record_agent {
+                    service.end_lease(&agent, &call).await;
+                }
             });
         }
         if written.is_err() {
@@ -223,6 +254,11 @@ impl Calls {
             }
         }
         let _ = done.await;
+        let _ = release_done.await;
+        // A prepare already sent before closing may still return a fork to record and end.
+        let _preparing = live.preparing.lock().await;
+        live.cleanup_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.store.clear_cleanup(&record.usage.record_id);
         self.live
             .lock()

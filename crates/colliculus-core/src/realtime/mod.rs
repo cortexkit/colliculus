@@ -55,6 +55,15 @@ pub struct Record {
     pub work: Work,
     pub terminal: bool,
     pub cleanup_pending: bool,
+    #[serde(default)]
+    pub forks: Vec<ForkRecord>,
+}
+
+/// A fork keeps the session where it was prepared, even after head relocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkRecord {
+    pub fork_id: String,
+    pub target: crate::context::HeadSession,
 }
 
 /// The authentication key may be used by the token codec, never logged.

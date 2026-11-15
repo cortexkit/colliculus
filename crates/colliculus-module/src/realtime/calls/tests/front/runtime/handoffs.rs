@@ -5,7 +5,7 @@ use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
 fn full_description(fixture: &FrontFixture) {
     describe_runner(&fixture.runner, true);
 }
-fn describe_runner(runner: &RunnerFake, forks: bool) {
+pub(super) fn describe_runner(runner: &RunnerFake, forks: bool) {
     use cortexkit_role_llm_runner::{
         capabilities,
         describe::{Major, RoleDescribe},

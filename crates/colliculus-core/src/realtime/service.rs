@@ -1,4 +1,4 @@
-use super::{CallBinding, Record, TokenReferenceKey, Work};
+use super::{CallBinding, ForkRecord, Record, TokenReferenceKey, Work};
 use crate::{store::Store, usage::insert_record_in_transaction};
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
@@ -79,6 +79,17 @@ impl RealtimeStore {
         base_url: String,
         binding: CallBinding,
     ) -> Result<Record, Refusal> {
+        self.attach_call_with_forks(usage, admission, base_url, binding, Vec::new())
+    }
+
+    pub fn attach_call_with_forks(
+        &self,
+        usage: UsageRecord,
+        admission: AccountForAnswer,
+        base_url: String,
+        binding: CallBinding,
+        forks: Vec<ForkRecord>,
+    ) -> Result<Record, Refusal> {
         if usage.call_id.as_deref() != Some(&binding.request.call_id)
             || usage.stream_id.is_some()
             || binding.answer.call_id != binding.request.call_id
@@ -87,7 +98,7 @@ impl RealtimeStore {
         {
             return Err(invalid());
         }
-        let record = new_record(
+        let mut record = new_record(
             usage,
             admission,
             base_url,
@@ -96,6 +107,7 @@ impl RealtimeStore {
                 ended_answer: None,
             },
         )?;
+        record.forks = forks;
         self.transaction(|tx| {
             if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
                 || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
@@ -322,7 +334,29 @@ impl RealtimeStore {
             if !record.terminal {
                 return Err(invalid());
             }
-            record.cleanup_pending = false;
+            record.cleanup_pending = !record.forks.is_empty();
+            save(tx, &record)
+        })
+    }
+
+    /// Persist a new fork before sending it questions or beginning its cleanup.
+    pub fn add_fork(&self, record_id: &str, fork: ForkRecord) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if !record.forks.contains(&fork) {
+                record.forks.push(fork);
+            }
+            if record.terminal {
+                record.cleanup_pending = true;
+            }
+            save(tx, &record)
+        })
+    }
+
+    pub fn remove_fork(&self, record_id: &str, fork: &ForkRecord) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            record.forks.retain(|entry| entry != fork);
             save(tx, &record)
         })
     }
@@ -353,6 +387,7 @@ fn new_record(
         work,
         terminal: false,
         cleanup_pending: false,
+        forks: Vec::new(),
     })
 }
 

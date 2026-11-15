@@ -89,6 +89,9 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub fn response_active(&self) -> bool {
+        !self.active.is_empty()
+    }
     pub fn new(sender: Option<Arc<dyn CallSender>>, fork: Option<&front::Fork>, now: u64) -> Self {
         Self {
             sender,
@@ -499,16 +502,11 @@ async fn ask(
                 Ok(Ok(reply)) => {
                     if reply.finish == ForkFinish::ToolCallRefused {
                         let mut current = live.fork.lock().unwrap();
-                        if current
-                            .as_ref()
-                            .is_some_and(|current| current.id == fork.id)
-                        {
+                        if current.as_ref().is_some_and(|current| current.same(&fork)) {
                             *current = None;
                         }
-                        live.retiring
-                            .lock()
-                            .unwrap()
-                            .retain(|old| old.id != fork.id);
+                        live.retiring.lock().unwrap().retain(|old| !old.same(&fork));
+                        service.fork_gone(&live, &fork);
                     }
                     if matches!(
                         reply.finish,
@@ -568,10 +566,7 @@ async fn ask(
         front::asked(&service, &live);
         let old = {
             let mut current = live.fork.lock().unwrap();
-            if current
-                .as_ref()
-                .is_some_and(|current| current.id == fork.id)
-            {
+            if current.as_ref().is_some_and(|current| current.same(&fork)) {
                 current.take()
             } else {
                 None
@@ -579,8 +574,9 @@ async fn ask(
         };
         if let Some(old) = old {
             let service = service.clone();
+            let live = live.clone();
             service.clone().spawn(async move {
-                service.end_fork(Some(old)).await;
+                service.end_live_fork(&live, old).await;
             });
         }
         // The next iteration performs the one permitted prepare and consumes a new id.
