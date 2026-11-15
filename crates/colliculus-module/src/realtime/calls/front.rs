@@ -23,6 +23,7 @@ pub(super) struct Fork {
     pub id: String,
     // The client is bound to the target at prepare, even if the head later moves.
     pub runner: RunnerClient,
+    pub description: crate::peers::runner::RunnerDescription,
     pub version: String,
     pub agent: String,
 }
@@ -73,6 +74,7 @@ impl Calls {
         Ok(Fork {
             id: prepared.fork_id,
             runner,
+            description,
             version: String::new(),
             agent: agent.to_owned(),
         })
@@ -118,6 +120,84 @@ impl Calls {
             let _ = fork.runner.fork_end(&fork.id).await;
         }
     }
+}
+
+// Prepare work outlives its local waiter so a fork returned during closing can
+// still be ended. All callers that overlap an attempt share that attempt.
+pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String) -> Option<Fork> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let epoch = live.prepare_epoch.load(SeqCst);
+    let (tx, rx) = oneshot::channel();
+    let owner = service.clone();
+    service.spawn(async move {
+        let mut generation = live.preparing.lock().await;
+        if live.closing.load(SeqCst) {
+            let _ = tx.send(None);
+            return;
+        }
+        if *generation != epoch {
+            let fork = live.fork.lock().unwrap().clone();
+            let _ = tx.send(fork);
+            return;
+        }
+        let prepared = owner.prepare_fork(&agent).await.ok();
+        *generation += 1;
+        live.prepare_epoch.store(*generation, SeqCst);
+        if live.closing.load(SeqCst) {
+            owner.end_fork(prepared).await;
+            let _ = tx.send(None);
+            return;
+        }
+        if let Some(fork) = prepared.as_ref() {
+            let old = {
+                let mut current = live.fork.lock().unwrap();
+                if live.closing.load(SeqCst) {
+                    None
+                } else {
+                    let old = current.replace(fork.clone());
+                    *live.target.lock().unwrap() = Some(fork.clone());
+                    Some(old)
+                }
+            };
+            let Some(old) = old else {
+                owner.end_fork(prepared).await;
+                let _ = tx.send(None);
+                return;
+            };
+            if let Some(old) = old {
+                retire(&owner, &live, old);
+            }
+        }
+        let _ = tx.send(prepared);
+    });
+    rx.await.ok().flatten()
+}
+
+pub(super) fn retire(service: &Arc<Calls>, live: &Live, fork: Fork) {
+    if live.asking.lock().unwrap().as_ref() == Some(&fork.id) {
+        live.retiring.lock().unwrap().push(fork);
+    } else {
+        let owner = service.clone();
+        service.spawn(async move { owner.end_fork(Some(fork)).await });
+    }
+}
+
+pub(super) fn asked(service: &Arc<Calls>, live: &Live) {
+    *live.asking.lock().unwrap() = None;
+    let retiring = std::mem::take(&mut *live.retiring.lock().unwrap());
+    for fork in retiring {
+        retire(service, live, fork);
+    }
+}
+
+pub(super) fn for_ask(service: &Arc<Calls>, live: &Live) -> Option<Fork> {
+    asked(service, live);
+    let current = live.fork.lock().unwrap();
+    let fork = current.clone();
+    // Mark the selected fork while holding the same lock used to replace it,
+    // so a concurrent refresh cannot end it before the ask starts.
+    *live.asking.lock().unwrap() = fork.as_ref().map(|fork| fork.id.clone());
+    fork
 }
 
 fn front_unavailable(reason: &str) -> Refusal {

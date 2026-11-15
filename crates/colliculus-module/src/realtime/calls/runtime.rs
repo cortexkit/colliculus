@@ -58,6 +58,7 @@ pub(super) struct AskResult {
     output: String,
     next_id: u64,
     abandoned: bool,
+    answer: Option<String>,
 }
 
 pub(super) struct Runtime {
@@ -82,6 +83,9 @@ pub(super) struct Runtime {
     pub write: Option<Task<Result<(String, Write), ()>>>,
     pub ask: Option<Task<AskResult>>,
     pub pack: Option<Task<Result<(String, String), Refusal>>>,
+    pub following: Option<Task<Option<front::Fork>>>,
+    pub handoffs: handoffs::HandOffs,
+    pub transcript: transcript::Transcript,
 }
 
 impl Runtime {
@@ -108,6 +112,9 @@ impl Runtime {
             write: None,
             ask: None,
             pack: None,
+            following: None,
+            handoffs: handoffs::HandOffs::default(),
+            transcript: transcript::Transcript::default(),
         }
     }
 
@@ -119,6 +126,9 @@ impl Runtime {
         let Some(sender) = self.sender.clone() else {
             return;
         };
+        for (call, output) in self.handoffs.advance(live, record, &mut self.transcript) {
+            self.output(call, output);
+        }
         if self.ask.is_none() {
             if let Some((call, question)) = self.asks.pop_front() {
                 let service = service.clone();
@@ -235,7 +245,44 @@ impl Runtime {
         self.ask = None;
         self.next_id = result.next_id;
         self.abandoned = result.abandoned;
+        self.transcript.answer(&result.call, result.answer);
         self.output(result.call, result.output);
+    }
+
+    pub fn followed(
+        &mut self,
+        service: &Arc<Calls>,
+        live: &Arc<Live>,
+        call: String,
+        outcome: handoffs::Outcome,
+    ) {
+        self.handoffs.finished(&call, &outcome);
+        match outcome {
+            handoffs::Outcome::Clean => {
+                self.context_at = 0;
+                if self.following.is_none() {
+                    self.following = Some(Box::pin(front::refresh(
+                        service.clone(),
+                        live.clone(),
+                        self.agent.clone(),
+                    )));
+                }
+            }
+            handoffs::Outcome::Unobservable => live
+                .refresh_on_ask
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            _ => {}
+        }
+    }
+
+    pub fn close(&mut self, live: &Live) {
+        live.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ask = None;
+        self.write = None;
+        self.pack = None;
+        self.following = None;
+        self.handoffs.close();
     }
 
     pub fn rebuilt(&mut self, result: Result<(String, String), Refusal>) {
@@ -258,6 +305,7 @@ impl Runtime {
     }
 
     pub fn update(&mut self, update: &CallUpdate, live: &Live, call_id: &str, now: u64) -> bool {
+        self.transcript.observe(update);
         match update {
             CallUpdate::VendorError(error) => return self.error(error),
             _ if self.sender.is_none() => return true,
@@ -316,14 +364,16 @@ impl Runtime {
                 .ok()
                 .filter(|a| !a.question.is_empty())
                 .map(|a| {
+                    self.transcript.ask(&call.call_id, &a.question);
                     self.asks.push_back((call.call_id.clone(), a.question));
                     WatchTool::Ask
                 }),
             "hand_off" => serde_json::from_str::<HandOff>(&call.arguments)
                 .ok()
                 .map(|a| {
-                    let _ = a.urgent;
-                    self.output(call.call_id.clone(), "could not pass it on");
+                    self.transcript.handoff(&call.call_id);
+                    self.handoffs
+                        .dispatch(call.call_id.clone(), a.urgent, &self.transcript);
                     WatchTool::HandOff
                 }),
             _ => None,
@@ -361,7 +411,7 @@ impl Runtime {
     }
 }
 
-fn refusal_code(error: &RunnerError) -> Option<&str> {
+pub(super) fn refusal_code(error: &RunnerError) -> Option<&str> {
     match error {
         RunnerError::Peer(PeerError::Refused(value)) => {
             value.get("code").and_then(serde_json::Value::as_str)
@@ -386,25 +436,49 @@ async fn ask(
         output: "could not look that up".into(),
         next_id,
         abandoned: false,
+        answer: None,
     };
+    struct InFlight(Arc<Calls>, Arc<Live>);
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            front::asked(&self.0, &self.1);
+        }
+    }
+    let _in_flight = InFlight(service.clone(), live.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    if live
+        .refresh_on_ask
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        let _ = tokio::time::timeout_at(
+            deadline,
+            front::refresh(service.clone(), live.clone(), agent.clone()),
+        )
+        .await;
+    }
     let mut recovered = false;
     loop {
-        let mut fork = live.fork.lock().unwrap().clone();
+        let mut fork = front::for_ask(&service, &live);
         if fork.is_none() {
             if recovered {
                 break;
             }
             recovered = true;
-            match tokio::time::timeout_at(deadline, service.prepare_fork(&agent)).await {
-                Ok(Ok(prepared)) => {
-                    fork = Some(prepared.clone());
-                    *live.fork.lock().unwrap() = Some(prepared);
+            match tokio::time::timeout_at(
+                deadline,
+                front::refresh(service.clone(), live.clone(), agent.clone()),
+            )
+            .await
+            {
+                Ok(Some(_)) => {
+                    fork = front::for_ask(&service, &live);
                 }
                 _ => break,
             }
         }
-        let fork = fork.unwrap();
+        let Some(fork) = fork else {
+            break;
+        };
         let id = format!("{call_id}/{next_id}");
         next_id += 1;
         let mut attempts = 0;
@@ -424,13 +498,24 @@ async fn ask(
             match reply {
                 Ok(Ok(reply)) => {
                     if reply.finish == ForkFinish::ToolCallRefused {
-                        *live.fork.lock().unwrap() = None;
+                        let mut current = live.fork.lock().unwrap();
+                        if current
+                            .as_ref()
+                            .is_some_and(|current| current.id == fork.id)
+                        {
+                            *current = None;
+                        }
+                        live.retiring
+                            .lock()
+                            .unwrap()
+                            .retain(|old| old.id != fork.id);
                     }
                     if matches!(
                         reply.finish,
                         ForkFinish::EndTurn | ForkFinish::MaxTokens | ForkFinish::ToolCallRefused
                     ) && !reply.answer.is_empty()
                     {
+                        result.answer = Some(reply.answer.clone());
                         result.output = reply.answer;
                     }
                     result.next_id = next_id;
@@ -480,7 +565,18 @@ async fn ask(
         if !recover || recovered {
             break;
         }
-        let old = live.fork.lock().unwrap().take();
+        front::asked(&service, &live);
+        let old = {
+            let mut current = live.fork.lock().unwrap();
+            if current
+                .as_ref()
+                .is_some_and(|current| current.id == fork.id)
+            {
+                current.take()
+            } else {
+                None
+            }
+        };
         if let Some(old) = old {
             let service = service.clone();
             service.clone().spawn(async move {

@@ -1,6 +1,8 @@
 use super::*;
 use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall, VendorError};
 
+mod handoffs;
+
 #[derive(Default)]
 pub(super) struct Sender {
     events: Mutex<Vec<(String, ClientEvent)>>,
@@ -223,7 +225,7 @@ async fn dispatch_deduplicates_answers_invalid_calls_and_waits_for_done() {
         .contains(&("tool-2".into(), "could not do that".into())));
     assert!(fixture
         .outputs()
-        .contains(&("tool-4".into(), "could not pass it on".into())));
+        .contains(&("tool-4".into(), "nothing new to pass on".into())));
     assert_eq!(watch.events.try_recv().unwrap().tool, Some(WatchTool::Ask));
     assert_eq!(
         watch.events.try_recv().unwrap().tool,

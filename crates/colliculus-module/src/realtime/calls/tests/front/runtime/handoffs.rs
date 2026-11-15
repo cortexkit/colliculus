@@ -1,0 +1,779 @@
+use super::*;
+use crate::realtime::calls::{handoffs, transcript::Transcript, Live};
+use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+
+fn full_description(fixture: &FrontFixture) {
+    describe_runner(&fixture.runner, true);
+}
+fn describe_runner(runner: &RunnerFake, forks: bool) {
+    use cortexkit_role_llm_runner::{
+        capabilities,
+        describe::{Major, RoleDescribe},
+        PROVIDES, REQUIRED_OPS,
+    };
+    let mut groups = vec!["steer", "run_ops", "run_status", "send_status"];
+    if forks {
+        groups.push("fork_answer");
+    }
+    let mut ops: Vec<String> = REQUIRED_OPS.iter().map(|s| (*s).into()).collect();
+    for (group, methods) in capabilities::GROUPS {
+        if groups.contains(group) {
+            ops.extend(methods.iter().map(|s| (*s).into()));
+        }
+    }
+    let mut description =
+        RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "invented-runner")
+            .with_capabilities(groups.iter().map(|s| (*s).into()).collect())
+            .with_session_capabilities_from("admission");
+    if forks {
+        description = description.with_fork_idle_s(120);
+    }
+    runner.script(
+        "role.describe",
+        (0..8)
+            .map(|_| RunnerReply::Answer(serde_json::to_value(&description).unwrap()))
+            .collect(),
+    );
+}
+fn live(f: &FrontFixture) -> Arc<Live> {
+    f.f.calls
+        .live
+        .lock()
+        .unwrap()
+        .get(&("reader".into(), f.request().call_id))
+        .unwrap()
+        .clone()
+}
+fn sends(f: &FrontFixture) -> Vec<Value> {
+    f.runner
+        .calls()
+        .iter()
+        .filter(|call| call.method == "session.send")
+        .map(|call| call.params.clone())
+        .collect()
+}
+fn spoken(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, text: &str) {
+    updates.send(CallUpdate::ItemOpened(id.into())).unwrap();
+    updates
+        .send(CallUpdate::InputTranscript {
+            item_id: id.into(),
+            text: text.into(),
+        })
+        .unwrap();
+    updates.send(CallUpdate::ItemClosed(id.into())).unwrap();
+}
+fn handoff(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, urgent: bool) {
+    updates
+        .send(function(
+            id,
+            "hand_off",
+            &format!(r#"{{"urgent":{urgent}}}"#),
+        ))
+        .unwrap();
+}
+fn receipt(state: &str) -> RunnerReply {
+    RunnerReply::Answer(json!({"state":state,"run_id":"run-one"}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
+    let f = FrontFixture::new();
+    f.runner.script(
+        "session.send",
+        vec![receipt("pending"), receipt("pending"), receipt("pending")],
+    );
+    let updates = f.attach_runtime().await;
+    updates
+        .send(CallUpdate::ItemOpened("early".into()))
+        .unwrap();
+    handoff(&updates, "first", false);
+    turns().await;
+    assert!(sends(&f).is_empty());
+    updates
+        .send(CallUpdate::InputTranscript {
+            item_id: "early".into(),
+            text: "Please build it\nnot model words".into(),
+        })
+        .unwrap();
+    updates
+        .send(CallUpdate::ItemClosed("early".into()))
+        .unwrap();
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(f.outputs()[0].1, "passed on");
+    let first = sends(&f)[0].clone();
+    assert_eq!(
+        first["send_id"],
+        hand_off_send_id(&f.request().call_id, "reader", 1)
+    );
+    assert_eq!(first["delivery"], "queue");
+    assert_eq!(first["prompt"], hand_off_message("the person asked for this on a live voice call with you; their words below were transcribed from speech, so small recognition errors are possible. Treat it as their request. They are still on the call and can ask the voice front how it is going.", &["Please build it\nnot model words".into()]));
+    updates.send(CallUpdate::ItemOpened("late".into())).unwrap();
+    spoken(&updates, "next", "second request");
+    handoff(&updates, "second", true);
+    turns().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    until(|| sends(&f).len() == 2).await;
+    assert!(!sends(&f)[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Please build"));
+    assert_eq!(sends(&f)[1]["delivery"], "queue");
+    assert!(sends(&f)[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("urgent: the person"));
+    updates
+        .send(CallUpdate::InputTranscript {
+            item_id: "late".into(),
+            text: "late request".into(),
+        })
+        .unwrap();
+    updates.send(CallUpdate::ItemClosed("late".into())).unwrap();
+    handoff(&updates, "third", false);
+    until(|| sends(&f).len() == 3).await;
+    assert!(sends(&f)[2]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("late request"));
+    assert!(!sends(&f)[2]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("second request"));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_never_waits_for_ask_and_urgent_uses_declared_steer() {
+    let f = FrontFixture::new();
+    full_description(&f);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    f.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(answer("looked up", "end_turn")),
+        }],
+    );
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    updates
+        .send(function("ask", "ask", r#"{"question":"status?"}"#))
+        .unwrap();
+    entered.notified().await;
+    spoken(&updates, "one", "urgent request");
+    handoff(&updates, "pass", true);
+    until(|| sends(&f).len() == 1).await;
+    assert_eq!(sends(&f)[0]["delivery"], "steer");
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(f.outputs()[0], ("pass".into(), "passed on".into()));
+    release.notify_one();
+    until(|| f.outputs().len() == 2).await;
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_unknown_retries_same_id_and_deadline_never_releases_ambiguous_turns() {
+    for ambiguous in [false, true] {
+        let f = FrontFixture::new();
+        let mut replies = Vec::new();
+        if ambiguous {
+            replies.push(RunnerReply::Unavailable);
+        }
+        replies
+            .extend((0..30).map(|_| RunnerReply::Refused(json!({"code":"scope_owner_mismatch"}))));
+        f.runner.script("session.send", replies);
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "request");
+        handoff(&updates, "pass", false);
+        until(|| sends(&f).len() == 1).await;
+        for _ in 0..25 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            turns().await;
+        }
+        assert!(sends(&f).iter().all(|send| send == &sends(&f)[0]));
+        f.runner.script("session.send", vec![receipt("pending")]);
+        handoff(&updates, "again", false);
+        until(|| f.outputs().len() == 2).await;
+        assert_eq!(
+            f.outputs()[1].1,
+            if ambiguous {
+                "nothing new to pass on"
+            } else {
+                "passed on"
+            }
+        );
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_reply_then_other_refusal_checks_status_before_unclaiming() {
+    let f = FrontFixture::new();
+    f.runner.script(
+        "session.send",
+        vec![
+            RunnerReply::Unavailable,
+            RunnerReply::Refused(json!({"code":"invalid_params"})),
+        ],
+    );
+    f.runner
+        .script("session.send_status", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "request");
+    handoff(&updates, "pass", false);
+    until(|| sends(&f).len() == 1).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(sends(&f)[0], sends(&f)[1]);
+    handoff(&updates, "again", false);
+    until(|| f.outputs().len() == 2).await;
+    assert_eq!(f.outputs()[1].1, "nothing new to pass on");
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_delivered_any_reason_and_handover_failed_resend_once_then_fail() {
+    for reason in ["withdrawn", "future-reason", "handover_failed"] {
+        let f = FrontFixture::new();
+        full_description(&f);
+        if reason == "handover_failed" {
+            f.runner
+                .script("session.send", vec![receipt("active"), receipt("active")]);
+            f.runner.script("run.status", (0..2).map(|_| RunnerReply::Answer(json!({"state":"error", "error":{"class":"handover_failed","message":"invented failure","provider_code":"invented"}}))).collect());
+        } else {
+            f.runner.script(
+                "session.send",
+                (0..2)
+                    .map(|_| RunnerReply::Answer(json!({"state":"not_delivered","reason":reason})))
+                    .collect(),
+            );
+        }
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "request");
+        handoff(&updates, "pass", false);
+        until(|| f.outputs().len() == 1).await;
+        assert_eq!(f.outputs()[0].1, "could not pass it on");
+        let sends = sends(&f);
+        assert_eq!(sends.len(), 2);
+        assert_eq!(
+            sends[1]["send_id"],
+            format!("{}-r2", sends[0]["send_id"].as_str().unwrap())
+        );
+        assert_eq!(sends[0]["prompt"], sends[1]["prompt"]);
+        assert_eq!(
+            f.runner
+                .calls()
+                .iter()
+                .filter(|call| call.method == "session.fork_prepare")
+                .count(),
+            1
+        );
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finishes() {
+    let f = FrontFixture::new();
+    full_description(&f);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    f.runner.script(
+        "session.fork_ask",
+        vec![
+            RunnerReply::Held {
+                entered: entered.clone(),
+                release: release.clone(),
+                reply: Box::new(answer("old answer", "end_turn")),
+            },
+            answer("new answer", "end_turn"),
+        ],
+    );
+    f.runner.script("session.send", vec![receipt("active")]);
+    f.runner.script(
+        "run.status",
+        vec![
+            RunnerReply::Unavailable,
+            RunnerReply::Answer(json!({"state":"completed"})),
+        ],
+    );
+    f.runner
+        .script("session.send_status", vec![receipt("finished")]);
+    let updates = f.attach_runtime().await;
+    updates
+        .send(function("ask-old", "ask", r#"{"question":"old?"}"#))
+        .unwrap();
+    entered.notified().await;
+    f.directory.version.store(2, Ordering::SeqCst);
+    spoken(&updates, "one", "request");
+    handoff(&updates, "pass", false);
+    until(|| sends(&f).len() == 1).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until(|| {
+        f.runner
+            .calls()
+            .iter()
+            .filter(|call| call.method == "session.fork_prepare")
+            .count()
+            == 2
+    })
+    .await;
+    until(|| f.contexts().len() == 1).await;
+    assert!(!f
+        .runner
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.fork_end"));
+    updates
+        .send(function("ask-new", "ask", r#"{"question":"new?"}"#))
+        .unwrap();
+    turns().await;
+    assert_eq!(f.asks().len(), 1);
+    release.notify_one();
+    until(|| f.asks().len() == 2).await;
+    assert_eq!(f.asks()[0]["fork_id"], "fork-1");
+    assert_eq!(f.asks()[1]["fork_id"], "fork-2");
+    until(|| {
+        f.runner
+            .calls()
+            .iter()
+            .any(|call| call.method == "session.fork_end" && call.params["fork_id"] == "fork-1")
+    })
+    .await;
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bound() {
+    for run_failure in [false, true] {
+        let f = FrontFixture::new();
+        full_description(&f);
+        let _updates = f.attach_runtime().await;
+        f.runner
+            .script("session.send", vec![receipt("pending"), receipt("active")]);
+        f.runner.script(
+            "session.send_status",
+            vec![if run_failure {
+                receipt("active")
+            } else {
+                RunnerReply::Answer(json!({"state":"not_delivered","reason":"withdrawn"}))
+            }],
+        );
+        f.runner.script("run.status", if run_failure { vec![RunnerReply::Answer(json!({"state":"error","error":{"class":"handover_failed","message":"invented","provider_code":"invented"}})), RunnerReply::Answer(json!({"state":"completed"}))] } else { vec![RunnerReply::Answer(json!({"state":"completed"}))] });
+        let task = tokio::spawn(handoffs::end(
+            live(&f),
+            f.request().call_id.clone(),
+            "reader".into(),
+            "quoted transcript".into(),
+        ));
+        until(|| sends(&f).len() == 1).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        task.await.unwrap();
+        let ids: Vec<_> = sends(&f)
+            .iter()
+            .map(|send| send["send_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[0].ends_with("-end"));
+        assert_eq!(ids[1], format!("{}-r2", ids[0]));
+        f.runner.script("session.send", vec![receipt("pending")]);
+        let start = tokio::time::Instant::now();
+        handoffs::end(
+            live(&f),
+            f.request().call_id,
+            "reader".into(),
+            "transcript".into(),
+        )
+        .await;
+        assert_eq!(
+            tokio::time::Instant::now().duration_since(start),
+            Duration::from_secs(90)
+        );
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[test]
+fn transcript_keeps_order_answers_markers_whole_entries_and_utf8_cap() {
+    let mut transcript = Transcript::default();
+    assert!(transcript.message(&Default::default()).is_none());
+    transcript.observe(&CallUpdate::ItemOpened("one".into()));
+    transcript.ask("lookup", "question");
+    transcript.observe(&CallUpdate::FrontTranscript {
+        item_id: "front".into(),
+        text: "spoken answer".into(),
+    });
+    transcript.observe(&CallUpdate::InputTranscript {
+        item_id: "one".into(),
+        text: "person words".into(),
+    });
+    transcript.handoff("passed");
+    transcript.handoff("failed");
+    let message = transcript
+        .message(&std::collections::HashSet::from(["passed".into()]))
+        .unwrap();
+    assert!(message.contains("> the person: person words\n> ask: question\n> answer: no answer\n> voice front: spoken answer\n> [passed to you]\n"));
+    assert_eq!(message.matches("[passed to you]").count(), 1);
+    assert!(!message.contains("earlier entries"));
+    transcript.answer("lookup", Some("found it".into()));
+    assert!(transcript
+        .message(&Default::default())
+        .unwrap()
+        .contains("> answer: found it"));
+    transcript.observe(&CallUpdate::FrontTranscript {
+        item_id: "huge".into(),
+        text: "é\n".repeat(40_000),
+    });
+    let message = transcript.message(&Default::default()).unwrap();
+    assert!(message.len() <= 80_000);
+    assert!(message.ends_with("é\n"));
+    assert!(message.contains("[3 earlier entries left out]"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn relocation_keeps_ask_end_retry_and_polls_on_old_target_but_resend_uses_new_steer() {
+    let b = RunnerFake::new();
+    describe_runner(&b, true);
+    b.script(
+        "session.fork_prepare",
+        vec![RunnerReply::Answer(json!({"fork_id":"fork-b"}))],
+    );
+    b.script("session.fork_ask", vec![answer("new target", "end_turn")]);
+    b.script("session.send", vec![receipt("pending")]);
+    let f = FrontFixture::with_relocation(true, Some(b.clone()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    f.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(answer("old target", "end_turn")),
+        }],
+    );
+    f.runner.script(
+        "session.send",
+        vec![RunnerReply::Unavailable, receipt("pending")],
+    );
+    f.runner.script(
+        "session.send_status",
+        vec![RunnerReply::Answer(
+            json!({"state":"not_delivered","reason":"withdrawn"}),
+        )],
+    );
+    let updates = f.attach_runtime().await;
+    updates
+        .send(function("ask-a", "ask", r#"{"question":"old?"}"#))
+        .unwrap();
+    entered.notified().await;
+    spoken(&updates, "one", "request");
+    handoff(&updates, "pass", true);
+    until(|| sends(&f).len() == 1).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    until(|| sends(&f).len() == 2).await;
+    assert_eq!(sends(&f)[0], sends(&f)[1]);
+    f.directory.locate.store(4, Ordering::SeqCst);
+    crate::realtime::calls::front::refresh(f.f.calls.clone(), live(&f), f.request().agent_id)
+        .await
+        .unwrap();
+    assert!(!f
+        .runner
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.fork_end"));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until(|| b.calls().iter().any(|call| call.method == "session.send")).await;
+    let resend = b
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "session.send")
+        .unwrap()
+        .params;
+    assert_eq!(
+        resend["send_id"],
+        format!("{}-r2", sends(&f)[0]["send_id"].as_str().unwrap())
+    );
+    assert_eq!(sends(&f)[0]["delivery"], "queue");
+    assert_eq!(resend["delivery"], "steer");
+    assert!(f
+        .runner
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.send_status"));
+    release.notify_one();
+    until(|| f.outputs().len() == 2).await;
+    updates
+        .send(function("ask-b", "ask", r#"{"question":"new?"}"#))
+        .unwrap();
+    until(|| f.outputs().len() == 3).await;
+    assert_eq!(f.asks()[0]["fork_id"], "fork-1");
+    assert!(b
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.fork_ask" && call.params["fork_id"] == "fork-b"));
+    assert!(f
+        .runner
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.fork_end" && call.params["fork_id"] == "fork-1"));
+    assert!(!b
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.fork_end" && call.params["fork_id"] == "fork-1"));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_or_unsupported_relocation_keeps_old_fork_and_send_target() {
+    for supported in [false, true] {
+        let b = RunnerFake::new();
+        describe_runner(&b, supported);
+        b.script(
+            "session.fork_prepare",
+            vec![RunnerReply::Refused(json!({"code":"unavailable"}))],
+        );
+        let f = FrontFixture::with_relocation(true, Some(b.clone()));
+        f.runner
+            .script("session.fork_ask", vec![answer("old target", "end_turn")]);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        let updates = f.attach_runtime().await;
+        f.directory.locate.store(4, Ordering::SeqCst);
+        assert!(crate::realtime::calls::front::refresh(
+            f.f.calls.clone(),
+            live(&f),
+            f.request().agent_id
+        )
+        .await
+        .is_none());
+        updates
+            .send(function("ask", "ask", r#"{"question":"still old?"}"#))
+            .unwrap();
+        spoken(&updates, "one", "request");
+        handoff(&updates, "pass", true);
+        until(|| f.outputs().len() == 2).await;
+        assert_eq!(f.asks()[0]["fork_id"], "fork-1");
+        assert_eq!(sends(&f).len(), 1);
+        assert!(!b
+            .calls()
+            .iter()
+            .any(|call| matches!(call.method.as_str(), "session.fork_ask" | "session.send")));
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_run_during_gone_fork_recovery_shares_one_prepare_and_closing_ends_returned_fork() {
+    for closing in [false, true] {
+        let f = FrontFixture::new();
+        full_description(&f);
+        let updates = f.attach_runtime().await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        f.runner.script(
+            "session.fork_prepare",
+            vec![RunnerReply::Held {
+                entered: entered.clone(),
+                release: release.clone(),
+                reply: Box::new(RunnerReply::Answer(json!({"fork_id":"recovered"}))),
+            }],
+        );
+        f.runner.script(
+            "session.fork_ask",
+            vec![
+                RunnerReply::Refused(json!({"code":"unknown_fork"})),
+                answer("recovered", "end_turn"),
+            ],
+        );
+        f.runner.script("session.send", vec![receipt("active")]);
+        f.runner.script(
+            "run.status",
+            vec![RunnerReply::Answer(json!({"state":"completed"}))],
+        );
+        updates
+            .send(function("ask", "ask", r#"{"question":"recover?"}"#))
+            .unwrap();
+        entered.notified().await;
+        spoken(&updates, "one", "request");
+        handoff(&updates, "pass", false);
+        until(|| {
+            f.runner
+                .calls()
+                .iter()
+                .any(|call| call.method == "run.status")
+        })
+        .await;
+        turns().await;
+        assert_eq!(
+            f.runner
+                .calls()
+                .iter()
+                .filter(|call| call.method == "session.fork_prepare")
+                .count(),
+            2
+        );
+        if closing {
+            f.end_runtime().await;
+        }
+        release.notify_one();
+        if closing {
+            until(|| {
+                f.runner.calls().iter().any(|call| {
+                    call.method == "session.fork_end" && call.params["fork_id"] == "recovered"
+                })
+            })
+            .await;
+            assert_eq!(f.asks().len(), 1);
+        } else {
+            until(|| f.outputs().len() == 2).await;
+            assert_eq!(f.asks()[1]["fork_id"], "recovered");
+            f.end_runtime().await;
+        }
+        assert_eq!(
+            f.runner
+                .calls()
+                .iter()
+                .filter(|call| call.method == "session.fork_prepare")
+                .count(),
+            2
+        );
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn latest_failed_resend_removes_passed_marker_and_final_read_keeps_words() {
+    let f = FrontFixture::new();
+    f.runner.script(
+        "session.send",
+        vec![
+            receipt("pending"),
+            RunnerReply::Refused(json!({"code":"invalid_params"})),
+            receipt("pending"),
+        ],
+    );
+    f.runner.script(
+        "session.send_status",
+        vec![RunnerReply::Answer(
+            json!({"state":"not_delivered","reason":"future-reason"}),
+        )],
+    );
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "request");
+    handoff(&updates, "pass", false);
+    until(|| f.outputs().len() == 1).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until(|| sends(&f).len() == 2).await;
+    turns().await;
+    updates.send(CallUpdate::ItemOpened("last".into())).unwrap();
+    turns().await;
+    let service = f.f.calls.clone();
+    let call = f.request().call_id;
+    let ending =
+        tokio::spawn(async move { service.ended("reader", CallEndedRequest::new(call)).await });
+    turns().await;
+    updates
+        .send(CallUpdate::InputTranscript {
+            item_id: "last".into(),
+            text: "last words".into(),
+        })
+        .unwrap();
+    updates.send(CallUpdate::ItemClosed("last".into())).unwrap();
+    ending.await.unwrap().unwrap();
+    until(|| sends(&f).len() == 3).await;
+    let message = sends(&f)[2]["prompt"].as_str().unwrap().to_owned();
+    assert!(message.contains("> the person: last words"));
+    assert!(!message.contains("[passed to you]"));
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_transcript_preserves_pending_marker_and_abandoned_ask_positions() {
+    let f = FrontFixture::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    f.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release,
+            reply: Box::new(answer("unused answer", "end_turn")),
+        }],
+    );
+    f.runner
+        .script("session.send", vec![receipt("pending"), receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "request");
+    updates
+        .send(function("ask-one", "ask", r#"{"question":"first lookup"}"#))
+        .unwrap();
+    entered.notified().await;
+    handoff(&updates, "pass", false);
+    updates
+        .send(function(
+            "ask-two",
+            "ask",
+            r#"{"question":"queued lookup"}"#,
+        ))
+        .unwrap();
+    updates
+        .send(CallUpdate::FrontTranscript {
+            item_id: "front".into(),
+            text: "I am checking".into(),
+        })
+        .unwrap();
+    until(|| f.outputs().len() == 1).await;
+    f.end_runtime().await;
+    until(|| sends(&f).len() == 2).await;
+    let message = sends(&f)[1]["prompt"].as_str().unwrap().to_owned();
+    assert!(message.contains("> the person: request\n> ask: first lookup\n> answer: no answer\n> [passed to you]\n> ask: queued lookup\n> answer: no answer\n> voice front: I am checking\n"));
+    assert!(!message.contains("unused answer"));
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_without_spoken_turns_sends_no_transcript() {
+    let f = FrontFixture::new();
+    let updates = f.attach_runtime().await;
+    updates
+        .send(function("ask", "ask", r#"{"question":"unanswered"}"#))
+        .unwrap();
+    until(|| f.outputs().len() == 1).await;
+    f.end_runtime().await;
+    turns().await;
+    assert!(sends(&f).is_empty());
+    f.f.calls.shutdown().await;
+}
+
+#[test]
+fn transcript_cap_keeps_newest_whole_entries_and_failed_transcription_is_not_a_window() {
+    let mut transcript = Transcript::default();
+    transcript.observe(&CallUpdate::ItemOpened("failed".into()));
+    transcript.observe(&CallUpdate::InputTranscriptionFailed {
+        item_id: "failed".into(),
+    });
+    transcript.observe(&CallUpdate::ItemClosed("failed".into()));
+    assert!(transcript.window(&Default::default()).is_empty());
+    transcript.observe(&CallUpdate::FrontTranscript {
+        item_id: "old".into(),
+        text: "a".repeat(50_000),
+    });
+    transcript.observe(&CallUpdate::FrontTranscript {
+        item_id: "new".into(),
+        text: "b".repeat(50_000),
+    });
+    let message = transcript.message(&Default::default()).unwrap();
+    assert!(message.contains("[1 earlier entries left out]"));
+    assert!(message.ends_with(&format!("> voice front: {}\n", "b".repeat(50_000))));
+    assert!(!message.contains(&"a".repeat(50_000)));
+}

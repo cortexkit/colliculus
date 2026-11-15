@@ -29,8 +29,10 @@ use std::{
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod front;
+mod handoffs;
 mod reference;
 mod runtime;
+mod transcript;
 pub use front::VoiceFrontInputs;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
@@ -77,6 +79,13 @@ struct Live {
     answer: watch::Sender<Option<Result<CallEndedAnswer, Refusal>>>,
     events: broadcast::Sender<WatchEvent>,
     fork: Mutex<Option<front::Fork>>,
+    target: Mutex<Option<front::Fork>>,
+    preparing: tokio::sync::Mutex<u64>,
+    prepare_epoch: std::sync::atomic::AtomicU64,
+    asking: Mutex<Option<String>>,
+    retiring: Mutex<Vec<front::Fork>>,
+    closing: std::sync::atomic::AtomicBool,
+    refresh_on_ask: std::sync::atomic::AtomicBool,
 }
 
 pub struct CallWatch {

@@ -1,0 +1,323 @@
+use super::*;
+use crate::peers::runner::RunnerError;
+use cortexkit_role_llm_runner::{
+    capabilities,
+    run::RunState,
+    send::{Delivery, SendReply, SendRequest},
+};
+use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use std::collections::{HashSet, VecDeque};
+use tokio::time::Instant;
+
+const FRAMING: &str = "the person asked for this on a live voice call with you; their words below were transcribed from speech, so small recognition errors are possible. Treat it as their request. They are still on the call and can ask the voice front how it is going.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Sending,
+    Pending,
+    Delivered,
+    Failed,
+    Unknown,
+}
+pub(super) enum Outcome {
+    Clean,
+    Unobservable,
+    Failed,
+    Unknown,
+}
+struct Window {
+    call: String,
+    urgent: bool,
+    opened: Vec<String>,
+    at: Instant,
+}
+struct Sent {
+    call: String,
+    items: Vec<String>,
+    state: watch::Receiver<State>,
+    at: Instant,
+    answered: bool,
+}
+type Task = std::pin::Pin<Box<dyn std::future::Future<Output = (String, Outcome)> + Send>>;
+
+#[derive(Default)]
+pub(super) struct HandOffs {
+    windows: VecDeque<Window>,
+    claimed: HashSet<String>,
+    sent: Vec<Sent>,
+    next: u64,
+    changed: Arc<Notify>,
+    pub tasks: FuturesUnordered<Task>,
+}
+
+impl HandOffs {
+    pub fn dispatch(&mut self, call: String, urgent: bool, transcript: &transcript::Transcript) {
+        self.windows.push_back(Window {
+            call,
+            urgent,
+            opened: transcript.open(),
+            at: Instant::now(),
+        });
+    }
+
+    pub fn advance(
+        &mut self,
+        live: &Arc<Live>,
+        record: &Record,
+        transcript: &mut transcript::Transcript,
+    ) -> Vec<(String, &'static str)> {
+        let now = Instant::now();
+        let mut outputs = Vec::new();
+        // Resolve windows in tool-call order, even when an earlier item closes late.
+        while self.windows.front().is_some_and(|window| {
+            now.duration_since(window.at) >= Duration::from_secs(5)
+                || window
+                    .opened
+                    .iter()
+                    .all(|id| !transcript.open().contains(id))
+        }) {
+            let window = self.windows.pop_front().unwrap();
+            let turns = transcript.window(&self.claimed);
+            if turns.is_empty() {
+                outputs.push((window.call, "nothing new to pass on"));
+                continue;
+            }
+            self.next += 1;
+            let id = hand_off_send_id(
+                record.usage.call_id.as_deref().unwrap(),
+                &record.usage.principal,
+                self.next,
+            );
+            let framing = if window.urgent {
+                format!("urgent: {FRAMING}")
+            } else {
+                FRAMING.into()
+            };
+            let words = turns
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>();
+            let message = hand_off_message(&framing, &words);
+            let items: Vec<_> = turns.into_iter().map(|(id, _)| id).collect();
+            self.claimed.extend(items.iter().cloned());
+            let (state, receiver) = watch::channel(State::Sending);
+            let state = Progress(state, self.changed.clone());
+            let call = window.call.clone();
+            let live = live.clone();
+            self.tasks.push(Box::pin(async move {
+                (call, deliver(live, id, message, window.urgent, state).await)
+            }));
+            self.sent.push(Sent {
+                call: window.call,
+                items,
+                state: receiver,
+                at: window.at,
+                answered: false,
+            });
+        }
+        for send in &mut self.sent {
+            if send.answered {
+                continue;
+            }
+            let state = *send.state.borrow();
+            let output = match state {
+                State::Pending | State::Delivered => Some("passed on"),
+                State::Failed => Some("could not pass it on"),
+                _ if now.duration_since(send.at) >= Duration::from_secs(10) => {
+                    Some("still passing it on")
+                }
+                _ => None,
+            };
+            if let Some(output) = output {
+                send.answered = true;
+                outputs.push((send.call.clone(), output));
+            }
+        }
+        outputs
+    }
+
+    pub fn finished(&mut self, call: &str, outcome: &Outcome) {
+        if matches!(outcome, Outcome::Failed) {
+            if let Some(send) = self.sent.iter().find(|send| send.call == call) {
+                for id in &send.items {
+                    self.claimed.remove(id);
+                }
+            }
+        }
+    }
+
+    pub fn passed(&self) -> HashSet<String> {
+        self.sent
+            .iter()
+            .filter(|send| matches!(*send.state.borrow(), State::Pending | State::Delivered))
+            .map(|send| send.call.clone())
+            .collect()
+    }
+
+    pub async fn next(&mut self) -> Option<(String, Outcome)> {
+        tokio::select! {
+            _ = self.changed.notified() => None,
+            result = self.tasks.next(), if !self.tasks.is_empty() => result,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.tasks = FuturesUnordered::new();
+        self.windows.clear();
+    }
+}
+
+pub(super) struct Progress(watch::Sender<State>, Arc<Notify>);
+impl Progress {
+    fn send_replace(&self, state: State) {
+        self.0.send_replace(state);
+        self.1.notify_one();
+    }
+}
+
+fn code(error: &RunnerError) -> Option<&str> {
+    super::runtime::refusal_code(error)
+}
+
+// Every iteration of the outer loop is a new send identity. Retries and polls
+// inside it keep the original client, prompt and delivery mode after relocation.
+pub(super) async fn deliver(
+    live: Arc<Live>,
+    id: String,
+    message: String,
+    urgent: bool,
+    state: Progress,
+) -> Outcome {
+    for resend in 0..2 {
+        state.send_replace(State::Sending);
+        let Some(target) = live.target.lock().unwrap().clone() else {
+            state.send_replace(State::Failed);
+            return Outcome::Failed;
+        };
+        let id = if resend == 0 {
+            id.clone()
+        } else {
+            format!("{id}-r2")
+        };
+        let delivery = if urgent && target.description.declares(capabilities::STEER) {
+            Delivery::Steer
+        } else {
+            Delivery::Queue
+        };
+        let request = SendRequest::new(&message, &id).with_delivery(delivery);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut unknown = false;
+        let mut receipt: Option<SendReply> = None;
+        loop {
+            match tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await {
+                Ok(Ok(reply)) => {
+                    receipt = Some(reply);
+                    break;
+                }
+                Ok(Err(error)) if code(&error) == Some("scope_owner_mismatch") => {}
+                Ok(Err(error)) if code(&error).is_some() && !unknown => {
+                    state.send_replace(State::Failed);
+                    return Outcome::Failed;
+                }
+                Ok(Err(error)) if code(&error).is_some() => {
+                    match tokio::time::timeout_at(deadline, target.runner.send_status(&id)).await {
+                        Ok(Ok(reply)) => {
+                            receipt = Some(reply);
+                            break;
+                        }
+                        Ok(Err(error)) if code(&error) == Some("unknown_send") => {
+                            state.send_replace(State::Failed);
+                            return Outcome::Failed;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    unknown = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_secs(5))).await;
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        let Some(mut receipt) = receipt else {
+            state.send_replace(if unknown {
+                State::Unknown
+            } else {
+                State::Failed
+            });
+            return if unknown {
+                Outcome::Unknown
+            } else {
+                Outcome::Failed
+            };
+        };
+        loop {
+            if receipt
+                .delivered
+                .as_ref()
+                .is_some_and(|delivery| delivery.r#as == "unknown")
+            {
+                state.send_replace(State::Unknown);
+                return Outcome::Unknown;
+            }
+            match receipt.state.as_str() {
+                "not_delivered" => break,
+                "active" | "finished" | "paused" => {
+                    state.send_replace(State::Delivered);
+                    if !target.description.can_read_run_status() || receipt.run_id.is_none() {
+                        return Outcome::Unobservable;
+                    }
+                    if let Ok(run) = target
+                        .runner
+                        .run_status(&target.description, receipt.run_id.as_deref().unwrap())
+                        .await
+                    {
+                        if RunState::parse(&run.state).is_terminal() {
+                            if run
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.class == "handover_failed")
+                            {
+                                break;
+                            }
+                            return Outcome::Clean;
+                        }
+                    }
+                }
+                "pending" => {
+                    state.send_replace(State::Pending);
+                }
+                _ => {
+                    state.send_replace(State::Unknown);
+                    return Outcome::Unknown;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Ok(reply) = target.runner.send_status(&id).await {
+                receipt = reply;
+            }
+        }
+        // Clear the earlier pending/delivered marker before starting the resend.
+        state.send_replace(State::Sending);
+    }
+    state.send_replace(State::Failed);
+    Outcome::Failed
+}
+
+pub(super) async fn end(live: Arc<Live>, call: String, principal: String, message: String) {
+    let prefix = hand_off_send_id(&call, &principal, 0);
+    let prefix = prefix.rsplit_once('-').unwrap().0;
+    let (state, _) = watch::channel(State::Sending);
+    let state = Progress(state, Arc::new(Notify::new()));
+    let _ = tokio::time::timeout(
+        Duration::from_secs(90),
+        deliver(live, format!("{prefix}-end"), message, false, state),
+    )
+    .await;
+}

@@ -18,7 +18,14 @@ impl Calls {
             end,
             answer,
             events,
+            target: Mutex::new(fork.clone()),
             fork: Mutex::new(fork),
+            preparing: tokio::sync::Mutex::new(0),
+            prepare_epoch: std::sync::atomic::AtomicU64::new(0),
+            asking: Mutex::new(None),
+            retiring: Mutex::new(Vec::new()),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            refresh_on_ask: std::sync::atomic::AtomicBool::new(false),
         });
         self.live.lock().unwrap().insert(
             (
@@ -123,6 +130,8 @@ impl Calls {
                 },
                 result = runtime::wait(&mut runtime.ask) => runtime.answered(result),
                 result = runtime::wait(&mut runtime.pack) => runtime.rebuilt(result),
+                result = runtime.handoffs.next() => if let Some((call, outcome)) = result { runtime.followed(&self, &live, call, outcome); },
+                _ = runtime::wait(&mut runtime.following) => { runtime.following = None; },
                 _ = tokio::time::sleep(Duration::from_millis(renew_at.min(record.admission.pin.lease_valid_until_ms).saturating_sub(now).clamp(1, 100))) => {},
                 update = session.next_update() => match update {
                     Some(CallUpdate::Finished(_)) | None => break false,
@@ -141,7 +150,7 @@ impl Calls {
             }
         };
         // No receive during the final read may dispatch tools or start a client write.
-        drop(runtime);
+        runtime.close(&live);
         if connected {
             // Only items already open at the start of ending may prolong the final read.
             let mut owed = pending;
@@ -151,6 +160,7 @@ impl Calls {
                         Some(CallUpdate::Finished(_)) | None => break,
                         Some(CallUpdate::ItemOpened(_)) => {}
                         Some(update) => {
+                            runtime.transcript.observe(&update);
                             if self.update(&record, update, &mut owed).is_err() {
                                 break;
                             }
@@ -184,6 +194,14 @@ impl Calls {
             service.end_fork(fork).await;
         });
         self.release(&record.admission).await;
+        if let Some(message) = runtime.transcript.message(&runtime.handoffs.passed()) {
+            let live = live.clone();
+            let call = call.clone();
+            let principal = record.usage.principal.clone();
+            self.spawn(async move {
+                handoffs::end(live, call, principal, message).await;
+            });
+        }
         if written.is_err() {
             loop {
                 tokio::time::sleep(Duration::from_millis(

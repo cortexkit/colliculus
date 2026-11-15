@@ -289,7 +289,12 @@ impl ContextInputs for Directory {
             _ => Ok(Some(HeadSession {
                 runner_module: "invented-runner".into(),
                 harness: "invented-harness".into(),
-                session: "invented-head".into(),
+                session: if self.locate.load(Ordering::SeqCst) == 4 {
+                    "relocated-head"
+                } else {
+                    "invented-head"
+                }
+                .into(),
                 residence_epoch: 1,
             })),
         }
@@ -413,6 +418,9 @@ impl FrontFixture {
         Self::staged(true)
     }
     fn staged(staged: bool) -> Self {
+        Self::with_relocation(staged, None)
+    }
+    fn with_relocation(staged: bool, relocated: Option<RunnerFake>) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
@@ -454,7 +462,14 @@ impl FrontFixture {
         let front = VoiceFrontInputs {
             directory: directory.clone(),
             context: directory.clone(),
-            runner: Arc::new(move |_| factory.client(Duration::from_secs(1))),
+            runner: Arc::new(move |head| {
+                if head.session == "relocated-head" {
+                    if let Some(runner) = &relocated {
+                        return runner.client(Duration::from_secs(1));
+                    }
+                }
+                factory.client(Duration::from_secs(1))
+            }),
         };
         let adapter = Arc::new(VoiceAdapter::default());
         let services = crate::service::assemble(crate::service::AssemblyInputs {
