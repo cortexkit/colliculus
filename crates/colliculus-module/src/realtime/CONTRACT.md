@@ -124,7 +124,7 @@ hint to a query. No SDK or protocol pin is moved here.
 Sources: `cortexkit-role-media-0.1.9/CONTRACT.md:23-29,131-138,161-178,245-283,379-508`,
 `src/lib.rs:71-74`, `src/streams.rs:12-35`, `src/realtime.rs`.
 
-**Open-kind stop check: passed.** Media 0.1.9 explicitly makes both stream
+**Both stream operations are mutations:** Media 0.1.9 explicitly makes both stream
 operations **mutate**, confirming the owner's earlier stream-open resolution.
 The declarations below are future implementation requirements, not operations
 advertised by the current build:
