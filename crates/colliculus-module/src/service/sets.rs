@@ -185,6 +185,10 @@ impl EngineSets {
                 skip("catalog has no such model");
                 continue;
             };
+            if entry.decommissioned {
+                skip("decommissioned");
+                continue;
+            }
             let missing: Vec<_> = row
                 .rate_keys
                 .iter()

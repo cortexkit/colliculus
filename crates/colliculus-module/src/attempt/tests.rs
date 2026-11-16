@@ -304,6 +304,7 @@ async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
             &CatalogAnswer {
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
                 }),
@@ -395,6 +396,7 @@ async fn never_invalid_key_rule_preserves_billing_but_does_not_report_openai_401
             &CatalogAnswer {
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
                 }),
@@ -467,6 +469,19 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             true,
             true,
             Some(CatalogValue::Entry(CatalogEntry {
+                decommissioned: true,
+                wire_api: Some("http://127.0.0.1".into()),
+                price_states: Default::default(),
+            })),
+            "engine_unavailable",
+            Some("decommissioned"),
+            false,
+        ),
+        (
+            true,
+            true,
+            Some(CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: None,
                 price_states: Default::default(),
             })),
@@ -478,6 +493,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             true,
             true,
             Some(CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some("http://127.0.0.1".into()),
                 price_states: Default::default(),
             })),

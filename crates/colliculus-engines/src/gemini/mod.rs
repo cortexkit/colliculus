@@ -62,10 +62,11 @@ impl Gemini {
             instruction.push_str(&sentence);
         }
         // Transcription needs no reasoning, so thinking runs at the lowest level the
-        // model accepts. gemini-3.8-flash accepts low, medium and high only; its
-        // model page says `minimal` "is not supported and returns an error".
-        // Field names follow
-        // the generateContent REST reference (inlineData, mimeType).
+        // model accepts. Gemini 4 Hydrogen supports low, medium, high and xhigh:
+        // https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen
+        // `minimal` is unsupported on Gemini 4, so keep thinkingLevel at low:
+        // https://ai.google.dev/gemini-api/docs/thinking
+        // Field names follow the generateContent REST reference (inlineData, mimeType).
         let mut body = json!({
             "contents": [{"role":"user", "parts": [
                 {"text":instruction},

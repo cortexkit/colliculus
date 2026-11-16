@@ -1,7 +1,7 @@
 //! Operator-only, billable smoke test, after the staged build has been placed.
 //!
 //! Run once with `COLLICULUS_SMOKE_MODEL=gpt-transcribe`, and once with
-//! `COLLICULUS_SMOKE_MODEL=gemini-3.8-flash`:
+//! `COLLICULUS_SMOKE_MODEL=gemini-4-hydrogen`:
 //! `cargo test --locked -p colliculus-module --test live_smoke live_transcription -- --ignored`
 //!
 //! Required environment:
@@ -13,7 +13,7 @@
 //!   just before `media.submit`, as the same identity: a decision is honoured
 //!   only for that caller and lives ten minutes. It asks for the audio format only
 //!   the chosen model declares (`audio/mp4` for gpt-transcribe, `audio/wav`,
-//!   which routing ranks cheapest on Gemini, for gemini-3.8-flash) and refuses
+//!   which routing ranks cheapest on Gemini, for gemini-4-hydrogen) and refuses
 //!   to submit if routing picks another engine. Run it as a Direct client: leave
 //!   `SUBC_MODULE_ID` and `SUBC_LAUNCH_NONCE` unset, and never borrow another
 //!   module's identity. Colliculus itself resolves the admitted credential from
@@ -260,7 +260,7 @@ async fn live_transcription() {
     assert!(!engine.local && engine.formats.iter().any(|format| format == mime));
     assert!(matches!(
         (engine.provider.as_str(), model.as_str()),
-        ("openai", "gpt-transcribe") | ("google", "gemini-3.8-flash")
+        ("openai", "gpt-transcribe") | ("google", "gemini-4-hydrogen")
     ));
 
     std::fs::create_dir_all("target/scratch").unwrap();

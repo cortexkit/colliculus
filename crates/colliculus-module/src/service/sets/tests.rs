@@ -177,6 +177,7 @@ impl CatalogEngine {
         CatalogAnswer {
             resolved_at_ms: Some(10),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some(self.wire_api.clone()),
                 price_states: self
                     .rate_keys
@@ -362,7 +363,10 @@ impl Fixture {
     }
 
     fn handler(&self, declared: EngineCatalog) -> Handler {
-        let peer = RecordingRoutingPeer::new();
+        self.handler_with_routing(declared, RecordingRoutingPeer::new())
+    }
+
+    fn handler_with_routing(&self, declared: EngineCatalog, peer: RecordingRoutingPeer) -> Handler {
         let services = crate::service::assembly::assemble_with_declared(
             AssemblyInputs {
                 voice_front: None,
@@ -561,8 +565,8 @@ async fn missing_and_unpriced_rate_keys_are_listed_bytewise_for_every_admitted_p
     assert!(declared.facts.engines.is_empty());
     let handler = f.handler(declared);
     let expected = json!({"engines":[
-        {"provider":"google","model":"gemini-3.8-flash","kind":"transcribe","billing_unit":"rate.input"},
-        {"provider":"google","model":"gemini-3.8-flash","kind":"transcribe","billing_unit":"rate.input_audio"},
+        {"provider":"google","model":"gemini-4-hydrogen","kind":"transcribe","billing_unit":"rate.input"},
+        {"provider":"google","model":"gemini-4-hydrogen","kind":"transcribe","billing_unit":"rate.input_audio"},
         {"provider":"openai","model":"gpt-transcribe","kind":"transcribe","billing_unit":"rate.input_audio.per_second"}
     ]});
     for principal in ["direct", "reserved:invented-module", "unverified"] {
@@ -679,7 +683,7 @@ async fn startup_list_timeout_keeps_empty_media_role_and_refuses_both_models() {
             .unwrap(),
         expected
     );
-    for model in ["gpt-transcribe", "gemini-3.8-flash"] {
+    for model in ["gpt-transcribe", "gemini-4-hydrogen"] {
         let error = handler.dispatch("direct", "media.submit", json!({
             "client_job_id":"invented-client-job", "kind":"transcribe", "model":model,
             "decision_id":"invented-decision", "input":{"audio":{"mime":"audio/wav","bytes":4,
@@ -951,6 +955,77 @@ async fn unsupported_publisher_reports_no_wire_support() {
             .await,
         PublishResult::NotSupported
     );
+}
+
+#[tokio::test]
+async fn decommissioned_engine_is_undeclared_refused_and_restored() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts, f.facts());
+    let routing = RecordingRoutingPeer::new();
+    let handler = f.handler_with_routing(declared, routing.clone());
+    let google = &f.rows[1];
+    let mut answer = priced(google);
+    let CatalogValue::Entry(entry) = &mut answer.value else {
+        unreachable!()
+    };
+    entry.decommissioned = true;
+    answer.resolved_at_ms = Some(20);
+    f.source
+        .set(&google.engine.provider, &google.engine.model, answer);
+    f.catalog.refresh(google).await.unwrap();
+    f.sets.recompute().await.unwrap();
+    let expected = vec![f.rows[0].engine.clone()];
+    assert_eq!(*f.sets.declared().read().unwrap(), expected);
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap()["engines"],
+        serde_json::to_value(&expected).unwrap()
+    );
+    let detail = handler.health().await.detail.unwrap();
+    assert!(
+        detail.contains("google/gemini-4-hydrogen unavailable: decommissioned"),
+        "{detail}"
+    );
+    let vault_before = f.vault.calls();
+    let routing_before = routing.calls();
+    let error = handler
+        .dispatch(
+            "direct",
+            "media.submit",
+            submission("invented-decommissioned-job", google),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unsupported");
+    assert_eq!(error.detail.members["field"], "model");
+    assert_eq!(routing.calls(), routing_before);
+    assert_eq!(f.vault.calls(), vault_before);
+
+    let mut restored = priced(google);
+    restored.resolved_at_ms = Some(30);
+    f.source
+        .set(&google.engine.provider, &google.engine.model, restored);
+    f.catalog.refresh(google).await.unwrap();
+    f.sets.recompute().await.unwrap();
+    assert_eq!(*f.sets.declared().read().unwrap(), f.facts().engines);
+    assert_eq!(
+        handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap()["engines"],
+        serde_json::to_value(&f.facts().engines).unwrap()
+    );
+    assert!(!handler
+        .health()
+        .await
+        .detail
+        .unwrap()
+        .contains("decommissioned"));
 }
 
 /// An engine is declared only when Fusiform's catalog serves its base URL

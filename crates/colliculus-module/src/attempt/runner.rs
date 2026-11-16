@@ -237,6 +237,7 @@ mod identity_tests {
             &crate::catalog::CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(crate::catalog::CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: row
                         .rate_keys
@@ -741,6 +742,9 @@ impl AttemptRunner {
         let CatalogValue::Entry(entry) = record.value else {
             return Err(engine_unavailable("no_catalog"));
         };
+        if entry.decommissioned {
+            return Err(engine_unavailable("decommissioned"));
+        }
         let Some(base) = entry.wire_api.as_ref() else {
             return Err(engine_unavailable("no_catalog"));
         };

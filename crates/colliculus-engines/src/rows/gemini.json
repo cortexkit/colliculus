@@ -1,7 +1,7 @@
 [
   {
     "provider": "google",
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-hydrogen",
     "kind": "transcribe",
     "family": "gemini",
     "path": "models",

@@ -20,6 +20,7 @@ fn local_vendor(subject: &Harness, base: &str) {
         &CatalogAnswer {
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some(base.into()),
                 price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
             }),

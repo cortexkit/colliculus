@@ -6,7 +6,11 @@ use cortexkit_role_media::{
 };
 
 fn transcription_engines(facts: &cortexkit_role_media::describe::Describe) -> [&Engine; 2] {
-    [("openai", "gpt-transcribe"), ("google", "gemini-3.8-flash")].map(|(provider, model)| {
+    [
+        ("openai", "gpt-transcribe"),
+        ("google", "gemini-4-hydrogen"),
+    ]
+    .map(|(provider, model)| {
         facts
             .engines
             .iter()
@@ -54,7 +58,10 @@ fn default_catalog_keeps_production_groups_and_engines() {
             .into_iter()
             .map(|engine| (engine.provider.as_str(), engine.model.as_str()))
             .collect::<Vec<_>>(),
-        [("openai", "gpt-transcribe"), ("google", "gemini-3.8-flash")]
+        [
+            ("openai", "gpt-transcribe"),
+            ("google", "gemini-4-hydrogen")
+        ]
     );
     assert_eq!(catalog.facts.jobs_survive_restart, Some(true));
 }
@@ -82,7 +89,7 @@ fn production_facts_pass_the_contract_checker() {
     );
     assert_eq!(
         (&*second.provider, &*second.model),
-        ("google", "gemini-3.8-flash")
+        ("google", "gemini-4-hydrogen")
     );
     assert_eq!(
         first.formats,

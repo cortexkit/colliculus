@@ -1013,7 +1013,7 @@ async fn neither_adapter_follows_a_redirect_to_another_host() {
             .await;
         let (engine, model): (Box<dyn Engine>, _) = match adapter {
             "openai" => (Box::new(OpenAi::new()), "gpt-transcribe"),
-            _ => (Box::new(crate::gemini::Gemini::new()), "gemini-3.8-flash"),
+            _ => (Box::new(crate::gemini::Gemini::new()), "gemini-4-hydrogen"),
         };
         let mut sent = request(&vendor.uri(), model, &[]);
         let provider = if adapter == "openai" {
@@ -1046,7 +1046,7 @@ async fn descriptors_control_auth_headers_and_only_invalid_key_classification() 
     };
     for (family, model, provider) in [
         ("openai", "gpt-transcribe", "openai"),
-        ("gemini", "gemini-3.8-flash", "google"),
+        ("gemini", "gemini-4-hydrogen", "google"),
     ] {
         let invalid = if family == "openai" { 401 } else { 400 };
         let body = if family == "openai" {
@@ -1159,7 +1159,7 @@ async fn adapters_send_exact_request_url_without_appending_an_endpoint() {
         (Box::new(OpenAi::new()) as Box<dyn Engine>, "gpt-transcribe"),
         (
             Box::new(crate::gemini::Gemini::new()) as Box<dyn Engine>,
-            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
         ),
     ] {
         let server = MockServer::start().await;

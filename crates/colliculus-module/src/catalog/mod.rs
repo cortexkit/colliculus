@@ -76,7 +76,8 @@ impl CatalogClient {
             .transport
             .call(
                 "catalog.get",
-                json!({"provider_id": provider, "model_id": model}),
+                json!({"provider_id": provider, "model_id": model,
+                    "fact_prefixes": ["wire.api", "rate.", "quality.decommissioned"]}),
             )
             .await
         {
@@ -158,6 +159,15 @@ fn decode(
     let value = match (retired, reply.models.get(&identity)) {
         (true, None) => CatalogValue::Tombstone,
         (false, Some(facts)) => {
+            let decommissioned = facts
+                .get("quality.decommissioned")
+                .map(|fact| {
+                    fact.get("value")
+                        .and_then(Value::as_bool)
+                        .ok_or(CatalogError::InvalidReply)
+                })
+                .transpose()?
+                .unwrap_or(false);
             let wire_api = facts
                 .get("wire.api")
                 .map(|fact| {
@@ -185,6 +195,7 @@ fn decode(
                 }
             }
             CatalogValue::Entry(CatalogEntry {
+                decommissioned,
                 wire_api,
                 price_states,
             })

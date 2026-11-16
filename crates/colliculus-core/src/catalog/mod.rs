@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
+    // Caches written before decommissioning was tracked contain live entries.
+    #[serde(default)]
+    pub decommissioned: bool,
     pub wire_api: Option<String>,
     pub price_states: BTreeMap<String, String>,
 }
