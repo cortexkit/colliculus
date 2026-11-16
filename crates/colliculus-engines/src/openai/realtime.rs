@@ -351,7 +351,11 @@ async fn hangup(
             .await
             .map_err(|_| failure(Outcome::Unavailable, None))?;
         if !response.status().is_success() {
-            tracing::warn!(call_id = request.call_id, "vendor hangup answered non-2xx");
+            tracing::warn!(
+                call_id = request.call_id,
+                status = response.status().as_u16(),
+                "vendor hangup answered non-2xx"
+            );
         }
         // The vendor documents neither a success body nor an already-ended reply.
         // Consume the exchange without using its answer to decide cleanup success.
