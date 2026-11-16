@@ -102,7 +102,8 @@ async fn protocol_client_reads_seed_wire_api_and_every_named_rate_key() {
             *transport.calls.lock().unwrap(),
             vec![(
                 "catalog.get".into(),
-                json!({"provider_id":row.engine.provider,"model_id":row.engine.model})
+                json!({"provider_id":row.engine.provider,"model_id":row.engine.model,
+                    "fact_prefixes":["wire.api","rate.","quality.decommissioned"]})
             )]
         );
         let request: fusiform_protocol::CatalogGetRequest =
@@ -131,6 +132,30 @@ async fn pinned_retired_and_unknown_replies_decode_as_tombstones() {
             retired(None)
         );
     }
+}
+
+#[tokio::test]
+async fn decommissioned_fact_survives_restart_and_omission_restores_live_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let transport = Arc::new(WireTransport::default());
+    let mut body = wire_answer(&row(), 20, priced());
+    body["models"]["openai/gpt-transcribe"]["quality.decommissioned"] = json!({"value":true});
+    transport.answer(body);
+    let catalog = service(&path, Arc::new(CatalogClient::new(transport.clone())));
+    catalog.refresh(&row()).await.unwrap();
+    drop(catalog);
+    let catalog = service(&path, Arc::new(CatalogClient::new(transport.clone())));
+    let CatalogValue::Entry(entry) = cached(&catalog).value else {
+        panic!("expected entry")
+    };
+    assert!(entry.decommissioned);
+    transport.answer(wire_answer(&row(), 30, priced()));
+    catalog.refresh(&row()).await.unwrap();
+    let CatalogValue::Entry(entry) = cached(&catalog).value else {
+        panic!("expected entry")
+    };
+    assert!(!entry.decommissioned);
 }
 
 #[tokio::test]
@@ -193,6 +218,7 @@ async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries(
         CatalogRecord {
             resolved_at_ms: 30,
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: None,
                 price_states: BTreeMap::new()
             })
@@ -321,6 +347,7 @@ fn answer(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
     CatalogAnswer {
         resolved_at_ms: timestamp,
         value: CatalogValue::Entry(CatalogEntry {
+            decommissioned: false,
             wire_api: Some("https://catalog.example/v1".into()),
             price_states: BTreeMap::from([(row().rate_keys[0].clone(), state.into())]),
         }),

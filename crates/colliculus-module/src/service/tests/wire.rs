@@ -325,7 +325,8 @@ async fn catalog_reads_use_fusiform_tool_surface_and_enveloped_reply() {
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap(),
         json!({"name":"catalog.get",
-               "arguments":{"provider_id":"openai", "model_id":"gpt-transcribe"}})
+               "arguments":{"provider_id":"openai", "model_id":"gpt-transcribe",
+                   "fact_prefixes":["wire.api","rate.","quality.decommissioned"]}})
     );
     write_frame(
         &mut socket,

@@ -27,13 +27,13 @@ fn error(code: Value, delay: Option<&str>) -> Value {
 async fn answer(body: Value, status: u16) -> EngineReport {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1beta/models/gemini-3.8-flash:generateContent"))
+        .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
         .respond_with(ResponseTemplate::new(status).set_body_json(body))
         .expect(1)
         .mount(&server)
         .await;
     Gemini::new()
-        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
+        .run(request(&server.uri(), "gemini-4-hydrogen", &[]))
         .await
         .unwrap()
 }
@@ -47,7 +47,7 @@ async fn inline_audio_request_uses_low_thinking_and_only_kept_bias() {
     for terms in [vec!["A", "B", "C"], vec![]] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1beta/models/gemini-3.8-flash:generateContent"))
+            .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(body("Synthetic transcript", Value::Null)),
             )
@@ -55,7 +55,7 @@ async fn inline_audio_request_uses_low_thinking_and_only_kept_bias() {
             .mount(&server)
             .await;
         let engine = Gemini::new();
-        let input = request(&server.uri(), "gemini-3.8-flash", &terms);
+        let input = request(&server.uri(), "gemini-4-hydrogen", &terms);
         assert_eq!(engine.decoded_duration_ms(&input).await.unwrap(), 1501);
         let report = engine.run(input).await.unwrap();
         assert_eq!(report.decoded_duration_ms, 1501);
@@ -120,7 +120,7 @@ async fn maximum_audio_and_one_hundred_maximum_terms_fit_twenty_megabytes() {
         .expect(1)
         .mount(&server)
         .await;
-    let mut input = request(&server.uri(), "gemini-3.8-flash", &[]);
+    let mut input = request(&server.uri(), "gemini-4-hydrogen", &[]);
     input.media = vec![0; 14_680_064];
     // Four-byte characters exercise JSON byte size, not merely an ASCII character count.
     input.terms = (0..100)
@@ -342,7 +342,7 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
         .mount(&server)
         .await;
     let report = Gemini::new()
-        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
+        .run(request(&server.uri(), "gemini-4-hydrogen", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::MalformedReply, None, None);
@@ -358,7 +358,7 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
         .await;
     let report = Gemini::new()
         .with_timeout(Duration::from_millis(25))
-        .run(request(&server.uri(), "gemini-3.8-flash", &[]))
+        .run(request(&server.uri(), "gemini-4-hydrogen", &[]))
         .await
         .unwrap();
     assert_failure(&report, ClassifiedOutcome::Unavailable, None, Some(5_000));
@@ -369,7 +369,7 @@ async fn malformed_success_transport_failure_and_timeout_return_no_usage() {
     let report = Gemini::new()
         .run(request(
             &format!("http://{address}"),
-            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
             &[],
         ))
         .await

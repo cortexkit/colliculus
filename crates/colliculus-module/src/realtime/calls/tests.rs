@@ -233,6 +233,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some(base.into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
                 }),
@@ -722,6 +723,7 @@ fn replace_catalog(f: &Fixture, base: &str, priced: bool) {
         &CatalogAnswer {
             resolved_at_ms: Some(f.calls.now() as i64),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some(base.into()),
                 price_states: [(
                     "rate.input_audio.per_second".into(),

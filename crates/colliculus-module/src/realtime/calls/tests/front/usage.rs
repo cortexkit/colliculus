@@ -77,6 +77,7 @@ async fn configured_transcription_model_controls_price_session_and_usage() {
         &CatalogAnswer {
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some("https://127.0.0.1/v1".into()),
                 price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
             }),

@@ -357,6 +357,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some("http://127.0.0.1/v1".into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
                 }),
@@ -1136,6 +1137,7 @@ async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed
         &CatalogAnswer {
             resolved_at_ms: Some(1),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some("http://127.0.0.1/v1".into()),
                 price_states: [("rate.input_audio.per_second".into(), "unpriced".into())].into(),
             }),

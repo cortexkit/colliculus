@@ -68,6 +68,7 @@ pub fn synthetic_catalog(
         let answer = CatalogAnswer {
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
+                decommissioned: false,
                 wire_api: Some(base),
                 price_states: row
                     .rate_keys

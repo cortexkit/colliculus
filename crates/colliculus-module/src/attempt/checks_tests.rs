@@ -64,6 +64,7 @@ impl VaultService for Peers {
                 &CatalogAnswer {
                     resolved_at_ms: Some(10),
                     value: CatalogValue::Entry(CatalogEntry {
+                        decommissioned: false,
                         wire_api: Some("http://replacement.invalid/new".into()),
                         price_states: Default::default(),
                     }),
@@ -192,6 +193,7 @@ async fn attempt(
 
 fn entry(base: Option<&str>, state: Option<&str>) -> CatalogValue {
     CatalogValue::Entry(CatalogEntry {
+        decommissioned: false,
         wire_api: base.map(str::to_owned),
         price_states: state
             .map(|state| [("rate.input_audio.per_second".into(), state.into())].into())
@@ -216,6 +218,17 @@ async fn pre_admission_refusals_are_ordered_and_make_no_external_reads_or_record
             Some(CatalogValue::Tombstone),
             "engine_unavailable",
             Some("no_catalog"),
+            false,
+        ),
+        (
+            Some(true),
+            Some(CatalogValue::Entry(CatalogEntry {
+                decommissioned: true,
+                wire_api: Some("http://127.0.0.1".into()),
+                price_states: Default::default(),
+            })),
+            "engine_unavailable",
+            Some("decommissioned"),
             false,
         ),
         (

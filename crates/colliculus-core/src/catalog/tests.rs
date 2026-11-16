@@ -4,6 +4,7 @@ fn entry(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
     CatalogAnswer {
         resolved_at_ms: timestamp,
         value: CatalogValue::Entry(CatalogEntry {
+            decommissioned: false,
             wire_api: Some("https://catalog.example/v1".into()),
             price_states: BTreeMap::from([("rate.input".into(), state.into())]),
         }),
@@ -96,6 +97,27 @@ fn missing_and_negative_timestamps_inherit_or_start_at_zero() {
             }
         );
     }
+}
+
+#[test]
+fn old_cached_entry_without_decommissioned_fact_stays_live() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let store = open(&path);
+    store.connection().execute(
+        "INSERT INTO catalog_records (provider, model, resolved_at_ms, answer_json) VALUES (?1, ?2, 10, ?3)",
+        params!["provider", "model", r#"{"Entry":{"wire_api":"https://catalog.example/v1","price_states":{"rate.input":"priced"}}}"#],
+    ).unwrap();
+    drop(store);
+    let CatalogValue::Entry(entry) = record(&open(&path), "provider", "model")
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("expected entry")
+    };
+    assert!(!entry.decommissioned);
+    assert!(entry.is_priced("rate.input"));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 {
   "engines": [
     {"provider":"openai","model":"gpt-transcribe","wire_api":"https://api.openai.com/v1","rate_keys":["rate.input_audio.per_second"],"url":"https://api.openai.com/v1/audio/transcriptions"},
-    {"provider":"google","model":"gemini-3.8-flash","wire_api":"https://generativelanguage.googleapis.com/v1beta","rate_keys":["rate.input_audio","rate.input","rate.output"],"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"}
+    {"provider":"google","model":"gemini-4-hydrogen","wire_api":"https://generativelanguage.googleapis.com/v1beta","rate_keys":["rate.input_audio","rate.input","rate.output"],"url":"https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"}
   ],
   "retired": {"catalog_version":0,"models":{},"resolved_at_ms":-1,"retired":[{"model":"poe/google/veo-3","retired_at_ms":1500}],"source":"models.dev"},
   "unknown": {"code":"no_coverage","message":"unknown model \"unknown-model\" under provider \"openai\": the provider exists, so check the model id — upstream ids often carry a version suffix"}

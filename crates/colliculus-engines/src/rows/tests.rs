@@ -26,6 +26,16 @@ fn source_row(provider: &str, model: &str) -> Value {
 fn compiled_rows_match_seed_bases_rate_keys_and_endpoints() {
     let fixture: Value = serde_json::from_str(SEED).unwrap();
     let rows = compiled_rows().unwrap();
+    let google_transcription: Vec<_> = rows
+        .iter()
+        .filter(|row| row.engine.provider == "google" && row.engine.kind == Kind::Transcribe)
+        .collect();
+    assert_eq!(google_transcription.len(), 1);
+    assert_eq!(google_transcription[0].engine.model, "gemini-4-hydrogen");
+    assert_eq!(
+        google_transcription[0].knobs.thinking_level.as_deref(),
+        Some("low")
+    );
     assert_eq!(
         rows[0].key(),
         (Kind::Transcribe, "openai".into(), "gpt-transcribe".into())
@@ -98,7 +108,7 @@ fn row_validation_rejects_invalid_inventory() {
     }
     let mut distinct = json!([
         source_row("openai", "gpt-transcribe"),
-        source_row("google", "gemini-3.8-flash")
+        source_row("google", "gemini-4-hydrogen")
     ]);
     distinct[1]["model"] = rows[0]["model"].clone();
     assert!(parse_rows(&[&distinct.to_string()]).is_ok());
@@ -111,8 +121,8 @@ fn url_preserves_prefix_and_ignores_only_trailing_slashes() {
         ("openai", "gpt-transcribe", "audio/transcriptions"),
         (
             "google",
-            "gemini-3.8-flash",
-            "models/gemini-3.8-flash:generateContent",
+            "gemini-4-hydrogen",
+            "models/gemini-4-hydrogen:generateContent",
         ),
     ] {
         let row = selected(&rows, provider, model);

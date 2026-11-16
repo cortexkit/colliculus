@@ -133,6 +133,7 @@ async fn catalog_each_price_and_credential_precede_front_work() {
                 &CatalogAnswer {
                     resolved_at_ms: Some(0),
                     value: CatalogValue::Entry(CatalogEntry {
+                        decommissioned: false,
                         wire_api: Some("https://127.0.0.1/v1".into()),
                         price_states: keys.into_iter().map(|key| (key, "priced".into())).collect(),
                     }),
@@ -448,6 +449,7 @@ impl FrontFixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    decommissioned: false,
                     wire_api: Some("https://127.0.0.1/v1".into()),
                     price_states: voice
                         .rate_keys
