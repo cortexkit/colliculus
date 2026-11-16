@@ -142,6 +142,14 @@ impl RoutingClient {
     }
 
     pub fn with_bus(mut self, bus: Arc<BusSession>) -> Self {
+        bus.set_route_fact_stream(
+            self.cached
+                .lock()
+                .unwrap()
+                .1
+                .as_ref()
+                .is_some_and(|d| d.serves(ROUTE_FACT_STREAM)),
+        );
         self.bus = Some(bus);
         self
     }
@@ -226,7 +234,7 @@ impl RoutingService for RoutingClient {
             .unwrap()
             .1
             .as_ref()
-            .is_some_and(|d| d.capabilities.iter().any(|c| c == ROUTE_FACT_STREAM));
+            .is_some_and(|d| d.serves(ROUTE_FACT_STREAM));
         let body = serde_json::to_vec(&json!({"op":"route.account_observe", "params": &request}))
             .map_err(|_| routing_error(PeerError::InvalidReply))?;
         if let Some(bus) = &self.bus {
@@ -243,6 +251,9 @@ impl RoutingService for RoutingClient {
                 let id = request.event_id.clone();
                 bus.publish_background("route_fact", id, body);
             }
+        }
+        if let Some(bus) = &self.bus {
+            bus.record_direct_observation();
         }
         self.request("route.account_observe", &request)
             .await
@@ -277,6 +288,9 @@ impl RoutingPeer for RoutingClient {
         let mut cache = self.cached.lock().unwrap();
         match result {
             Ok(d) => {
+                if let Some(bus) = &self.bus {
+                    bus.set_route_fact_stream(d.serves(ROUTE_FACT_STREAM));
+                }
                 cache.1 = Some(d.clone());
                 Ok(d)
             }

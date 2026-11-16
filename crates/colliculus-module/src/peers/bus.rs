@@ -48,6 +48,10 @@ pub trait Bus: Send + Sync {
 #[derive(Default, Serialize)]
 pub struct Health {
     pub connected: bool,
+    /// Whether the last valid routing description advertised `route_fact_stream`.
+    pub route_fact_stream: bool,
+    /// Direct routing observation attempts, including refused and unanswered calls.
+    pub observations_direct: u64,
     pub published: u64,
     pub publish_failures: u64,
     pub excluded_oversize: u64,
@@ -65,6 +69,14 @@ pub struct BusSession {
 }
 
 impl BusSession {
+    pub fn set_route_fact_stream(&self, enabled: bool) {
+        self.health.lock().unwrap().route_fact_stream = enabled;
+    }
+
+    pub fn record_direct_observation(&self) {
+        self.health.lock().unwrap().observations_direct += 1;
+    }
+
     pub fn publish_background(self: &Arc<Self>, event: &'static str, id: String, body: Vec<u8>) {
         let session = self.clone();
         let mut tasks = self.tasks.lock().unwrap();

@@ -67,11 +67,29 @@ mod bus {
             .with_admission_id("invented-admission")
     }
 
+    fn assert_observation_health(bus: &BusSession, route_fact_stream: bool, direct: u64) {
+        let health: Value = serde_json::from_str(&bus.health()).unwrap();
+        assert_eq!(health["route_fact_stream"], json!(route_fact_stream));
+        assert_eq!(health["observations_direct"], json!(direct));
+    }
+
+    #[tokio::test]
+    async fn bus_health_starts_with_already_cached_routing_capability() {
+        let (_, transport, _, bus) = fixture(Some(true));
+        let client = RoutingClient::new(transport);
+        client.role_describe().await.unwrap();
+        assert_observation_health(&bus, false, 0);
+        let _client = client.with_bus(bus.clone());
+        assert_observation_health(&bus, true, 0);
+    }
+
     #[tokio::test]
     async fn advertised_observation_is_publish_only_and_failed_publish_falls_back_in_same_attempt()
     {
-        let (client, transport, fake, _) = fixture(Some(true));
+        let (client, transport, fake, bus) = fixture(Some(true));
+        assert_observation_health(&bus, false, 0);
         client.role_describe().await.unwrap();
+        assert_observation_health(&bus, true, 0);
         let request = observation();
         assert!(matches!(
             client.account_observe(request.clone()).await.unwrap(),
@@ -81,6 +99,7 @@ mod bus {
             }
         ));
         assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        assert_observation_health(&bus, true, 0);
         let published = fake.attempts.lock().unwrap()[0].clone();
         assert_eq!(
             (published.event.as_str(), published.id.as_str()),
@@ -100,6 +119,7 @@ mod bus {
             "route.account_observe"
         );
         assert_eq!(fake.attempts.lock().unwrap().len(), 2);
+        assert_observation_health(&bus, true, 1);
     }
 
     #[tokio::test]
@@ -107,6 +127,7 @@ mod bus {
         for capability in [Some(false), None] {
             let (client, transport, fake, bus) = fixture(capability);
             client.role_describe().await.unwrap();
+            assert_observation_health(&bus, false, 0);
             let request = observation();
             assert!(matches!(
                 client.account_observe(request.clone()).await.unwrap(),
@@ -116,16 +137,19 @@ mod bus {
                 tokio::task::yield_now().await;
             }
             assert_eq!(fake.attempts.lock().unwrap().len(), 1);
+            assert_observation_health(&bus, false, 1);
             fake.failed.store(true, Ordering::Release);
             transport.down.store(true, Ordering::Release);
             assert!(client.account_observe(request.clone()).await.is_err());
             assert!(client.account_observe(request.clone()).await.is_err());
+            assert_observation_health(&bus, false, 3);
             transport.down.store(false, Ordering::Release);
             assert!(client.account_observe(request).await.is_ok());
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
             assert_eq!(fake.attempts.lock().unwrap().len(), 4);
+            assert_observation_health(&bus, false, 4);
             let calls = transport.calls.lock().unwrap().clone();
             assert_eq!(
                 calls
@@ -143,8 +167,9 @@ mod bus {
 
     #[tokio::test(start_paused = true)]
     async fn capability_refresh_is_bounded_and_unreachable_routing_keeps_last_answer() {
-        let (client, transport, _, _) = fixture(Some(true));
+        let (client, transport, _, bus) = fixture(Some(true));
         client.role_describe().await.unwrap();
+        assert_observation_health(&bus, true, 0);
         tokio::time::advance(Duration::from_secs(59)).await;
         client.refresh_capabilities().await;
         assert_eq!(transport.calls.lock().unwrap().len(), 1);
@@ -158,11 +183,13 @@ mod bus {
             .iter()
             .any(|c| c == ROUTE_FACT_STREAM));
         assert_eq!(transport.calls.lock().unwrap().len(), 2);
+        assert_observation_health(&bus, true, 0);
         assert!(matches!(
             client.account_observe(observation()).await.unwrap(),
             ObserveDelivery::Published { .. }
         ));
         assert_eq!(transport.calls.lock().unwrap().len(), 2);
+        assert_observation_health(&bus, true, 0);
         transport.down.store(false, Ordering::Release);
         transport.describe.lock().unwrap()["capabilities"] = json!([]);
         tokio::time::advance(Duration::from_secs(60)).await;
@@ -172,10 +199,13 @@ mod bus {
             .unwrap()
             .capabilities
             .is_empty());
+        assert_observation_health(&bus, false, 0);
         assert!(matches!(
             client.account_observe(observation()).await.unwrap(),
             ObserveDelivery::Applied(_)
         ));
+        assert_observation_health(&bus, false, 1);
+        bus.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -199,6 +229,7 @@ mod bus {
             "route.account_observe"
         );
         assert!(bus.health().contains("publish_timeout"));
+        assert_observation_health(&bus, true, 1);
     }
 }
 

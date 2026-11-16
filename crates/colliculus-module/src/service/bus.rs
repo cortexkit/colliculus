@@ -86,8 +86,9 @@ pub(super) async fn connect(session: Arc<BusSession>, consumer: Arc<subc_client_
             Ok(client) => {
                 let mut changes = client.connection_changes();
                 session.install(Arc::new(LocalBus(client)));
-                // A closed connection-change stream means credential maintenance
-                // has stopped. Reconnect with a fresh client instead of using it.
+                // BusClient replaces ended connections and rebinds readers during
+                // outages. Only a closed change stream means maintenance has
+                // stopped and requires a fresh client here.
                 while changes.changed().await.is_ok() {}
                 session.disconnect("maintenance_stopped");
                 delay = Duration::from_millis(250);
