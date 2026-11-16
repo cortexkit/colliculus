@@ -1,9 +1,10 @@
-//! Session-bound `llm-runner/v1` management client, pinned to 0.8.54.
+//! Session-bound `llm-runner/v1` management client, pinned to 0.8.58.
 //!
-//! The matching kit is `cortexkit-role-llm-runner-conformance` 0.17.65.
+//! The matching kit is `cortexkit-role-llm-runner-conformance` 0.17.69.
 //! Client tests use its management envelope and re-exported wire types;
 //! `run_suite` tests runner implementations, not this consumer or its fake.
-//! References below are line numbers in the registry's 0.8.54 `CONTRACT.md`.
+//! Contract line references below use `cortexkit-role-llm-runner` 0.8.54's
+//! `CONTRACT.md` from the crates.io registry source.
 //!
 //! # Contract checks and runtime obligations
 //!
@@ -31,8 +32,9 @@
 //!   Discovery records `run_ops` and `run_status`; this client offers the
 //!   operation only with both. Runtime admission policy belongs to the caller.
 //!   Without `run_ops` or a reply's `run_id`, follow only until delivered,
-//!   prepare the next fork on the next ask, and resend only `not_delivered`,
-//!   never an unobservable `handover_failed` run end.
+//!   prepare the next fork on the next ask, and resend only retryable
+//!   `not_delivered`, never `host_refused` or an unobservable `handover_failed`
+//!   run end. A `host_refused` send is final regardless of its cause.
 //! * An in-flight same-`ask_id` retry is `fork_busy`, not an answer
 //!   (6417–6424). The call runtime must retry that already-sent id every 1 s
 //!   until its 45 s client deadline, then answer the tool as failed. There is

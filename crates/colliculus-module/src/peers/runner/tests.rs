@@ -37,6 +37,72 @@ fn run_description() -> RunnerDescription {
     }
 }
 
+#[tokio::test]
+async fn send_and_status_preserve_unknown_not_delivered_reasons() {
+    let fake = RunnerFake::new();
+    let reply = json!({"state":"not_delivered", "reason":"invented-future-reason"});
+    fake.script("session.send", vec![RunnerReply::Answer(reply.clone())]);
+    fake.script(
+        "session.send_status",
+        vec![RunnerReply::Answer(reply.clone())],
+    );
+    let client = fake.client(Duration::from_secs(2));
+    let sent = client
+        .send(SendRequest::new("invented words", "invented-send"))
+        .await
+        .unwrap();
+    let status = client.send_status("invented-send").await.unwrap();
+    for decoded in [sent, status] {
+        assert_eq!(decoded.reason.as_deref(), Some("invented-future-reason"));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+    }
+}
+
+#[tokio::test]
+async fn host_refused_run_errors_preserve_all_pinned_causes_and_provider_codes() {
+    let vectors: Value =
+        serde_json::from_str(wire::vectors::file("run-result.json").unwrap()).unwrap();
+    let samples: Vec<_> = vectors["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["answer"]["error"]["class"] == "host_refused")
+        .collect();
+    assert_eq!(samples.len(), 4);
+    for (cause, code, detail) in [
+        ("attachment_unreadable", "provider_error", None),
+        ("host_configuration_invalid", "provider_error", None),
+        ("host_version_unsupported", "provider_error", None),
+        (
+            "host_policy_refused",
+            "host_policy_refused",
+            Some("attachments_disabled"),
+        ),
+    ] {
+        let answer = samples
+            .iter()
+            .find(|case| case["answer"]["error"]["cause"] == cause)
+            .unwrap()["answer"]
+            .clone();
+        let fake = RunnerFake::new();
+        fake.script("run.status", vec![RunnerReply::Answer(answer.clone())]);
+        let client = fake.client(Duration::from_secs(2));
+        let status = client
+            .run_status(&run_description(), answer["run_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status.state, "error");
+        let error = status.error.unwrap();
+        assert_eq!(error.class, "host_refused");
+        assert_eq!(error.cause.as_deref(), Some(cause));
+        assert_eq!(error.provider_code, code);
+        assert_eq!(error.provider_detail_code.as_deref(), detail);
+    }
+    assert!(!wire::errors::is_retryable(
+        wire::errors::provider_codes::HOST_POLICY_REFUSED
+    ));
+}
+
 #[test]
 fn live_route_is_management_bound_to_the_located_head_and_keeps_launch_options() {
     let head = HeadSession {
