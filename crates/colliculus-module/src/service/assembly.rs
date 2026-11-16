@@ -221,12 +221,15 @@ impl JobService for ManagedJobs {
         self.jobs.startup().await
     }
     async fn settle(&self) -> Result<(), Refusal> {
-        // Keep task snapshots and progress cleanup in one serialized operation:
-        // a concurrent snapshot must not outlive the progress entries it needs.
+        // Two settles can snapshot the same running task. When its attempt
+        // ends, the first to join the task forgets its progress, and the other
+        // would then wait forever on a barrier for progress that no longer
+        // exists. Serializing settles keeps every snapshot alive until the
+        // settle that took it has finished with it.
         let _gate = self.settle_gate.lock().await;
         self.jobs.settle().await?;
         self.runner.reap().await?;
-        self.runner.forget_ended();
+        self.runner.forget_joined();
         Ok(())
     }
     async fn set_model_available(&self, model: &str, available: bool) -> Result<(), Refusal> {

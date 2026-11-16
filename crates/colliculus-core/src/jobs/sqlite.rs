@@ -78,6 +78,9 @@ pub struct RunJob {
 pub trait JobRunner: Send + Sync {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure>;
     async fn settle(&self, dispatched: &[String]) -> Vec<String>;
+    /// Jobs has removed this job's task from its task set and awaited it, so
+    /// no later barrier call can name the job again.
+    fn joined(&self, _job: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +380,9 @@ impl Jobs {
         let task = self.0.tasks.lock().map_err(|_| storage())?.remove(id);
         if let Some(task) = task {
             task.handle.abort();
-            if let Err(error) = task.handle.await {
+            let joined = task.handle.await;
+            self.joined(id);
+            if let Err(error) = joined {
                 if !error.is_cancelled() {
                     return Err(storage());
                 }
@@ -440,6 +445,12 @@ impl Jobs {
         drop(_gate);
         self.dispatch().await?;
         Ok(())
+    }
+
+    fn joined(&self, id: &str) {
+        if let Some(runner) = &self.0.runner {
+            runner.joined(id);
+        }
     }
 
     // Erase the future type because completion dispatches the next queued job,
@@ -817,11 +828,15 @@ impl JobService for Jobs {
                     .into_iter()
                     .filter(|id| !paused.contains(id))
                     .collect();
-                ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+                ids.into_iter()
+                    .filter_map(|id| tasks.remove(&id).map(|task| (id, task)))
+                    .collect()
             };
             let ended = finished.len();
-            for task in finished {
-                task.handle.await.map_err(|_| storage())??;
+            for (id, task) in finished {
+                let joined = task.handle.await;
+                self.joined(&id);
+                joined.map_err(|_| storage())??;
             }
             if started == 0 && ended == 0 {
                 // Health is a best-effort snapshot. A paused attempt may have
@@ -883,8 +898,10 @@ impl JobService for Jobs {
             task.handle.abort();
         }
         drop(gate);
-        for (_, task) in tasks {
-            if let Err(error) = task.handle.await {
+        for (id, task) in tasks {
+            let joined = task.handle.await;
+            self.joined(&id);
+            if let Err(error) = joined {
                 if !error.is_cancelled() {
                     return Err(storage());
                 }

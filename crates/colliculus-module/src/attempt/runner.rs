@@ -38,7 +38,7 @@ use cortexkit_role_routing::{
     observe::{AccountObserveRequest, ObserveKind},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -334,6 +334,9 @@ pub struct AttemptRunner {
     groups: Mutex<Vec<String>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     progress: Arc<Progress>,
+    // Jobs whose task Jobs has joined but whose progress is still kept, because
+    // accounting has not yet marked an aborted attempt ended.
+    joined_jobs: Mutex<BTreeSet<String>>,
     stopped: AtomicBool,
     reports: Mutex<JoinSet<()>>,
 }
@@ -355,6 +358,7 @@ impl AttemptRunner {
             groups: Mutex::default(),
             pending: Mutex::default(),
             progress: Arc::default(),
+            joined_jobs: Mutex::default(),
             stopped: AtomicBool::new(false),
             reports: Mutex::new(JoinSet::new()),
         }
@@ -374,15 +378,28 @@ impl AttemptRunner {
         reports.shutdown().await;
     }
 
-    pub fn forget_ended(&self) {
+    /// Drop progress only for attempts whose task Jobs has joined. An ended
+    /// attempt whose task Jobs still owns stays tracked: the next barrier call
+    /// will name it, and a missing entry would read as a task not yet polled,
+    /// so that call would wait for progress that never comes.
+    pub fn forget_joined(&self) {
+        let mut joined = self.joined_jobs.lock().unwrap();
         let mut progress = self.progress.jobs.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
-        progress.retain(|id, state| {
-            if state.ended {
-                pending.remove(id);
+        joined.retain(|id| {
+            // An aborted attempt stays until reaping finishes its accounting.
+            if progress.get(id).is_some_and(|state| !state.ended) {
+                return true;
             }
-            !state.ended
+            progress.remove(id);
+            pending.remove(id);
+            false
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, job: &str) -> bool {
+        self.progress.jobs.lock().unwrap().contains_key(job)
     }
 
     pub fn active(&self, job: &str) -> bool {
@@ -1156,5 +1173,9 @@ impl JobRunner for AttemptRunner {
             }
             changed.await;
         }
+    }
+
+    fn joined(&self, job: &str) {
+        self.joined_jobs.lock().unwrap().insert(job.to_owned());
     }
 }
