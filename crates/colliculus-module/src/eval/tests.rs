@@ -376,7 +376,10 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
     for entry in usage["entries"].as_array().unwrap() {
         assert_eq!(entry["record"]["principal"], "direct");
         assert_eq!(entry["record"]["status"], "done");
-        assert_eq!(entry["record"]["selectors"]["origin"], "operator_eval");
+        // Evaluation spend prices at the engine's ordinary rates.
+        assert!(entry["record"]["selectors"]
+            .as_object()
+            .is_none_or(|selectors| selectors.is_empty()));
     }
     assert_eq!(
         std::fs::read_to_string(fixture.directory.path().join("results.tsv"))

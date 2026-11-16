@@ -952,11 +952,10 @@ impl AttemptRunner {
         )
         .with_job_id(job.job_id.clone())
         .with_times(started, started);
-        if job.origin.is_some() {
-            record
-                .selectors
-                .insert("origin".into(), "operator_eval".into());
-        }
+        // Selectors name price variants, and Astrocyte prices a selected record only
+        // at a matching selector rate. Evaluation jobs cost the same as any other
+        // job, so their record carries no evaluation-specific selector; with one,
+        // their usage would go unpriced.
         if let Some(live) = &admission {
             record.credential_ref = Some(live.account.credential_id.clone());
         }
