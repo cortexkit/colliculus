@@ -32,6 +32,10 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, RwLock},
 };
+use tokio::sync::Mutex as AsyncMutex;
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
 
 /// Only the peer boundaries differ between supervised startup and the harness.
 pub struct AssemblyInputs {
@@ -147,6 +151,7 @@ pub(super) fn assemble_with_declared(
         ),
         runner: runner.clone(),
         routing: routing.clone(),
+        settle_gate: AsyncMutex::new(()),
     });
     let work: Arc<dyn AdmissionWork> = jobs.clone();
     routing.bind_work(Arc::downgrade(&work))?;
@@ -170,6 +175,7 @@ struct ManagedJobs {
     jobs: Jobs,
     runner: Arc<AttemptRunner>,
     routing: Arc<Routing>,
+    settle_gate: AsyncMutex<()>,
 }
 
 #[async_trait]
@@ -215,6 +221,9 @@ impl JobService for ManagedJobs {
         self.jobs.startup().await
     }
     async fn settle(&self) -> Result<(), Refusal> {
+        // Keep task snapshots and progress cleanup in one serialized operation:
+        // a concurrent snapshot must not outlive the progress entries it needs.
+        let _gate = self.settle_gate.lock().await;
         self.jobs.settle().await?;
         self.runner.reap().await?;
         self.runner.forget_ended();
