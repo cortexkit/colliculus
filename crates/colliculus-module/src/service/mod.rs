@@ -73,3 +73,4 @@ pub async fn startup(config: Config) -> Result<(), Refusal> {
     }
     lifecycle::startup(config).await
 }
+mod bus;

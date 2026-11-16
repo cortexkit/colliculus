@@ -62,6 +62,8 @@ type Access = (BTreeMap<String, String>, BTreeMap<String, Vec<String>>);
 /// Inputs survive a module restart, while each factory invocation creates a new instance.
 #[derive(Clone)]
 pub struct Fixtures {
+    pub bus: Arc<colliculus_module::peers::bus::BusSession>,
+    pub bus_fake: Arc<colliculus_module::peers::fake::bus::RecordingBus>,
     pub directory: Arc<tempfile::TempDir>,
     pub store: Arc<Mutex<Store>>,
     pub config: Arc<RwLock<Config>>,
@@ -105,6 +107,8 @@ impl Harness {
             RecordingRoutingPeer::new(),
         )));
         let fixtures = Fixtures {
+            bus: Arc::new(colliculus_module::peers::bus::BusSession::default()),
+            bus_fake: Arc::new(colliculus_module::peers::fake::bus::RecordingBus::default()),
             directory,
             store: Arc::new(Mutex::new(store)),
             config: Arc::new(RwLock::new(Config {
@@ -125,6 +129,12 @@ impl Harness {
             packs: Arc::default(),
             held: Arc::default(),
         };
+        // Conformance must keep working with the optional bus unavailable.
+        fixtures
+            .bus_fake
+            .failed
+            .store(true, std::sync::atomic::Ordering::Release);
+        fixtures.bus.install(fixtures.bus_fake.clone());
         let handler = Self::start(&fixtures, &factory).await?;
         Ok(Self {
             fixtures,
@@ -164,7 +174,8 @@ impl Harness {
                 )),
                 store: colliculus_core::realtime::RealtimeStore::new(fixtures.store.clone()),
             }),
-        );
+        )
+        .with_bus(fixtures.bus.clone());
         let held = fixtures.held.read().unwrap().clone();
         for model in held {
             handler

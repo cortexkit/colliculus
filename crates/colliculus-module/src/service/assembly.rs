@@ -26,7 +26,7 @@ use cortexkit_role_media::{
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     describe::RoleDescribe,
-    observe::{AccountObserveAnswer, AccountObserveRequest},
+    observe::AccountObserveRequest,
 };
 use std::{
     collections::BTreeMap,
@@ -305,7 +305,7 @@ impl RoutingService for CoordinatedPeer {
     async fn account_observe(
         &self,
         request: AccountObserveRequest,
-    ) -> Result<AccountObserveAnswer, Refusal> {
+    ) -> Result<colliculus_core::routing::ObserveDelivery, Refusal> {
         self.routing.account_observe(request).await
     }
     async fn live_admission(&self, job: &str) -> Result<AccountForAnswer, Refusal> {

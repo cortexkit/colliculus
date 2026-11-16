@@ -21,6 +21,7 @@ struct Directory {
     sections: AtomicBool,
     checks: Mutex<Vec<&'static str>>,
     version: AtomicUsize,
+    pack_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 #[tokio::test]
@@ -305,6 +306,10 @@ impl ContextInputs for Directory {
 impl ContextService for Directory {
     async fn for_agent(&self, _: &str, _: ContextRequest) -> Result<ContextAnswer, Refusal> {
         self.checks.lock().unwrap().push("pack");
+        let gate = self.pack_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.pack_fails.load(Ordering::SeqCst) {
             return Err(unavailable());
         }

@@ -110,16 +110,18 @@ impl RoutingService for MutatingRouter {
     async fn account_observe(
         &self,
         request: AccountObserveRequest,
-    ) -> Result<AccountObserveAnswer, Refusal> {
+    ) -> Result<crate::routing::ObserveDelivery, Refusal> {
         self.releases.lock().unwrap().push(request.clone());
-        Ok(AccountObserveAnswer {
-            observation: Observation {
-                id: request.event_id,
-                duplicate: false,
-                bound: true,
-                effects: vec![],
+        Ok(crate::routing::ObserveDelivery::Applied(
+            AccountObserveAnswer {
+                observation: Observation {
+                    id: request.event_id,
+                    duplicate: false,
+                    bound: true,
+                    effects: vec![],
+                },
             },
-        })
+        ))
     }
 }
 

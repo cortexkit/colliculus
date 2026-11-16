@@ -2,6 +2,206 @@ use super::*;
 use cortexkit_role_routing::{observe::ObserveKind, wire::reply_body};
 use std::sync::Mutex;
 
+#[cfg(feature = "test-fakes")]
+mod bus {
+    use super::*;
+    use crate::peers::fake::bus::RecordingBus;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ChangingTransport {
+        calls: Mutex<Vec<(String, Value)>>,
+        describe: Mutex<Value>,
+        down: AtomicBool,
+    }
+
+    #[async_trait]
+    impl PeerTransport for ChangingTransport {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+            self.calls.lock().unwrap().push((method.into(), params));
+            if self.down.load(Ordering::Acquire) {
+                return Err(PeerError::Unavailable);
+            }
+            let body = if method == "role.describe" {
+                self.describe.lock().unwrap().clone()
+            } else {
+                json!({"observation":{"id":"invented-applied","duplicate":false,"bound":true,"effects":[]}})
+            };
+            Ok(reply_body(&body).unwrap())
+        }
+    }
+
+    fn fixture(
+        capability: Option<bool>,
+    ) -> (
+        RoutingClient,
+        Arc<ChangingTransport>,
+        Arc<RecordingBus>,
+        Arc<BusSession>,
+    ) {
+        let mut describe = serde_json::to_value(RoleDescribe::new(vec![], false)).unwrap();
+        match capability {
+            Some(true) => describe["capabilities"] = json!([ROUTE_FACT_STREAM]),
+            Some(false) => describe["capabilities"] = json!([]),
+            None => {
+                describe.as_object_mut().unwrap().remove("capabilities");
+            }
+        }
+        let transport = Arc::new(ChangingTransport {
+            calls: Mutex::default(),
+            describe: Mutex::new(describe),
+            down: AtomicBool::new(false),
+        });
+        let fake = Arc::new(RecordingBus::default());
+        let bus = Arc::new(BusSession::default());
+        bus.install(fake.clone());
+        (
+            RoutingClient::new(transport.clone()).with_bus(bus.clone()),
+            transport,
+            fake,
+            bus,
+        )
+    }
+
+    fn observation() -> AccountObserveRequest {
+        AccountObserveRequest::new("invented-event", ObserveKind::RunFinished)
+            .with_admission_id("invented-admission")
+    }
+
+    #[tokio::test]
+    async fn advertised_observation_is_publish_only_and_failed_publish_falls_back_in_same_attempt()
+    {
+        let (client, transport, fake, _) = fixture(Some(true));
+        client.role_describe().await.unwrap();
+        let request = observation();
+        assert!(matches!(
+            client.account_observe(request.clone()).await.unwrap(),
+            ObserveDelivery::Published {
+                duplicate: false,
+                ..
+            }
+        ));
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        let published = fake.attempts.lock().unwrap()[0].clone();
+        assert_eq!(
+            (published.event.as_str(), published.id.as_str()),
+            ("route_fact", "invented-event")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&published.body).unwrap(),
+            json!({"op":"route.account_observe", "params":request})
+        );
+        fake.failed.store(true, Ordering::Release);
+        assert!(matches!(
+            client.account_observe(request).await.unwrap(),
+            ObserveDelivery::Applied(_)
+        ));
+        assert_eq!(
+            transport.calls.lock().unwrap()[1].0,
+            "route.account_observe"
+        );
+        assert_eq!(fake.attempts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn absent_or_missing_capability_sends_both_and_bus_failure_preserves_direct_retries() {
+        for capability in [Some(false), None] {
+            let (client, transport, fake, bus) = fixture(capability);
+            client.role_describe().await.unwrap();
+            let request = observation();
+            assert!(matches!(
+                client.account_observe(request.clone()).await.unwrap(),
+                ObserveDelivery::Applied(_)
+            ));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(fake.attempts.lock().unwrap().len(), 1);
+            fake.failed.store(true, Ordering::Release);
+            transport.down.store(true, Ordering::Release);
+            assert!(client.account_observe(request.clone()).await.is_err());
+            assert!(client.account_observe(request.clone()).await.is_err());
+            transport.down.store(false, Ordering::Release);
+            assert!(client.account_observe(request).await.is_ok());
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(fake.attempts.lock().unwrap().len(), 4);
+            let calls = transport.calls.lock().unwrap().clone();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(op, _)| op == "route.account_observe")
+                    .count(),
+                4
+            );
+            assert!(calls[1..]
+                .iter()
+                .all(|(_, params)| params["event_id"] == "invented-event"));
+            bus.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capability_refresh_is_bounded_and_unreachable_routing_keeps_last_answer() {
+        let (client, transport, _, _) = fixture(Some(true));
+        client.role_describe().await.unwrap();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        client.refresh_capabilities().await;
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+        transport.down.store(true, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(client
+            .role_describe()
+            .await
+            .unwrap()
+            .capabilities
+            .iter()
+            .any(|c| c == ROUTE_FACT_STREAM));
+        assert_eq!(transport.calls.lock().unwrap().len(), 2);
+        assert!(matches!(
+            client.account_observe(observation()).await.unwrap(),
+            ObserveDelivery::Published { .. }
+        ));
+        assert_eq!(transport.calls.lock().unwrap().len(), 2);
+        transport.down.store(false, Ordering::Release);
+        transport.describe.lock().unwrap()["capabilities"] = json!([]);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(client
+            .role_describe()
+            .await
+            .unwrap()
+            .capabilities
+            .is_empty());
+        assert!(matches!(
+            client.account_observe(observation()).await.unwrap(),
+            ObserveDelivery::Applied(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_publish_leaves_attempt_time_for_the_direct_fallback() {
+        let (client, transport, fake, bus) = fixture(Some(true));
+        let client = client.with_observation_timeout(100);
+        client.role_describe().await.unwrap();
+        fake.hung.store(true, Ordering::Release);
+        let start = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.account_observe(observation()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(result, ObserveDelivery::Applied(_)));
+        assert_eq!(start.elapsed(), Duration::from_millis(25));
+        assert_eq!(
+            transport.calls.lock().unwrap()[1].0,
+            "route.account_observe"
+        );
+        assert!(bus.health().contains("publish_timeout"));
+    }
+}
+
 struct Transport {
     calls: Mutex<Vec<(String, Value)>>,
     reply: Result<Vec<u8>, PeerError>,
@@ -146,6 +346,7 @@ mod recording {
         let client = fake.client();
         for enabled in [true, false] {
             fake.declare_observations(enabled);
+            tokio::time::advance(Duration::from_secs(60)).await;
             let describe = client.role_describe().await.unwrap();
             assert_eq!(describe.serves("observe_backoff"), enabled);
             assert_eq!(describe.serves("observe_credential_refused"), enabled);

@@ -148,7 +148,12 @@ impl Runtime {
                 }));
             }
         }
-        if service.now() >= self.context_at && self.pack.is_none() {
+        if self.pack.is_none()
+            && (live
+                .context_dirty
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                || service.now() >= self.context_at)
+        {
             self.context_at = service.now().saturating_add(120_000);
             let service = service.clone();
             let principal = record.usage.principal.clone();

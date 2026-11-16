@@ -1,0 +1,243 @@
+use super::wakes::Wake;
+use super::*;
+use crate::peers::fake::bus::RecordingBus;
+use colliculus_core::{
+    context::HeadSession,
+    store::Store,
+    usage::{Usage, UsageService},
+};
+use cortexkit_role_media::usage::*;
+use std::sync::atomic::Ordering;
+
+fn usage(path: &std::path::Path) -> Arc<Usage> {
+    let mut store = Store::open(path).unwrap();
+    store.migrate(colliculus_core::usage::migrations()).unwrap();
+    Arc::new(Usage::new(
+        Arc::new(Mutex::new(store)),
+        "invented-reader".into(),
+    ))
+}
+
+fn record(id: &str) -> UsageRecord {
+    UsageRecord::new(
+        id.into(),
+        "invented-principal".into(),
+        "fixture".into(),
+        "model".into(),
+        ChargeBasis::Local,
+        UsageStatus::Done,
+    )
+    .with_stream_id(format!("stream-{id}"))
+}
+
+#[tokio::test]
+async fn usage_cursor_orders_retries_acknowledgements_and_restart_independently_of_usage_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.sqlite");
+    let feed = usage(&path);
+    let bus = Arc::new(RecordingBus::default());
+    let session = BusSession::default();
+    session.install(bus.clone());
+    let records = [record("first"), record("second"), record("third")];
+    for r in &records {
+        feed.finalize(r.clone()).await.unwrap();
+    }
+    // The polling reader can acknowledge before the bus; neither cursor owns the other.
+    feed.ack("invented-reader", UsageAckRequest::new(2))
+        .await
+        .unwrap();
+    bus.results
+        .lock()
+        .unwrap()
+        .extend([Err("fake_publish_failed"), Ok(false), Ok(true)]);
+    assert_eq!(
+        session.publish_usage_once(feed.as_ref()).await,
+        Err("fake_publish_failed")
+    );
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 1);
+    assert_eq!(session.publish_usage_once(feed.as_ref()).await, Ok(true));
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 2);
+    assert_eq!(session.publish_usage_once(feed.as_ref()).await, Ok(true));
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 3);
+    drop(feed);
+    let feed = usage(&path);
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 3);
+    assert_eq!(session.publish_usage_once(feed.as_ref()).await, Ok(true));
+    assert!(feed.bus_next().await.unwrap().is_none());
+    let attempts = bus.attempts.lock().unwrap().clone();
+    assert_eq!(
+        attempts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["first", "first", "second", "third"]
+    );
+    for (attempt, expected) in
+        attempts
+            .iter()
+            .zip([&records[0], &records[0], &records[1], &records[2]])
+    {
+        assert_eq!(attempt.event, "usage_recorded");
+        assert_eq!(
+            serde_json::from_slice::<UsageRecord>(&attempt.body).unwrap(),
+            *expected
+        );
+    }
+    let page = feed
+        .read("invented-reader", UsageReadRequest::new(100))
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].record.as_ref(), Some(&records[2]));
+    assert_eq!(
+        feed.ack("invented-reader", UsageAckRequest::new(0))
+            .await
+            .unwrap()
+            .acked_through_seq,
+        2
+    );
+}
+
+#[tokio::test]
+async fn excluded_usage_is_counted_and_cursor_does_not_block_later_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = usage(&dir.path().join("usage.sqlite"));
+    let mut large = record("large");
+    large.selectors = (0..16).map(|n| (n.to_string(), "x".repeat(256))).collect();
+    feed.finalize(large.clone()).await.unwrap();
+    feed.seed_usage_entry(vec![0xff]).await.unwrap();
+    feed.finalize(record("after")).await.unwrap();
+    let session = BusSession::default();
+    let bus = Arc::new(RecordingBus::default());
+    session.install(bus.clone());
+    for _ in 0..3 {
+        assert_eq!(session.publish_usage_once(feed.as_ref()).await, Ok(true));
+    }
+    assert_eq!(session.health.lock().unwrap().excluded_oversize, 1);
+    assert_eq!(session.health.lock().unwrap().excluded_raw, 1);
+    assert_eq!(
+        bus.attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["after"]
+    );
+    let page = feed
+        .read("invented-reader", UsageReadRequest::new(100))
+        .await
+        .unwrap();
+    assert_eq!(page.entries[0].record.as_ref(), Some(&large));
+    assert!(page.entries[1].raw.is_some());
+}
+
+#[tokio::test]
+async fn usage_commit_wakes_publisher_without_waiting_for_backstop() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = usage(&dir.path().join("usage.sqlite"));
+    let wake = feed.bus_wake().unwrap();
+    feed.finalize(record("committed")).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(100), wake.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        feed.bus_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .unwrap()
+            .record_id,
+        "committed"
+    );
+}
+
+fn captured(text: &str) -> Event {
+    let value: serde_json::Value = serde_json::from_str(text).unwrap();
+    let names = cortexkit_bus_naming::AccountNames::derive("box_sample").unwrap();
+    let subject = names
+        .parse_event_subject(value["subject"].as_str().unwrap())
+        .unwrap();
+    Event {
+        module: subject.module,
+        event: subject.event,
+        version: subject.version,
+        body: value["body"].as_str().unwrap().as_bytes().to_vec(),
+        headers: serde_json::from_value(value["headers"].clone()).unwrap(),
+    }
+}
+
+#[test]
+fn real_broca_header_matches_head_identity_and_never_body_session_ref() {
+    let mut event = captured(include_str!("fixtures/broca-run-ended.json"));
+    let head = HeadSession {
+        runner_module: "broca".into(),
+        harness: "store-actor".into(),
+        session: "s1".into(),
+        residence_epoch: 1,
+    };
+    assert!(Wake::decode(&event).unwrap().matches("agent-a", &head));
+    event
+        .headers
+        .insert("session_ref".into(), "not-the-head".into());
+    assert!(!Wake::decode(&event).unwrap().matches("agent-a", &head));
+    event.headers.remove("session_ref");
+    assert_eq!(Wake::decode(&event), Err("session_ref"));
+}
+
+#[test]
+fn real_memory_capture_is_a_conservative_wake_and_synthetic_shapes_are_validated() {
+    let mut event = captured(include_str!("fixtures/memory-changed.json"));
+    assert_eq!(Wake::decode(&event), Ok(Wake::Memory));
+    event.headers.insert("level".into(), "global".into());
+    event.headers.remove("owner_id");
+    assert_eq!(Wake::decode(&event), Ok(Wake::Memory));
+    event.headers.insert("level".into(), "workspace".into());
+    assert_eq!(Wake::decode(&event), Err("memory_owner"));
+    event.module = "prefrontal-core".into();
+    event.event = "board_changed".into();
+    event.body = br#"{"agent_id":"agent-a","seq":9}"#.to_vec();
+    let wake = Wake::decode(&event).unwrap();
+    let head = HeadSession {
+        runner_module: "broca".into(),
+        harness: "store-actor".into(),
+        session: "s1".into(),
+        residence_epoch: 1,
+    };
+    assert!(wake.matches("agent-a", &head));
+    assert!(!wake.matches("agent-b", &head));
+    event.module = "thalamus-harness".into();
+    event.event = "turn_ended".into();
+    event.headers.insert(
+        "session_ref".into(),
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "broca",
+            harness: "store-actor",
+            session: "s1",
+        }),
+    );
+    event.body = br#"{"session_ref":"wrong"}"#.to_vec();
+    assert!(Wake::decode(&event).unwrap().matches("agent-a", &head));
+    event.version = 2;
+    assert_eq!(Wake::decode(&event), Err("unknown_version"));
+}
+
+#[tokio::test]
+async fn missing_bus_does_not_consume_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = usage(&dir.path().join("usage.sqlite"));
+    feed.finalize(record("pending")).await.unwrap();
+    let session = BusSession::default();
+    assert_eq!(
+        session.publish_usage_once(feed.as_ref()).await,
+        Err("bus_unavailable")
+    );
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 1);
+    assert_eq!(session.health.lock().unwrap().publish_failures, 1);
+    let bus = Arc::new(RecordingBus::default());
+    bus.failed.store(true, Ordering::Release);
+    session.install(bus);
+    assert_eq!(
+        session.publish_usage_once(feed.as_ref()).await,
+        Err("fake_bus_down")
+    );
+    assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 1);
+}

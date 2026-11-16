@@ -15,11 +15,18 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub(super) const MIGRATIONS: &[Migration] = &[Migration {
-    module: "usage",
-    version: 1,
-    sql: include_str!("schema.sql"),
-}];
+pub(super) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        module: "usage",
+        version: 1,
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        module: "usage",
+        version: 2,
+        sql: include_str!("bus_cursor.sql"),
+    },
+];
 
 /// Accounting owns no detached tasks. The lifecycle lock drains each operation
 /// before shutdown returns, so a replacement can safely sweep the shared store.
@@ -95,12 +102,36 @@ impl Usage {
         }
         insert(&tx, &fixed)?;
         tx.commit().map_err(|_| storage())?;
+        store.notify_usage_committed();
         Ok(fixed)
     }
 }
 
 #[async_trait]
 impl UsageService for Usage {
+    fn bus_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.store.lock().ok().map(|store| store.usage_changed())
+    }
+
+    async fn bus_next(&self) -> Result<Option<UsageEntry>, Refusal> {
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        let next = store.connection().query_row(
+            "SELECT seq,bytes FROM usage_entries WHERE seq > (SELECT through_seq FROM usage_bus_cursor WHERE id=1) ORDER BY seq LIMIT 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|_| storage())?;
+        Ok(next.map(|(seq, bytes)| entry(seq, bytes)))
+    }
+
+    async fn bus_advance(&self, seq: u64) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        // Advance only the next entry; a failed publish cannot strand an earlier fact.
+        tx.execute("UPDATE usage_bus_cursor SET through_seq=?1 WHERE id=1 AND ?1=(SELECT MIN(seq) FROM usage_entries WHERE seq>through_seq)", [seq]).map_err(|_| storage())?;
+        tx.commit().map_err(|_| storage())
+    }
+
     async fn read(
         &self,
         principal: &str,
@@ -243,7 +274,9 @@ impl UsageService for Usage {
             let mut store = self.store.lock().map_err(|_| storage())?;
             let tx = store.transaction().map_err(|_| storage())?;
             insert_record_in_transaction(&tx, &record)?;
-            return tx.commit().map_err(|_| storage());
+            tx.commit().map_err(|_| storage())?;
+            store.notify_usage_committed();
+            return Ok(());
         }
         let outcome = if record.status == UsageStatus::Failed {
             Some(Err(record
@@ -286,7 +319,9 @@ impl UsageService for Usage {
             copy_terminal(&mut record, &row)?;
             insert(&tx, &record)?;
         }
-        tx.commit().map_err(|_| storage())
+        tx.commit().map_err(|_| storage())?;
+        store.notify_usage_committed();
+        Ok(())
     }
 
     async fn shutdown(&self) -> Result<(), Refusal> {
@@ -302,6 +337,10 @@ impl UsageService for Usage {
             .connection()
             .execute("INSERT INTO usage_entries(bytes) VALUES (?1)", [bytes])
             .map_err(|_| storage())?;
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .notify_usage_committed();
         Ok(())
     }
 }

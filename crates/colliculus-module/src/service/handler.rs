@@ -56,6 +56,7 @@ struct State {
     token_checks: Arc<dyn crate::realtime::TokenChecks>,
     catalog: EngineCatalog,
     sets: OnceLock<Arc<super::EngineSets>>,
+    bus: OnceLock<Arc<crate::peers::bus::BusSession>>,
     changed: tokio::sync::Notify,
     evaluator: crate::eval::Evaluator,
 }
@@ -70,6 +71,27 @@ struct Caller {
 pub struct Handler(Arc<State>);
 
 impl Handler {
+    pub fn with_bus(self, bus: Arc<crate::peers::bus::BusSession>) -> Self {
+        let _ = self.0.bus.set(bus);
+        self
+    }
+
+    pub(crate) async fn bus_wake(
+        &self,
+        event: &crate::peers::bus::Event,
+    ) -> Result<(), &'static str> {
+        use crate::peers::bus::wakes::Wake;
+        let wake = Wake::decode(event)?;
+        if wake == Wake::Catalog {
+            if let Some(sets) = self.0.sets.get() {
+                sets.refresh_from_bus().await;
+            }
+        } else if let Some(calls) = &self.0.services.calls {
+            calls.bus_wake(&wake);
+        }
+        Ok(())
+    }
+
     pub fn new(services: Services) -> Self {
         Self::with_catalog(services, EngineCatalog::default())
     }
@@ -104,6 +126,7 @@ impl Handler {
             token_checks,
             catalog,
             sets: OnceLock::new(),
+            bus: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             evaluator: crate::eval::Evaluator::default(),
         }))
@@ -181,6 +204,18 @@ impl Handler {
     /// Supervised startup drives the same durable timers that the harness fires
     /// through its injected clock. A request wakes the loop to discover new work.
     pub(super) async fn drive(&self) -> Result<(), Refusal> {
+        if let Some(bus) = self.0.bus.get() {
+            tokio::select! {
+                result = self.drive_fallbacks() => result,
+                _ = bus.run_usage(self.0.services.usage.clone()) => Ok(()),
+                _ = bus.run_reader(self) => Ok(()),
+            }
+        } else {
+            self.drive_fallbacks().await
+        }
+    }
+
+    async fn drive_fallbacks(&self) -> Result<(), Refusal> {
         if let Some(sets) = self.0.sets.get() {
             tokio::select! {
                 result = sets.run() => result,
@@ -276,6 +311,9 @@ impl Handler {
         let usage = services.usage.shutdown().await;
         let routing = services.routing.shutdown().await;
         let context = services.context.shutdown().await;
+        if let Some(bus) = self.0.bus.get() {
+            bus.shutdown().await;
+        }
         jobs.and(usage).and(routing).and(context)
     }
 
@@ -759,6 +797,9 @@ impl ModuleHandler for Handler {
         // Name every engine missing from the declaration and why, so a
         // placement check can see a dropped engine without the store or logs.
         let declared = self.0.catalog.facts.engines.len();
+        if let Some(bus) = self.0.bus.get() {
+            detail.push_str(&format!("; bus {}", bus.health()));
+        }
         detail.push_str(&format!(
             "; realtime lane in-use {} limit {}",
             self.0.realtime_lane.in_use(),

@@ -4,6 +4,114 @@ use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall
 mod ending;
 mod handoffs;
 
+#[tokio::test]
+async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
+    use crate::peers::{
+        bus::{BusSession, Delivery, Event},
+        fake::bus::{RecordingBus, RecordingSettlement},
+    };
+    let fixture = FrontFixture::new();
+    let _updates = fixture.attach_runtime().await;
+    let packs = || {
+        fixture
+            .directory
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == "pack")
+            .count()
+    };
+    let before = packs();
+    let mut event = Event {
+        module: "prefrontal-core".into(),
+        event: "board_changed".into(),
+        version: 1,
+        body: br#"{"agent_id":"not-this-agent","seq":1}"#.to_vec(),
+        headers: Default::default(),
+    };
+    fixture.handler.bus_wake(&event).await.unwrap();
+    turns().await;
+    assert_eq!(packs(), before);
+    event.body =
+        serde_json::to_vec(&json!({"agent_id":fixture.request().agent_id,"seq":2})).unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fixture.directory.pack_gate.lock().unwrap() = Some(gate.clone());
+    let session = Arc::new(BusSession::default());
+    let fake = Arc::new(RecordingBus::default());
+    session.install(fake.clone());
+    let receipt = Arc::new(RecordingSettlement::default());
+    fake.push(Delivery {
+        event: Ok(event.clone()),
+        settlement: Box::new(receipt.clone()),
+    });
+    let task = tokio::spawn({
+        let session = session.clone();
+        let handler = fixture.handler.clone();
+        async move { session.run_reader(&handler).await }
+    });
+    until(|| packs() == before + 1).await;
+    assert_eq!(receipt.acks.load(Ordering::Acquire), 1);
+    for _ in 0..10 {
+        fixture.handler.bus_wake(&event).await.unwrap();
+    }
+    turns().await;
+    assert_eq!(packs(), before + 1);
+    gate.add_permits(2);
+    until(|| packs() == before + 2).await;
+    turns().await;
+    assert_eq!(packs(), before + 2);
+    *fixture.directory.pack_gate.lock().unwrap() = None;
+    let head = fixture
+        .directory
+        .locate_head(&fixture.request().agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference =
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: &head.runner_module,
+            harness: &head.harness,
+            session: &head.session,
+        });
+    for (module, name) in [("thalamus-harness", "turn_ended"), ("broca", "run.ended")] {
+        event.module = module.into();
+        event.event = name.into();
+        event.body = br#"{"session_ref":"wrong-body"}"#.to_vec();
+        event
+            .headers
+            .insert("session_ref".into(), "wrong-head".into());
+        let count = packs();
+        fixture.handler.bus_wake(&event).await.unwrap();
+        turns().await;
+        assert_eq!(packs(), count);
+        event
+            .headers
+            .insert("session_ref".into(), reference.clone());
+        fixture.handler.bus_wake(&event).await.unwrap();
+        until(|| packs() == count + 1).await;
+        turns().await;
+    }
+    event.module = "magic-context".into();
+    event.event = "memory_changed".into();
+    event.body.clear();
+    event.headers = [
+        ("level".into(), "project".into()),
+        ("owner_id".into(), "invented-owner".into()),
+        ("revision".into(), "9".into()),
+    ]
+    .into();
+    let count = packs();
+    fixture.handler.bus_wake(&event).await.unwrap();
+    until(|| packs() == count + 1).await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        fixture.handler.shutdown().await.unwrap_err().message,
+        "context.shutdown is not implemented"
+    );
+}
+
 #[derive(Default)]
 pub(super) struct Sender {
     events: Mutex<Vec<(String, ClientEvent)>>,

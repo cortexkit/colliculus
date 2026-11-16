@@ -1,0 +1,11 @@
+{
+  "subject": "ck.box_sample.event.magic-context.memory_changed.v1",
+  "body": "",
+  "headers": {
+    "level": "project",
+    "owner_id": "pj-f802862249f7f7de",
+    "revision": "566894",
+    "Nats-Msg-Id": "project:pj-f802862249f7f7de:566894",
+    "Ck-Content-Digest": "898fb0384ebbaa60ac77572d902a1583eec8079502ea4ecad6399d46b4290c22"
+  }
+}

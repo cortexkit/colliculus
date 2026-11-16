@@ -118,7 +118,14 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         }),
         store: fixtures.store.clone(),
         clock: clock.clone(),
-        routing: Arc::new(fixtures.routing.read().unwrap().client()),
+        routing: Arc::new(
+            fixtures
+                .routing
+                .read()
+                .unwrap()
+                .client()
+                .with_bus(fixtures.bus.clone()),
+        ),
         vault: Arc::new(ScopedVault::new(fixtures.vault.clone())),
         inventory: fixtures.inventory.read().unwrap().clone(),
         context,

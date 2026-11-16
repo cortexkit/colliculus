@@ -263,6 +263,22 @@ impl EngineSets {
         }
     }
 
+    pub(super) async fn refresh_from_bus(&self) {
+        let tickets: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| self.catalog.trigger(row))
+            .collect();
+        for ticket in tickets {
+            if let Err(error) = ticket.wait().await {
+                tracing::info!(
+                    ?error,
+                    "catalog bus refresh failed; hourly backstop retained"
+                );
+            }
+        }
+    }
+
     /// Dropping this future closes the inventory watch; catalog reads remain bounded.
     pub async fn run(&self) -> Result<(), Refusal> {
         let mut inventory = self.inventory.subscribe();

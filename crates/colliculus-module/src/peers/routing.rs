@@ -6,7 +6,7 @@ use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     describe::{check_describe, RoleDescribe},
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
-    observe::{AccountObserveAnswer, AccountObserveRequest},
+    observe::AccountObserveRequest,
     wire::read_reply,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -14,7 +14,16 @@ use serde_json::{json, Value};
 use subc_client_rs::consumer::{CallError, CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
+use super::bus::BusSession;
 use super::RoutingService;
+use colliculus_core::routing::ObserveDelivery;
+use std::{sync::Mutex, time::Duration};
+use tokio::time::Instant;
+
+pub const ROUTE_FACT_STREAM: &str = "route_fact_stream";
+// The local bus answers in milliseconds. Leave the caller's attempt time
+// for the unchanged direct fallback when a publish hangs or fails.
+const OBSERVATION_PUBLISH_CAP: Duration = Duration::from_millis(250);
 
 /// A transport failure is distinct from a peer's unchanged ERROR-frame body.
 #[derive(Debug, Clone)]
@@ -115,11 +124,36 @@ pub trait RoutingPeer: RoutingService {
 #[derive(Clone)]
 pub struct RoutingClient {
     transport: Arc<dyn PeerTransport>,
+    bus: Option<Arc<BusSession>>,
+    publish_budget: Duration,
+    describe: Arc<tokio::sync::Mutex<()>>,
+    cached: Arc<Mutex<(Option<Instant>, Option<RoleDescribe>)>>,
 }
 
 impl RoutingClient {
     pub fn new(transport: Arc<dyn PeerTransport>) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            bus: None,
+            publish_budget: OBSERVATION_PUBLISH_CAP,
+            describe: Default::default(),
+            cached: Default::default(),
+        }
+    }
+
+    pub fn with_bus(mut self, bus: Arc<BusSession>) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+
+    pub fn with_observation_timeout(mut self, renewal_retry_ms: u64) -> Self {
+        self.publish_budget =
+            OBSERVATION_PUBLISH_CAP.min(Duration::from_millis((renewal_retry_ms / 4).max(1)));
+        self
+    }
+
+    pub async fn refresh_capabilities(&self) {
+        let _ = self.role_describe().await;
     }
 
     async fn request<T: Serialize + Send + Sync, A: DeserializeOwned>(
@@ -185,17 +219,69 @@ impl RoutingService for RoutingClient {
     async fn account_observe(
         &self,
         request: AccountObserveRequest,
-    ) -> Result<AccountObserveAnswer, Refusal> {
-        self.request("route.account_observe", &request).await
+    ) -> Result<ObserveDelivery, Refusal> {
+        let publish_only = self
+            .cached
+            .lock()
+            .unwrap()
+            .1
+            .as_ref()
+            .is_some_and(|d| d.capabilities.iter().any(|c| c == ROUTE_FACT_STREAM));
+        let body = serde_json::to_vec(&json!({"op":"route.account_observe", "params": &request}))
+            .map_err(|_| routing_error(PeerError::InvalidReply))?;
+        if let Some(bus) = &self.bus {
+            if publish_only {
+                if let Ok(duplicate) = bus
+                    .publish_with_budget("route_fact", &request.event_id, body, self.publish_budget)
+                    .await
+                {
+                    return Ok(ObserveDelivery::Published { duplicate });
+                }
+            } else {
+                // The legacy direct call remains the retry authority. Its result
+                // must not wait for a best-effort second transport.
+                let id = request.event_id.clone();
+                bus.publish_background("route_fact", id, body);
+            }
+        }
+        self.request("route.account_observe", &request)
+            .await
+            .map(ObserveDelivery::Applied)
     }
 }
 
 #[async_trait]
 impl RoutingPeer for RoutingClient {
     async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
-        let describe = self.request("role.describe", &json!({})).await?;
-        check_describe(&describe).map_err(|_| routing_error(PeerError::InvalidReply))?;
-        Ok(describe)
+        let _guard = self.describe.lock().await;
+        {
+            let cache = self.cached.lock().unwrap();
+            if cache
+                .0
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return cache
+                    .1
+                    .clone()
+                    .ok_or_else(|| routing_error(PeerError::Unavailable));
+            }
+        }
+        self.cached.lock().unwrap().0 = Some(Instant::now());
+        let result = self
+            .request::<_, RoleDescribe>("role.describe", &json!({}))
+            .await
+            .and_then(|d| {
+                check_describe(&d).map_err(|_| routing_error(PeerError::InvalidReply))?;
+                Ok(d)
+            });
+        let mut cache = self.cached.lock().unwrap();
+        match result {
+            Ok(d) => {
+                cache.1 = Some(d.clone());
+                Ok(d)
+            }
+            Err(error) => cache.1.clone().ok_or(error),
+        }
     }
 }
 

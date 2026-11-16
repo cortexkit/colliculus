@@ -102,12 +102,18 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
             .await
             .map_err(|_| internal_error("consumer connection unavailable"))?,
     );
-    let routing = Arc::new(RoutingClient::new(Arc::new(
-        super::routing_transport::RoutingTransport::with_consumer(
-            consumer.clone(),
-            options.clone(),
-        ),
-    )));
+    let bus = Arc::new(crate::peers::bus::BusSession::default());
+    let routing = Arc::new(
+        RoutingClient::new(Arc::new(
+            super::routing_transport::RoutingTransport::with_consumer(
+                consumer.clone(),
+                options.clone(),
+            ),
+        ))
+        .with_bus(bus.clone())
+        .with_observation_timeout(config.renewal_retry_ms),
+    );
+    let routing_refresh = routing.clone();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let path = store_path()?;
     secure_store_path(&path).map_err(|_| internal_error("data directory unavailable"))?;
@@ -198,8 +204,21 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         lane,
         token_checks,
     )
-    .with_engine_sets(sets);
-    let result = serve(handler).await;
+    .with_engine_sets(sets)
+    .with_bus(bus.clone());
+    let refresh = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            routing_refresh.refresh_capabilities().await;
+        }
+    };
+    let result = tokio::select! {
+        result = serve(handler) => result,
+        _ = super::bus::connect(bus, consumer.clone()) => Ok(()),
+        _ = refresh => Ok(()),
+    };
     consumer.close().await;
     result
 }

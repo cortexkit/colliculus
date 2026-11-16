@@ -2,6 +2,7 @@ use super::*;
 use crate::vault::ScopedCredential;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::routing::ObserveDelivery as AccountObserveAnswer;
 use colliculus_core::{
     catalog::{apply, CatalogAnswer, CatalogEntry},
     clock::SystemClock,
@@ -15,7 +16,7 @@ use cortexkit_role_media::{
     streams::Segment,
     usage::{Measure, Measurement, MeasurementRole as Role, Source, Unit},
 };
-use cortexkit_role_routing::observe::{AccountObserveAnswer, AccountObserveRequest, ObserveKind};
+use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 

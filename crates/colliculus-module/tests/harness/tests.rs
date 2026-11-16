@@ -79,6 +79,11 @@ async fn real_assembly_runs_a_fake_job_through_attempt_accounting_and_routing() 
             ("route.account_observe", Some("run_finished")),
         ]
     );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(subject.fixtures.bus_fake.attempts.lock().unwrap().len(), 2);
+    assert!(subject.fixtures.bus.health().contains("fake_bus_down"));
     subject.shutdown().await.unwrap();
 }
 

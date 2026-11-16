@@ -19,6 +19,140 @@ use tokio::sync::watch;
 const SEED: &str = include_str!("../../../../colliculus-engines/src/rows/seed-fixture.json");
 const BATCH1: &str = include_str!("../../../../colliculus-engines/src/rows/fusiform-batch1.json");
 
+#[tokio::test]
+async fn bus_catalog_delivery_acks_after_refresh_and_terminates_unknown_and_malformed_records() {
+    use crate::peers::{
+        bus::{BusSession, Delivery, Event},
+        fake::bus::{RecordingBus, RecordingSettlement},
+    };
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let before = f.source.calls().len();
+    let release = f.source.push_blocked(Err(CatalogError::Unavailable));
+    let bus = Arc::new(BusSession::default());
+    let fake = Arc::new(RecordingBus::default());
+    bus.install(fake.clone());
+    let catalog = Arc::new(RecordingSettlement::default());
+    let unknown = Arc::new(RecordingSettlement::default());
+    let malformed = Arc::new(RecordingSettlement::default());
+    let event = Event {
+        module: "fusiform".into(),
+        event: "catalog_changed".into(),
+        version: 1,
+        body: br#"{"catalog_version":9}"#.to_vec(),
+        headers: Default::default(),
+    };
+    fake.push(Delivery {
+        event: Ok(event.clone()),
+        settlement: Box::new(catalog.clone()),
+    });
+    let mut wrong = event;
+    wrong.event = "unknown".into();
+    fake.push(Delivery {
+        event: Ok(wrong),
+        settlement: Box::new(unknown.clone()),
+    });
+    fake.push(Delivery {
+        event: Err("bad_subject"),
+        settlement: Box::new(malformed.clone()),
+    });
+    let task = tokio::spawn({
+        let bus = bus.clone();
+        let handler = handler.clone();
+        async move { bus.run_reader(&handler).await }
+    });
+    f.source.wait_for_calls(before + 1).await;
+    assert_eq!(catalog.acks.load(Ordering::Acquire), 0);
+    release.add_permits(1);
+    for _ in 0..10_000 {
+        if malformed.terms.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(catalog.acks.load(Ordering::Acquire), 1);
+    assert_eq!(unknown.terms.load(Ordering::Acquire), 1);
+    assert_eq!(malformed.terms.load(Ordering::Acquire), 1);
+    assert_eq!(catalog.terms.load(Ordering::Acquire), 0);
+    let models: std::collections::BTreeSet<_> = f
+        .rows
+        .iter()
+        .map(|r| (&r.engine.provider, &r.engine.model))
+        .collect();
+    assert_eq!(f.source.calls().len(), before + models.len());
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        handler.shutdown().await.unwrap_err().message,
+        "context.shutdown is not implemented"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_bus_durable_retries_without_blocking_snapshot_recovery_or_health() {
+    use crate::peers::{
+        bus::{BusSession, Delivery, Event},
+        fake::bus::{RecordingBus, RecordingSettlement},
+    };
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new();
+    let declared = f.sets.initialize().await.unwrap();
+    let bus = Arc::new(BusSession::default());
+    let fake = Arc::new(RecordingBus::default());
+    fake.attach_failed.store(true, Ordering::Release);
+    bus.install(fake.clone());
+    let handler = f.handler(declared).with_bus(bus.clone());
+    let task = tokio::spawn({
+        let bus = bus.clone();
+        let handler = handler.clone();
+        async move { bus.run_reader(&handler).await }
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    handler.recover().await.unwrap();
+    let health = handler.health().await;
+    assert_eq!(health.status, subc_client_rs::HealthStatus::Ok);
+    assert!(health.detail.unwrap().contains("fake_not_found"));
+    assert_eq!(fake.attachments.load(Ordering::Acquire), 1);
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert_eq!(fake.attachments.load(Ordering::Acquire), 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fake.attachments.load(Ordering::Acquire), 2);
+    fake.attach_failed.store(false, Ordering::Release);
+    let receipt = Arc::new(RecordingSettlement::default());
+    fake.push(Delivery {
+        event: Ok(Event {
+            module: "prefrontal-core".into(),
+            event: "board_changed".into(),
+            version: 1,
+            body: br#"{"agent_id":"no-live-call","seq":1}"#.to_vec(),
+            headers: Default::default(),
+        }),
+        settlement: Box::new(receipt.clone()),
+    });
+    tokio::time::advance(Duration::from_millis(500)).await;
+    for _ in 0..100 {
+        if receipt.acks.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(receipt.acks.load(Ordering::Acquire), 1);
+    assert!(bus.health().contains("\"reader_attached\":true"));
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        handler.shutdown().await.unwrap_err().message,
+        "context.shutdown is not implemented"
+    );
+}
+
 #[derive(Deserialize)]
 struct CatalogFixture {
     engines: Vec<CatalogEngine>,

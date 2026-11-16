@@ -1,0 +1,100 @@
+use crate::peers::bus::{Bus, BusSession, Delivery, Event, Reader, Settlement};
+use async_trait::async_trait;
+use cortexkit_bus_client::{BusClient, BusClientOptions, EventItem};
+use std::{sync::Arc, time::Duration};
+
+struct LocalBus(BusClient);
+
+#[async_trait]
+impl Bus for LocalBus {
+    fn connected(&self) -> bool {
+        self.0.connection().client().connection_state() == async_nats::connection::State::Connected
+    }
+    async fn publish(&self, event: &str, id: &str, body: Vec<u8>) -> Result<bool, &'static str> {
+        self.0
+            .publish_event(event, 1, None, id, body)
+            .await
+            .map(|receipt| receipt.duplicate())
+            .map_err(|_| "publish_failed")
+    }
+    async fn attach(&self) -> Result<Box<dyn Reader>, &'static str> {
+        self.0
+            .event_reader("m_colliculus_events")
+            .await
+            .map(|reader| Box::new(LocalReader(reader)) as Box<dyn Reader>)
+            .map_err(|_| "reader_attach_failed")
+    }
+}
+
+struct LocalReader(cortexkit_bus_client::EventReader);
+struct LocalSettlement(EventItem);
+
+#[async_trait]
+impl Reader for LocalReader {
+    async fn next(&mut self) -> Result<Delivery, &'static str> {
+        let item = self.0.next().await.map_err(|_| "reader_transport")?;
+        let event = match &item {
+            EventItem::Delivery(d) if d.subject.reader.is_none() => Ok(Event {
+                module: d.subject.module.clone(),
+                event: d.subject.event.clone(),
+                version: d.subject.version,
+                body: d.body.to_vec(),
+                headers: d
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            }),
+            EventItem::Malformed(d) => Err(match d.reason {
+                cortexkit_bus_client::MalformedReason::MissingMsgId => "missing_msg_id",
+                cortexkit_bus_client::MalformedReason::BadSubject => "bad_subject",
+                cortexkit_bus_client::MalformedReason::BadMetadata => "bad_metadata",
+                _ => "malformed_record",
+            }),
+            _ => Err("unknown_subject"),
+        };
+        Ok(Delivery {
+            event,
+            settlement: Box::new(LocalSettlement(item)),
+        })
+    }
+}
+
+#[async_trait]
+impl Settlement for LocalSettlement {
+    async fn ack(&self) -> Result<(), &'static str> {
+        match &self.0 {
+            EventItem::Delivery(d) => d.ack().await.map_err(|_| "ack_failed"),
+            _ => Err("invalid_ack"),
+        }
+    }
+    async fn term(&self) -> Result<(), &'static str> {
+        match &self.0 {
+            EventItem::Delivery(d) => d.term().await,
+            EventItem::Malformed(d) => d.term().await,
+            _ => return Err("unknown_record"),
+        }
+        .map_err(|_| "term_failed")
+    }
+}
+
+pub(super) async fn connect(session: Arc<BusSession>, consumer: Arc<subc_client_rs::SubcConsumer>) {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let options = BusClientOptions::new("colliculus").expect("valid module name");
+        match BusClient::connect(consumer.clone(), options).await {
+            Ok(client) => {
+                let mut changes = client.connection_changes();
+                session.install(Arc::new(LocalBus(client)));
+                // A closed connection-change stream means credential maintenance
+                // has stopped. Reconnect with a fresh client instead of using it.
+                while changes.changed().await.is_ok() {}
+                session.disconnect("maintenance_stopped");
+                delay = Duration::from_millis(250);
+            }
+            Err(_) => session.disconnect("connect_failed"),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(120));
+    }
+}

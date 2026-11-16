@@ -28,6 +28,8 @@ impl Calls {
             retiring: Mutex::new(Vec::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
             refresh_on_ask: std::sync::atomic::AtomicBool::new(false),
+            context_dirty: std::sync::atomic::AtomicBool::new(false),
+            context_wake: Notify::new(),
         });
         self.live.lock().unwrap().insert(
             (
@@ -120,6 +122,7 @@ impl Calls {
             tokio::select! {
                 biased;
                 _ = ended.changed() => {},
+                _ = live.context_wake.notified() => {},
                 result = runtime::wait(&mut runtime.write) => {
                     match result {
                         Ok((id, write)) => {

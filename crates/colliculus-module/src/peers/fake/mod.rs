@@ -9,3 +9,4 @@ pub use inputs::{InputCall, RecordingContextInputs};
 pub use routing::{FailureObservationBehavior, RoutingPeerFake};
 pub use runner::{RunnerCall, RunnerFake, RunnerReply};
 pub use vault::{RecordingVault, VaultCall, VaultListReply, VaultReply, VaultWatchReply};
+pub mod bus;

@@ -17,6 +17,15 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait UsageService: Send + Sync {
+    fn bus_wake(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
+    async fn bus_next(&self) -> Result<Option<UsageEntry>, Refusal> {
+        Ok(None)
+    }
+    async fn bus_advance(&self, _seq: u64) -> Result<(), Refusal> {
+        Err(not_implemented("usage.bus_advance"))
+    }
     async fn read(
         &self,
         _principal: &str,

@@ -9,7 +9,7 @@ use colliculus_module::peers::{RoutingClient, RoutingPeer};
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     describe::RoleDescribe,
-    observe::{AccountObserveAnswer, AccountObserveRequest},
+    observe::AccountObserveRequest,
 };
 
 struct EmptyServices {
@@ -81,7 +81,7 @@ impl RoutingService for EmptyRouting {
     async fn account_observe(
         &self,
         request: AccountObserveRequest,
-    ) -> Result<AccountObserveAnswer, Refusal> {
+    ) -> Result<colliculus_core::routing::ObserveDelivery, Refusal> {
         self.0.account_observe(request).await
     }
     async fn startup(&self) -> Result<(), Refusal> {

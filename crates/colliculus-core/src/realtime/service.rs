@@ -33,6 +33,7 @@ impl RealtimeStore {
         let tx = store.transaction().map_err(|_| storage())?;
         let result = action(&tx)?;
         tx.commit().map_err(|_| storage())?;
+        store.notify_usage_committed();
         Ok(result)
     }
 

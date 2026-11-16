@@ -379,6 +379,22 @@ async fn read_frame(stream: &mut TcpStream) -> Frame {
                     "subc_ops":[], "capabilities":[], "connected_clients":1}),
             )
             .await;
+        } else if frame.header.ty == FrameType::Request
+            && frame.header.channel == 0
+            && serde_json::from_slice::<Value>(&frame.body).is_ok_and(|body| {
+                body["op"] == "route.open" && body["target"]["module_id"] == "ckbus"
+            })
+        {
+            // This daemon has no bus. Refuse the optional connection while
+            // continuing to serve the module's original peer and request paths.
+            write_frame(
+                stream,
+                FrameType::Error,
+                0,
+                frame.header.corr,
+                json!({"code":"unknown_module", "message":"invented bus unavailable"}),
+            )
+            .await;
         } else {
             return frame;
         }

@@ -6,6 +6,7 @@ use crate::{
     vault::{ScopedCredential, VaultService},
 };
 use async_trait::async_trait;
+use colliculus_core::routing::ObserveDelivery as AccountObserveAnswer;
 use colliculus_core::{
     catalog::{apply, CatalogAnswer, CatalogEntry},
     clock::Clock,
@@ -16,7 +17,6 @@ use colliculus_engines::engine::{
     realtime::{CallReport, ClientSecret, Minted},
     AuthDescriptor, AuthScheme, EngineFailure, KeyDescriptor,
 };
-use cortexkit_role_routing::observe::AccountObserveAnswer;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;

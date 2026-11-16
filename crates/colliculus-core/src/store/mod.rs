@@ -14,6 +14,7 @@ pub struct Migration {
 
 pub struct Store {
     connection: Connection,
+    usage_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Store {
@@ -35,11 +36,22 @@ impl Store {
                 PRIMARY KEY (module, version)
             );",
         )?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            usage_changed: Default::default(),
+        })
     }
 
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    pub fn usage_changed(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.usage_changed.clone()
+    }
+
+    pub fn notify_usage_committed(&self) {
+        self.usage_changed.notify_one();
     }
 
     pub fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {

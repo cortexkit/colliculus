@@ -91,6 +91,8 @@ struct Live {
     retiring: Mutex<Vec<front::Fork>>,
     closing: std::sync::atomic::AtomicBool,
     refresh_on_ask: std::sync::atomic::AtomicBool,
+    context_dirty: std::sync::atomic::AtomicBool,
+    context_wake: Notify,
 }
 
 pub struct CallWatch {
@@ -99,6 +101,25 @@ pub struct CallWatch {
 }
 
 impl Calls {
+    pub(crate) fn bus_wake(&self, wake: &crate::peers::bus::wakes::Wake) {
+        for live in self.live.lock().unwrap().values() {
+            if live.closing.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if live
+                .target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|fork| wake.matches(&fork.agent, &fork.target))
+            {
+                live.context_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                live.context_wake.notify_one();
+            }
+        }
+    }
+
     pub(crate) fn with_adapters(
         mut self,
         adapters: Option<

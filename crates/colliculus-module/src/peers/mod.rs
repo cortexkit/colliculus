@@ -21,3 +21,4 @@ pub fn migrations() -> &'static [Migration] {
 pub async fn startup() -> Result<(), Refusal> {
     Err(not_implemented("peers.startup"))
 }
+pub mod bus;

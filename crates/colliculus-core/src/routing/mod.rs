@@ -6,7 +6,7 @@ use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
-    observe::{AccountObserveAnswer, AccountObserveRequest},
+    observe::AccountObserveRequest,
 };
 
 pub fn migrations() -> &'static [Migration] {
@@ -39,7 +39,7 @@ pub trait RoutingService: Send + Sync {
     async fn account_observe(
         &self,
         _request: AccountObserveRequest,
-    ) -> Result<AccountObserveAnswer, Refusal> {
+    ) -> Result<ObserveDelivery, Refusal> {
         Err(not_implemented("route.account_observe"))
     }
     async fn startup(&self) -> Result<(), Refusal> {
@@ -71,3 +71,11 @@ pub trait RoutingService: Send + Sync {
 #[derive(Default)]
 pub struct StubRouting;
 impl RoutingService for StubRouting {}
+/// A durable handoff is not a claim that routing has already applied the fact.
+/// The untagged applied variant preserves answers persisted by older versions.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ObserveDelivery {
+    Applied(cortexkit_role_routing::observe::AccountObserveAnswer),
+    Published { duplicate: bool },
+}
