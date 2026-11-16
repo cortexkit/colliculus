@@ -323,7 +323,7 @@ async fn watch_decoder_yields_changes_and_closes_on_invalid_or_terminal_input() 
 }
 
 #[test]
-fn watch_uses_the_same_reserved_identity_and_route_options_as_unary_reads() {
+fn watch_omits_explicit_identity_and_preserves_unary_route_options() {
     use std::{collections::BTreeMap, time::Duration};
     use subc_client_rs::ConsumerIdentity;
     let options = CallOptions {
@@ -337,7 +337,7 @@ fn watch_uses_the_same_reserved_identity_and_route_options_as_unary_reads() {
         ..CallOptions::default()
     };
     let watch = watch_options(&options);
-    assert!(watch.consumer_identity == options.consumer_identity);
+    assert!(watch.consumer_identity.is_none());
     assert_eq!(watch.route_open_timeout, options.timeout);
     assert_eq!(watch.route_retry_deadline, options.route_retry_deadline);
     assert_eq!(watch.priority, options.priority);

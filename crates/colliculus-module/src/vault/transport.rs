@@ -125,7 +125,6 @@ fn watch_options(options: &CallOptions) -> SubscribeOptions {
         route_retry: options.route_retry,
         route_retry_deadline: options.route_retry_deadline,
         route_open_timeout: options.timeout,
-        consumer_identity: options.consumer_identity.clone(),
         reverse_requests: options.reverse_requests.clone(),
         role_versions: options.role_versions.clone(),
         ..SubscribeOptions::default()

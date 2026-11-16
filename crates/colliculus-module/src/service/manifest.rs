@@ -60,6 +60,7 @@ pub(super) fn manifest_for(
         .collect();
     Ok(
         ModuleManifest::builder("colliculus", env!("CARGO_PKG_VERSION"))
+            .registration_channel(true)
             .provides(vec![ProviderRole::ManagementSurface {
                 operations,
                 config_schema: serde_json::json!({}),

@@ -350,6 +350,7 @@ fn manifest_declares_the_stamped_commit_or_why_it_has_none() {
 fn manifest_and_describe_share_facts_and_honest_operations() {
     use subc_protocol::manifest::{Concurrency, ManagementOperationKind, ProviderRole};
     let manifest = manifest().unwrap();
+    assert_eq!(manifest.registration_channel, Some(true));
     let declaration = &manifest.role_declarations["media-provider/v1"];
     let describe = serde_json::to_value(crate::describe::describe().unwrap()).unwrap();
     assert_eq!(declaration, describe.as_object().unwrap());
@@ -470,6 +471,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         json!({
             "module_id":"colliculus", "module_version":env!("CARGO_PKG_VERSION"),
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
+            "registration_channel":true,
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"}],
             "capabilities":{"provides":["media-provider/v1", "head-session-voice-front/v1"], "requires":[],"must_never_reach":[]},

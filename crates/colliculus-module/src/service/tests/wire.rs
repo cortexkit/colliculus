@@ -350,18 +350,39 @@ async fn catalog_reads_use_fusiform_tool_surface_and_enveloped_reply() {
 }
 
 async fn read_frame(stream: &mut TcpStream) -> Frame {
-    let mut header = [0; HEADER_LEN];
-    timeout(Duration::from_secs(5), stream.read_exact(&mut header))
-        .await
-        .unwrap()
-        .unwrap();
-    let header = decode_header(&header).unwrap();
-    let mut body = vec![0; header.len as usize];
-    timeout(Duration::from_secs(5), stream.read_exact(&mut body))
-        .await
-        .unwrap()
-        .unwrap();
-    Frame::from_wire(header, body)
+    loop {
+        let mut header = [0; HEADER_LEN];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        let header = decode_header(&header).unwrap();
+        let mut body = vec![0; header.len as usize];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        let frame = Frame::from_wire(header, body);
+        if frame.header.ty == FrameType::Request
+            && frame.header.channel == 0
+            && serde_json::from_slice::<Value>(&frame.body)
+                .is_ok_and(|body| body["op"] == "server.describe")
+        {
+            // The SDK probes close-reason support before opening its first route.
+            // This fake daemon advertises no optional capabilities.
+            write_frame(
+                stream,
+                FrameType::Response,
+                0,
+                frame.header.corr,
+                json!({"op":"server.describe", "protocol_ver":subc_protocol::PROTOCOL_VERSION,
+                    "subc_ops":[], "capabilities":[], "connected_clients":1}),
+            )
+            .await;
+        } else {
+            return frame;
+        }
+    }
 }
 
 async fn write_frame(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, body: Value) {
@@ -592,6 +613,7 @@ async fn supervised_child() {
     };
     let peer_calls = if mode == "nonce" {
         let options = lifecycle::launch_call_options().unwrap();
+        assert!(options.consumer_identity.is_none());
         let path = PathBuf::from(std::env::var_os("COLLICULUS_TEST_CONNECTION").unwrap());
         use subc_client_rs::{ConsumerOptions, SubcConsumer};
         let consumer = SubcConsumer::connect(&path, ConsumerOptions::default())
@@ -644,6 +666,8 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     let hello = read_frame(&mut module).await;
     let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
     assert_eq!(hello_body["manifest"]["module_id"], "colliculus-fixture");
+    assert_eq!(hello_body["launch_nonce"], daemon.nonce);
+    assert_eq!(hello_body["manifest"]["registration_channel"], true);
     let mut expected = crate::describe::describe().unwrap();
     expected.engines.clear();
     let expected = serde_json::to_value(expected).unwrap();
@@ -662,6 +686,8 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     let open = read_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
     assert_eq!(body["target"]["module_id"], "striatum");
+    // This daemon fake does not bind consumers through a registration channel,
+    // so the SDK supplies the cached launch identity.
     assert_eq!(body["consumer_identity"]["module_id"], "colliculus-fixture");
     assert_eq!(body["consumer_identity"]["launch_nonce"], daemon.nonce);
     write_frame(
@@ -842,7 +868,7 @@ async fn supervisor_signals_keep_the_signal_exit_status() {
 }
 
 #[tokio::test]
-async fn launch_pipe_identity_is_shared_by_hello_routing_and_vault_calls() {
+async fn sdk_supplies_legacy_launch_identity_without_explicit_call_options() {
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("nonce").await;
     let (mut consumer, role) = daemon.accept().await;
@@ -853,8 +879,10 @@ async fn launch_pipe_identity_is_shared_by_hello_routing_and_vault_calls() {
         let body: Value = serde_json::from_slice(&open.body).unwrap();
         assert_eq!(body["op"], "route.open");
         assert_eq!(body["target"]["module_id"], *module_id);
+        // This daemon fake has no registration channel, so the SDK uses its
+        // cached launch nonce even though Colliculus leaves call options empty.
         assert_eq!(body["consumer_identity"]["module_id"], "colliculus-fixture");
-        assert!(body["consumer_identity"]["launch_nonce"] == daemon.nonce);
+        assert_eq!(body["consumer_identity"]["launch_nonce"], daemon.nonce);
         let channel = 30 + index as u16;
         write_frame(
             &mut consumer,

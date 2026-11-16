@@ -42,6 +42,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+proc-macro2 = "=1.0.107"
+syn = { version = "=2.0.119", features = ["full", "visit"] }
 cortexkit-role-llm-runner-conformance.workspace = true
 cortexkit-role-media-conformance.workspace = true
 tempfile.workspace = true

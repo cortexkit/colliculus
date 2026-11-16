@@ -59,9 +59,8 @@ impl ScopedVault {
         Self { source }
     }
 
-    /// Reuses the module's consumer. The caller must supply the options returned by
-    /// `service::lifecycle::launch_call_options()` so the vault can authorize reads
-    /// against the grants for the module's reserved:colliculus principal.
+    /// Reuses the module's consumer and route options. The SDK binds the consumer
+    /// to the launched module, including for scoped credential reads and watches.
     pub fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
         Self::new(transport::source(consumer, options))
     }

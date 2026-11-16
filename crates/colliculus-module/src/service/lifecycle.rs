@@ -22,7 +22,7 @@ use std::{
 };
 use subc_client_rs::{
     consumer::{CallOptions, ConsumerOptions, SubcConsumer},
-    ConsumerIdentity, ModuleStopHandle, ServeOptions,
+    ModuleStopHandle, ServeOptions,
 };
 
 fn connection_path() -> Result<PathBuf, Refusal> {
@@ -47,17 +47,12 @@ pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
     if module_id.is_empty() {
         return Err(internal_error("empty launch module id"));
     }
-    // HELLO and peer route opens share the SDK's cached, single-read pipe accessor.
-    let nonce = subc_client_rs::launch_nonce()
+    // Read and cache the launch nonce before connecting; the SDK uses it for
+    // the module handshake and binds peer consumers without per-call identities.
+    subc_client_rs::launch_nonce()
         .map_err(|_| internal_error("launch identity unavailable"))?
         .ok_or_else(|| internal_error("launch identity absent"))?;
-    Ok(CallOptions {
-        consumer_identity: Some(ConsumerIdentity {
-            module_id,
-            launch_nonce: nonce.value().into(),
-        }),
-        ..CallOptions::default()
-    })
+    Ok(CallOptions::default())
 }
 
 fn store_path() -> Result<PathBuf, Refusal> {
