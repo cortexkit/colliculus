@@ -62,7 +62,20 @@ impl Calls {
         request: &TokenRequest,
         model: &str,
     ) -> Result<(Fork, SessionConfig), Refusal> {
-        let mut fork = self.prepare_fork(&request.agent_id).await?;
+        let mut log = crate::logging::RequestLog::new(
+            "realtime.front_prepare",
+            principal,
+            &serde_json::json!({
+                "call_id":request.call_id, "agent_id":request.agent_id,
+                "decision_id":request.decision_id, "model":model,
+                "kind":"realtime", "purpose":request.purpose,
+            }),
+        );
+        self.describe_token_log(&mut log);
+        let mut fork = self
+            .prepare_fork(&request.agent_id)
+            .await
+            .inspect_err(|error| log.refusal(error))?;
         let pack = self.front_pack(principal, &request.agent_id, model);
         match tokio::time::timeout(self.timeout(), pack)
             .await
@@ -73,6 +86,7 @@ impl Calls {
                 Ok((fork, SessionConfig::VoiceFront(session)))
             }
             Err(error) => {
+                log.refusal(&error);
                 self.end_fork(Some(fork)).await;
                 Err(error)
             }
@@ -199,7 +213,15 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
             let _ = tx.send(fork);
             return;
         }
-        let prepared = owner.prepare_fork(&agent).await.ok();
+        let prepared = owner
+            .prepare_fork(&agent)
+            .await
+            .inspect_err(|error| {
+                let mut log = live.log.clone();
+                log.agent_id.clone_from(&agent);
+                log.refusal(error);
+            })
+            .ok();
         *generation += 1;
         live.prepare_epoch.store(*generation, SeqCst);
         if let Some(fork) = &prepared {

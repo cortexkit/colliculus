@@ -4,6 +4,23 @@ async fn main() -> std::process::ExitCode {
         println!("{}", colliculus_module::version::version());
         return std::process::ExitCode::SUCCESS;
     }
+    let crates = cortexkit_log::Crates::new()
+        .own(["colliculus_module", "colliculus_core", "colliculus_engines"])
+        .ceiling("async_nats", cortexkit_log::LevelFilter::WARN)
+        .ceiling("hyper", cortexkit_log::LevelFilter::WARN)
+        .ceiling("hyper_util", cortexkit_log::LevelFilter::WARN)
+        .ceiling("reqwest", cortexkit_log::LevelFilter::WARN)
+        .ceiling("tungstenite", cortexkit_log::LevelFilter::WARN)
+        .ceiling("rustls", cortexkit_log::LevelFilter::WARN)
+        .ceiling("h2", cortexkit_log::LevelFilter::WARN);
+    // Initialization also installs the panic hook; retain the handle through shutdown.
+    let _log = match cortexkit_log::init_from_env_with_crates(crates) {
+        Ok(log) => Some(log),
+        Err(error) => {
+            eprintln!("colliculus logging unavailable: {error}");
+            None
+        }
+    };
     let config = match colliculus_module::config::Config::load() {
         Ok(config) => config,
         Err(error) => {

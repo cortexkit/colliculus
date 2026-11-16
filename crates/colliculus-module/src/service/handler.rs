@@ -178,10 +178,52 @@ impl Handler {
     /// Test principals enter the same request decoder and dispatcher as an SDK unary call.
     #[cfg(feature = "test-fakes")]
     pub async fn request_as(&self, principal: &str, body: &[u8]) -> HandlerOutcome {
+        let log = serde_json::from_slice::<Request>(body)
+            .map(|request| self.request_log(principal, &request))
+            .unwrap_or_else(|_| {
+                crate::logging::RequestLog::new("unknown", principal, &Value::Null)
+            });
         if !self.0.ready.load(Ordering::Acquire) {
-            return outcome(Err(internal_error("startup recovery has not completed")));
+            return outcome(
+                &log,
+                Err(internal_error("startup recovery has not completed")),
+            );
         }
-        outcome(self.unary(principal, None, body).await)
+        outcome(&log, self.unary(principal, None, body).await)
+    }
+
+    fn request_log(&self, principal: &str, request: &Request) -> crate::logging::RequestLog {
+        let mut log = crate::logging::RequestLog::new(&request.method, principal, &request.params);
+        if let Ok(catalog) = self.catalog() {
+            let engines: Vec<_> = catalog
+                .facts
+                .engines
+                .iter()
+                .filter(|engine| engine.model == log.model)
+                .collect();
+            if let Some(engine) = engines
+                .iter()
+                .find(|engine| engine.kind.as_str() == log.requested_kind)
+                .or_else(|| engines.first())
+            {
+                log.engine_kind = engine.kind.as_str().to_owned();
+                log.provider.clone_from(&engine.provider);
+            }
+        }
+        if request.method == "realtime.token" {
+            if let Some(calls) = &self.0.services.calls {
+                calls.describe_token_log(&mut log);
+            }
+        }
+        if matches!(
+            request.method.as_str(),
+            "realtime.call_started" | "realtime.call_ended"
+        ) {
+            if let Some(calls) = &self.0.services.calls {
+                calls.describe_call_log(&mut log, &request.params);
+            }
+        }
+        log
     }
 
     async fn unary(
@@ -680,26 +722,30 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Refusal> {
 fn encode(value: impl Serialize) -> Result<Value, Refusal> {
     serde_json::to_value(value).map_err(|_| internal_error("answer encoding"))
 }
-fn outcome(result: Result<Value, Refusal>) -> HandlerOutcome {
+fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> HandlerOutcome {
     match result {
         // Every success travels as {"result": <answer>}, the fleet's management
         // reply envelope that Astrocyte, routing and the phone decode; refusals
         // stay ERROR frames.
         Ok(value) => match cortexkit_role_media::wire::reply_body(&value) {
             Ok(bytes) => HandlerOutcome::Response(bytes),
-            Err(_) => outcome(Err(internal_error("answer encoding"))),
+            Err(_) => outcome(log, Err(internal_error("answer encoding"))),
         },
-        Err(refusal) => HandlerOutcome::ErrorWithDetail {
-            code: refusal.code,
-            message: refusal.message,
-            detail: serde_json::to_value(refusal.detail).unwrap_or(Value::Null),
-        },
+        Err(refusal) => {
+            log.refusal(&refusal);
+            HandlerOutcome::ErrorWithDetail {
+                code: refusal.code,
+                message: refusal.message,
+                detail: serde_json::to_value(refusal.detail).unwrap_or(Value::Null),
+            }
+        }
     }
 }
 
 #[async_trait]
 impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let mut log = crate::logging::RequestLog::new("unknown", "unknown", &Value::Null);
         let result = async {
             let caller = self
                 .0
@@ -709,9 +755,11 @@ impl ModuleHandler for Handler {
                 .get(&ctx.route_handle())
                 .cloned()
                 .ok_or_else(|| invalid("principal"))?;
+            log.principal.clone_from(&caller.principal);
             match ctx.request_payload().map_err(|_| invalid("payload"))? {
                 Some((head, payload)) => {
                     let request: Request = decode(head)?;
+                    log = self.request_log(&caller.principal, &request);
                     self.dispatch_scoped(
                         &caller.principal,
                         caller.scope.as_ref(),
@@ -723,6 +771,7 @@ impl ModuleHandler for Handler {
                 }
                 None => {
                     let request: Request = serde_json::from_slice(&body).map_err(|_| invalid("request"))?;
+                    log = self.request_log(&caller.principal, &request);
                     if request.method == "media.stream_transcribe" {
                         crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
@@ -758,7 +807,7 @@ impl ModuleHandler for Handler {
             }
         }
         .await;
-        outcome(result)
+        outcome(&log, result)
     }
 
     async fn on_bind(&self, req: &RouteBindRequest) -> BindDecision {
@@ -822,6 +871,88 @@ impl ModuleHandler for Handler {
             },
             detail: Some(detail),
             ..HealthReport::ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn refusal_log_contains_codes_and_ids_not_secret_fields() {
+        let capture = crate::logging::tests::Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let params = json!({"job_id":"invented-job", "call_id":"invented-call", "agent_id":"invented-agent",
+            "decision_id":"invented-decision", "provider":"fixture", "model":"invented-model",
+            "key":"private key marker", "client_secret":"private client marker",
+            "token_ref":"private token marker", "connect_url":"https://example.invalid/?key=private-query-marker",
+            "audio":"private audio marker", "text":"private transcript marker",
+            "prompt":"private prompt marker", "context_pack":{"persona":"private context marker"}});
+        let log = crate::logging::RequestLog::new(
+            "realtime.call_started",
+            "reserved:invented-reader",
+            &params,
+        );
+        let mut refusal = invalid("token_ref");
+        refusal.message = "private vendor message marker".into();
+        refusal
+            .detail
+            .members
+            .insert("untrusted".into(), params.clone());
+        refusal
+            .detail
+            .members
+            .insert("routing_code".into(), json!("account_hold"));
+        refusal
+            .detail
+            .members
+            .insert("vault_kind".into(), json!("credential_auth_required"));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(matches!(
+                outcome(&log, Ok(json!({}))),
+                HandlerOutcome::Response(_)
+            ));
+            assert!(capture.0.lock().unwrap().is_empty(), "success must not log");
+            let _ = outcome(&log, Err(refusal));
+        });
+        let events = capture.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "one refusal log per reply");
+        let fields = &events[0];
+        for (field, expected) in [
+            ("operation", "realtime.call_started"),
+            ("principal", "reserved:invented-reader"),
+            ("code", "invalid_params"),
+            ("job_id", "invented-job"),
+            ("call_id", "invented-call"),
+            ("agent_id", "invented-agent"),
+            ("decision_id", "invented-decision"),
+            ("provider", "fixture"),
+            ("model", "invented-model"),
+            ("level", "INFO"),
+            ("routing_code", "account_hold"),
+            ("vault_kind", "credential_auth_required"),
+        ] {
+            assert_eq!(
+                fields.get(field).map(String::as_str),
+                Some(expected),
+                "{field}"
+            );
+        }
+        assert!(!format!("{events:?}").contains("private"));
+        for forbidden in [
+            "key",
+            "client_secret",
+            "token_ref",
+            "connect_url",
+            "audio",
+            "text",
+            "prompt",
+            "context_pack",
+            "untrusted",
+        ] {
+            assert!(!fields.contains_key(forbidden), "must not log {forbidden}");
         }
     }
 }

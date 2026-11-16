@@ -6,6 +6,7 @@ pub mod config;
 pub mod context;
 pub mod describe;
 pub mod eval;
+mod logging;
 pub mod peers;
 pub mod realtime;
 pub mod service;

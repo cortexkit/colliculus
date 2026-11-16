@@ -79,6 +79,7 @@ struct TokenState {
 }
 struct Live {
     record_id: String,
+    log: crate::logging::RequestLog,
     cleanup_ready: std::sync::atomic::AtomicBool,
     end: watch::Sender<bool>,
     answer: watch::Sender<Option<Result<CallEndedAnswer, Refusal>>>,
@@ -169,6 +170,54 @@ impl Calls {
         }
         // Unknown models go through the existing engine lookup, not purpose inference.
         Ok(())
+    }
+
+    pub(crate) fn describe_token_log(&self, log: &mut crate::logging::RequestLog) {
+        let rows: Vec<_> = self
+            .inputs
+            .rows
+            .iter()
+            .filter(|row| row.engine.model == log.model)
+            .collect();
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.engine.kind == Kind::Realtime)
+            .or_else(|| rows.first())
+        {
+            log.engine_kind = row.engine.kind.as_str().to_owned();
+            log.provider.clone_from(&row.engine.provider);
+            if row.engine.kind == Kind::Realtime
+                && !row.purposes.iter().any(|purpose| {
+                    serde_json::to_value(purpose).is_ok_and(|purpose| purpose == log.purpose)
+                })
+            {
+                log.reason = "purpose_mismatch".into();
+            }
+        }
+    }
+
+    pub(crate) fn describe_call_log(
+        &self,
+        log: &mut crate::logging::RequestLog,
+        params: &serde_json::Value,
+    ) {
+        let reference = params
+            .get("token_ref")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Reference::decode(value, &self.key).ok())
+            .filter(|reference| reference.principal == log.principal);
+        if let Some(reference) = reference {
+            log.agent_id = reference.request.agent_id;
+            log.decision_id = reference.request.decision_id;
+            log.model = reference.request.model;
+            log.provider = reference.provider;
+        } else if let Ok(Some(record)) = self.store.call(&log.principal, &log.call_id) {
+            log.decision_id = record.usage.decision_id.unwrap_or_default();
+            log.model = record.usage.model;
+            log.provider = record.usage.provider;
+        }
+        log.requested_kind = "realtime".into();
+        log.engine_kind = "realtime".into();
     }
 
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {

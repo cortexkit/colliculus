@@ -28,6 +28,40 @@ pub use accounting::{
 };
 pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 
+pub(crate) fn log_failure(
+    job_id: &str,
+    principal: &str,
+    request: &SubmitRequest,
+    engine: &cortexkit_role_media::describe::Engine,
+    failure: &cortexkit_role_media::errors::Failure,
+) {
+    macro_rules! emit {
+        ($level:expr) => {
+            tracing::event!($level, operation = "media.job_terminal", principal, job_id,
+                code = %failure.code, decision_id = request.decision_id.as_deref().unwrap_or_default(),
+                provider = %engine.provider, model = %engine.model,
+                requested_kind = request.kind.as_str(), engine_kind = engine.kind.as_str(),
+                "job failed");
+        };
+    }
+    if matches!(
+        failure.code.as_str(),
+        "invalid_params"
+            | "input_too_large"
+            | "deadline_exceeded"
+            | "admission_lapsed"
+            | "credential_missing"
+            | "credential_invalid"
+            | "vendor_refused"
+            | "vendor_rate_limited"
+            | "vendor_billing"
+    ) {
+        emit!(tracing::Level::INFO);
+    } else {
+        emit!(tracing::Level::WARN);
+    }
+}
+
 pub fn migrations() -> &'static [Migration] {
     sqlite::MIGRATIONS
 }

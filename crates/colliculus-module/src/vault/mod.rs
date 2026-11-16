@@ -132,11 +132,15 @@ fn credential_unavailable(credential_id: &str, class: CredentialErrorClass) -> R
             | CredentialErrorClass::Transport
             | CredentialErrorClass::Unavailable
     );
-    let detail = if transient {
+    let mut detail = if transient {
         RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5_000)
     } else {
         RefusalDetail::new(RefusalClass::Permanent)
     };
+    // Preserve the fixed classifier, not the resolver's upstream code or message.
+    detail
+        .members
+        .insert("vault_kind".into(), class.classifier_code().into());
     // Resolver messages may contain upstream data; expose only the credential id.
     Refusal::new(
         "credential_unavailable".into(),
@@ -147,3 +151,28 @@ fn credential_unavailable(credential_id: &str, class: CredentialErrorClass) -> R
 
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
+
+#[cfg(test)]
+mod logging_tests {
+    use super::*;
+
+    #[test]
+    fn refusal_detail_preserves_only_the_fixed_vault_classifier() {
+        for (class, expected) in [
+            (
+                CredentialErrorClass::AuthRequired,
+                "credential_auth_required",
+            ),
+            (CredentialErrorClass::Unauthorized, "unauthorized"),
+            (CredentialErrorClass::Transport, "credential_transport"),
+            (
+                CredentialErrorClass::InvalidResponse,
+                "credential_invalid_response",
+            ),
+        ] {
+            let refusal = credential_unavailable("invented-credential", class);
+            assert_eq!(refusal.detail.members["vault_kind"], expected);
+            assert_eq!(refusal.detail.members.len(), 1);
+        }
+    }
+}

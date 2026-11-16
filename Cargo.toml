@@ -12,6 +12,7 @@ async-trait = "0.1"
 base64 = "0.22"
 cortexkit-agent-identity = "0.1"
 cortexkit-project-identity = "0.1"
+cortexkit-log = "=0.3.6"
 cortexkit-bus-client = "=0.1.4"
 cortexkit-bus-naming = "=0.4.0"
 async-nats = { version = "=0.50.0", default-features = false }
@@ -39,6 +40,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
 zeroize = "1.9.1"

@@ -61,6 +61,92 @@ fn token(purpose: &str) -> Value {
         "model":"gpt-live-transcribe", "decision_id":"invented-decision"})
 }
 
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn token_engine_kind_mismatch_logs_reason_and_ids() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let recording = Arc::new(Recording::default());
+    let clock = Arc::new(SystemClock);
+    let mut store = colliculus_core::store::Store::in_memory().unwrap();
+    crate::service::migrate(&mut store).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let row = colliculus_engines::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.kind == cortexkit_role_media::describe::Kind::Transcribe)
+        .unwrap();
+    let model = row.engine.model.clone();
+    let calls = Arc::new(
+        crate::realtime::Calls::new(crate::realtime::StreamInputs {
+            catalog: Arc::new(crate::catalog::CatalogService::new(
+                store.clone(),
+                Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+            )),
+            store,
+            clock: clock.clone(),
+            routing: recording.clone(),
+            vault: Arc::new(crate::vault::StubVault),
+            declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone()])),
+            rows: vec![row.clone()],
+            config: crate::config::Config::default(),
+        })
+        .unwrap(),
+    );
+    let handler = Handler::with_realtime(
+        Services {
+            calls: Some(calls),
+            streams: None,
+            objects: recording.clone(),
+            jobs: recording.clone(),
+            usage: recording.clone(),
+            context: recording.clone(),
+            routing: recording.clone(),
+            clock: clock.clone(),
+        },
+        EngineCatalog::from_engines(vec![row.engine]),
+        Lane::new(NonZeroUsize::new(1).unwrap(), clock),
+        recording.clone(),
+    );
+    handler.recover().await.unwrap();
+    recording.calls.lock().unwrap().clear();
+    let mut params = token("dictation");
+    params["model"] = json!(model);
+    let body = serde_json::to_vec(&json!({"method":"realtime.token", "params":params})).unwrap();
+    let capture = crate::logging::tests::Capture::default();
+    let result = handler
+        .request_as("owner", &body)
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await;
+    assert!(
+        matches!(result, subc_client_rs::HandlerOutcome::ErrorWithDetail { ref code, .. } if code == "unsupported")
+    );
+    let events = capture.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let fields = &events[0];
+    for (field, expected) in [
+        ("operation", "realtime.token"),
+        ("principal", "owner"),
+        ("code", "unsupported"),
+        ("reason", "engine_kind_mismatch"),
+        ("requested_kind", "realtime"),
+        ("engine_kind", "transcribe"),
+        ("call_id", "invented-call"),
+        ("agent_id", "invented-agent"),
+        ("decision_id", "invented-decision"),
+    ] {
+        assert_eq!(
+            fields.get(field).map(String::as_str),
+            Some(expected),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        *recording.calls.lock().unwrap(),
+        ["token.authorize", "token.reuse", "token.members"]
+    );
+}
+
 async fn not_local_first(op: &str) {
     let (handler, lane, recording) = fixture(1);
     let _full = lane.acquire().unwrap();

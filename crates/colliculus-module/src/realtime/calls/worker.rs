@@ -16,6 +16,14 @@ impl Calls {
         let (events, _) = broadcast::channel(32);
         let live = Arc::new(Live {
             record_id: record.usage.record_id.clone(),
+            log: crate::logging::RequestLog::new(
+                "realtime.front_prepare",
+                &record.usage.principal,
+                &serde_json::json!({
+                    "call_id": record.usage.call_id, "decision_id": record.usage.decision_id,
+                    "provider": record.usage.provider, "model": record.usage.model,
+                }),
+            ),
             cleanup_ready: std::sync::atomic::AtomicBool::new(false),
             end,
             answer,

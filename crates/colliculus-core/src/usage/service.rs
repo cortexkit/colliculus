@@ -87,6 +87,7 @@ impl Usage {
                 .map_err(|_| storage())?;
             return serde_json::from_slice(&bytes).map_err(|_| storage());
         }
+        let was_running = accounting_snapshot_in_transaction(&tx, job)?.status == "running";
         let snapshot = match outcome {
             Some(outcome) => terminal_in_transaction(&tx, job, outcome, record.finished_at_ms)?,
             None => accounting_snapshot_in_transaction(&tx, job)?,
@@ -102,6 +103,17 @@ impl Usage {
         }
         insert(&tx, &fixed)?;
         tx.commit().map_err(|_| storage())?;
+        if was_running {
+            if let Some(failure) = &snapshot.failure {
+                crate::jobs::log_failure(
+                    job,
+                    &snapshot.principal,
+                    &snapshot.request,
+                    &snapshot.engine,
+                    failure,
+                );
+            }
+        }
         store.notify_usage_committed();
         Ok(fixed)
     }

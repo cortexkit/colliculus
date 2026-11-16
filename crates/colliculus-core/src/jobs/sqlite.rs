@@ -406,6 +406,15 @@ impl Jobs {
         if changed {
             self.refresh()?;
             if let Some(row) = self.rows()?.into_iter().find(|row| row.run.job_id == id) {
+                if let Some(failure) = &row.failure {
+                    super::log_failure(
+                        id,
+                        &row.run.principal,
+                        &row.run.request,
+                        &row.run.engine,
+                        failure,
+                    );
+                }
                 self.sync_objects(&row).await?;
             }
         }
