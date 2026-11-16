@@ -1105,8 +1105,23 @@ async fn token_and_context_admit_identical_readers_and_registered_agents() {
             &self,
             _: &HeadSession,
             _: u64,
+            _: Option<u32>,
         ) -> Result<Vec<Summary>, ContextInputError> {
             Ok(vec![])
+        }
+        async fn recent(
+            &self,
+            _: &HeadSession,
+            _: u64,
+        ) -> Result<colliculus_core::context::RecentLines, ContextInputError> {
+            Err(ContextInputError::Unavailable)
+        }
+        async fn board(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<colliculus_core::context::Board, ContextInputError> {
+            Err(ContextInputError::Unavailable)
         }
         async fn memories(
             &self,

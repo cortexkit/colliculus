@@ -77,7 +77,8 @@ and credential checks, voice-front tokens locate the head and describe its
 runner. No head gives `no_head`, missing `fork_answer` gives `fork_unsupported`,
 and a refused prepare gives `fork_refused`. A transport, timeout or failure to
 build the agent's front context pack is transient `vendor_unavailable` with a
-5,000 ms retry hint. None holds
+5,000 ms retry hint. A failed or refused summary, chunk-line or board read only
+leaves that part out of the pack. None holds
 a lane slot or admission. Dictation skips the core and runner readiness work.
 
 ## 4. SDK transport and watch wire shape

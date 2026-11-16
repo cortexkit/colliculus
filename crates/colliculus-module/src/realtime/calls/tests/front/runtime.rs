@@ -13,37 +13,31 @@ async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
     };
     let fixture = FrontFixture::new();
     let _updates = fixture.attach_runtime().await;
-    let packs = || {
-        fixture
-            .directory
-            .checks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| **c == "pack")
-            .count()
-    };
-    let before = packs();
-    let mut event = Event {
+    let boards = || fixture.directory.count("board");
+    let recents = || fixture.directory.count("recent");
+    let board_event = |agent: &str, seq: u64| Event {
         module: "prefrontal-core".into(),
         event: "board_changed".into(),
         version: 1,
-        body: br#"{"agent_id":"not-this-agent","seq":1}"#.to_vec(),
+        body: serde_json::to_vec(&json!({"agent_id":agent,"seq":seq})).unwrap(),
         headers: Default::default(),
     };
-    fixture.handler.bus_wake(&event).await.unwrap();
+    fixture
+        .handler
+        .bus_wake(&board_event("not-this-agent", 1))
+        .await
+        .unwrap();
     turns().await;
-    assert_eq!(packs(), before);
-    event.body =
-        serde_json::to_vec(&json!({"agent_id":fixture.request().agent_id,"seq":2})).unwrap();
+    assert_eq!((boards(), recents()), (0, 0));
+    let agent = fixture.request().agent_id;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *fixture.directory.pack_gate.lock().unwrap() = Some(gate.clone());
+    *fixture.directory.read_gate.lock().unwrap() = Some(gate.clone());
     let session = Arc::new(BusSession::default());
     let fake = Arc::new(RecordingBus::default());
     session.install(fake.clone());
     let receipt = Arc::new(RecordingSettlement::default());
     fake.push(Delivery {
-        event: Ok(event.clone()),
+        event: Ok(board_event(&agent, 2)),
         settlement: Box::new(receipt.clone()),
     });
     let task = tokio::spawn({
@@ -51,30 +45,33 @@ async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
         let handler = fixture.handler.clone();
         async move { session.run_reader(&handler).await }
     });
-    until(|| packs() == before + 1).await;
+    // A board wake reads the board only.
+    until(|| boards() == 1).await;
     assert_eq!(receipt.acks.load(Ordering::Acquire), 1);
-    for _ in 0..10 {
-        fixture.handler.bus_wake(&event).await.unwrap();
+    // Wakes during a read coalesce into one more read, of the newest change.
+    for seq in 3..13 {
+        fixture
+            .handler
+            .bus_wake(&board_event(&agent, seq))
+            .await
+            .unwrap();
     }
     turns().await;
-    assert_eq!(packs(), before + 1);
+    assert_eq!(boards(), 1);
     gate.add_permits(2);
-    until(|| packs() == before + 2).await;
+    until(|| boards() == 2).await;
     turns().await;
-    assert_eq!(packs(), before + 2);
-    *fixture.directory.pack_gate.lock().unwrap() = None;
-    let head = fixture
-        .directory
-        .locate_head(&fixture.request().agent_id)
+    assert_eq!(boards(), 2);
+    *fixture.directory.read_gate.lock().unwrap() = None;
+    // A change the call already asked about is not read again.
+    fixture
+        .handler
+        .bus_wake(&board_event(&agent, 12))
         .await
-        .unwrap()
         .unwrap();
-    let reference =
-        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: &head.runner_module,
-            harness: &head.harness,
-            session: &head.session,
-        });
+    turns().await;
+    assert_eq!((boards(), recents()), (2, 0));
+    let mut event = board_event(&agent, 0);
     for (module, name) in [("thalamus-harness", "turn_ended"), ("broca", "run.ended")] {
         event.module = module.into();
         event.event = name.into();
@@ -82,17 +79,18 @@ async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
         event
             .headers
             .insert("session_ref".into(), "wrong-head".into());
-        let count = packs();
+        let count = recents();
         fixture.handler.bus_wake(&event).await.unwrap();
         turns().await;
-        assert_eq!(packs(), count);
+        assert_eq!(recents(), count);
         event
             .headers
-            .insert("session_ref".into(), reference.clone());
+            .insert("session_ref".into(), fixture.head_reference().await);
         fixture.handler.bus_wake(&event).await.unwrap();
-        until(|| packs() == count + 1).await;
+        until(|| recents() == count + 1).await;
         turns().await;
     }
+    // The voice holds no memories, so a memory change reads nothing.
     event.module = "magic-context".into();
     event.event = "memory_changed".into();
     event.body.clear();
@@ -102,9 +100,10 @@ async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
         ("revision".into(), "9".into()),
     ]
     .into();
-    let count = packs();
+    let counts = (boards(), recents());
     fixture.handler.bus_wake(&event).await.unwrap();
-    until(|| packs() == count + 1).await;
+    turns().await;
+    assert_eq!((boards(), recents()), counts);
     task.abort();
     let _ = task.await;
     assert_eq!(
@@ -222,21 +221,59 @@ impl FrontFixture {
             .map(|(id, _)| id.clone())
             .collect()
     }
-    fn context_ack(&self, index: usize) -> CallUpdate {
-        let instructions = self
-            .adapter
+    /// System messages appended to the conversation, with their event ids.
+    pub(super) fn appends(&self) -> Vec<(String, String)> {
+        self.adapter
             .sender
             .events
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(_, event)| match event {
-                ClientEvent::SessionUpdate { instructions } => Some(instructions.clone()),
+            .filter_map(|(id, event)| match event {
+                ClientEvent::SystemMessage { text } => Some((id.clone(), text.clone())),
                 _ => None,
             })
-            .nth(index)
+            .collect()
+    }
+    /// The session reference turn-end events carry for the agent's head.
+    async fn head_reference(&self) -> String {
+        let head = self
+            .directory
+            .locate_head(&self.request().agent_id)
+            .await
+            .unwrap()
             .unwrap();
-        CallUpdate::SessionUpdated { instructions }
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: &head.runner_module,
+            harness: &head.harness,
+            session: &head.session,
+        })
+    }
+    /// The bus wake the agent's head sends when one of its turns ends.
+    pub(super) async fn turn_wake(&self) {
+        let reference = self.head_reference().await;
+        self.handler
+            .bus_wake(&crate::peers::bus::Event {
+                module: "thalamus-harness".into(),
+                event: "turn_ended".into(),
+                version: 1,
+                body: vec![],
+                headers: [("session_ref".into(), reference)].into(),
+            })
+            .await
+            .unwrap();
+    }
+    pub(super) fn script_recent(&self, text: &str, through: u64) {
+        self.directory.recent.lock().unwrap().push_back(Ok(
+            colliculus_core::context::RecentLines {
+                text: text.into(),
+                from_message: Some(1),
+                through_message: Some(through),
+                tokens: 10,
+                summarized_through: Some(6),
+                cut: false,
+            },
+        ));
     }
     fn asks(&self) -> Vec<Value> {
         self.runner
@@ -489,61 +526,55 @@ async fn create_waits_for_other_active_response_and_skips_redundant_retry() {
 }
 
 #[tokio::test]
-async fn context_rebuild_installs_only_confirmed_versions_and_retries_rejection() {
+async fn turn_wake_appends_only_new_lines_once_and_never_rewrites_instructions() {
     let fixture = FrontFixture::new();
+    // The call starts holding the summaries and lines 7-8 of the head session.
+    fixture.directory.sections.store(true, Ordering::SeqCst);
     let updates = fixture.attach_runtime().await;
+    let held = "[2-6] A: Covered.\n[7] U: Invented line\n[8] A: Invented reply";
+    fixture.script_recent(
+        &format!("{held}\n[9] U: New question\n[10] A: New\nanswer"),
+        10,
+    );
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 1).await;
+    assert_eq!(
+        fixture.appends()[0].1,
+        "[your full self, since the call started]\n[9] U: New question\n[10] A: New\nanswer"
+    );
+    // Nothing newer than message 10: the read appends nothing.
+    fixture.script_recent(&format!("{held}\n[9] U: New question\n[10] A: New"), 10);
+    fixture.turn_wake().await;
+    until(|| fixture.directory.count("recent") == 2).await;
+    turns().await;
+    assert_eq!(fixture.appends().len(), 1);
+    // A rejected item is offered again by the next read.
+    fixture.script_recent("[11] U: Later", 11);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 2).await;
+    updates.send(error(Some(&fixture.appends()[1].0))).unwrap();
+    turns().await;
+    fixture.script_recent("[11] U: Later", 11);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 3).await;
+    assert_eq!(fixture.appends()[2].1, fixture.appends()[1].1);
+    // The 120-second backstop reads too, and a failed read appends nothing.
     updates.send(CallUpdate::SpeechStarted).unwrap();
     fixture.f.peers.now.0.store(121_000, Ordering::SeqCst);
-    turns().await;
     updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| {
-        fixture
-            .directory
-            .checks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| **c == "pack")
-            .count()
-            == 2
-    })
-    .await;
+    until(|| fixture.directory.count("recent") == 5).await;
     turns().await;
-    assert!(fixture.contexts().is_empty());
-    fixture.directory.version.store(2, Ordering::SeqCst);
+    assert_eq!(fixture.appends().len(), 3);
+    fixture.script_recent("[11] U: Later\n[12] A: Backstop", 12);
     fixture.f.peers.now.0.store(241_000, Ordering::SeqCst);
     updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 1).await;
-    updates.send(error(Some(&fixture.contexts()[0]))).unwrap();
-    turns().await;
-    fixture.f.peers.now.0.store(361_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 2).await;
-    updates.send(fixture.context_ack(1)).unwrap();
-    turns().await;
-    fixture.f.peers.now.0.store(481_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| {
-        fixture
-            .directory
-            .checks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| **c == "pack")
-            .count()
-            == 5
-    })
-    .await;
-    turns().await;
-    assert_eq!(fixture.contexts().len(), 2);
-    fixture.directory.version.store(3, Ordering::SeqCst);
-    fixture.f.peers.now.0.store(601_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 3).await;
-    fixture.f.peers.now.0.store(721_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 4).await;
+    until(|| fixture.appends().len() == 4).await;
+    assert_eq!(
+        fixture.appends()[3].1,
+        "[your full self, since the call started]\n[12] A: Backstop"
+    );
+    // The instructions were set once, at mint, and never sent again.
+    assert!(fixture.contexts().is_empty());
     fixture.end_runtime().await;
     fixture.f.calls.shutdown().await;
 }
@@ -671,6 +702,11 @@ async fn ask_finishes_and_tool_refused_fork_is_never_ended() {
             .unwrap();
         until(|| fixture.outputs().len() == 1).await;
         assert_eq!(fixture.outputs()[0].1, expected);
+        // The full half is told who asks and how to answer, then the question.
+        assert_eq!(
+            fixture.asks()[0]["question"],
+            "You are answering your own voice on a live call. Answer in one to three plain spoken sentences, from what you know; don't run tools.\nquestion"
+        );
         fixture.end_runtime().await;
         turns().await;
         assert_eq!(
@@ -787,7 +823,7 @@ async fn ask_deadline_is_45_seconds_and_busy_after_abandonment_recovers() {
     assert!(fixture.outputs().is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     until(|| fixture.outputs().len() == 1).await;
-    assert_eq!(fixture.outputs()[0].1, "could not look that up");
+    assert_eq!(fixture.outputs()[0].1, "I couldn't get that in time");
     updates
         .send(function("two", "ask", r#"{"question":"next"}"#))
         .unwrap();
@@ -907,50 +943,83 @@ async fn dictation_still_ends_on_correlated_and_uncorrelated_errors() {
 }
 
 #[tokio::test]
-async fn late_context_acknowledgement_cannot_install_a_newer_pending_version() {
+async fn update_after_handoff_creates_one_response_deferred_while_speaking_or_responding() {
+    let fixture = FrontFixture::new();
+    fixture.directory.sections.store(true, Ordering::SeqCst);
+    let updates = fixture.attach_runtime().await;
+    let created = |id: &str| CallUpdate::ResponseCreated {
+        response_id: id.into(),
+    };
+    let finished = |id: &str| CallUpdate::ResponseDone {
+        response_id: id.into(),
+        usage: None,
+    };
+    // Without a hand-off, an update is appended but starts no response.
+    fixture.script_recent("[9] U: Unprompted", 9);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 1).await;
+    turns().await;
+    assert!(fixture.creates().is_empty());
+    // A hand-off; its tool output is followed by the usual continuation.
+    updates
+        .send(function("pass-1", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+    // A response is running when the agent's answer arrives: wait for its end.
+    updates.send(created("response-2")).unwrap();
+    turns().await;
+    fixture.script_recent("[10] A: Answer one", 10);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 2).await;
+    turns().await;
+    assert_eq!(fixture.creates().len(), 1);
+    updates.send(finished("response-2")).unwrap();
+    until(|| fixture.creates().len() == 2).await;
+    // Only the first update after a hand-off is spoken unprompted.
+    fixture.script_recent("[11] A: More", 11);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 3).await;
+    turns().await;
+    assert_eq!(fixture.creates().len(), 2);
+    // A second hand-off, and the person is speaking when the answer arrives.
+    updates
+        .send(function("pass-2", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 3).await;
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    fixture.script_recent("[12] A: Answer two", 12);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 4).await;
+    turns().await;
+    assert_eq!(fixture.creates().len(), 3);
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    until(|| fixture.creates().len() == 4).await;
+    // A rejected readback is not retried: another response already speaks.
+    updates
+        .send(error(Some(fixture.creates().last().unwrap())))
+        .unwrap();
+    updates.send(CallUpdate::TranscriptionActivity).unwrap();
+    turns().await;
+    assert_eq!(fixture.creates().len(), 4);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_for_user_is_answered_empty_and_starts_no_response() {
     let fixture = FrontFixture::new();
     let updates = fixture.attach_runtime().await;
-    updates.send(CallUpdate::SpeechStarted).unwrap();
-    fixture.directory.version.store(2, Ordering::SeqCst);
-    fixture.f.peers.now.0.store(121_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 1).await;
-    fixture.directory.version.store(3, Ordering::SeqCst);
-    fixture.f.peers.now.0.store(241_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 2).await;
-    updates.send(fixture.context_ack(0)).unwrap();
-    turns().await;
-    fixture.f.peers.now.0.store(361_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 3).await;
     updates
-        .send(CallUpdate::SessionUpdated {
-            instructions: "phone-side instructions".into(),
-        })
+        .send(function("quiet", "wait_for_user", "{}"))
         .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.outputs().len() == 1).await;
     turns().await;
-    fixture.f.peers.now.0.store(481_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| fixture.contexts().len() == 4).await;
-    updates.send(fixture.context_ack(3)).unwrap();
-    turns().await;
-    fixture.f.peers.now.0.store(601_000, Ordering::SeqCst);
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    until(|| {
-        fixture
-            .directory
-            .checks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| **c == "pack")
-            .count()
-            == 6
-    })
-    .await;
-    turns().await;
-    assert_eq!(fixture.contexts().len(), 4);
+    assert_eq!(fixture.outputs(), [("quiet".to_owned(), String::new())]);
+    assert!(fixture.creates().is_empty());
     fixture.end_runtime().await;
     fixture.f.calls.shutdown().await;
 }

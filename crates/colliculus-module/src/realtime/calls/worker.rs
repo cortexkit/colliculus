@@ -36,7 +36,8 @@ impl Calls {
             retiring: Mutex::new(Vec::new()),
             closing: std::sync::atomic::AtomicBool::new(false),
             refresh_on_ask: std::sync::atomic::AtomicBool::new(false),
-            context_dirty: std::sync::atomic::AtomicBool::new(false),
+            turn_dirty: std::sync::atomic::AtomicBool::new(false),
+            board_wake: std::sync::atomic::AtomicU64::new(0),
             context_wake: Notify::new(),
         });
         self.live.lock().unwrap().insert(
@@ -142,7 +143,7 @@ impl Calls {
                     }
                 },
                 result = runtime::wait(&mut runtime.ask) => runtime.answered(result),
-                result = runtime::wait(&mut runtime.pack) => runtime.rebuilt(result),
+                result = runtime::wait(&mut runtime.refresh) => runtime.refreshed(result),
                 result = runtime.handoffs.next() => if let Some((call, outcome)) = result { runtime.followed(&self, &live, call, outcome); },
                 _ = runtime::wait(&mut runtime.following) => { runtime.following = None; },
                 _ = tokio::time::sleep(Duration::from_millis(renew_at.min(record.admission.pin.lease_valid_until_ms).saturating_sub(now).clamp(1, 100))) => {},

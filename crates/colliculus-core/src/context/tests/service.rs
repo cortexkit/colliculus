@@ -517,25 +517,26 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
         (false, true, false),
         (false, false, true),
     ] {
-        let mut state = inputs.0.lock().unwrap();
-        state.summaries = if summaries {
-            Err(ContextInputError::UnknownSession)
-        } else {
-            Ok(vec![])
-        };
-        state.recent = if recent {
-            Err(ContextInputError::Transient {
-                retry_after_ms: Some(2000),
-            })
-        } else {
-            Ok(RecentLines::default())
-        };
-        state.board = if board {
-            Err(ContextInputError::Unavailable)
-        } else {
-            Ok(Board::default())
-        };
-        drop(state);
+        {
+            let mut state = inputs.0.lock().unwrap();
+            state.summaries = if summaries {
+                Err(ContextInputError::UnknownSession)
+            } else {
+                Ok(vec![])
+            };
+            state.recent = if recent {
+                Err(ContextInputError::Transient {
+                    retry_after_ms: Some(2000),
+                })
+            } else {
+                Ok(RecentLines::default())
+            };
+            state.board = if board {
+                Err(ContextInputError::Unavailable)
+            } else {
+                Ok(Board::default())
+            };
+        }
         let pack = front(
             service
                 .front_for_call("reserved:callosum", "agent", "invented-call")

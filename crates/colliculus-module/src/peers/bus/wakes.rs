@@ -5,7 +5,11 @@ use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 #[derive(Debug, PartialEq)]
 pub enum Wake {
     Catalog,
-    Board(String),
+    /// The agent whose board changed, and the board's change counter.
+    Board {
+        agent: String,
+        seq: u64,
+    },
     Memory,
     Turn(String),
 }
@@ -25,12 +29,15 @@ impl Wake {
             ("prefrontal-core", "board_changed") => {
                 let body: serde_json::Value =
                     serde_json::from_slice(&event.body).map_err(|_| "board_payload")?;
-                body["seq"].as_u64().ok_or("board_seq")?;
+                let seq = body["seq"].as_u64().ok_or("board_seq")?;
                 let agent = body["agent_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("board_agent")?;
-                Ok(Self::Board(agent.into()))
+                Ok(Self::Board {
+                    agent: agent.into(),
+                    seq,
+                })
             }
             ("magic-context", "memory_changed") => {
                 event
@@ -63,7 +70,7 @@ impl Wake {
     pub fn matches(&self, agent: &str, head: &HeadSession) -> bool {
         match self {
             Self::Catalog => false,
-            Self::Board(changed) => changed == agent,
+            Self::Board { agent: changed, .. } => changed == agent,
             Self::Memory => true,
             Self::Turn(reference) => {
                 reference

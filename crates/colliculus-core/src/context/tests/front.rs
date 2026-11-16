@@ -146,7 +146,12 @@ fn front_pack_has_its_own_cap_and_sheds_the_board_before_failing() {
     });
     // Larger than the bias-pack cap, well inside the front pack's own.
     let parts = FrontParts {
-        recent: Some(recent(&format!("[7] U: {}", "x".repeat(4096)), 7, None, false)),
+        recent: Some(recent(
+            &format!("[7] U: {}", "x".repeat(4096)),
+            7,
+            None,
+            false,
+        )),
         ..Default::default()
     };
     let pack = front(builder.build_front("Aster", &parts, 100).unwrap());

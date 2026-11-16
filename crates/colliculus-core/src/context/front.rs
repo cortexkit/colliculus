@@ -124,7 +124,10 @@ impl Board {
         };
         let mut out = Vec::new();
         for lane in &self.lanes {
-            out.push(format!("- {} ({}, {} done)", lane.title, lane.status, lane.done));
+            out.push(format!(
+                "- {} ({}, {} done)",
+                lane.title, lane.status, lane.done
+            ));
             for item in &lane.items {
                 let mut line = format!("  - [{}] {}", item.state, item.text);
                 if let Some(waiting) = &item.waiting_on {

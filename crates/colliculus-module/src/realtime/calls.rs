@@ -92,7 +92,10 @@ struct Live {
     retiring: Mutex<Vec<front::Fork>>,
     closing: std::sync::atomic::AtomicBool,
     refresh_on_ask: std::sync::atomic::AtomicBool,
-    context_dirty: std::sync::atomic::AtomicBool,
+    /// A turn of the agent's head session ended since the last tail read.
+    turn_dirty: std::sync::atomic::AtomicBool,
+    /// The newest board change counter a bus wake announced for this agent.
+    board_wake: std::sync::atomic::AtomicU64,
     context_wake: Notify,
 }
 
@@ -103,32 +106,43 @@ pub struct CallWatch {
 
 impl Calls {
     pub(crate) fn bus_wake(&self, wake: &crate::peers::bus::wakes::Wake) {
+        use crate::peers::bus::wakes::Wake;
+        use std::sync::atomic::Ordering;
+        // The voice holds no memories, so a memory change needs no read.
+        if matches!(wake, Wake::Memory | Wake::Catalog) {
+            return;
+        }
         for live in self.live.lock().unwrap().values() {
-            if live.closing.load(std::sync::atomic::Ordering::Acquire) {
+            if live.closing.load(Ordering::Acquire) {
                 continue;
             }
-            if live.target.lock().unwrap().as_ref().is_some_and(|fork| {
-                if !wake.matches(&fork.agent, &fork.target) {
-                    return false;
+            let Some(agent) = live
+                .target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|fork| wake.matches(&fork.agent, &fork.target))
+                .map(|fork| fork.agent.clone())
+            else {
+                continue;
+            };
+            let wake_kind = match wake {
+                Wake::Board { seq, .. } => {
+                    live.board_wake.fetch_max(*seq, Ordering::AcqRel);
+                    "board"
                 }
-                let wake_kind = match wake {
-                    crate::peers::bus::wakes::Wake::Board(_) => "board",
-                    crate::peers::bus::wakes::Wake::Memory => "memory",
-                    crate::peers::bus::wakes::Wake::Turn(_) => "turn",
-                    crate::peers::bus::wakes::Wake::Catalog => unreachable!(),
-                };
-                tracing::info!(
-                    call_id = live.log.call_id,
-                    agent_id = fork.agent,
-                    wake_kind,
-                    "voice bus wake matched"
-                );
-                true
-            }) {
-                live.context_dirty
-                    .store(true, std::sync::atomic::Ordering::Release);
-                live.context_wake.notify_one();
-            }
+                _ => {
+                    live.turn_dirty.store(true, Ordering::Release);
+                    "turn"
+                }
+            };
+            tracing::info!(
+                call_id = live.log.call_id,
+                agent_id = agent,
+                wake_kind,
+                "voice bus wake matched"
+            );
+            live.context_wake.notify_one();
         }
     }
 

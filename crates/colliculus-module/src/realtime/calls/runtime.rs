@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::peers::{runner::RunnerError, PeerError};
+use colliculus_core::context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS};
 use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall, VendorError};
 use cortexkit_role_llm_runner::fork_answer::{ForkAskRequest, ForkFinish};
 use std::{
@@ -39,10 +40,31 @@ pub(super) enum Write {
         generation: u64,
         retry: bool,
     },
-    Context {
-        version: String,
-        instructions: String,
+    /// New context for the voice, appended as one system message. `previous`
+    /// is what the call held before it, restored if the vendor rejects the item
+    /// so the next read offers the same lines again.
+    Append {
+        text: String,
+        previous: front::Tail,
     },
+    /// The one response that speaks a fresh update after a hand-off. Unlike a
+    /// continuation, a rejected readback is not retried: the vendor rejects it
+    /// when another response already runs, and that response sees the update.
+    Readback,
+}
+
+/// Opens each update appended to the conversation, so the voice can tell it
+/// from the person's words and from its own.
+const TAIL_HEADER: &str = "[your full self, since the call started]";
+/// Opens each question the voice asks of its full half.
+const ASK_FRAMING: &str = "You are answering your own voice on a live call. Answer in one to three plain spoken sentences, from what you know; don't run tools.";
+/// The ask output when the full half did not answer within the ask deadline.
+const ASK_TIMED_OUT: &str = "I couldn't get that in time";
+
+pub(super) struct Refresh {
+    call_id: String,
+    recent: Option<(HeadSession, RecentLines)>,
+    board: Option<Board>,
 }
 
 #[derive(Default)]
@@ -64,9 +86,17 @@ pub(super) struct AskResult {
 pub(super) struct Runtime {
     sender: Option<Arc<dyn CallSender>>,
     agent: String,
-    installed: String,
-    context_pending: VecDeque<(String, String, String)>,
+    tail: front::Tail,
+    /// The newest board wake already acted on, so a failed read is not
+    /// repeated until a newer change or the backstop timer.
+    board_asked: u64,
     context_at: u64,
+    /// A hand-off was made and no update has reached the voice since.
+    handoff_pending: bool,
+    /// An update after a hand-off is waiting for a moment to be spoken.
+    readback: bool,
+    /// The person is speaking, between the vendor's speech start and stop.
+    listening: bool,
     seen: HashSet<String>,
     tools: HashSet<String>,
     responses: HashMap<String, Response>,
@@ -82,7 +112,7 @@ pub(super) struct Runtime {
     retry: Option<u64>,
     pub write: Option<Task<Result<(String, Write), ()>>>,
     pub ask: Option<Task<AskResult>>,
-    pub pack: Option<Task<Result<(String, String), Refusal>>>,
+    pub refresh: Option<Task<Refresh>>,
     pub following: Option<Task<Option<front::Fork>>>,
     pub handoffs: handoffs::HandOffs,
     pub transcript: transcript::Transcript,
@@ -96,9 +126,12 @@ impl Runtime {
         Self {
             sender,
             agent: fork.map(|f| f.agent.clone()).unwrap_or_default(),
-            installed: fork.map(|f| f.version.clone()).unwrap_or_default(),
-            context_pending: VecDeque::new(),
+            tail: fork.map(|f| f.tail.clone()).unwrap_or_default(),
+            board_asked: 0,
             context_at: now.saturating_add(120_000),
+            handoff_pending: false,
+            readback: false,
+            listening: false,
             seen: HashSet::new(),
             tools: HashSet::new(),
             responses: HashMap::new(),
@@ -114,7 +147,7 @@ impl Runtime {
             retry: None,
             write: None,
             ask: None,
-            pack: None,
+            refresh: None,
             following: None,
             handoffs: handoffs::HandOffs::default(),
             transcript: transcript::Transcript::default(),
@@ -148,65 +181,27 @@ impl Runtime {
                 }));
             }
         }
-        if self.pack.is_none() {
-            let dirty = live
-                .context_dirty
-                .swap(false, std::sync::atomic::Ordering::AcqRel);
-            if dirty || service.now() >= self.context_at {
-                self.context_at = service.now().saturating_add(120_000);
-                let service = service.clone();
-                let principal = record.usage.principal.clone();
-                let model = record.usage.model.clone();
-                let agent = self.agent.clone();
-                let call_id = record.usage.call_id.clone().unwrap();
-                self.pack = Some(Box::pin(async move {
-                    tracing::info!(
-                        call_id,
-                        agent_id = agent,
-                        trigger = if dirty { "wake" } else { "timer" },
-                        "voice context refresh started"
-                    );
-                    let result = tokio::time::timeout(
-                        service.timeout(),
-                        service.front_pack(&principal, &agent, &model),
-                    )
-                    .await;
-                    match result {
-                        Ok(Ok((version, session))) => Ok((version, session.instructions)),
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                call_id,
-                                agent_id = agent,
-                                reason = error.code,
-                                "voice context refresh failed"
-                            );
-                            Err(error)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                call_id,
-                                agent_id = agent,
-                                reason = "timeout",
-                                "voice context refresh failed"
-                            );
-                            Err(unavailable())
-                        }
-                    }
-                }));
-            }
+        if self.refresh.is_none() {
+            self.schedule_refresh(service, live, record);
         }
         if self.write.is_none() {
             self.continue_response();
+            // Speak a fresh update only at an idle point: no response running
+            // and the person not speaking. When the person stops, the vendor may
+            // start its own response at the same moment; one of the two is then
+            // rejected, and either way the update is heard once.
+            if self.readback && self.queue.is_empty() && self.active.is_empty() && !self.listening {
+                self.readback = false;
+                self.queue.push_back(Write::Readback);
+            }
             if let Some(write) = self.queue.pop_front() {
                 let event = match &write {
                     Write::Output { call, output } => ClientEvent::FunctionOutput {
                         call_id: call.clone(),
                         output: output.clone(),
                     },
-                    Write::Create { .. } => ClientEvent::ResponseCreate,
-                    Write::Context { instructions, .. } => ClientEvent::SessionUpdate {
-                        instructions: instructions.clone(),
-                    },
+                    Write::Create { .. } | Write::Readback => ClientEvent::ResponseCreate,
+                    Write::Append { text, .. } => ClientEvent::SystemMessage { text: text.clone() },
                 };
                 let timeout = service.timeout();
                 let call_id = record.usage.call_id.clone().unwrap();
@@ -214,12 +209,11 @@ impl Runtime {
                 self.write = Some(Box::pin(async move {
                     let started = tokio::time::Instant::now();
                     let result = tokio::time::timeout(timeout, sender.send(event)).await;
-                    if let Write::Context { version, .. } = &write {
+                    if let Write::Append { .. } = &write {
                         match &result {
                             Ok(Ok(_)) => tracing::info!(
                                 call_id,
                                 agent_id,
-                                pack_version = version,
                                 elapsed_ms = started.elapsed().as_millis() as u64,
                                 "voice context refresh applied"
                             ),
@@ -285,14 +279,14 @@ impl Runtime {
                 }
                 self.generation += 1;
             }
-            Write::Context {
-                version,
-                instructions,
-            } => {
-                self.context_pending
-                    .push_back((id.clone(), version.clone(), instructions.clone()))
+            Write::Append { .. } => {
+                if std::mem::take(&mut self.handoff_pending) {
+                    self.readback = true;
+                }
             }
-            Write::Create { .. } => {}
+            // A response created after the update was appended already sees it.
+            Write::Create { .. } => self.readback = false,
+            Write::Readback => {}
         }
         self.sent.insert(id, write);
     }
@@ -336,21 +330,145 @@ impl Runtime {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.ask = None;
         self.write = None;
-        self.pack = None;
+        self.refresh = None;
         self.following = None;
         self.handoffs.close();
     }
 
-    pub fn rebuilt(&mut self, result: Result<(String, String), Refusal>) {
-        self.pack = None;
-        if let Ok((version, instructions)) = result {
-            if version != self.installed {
-                self.queue.push_back(Write::Context {
-                    version,
-                    instructions,
-                });
+    fn schedule_refresh(&mut self, service: &Arc<Calls>, live: &Arc<Live>, record: &Record) {
+        use std::sync::atomic::Ordering;
+        let now = service.now();
+        let turn = live.turn_dirty.swap(false, Ordering::AcqRel);
+        let wake = live.board_wake.load(Ordering::Acquire);
+        let board = wake > self.board_asked.max(self.tail.board_seq.unwrap_or(0));
+        let timer = now >= self.context_at;
+        if !(turn || board || timer) {
+            return;
+        }
+        self.board_asked = self.board_asked.max(wake);
+        self.context_at = now.saturating_add(120_000);
+        // The backstop timer covers a missed wake of either kind.
+        let (read_recent, read_board) = (turn || timer, board || timer);
+        let head = live
+            .target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|fork| fork.target.clone());
+        let directory = service.front.as_ref().map(|front| front.directory.clone());
+        let timeout = service.timeout();
+        let agent = self.agent.clone();
+        let call_id = record.usage.call_id.clone().unwrap();
+        self.refresh = Some(Box::pin(async move {
+            tracing::info!(
+                call_id,
+                agent_id = agent,
+                trigger = if timer && !(turn || board) {
+                    "timer"
+                } else {
+                    "wake"
+                },
+                "voice context refresh started"
+            );
+            let failed = |part: &str, reason: &str| {
+                tracing::warn!(
+                    call_id,
+                    agent_id = agent,
+                    part,
+                    reason,
+                    "voice context refresh failed"
+                );
+            };
+            let recent = async {
+                let (Some(directory), Some(head)) = (&directory, head) else {
+                    return None;
+                };
+                if !read_recent {
+                    return None;
+                }
+                match tokio::time::timeout(timeout, directory.recent(&head, FRONT_RECENT_TOKENS))
+                    .await
+                {
+                    Ok(Ok(lines)) => Some((head, lines)),
+                    Ok(Err(error)) => {
+                        failed("recent", error.reason());
+                        None
+                    }
+                    Err(_) => {
+                        failed("recent", "timeout");
+                        None
+                    }
+                }
+            };
+            let board = async {
+                let directory = directory.as_ref().filter(|_| read_board)?;
+                match tokio::time::timeout(timeout, directory.board(&agent, &call_id)).await {
+                    Ok(Ok(board)) => Some(board),
+                    Ok(Err(error)) => {
+                        failed("board", error.reason());
+                        None
+                    }
+                    Err(_) => {
+                        failed("board", "timeout");
+                        None
+                    }
+                }
+            };
+            let (recent, board) = tokio::join!(recent, board);
+            Refresh {
+                call_id,
+                recent,
+                board,
+            }
+        }));
+    }
+
+    /// Append what is newer than the call already holds, as one item; nothing
+    /// new appends nothing.
+    pub fn refreshed(&mut self, refresh: Refresh) {
+        self.refresh = None;
+        let previous = self.tail.clone();
+        let mut parts = Vec::new();
+        if let Some((head, recent)) = refresh.recent {
+            // Message numbers compare only within one session. After the head
+            // moved, or when the call-start read failed, start after the newest
+            // summary, as the call-start pack does.
+            let held = if self.tail.session.as_ref() == Some(&head) {
+                self.tail.through
+            } else {
+                recent.summarized_through
+            };
+            let lines = recent.after(held);
+            if !lines.is_empty() {
+                parts.push(lines);
+            }
+            if recent.through_message.is_some() {
+                self.tail.session = Some(head);
+                self.tail.through = recent.through_message;
             }
         }
+        if let Some(board) = refresh.board {
+            if self
+                .tail
+                .board_seq
+                .is_none_or(|held| board.board_seq > held)
+            {
+                parts.push(format!("Your board now:\n{}", board.render()));
+                self.tail.board_seq = Some(board.board_seq);
+            }
+        }
+        if parts.is_empty() {
+            tracing::info!(
+                call_id = refresh.call_id,
+                agent_id = self.agent,
+                "voice context refresh found nothing new"
+            );
+            return;
+        }
+        self.queue.push_back(Write::Append {
+            text: format!("{TAIL_HEADER}\n{}", parts.join("\n\n")),
+            previous,
+        });
     }
 
     fn output(&mut self, call: String, output: impl Into<String>) {
@@ -380,18 +498,8 @@ impl Runtime {
             CallUpdate::FrontSpeechStopped { response_id } => {
                 self.speaking.remove(response_id);
             }
-            CallUpdate::SessionUpdated { instructions } => {
-                if let Some(index) = self
-                    .context_pending
-                    .iter()
-                    .position(|(_, _, text)| text == instructions)
-                {
-                    self.installed = self.context_pending[index].1.clone();
-                    self.context_pending.drain(..=index);
-                } else {
-                    tracing::warn!("unmatched realtime session update");
-                }
-            }
+            CallUpdate::SpeechStarted => self.listening = true,
+            CallUpdate::SpeechStopped => self.listening = false,
             _ => {}
         }
         true
@@ -399,6 +507,12 @@ impl Runtime {
 
     fn dispatch(&mut self, call: &FunctionCall, live: &Live, call_id: &str, now: u64) {
         if !self.seen.insert(call.call_id.clone()) {
+            return;
+        }
+        if call.name == "wait_for_user" {
+            // A deliberate silence: answer the call so the conversation stays
+            // well formed, but start no response, so the voice says nothing.
+            self.output(call.call_id.clone(), "");
             return;
         }
         let response = self.responses.entry(call.response_id.clone()).or_default();
@@ -427,6 +541,7 @@ impl Runtime {
             "hand_off" => serde_json::from_str::<HandOff>(&call.arguments)
                 .ok()
                 .map(|a| {
+                    self.handoff_pending = true;
                     self.transcript.handoff(&call.call_id);
                     self.handoffs
                         .dispatch(call.call_id.clone(), a.urgent, &self.transcript);
@@ -457,9 +572,7 @@ impl Runtime {
                     generation,
                     retry: false,
                 } => self.retry = Some(generation),
-                Write::Context { .. } => {
-                    self.context_pending.retain(|(pending, _, _)| pending != id);
-                }
+                Write::Append { previous, .. } => self.tail = previous,
                 _ => {}
             }
         }
@@ -523,6 +636,7 @@ async fn ask(
         )
         .await;
     }
+    let framed = format!("{ASK_FRAMING}\n{question}");
     let mut recovered = false;
     loop {
         let mut fork = front::for_ask(&service, &live);
@@ -567,7 +681,7 @@ async fn ask(
             let reply = tokio::time::timeout_at(
                 deadline.min(tokio::time::Instant::now() + Duration::from_secs(30)),
                 fork.runner
-                    .fork_ask(ForkAskRequest::new(&fork.id, &id, &question)),
+                    .fork_ask(ForkAskRequest::new(&fork.id, &id, &framed)),
             )
             .await;
             match reply {
@@ -685,5 +799,8 @@ async fn ask(
         // The next iteration performs the one permitted prepare and consumes a new id.
     }
     result.next_id = next_id;
+    if tokio::time::Instant::now() >= deadline {
+        result.output = ASK_TIMED_OUT.into();
+    }
     result
 }

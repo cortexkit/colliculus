@@ -97,7 +97,20 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         .send(function("handoff-one", "hand_off", r#"{"urgent":true}"#))
         .unwrap();
     wait_for("handoff output", || fixture.outputs().len() == 3).await;
-    fixture.directory.version.store(2, Ordering::SeqCst);
+    fixture
+        .directory
+        .board
+        .lock()
+        .unwrap()
+        .push_back(Ok(colliculus_core::context::Board {
+            board_seq: 1,
+            lanes: vec![colliculus_core::context::BoardLane {
+                title: "private lane marker".into(),
+                status: "active".into(),
+                items: vec![],
+                done: 0,
+            }],
+        }));
     fixture
         .handler
         .bus_wake(&crate::peers::bus::Event {
@@ -110,8 +123,7 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         })
         .await
         .unwrap();
-    wait_for("context write", || !fixture.contexts().is_empty()).await;
-    updates.send(fixture.context_ack(0)).unwrap();
+    wait_for("context write", || !fixture.appends().is_empty()).await;
     fixture.end_runtime().await;
     let lease_done = tokio::time::timeout(Duration::from_secs(5), async {
         while !capture.0.lock().unwrap().iter().any(|fields| {
@@ -190,7 +202,6 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
     assert_eq!(event("voice handoff terminal")["reason"], "host_refused");
     assert_eq!(event("voice bus wake matched")["wake_kind"], "board");
     assert_eq!(event("voice context refresh started")["trigger"], "wake");
-    assert_eq!(event("voice context refresh applied")["pack_version"], "v2");
     assert!(event("voice context refresh applied")["elapsed_ms"]
         .parse::<u64>()
         .is_ok());
@@ -225,7 +236,7 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
                         "urgent",
                         "wake_kind",
                         "trigger",
-                        "pack_version"
+                        "part"
                     ]
                     .contains(&key.as_str()),
                     "unexpected field {key}"

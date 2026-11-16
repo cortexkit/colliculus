@@ -395,7 +395,8 @@ async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finis
         .send(function("ask-old", "ask", r#"{"question":"old?"}"#))
         .unwrap();
     entered.notified().await;
-    f.directory.version.store(2, Ordering::SeqCst);
+    // The clean run's end reads the session again; its new line is appended.
+    f.script_recent("[9] A: Done", 9);
     spoken(&updates, "one", "request");
     handoff(&updates, "pass", false);
     until(|| sends(&f).len() == 1).await;
@@ -409,7 +410,7 @@ async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finis
             == 2
     })
     .await;
-    until(|| f.contexts().len() == 1).await;
+    until(|| f.appends().len() == 1).await;
     assert!(!f
         .runner
         .calls()

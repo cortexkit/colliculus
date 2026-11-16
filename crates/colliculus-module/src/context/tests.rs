@@ -516,8 +516,8 @@ async fn front_is_minimal_and_matching_versions_return_only_unchanged_and_versio
 /// handlers and copied unchanged; `SHA256SUMS` pins every file.
 fn mc_samples() -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/mc-context-read-v1");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mc-context-read-v1");
     let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     for line in sums.lines() {
         let (expected, name) = line.split_once("  ").unwrap();
@@ -687,7 +687,10 @@ async fn prefrontal_board_decodes_the_announced_reply_shape() {
         board.render(),
         "- Parser (active, 3 done)\n  - [open] Fix the off-by-one\n  - [blocked] Release notes (waiting on review) (eta tomorrow)"
     );
-    let empty = inputs.board("invented-agent", "invented-call").await.unwrap();
+    let empty = inputs
+        .board("invented-agent", "invented-call")
+        .await
+        .unwrap();
     assert_eq!((empty.board_seq, empty.lanes.len()), (13, 0));
     assert_eq!(
         inputs.board("invented-agent", "invented-call").await,
