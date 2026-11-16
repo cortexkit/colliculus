@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 // guide differs; VENDOR.md records the accepted ambiguity and required live check.
 // https://platform.openai.com/docs/guides/realtime-webrtc#handle-media-and-events
 // WebRTC negotiates its media format through SDP; both format fields are omitted.
+// https://developers.openai.com/api/docs/guides/realtime-vad documents semantic_vad
+// and its eagerness; the session reference documents audio.input.noise_reduction.
 fn voice_config() -> SessionConfig {
     SessionConfig::VoiceFront(VoiceSessionConfig {
         model: "invented-routed-model".into(),
@@ -50,7 +52,8 @@ async fn voice_mint_uses_supplied_model_instructions_voice_and_tool_schemas() {
                 "type":"realtime","model":"invented-routed-model",
                 "instructions":"Invented front instructions","tool_choice":"auto",
                 "audio":{"input":{"transcription":{"model":"invented-transcription-model"},
-                                  "turn_detection":{"type":"server_vad"}},
+                                  "noise_reduction":{"type":"near_field"},
+                                  "turn_detection":{"type":"semantic_vad","eagerness":"low"}},
                          "output":{"voice":"marin"}},
                 "tools":[
                     {"type":"function","name":"ask","description":"Look up an answer",
@@ -274,7 +277,7 @@ async fn voice_peer() -> (String, JoinHandle<Vec<Value>>) {
         assert!(binding["event_id"].as_str().is_some());
         socket.send(Message::text(BOUND)).await.unwrap();
         let mut events = vec![binding];
-        for _ in 0..3 {
+        for _ in 0..4 {
             events.push(
                 serde_json::from_str(&socket.next().await.unwrap().unwrap().into_text().unwrap())
                     .unwrap(),
@@ -305,6 +308,12 @@ async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
         .await
         .unwrap();
     let response_id = sender.send(ClientEvent::ResponseCreate).await.unwrap();
+    let message_id = sender
+        .send(ClientEvent::SystemMessage {
+            text: "Invented update\n[7] U: Invented line".into(),
+        })
+        .await
+        .unwrap();
     let update_id = sender
         .send(ClientEvent::SessionUpdate {
             instructions: "Invented new persona".into(),
@@ -320,7 +329,7 @@ async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
         .iter()
         .map(|event| event["event_id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 4);
+    assert_eq!(ids.len(), 5);
     assert_eq!(
         events[1],
         serde_json::json!({"type":"conversation.item.create","event_id":output_id,"item":{"type":"function_call_output","call_id":"tool_1","output":"Invented answer"}})
@@ -331,6 +340,12 @@ async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
     );
     assert_eq!(
         events[3],
+        serde_json::json!({"type":"conversation.item.create","event_id":message_id,"item":{
+            "type":"message","role":"system",
+            "content":[{"type":"input_text","text":"Invented update\n[7] U: Invented line"}]}})
+    );
+    assert_eq!(
+        events[4],
         serde_json::json!({"type":"session.update","event_id":update_id,"session":{"type":"realtime","instructions":"Invented new persona"}})
     );
 }

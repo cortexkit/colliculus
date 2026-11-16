@@ -348,10 +348,15 @@ accepts a `session` of type `RealtimeSessionCreateRequest`, whose discriminator
 is `type: "realtime"`. Its nested input-transcription model enum includes
 `gpt-live-transcribe`. The voice fixture uses `model: "gpt-realtime-2.1"`,
 `audio.input.transcription.model: "gpt-live-transcribe"`,
-`audio.input.turn_detection: {type: "server_vad"}`, `audio.output.voice`,
-`instructions`, function `tools` and `tool_choice: "auto"`. Server VAD's
-`create_response` and `interrupt_response` default to true; the voice session
-does not override them. The supplied voice/instructions/tools belong to the
+`audio.input.noise_reduction: {type: "near_field"}`,
+`audio.input.turn_detection: {type: "semantic_vad", eagerness: "low"}`,
+`audio.output.voice`, `instructions`, function `tools` and `tool_choice: "auto"`.
+The [voice activity detection guide](https://developers.openai.com/api/docs/guides/realtime-vad)
+documents low eagerness as waiting longest (up to 8 s) before ending the
+person's turn, and near-field noise reduction suits a handset held at the ear.
+Semantic VAD's `create_response` and `interrupt_response` default to true; the
+voice session does not override them. The dictation session keeps server VAD
+and its pinned bytes. The supplied voice/instructions/tools belong to the
 module, not a second set of engine defaults. The fixture supplies `marin`.
 
 **Accepted documentation ambiguity:** the specialized
@@ -393,12 +398,15 @@ The preceding live observation, not a new vendor provenance guarantee, remains
 the reason that a matching session id proves binding for this module.
 
 The same reference allows updates at any time except changing the model; voice
-can change only before audio output. Mid-call updates here change instructions
-only. Successful updates yield
+can change only before audio output. Successful updates yield
 [`session.updated`](https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated),
 containing the effective configuration; an error is not an acknowledgement.
-The call runtime tracks the installed context-pack version and correlates
-rejected updates with the client event id it sent.
+The voice-front runtime does not rewrite instructions during a call: they open
+the model's cached prefix, so a rewrite would re-bill the whole call uncached.
+New context goes on the tail instead, as one system-role
+[`conversation.item.create`](https://developers.openai.com/api/reference/resources/realtime/client-events#conversation.item.create)
+message per update, whose content is `input_text` only. The runtime correlates
+a rejected item with the client event id it sent.
 
 The [server-controls WebRTC guide](https://developers.openai.com/api/docs/guides/realtime-server-controls#with-webrtc)
 uses the call id in `wss://api.openai.com/v1/realtime?call_id=...` and says the
@@ -469,11 +477,6 @@ records remains unresolved; this boundary does not resolve it.
 Dictation still uses its original `Observed` response measurements.
 
 ### 5. Errors and session length: documented envelope, owner policy
-
-The final voice smoke must also confirm that `session.updated` echoes our
-instructions byte for byte. Runtime context confirmation uses exact text, not
-the write's completion or an unrelated phone-side update. A changed or missing
-echo must fail the smoke: it would prevent a sent pack version being installed.
 
 The [error reference](https://developers.openai.com/api/reference/resources/realtime/server-events#error)
 says “Most errors are recoverable and the session will stay open”, not every

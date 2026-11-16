@@ -1,11 +1,16 @@
 //! Context pack admission, ranking and stable versioning.
 
 mod builder;
+mod front;
 mod inputs;
 mod service;
 mod version;
 
-pub use builder::{ContextBuilder, ContextConfig};
+pub use builder::{ContextBuilder, ContextConfig, FRONT_PACK_MAX_BYTES};
+pub use front::{
+    Board, BoardItem, BoardLane, FrontParts, FrontRecent, RecentLines, FRONT_RECENT_TOKENS,
+    FRONT_SUMMARIES, FRONT_SUMMARY_TOKENS,
+};
 pub use inputs::{
     ContextInputError, ContextInputs, HeadSession, MagicContext, OwnedRepository, RegisteredAgent,
     RegisteredNames, RegisteredProject, Summary,
@@ -18,7 +23,7 @@ mod tests;
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{
-    bias::{ContextAnswer, ContextRequest},
+    bias::{ContextAnswer, ContextRequest, PackPurpose},
     errors::Refusal,
 };
 
@@ -55,6 +60,20 @@ pub trait ContextService: Send + Sync {
         _request: ContextRequest,
     ) -> Result<ContextAnswer, Refusal> {
         Err(not_implemented("context.for_agent"))
+    }
+    /// The voice front's pack for one live call. The call's id is what admits
+    /// the board read, so a pack asked for without one has no board.
+    async fn front_for_call(
+        &self,
+        principal: &str,
+        agent_id: &str,
+        _call_id: &str,
+    ) -> Result<ContextAnswer, Refusal> {
+        self.for_agent(
+            principal,
+            ContextRequest::new(agent_id.to_owned(), PackPurpose::Front),
+        )
+        .await
     }
 }
 

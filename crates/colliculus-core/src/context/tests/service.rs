@@ -23,6 +23,8 @@ struct State {
     head: Result<Option<HeadSession>, ContextInputError>,
     summaries: Result<Vec<Summary>, ContextInputError>,
     memories: Result<Vec<String>, ContextInputError>,
+    recent: Result<RecentLines, ContextInputError>,
+    board: Result<Board, ContextInputError>,
     calls: Vec<String>,
 }
 
@@ -45,6 +47,8 @@ impl Inputs {
                 text: String::new(),
             }]),
             memories: Ok(vec!["MemoryName".into()]),
+            recent: Err(ContextInputError::Unavailable),
+            board: Err(ContextInputError::Unavailable),
             calls: vec![],
         })))
     }
@@ -70,12 +74,31 @@ impl ContextInputs for Inputs {
         &self,
         session: &HeadSession,
         budget_tokens: u64,
+        newest: Option<u32>,
     ) -> Result<Vec<Summary>, ContextInputError> {
+        let mut state = self.0.lock().unwrap();
+        let newest = newest.map(|n| format!(":newest{n}")).unwrap_or_default();
+        state.calls.push(format!(
+            "summaries:{}:{budget_tokens}{newest}",
+            session.session
+        ));
+        state.summaries.clone()
+    }
+    async fn recent(
+        &self,
+        session: &HeadSession,
+        budget_tokens: u64,
+    ) -> Result<RecentLines, ContextInputError> {
         let mut state = self.0.lock().unwrap();
         state
             .calls
-            .push(format!("summaries:{}:{budget_tokens}", session.session));
-        state.summaries.clone()
+            .push(format!("recent:{}:{budget_tokens}", session.session));
+        state.recent.clone()
+    }
+    async fn board(&self, agent_id: &str, call_id: &str) -> Result<Board, ContextInputError> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("board:{agent_id}:{call_id}"));
+        state.board.clone()
     }
     async fn memories(
         &self,
@@ -413,4 +436,123 @@ async fn shutdown_joins_input_ownership_once_and_prevents_further_builds() {
         "context_unavailable"
     );
     assert_eq!(inputs.0.lock().unwrap().calls, ["shutdown"]);
+}
+
+#[tokio::test]
+async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one() {
+    use crate::context::{Board, RecentLines};
+    use cortexkit_role_media::bias::ContextAnswer;
+    let inputs = Inputs::new();
+    let service = inputs.service();
+    {
+        let mut state = inputs.0.lock().unwrap();
+        state.summaries = Ok(vec![Summary {
+            title: "Parser".into(),
+            text: "## 5-6 · Parser\nFixed it.".into(),
+        }]);
+        state.recent = Ok(RecentLines {
+            text: "[5-6] A: Fixed.\n[7] U: Thanks.".into(),
+            from_message: Some(5),
+            through_message: Some(7),
+            tokens: 9,
+            summarized_through: Some(6),
+            cut: false,
+        });
+        state.board = Ok(Board {
+            board_seq: 3,
+            lanes: vec![],
+        });
+    }
+    let front = |answer: ContextAnswer| match answer {
+        ContextAnswer::Front(pack) => pack,
+        _ => panic!("expected front pack"),
+    };
+    let pack = front(
+        service
+            .front_for_call("reserved:callosum", "agent", "invented-call")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        pack.recent,
+        json!({"summaries":["## 5-6 · Parser\nFixed it."],"lines":"[7] U: Thanks.",
+               "through_message":7,"summarized_through":6})
+    );
+    assert_eq!(pack.board, json!({"board_seq":3,"lanes":[]}));
+    let mut calls = inputs.0.lock().unwrap().calls.clone();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "board:agent:invented-call",
+            "locate:agent",
+            "recent:first:10000",
+            "registered",
+            "summaries:first:4096:newest4",
+        ]
+    );
+    // Without a call there is no lease to admit a board read.
+    inputs.0.lock().unwrap().calls.clear();
+    let pack = front(
+        service
+            .for_agent(
+                "reserved:callosum",
+                ContextRequest::new("agent".into(), PackPurpose::Front),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pack.board, json!({}));
+    assert_eq!(pack.recent["through_message"], 7);
+    assert!(!inputs
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|call| call.starts_with("board")));
+    // Each refused or failed part is left out; the pack still builds.
+    for (summaries, recent, board) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut state = inputs.0.lock().unwrap();
+        state.summaries = if summaries {
+            Err(ContextInputError::UnknownSession)
+        } else {
+            Ok(vec![])
+        };
+        state.recent = if recent {
+            Err(ContextInputError::Transient {
+                retry_after_ms: Some(2000),
+            })
+        } else {
+            Ok(RecentLines::default())
+        };
+        state.board = if board {
+            Err(ContextInputError::Unavailable)
+        } else {
+            Ok(Board::default())
+        };
+        drop(state);
+        let pack = front(
+            service
+                .front_for_call("reserved:callosum", "agent", "invented-call")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(pack.recent.get("summaries").is_none(), summaries);
+        assert_eq!(pack.recent.get("lines").is_none(), recent);
+        assert_eq!(pack.board == json!({}), board);
+    }
+    inputs.0.lock().unwrap().head = Ok(None);
+    let pack = front(
+        service
+            .front_for_call("reserved:callosum", "agent", "invented-call")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pack.recent, json!({}));
+    assert_eq!(pack.persona, "Agent");
 }

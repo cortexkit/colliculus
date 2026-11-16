@@ -308,8 +308,13 @@ fn session_body(config: SessionConfig) -> Result<String, EngineFailure> {
             serde_json::to_string(&serde_json::json!({
                 "type": "realtime", "model": config.model,
                 "audio": {
+                    // A handset held at the ear. Semantic turn detection at low
+                    // eagerness lets the person pause mid-thought without being
+                    // cut off; the default interrupt_response stays on, so the
+                    // person can still talk over the voice.
                     "input": {"transcription": {"model": config.transcription_model},
-                              "turn_detection": {"type": "server_vad"}},
+                              "noise_reduction": {"type": "near_field"},
+                              "turn_detection": {"type": "semantic_vad", "eagerness": "low"}},
                     "output": {"voice": config.voice},
                 },
                 "instructions": config.instructions, "tools": tools, "tool_choice": "auto",
@@ -457,6 +462,12 @@ impl CallSender for Sender {
             ClientEvent::SessionUpdate { instructions } => serde_json::json!({
                 "event_id": event_id, "type": "session.update",
                 "session": {"type": "realtime", "instructions": instructions},
+            }),
+            // System messages accept only input_text content.
+            ClientEvent::SystemMessage { text } => serde_json::json!({
+                "event_id": event_id, "type": "conversation.item.create",
+                "item": {"type": "message", "role": "system",
+                         "content": [{"type": "input_text", "text": text}]},
             }),
         };
         let mut closed = self.closed.clone();

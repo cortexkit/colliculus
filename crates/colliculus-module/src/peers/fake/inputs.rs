@@ -71,6 +71,12 @@ impl ContextInputs for RecordingContextInputs {
     async fn summaries(&self, params: Value) -> Result<Value, PeerError> {
         self.read("context.summaries", params)
     }
+    async fn recent(&self, params: Value) -> Result<Value, PeerError> {
+        self.read("context.recent", params)
+    }
+    async fn head_reader_board(&self, params: Value) -> Result<Value, PeerError> {
+        self.read("head_reader.board", params)
+    }
     async fn catalog_list(&self) -> Result<Value, PeerError> {
         self.read("catalog_list", json!({}))
     }

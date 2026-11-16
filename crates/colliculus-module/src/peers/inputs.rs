@@ -13,5 +13,7 @@ pub trait ContextInputs: Send + Sync {
     async fn head_reader_end(&self, params: Value) -> Result<Value, PeerError>;
     async fn memories(&self, params: Value) -> Result<Value, PeerError>;
     async fn summaries(&self, params: Value) -> Result<Value, PeerError>;
+    async fn recent(&self, params: Value) -> Result<Value, PeerError>;
+    async fn head_reader_board(&self, params: Value) -> Result<Value, PeerError>;
     async fn catalog_list(&self) -> Result<Value, PeerError>;
 }

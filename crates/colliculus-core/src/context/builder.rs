@@ -1,4 +1,4 @@
-use super::{version, MagicContext, RegisteredNames};
+use super::{version, FrontParts, MagicContext, RegisteredNames};
 use cortexkit_role_media::{
     bias::{BiasPack, BiasTerm, ContextAnswer, FrontPack, MediaPrivacy, Privacy, PrivacyRule},
     describe::Kind,
@@ -6,6 +6,12 @@ use cortexkit_role_media::{
     MESSAGE_MAX,
 };
 use std::collections::BTreeMap;
+
+/// The voice front pack's own byte cap. `pack_max_bytes` sizes speech-bias
+/// packs; a front pack is sized by its token budgets instead (summaries, chunk
+/// lines and board), and at full size it can pass that cap. The contract's
+/// message limit is the only bound it must respect.
+pub const FRONT_PACK_MAX_BYTES: usize = MESSAGE_MAX;
 
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
@@ -144,28 +150,53 @@ impl ContextBuilder {
         }
     }
 
-    pub fn build_front(&self, persona: &str, built_at_ms: u64) -> Result<ContextAnswer, Refusal> {
-        let mut pack = FrontPack::new(
-            String::new(),
-            persona.into(),
-            vec![],
-            serde_json::json!({}),
-            serde_json::json!({}),
-            built_at_ms,
-            self.config.privacy.clone(),
-        );
-        pack.version = version::front(&pack);
-        let answer = ContextAnswer::Front(pack);
-        if self.fits(&answer)? {
-            Ok(answer)
-        } else {
-            Err(pack_too_large())
+    /// The voice front's pack. Each part already missing from `parts` stays out;
+    /// a pack that is still too large sheds the board, then the chunk lines,
+    /// then the summaries, so the call always starts with what fits.
+    pub fn build_front(
+        &self,
+        persona: &str,
+        parts: &FrontParts,
+        built_at_ms: u64,
+    ) -> Result<ContextAnswer, Refusal> {
+        let mut parts = parts.clone();
+        loop {
+            let recent = parts.recent();
+            let mut pack = FrontPack::new(
+                String::new(),
+                persona.into(),
+                vec![],
+                parts
+                    .board
+                    .as_ref()
+                    .map(|board| serde_json::to_value(board).map_err(|_| internal_error()))
+                    .transpose()?
+                    .unwrap_or_else(|| serde_json::json!({})),
+                serde_json::to_value(&recent).map_err(|_| internal_error())?,
+                built_at_ms,
+                self.config.privacy.clone(),
+            );
+            pack.version = version::front(&pack);
+            let answer = ContextAnswer::Front(pack);
+            if self.fits(&answer)? {
+                return Ok(answer);
+            }
+            if parts.board.take().is_none()
+                && parts.recent.take().is_none()
+                && parts.summaries.take().is_none()
+            {
+                return Err(pack_too_large());
+            }
         }
     }
 
     pub(super) fn fits(&self, answer: &ContextAnswer) -> Result<bool, Refusal> {
         let bytes = serde_json::to_vec(answer).map_err(|_| internal_error())?;
-        Ok(bytes.len() <= self.config.pack_max_bytes.min(MESSAGE_MAX))
+        let limit = match answer {
+            ContextAnswer::Front(_) => FRONT_PACK_MAX_BYTES,
+            _ => self.config.pack_max_bytes.min(MESSAGE_MAX),
+        };
+        Ok(bytes.len() <= limit)
     }
 }
 

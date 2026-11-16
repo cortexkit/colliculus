@@ -1,8 +1,8 @@
 use crate::peers::{ContextInputs as PeerInputs, PeerError};
 use async_trait::async_trait;
 use colliculus_core::context::{
-    ContextInputError, ContextInputs, HeadSession, OwnedRepository, RegisteredAgent,
-    RegisteredNames, RegisteredProject, Summary,
+    Board, ContextInputError, ContextInputs, HeadSession, OwnedRepository, RecentLines,
+    RegisteredAgent, RegisteredNames, RegisteredProject, Summary,
 };
 use cortexkit_agent_identity::{AgentFleetIdentityReply, Presence};
 use cortexkit_project_identity::{EnumerateReply, Outcome};
@@ -93,6 +93,11 @@ fn input_error(error: PeerError) -> ContextInputError {
         PeerError::Refused(value) => match value.get("code").and_then(Value::as_str) {
             Some("unknown_session") => ContextInputError::UnknownSession,
             Some("project_pending") => ContextInputError::ProjectPending,
+            Some("transient") => ContextInputError::Transient {
+                retry_after_ms: value
+                    .pointer("/detail/retry_after_ms")
+                    .and_then(Value::as_u64),
+            },
             _ => ContextInputError::Unavailable,
         },
         _ => ContextInputError::Unavailable,
@@ -235,12 +240,17 @@ impl ContextInputs for DirectoryInputs {
         &self,
         session: &HeadSession,
         budget_tokens: u64,
+        newest: Option<u32>,
     ) -> Result<Vec<Summary>, ContextInputError> {
+        let mut params = json!({
+            "session": {"harness": session.harness, "session": session.session},
+            "budget_tokens": budget_tokens,
+        });
+        if let Some(newest) = newest {
+            params["newest"] = newest.into();
+        }
         self.peers
-            .summaries(json!({
-                "session": {"harness": session.harness, "session": session.session},
-                "budget_tokens": budget_tokens,
-            }))
+            .summaries(params)
             .await
             .and_then(decode::<Summaries>)
             .map(|reply| {
@@ -277,6 +287,29 @@ impl ContextInputs for DirectoryInputs {
                     .map(|memory| memory.text)
                     .collect()
             })
+            .map_err(input_error)
+    }
+
+    async fn recent(
+        &self,
+        session: &HeadSession,
+        budget_tokens: u64,
+    ) -> Result<RecentLines, ContextInputError> {
+        self.peers
+            .recent(json!({
+                "session": {"harness": session.harness, "session": session.session},
+                "budget_tokens": budget_tokens,
+            }))
+            .await
+            .and_then(decode::<RecentLines>)
+            .map_err(input_error)
+    }
+
+    async fn board(&self, agent_id: &str, call_id: &str) -> Result<Board, ContextInputError> {
+        self.peers
+            .head_reader_board(json!({"agent_id": agent_id, "call_id": call_id}))
+            .await
+            .and_then(decode::<Board>)
             .map_err(input_error)
     }
 }

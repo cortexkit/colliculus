@@ -511,3 +511,186 @@ async fn front_is_minimal_and_matching_versions_return_only_unchanged_and_versio
         json!({"unchanged": true, "version": first.version})
     );
 }
+
+/// Magic Context's own `mc-context-read/v1` replies, generated from its real
+/// handlers and copied unchanged; `SHA256SUMS` pins every file.
+fn mc_samples() -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mc-context-read-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    for line in sums.lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{name}");
+    }
+    root
+}
+
+/// Script one sample's reply as the route carries it: a result arrives as the
+/// reply body, a refusal as the module error.
+fn script_sample(fake: &RecordingContextInputs, name: &str) -> Value {
+    let sample: Value =
+        serde_json::from_slice(&std::fs::read(mc_samples().join(name)).unwrap()).unwrap();
+    let reply = match sample["response"].get("error") {
+        Some(error) => Err(PeerError::Refused(error.clone())),
+        None => Ok(sample["response"].clone()),
+    };
+    fake.script(sample["request"]["method"].as_str().unwrap(), vec![reply]);
+    sample
+}
+
+fn sample_head(sample: &Value) -> colliculus_core::context::HeadSession {
+    let session = &sample["request"]["params"]["session"];
+    colliculus_core::context::HeadSession {
+        runner_module: "invented-runner".into(),
+        harness: session["harness"].as_str().unwrap().into(),
+        session: session["session"].as_str().unwrap().into(),
+        residence_epoch: 1,
+    }
+}
+
+#[tokio::test]
+async fn magic_context_recent_and_newest_summaries_decode_real_samples_and_refusals() {
+    use colliculus_core::context::{ContextInputError, RecentLines};
+    let fake = RecordingContextInputs::new();
+    let inputs = DirectoryInputs::new(Arc::new(fake.clone()));
+
+    let sample = script_sample(&fake, "summaries-newest.json");
+    let params = &sample["request"]["params"];
+    let summaries = inputs
+        .summaries(
+            &sample_head(&sample),
+            params["budget_tokens"].as_u64().unwrap(),
+            Some(params["newest"].as_u64().unwrap() as u32),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.calls().last().unwrap().params, *params);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|summary| summary.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "## 5-6 · The off-by-one fix\nThe off-by-one fix: the full account.",
+            "## 3-4 · Reading and testing the parser\nReading and testing the parser: the full account.",
+        ]
+    );
+
+    for name in ["recent.json", "recent-cut.json"] {
+        let sample = script_sample(&fake, name);
+        let params = &sample["request"]["params"];
+        let recent = inputs
+            .recent(
+                &sample_head(&sample),
+                params["budget_tokens"].as_u64().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fake.calls().last().unwrap().params, *params);
+        let result = &sample["response"]["result"];
+        assert_eq!(
+            recent,
+            RecentLines {
+                text: result["text"].as_str().unwrap().into(),
+                from_message: result["from_message"].as_u64(),
+                through_message: result["through_message"].as_u64(),
+                tokens: result["tokens"].as_u64().unwrap(),
+                summarized_through: Some(6),
+                cut: name == "recent-cut.json",
+            }
+        );
+        let kept = recent.after(recent.summarized_through);
+        if name == "recent.json" {
+            // Messages 1-6 are covered by the newest summary.
+            assert!(kept.starts_with("[7] U: Now explain the fix:"));
+            assert!(!kept.contains("[1] U:") && !kept.contains("[2-6] A:"));
+            assert_eq!(kept.lines().count(), 4);
+        } else {
+            assert_eq!(kept, recent.text);
+            assert!(kept.starts_with("[10] A: … "));
+        }
+    }
+
+    let sample = script_sample(&fake, "recent-unknown-session.json");
+    assert_eq!(
+        inputs.recent(&sample_head(&sample), 1000).await,
+        Err(ContextInputError::UnknownSession)
+    );
+    let sample = script_sample(&fake, "recent-transient.json");
+    assert_eq!(
+        inputs.recent(&sample_head(&sample), 1000).await,
+        Err(ContextInputError::Transient {
+            retry_after_ms: Some(2000)
+        })
+    );
+}
+
+// Prefrontal's `head_reader.board` reply, written from the shape its owner
+// announced before real-handler samples existed. When those samples land,
+// copy them beside the Magic Context ones and replay them here instead.
+#[tokio::test]
+async fn prefrontal_board_decodes_the_announced_reply_shape() {
+    use colliculus_core::context::{Board, BoardItem, BoardLane, ContextInputError};
+    let fake = RecordingContextInputs::new();
+    let inputs = DirectoryInputs::new(Arc::new(fake.clone()));
+    fake.script(
+        "head_reader.board",
+        vec![
+            Ok(json!({"result": {"agent_id": "invented-agent", "board_seq": 12, "lanes": [
+                {"title": "Parser", "status": "active", "done": 3, "items": [
+                    {"text": "Fix the off-by-one", "state": "open"},
+                    {"text": "Release notes", "state": "blocked", "waiting_on": "review", "eta": "tomorrow"}
+                ]}
+            ]}})),
+            Ok(json!({"result": {"agent_id": "invented-agent", "board_seq": 13, "lanes": []}})),
+            Err(PeerError::Refused(
+                json!({"code": "no_lease", "message": "invented refusal"}),
+            )),
+        ],
+    );
+    let board = inputs
+        .board("invented-agent", "invented-call")
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.calls()[0].params,
+        json!({"agent_id": "invented-agent", "call_id": "invented-call"})
+    );
+    assert_eq!(
+        board,
+        Board {
+            board_seq: 12,
+            lanes: vec![BoardLane {
+                title: "Parser".into(),
+                status: "active".into(),
+                done: 3,
+                items: vec![
+                    BoardItem {
+                        text: "Fix the off-by-one".into(),
+                        state: "open".into(),
+                        waiting_on: None,
+                        eta: None,
+                    },
+                    BoardItem {
+                        text: "Release notes".into(),
+                        state: "blocked".into(),
+                        waiting_on: Some(json!("review")),
+                        eta: Some(json!("tomorrow")),
+                    },
+                ],
+            }],
+        }
+    );
+    assert_eq!(
+        board.render(),
+        "- Parser (active, 3 done)\n  - [open] Fix the off-by-one\n  - [blocked] Release notes (waiting on review) (eta tomorrow)"
+    );
+    let empty = inputs.board("invented-agent", "invented-call").await.unwrap();
+    assert_eq!((empty.board_seq, empty.lanes.len()), (13, 0));
+    assert_eq!(
+        inputs.board("invented-agent", "invented-call").await,
+        Err(ContextInputError::Unavailable)
+    );
+}

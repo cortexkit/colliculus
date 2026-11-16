@@ -57,11 +57,15 @@ pub(super) fn bias(pack: &BiasPack) -> String {
 }
 
 pub(super) fn front(pack: &FrontPack) -> String {
-    // Front packs are deliberately minimal: no memories and empty board/recent.
+    // Front packs never carry memories. Board and recent are objects the
+    // builder fills in a fixed member order, so their JSON text is stable.
+    let json = |value: &serde_json::Value| serde_json::to_string(value).expect("value JSON");
     let content = format!(
-        "{{\"board\":{{}},\"memories\":[],\"persona\":{},\"privacy\":{},\"recent\":{{}}}}",
+        "{{\"board\":{},\"memories\":[],\"persona\":{},\"privacy\":{},\"recent\":{}}}",
+        json(&pack.board),
         string(&pack.persona),
-        privacy(&pack.privacy)
+        privacy(&pack.privacy),
+        json(&pack.recent)
     );
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }

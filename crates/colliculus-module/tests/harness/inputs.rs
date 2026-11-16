@@ -80,6 +80,12 @@ impl ContextInputs for HarnessInputs {
     async fn summaries(&self, params: Value) -> Result<Value, PeerError> {
         self.recording.summaries(params).await
     }
+    async fn recent(&self, params: Value) -> Result<Value, PeerError> {
+        self.recording.recent(params).await
+    }
+    async fn head_reader_board(&self, params: Value) -> Result<Value, PeerError> {
+        self.recording.head_reader_board(params).await
+    }
     async fn catalog_list(&self) -> Result<Value, PeerError> {
         self.recording.catalog_list().await
     }

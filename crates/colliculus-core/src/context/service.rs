@@ -1,6 +1,7 @@
 use super::{
     builder::{pack_too_large, unknown_agent},
-    ContextBuilder, ContextConfig, ContextInputError, ContextInputs, ContextService, MagicContext,
+    ContextBuilder, ContextConfig, ContextInputError, ContextInputs, ContextService, FrontParts,
+    MagicContext, FRONT_RECENT_TOKENS, FRONT_SUMMARIES, FRONT_SUMMARY_TOKENS,
 };
 use crate::clock::Clock;
 use async_trait::async_trait;
@@ -51,7 +52,7 @@ impl PackContextService {
         };
         // Neither failed nor pending reads are cached here. In particular,
         // project_pending retries memories on the next build without delaying it.
-        let summaries = self.inputs.summaries(&session, 4096).await;
+        let summaries = self.inputs.summaries(&session, 4096, None).await;
         let memories = self.inputs.memories(&session, "bias", 4096).await;
         if matches!(summaries, Err(ContextInputError::UnknownSession))
             || matches!(memories, Err(ContextInputError::UnknownSession))
@@ -61,6 +62,60 @@ impl PackContextService {
         MagicContext {
             summaries: summaries.unwrap_or_default(),
             memories: memories.unwrap_or_default(),
+        }
+    }
+
+    /// Read every part of the voice front's pack at once. A part whose read
+    /// fails or is refused is left out and its reason logged: a call never
+    /// fails because Magic Context or prefrontal is down.
+    async fn front_parts(&self, agent_id: &str, call_id: Option<&str>) -> FrontParts {
+        let omitted = |part: &str, reason: &str| {
+            tracing::warn!(agent_id, part, reason, "voice front pack part omitted");
+        };
+        let board = async {
+            match call_id {
+                Some(call_id) => self
+                    .inputs
+                    .board(agent_id, call_id)
+                    .await
+                    .inspect_err(|error| omitted("board", error.reason()))
+                    .ok(),
+                None => None,
+            }
+        };
+        let magic = async {
+            let session = match self.inputs.locate_head(agent_id).await {
+                Ok(Some(session)) => session,
+                Ok(None) => {
+                    omitted("summaries", "no_head");
+                    omitted("recent", "no_head");
+                    return (None, None);
+                }
+                Err(error) => {
+                    omitted("summaries", error.reason());
+                    omitted("recent", error.reason());
+                    return (None, None);
+                }
+            };
+            let (summaries, recent) = tokio::join!(
+                self.inputs
+                    .summaries(&session, FRONT_SUMMARY_TOKENS, Some(FRONT_SUMMARIES)),
+                self.inputs.recent(&session, FRONT_RECENT_TOKENS),
+            );
+            (
+                summaries
+                    .inspect_err(|error| omitted("summaries", error.reason()))
+                    .ok(),
+                recent
+                    .inspect_err(|error| omitted("recent", error.reason()))
+                    .ok(),
+            )
+        };
+        let (board, (summaries, recent)) = tokio::join!(board, magic);
+        FrontParts {
+            summaries,
+            recent,
+            board,
         }
     }
 }
@@ -122,6 +177,31 @@ impl ContextService for PackContextService {
         principal: &str,
         request: ContextRequest,
     ) -> Result<ContextAnswer, Refusal> {
+        self.answer(principal, request, None).await
+    }
+
+    async fn front_for_call(
+        &self,
+        principal: &str,
+        agent_id: &str,
+        call_id: &str,
+    ) -> Result<ContextAnswer, Refusal> {
+        self.answer(
+            principal,
+            ContextRequest::new(agent_id.to_owned(), PackPurpose::Front),
+            Some(call_id),
+        )
+        .await
+    }
+}
+
+impl PackContextService {
+    async fn answer(
+        &self,
+        principal: &str,
+        request: ContextRequest,
+        call_id: Option<&str>,
+    ) -> Result<ContextAnswer, Refusal> {
         let closed = self.closed.read().await;
         if *closed {
             return Err(unavailable("context_unavailable"));
@@ -171,8 +251,9 @@ impl ContextService for PackContextService {
             self.builder
                 .build_bias(&request.agent_id, &names, &magic, self.clock.now_ms())?
         } else {
+            let parts = self.front_parts(&request.agent_id, call_id).await;
             self.builder
-                .build_front(&agent.display_name, self.clock.now_ms())?
+                .build_front(&agent.display_name, &parts, self.clock.now_ms())?
         };
         let version = match &answer {
             ContextAnswer::Bias(pack) => &pack.version,

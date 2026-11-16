@@ -1,3 +1,4 @@
+use super::{Board, RecentLines};
 use async_trait::async_trait;
 use cortexkit_role_media::errors::Refusal;
 
@@ -58,6 +59,23 @@ pub enum ContextInputError {
     Unavailable,
     UnknownSession,
     ProjectPending,
+    /// The peer is still preparing what was asked for, such as Magic Context
+    /// reading a session's transcript; asking again after the wait may succeed.
+    Transient {
+        retry_after_ms: Option<u64>,
+    },
+}
+
+impl ContextInputError {
+    /// A content-free name for logs.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::UnknownSession => "unknown_session",
+            Self::ProjectPending => "project_pending",
+            Self::Transient { .. } => "transient",
+        }
+    }
 }
 
 /// Peer acquisition stays outside the pure pack builder. Implementations may cache
@@ -68,11 +86,24 @@ pub trait ContextInputs: Send + Sync {
     async fn registered_names(&self) -> Result<RegisteredNames, ContextInputError>;
     /// A refused location is None, not a previously located session.
     async fn locate_head(&self, agent_id: &str) -> Result<Option<HeadSession>, ContextInputError>;
+    /// Without `newest`, the summaries come folded as the session's history
+    /// head folds them; with it, they are the newest that many at full text.
+    /// Either way they come newest first.
     async fn summaries(
         &self,
         session: &HeadSession,
         budget_tokens: u64,
+        newest: Option<u32>,
     ) -> Result<Vec<Summary>, ContextInputError>;
+    /// The session's newest messages as Magic Context's chunk lines.
+    async fn recent(
+        &self,
+        session: &HeadSession,
+        budget_tokens: u64,
+    ) -> Result<RecentLines, ContextInputError>;
+    /// The agent's open board. Prefrontal admits the read only while the named
+    /// voice call holds the agent's head-reader lease.
+    async fn board(&self, agent_id: &str, call_id: &str) -> Result<Board, ContextInputError>;
     async fn memories(
         &self,
         session: &HeadSession,

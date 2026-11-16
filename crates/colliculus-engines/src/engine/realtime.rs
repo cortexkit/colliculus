@@ -219,9 +219,19 @@ pub struct VendorError {
 }
 
 pub enum ClientEvent {
-    FunctionOutput { call_id: String, output: String },
+    FunctionOutput {
+        call_id: String,
+        output: String,
+    },
     ResponseCreate,
-    SessionUpdate { instructions: String },
+    SessionUpdate {
+        instructions: String,
+    },
+    /// A system-role message appended to the conversation. Unlike new
+    /// instructions, it leaves the model's cached prefix intact.
+    SystemMessage {
+        text: String,
+    },
 }
 
 #[async_trait]

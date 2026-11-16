@@ -134,6 +134,19 @@ impl ContextInputs for SubcContextInputs {
     async fn summaries(&self, params: Value) -> Result<Value, PeerError> {
         read(self.magic.as_ref(), "context.summaries", params).await
     }
+    async fn recent(&self, params: Value) -> Result<Value, PeerError> {
+        read(self.magic.as_ref(), "context.recent", params).await
+    }
+    async fn head_reader_board(&self, params: Value) -> Result<Value, PeerError> {
+        // A board read sits on a live call's path like the head lookup.
+        head_read(
+            self.heads.as_ref(),
+            self.head_timeout,
+            "head_reader.board",
+            params,
+        )
+        .await
+    }
     async fn catalog_list(&self) -> Result<Value, PeerError> {
         let catalog = self
             .consumer

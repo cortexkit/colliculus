@@ -4,6 +4,7 @@ use cortexkit_role_media::{
     describe::Kind,
 };
 
+mod front;
 mod service;
 
 fn names() -> RegisteredNames {
@@ -317,7 +318,9 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
         );
         assert!(rule.bias_remote);
     }
-    let front = builder.build_front("Agent", 100).unwrap();
+    let front = builder
+        .build_front("Agent", &FrontParts::default(), 100)
+        .unwrap();
     let ContextAnswer::Front(front) = front else {
         panic!("expected front pack")
     };
@@ -330,7 +333,10 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
     assert_eq!(front.board, serde_json::json!({}));
     assert_eq!(front.recent, serde_json::json!({}));
     assert_ne!(front.version, pack.version);
-    let ContextAnswer::Front(changed) = builder.build_front("Other", 100).unwrap() else {
+    let ContextAnswer::Front(changed) = builder
+        .build_front("Other", &FrontParts::default(), 100)
+        .unwrap()
+    else {
         panic!("expected front pack")
     };
     assert_ne!(changed.version, front.version);
