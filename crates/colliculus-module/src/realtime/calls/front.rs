@@ -46,13 +46,30 @@ impl Calls {
     pub(super) async fn end_lease(&self, agent: &str, call: &str) {
         if let Some(front) = &self.front {
             // The head-lease service ignores stale call identities, so a late end cannot end a redial.
-            let _ = tokio::time::timeout(
+            let result = tokio::time::timeout(
                 self.timeout(),
                 front.leases.head_reader_end(
                     serde_json::json!({"agent_id":agent,"purpose":"voice_front","call_id":call}),
                 ),
             )
             .await;
+            let outcome = match &result {
+                Ok(Ok(value)) => {
+                    let reply = value.get("result").unwrap_or(value);
+                    if reply.get("outcome").and_then(serde_json::Value::as_str)
+                        == Some("not_current_call")
+                    {
+                        "not_current_call"
+                    } else if reply.get("ended").is_some() {
+                        "ended"
+                    } else {
+                        "unexpected_reply"
+                    }
+                }
+                Ok(Err(_)) => "peer_failed",
+                Err(_) => "timeout",
+            };
+            tracing::info!(call_id = call, agent_id = agent, outcome, "voice lease end");
         }
     }
 
@@ -75,7 +92,21 @@ impl Calls {
         let mut fork = self
             .prepare_fork(&request.agent_id)
             .await
-            .inspect_err(|error| log.refusal(error))?;
+            .inspect_err(|error| {
+                log.refusal(error);
+                tracing::warn!(
+                    call_id = request.call_id,
+                    agent_id = request.agent_id,
+                    reason = prepare_reason(error),
+                    "voice fork prepare failed"
+                );
+            })?;
+        tracing::info!(
+            call_id = request.call_id,
+            agent_id = request.agent_id,
+            fork_id = fork.id,
+            "voice fork prepared"
+        );
         let pack = self.front_pack(principal, &request.agent_id, model);
         match tokio::time::timeout(self.timeout(), pack)
             .await
@@ -170,18 +201,45 @@ impl Calls {
 
     pub(super) async fn end_fork(&self, fork: Option<Fork>) {
         if let Some(fork) = fork {
-            let _ = fork.runner.fork_end(&fork.id).await;
+            let result = fork.runner.fork_end(&fork.id).await;
+            tracing::info!(
+                agent_id = fork.agent,
+                fork_id = fork.id,
+                outcome = result
+                    .as_ref()
+                    .err()
+                    .map(runtime::error_kind)
+                    .unwrap_or("ended"),
+                "voice fork end"
+            );
         }
     }
 
     pub(super) async fn end_live_fork(&self, live: &Live, fork: Fork) {
         let result = fork.runner.fork_end(&fork.id).await;
+        tracing::info!(
+            call_id = live.log.call_id,
+            agent_id = fork.agent,
+            fork_id = fork.id,
+            outcome = result
+                .as_ref()
+                .err()
+                .map(runtime::error_kind)
+                .unwrap_or("ended"),
+            "voice fork end"
+        );
         if result.is_ok() || matches!(result, Err(RunnerError::Peer(PeerError::Refused(_)))) {
             self.fork_gone(live, &fork);
         }
     }
 
     pub(super) fn fork_gone(&self, live: &Live, fork: &Fork) {
+        tracing::info!(
+            call_id = live.log.call_id,
+            agent_id = fork.agent,
+            fork_id = fork.id,
+            "voice fork ended"
+        );
         if self
             .store
             .remove_fork(&live.record_id, &fork.record())
@@ -220,11 +278,23 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
                 let mut log = live.log.clone();
                 log.agent_id.clone_from(&agent);
                 log.refusal(error);
+                tracing::warn!(
+                    call_id = live.log.call_id,
+                    agent_id = agent,
+                    reason = prepare_reason(error),
+                    "voice fork prepare failed"
+                );
             })
             .ok();
         *generation += 1;
         live.prepare_epoch.store(*generation, SeqCst);
         if let Some(fork) = &prepared {
+            tracing::info!(
+                call_id = live.log.call_id,
+                agent_id = agent,
+                fork_id = fork.id,
+                "voice fork prepared"
+            );
             if owner
                 .store
                 .add_fork(&live.record_id, fork.record())
@@ -271,6 +341,12 @@ pub(super) async fn refresh(service: Arc<Calls>, live: Arc<Live>, agent: String)
 }
 
 pub(super) fn retire(service: &Arc<Calls>, live: &Arc<Live>, fork: Fork) {
+    tracing::info!(
+        call_id = live.log.call_id,
+        agent_id = fork.agent,
+        fork_id = fork.id,
+        "voice fork retired"
+    );
     if live.asking.lock().unwrap().as_ref() == Some(&fork.record()) {
         live.retiring.lock().unwrap().push(fork);
     } else {
@@ -302,6 +378,15 @@ fn front_unavailable(reason: &str) -> Refusal {
     let mut error = permanent("front_unavailable");
     error.detail.members.insert("reason".into(), reason.into());
     error
+}
+
+fn prepare_reason(error: &Refusal) -> &str {
+    error
+        .detail
+        .members
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&error.code)
 }
 
 fn voice_session(

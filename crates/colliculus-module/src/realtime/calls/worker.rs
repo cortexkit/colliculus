@@ -194,6 +194,22 @@ impl Calls {
         let written = self
             .store
             .end_call(&record.usage.principal, &call, self.now());
+        tracing::info!(
+            call_id = call,
+            agent_id = live
+                .target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|fork| fork.agent.as_str())
+                .unwrap_or_default(),
+            outcome = if written.is_ok() {
+                "recorded"
+            } else {
+                "storage_failed"
+            },
+            "voice usage recorded"
+        );
         live.answer.send_replace(Some(written.clone()));
         if written.is_ok() {
             let _ = live
@@ -254,6 +270,18 @@ impl Calls {
                     .store
                     .end_call(&record.usage.principal, &call, self.now())
                 {
+                    tracing::info!(
+                        call_id = call,
+                        agent_id = live
+                            .target
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|fork| fork.agent.as_str())
+                            .unwrap_or_default(),
+                        outcome = "recorded",
+                        "voice usage recorded"
+                    );
                     live.answer.send_replace(Some(Ok(answer)));
                     let _ = live.events.send(WatchEvent::new(
                         WatchType::Ended,

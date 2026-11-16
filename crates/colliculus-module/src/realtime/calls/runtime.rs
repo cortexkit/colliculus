@@ -148,26 +148,52 @@ impl Runtime {
                 }));
             }
         }
-        if self.pack.is_none()
-            && (live
+        if self.pack.is_none() {
+            let dirty = live
                 .context_dirty
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-                || service.now() >= self.context_at)
-        {
-            self.context_at = service.now().saturating_add(120_000);
-            let service = service.clone();
-            let principal = record.usage.principal.clone();
-            let model = record.usage.model.clone();
-            let agent = self.agent.clone();
-            self.pack = Some(Box::pin(async move {
-                tokio::time::timeout(
-                    service.timeout(),
-                    service.front_pack(&principal, &agent, &model),
-                )
-                .await
-                .unwrap_or_else(|_| Err(unavailable()))
-                .map(|(version, session)| (version, session.instructions))
-            }));
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
+            if dirty || service.now() >= self.context_at {
+                self.context_at = service.now().saturating_add(120_000);
+                let service = service.clone();
+                let principal = record.usage.principal.clone();
+                let model = record.usage.model.clone();
+                let agent = self.agent.clone();
+                let call_id = record.usage.call_id.clone().unwrap();
+                self.pack = Some(Box::pin(async move {
+                    tracing::info!(
+                        call_id,
+                        agent_id = agent,
+                        trigger = if dirty { "wake" } else { "timer" },
+                        "voice context refresh started"
+                    );
+                    let result = tokio::time::timeout(
+                        service.timeout(),
+                        service.front_pack(&principal, &agent, &model),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok((version, session))) => Ok((version, session.instructions)),
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                call_id,
+                                agent_id = agent,
+                                reason = error.code,
+                                "voice context refresh failed"
+                            );
+                            Err(error)
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                call_id,
+                                agent_id = agent,
+                                reason = "timeout",
+                                "voice context refresh failed"
+                            );
+                            Err(unavailable())
+                        }
+                    }
+                }));
+            }
         }
         if self.write.is_none() {
             self.continue_response();
@@ -183,11 +209,33 @@ impl Runtime {
                     },
                 };
                 let timeout = service.timeout();
+                let call_id = record.usage.call_id.clone().unwrap();
+                let agent_id = self.agent.clone();
                 self.write = Some(Box::pin(async move {
-                    let id = tokio::time::timeout(timeout, sender.send(event))
-                        .await
-                        .map_err(|_| ())?
-                        .map_err(|_| ())?;
+                    let started = tokio::time::Instant::now();
+                    let result = tokio::time::timeout(timeout, sender.send(event)).await;
+                    if let Write::Context { version, .. } = &write {
+                        match &result {
+                            Ok(Ok(_)) => tracing::info!(
+                                call_id,
+                                agent_id,
+                                pack_version = version,
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                "voice context refresh applied"
+                            ),
+                            _ => tracing::warn!(
+                                call_id,
+                                agent_id,
+                                reason = if result.is_err() {
+                                    "timeout"
+                                } else {
+                                    "vendor_send_failed"
+                                },
+                                "voice context refresh failed"
+                            ),
+                        }
+                    }
+                    let id = result.map_err(|_| ())?.map_err(|_| ())?;
                     Ok((id, write))
                 }));
             }
@@ -428,6 +476,16 @@ pub(super) fn refusal_code(error: &RunnerError) -> Option<&str> {
     }
 }
 
+pub(super) fn error_kind(error: &RunnerError) -> &str {
+    refusal_code(error).unwrap_or(match error {
+        RunnerError::Peer(PeerError::Unavailable) => "transport_unavailable",
+        RunnerError::Peer(PeerError::InvalidReply) => "invalid_reply",
+        RunnerError::Peer(PeerError::Refused(_)) => "runner_refused",
+        RunnerError::Timeout => "timeout",
+        RunnerError::Undeclared => "undeclared",
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     service: Arc<Calls>,
@@ -453,7 +511,8 @@ async fn ask(
         }
     }
     let _in_flight = InFlight(service.clone(), live.clone());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(45);
     if live
         .refresh_on_ask
         .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -489,9 +548,17 @@ async fn ask(
         };
         let id = format!("{call_id}/{next_id}");
         next_id += 1;
+        tracing::info!(
+            call_id,
+            agent_id = agent,
+            ask_id = id,
+            fork_id = fork.id,
+            "voice quick question asked"
+        );
         let mut attempts = 0;
         let mut sent = false;
         let mut recover = false;
+        let mut reason = "timeout".to_owned();
         loop {
             if tokio::time::Instant::now() >= deadline {
                 result.abandoned = true;
@@ -522,40 +589,63 @@ async fn ask(
                         result.output = reply.answer;
                     }
                     result.next_id = next_id;
+                    if result.answer.is_some() {
+                        tracing::info!(
+                            call_id,
+                            agent_id = agent,
+                            ask_id = id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "voice quick question answered"
+                        );
+                    } else {
+                        tracing::warn!(
+                            call_id,
+                            agent_id = agent,
+                            ask_id = id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            reason = "empty_answer",
+                            "voice quick question ended without answer"
+                        );
+                    }
                     return result;
                 }
-                Ok(Err(error)) => match refusal_code(&error) {
-                    Some("fork_ended" | "unknown_fork" | "fork_base_unavailable") => {
-                        recover = true;
-                        break;
-                    }
-                    Some("fork_busy") if !sent && was_abandoned => {
-                        recover = true;
-                        break;
-                    }
-                    Some("fork_busy") if sent => {
-                        if tokio::time::timeout_at(
-                            deadline,
-                            tokio::time::sleep(Duration::from_secs(1)),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            result.abandoned = true;
+                Ok(Err(error)) => {
+                    reason = error_kind(&error).to_owned();
+                    match refusal_code(&error) {
+                        Some("fork_ended" | "unknown_fork" | "fork_base_unavailable") => {
+                            recover = true;
                             break;
                         }
-                    }
-                    Some(_) => break,
-                    None => {
-                        attempts += 1;
-                        sent = true;
-                        if attempts >= 3 {
-                            result.abandoned = true;
+                        Some("fork_busy") if !sent && was_abandoned => {
+                            recover = true;
                             break;
                         }
+                        Some("fork_busy") if sent => {
+                            if tokio::time::timeout_at(
+                                deadline,
+                                tokio::time::sleep(Duration::from_secs(1)),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                result.abandoned = true;
+                                reason = "busy_exhausted".into();
+                                break;
+                            }
+                        }
+                        Some(_) => break,
+                        None => {
+                            attempts += 1;
+                            sent = true;
+                            if attempts >= 3 {
+                                result.abandoned = true;
+                                break;
+                            }
+                        }
                     }
-                },
+                }
                 Err(_) => {
+                    reason = "timeout".into();
                     attempts += 1;
                     sent = true;
                     if attempts >= 3 || tokio::time::Instant::now() >= deadline {
@@ -565,6 +655,14 @@ async fn ask(
                 }
             }
         }
+        tracing::warn!(
+            call_id,
+            agent_id = agent,
+            ask_id = id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            reason,
+            "voice quick question ended without answer"
+        );
         if !recover || recovered {
             break;
         }

@@ -3,6 +3,7 @@ use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall
 
 mod ending;
 mod handoffs;
+mod logging;
 
 #[tokio::test]
 async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {

@@ -189,11 +189,28 @@ pub(super) async fn deliver(
     urgent: bool,
     state: Progress,
 ) -> Outcome {
+    let terminal = |send_id: &str, agent_id: &str, outcome: Outcome, reason: &str| {
+        let outcome_name = match outcome {
+            Outcome::Clean => "Clean",
+            Outcome::Unobservable => "Unobservable",
+            Outcome::Unknown => "Unknown",
+            Outcome::Failed => "Failed",
+        };
+        tracing::info!(
+            call_id = live.log.call_id,
+            agent_id,
+            send_id,
+            outcome = outcome_name,
+            reason,
+            "voice handoff terminal"
+        );
+        outcome
+    };
     for resend in 0..2 {
         state.send_replace(State::Sending);
         let Some(target) = live.target.lock().unwrap().clone() else {
             state.send_replace(State::Failed);
-            return Outcome::Failed;
+            return terminal(&id, &live.log.agent_id, Outcome::Failed, "no_target");
         };
         let id = if resend == 0 {
             id.clone()
@@ -206,6 +223,13 @@ pub(super) async fn deliver(
             Delivery::Queue
         };
         let request = SendRequest::new(&message, &id).with_delivery(delivery);
+        tracing::info!(
+            call_id = live.log.call_id,
+            agent_id = target.agent,
+            send_id = id,
+            urgent,
+            "voice handoff sent"
+        );
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut unknown = false;
         let mut receipt: Option<SendReply> = None;
@@ -218,7 +242,12 @@ pub(super) async fn deliver(
                 Ok(Err(error)) if code(&error) == Some("scope_owner_mismatch") => {}
                 Ok(Err(error)) if code(&error).is_some() && !unknown => {
                     state.send_replace(State::Failed);
-                    return Outcome::Failed;
+                    return terminal(
+                        &id,
+                        &target.agent,
+                        Outcome::Failed,
+                        runtime::error_kind(&error),
+                    );
                 }
                 Ok(Err(error)) if code(&error).is_some() => {
                     match tokio::time::timeout_at(deadline, target.runner.send_status(&id)).await {
@@ -228,7 +257,7 @@ pub(super) async fn deliver(
                         }
                         Ok(Err(error)) if code(&error) == Some("unknown_send") => {
                             state.send_replace(State::Failed);
-                            return Outcome::Failed;
+                            return terminal(&id, &target.agent, Outcome::Failed, "unknown_send");
                         }
                         _ => {}
                     }
@@ -251,11 +280,12 @@ pub(super) async fn deliver(
             } else {
                 State::Failed
             });
-            return if unknown {
+            let outcome = if unknown {
                 Outcome::Unknown
             } else {
                 Outcome::Failed
             };
+            return terminal(&id, &target.agent, outcome, "timeout");
         };
         loop {
             if receipt
@@ -264,19 +294,27 @@ pub(super) async fn deliver(
                 .is_some_and(|delivery| delivery.r#as == "unknown")
             {
                 state.send_replace(State::Unknown);
-                return Outcome::Unknown;
+                return terminal(&id, &target.agent, Outcome::Unknown, "delivery_unknown");
             }
             match receipt.state.as_str() {
                 "not_delivered" if receipt.reason.as_deref() == Some(REASON_HOST_REFUSED) => {
                     // A proven host refusal cannot succeed under a new send identity.
                     state.send_replace(State::Failed);
-                    return Outcome::Failed;
+                    return terminal(&id, &target.agent, Outcome::Failed, REASON_HOST_REFUSED);
                 }
-                "not_delivered" => break,
+                "not_delivered" => {
+                    terminal(
+                        &id,
+                        &target.agent,
+                        Outcome::Failed,
+                        receipt.reason.as_deref().unwrap_or("not_delivered"),
+                    );
+                    break;
+                }
                 "active" | "finished" | "paused" => {
                     state.send_replace(State::Delivered);
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
-                        return Outcome::Unobservable;
+                        return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
                     if let Ok(run) = target
                         .runner
@@ -289,9 +327,10 @@ pub(super) async fn deliver(
                                 .as_ref()
                                 .is_some_and(|error| error.class == "handover_failed")
                             {
+                                terminal(&id, &target.agent, Outcome::Failed, "handover_failed");
                                 break;
                             }
-                            return Outcome::Clean;
+                            return terminal(&id, &target.agent, Outcome::Clean, &run.state);
                         }
                     }
                 }
@@ -300,7 +339,7 @@ pub(super) async fn deliver(
                 }
                 _ => {
                     state.send_replace(State::Unknown);
-                    return Outcome::Unknown;
+                    return terminal(&id, &target.agent, Outcome::Unknown, &receipt.state);
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -320,9 +359,29 @@ pub(super) async fn end(live: Arc<Live>, call: String, principal: String, messag
     let prefix = prefix.rsplit_once('-').unwrap().0;
     let (state, _) = watch::channel(State::Sending);
     let state = Progress(state, Arc::new(Notify::new()));
-    let _ = tokio::time::timeout(
+    let send_id = format!("{prefix}-end");
+    let result = tokio::time::timeout(
         Duration::from_secs(90),
-        deliver(live, format!("{prefix}-end"), message, false, state),
+        deliver(live.clone(), send_id.clone(), message, false, state),
     )
     .await;
+    let outcome = match result {
+        Ok(Outcome::Clean) => "Clean",
+        Ok(Outcome::Unobservable) => "Unobservable",
+        Ok(Outcome::Unknown) | Err(_) => "Unknown",
+        Ok(Outcome::Failed) => "Failed",
+    };
+    tracing::info!(
+        call_id = call,
+        agent_id = live
+            .target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|fork| fork.agent.as_str())
+            .unwrap_or_default(),
+        send_id,
+        outcome,
+        "voice transcript sent"
+    );
 }

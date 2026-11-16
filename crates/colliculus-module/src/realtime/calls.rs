@@ -107,13 +107,24 @@ impl Calls {
             if live.closing.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            if live
-                .target
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|fork| wake.matches(&fork.agent, &fork.target))
-            {
+            if live.target.lock().unwrap().as_ref().is_some_and(|fork| {
+                if !wake.matches(&fork.agent, &fork.target) {
+                    return false;
+                }
+                let wake_kind = match wake {
+                    crate::peers::bus::wakes::Wake::Board(_) => "board",
+                    crate::peers::bus::wakes::Wake::Memory => "memory",
+                    crate::peers::bus::wakes::Wake::Turn(_) => "turn",
+                    crate::peers::bus::wakes::Wake::Catalog => unreachable!(),
+                };
+                tracing::info!(
+                    call_id = live.log.call_id,
+                    agent_id = fork.agent,
+                    wake_kind,
+                    "voice bus wake matched"
+                );
+                true
+            }) {
                 live.context_dirty
                     .store(true, std::sync::atomic::Ordering::Release);
                 live.context_wake.notify_one();
@@ -394,14 +405,26 @@ impl Calls {
             .ok()
             .map(|(_, engine)| engine)
         {
-            self.hangup_at(
-                &record.base_url,
-                &record.usage.provider,
-                &record.admission.account.credential_id,
-                &binding.request.vendor_session_id,
-                engine,
-            )
-            .await;
+            let outcome = self
+                .hangup_at(
+                    &record.base_url,
+                    &record.usage.provider,
+                    &record.admission.account.credential_id,
+                    &binding.request.vendor_session_id,
+                    engine,
+                )
+                .await;
+            tracing::info!(
+                call_id = record.usage.call_id.as_deref().unwrap_or_default(),
+                outcome,
+                "voice vendor hangup"
+            );
+        } else {
+            tracing::info!(
+                call_id = record.usage.call_id.as_deref().unwrap_or_default(),
+                outcome = "engine_unavailable",
+                "voice vendor hangup"
+            );
         }
     }
     async fn hangup_at(
@@ -411,7 +434,7 @@ impl Calls {
         credential_id: &str,
         call_id: &str,
         engine: Arc<dyn RealtimeEngine>,
-    ) {
+    ) -> &'static str {
         let attempt = async {
             let url = colliculus_engines::openai::realtime::hangup_url(base, call_id)
                 .map_err(|_| unavailable())?;
@@ -425,7 +448,11 @@ impl Calls {
                 .await
                 .map_err(|error| refusal(outcome::failure(&error)))
         };
-        let _ = tokio::time::timeout(self.timeout(), attempt).await;
+        match tokio::time::timeout(self.timeout(), attempt).await {
+            Ok(Ok(())) => "completed",
+            Ok(Err(_)) => "failed",
+            Err(_) => "timeout",
+        }
     }
 
     fn engine(&self, model: &str) -> Result<(Engine, Arc<dyn RealtimeEngine>), Refusal> {
