@@ -350,7 +350,9 @@ async fn catalog_reads_use_fusiform_tool_surface_and_enveloped_reply() {
     consumer.close().await;
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Frame {
+async fn read_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Frame {
     loop {
         let mut header = [0; HEADER_LEN];
         timeout(Duration::from_secs(5), stream.read_exact(&mut header))
@@ -402,7 +404,13 @@ async fn read_frame(stream: &mut TcpStream) -> Frame {
     }
 }
 
-async fn write_frame(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, body: Value) {
+async fn write_frame<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    ty: FrameType,
+    channel: u16,
+    corr: u64,
+    body: Value,
+) {
     write_bytes(
         stream,
         ty,
@@ -414,8 +422,8 @@ async fn write_frame(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: 
     .await;
 }
 
-async fn write_bytes(
-    stream: &mut TcpStream,
+async fn write_bytes<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
     ty: FrameType,
     channel: u16,
     corr: u64,
@@ -435,7 +443,7 @@ async fn write_bytes(
     stream.write_all(&frame.body).await.unwrap();
 }
 
-async fn read_auth(stream: &mut TcpStream) -> Value {
+async fn read_auth<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Value {
     let len = timeout(Duration::from_secs(5), stream.read_u32_le())
         .await
         .unwrap()
@@ -517,7 +525,15 @@ impl Daemon {
             .await
             .unwrap()
             .unwrap();
-        let hello = read_auth(&mut stream).await;
+        let role = self.authenticate(&mut stream).await;
+        (stream, role)
+    }
+
+    async fn authenticate<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+    ) -> String {
+        let hello = read_auth(stream).await;
         let client: Vec<u8> = serde_json::from_value(hello["client_nonce"].clone()).unwrap();
         let server = [
             uuid::Uuid::new_v4().as_bytes().as_slice(),
@@ -531,7 +547,7 @@ impl Daemon {
         .unwrap();
         stream.write_u32_le(body.len() as u32).await.unwrap();
         stream.write_all(&body).await.unwrap();
-        let auth = read_auth(&mut stream).await;
+        let auth = read_auth(stream).await;
         let expected = json!(proof(
             &self.key,
             b"subc-client-v1",
@@ -540,7 +556,7 @@ impl Daemon {
             &self.id
         ));
         assert!(auth["client_auth"] == expected);
-        (stream, hello["role"].as_str().unwrap().into())
+        hello["role"].as_str().unwrap().into()
     }
 
     fn command(&self, mode: &str) -> Command {
@@ -589,6 +605,38 @@ impl Daemon {
 
     async fn spawn(&self, mode: &str) -> Child {
         self.command(mode).spawn().unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn inherited_module(&self) -> (tokio::net::UnixStream, Child) {
+        use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = std::fs::File::from(OwnedFd::from(client));
+        let inode = file.metadata().unwrap().ino();
+        let mut command = self.command("plain");
+        command
+            .env("SUBC_REGISTRATION_FD", format!("0:{inode}"))
+            .env("SUBC_DAEMON_PID", std::process::id().to_string())
+            .env_remove("SUBC_REGISTRATION_PIPE")
+            .env_remove("SUBC_LAUNCH_NONCE_FD")
+            .env_remove("SUBC_LAUNCH_NONCE")
+            .stdin(Stdio::from(file));
+        let child = command.spawn().unwrap();
+        drop(command);
+        server.set_nonblocking(true).unwrap();
+        let mut stream = tokio::net::UnixStream::from_std(server).unwrap();
+        assert_eq!(self.authenticate(&mut stream).await, "client");
+        let hello = read_frame(&mut stream).await;
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let body: Value = serde_json::from_slice(&hello.body).unwrap();
+        assert!(body.get("launch_nonce").is_none());
+        assert_eq!(body["manifest"]["module_id"], "colliculus-fixture");
+        assert_eq!(body["manifest"]["registration_channel"], true);
+        write_frame(&mut stream, FrameType::HelloAck, 0, hello.header.corr, json!({
+            "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[],
+        })).await;
+        assert_eq!(health(&mut stream).await["status"], "ok");
+        (stream, child)
     }
 
     async fn module(&self) -> TcpStream {
@@ -803,7 +851,7 @@ async fn bind(stream: &mut TcpStream) {
     assert_eq!(reply.header.ty, FrameType::Response);
 }
 
-async fn health(stream: &mut TcpStream) -> Value {
+async fn health<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> Value {
     write_frame(
         stream,
         FrameType::Request,
@@ -833,6 +881,54 @@ async fn daemon_eof_ends_the_supervised_process() {
     let mut stream = daemon.module().await;
     let _ = health(&mut stream).await;
     drop(stream);
+    exit_success(&mut child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_registration_eof_exits_nonzero() {
+    let daemon = Daemon::new().await;
+    let (stream, mut child) = daemon.inherited_module().await;
+    drop(stream);
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+// On macOS, shutting down the fake daemon's read half does not fail the module's next write.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn inherited_registration_reset_exits_nonzero() {
+    let daemon = Daemon::new().await;
+    let (stream, mut child) = daemon.inherited_module().await;
+    let stream = stream.into_std().unwrap();
+    // Keep the daemon's writer open, but refuse the module's next reply so
+    // the SDK observes a writer disconnect rather than an orderly read EOF.
+    stream.shutdown(std::net::Shutdown::Read).unwrap();
+    let mut stream = tokio::net::UnixStream::from_std(stream).unwrap();
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        0,
+        21,
+        json!({"op":"health.check"}),
+    )
+    .await;
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inherited_registration_goodbye_exits_zero() {
+    let daemon = Daemon::new().await;
+    let (mut stream, mut child) = daemon.inherited_module().await;
+    write_bytes(&mut stream, FrameType::Goodbye, 0, 0, false, Vec::new()).await;
     exit_success(&mut child).await;
 }
 

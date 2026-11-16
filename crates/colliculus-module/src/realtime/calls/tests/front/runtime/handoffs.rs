@@ -75,6 +75,84 @@ fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state":state,"run_id":"run-one"}))
 }
 
+fn not_delivered_vector(file: &str, reason: &str) -> Value {
+    let vectors: Value = serde_json::from_str(
+        cortexkit_role_llm_runner_conformance::wire::vectors::file(file).unwrap(),
+    )
+    .unwrap();
+    vectors["replies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["reply"]["reason"] == reason)
+        .unwrap()["reply"]
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_refused_send_fails_without_resending() {
+    let f = FrontFixture::new();
+    let reply = not_delivered_vector("send.json", "host_refused");
+    f.runner.script(
+        "session.send",
+        vec![
+            RunnerReply::Answer(reply.clone()),
+            RunnerReply::Answer(reply),
+        ],
+    );
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass", false);
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(f.outputs()[0].1, "could not pass it on");
+    assert_eq!(sends(&f).len(), 1);
+    assert!(!f
+        .runner
+        .calls()
+        .iter()
+        .any(|call| matches!(call.method.as_str(), "session.send_status" | "run.status")));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_refused_status_clears_passed_marker_without_resending() {
+    let f = FrontFixture::new();
+    full_description(&f);
+    let reply = not_delivered_vector("send-status.json", "host_refused");
+    f.runner.script(
+        "session.send",
+        vec![receipt("pending"), RunnerReply::Answer(reply.clone())],
+    );
+    f.runner
+        .script("session.send_status", vec![RunnerReply::Answer(reply)]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass", false);
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(f.outputs()[0].1, "passed on");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until(|| {
+        f.runner
+            .calls()
+            .iter()
+            .any(|call| call.method == "session.send_status")
+    })
+    .await;
+    turns().await;
+    assert_eq!(sends(&f).len(), 1);
+    f.f.calls
+        .ended("reader", CallEndedRequest::new(f.request().call_id))
+        .await
+        .unwrap();
+    until(|| sends(&f).len() == 2).await;
+    assert!(sends(&f)[1]["send_id"].as_str().unwrap().ends_with("-end"));
+    let message = sends(&f)[1]["prompt"].as_str().unwrap().to_owned();
+    assert!(message.contains("invented request"));
+    assert!(!message.contains("[passed to you]"));
+    f.f.calls.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
     let f = FrontFixture::new();
@@ -238,11 +316,17 @@ async fn lost_reply_then_other_refusal_checks_status_before_unclaiming() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn not_delivered_any_reason_and_handover_failed_resend_once_then_fail() {
-    for reason in ["withdrawn", "future-reason", "handover_failed"] {
+async fn retryable_not_delivered_and_handover_run_error_resend_once_then_fail() {
+    for reason in [
+        "withdrawn",
+        "future-reason",
+        "handover_failed",
+        "host_unavailable",
+        "handover-run-error",
+    ] {
         let f = FrontFixture::new();
         full_description(&f);
-        if reason == "handover_failed" {
+        if reason == "handover-run-error" {
             f.runner
                 .script("session.send", vec![receipt("active"), receipt("active")]);
             f.runner.script("run.status", (0..2).map(|_| RunnerReply::Answer(json!({"state":"error", "error":{"class":"handover_failed","message":"invented failure","provider_code":"invented"}}))).collect());

@@ -3,7 +3,7 @@ use crate::peers::runner::RunnerError;
 use cortexkit_role_llm_runner::{
     capabilities,
     run::RunState,
-    send::{Delivery, SendReply, SendRequest},
+    send::{Delivery, SendReply, SendRequest, REASON_HOST_REFUSED},
 };
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
 use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -267,6 +267,11 @@ pub(super) async fn deliver(
                 return Outcome::Unknown;
             }
             match receipt.state.as_str() {
+                "not_delivered" if receipt.reason.as_deref() == Some(REASON_HOST_REFUSED) => {
+                    // A proven host refusal cannot succeed under a new send identity.
+                    state.send_replace(State::Failed);
+                    return Outcome::Failed;
+                }
                 "not_delivered" => break,
                 "active" | "finished" | "paused" => {
                     state.send_replace(State::Delivered);
