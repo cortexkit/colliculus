@@ -880,6 +880,57 @@ mod logging_tests {
     use super::*;
     use tracing_subscriber::prelude::*;
 
+    #[cfg(feature = "test-fakes")]
+    #[tokio::test]
+    async fn vault_refusal_logs_classifier_but_outbound_frame_has_no_vault_kind() {
+        use crate::{
+            peers::fake::{RecordingVault, VaultReply},
+            vault::{ScopedVault, VaultService},
+        };
+        use cortexkit_claustrum_client::CredentialErrorClass;
+        use tracing::instrument::WithSubscriber;
+
+        let source = Arc::new(RecordingVault::new());
+        source.script(
+            "invented-refused-credential",
+            vec![VaultReply::Error(CredentialErrorClass::AuthRequired)],
+        );
+        let vault = ScopedVault::new(source);
+        let capture = crate::logging::tests::Capture::default();
+        let refusal = vault
+            .get_scoped("invented-refused-credential")
+            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+            .await
+            .unwrap_err();
+        let events = capture.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["vault_kind"], "credential_auth_required");
+        assert_eq!(events[0]["credential_id"], "invented-refused-credential");
+        assert_eq!(events[0]["provider"], "unknown");
+        assert!(!format!("{events:?}").contains("scripted credential refusal"));
+
+        let log = crate::logging::RequestLog::new(
+            "realtime.token",
+            "reserved:invented-reader",
+            &Value::Null,
+        );
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = outcome(&log, Err(refusal))
+        else {
+            panic!("vault refusal must be an outbound error frame");
+        };
+        assert_eq!(code, "credential_unavailable");
+        assert_eq!(
+            message,
+            "Credential invented-refused-credential is unavailable"
+        );
+        assert_eq!(detail, json!({"class":"permanent"}));
+        assert!(detail.get("vault_kind").is_none());
+    }
+
     #[test]
     fn refusal_log_contains_codes_and_ids_not_secret_fields() {
         let capture = crate::logging::tests::Capture::default();
@@ -905,10 +956,6 @@ mod logging_tests {
             .detail
             .members
             .insert("routing_code".into(), json!("account_hold"));
-        refusal
-            .detail
-            .members
-            .insert("vault_kind".into(), json!("credential_auth_required"));
         tracing::subscriber::with_default(subscriber, || {
             assert!(matches!(
                 outcome(&log, Ok(json!({}))),
@@ -932,7 +979,6 @@ mod logging_tests {
             ("model", "invented-model"),
             ("level", "INFO"),
             ("routing_code", "account_hold"),
-            ("vault_kind", "credential_auth_required"),
         ] {
             assert_eq!(
                 fields.get(field).map(String::as_str),

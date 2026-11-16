@@ -163,7 +163,17 @@ impl Calls {
                     &url,
                     Some(admission.pin.admission_valid_until_ms),
                 )
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    credential_refusal(
+                        "realtime.token",
+                        &principal,
+                        &request,
+                        &engine.provider,
+                        &admission.account.credential_id,
+                        error,
+                    )
+                })?;
             // No await separates the final validity check from starting the vendor request.
             let now = self.now();
             if now >= admission.pin.admission_valid_until_ms {
@@ -366,7 +376,17 @@ impl Calls {
                     &url,
                     Some(until),
                 )
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    credential_refusal(
+                        "realtime.call_started",
+                        principal,
+                        &token.reference.request,
+                        &token.reference.provider,
+                        &token.admission.account.credential_id,
+                        error,
+                    )
+                })?;
             if self.now() >= until || tokio::time::Instant::now() >= deadline {
                 return Err(permanent("vendor_call_mismatch"));
             }
@@ -481,6 +501,28 @@ impl Calls {
             }
         }
     }
+}
+
+fn credential_refusal(
+    operation: &str,
+    principal: &str,
+    request: &TokenRequest,
+    provider: &str,
+    credential_id: &str,
+    refusal: &Refusal,
+) {
+    let mut log = crate::logging::RequestLog::new(
+        operation,
+        principal,
+        &serde_json::json!({
+            "call_id": request.call_id, "agent_id": request.agent_id,
+            "decision_id": request.decision_id, "model": request.model,
+            "provider": provider, "purpose": request.purpose, "kind": "realtime",
+        }),
+    );
+    log.credential_id = credential_id.into();
+    log.engine_kind = "realtime".into();
+    log.refusal(refusal);
 }
 
 fn connect_url(base: &str) -> Option<String> {

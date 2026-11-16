@@ -878,6 +878,20 @@ impl AttemptRunner {
                 .vault
                 .get_scoped(&live.account.credential_id)
                 .await
+                .inspect_err(|refusal| {
+                    let mut log = crate::logging::RequestLog::new(
+                        "media.job_vault_read",
+                        &job.principal,
+                        &serde_json::json!({
+                            "job_id": job.job_id, "decision_id": job.request.decision_id,
+                            "provider": job.engine.provider, "model": job.engine.model,
+                            "kind": job.request.kind,
+                        }),
+                    );
+                    log.engine_kind = job.engine.kind.as_str().to_owned();
+                    log.credential_id.clone_from(&live.account.credential_id);
+                    log.refusal(refusal);
+                })
                 .map_err(outcome::refusal)?;
             let policy =
                 effective_key(&job.engine.provider, &credential.descriptor).map_err(|reason| {

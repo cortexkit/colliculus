@@ -16,6 +16,7 @@ pub(crate) struct RequestLog {
     pub engine_kind: String,
     pub purpose: String,
     pub reason: String,
+    pub credential_id: String,
 }
 
 impl RequestLog {
@@ -76,13 +77,7 @@ impl RequestLog {
                 | "vendor_unavailable"
                 | "vendor_malformed_reply"
                 | "agent_directory_unavailable"
-        ) || member("reason") == "catalog_unavailable"
-            || matches!(
-                member("vault_kind"),
-                "credential_transport"
-                    | "credential_resolver_unavailable"
-                    | "credential_invalid_response"
-            );
+        ) || member("reason") == "catalog_unavailable";
         macro_rules! emit {
             ($level:expr) => {
                 tracing::event!($level,
@@ -91,7 +86,7 @@ impl RequestLog {
                     decision_id = %self.decision_id, provider = %self.provider, model = %self.model,
                     requested_kind = %self.requested_kind, engine_kind = %self.engine_kind,
                     purpose = %self.purpose, reason,
-                    routing_code = member("routing_code"), vault_kind = member("vault_kind"),
+                    routing_code = member("routing_code"), credential_id = %self.credential_id,
                     "request refused"
                 );
             };

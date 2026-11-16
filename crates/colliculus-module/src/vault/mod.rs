@@ -72,7 +72,10 @@ impl VaultService for ScopedVault {
         self.source
             .get_scoped(credential_id)
             .await
-            .map_err(|error| credential_unavailable(credential_id, error.class))
+            .map_err(|error| {
+                log_read_refusal(credential_id, error.class);
+                credential_unavailable(credential_id, error.class)
+            })
     }
 
     async fn list(&self) -> Result<Vec<ListedKey>, Refusal> {
@@ -132,21 +135,47 @@ fn credential_unavailable(credential_id: &str, class: CredentialErrorClass) -> R
             | CredentialErrorClass::Transport
             | CredentialErrorClass::Unavailable
     );
-    let mut detail = if transient {
+    let detail = if transient {
         RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5_000)
     } else {
         RefusalDetail::new(RefusalClass::Permanent)
     };
-    // Preserve the fixed classifier, not the resolver's upstream code or message.
-    detail
-        .members
-        .insert("vault_kind".into(), class.classifier_code().into());
     // Resolver messages may contain upstream data; expose only the credential id.
     Refusal::new(
         "credential_unavailable".into(),
         truncate_failure_message(&format!("Credential {credential_id} is unavailable")),
         detail,
     )
+}
+
+fn log_read_refusal(credential_id: &str, class: CredentialErrorClass) {
+    macro_rules! emit {
+        ($level:expr) => {
+            tracing::event!(
+                $level,
+                operation = "vault.get_scoped",
+                principal = "reserved:colliculus",
+                credential_id,
+                provider = "unknown",
+                code = "credential_unavailable",
+                vault_kind = class.classifier_code(),
+                "vault read refused"
+            );
+        };
+    }
+    // The vault read takes only a credential id; its caller logs the provider.
+    if matches!(
+        class,
+        CredentialErrorClass::Transient
+            | CredentialErrorClass::Transport
+            | CredentialErrorClass::Unavailable
+            | CredentialErrorClass::InvalidResponse
+            | CredentialErrorClass::Unclassified
+    ) {
+        emit!(tracing::Level::WARN);
+    } else {
+        emit!(tracing::Level::INFO);
+    }
 }
 
 #[cfg(all(test, feature = "test-fakes"))]
@@ -157,22 +186,17 @@ mod logging_tests {
     use super::*;
 
     #[test]
-    fn refusal_detail_preserves_only_the_fixed_vault_classifier() {
-        for (class, expected) in [
-            (
-                CredentialErrorClass::AuthRequired,
-                "credential_auth_required",
-            ),
-            (CredentialErrorClass::Unauthorized, "unauthorized"),
-            (CredentialErrorClass::Transport, "credential_transport"),
-            (
-                CredentialErrorClass::InvalidResponse,
-                "credential_invalid_response",
-            ),
+    fn refusal_detail_does_not_expose_the_vault_classifier() {
+        for class in [
+            CredentialErrorClass::AuthRequired,
+            CredentialErrorClass::Unauthorized,
+            CredentialErrorClass::Transport,
+            CredentialErrorClass::InvalidResponse,
         ] {
             let refusal = credential_unavailable("invented-credential", class);
-            assert_eq!(refusal.detail.members["vault_kind"], expected);
-            assert_eq!(refusal.detail.members.len(), 1);
+            assert!(refusal.detail.members.is_empty());
+            let failure = crate::attempt::outcome::refusal(refusal);
+            assert!(failure.detail.unwrap_or_default().is_empty());
         }
     }
 }
