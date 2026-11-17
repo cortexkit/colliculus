@@ -718,6 +718,59 @@ async fn ask_finishes_and_tool_refused_fork_is_never_ended() {
 }
 
 #[tokio::test]
+async fn fork_ask_requests_low_effort_when_declared() {
+    let asks = ask_with_effort(true, vec![answer("looked up", "end_turn")]).await;
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0]["effort"], "low");
+}
+
+#[tokio::test]
+async fn fork_ask_omits_effort_when_undeclared() {
+    let asks = ask_with_effort(false, vec![answer("looked up", "end_turn")]).await;
+    assert_eq!(asks.len(), 1);
+    assert!(!asks[0].as_object().unwrap().contains_key("effort"));
+}
+
+#[tokio::test]
+async fn fork_ask_retries_preserve_original_effort() {
+    for declared in [true, false] {
+        let asks = ask_with_effort(
+            declared,
+            vec![
+                RunnerReply::Unavailable,
+                RunnerReply::Unavailable,
+                answer("looked up", "end_turn"),
+            ],
+        )
+        .await;
+        assert_eq!(asks.len(), 3);
+        if declared {
+            assert_eq!(asks[0]["effort"], "low");
+        } else {
+            assert!(!asks[0].as_object().unwrap().contains_key("effort"));
+        }
+        assert_eq!(asks[0], asks[1]);
+        assert_eq!(asks[0], asks[2]);
+    }
+}
+
+async fn ask_with_effort(declared: bool, replies: Vec<RunnerReply>) -> Vec<Value> {
+    let fixture = FrontFixture::new();
+    handoffs::describe_runner_with_effort(&fixture.runner, true, declared);
+    fixture.runner.script("session.fork_ask", replies);
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("one", "ask", r#"{"question":"question"}"#))
+        .unwrap();
+    until(|| fixture.outputs().len() == 1).await;
+    assert_eq!(fixture.outputs()[0].1, "looked up");
+    let asks = fixture.asks();
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+    asks
+}
+
+#[tokio::test]
 async fn gone_fork_prepares_once_and_lost_replies_keep_each_ask_id() {
     for code in ["fork_ended", "unknown_fork", "fork_base_unavailable"] {
         let fixture = FrontFixture::new();

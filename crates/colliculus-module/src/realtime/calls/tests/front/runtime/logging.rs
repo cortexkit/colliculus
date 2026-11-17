@@ -38,14 +38,18 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
     let subscriber = tracing_subscriber::registry().with(capture.clone());
     tracing::subscriber::set_global_default(subscriber).unwrap();
     let fixture = FrontFixture::new();
-    handoffs::describe_runner(&fixture.runner, true);
+    handoffs::describe_runner_with_effort(&fixture.runner, true, true);
     fixture.runner.script(
         "session.fork_ask",
         vec![
             RunnerReply::Refused(
                 json!({"code":"fork_account_held","message":"private runner marker"}),
             ),
-            answer("private answer marker", "end_turn"),
+            RunnerReply::Answer(json!({
+                "answer":"private answer marker", "finish":"end_turn",
+                "usage":{"steps":0,"unreported_steps":0,"by_model":[]},
+                "effort_applied":"low"
+            })),
         ],
     );
     fixture.runner.script(
@@ -194,6 +198,10 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         event("voice quick question answered")["ask_id"],
         format!("{}/2", request.call_id)
     );
+    assert_eq!(
+        event("voice quick question answered")["effort_applied"],
+        "low"
+    );
     let send_id = cortexkit_role_media::handoff::hand_off_send_id(&request.call_id, "reader", 1);
     assert_eq!(event("voice handoff sent")["send_id"], send_id);
     assert_eq!(event("voice handoff sent")["urgent"], "true");
@@ -231,6 +239,7 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
                         "fork_id",
                         "send_id",
                         "elapsed_ms",
+                        "effort_applied",
                         "reason",
                         "outcome",
                         "urgent",

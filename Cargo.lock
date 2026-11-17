@@ -437,9 +437,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.8.58"
+version = "0.8.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4209a2902c14457634daa9731d2072b764471fdffc1b851bbf0b763cb802d0b3"
+checksum = "2de00c6b15b1b6edde0fe58b7b1fbc7016f6dfeade7e8b3914cea6c43e259a88"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "cortexkit-role-tool-provider",
@@ -451,9 +451,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.17.69"
+version = "0.17.72"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d991974072c22feecaff159df55cde261ce6e60304efe275632918404340553"
+checksum = "47e55f2a0091769020f1297e479768fb9da61812c086ee29381dddafcc333204"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -464,7 +464,7 @@ dependencies = [
  "serde",
  "serde_jcs",
  "serde_json",
- "subc-protocol 0.36.3",
+ "subc-protocol 0.37.2",
  "tokio",
 ]
 
@@ -516,7 +516,7 @@ dependencies = [
  "serde",
  "serde_jcs",
  "serde_json",
- "subc-protocol 0.36.3",
+ "subc-protocol 0.37.2",
  "url",
 ]
 
@@ -531,7 +531,7 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2",
- "subc-protocol 0.36.3",
+ "subc-protocol 0.37.2",
 ]
 
 [[package]]

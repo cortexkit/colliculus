@@ -6,6 +6,9 @@ fn full_description(fixture: &FrontFixture) {
     describe_runner(&fixture.runner, true);
 }
 pub(super) fn describe_runner(runner: &RunnerFake, forks: bool) {
+    describe_runner_with_effort(runner, forks, false);
+}
+pub(super) fn describe_runner_with_effort(runner: &RunnerFake, forks: bool, effort: bool) {
     use cortexkit_role_llm_runner::{
         capabilities,
         describe::{Major, RoleDescribe},
@@ -14,6 +17,9 @@ pub(super) fn describe_runner(runner: &RunnerFake, forks: bool) {
     let mut groups = vec!["steer", "run_ops", "run_status", "send_status"];
     if forks {
         groups.push("fork_answer");
+    }
+    if effort {
+        groups.push("fork_effort");
     }
     let mut ops: Vec<String> = REQUIRED_OPS.iter().map(|s| (*s).into()).collect();
     for (group, methods) in capabilities::GROUPS {

@@ -15,7 +15,7 @@ use super::*;
 use crate::peers::{runner::RunnerError, PeerError};
 use colliculus_core::context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS};
 use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall, VendorError};
-use cortexkit_role_llm_runner::fork_answer::{ForkAskRequest, ForkFinish};
+use cortexkit_role_llm_runner::fork_answer::{ForkAskRequest, ForkEffort, ForkFinish};
 use std::{
     collections::{HashSet, VecDeque},
     future::Future,
@@ -662,6 +662,13 @@ async fn ask(
         };
         let id = format!("{call_id}/{next_id}");
         next_id += 1;
+        let mut request = ForkAskRequest::new(&fork.id, &id, &framed);
+        if fork
+            .description
+            .declares(cortexkit_role_llm_runner::capabilities::FORK_EFFORT)
+        {
+            request.effort = Some(ForkEffort::Low);
+        }
         tracing::info!(
             call_id,
             agent_id = agent,
@@ -680,12 +687,19 @@ async fn ask(
             }
             let reply = tokio::time::timeout_at(
                 deadline.min(tokio::time::Instant::now() + Duration::from_secs(30)),
-                fork.runner
-                    .fork_ask(ForkAskRequest::new(&fork.id, &id, &framed)),
+                // The runner refuses reuse of an ask ID with a different effort hint.
+                // Reuse the request so retries keep both unchanged.
+                fork.runner.fork_ask(request.clone()),
             )
             .await;
             match reply {
                 Ok(Ok(reply)) => {
+                    let effort_applied = reply.effort_applied.map(|effort| match effort {
+                        ForkEffort::Low => "low",
+                        ForkEffort::Medium => "medium",
+                        ForkEffort::High => "high",
+                        _ => "unknown",
+                    });
                     if reply.finish == ForkFinish::ToolCallRefused {
                         let mut current = live.fork.lock().unwrap();
                         if current.as_ref().is_some_and(|current| current.same(&fork)) {
@@ -709,6 +723,7 @@ async fn ask(
                             agent_id = agent,
                             ask_id = id,
                             elapsed_ms = started.elapsed().as_millis() as u64,
+                            effort_applied,
                             "voice quick question answered"
                         );
                     } else {
@@ -717,6 +732,7 @@ async fn ask(
                             agent_id = agent,
                             ask_id = id,
                             elapsed_ms = started.elapsed().as_millis() as u64,
+                            effort_applied,
                             reason = "empty_answer",
                             "voice quick question ended without answer"
                         );
