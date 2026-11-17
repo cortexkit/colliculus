@@ -120,6 +120,9 @@ pub(super) fn role_declarations(
     .into())
 }
 
+/// Routing demand level for voice messages; see `consumer_declarations`.
+const VOICE_MESSAGE_LEVEL: u8 = 75;
+
 /// The routing names that media work is selected under. Colliculus owns them,
 /// but it never selects: the person's apps choose an engine and colliculus
 /// spends against that choice. So each name lists Callosum, which relays every
@@ -158,7 +161,17 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         )
     };
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![
-        consumer("voice_message", Kind::Transcribe),
+        // Voice messages ask for quality: at this level routing's bar sits above
+        // the phone's own recognizer, so a remote engine is chosen whenever the
+        // person's privacy setting lets audio leave the phone, and the phone's
+        // recognizer remains the fallback when it does not. The level follows the
+        // engines' measured accuracy on agent and project names.
+        ConsumerDeclaration::new("colliculus.voice_message").with_defaults(
+            DemandDefaults::new()
+                .with_kind(Kind::Transcribe)
+                .with_selectors(vec!["callosum".into()])
+                .with_iq(VOICE_MESSAGE_LEVEL),
+        ),
         consumer("speech", Kind::Synthesize),
         consumer("image", Kind::Image),
         consumer("video", Kind::Video),

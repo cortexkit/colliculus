@@ -490,7 +490,9 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
 fn expected_consumer_slot() -> Value {
     let consumer = |name: &str, kind: &str| json!({"name": format!("colliculus.{name}"), "kind": kind, "selectors": ["callosum"]});
     json!({"consumers": [
-        consumer("voice_message", "transcribe"),
+        // Voice messages declare a quality level, so routing's bar excludes the
+        // phone's own recognizer whenever a remote engine is allowed.
+        json!({"name": "colliculus.voice_message", "kind": "transcribe", "selectors": ["callosum"], "iq": 75}),
         consumer("speech", "synthesize"),
         consumer("image", "image"),
         consumer("video", "video"),

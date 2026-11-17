@@ -363,17 +363,9 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
     assert_eq!(cortexkit_role_media::MESSAGE_MAX, 3_145_728);
     assert_eq!(cortexkit_role_media::CHUNK_MAX, 2_097_152);
     assert_eq!(future.operation_delivery.len(), 1);
-    let consumer = |name: &str, kind: &str| json!({"name":format!("colliculus.{name}"),"kind":kind,"selectors":["callosum"]});
     assert_eq!(
         json!(future.role_declarations["routing/v1"]),
-        json!({"consumers":[
-            consumer("voice_message", "transcribe"), consumer("speech", "synthesize"),
-            consumer("image", "image"), consumer("video", "video"),
-            json!({"name":"colliculus.dictation_token","kind":"realtime","selectors":["callosum"],
-                "ladder":["openai/gpt-live-transcribe"]}),
-            json!({"name":"colliculus.voice_front_token","kind":"realtime","selectors":["callosum"],
-                "ladder":["openai/gpt-realtime-2.1"]}),
-        ]})
+        super::expected_consumer_slot()
     );
     let declared = cortexkit_role_routing::parse_consumer_declarations_serving(
         &json!(future.role_declarations["routing/v1"]),
