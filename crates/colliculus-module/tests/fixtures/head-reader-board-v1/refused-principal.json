@@ -1,0 +1,17 @@
+{
+  "module_principal": "reserved:other",
+  "reply": {
+    "error": {
+      "code": "head_reader_board_principal_required",
+      "detail": null,
+      "message": "Only the Colliculus module can read an agent's board during a call."
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-one"
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "module_principal": "reserved:colliculus",
+  "reply": {
+    "error": {
+      "code": "head_reader_board_call_mismatch",
+      "detail": null,
+      "message": "This call_id is not the call that holds the agent's voice-front lease."
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-two"
+    }
+  }
+}

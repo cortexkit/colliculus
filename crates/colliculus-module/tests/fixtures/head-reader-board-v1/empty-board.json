@@ -1,0 +1,17 @@
+{
+  "module_principal": "reserved:colliculus",
+  "reply": {
+    "result": {
+      "agent_id": "head-reader-test",
+      "board_seq": 2,
+      "lanes": []
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-one"
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "module_principal": "reserved:colliculus",
+  "reply": {
+    "result": {
+      "agent_id": "head-reader-test",
+      "board_seq": 6,
+      "lanes": [
+        {
+          "done": 1,
+          "items": [],
+          "status": "Working",
+          "title": "Finished planning"
+        },
+        {
+          "done": 2,
+          "items": [
+            {
+              "state": "pending",
+              "text": "Plan"
+            },
+            {
+              "eta": "1970-01-01T00:05:00Z",
+              "state": "active",
+              "text": "Implement"
+            },
+            {
+              "eta": "1970-01-01T06:00:00.300Z",
+              "state": "blocked",
+              "text": "Review",
+              "waiting_on": "BUILD"
+            }
+          ],
+          "status": "Working",
+          "title": "Ship board"
+        }
+      ]
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-one"
+    }
+  }
+}

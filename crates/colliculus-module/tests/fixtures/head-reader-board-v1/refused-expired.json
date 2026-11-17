@@ -1,0 +1,17 @@
+{
+  "module_principal": "reserved:colliculus",
+  "reply": {
+    "error": {
+      "code": "head_reader_board_lease_expired",
+      "detail": null,
+      "message": "The voice-front lease for this agent has expired. Renew it with head_reader.grant first."
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-one"
+    }
+  }
+}

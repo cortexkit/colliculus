@@ -627,73 +627,109 @@ async fn magic_context_recent_and_newest_summaries_decode_real_samples_and_refus
     );
 }
 
-// Prefrontal's `head_reader.board` reply, written from the shape its owner
-// announced before real-handler samples existed. When those samples land,
-// copy them beside the Magic Context ones and replay them here instead.
+/// Prefrontal's own `head_reader.board` replies, generated from its real handler
+/// and copied unchanged; `SHA256SUMS` pins every file.
+fn board_sample(name: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/head-reader-board-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    for line in sums.lines() {
+        let (expected, file) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(root.join(file)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected, "{file}");
+    }
+    serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+}
+
 #[tokio::test]
-async fn prefrontal_board_decodes_the_announced_reply_shape() {
+async fn prefrontal_board_replays_prefrontal_samples() {
     use colliculus_core::context::{Board, BoardItem, BoardLane, ContextInputError};
+    let names = [
+        "admitted.json",
+        "empty-board.json",
+        "refused-call-mismatch.json",
+        "refused-expired.json",
+        "refused-no-lease.json",
+        "refused-principal.json",
+    ];
+    let samples: Vec<Value> = names.iter().map(|name| board_sample(name)).collect();
     let fake = RecordingContextInputs::new();
     let inputs = DirectoryInputs::new(Arc::new(fake.clone()));
     fake.script(
         "head_reader.board",
-        vec![
-            Ok(json!({"result": {"agent_id": "invented-agent", "board_seq": 12, "lanes": [
-                {"title": "Parser", "status": "active", "done": 3, "items": [
-                    {"text": "Fix the off-by-one", "state": "open"},
-                    {"text": "Release notes", "state": "blocked", "waiting_on": "review", "eta": "tomorrow"}
-                ]}
-            ]}})),
-            Ok(json!({"result": {"agent_id": "invented-agent", "board_seq": 13, "lanes": []}})),
-            Err(PeerError::Refused(
-                json!({"code": "no_lease", "message": "invented refusal"}),
-            )),
-        ],
+        samples
+            .iter()
+            .map(|sample| match sample["reply"].get("error") {
+                Some(error) => Err(PeerError::Refused(error.clone())),
+                None => Ok(sample["reply"].clone()),
+            })
+            .collect(),
     );
-    let board = inputs
-        .board("invented-agent", "invented-call")
-        .await
-        .unwrap();
-    assert_eq!(
-        fake.calls()[0].params,
-        json!({"agent_id": "invented-agent", "call_id": "invented-call"})
-    );
+    let mut replies = Vec::new();
+    for sample in &samples {
+        let params = &sample["request"]["params"];
+        replies.push(
+            inputs
+                .board(
+                    params["agent_id"].as_str().unwrap(),
+                    params["call_id"].as_str().unwrap(),
+                )
+                .await,
+        );
+    }
+    for (call, sample) in fake.calls().iter().zip(&samples) {
+        assert_eq!(call.method, "head_reader.board");
+        assert_eq!(call.params, sample["request"]["params"]);
+    }
+    let board = replies[0].clone().unwrap();
     assert_eq!(
         board,
         Board {
-            board_seq: 12,
-            lanes: vec![BoardLane {
-                title: "Parser".into(),
-                status: "active".into(),
-                done: 3,
-                items: vec![
-                    BoardItem {
-                        text: "Fix the off-by-one".into(),
-                        state: "open".into(),
-                        waiting_on: None,
-                        eta: None,
-                    },
-                    BoardItem {
-                        text: "Release notes".into(),
-                        state: "blocked".into(),
-                        waiting_on: Some(json!("review")),
-                        eta: Some(json!("tomorrow")),
-                    },
-                ],
-            }],
+            board_seq: 6,
+            lanes: vec![
+                BoardLane {
+                    title: "Finished planning".into(),
+                    status: "Working".into(),
+                    done: 1,
+                    items: vec![],
+                },
+                BoardLane {
+                    title: "Ship board".into(),
+                    status: "Working".into(),
+                    done: 2,
+                    items: vec![
+                        BoardItem {
+                            text: "Plan".into(),
+                            state: "pending".into(),
+                            waiting_on: None,
+                            eta: None,
+                        },
+                        BoardItem {
+                            text: "Implement".into(),
+                            state: "active".into(),
+                            waiting_on: None,
+                            eta: Some(json!("1970-01-01T00:05:00Z")),
+                        },
+                        BoardItem {
+                            text: "Review".into(),
+                            state: "blocked".into(),
+                            waiting_on: Some(json!("BUILD")),
+                            eta: Some(json!("1970-01-01T06:00:00.300Z")),
+                        },
+                    ],
+                },
+            ],
         }
     );
     assert_eq!(
         board.render(),
-        "- Parser (active, 3 done)\n  - [open] Fix the off-by-one\n  - [blocked] Release notes (waiting on review) (eta tomorrow)"
+        "- Finished planning (Working, 1 done)\n- Ship board (Working, 2 done)\n  - [pending] Plan\n  - [active] Implement (eta 1970-01-01T00:05:00Z)\n  - [blocked] Review (waiting on BUILD) (eta 1970-01-01T06:00:00.300Z)"
     );
-    let empty = inputs
-        .board("invented-agent", "invented-call")
-        .await
-        .unwrap();
-    assert_eq!((empty.board_seq, empty.lanes.len()), (13, 0));
-    assert_eq!(
-        inputs.board("invented-agent", "invented-call").await,
-        Err(ContextInputError::Unavailable)
-    );
+    let empty = replies[1].clone().unwrap();
+    assert_eq!((empty.board_seq, empty.lanes.len()), (2, 0));
+    // Every refusal leaves the call's context without a board; none is retried.
+    for reply in &replies[2..] {
+        assert_eq!(reply, &Err(ContextInputError::Unavailable));
+    }
 }

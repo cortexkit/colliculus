@@ -1,0 +1,17 @@
+{
+  "module_principal": "reserved:colliculus",
+  "reply": {
+    "error": {
+      "code": "head_reader_board_lease_required",
+      "detail": null,
+      "message": "This agent has no active voice-front lease for Colliculus, so its board can't be read."
+    }
+  },
+  "request": {
+    "method": "head_reader.board",
+    "params": {
+      "agent_id": "head-reader-test",
+      "call_id": "board-call-one"
+    }
+  }
+}
