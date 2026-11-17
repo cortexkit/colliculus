@@ -1,4 +1,5 @@
 use crate::peers::{ContextInputs, PeerError, PeerTransport, SubcPeerTransport};
+use crate::service::routing_transport::CapabilityTransport;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -7,8 +8,8 @@ use subc_protocol::{BindIdentity, RouteTarget};
 
 // Entorhinal owns the live agent and project directories, not head-session location.
 const DIRECTORY_MODULE_ID: &str = "entorhinal";
-// Prefrontal core follows agents as their head sessions move between runners.
-const HEAD_MODULE_ID: &str = "prefrontal-core";
+// Find the owner of agents' active runner sessions even if its module is renamed.
+const HEAD_CAPABILITY: &str = "agent-orchestrator/v1";
 // Magic Context exposes its admitted cross-module reads on this internal service.
 const MAGIC_CONTEXT_MODULE_ID: &str = "magic-context";
 const MAGIC_CONTEXT_SERVICE_ID: &str = "mc-context-read";
@@ -27,7 +28,7 @@ impl SubcContextInputs {
     /// `options` must come from `service::lifecycle::launch_call_options()`.
     /// The Magic Context route declares that it speaks `mc-context-read/v1`;
     /// launch identity and transport policy are preserved on all three routes.
-    /// `head_timeout` bounds only the calls to core (head lookup, lease end),
+    /// `head_timeout` bounds only the head calls (lookup, lease end, board read),
     /// which sit on a live call's path; the other routes keep `options`.
     pub fn new(consumer: Arc<SubcConsumer>, options: CallOptions, head_timeout: Duration) -> Self {
         let transport = |target, options| -> Arc<dyn PeerTransport> {
@@ -38,10 +39,14 @@ impl SubcContextInputs {
                 options,
             ))
         };
-        let [(directory, directory_options), (heads, head_options), (magic, magic_options)] =
-            routes(options);
+        let heads = Arc::new(CapabilityTransport::with_consumer(
+            consumer.clone(),
+            HEAD_CAPABILITY,
+            BindIdentity::new("colliculus", "context"),
+            options.clone(),
+        ));
+        let [(directory, directory_options), (magic, magic_options)] = routes(options);
         let directory = transport(directory, directory_options);
-        let heads = transport(heads, head_options);
         let magic = transport(magic, magic_options);
         Self {
             consumer,
@@ -53,7 +58,7 @@ impl SubcContextInputs {
     }
 }
 
-fn routes(options: CallOptions) -> [(RouteTarget, CallOptions); 3] {
+fn routes(options: CallOptions) -> [(RouteTarget, CallOptions); 2] {
     let mut magic_options = options.clone();
     magic_options
         .role_versions
@@ -63,12 +68,6 @@ fn routes(options: CallOptions) -> [(RouteTarget, CallOptions); 3] {
         (
             RouteTarget::ManagementSurface {
                 module_id: DIRECTORY_MODULE_ID.into(),
-            },
-            options.clone(),
-        ),
-        (
-            RouteTarget::ManagementSurface {
-                module_id: HEAD_MODULE_ID.into(),
             },
             options,
         ),
@@ -238,7 +237,7 @@ mod tests {
         );
         assert_eq!(transport.calls()[0].method, "head_reader.end");
         assert_eq!(transport.calls()[0].params, params);
-        for method in ["head_reader.end", "runner_head.locate"] {
+        for method in ["head_reader.end", "runner_head.locate", "head_reader.board"] {
             transport.script(
                 method,
                 vec![RunnerReply::Delayed(
@@ -260,18 +259,11 @@ mod tests {
             role_versions: Some(BTreeMap::from([("other-role".into(), "v2".into())])),
             ..CallOptions::default()
         };
-        let [(directory, directory_options), (heads, head_options), (magic, magic_options)] =
-            routes(options);
+        let [(directory, directory_options), (magic, magic_options)] = routes(options);
         assert_eq!(
             directory,
             RouteTarget::ManagementSurface {
                 module_id: "entorhinal".into()
-            }
-        );
-        assert_eq!(
-            heads,
-            RouteTarget::ManagementSurface {
-                module_id: "prefrontal-core".into()
             }
         );
         assert_eq!(
@@ -281,7 +273,10 @@ mod tests {
                 service_id: "mc-context-read".into(),
             }
         );
-        assert_eq!(directory_options.role_versions, head_options.role_versions);
+        assert_eq!(
+            directory_options.role_versions,
+            Some(BTreeMap::from([("other-role".into(), "v2".into())]))
+        );
         assert_eq!(
             magic_options.role_versions.as_ref().unwrap(),
             &BTreeMap::from([
@@ -289,7 +284,7 @@ mod tests {
                 ("mc-context-read".into(), "v1".into()),
             ])
         );
-        for options in [directory_options, head_options, magic_options] {
+        for options in [directory_options, magic_options] {
             assert_eq!(options.timeout, Duration::from_secs(9));
             assert!(options.consumer_identity.is_none());
         }

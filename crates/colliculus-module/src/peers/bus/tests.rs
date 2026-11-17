@@ -184,6 +184,32 @@ fn real_broca_header_matches_head_identity_and_never_body_session_ref() {
 }
 
 #[test]
+fn board_wakes_accept_both_prefrontal_names_and_no_other_publisher() {
+    let mut event = Event {
+        module: String::new(),
+        event: "board_changed".into(),
+        version: 1,
+        body: br#"{"agent_id":"agent-a","seq":9}"#.to_vec(),
+        headers: Default::default(),
+    };
+    for module in ["prefrontal-core", "prefrontal"] {
+        event.module = module.into();
+        assert_eq!(
+            Wake::decode(&event),
+            Ok(Wake::Board {
+                agent: "agent-a".into(),
+                seq: 9,
+            })
+        );
+        event.body = br#"{"agent_id":"agent-a"}"#.to_vec();
+        assert_eq!(Wake::decode(&event), Err("board_seq"));
+        event.body = br#"{"agent_id":"agent-a","seq":9}"#.to_vec();
+    }
+    event.module = "another-module".into();
+    assert_eq!(Wake::decode(&event), Err("unknown_subject"));
+}
+
+#[test]
 fn real_memory_capture_is_a_conservative_wake_and_synthetic_shapes_are_validated() {
     let mut event = captured(include_str!("fixtures/memory-changed.json"));
     assert_eq!(Wake::decode(&event), Ok(Wake::Memory));

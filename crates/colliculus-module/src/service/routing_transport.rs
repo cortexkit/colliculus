@@ -28,10 +28,9 @@ fn route_options(mut options: CallOptions) -> CallOptions {
     options
 }
 
-/// The modules that may answer as routing. Only reserved modules whose launch
-/// nonce the daemon verified count: routing admits spend against vault keys,
-/// so a module that merely declares the capability must not receive admissions.
-fn routing_providers(modules: Vec<CatalogEntry>) -> Vec<String> {
+/// Only modules whose launch nonce the daemon verified may receive privileged
+/// peer calls; a capability declaration alone is not an authenticated provider.
+fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<String> {
     modules
         .into_iter()
         .filter(|module| {
@@ -40,7 +39,7 @@ fn routing_providers(modules: Vec<CatalogEntry>) -> Vec<String> {
                     capabilities
                         .provides
                         .iter()
-                        .any(|provided| provided == ROUTING_CAPABILITY)
+                        .any(|provided| provided == capability)
                 })
         })
         .map(|module| module.module_id)
@@ -48,21 +47,21 @@ fn routing_providers(modules: Vec<CatalogEntry>) -> Vec<String> {
 }
 
 #[async_trait]
-trait RoutingDirectory: Send + Sync {
-    async fn routing_modules(&self) -> Result<Vec<String>, PeerError>;
+trait CapabilityDirectory: Send + Sync {
+    async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError>;
 }
 
 struct DaemonCatalog(Arc<SubcConsumer>);
 
 #[async_trait]
-impl RoutingDirectory for DaemonCatalog {
-    async fn routing_modules(&self) -> Result<Vec<String>, PeerError> {
+impl CapabilityDirectory for DaemonCatalog {
+    async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
         let list = self
             .0
             .catalog_list()
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        Ok(routing_providers(list.modules))
+        Ok(capability_providers(list.modules, capability))
     }
 }
 
@@ -84,6 +83,7 @@ trait RouteAttempt: Send + Sync {
 
 struct ManagementRoute {
     consumer: Arc<SubcConsumer>,
+    identity: BindIdentity,
     options: CallOptions,
 }
 
@@ -102,7 +102,7 @@ impl RouteAttempt for ManagementRoute {
                 RouteTarget::ManagementSurface {
                     module_id: module_id.into(),
                 },
-                BindIdentity::new("colliculus", "peers"),
+                self.identity.clone(),
                 body,
                 self.options.clone(),
             )
@@ -123,41 +123,59 @@ impl RouteAttempt for ManagementRoute {
     }
 }
 
-pub(super) struct RoutingTransport {
-    directory: Arc<dyn RoutingDirectory>,
+/// A management peer selected by its verified capability, not its module id.
+pub(crate) struct CapabilityTransport {
+    capability: &'static str,
+    directory: Arc<dyn CapabilityDirectory>,
     route: Arc<dyn RouteAttempt>,
-    /// The routing module found last time. Cleared when its route open says the
-    /// module is gone, so the next attempt looks routing up again.
+    /// Cleared when route open says the module is gone, so discovery runs again.
     resolved: Mutex<Option<String>>,
     deadline: Duration,
 }
 
-impl RoutingTransport {
-    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+impl CapabilityTransport {
+    pub(crate) fn with_consumer(
+        consumer: Arc<SubcConsumer>,
+        capability: &'static str,
+        identity: BindIdentity,
+        options: CallOptions,
+    ) -> Self {
         let deadline = options.route_retry_deadline.min(options.timeout);
+        Self::new(consumer, capability, identity, options, deadline)
+    }
+
+    fn new(
+        consumer: Arc<SubcConsumer>,
+        capability: &'static str,
+        identity: BindIdentity,
+        options: CallOptions,
+        deadline: Duration,
+    ) -> Self {
         Self {
+            capability,
             directory: Arc::new(DaemonCatalog(consumer.clone())),
             route: Arc::new(ManagementRoute {
                 consumer,
-                options: route_options(options),
+                identity,
+                options,
             }),
             resolved: Mutex::new(None),
             deadline,
         }
     }
 
-    /// One attempt: find routing (from the cache or the catalog), then call it.
+    /// One attempt: find the provider (from the cache or the catalog), then call it.
     async fn attempt(&self, method: &str, params: &Value) -> Attempt {
         let cached = self.resolved.lock().unwrap().clone();
         let module_id = match cached {
             Some(module_id) => module_id,
-            None => match self.directory.routing_modules().await {
+            None => match self.directory.modules(self.capability).await {
                 Ok(modules) => match <[String; 1]>::try_from(modules) {
                     Ok([module_id]) => {
                         *self.resolved.lock().unwrap() = Some(module_id.clone());
                         module_id
                     }
-                    // None registered (routing restarting) or two at once (a swap in
+                    // None registered (provider restarting) or two at once (a swap in
                     // progress): neither may be guessed at, so wait for one provider.
                     Err(_) => return Attempt::Retry(PeerError::Unavailable),
                 },
@@ -188,7 +206,7 @@ enum Attempt {
 }
 
 #[async_trait]
-impl PeerTransport for RoutingTransport {
+impl PeerTransport for CapabilityTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         let until = Instant::now() + self.deadline;
         let mut delay = Duration::from_millis(100);
@@ -210,6 +228,28 @@ impl PeerTransport for RoutingTransport {
     }
 }
 
+pub(super) struct RoutingTransport(CapabilityTransport);
+
+impl RoutingTransport {
+    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        let deadline = options.route_retry_deadline.min(options.timeout);
+        Self(CapabilityTransport::new(
+            consumer,
+            ROUTING_CAPABILITY,
+            BindIdentity::new("colliculus", "peers"),
+            route_options(options),
+            deadline,
+        ))
+    }
+}
+
+#[async_trait]
+impl PeerTransport for RoutingTransport {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        self.0.call(method, params).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,8 +264,9 @@ mod tests {
         answers: Mutex<VecDeque<Vec<&'static str>>>,
     }
     #[async_trait]
-    impl RoutingDirectory for Directory {
-        async fn routing_modules(&self) -> Result<Vec<String>, PeerError> {
+    impl CapabilityDirectory for Directory {
+        async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
+            assert_eq!(capability, ROUTING_CAPABILITY);
             self.log.lock().unwrap().push("catalog".into());
             let answer = self.answers.lock().unwrap().pop_front();
             Ok(answer
@@ -272,7 +313,8 @@ mod tests {
     ) -> (RoutingTransport, Log) {
         let log = Log::default();
         (
-            RoutingTransport {
+            RoutingTransport(CapabilityTransport {
+                capability: ROUTING_CAPABILITY,
                 directory: Arc::new(Directory {
                     log: log.clone(),
                     answers: Mutex::new(catalog.into()),
@@ -283,7 +325,7 @@ mod tests {
                 }),
                 resolved: Mutex::new(None),
                 deadline: Duration::from_secs(5),
-            },
+            }),
             log,
         )
     }
@@ -302,12 +344,15 @@ mod tests {
             entry
         };
         assert_eq!(
-            routing_providers(vec![
-                module("striatum", &["routing/v1", "flow-scopes/v1"], true),
-                module("impostor", &["routing/v1"], false),
-                module("fusiform", &["model-catalog/v1"], true),
-                CatalogEntry::new("bare", vec![], vec![]),
-            ]),
+            capability_providers(
+                vec![
+                    module("striatum", &["routing/v1", "flow-scopes/v1"], true),
+                    module("impostor", &["routing/v1"], false),
+                    module("fusiform", &["model-catalog/v1"], true),
+                    CatalogEntry::new("bare", vec![], vec![]),
+                ],
+                ROUTING_CAPABILITY
+            ),
             ["striatum"]
         );
     }

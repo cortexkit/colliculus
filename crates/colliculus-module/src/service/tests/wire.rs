@@ -134,6 +134,175 @@ async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
     .await;
 }
 
+async fn context_head_call(
+    inputs: &crate::context::SubcContextInputs,
+    method: &str,
+) -> Result<Value, crate::peers::PeerError> {
+    use crate::peers::ContextInputs;
+    let params = json!({"agent_id":"agent-a"});
+    match method {
+        "runner_head.locate" => inputs.runner_head_locate(params).await,
+        "head_reader.end" => inputs.head_reader_end(params).await,
+        "head_reader.board" => inputs.head_reader_board(params).await,
+        _ => panic!("unexpected head method"),
+    }
+}
+
+#[tokio::test]
+async fn prefrontal_head_routes_follow_the_verified_capability_under_either_name() {
+    use crate::context::SubcContextInputs;
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    for module in ["prefrontal", "prefrontal-core"] {
+        let daemon = Daemon::new().await;
+        let (consumer, accepted) = tokio::join!(
+            SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+            daemon.accept()
+        );
+        let consumer = Arc::new(consumer.unwrap());
+        let (mut socket, _) = accepted;
+        let inputs = SubcContextInputs::new(
+            consumer.clone(),
+            CallOptions {
+                role_versions: Some(std::collections::BTreeMap::from([(
+                    "other-role".into(),
+                    "v2".into(),
+                )])),
+                ..CallOptions::default()
+            },
+            Duration::from_secs(2),
+        );
+        let methods = ["runner_head.locate", "head_reader.end", "head_reader.board"];
+        let task = tokio::spawn(async move {
+            for method in methods {
+                assert_eq!(
+                    context_head_call(&inputs, method).await.unwrap(),
+                    json!({"result":method})
+                );
+            }
+        });
+        let catalog = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&catalog.body).unwrap();
+        assert_eq!(body["op"], "catalog.list");
+        write_frame(
+            &mut socket,
+            FrameType::Response,
+            0,
+            catalog.header.corr,
+            json!({"op":"catalog.list", "generation":1, "subc_ops":[], "modules":[
+                {"module_id":module, "roles":[], "control_ops":[], "nonce_verified":true,
+                 "capabilities":{"provides":["agent-orchestrator/v1"]}},
+                {"module_id":"impostor", "roles":[], "control_ops":[], "nonce_verified":false,
+                 "capabilities":{"provides":["agent-orchestrator/v1"]}},
+                {"module_id":"striatum", "roles":[], "control_ops":[], "nonce_verified":true,
+                 "capabilities":{"provides":["routing/v1"]}}
+            ]}),
+        )
+        .await;
+        let open = read_frame(&mut socket).await;
+        let body: Value = serde_json::from_slice(&open.body).unwrap();
+        assert_eq!(body["op"], "route.open");
+        assert_eq!(
+            body["target"],
+            json!({"kind":"management_surface", "module_id":module})
+        );
+        assert_eq!(
+            body["identity"],
+            json!({"harness":"colliculus", "session":"context"})
+        );
+        assert_eq!(body["role_versions"], json!({"other-role":"v2"}));
+        write_frame(
+            &mut socket,
+            FrameType::Response,
+            0,
+            open.header.corr,
+            json!({"op":"route.open", "route_channel":33, "route_epoch":1}),
+        )
+        .await;
+        for method in methods {
+            let request = read_frame(&mut socket).await;
+            assert_eq!(request.header.channel, 33);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                json!({"method":method, "params":{"agent_id":"agent-a"}})
+            );
+            write_frame(
+                &mut socket,
+                FrameType::Response,
+                33,
+                request.header.corr,
+                json!({"result":method}),
+            )
+            .await;
+        }
+        task.await.unwrap();
+        consumer.close().await;
+    }
+}
+
+#[tokio::test]
+async fn prefrontal_head_routes_call_no_one_without_one_verified_provider() {
+    use crate::{context::SubcContextInputs, peers::PeerError};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    for providers in [
+        vec![],
+        vec![("prefrontal", true), ("prefrontal-core", true)],
+        vec![("prefrontal", false)],
+    ] {
+        for method in ["runner_head.locate", "head_reader.end", "head_reader.board"] {
+            let daemon = Daemon::new().await;
+            let (consumer, accepted) = tokio::join!(
+                SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+                daemon.accept()
+            );
+            let consumer = Arc::new(consumer.unwrap());
+            let (mut socket, _) = accepted;
+            let inputs = SubcContextInputs::new(
+                consumer.clone(),
+                CallOptions::default(),
+                Duration::from_secs(1),
+            );
+            let mut task = tokio::spawn(async move { context_head_call(&inputs, method).await });
+            let modules: Vec<Value> = providers
+                .iter()
+                .map(|(module, verified)| {
+                    json!({
+                        "module_id":module, "roles":[], "control_ops":[], "nonce_verified":verified,
+                        "capabilities":{"provides":["agent-orchestrator/v1"]}
+                    })
+                })
+                .collect();
+            // Answer SDK capability probes while the call is live, so a bad
+            // route cannot hide behind a probe waiting until head_timeout.
+            // Catalog retries are allowed, but opening any peer is not.
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    catalog = read_frame(&mut socket) => {
+                        let body: Value = serde_json::from_slice(&catalog.body).unwrap();
+                        assert_eq!(body["op"], "catalog.list", "unexpected peer call: {body}");
+                        write_frame(
+                            &mut socket,
+                            FrameType::Response,
+                            0,
+                            catalog.header.corr,
+                            json!({"op":"catalog.list", "generation":1, "subc_ops":[], "modules":modules}),
+                        )
+                        .await;
+                    },
+                    result = &mut task => break result.unwrap(),
+                }
+            };
+            assert!(matches!(result, Err(PeerError::Unavailable)));
+            // The call has ended; any route opened despite the catalog refusal
+            // would already be buffered on the daemon connection.
+            assert!(timeout(Duration::from_millis(20), read_frame(&mut socket))
+                .await
+                .is_err());
+            consumer.close().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn routing_found_by_capability_opens_cold_routes_and_a_gone_module_is_looked_up_again() {
     use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};

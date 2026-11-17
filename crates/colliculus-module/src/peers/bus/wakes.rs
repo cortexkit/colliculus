@@ -26,7 +26,9 @@ impl Wake {
                 body["catalog_version"].as_u64().ok_or("catalog_version")?;
                 Ok(Self::Catalog)
             }
-            ("prefrontal-core", "board_changed") => {
+            // Update readers before publishers rename prefrontal-core to prefrontal.
+            // Keep both names until every publisher has switched, then drop the old one.
+            ("prefrontal-core" | "prefrontal", "board_changed") => {
                 let body: serde_json::Value =
                     serde_json::from_slice(&event.body).map_err(|_| "board_payload")?;
                 let seq = body["seq"].as_u64().ok_or("board_seq")?;

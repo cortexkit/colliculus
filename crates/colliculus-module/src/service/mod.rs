@@ -10,7 +10,7 @@ pub mod fake;
 mod handler;
 mod lifecycle;
 mod manifest;
-mod routing_transport;
+pub(crate) mod routing_transport;
 mod sets;
 pub use assembly::{assemble, AssemblyInputs};
 pub use handler::{Handler, Services};
