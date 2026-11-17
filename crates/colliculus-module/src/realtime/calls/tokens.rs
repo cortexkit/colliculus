@@ -231,6 +231,17 @@ impl Calls {
                 return Err(error);
             }
         };
+        // A key that is never used leaves nothing on disk, so this line is the
+        // only trace that one was issued when a phone's call later fails to start.
+        tracing::info!(
+            call_id = reference.request.call_id,
+            agent_id = reference.request.agent_id,
+            purpose = ?reference.request.purpose,
+            model = reference.request.model,
+            decision_id = reference.request.decision_id,
+            expires_in_ms = expires_at_ms.saturating_sub(self.now()),
+            "realtime key issued"
+        );
         let mut answer = TokenAnswer::new(
             minted.secret.expose().into(),
             token_ref.clone(),
@@ -411,6 +422,13 @@ impl Calls {
         }
         let session = checked.map_err(|_| permanent("vendor_call_mismatch"))??;
         let now = self.now();
+        tracing::info!(
+            call_id = request.call_id,
+            agent_id = token.reference.request.agent_id,
+            purpose = ?token.reference.request.purpose,
+            model = token.reference.request.model,
+            "realtime call attached"
+        );
         let answer =
             CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
         let usage = UsageRecord::new(

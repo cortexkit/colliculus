@@ -156,6 +156,8 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
     };
     let request = fixture.request();
     for message in [
+        "realtime key issued",
+        "realtime call attached",
         "voice fork prepared",
         "voice quick question asked",
         "voice quick question answered",
@@ -193,6 +195,11 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         Some("fork_account_held")
     );
     assert!(refused["elapsed_ms"].parse::<u64>().is_ok());
+    let issued = event("realtime key issued");
+    assert_eq!(issued["purpose"], "VoiceFront");
+    assert_eq!(issued["decision_id"], request.decision_id);
+    assert!(issued["expires_in_ms"].parse::<u64>().is_ok());
+    assert_eq!(event("realtime call attached")["model"], request.model);
     assert_eq!(event("voice quick question asked")["fork_id"], "fork-1");
     assert_eq!(
         event("voice quick question answered")["ask_id"],
