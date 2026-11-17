@@ -350,10 +350,20 @@ async fn hangup(
             .send()
             .await
             .map_err(|_| failure(Outcome::Unavailable, None))?;
-        if !response.status().is_success() {
+        // When the phone hangs up first, OpenAI has already closed the call and
+        // answers 404 (seen live, 17 Nov 2026). That is the normal end of a call,
+        // so it is logged at info; any other non-2xx stays a warning.
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            tracing::info!(
+                call_id = request.call_id,
+                status = status.as_u16(),
+                "vendor hangup found the call already ended"
+            );
+        } else if !status.is_success() {
             tracing::warn!(
                 call_id = request.call_id,
-                status = response.status().as_u16(),
+                status = status.as_u16(),
                 "vendor hangup answered non-2xx"
             );
         }
