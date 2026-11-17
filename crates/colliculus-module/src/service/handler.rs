@@ -192,6 +192,23 @@ impl Handler {
         outcome(&log, self.unary(principal, None, body).await)
     }
 
+    /// Test framed calls enter the same dispatch_scoped payload path as the SDK handler.
+    #[cfg(feature = "test-fakes")]
+    pub async fn request_payload_as(
+        &self,
+        principal: &str,
+        method: &str,
+        params: Value,
+        payload: &[u8],
+    ) -> HandlerOutcome {
+        let log = crate::logging::RequestLog::new(method, principal, &params);
+        outcome(
+            &log,
+            self.dispatch_scoped(principal, None, method, params, Some(payload))
+                .await,
+        )
+    }
+
     fn request_log(&self, principal: &str, request: &Request) -> crate::logging::RequestLog {
         let mut log = crate::logging::RequestLog::new(&request.method, principal, &request.params);
         if let Ok(catalog) = self.catalog() {

@@ -1,15 +1,15 @@
 {
-  "tag": "status_running",
+  "answer": {
+    "result": {
+      "status": "running"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "media.status",
     "params": {
       "job_id": "example-job-voice"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "status": "running"
-    }
-  }
+  "tag": "status_running"
 }

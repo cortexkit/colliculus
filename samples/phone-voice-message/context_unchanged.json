@@ -1,18 +1,18 @@
 {
-  "tag": "context_unchanged",
+  "answer": {
+    "result": {
+      "unchanged": true,
+      "version": "daa409851309dbf981c376fb808f3868ee941c4a146ed2f26d8de8696ea395a7"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "context.for_agent",
     "params": {
       "agent_id": "example-agent",
-      "purpose": "bias",
-      "if_version": "9db60e3ad68a597dcf9c9db6646f980a8a809406f55731c046e094951850d558"
+      "if_version": "daa409851309dbf981c376fb808f3868ee941c4a146ed2f26d8de8696ea395a7",
+      "purpose": "bias"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "unchanged": true,
-      "version": "9db60e3ad68a597dcf9c9db6646f980a8a809406f55731c046e094951850d558"
-    }
-  }
+  "tag": "context_unchanged"
 }

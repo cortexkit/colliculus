@@ -1,29 +1,30 @@
 {
-  "tag": "submit_input_too_large",
+  "answer": {
+    "code": "input_too_large",
+    "detail": {
+      "class": "permanent",
+      "field": "input.audio",
+      "limit": "max_input_bytes"
+    },
+    "message": "input too large"
+  },
+  "frame": "error",
   "request": {
     "method": "media.submit",
     "params": {
       "client_job_id": "example-phone-message-4",
-      "kind": "transcribe",
-      "model": "gpt-transcribe",
-      "decision_id": "example-decision-long-recording",
+      "decision_id": "example-decision-voice",
       "input": {
         "audio": {
-          "object_id": "example-upload-long-recording",
+          "bytes": 53,
           "mime": "audio/wav",
-          "bytes": 26214401,
-          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          "object_id": "example-upload-long-recording",
+          "sha256": "15fdc7ef832efc4eba153829aadaeccfe15182267e77f922f78dd307249abfdc"
         }
-      }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
     }
   },
-  "frame": "error",
-  "answer": {
-    "code": "input_too_large",
-    "message": "Audio exceeds the engine's input limit",
-    "detail": {
-      "class": "permanent",
-      "field": "input.audio"
-    }
-  }
+  "tag": "submit_input_too_large"
 }

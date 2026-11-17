@@ -1,15 +1,15 @@
 {
-  "tag": "status_done",
+  "answer": {
+    "result": {
+      "status": "done"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "media.status",
     "params": {
       "job_id": "example-job-voice"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "status": "done"
-    }
-  }
+  "tag": "status_done"
 }

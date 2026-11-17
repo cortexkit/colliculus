@@ -1,21 +1,20 @@
 {
-  "tag": "status_failed",
+  "answer": {
+    "result": {
+      "failure": {
+        "class": "permanent",
+        "code": "engine_empty_result",
+        "message": "The engine returned an empty transcript"
+      },
+      "status": "failed"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "media.status",
     "params": {
       "job_id": "example-job-failed"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "status": "failed",
-      "failure": {
-        "code": "vendor_unavailable",
-        "class": "transient",
-        "message": "The provider did not answer before the timeout",
-        "retry_after_ms": 5000
-      }
-    }
-  }
+  "tag": "status_failed"
 }

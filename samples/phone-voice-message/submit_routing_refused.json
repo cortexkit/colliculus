@@ -1,29 +1,29 @@
 {
-  "tag": "submit_routing_refused",
+  "answer": {
+    "code": "routing_refused",
+    "detail": {
+      "class": "permanent",
+      "routing_code": "unknown_decision"
+    },
+    "message": "routing peer refused the request"
+  },
+  "frame": "error",
   "request": {
     "method": "media.submit",
     "params": {
       "client_job_id": "example-phone-message-2",
-      "kind": "transcribe",
-      "model": "gpt-transcribe",
       "decision_id": "example-unknown-decision",
       "input": {
         "audio": {
-          "object_id": "example-upload-voice",
-          "mime": "audio/wav",
           "bytes": 52,
+          "mime": "audio/wav",
+          "object_id": "example-upload-voice",
           "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
         }
-      }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
     }
   },
-  "frame": "error",
-  "answer": {
-    "code": "routing_refused",
-    "message": "Routing refused the decision",
-    "detail": {
-      "class": "permanent",
-      "routing_code": "unknown_decision"
-    }
-  }
+  "tag": "submit_routing_refused"
 }

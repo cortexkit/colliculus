@@ -1,5 +1,31 @@
 {
-  "tag": "context_full",
+  "answer": {
+    "result": {
+      "built_at_ms": 0,
+      "privacy": {
+        "stream_transcribe": {
+          "bias_remote": true,
+          "media": "remote_allowed"
+        },
+        "transcribe": {
+          "bias_remote": true,
+          "media": "remote_allowed"
+        }
+      },
+      "terms": [
+        {
+          "text": "example-agent",
+          "weight": 1.0
+        },
+        {
+          "text": "example-colleague",
+          "weight": 0.4
+        }
+      ],
+      "version": "daa409851309dbf981c376fb808f3868ee941c4a146ed2f26d8de8696ea395a7"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "context.for_agent",
     "params": {
@@ -7,23 +33,5 @@
       "purpose": "bias"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "version": "9db60e3ad68a597dcf9c9db6646f980a8a809406f55731c046e094951850d558",
-      "terms": [
-        {
-          "text": "Example Project",
-          "weight": 1.0
-        }
-      ],
-      "built_at_ms": 1700000000000,
-      "privacy": {
-        "transcribe": {
-          "media": "remote_allowed",
-          "bias_remote": true
-        }
-      }
-    }
-  }
+  "tag": "context_full"
 }

@@ -14,6 +14,9 @@ mod harness;
 #[cfg(feature = "test-fakes")]
 #[path = "samples/served.rs"]
 mod served;
+#[cfg(feature = "test-fakes")]
+#[path = "samples/voice_message.rs"]
+mod voice_message;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +233,7 @@ fn phone_voice_message_samples_match_the_contract() {
         "context_full",
         "context_unchanged",
         "result_done",
+        "result_done_bias",
         "result_job_not_done",
         "status_done",
         "status_failed",
@@ -292,6 +296,14 @@ fn phone_voice_message_samples_match_the_contract() {
                 let request: SubmitRequest = decode(&call.params);
                 if exchange.tag == "submit_accepted" {
                     assert!(request.decision_id.is_some());
+                    let JobInput::Transcribe(input) = &request.input else {
+                        panic!("transcribe input")
+                    };
+                    assert!(input.language.is_none());
+                    assert_eq!(
+                        serde_json::to_value(&input.bias.as_ref().unwrap().terms).unwrap(),
+                        exchanges["context_full"].answer["terms"]
+                    );
                     let _: SubmitAnswer = decode(&exchange.answer);
                 } else {
                     let refusal: Refusal = decode(&exchange.answer);
@@ -318,12 +330,28 @@ fn phone_voice_message_samples_match_the_contract() {
             }
             "media.result" => {
                 let _: ResultRequest = decode(&call.params);
-                if exchange.tag == "result_done" {
+                if matches!(exchange.tag.as_str(), "result_done" | "result_done_bias") {
                     let output: JobOutput = decode(&exchange.answer);
                     let JobOutput::Transcribe(output) = output else {
                         panic!("transcribe result")
                     };
                     check_transcribe_output(&output).unwrap();
+                    if exchange.tag == "result_done_bias" {
+                        let applied = output.bias_applied.unwrap();
+                        assert!(applied.terms_used > 0);
+                        assert!(applied.terms_dropped > 0);
+                        assert_eq!(
+                            applied.terms_used + applied.terms_dropped,
+                            exchanges["context_full"].answer["terms"]
+                                .as_array()
+                                .unwrap()
+                                .len()
+                        );
+                        assert_eq!(
+                            exchange.request["params"]["job_id"],
+                            exchanges["submit_accepted"].answer["job_id"]
+                        );
+                    }
                 } else {
                     let refusal: Refusal = decode(&exchange.answer);
                     assert_eq!(refusal.code, "job_not_done");

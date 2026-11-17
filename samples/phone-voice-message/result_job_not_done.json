@@ -1,17 +1,18 @@
 {
-  "tag": "result_job_not_done",
+  "answer": {
+    "code": "job_not_done",
+    "detail": {
+      "class": "transient",
+      "status": "queued"
+    },
+    "message": "job not done"
+  },
+  "frame": "error",
   "request": {
     "method": "media.result",
     "params": {
       "job_id": "example-job-voice"
     }
   },
-  "frame": "error",
-  "answer": {
-    "code": "job_not_done",
-    "message": "The job has not completed",
-    "detail": {
-      "class": "transient"
-    }
-  }
+  "tag": "result_job_not_done"
 }

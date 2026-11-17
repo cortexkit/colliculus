@@ -1,27 +1,38 @@
 {
-  "tag": "submit_accepted",
-  "request": {
-    "method": "media.submit",
-    "params": {
-      "client_job_id": "example-phone-message-1",
-      "kind": "transcribe",
-      "model": "gpt-transcribe",
-      "decision_id": "example-decision-voice",
-      "input": {
-        "audio": {
-          "object_id": "example-upload-voice",
-          "mime": "audio/wav",
-          "bytes": 52,
-          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
-        },
-        "language": "en"
-      }
-    }
-  },
-  "frame": "response",
   "answer": {
     "result": {
       "job_id": "example-job-voice"
     }
-  }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "client_job_id": "example-phone-message-1",
+      "decision_id": "example-decision-voice",
+      "input": {
+        "audio": {
+          "bytes": 52,
+          "mime": "audio/wav",
+          "object_id": "example-upload-voice",
+          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+        },
+        "bias": {
+          "terms": [
+            {
+              "text": "example-agent",
+              "weight": 1.0
+            },
+            {
+              "text": "example-colleague",
+              "weight": 0.4
+            }
+          ]
+        }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
+    }
+  },
+  "tag": "submit_accepted"
 }

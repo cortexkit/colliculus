@@ -1,0 +1,466 @@
+//! Voice-message exchanges are served by the real handler and attempt runner.
+
+use super::harness::Harness;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::{
+    bias::{BiasLimit, BiasUnit, MediaPrivacy, PrivacyRule},
+    describe::{Engine, Kind, LatencyClass},
+};
+use cortexkit_role_media_conformance::{
+    peers::{RecordingRoutingPeer, RecordingVendor},
+    subject::{Agent, MediaSubject, Principals, Script, ScriptStep},
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::PathBuf};
+use subc_client_rs::HandlerOutcome;
+
+const PRINCIPAL: &str = "example-phone";
+const AGENT: &str = "example-agent";
+const MODEL: &str = "gpt-transcribe";
+const WAV: &str = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
+const BIAS_LIMIT: usize = 1;
+
+fn directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/phone-voice-message")
+}
+
+async fn subject() -> Harness {
+    let subject = Harness::new().await.unwrap();
+    subject.fixtures.config.write().unwrap().privacy.insert(
+        Kind::Transcribe,
+        PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+    );
+    subject
+        .configure_engines(vec![Engine::new(
+            Kind::Transcribe,
+            "openai".into(),
+            MODEL.into(),
+            false,
+            vec!["audio/wav".into()],
+            LatencyClass::Batch,
+        )
+        .with_max_input_bytes(52)
+        .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, BIAS_LIMIT as u64))])
+        .await
+        .unwrap();
+    subject
+        .configure_principals(Principals::new(
+            "example-usage-reader",
+            vec![
+                Agent::new(AGENT, PRINCIPAL),
+                Agent::new("example-colleague", PRINCIPAL),
+            ],
+        ))
+        .await
+        .unwrap();
+    let routing = RecordingRoutingPeer::new();
+    routing.set_admission_ttl_ms(60_000);
+    subject
+        .configure_peers(routing, RecordingVendor::new())
+        .await
+        .unwrap();
+    subject
+}
+
+async fn exchange(
+    subject: &Harness,
+    tag: &str,
+    method: &str,
+    params: Value,
+    payload: Option<&[u8]>,
+) -> Value {
+    let head = json!({"method":method, "params":params});
+    let handler = subject.handler().await;
+    let outcome = match payload {
+        Some(payload) => {
+            handler
+                .request_payload_as(PRINCIPAL, method, params, payload)
+                .await
+        }
+        None => {
+            handler
+                .request_as(PRINCIPAL, &serde_json::to_vec(&head).unwrap())
+                .await
+        }
+    };
+    let (frame, answer) = match outcome {
+        HandlerOutcome::Response(bytes) => {
+            ("response", serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => (
+            "error",
+            json!({"code":code,"message":message,"detail":detail}),
+        ),
+        other => panic!("{tag}: expected a unary frame, got {other:?}"),
+    };
+    let request = match payload {
+        Some(payload) => json!({"head":head,"payload_b64":STANDARD.encode(payload)}),
+        None => head,
+    };
+    json!({"tag":tag,"request":request,"frame":frame,"answer":answer})
+}
+
+async fn upload(subject: &Harness, bytes: &[u8], framed: bool) -> (String, Vec<Value>) {
+    let begin = exchange(
+        subject,
+        "upload_begin",
+        "media.upload_begin",
+        json!({
+            "mime":"audio/wav", "bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(bytes))
+        }),
+        None,
+    )
+    .await;
+    let id = begin["answer"]["result"]["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut params = json!({"upload_id":id,"offset":0});
+    if !framed {
+        params["data"] = json!(STANDARD.encode(bytes));
+    }
+    let append = exchange(
+        subject,
+        if framed {
+            "upload_append_framed"
+        } else {
+            "upload_append_json"
+        },
+        "media.upload_append",
+        params,
+        framed.then_some(bytes),
+    )
+    .await;
+    assert_eq!(append["answer"]["result"]["received"], bytes.len());
+    let status = exchange(
+        subject,
+        "upload_status",
+        "media.upload_status",
+        json!({"upload_id":id}),
+        None,
+    )
+    .await;
+    let commit = exchange(
+        subject,
+        "upload_commit",
+        "media.upload_commit",
+        json!({"upload_id":id}),
+        None,
+    )
+    .await;
+    assert_eq!(commit["answer"]["result"]["state"], "committed");
+    (id, vec![begin, append, status, commit])
+}
+
+fn submit(audio: Value, client: &str) -> Value {
+    json!({"client_job_id":client,"kind":"transcribe","model":MODEL,
+        "decision_id":"example-decision-voice","input":{"audio":audio}})
+}
+
+fn transcript() -> Value {
+    // The vendor fixture supplies transcript content, never bias accounting.
+    json!({"text":"Please open the example project.","words":[],"no_speech":false,"language":"en"})
+}
+
+fn normalize(value: &mut Value, ids: &BTreeMap<String, String>) {
+    match value {
+        Value::String(value) => {
+            if let Some(id) = ids.get(value) {
+                value.clone_from(id);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(|value| normalize(value, ids)),
+        Value::Object(values) => values.values_mut().for_each(|value| normalize(value, ids)),
+        _ => {}
+    }
+}
+
+async fn served() -> BTreeMap<String, Vec<u8>> {
+    let subject = subject().await;
+    let mut exchanges = vec![];
+    let mut ids = BTreeMap::new();
+    let context = exchange(
+        &subject,
+        "context_full",
+        "context.for_agent",
+        json!({"agent_id":AGENT,"purpose":"bias"}),
+        None,
+    )
+    .await;
+    assert_eq!(context["frame"], "response");
+    let terms = context["answer"]["result"]["terms"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(terms.len() > BIAS_LIMIT);
+    assert_eq!(
+        context["answer"]["result"]["privacy"]["transcribe"]["bias_remote"],
+        true
+    );
+    let unchanged = exchange(
+        &subject,
+        "context_unchanged",
+        "context.for_agent",
+        json!({
+            "agent_id":AGENT,"purpose":"bias","if_version":context["answer"]["result"]["version"]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged["answer"]["result"]["unchanged"], true);
+    exchanges.extend([context, unchanged]);
+
+    let wav = STANDARD.decode(WAV).unwrap();
+    let (upload_id, uploads) = upload(&subject, &wav, false).await;
+    ids.insert(upload_id.clone(), "example-upload-voice".into());
+    exchanges.extend(uploads);
+    let audio = json!({"mime":"audio/wav","bytes":wav.len(),
+        "sha256":format!("{:x}",Sha256::digest(&wav)),"object_id":upload_id});
+    subject.hold_engine(MODEL).await.unwrap();
+    subject
+        .script_engine(
+            MODEL,
+            Script::new(vec![ScriptStep::Pause, ScriptStep::Output(transcript())]),
+        )
+        .await
+        .unwrap();
+    let mut params = submit(audio.clone(), "example-phone-message-1");
+    params["input"]["bias"] = json!({"terms":terms});
+    let accepted = exchange(&subject, "submit_accepted", "media.submit", params, None).await;
+    let job = accepted["answer"]["result"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ids.insert(job.clone(), "example-job-voice".into());
+    exchanges.push(accepted);
+    exchanges.push(
+        exchange(
+            &subject,
+            "status_queued",
+            "media.status",
+            json!({"job_id":job}),
+            None,
+        )
+        .await,
+    );
+    exchanges.push(
+        exchange(
+            &subject,
+            "result_job_not_done",
+            "media.result",
+            json!({"job_id":job}),
+            None,
+        )
+        .await,
+    );
+    subject.release_engine(MODEL).await.unwrap();
+    let running = exchange(
+        &subject,
+        "status_running",
+        "media.status",
+        json!({"job_id":job}),
+        None,
+    )
+    .await;
+    assert_eq!(running["answer"]["result"]["status"], "running");
+    exchanges.push(running);
+    subject.release_engine(MODEL).await.unwrap();
+    exchanges.push(
+        exchange(
+            &subject,
+            "status_done",
+            "media.status",
+            json!({"job_id":job}),
+            None,
+        )
+        .await,
+    );
+    let biased = exchange(
+        &subject,
+        "result_done_bias",
+        "media.result",
+        json!({"job_id":job}),
+        None,
+    )
+    .await;
+    assert_eq!(
+        biased["answer"]["result"]["bias_applied"],
+        json!({
+            "terms_used":BIAS_LIMIT,"terms_dropped":terms.len()-BIAS_LIMIT,"prompt_used":false
+        })
+    );
+    let inputs = subject.engine_inputs(MODEL).await.unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["bias"]["terms"], json!(&terms[..BIAS_LIMIT]));
+    assert!(inputs[0].get("language").is_none());
+    exchanges.push(biased);
+
+    subject
+        .script_engine(MODEL, Script::new(vec![ScriptStep::Output(transcript())]))
+        .await
+        .unwrap();
+    let plain = exchange(
+        &subject,
+        "plain_setup",
+        "media.submit",
+        submit(audio.clone(), "example-phone-message-unbiased"),
+        None,
+    )
+    .await;
+    let plain_job = plain["answer"]["result"]["job_id"].as_str().unwrap();
+    ids.insert(plain_job.into(), "example-job-unbiased".into());
+    subject.handler().await.settle().await.unwrap();
+    exchanges.push(
+        exchange(
+            &subject,
+            "result_done",
+            "media.result",
+            json!({"job_id":plain_job}),
+            None,
+        )
+        .await,
+    );
+
+    subject.script_engine(MODEL, Script::new(vec![ScriptStep::Failure(json!({
+        "code":"engine_empty_result","class":"permanent","message":"The engine returned an empty transcript"
+    }))])).await.unwrap();
+    let failed = exchange(
+        &subject,
+        "failed_setup",
+        "media.submit",
+        submit(audio.clone(), "example-phone-message-failed"),
+        None,
+    )
+    .await;
+    let failed_job = failed["answer"]["result"]["job_id"].as_str().unwrap();
+    ids.insert(failed_job.into(), "example-job-failed".into());
+    subject.handler().await.settle().await.unwrap();
+    exchanges.push(
+        exchange(
+            &subject,
+            "status_failed",
+            "media.status",
+            json!({"job_id":failed_job}),
+            None,
+        )
+        .await,
+    );
+
+    let mut missing = submit(audio.clone(), "example-phone-message-3");
+    missing.as_object_mut().unwrap().remove("decision_id");
+    exchanges.push(
+        exchange(
+            &subject,
+            "submit_missing_decision",
+            "media.submit",
+            missing,
+            None,
+        )
+        .await,
+    );
+    subject
+        .fixtures
+        .routing
+        .read()
+        .unwrap()
+        .peer()
+        .refuse_next(json!({"code":"unknown_decision","detail":{}}));
+    let mut refused = submit(audio, "example-phone-message-2");
+    refused["decision_id"] = json!("example-unknown-decision");
+    let refused = exchange(
+        &subject,
+        "submit_routing_refused",
+        "media.submit",
+        refused,
+        None,
+    )
+    .await;
+    assert_eq!(refused["answer"]["code"], "routing_refused");
+    exchanges.push(refused);
+    let mut oversized = wav.clone();
+    oversized.push(0);
+    let (long_id, _) = upload(&subject, &oversized, false).await;
+    ids.insert(long_id.clone(), "example-upload-long-recording".into());
+    exchanges.push(exchange(&subject, "submit_input_too_large", "media.submit", submit(json!({
+        "mime":"audio/wav","bytes":oversized.len(),"sha256":format!("{:x}",Sha256::digest(&oversized)),"object_id":long_id
+    }), "example-phone-message-4"), None).await);
+
+    subject.shutdown().await.unwrap();
+    let framed_subject = self::subject().await;
+    let (framed_id, framed) = upload(&framed_subject, &wav, true).await;
+    ids.insert(framed_id, "example-upload-voice".into());
+    exchanges.extend(
+        framed
+            .into_iter()
+            .filter(|sample| sample["tag"] == "upload_append_framed"),
+    );
+    framed_subject.shutdown().await.unwrap();
+
+    exchanges
+        .into_iter()
+        .map(|mut sample| {
+            normalize(&mut sample, &ids);
+            let name = format!("{}.json", sample["tag"].as_str().unwrap());
+            let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
+            bytes.push(b'\n');
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn checksums() -> String {
+    let mut files: Vec<_> = std::fs::read_dir(directory())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != "SHA256SUMS")
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            format!(
+                "{:x}  {}\n",
+                Sha256::digest(std::fs::read(&path).unwrap()),
+                path.file_name().unwrap().to_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn phone_voice_message_samples_replay_served_handler_bytes() {
+    let served = served().await;
+    if std::env::var("COLLICULUS_REGENERATE_VOICE_MESSAGE_SAMPLES").as_deref() == Ok("1") {
+        for (name, bytes) in &served {
+            std::fs::write(directory().join(name), bytes).unwrap();
+        }
+        std::fs::write(directory().join("SHA256SUMS"), checksums()).unwrap();
+    }
+    let files: std::collections::BTreeSet<_> = std::fs::read_dir(directory())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let expected = served
+        .keys()
+        .cloned()
+        .chain(["README.md".into(), "SHA256SUMS".into()])
+        .collect();
+    assert_eq!(files, expected);
+    for (name, bytes) in served {
+        assert_eq!(
+            std::fs::read(directory().join(&name)).unwrap(),
+            bytes,
+            "{name}: served exchange bytes"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(directory().join("SHA256SUMS")).unwrap(),
+        checksums(),
+        "SHA256SUMS"
+    );
+}

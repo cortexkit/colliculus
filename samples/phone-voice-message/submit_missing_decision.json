@@ -1,28 +1,28 @@
 {
-  "tag": "submit_missing_decision",
+  "answer": {
+    "code": "invalid_params",
+    "detail": {
+      "class": "permanent",
+      "field": "decision_id"
+    },
+    "message": "invalid params"
+  },
+  "frame": "error",
   "request": {
     "method": "media.submit",
     "params": {
       "client_job_id": "example-phone-message-3",
-      "kind": "transcribe",
-      "model": "gpt-transcribe",
       "input": {
         "audio": {
-          "object_id": "example-upload-voice",
-          "mime": "audio/wav",
           "bytes": 52,
+          "mime": "audio/wav",
+          "object_id": "example-upload-voice",
           "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
         }
-      }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
     }
   },
-  "frame": "error",
-  "answer": {
-    "code": "invalid_params",
-    "message": "A remote engine requires a decision",
-    "detail": {
-      "class": "permanent",
-      "field": "decision_id"
-    }
-  }
+  "tag": "submit_missing_decision"
 }

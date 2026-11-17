@@ -1,16 +1,16 @@
 {
-  "tag": "upload_status",
+  "answer": {
+    "result": {
+      "received": 52,
+      "state": "open"
+    }
+  },
+  "frame": "response",
   "request": {
     "method": "media.upload_status",
     "params": {
       "upload_id": "example-upload-voice"
     }
   },
-  "frame": "response",
-  "answer": {
-    "result": {
-      "state": "open",
-      "received": 52
-    }
-  }
+  "tag": "upload_status"
 }
