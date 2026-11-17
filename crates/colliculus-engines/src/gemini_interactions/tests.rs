@@ -25,7 +25,7 @@ fn fixture() -> Value {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["wire_family"] == "google.interactions")
+        .find(|entry| entry["model"] == "gemini-omni-1.2-flash")
         .unwrap()
         .clone()
 }

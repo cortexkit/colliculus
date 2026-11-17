@@ -1132,6 +1132,26 @@ async fn batch1_rows_with_keys_and_fixture_prices_are_declared() {
 }
 
 #[tokio::test]
+async fn dedicated_google_transcription_needs_only_audio_and_output_prices() {
+    let (row, entry) = present_batch1_rows()
+        .into_iter()
+        .find(|(_, entry)| entry.model == "gemini-3.5-transcribe")
+        .expect("dedicated transcription fixture must have a compiled row");
+    assert_eq!(entry.rate_keys, ["rate.input_audio", "rate.output"]);
+    assert_eq!(row.rate_keys, entry.rate_keys);
+    assert_eq!(request_url(&entry.wire_api, &row), entry.url);
+    let f = Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&entry));
+    f.keys(vec![entry.host_allowed_key()]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines, [row.engine]);
+    assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
+    let handler = f.handler(declared);
+    let manifest = handler.manifest().unwrap();
+    let media = serde_json::to_value(&manifest.role_declarations["media-provider/v1"]).unwrap();
+    assert_eq!(media["engines"][0]["model"], "gemini-3.5-transcribe");
+}
+
+#[tokio::test]
 async fn batch1_each_unpriced_fixture_rate_excludes_and_lists_its_row() {
     for (row, entry) in present_batch1_rows() {
         for rate_key in &entry.rate_keys {

@@ -145,7 +145,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Family::Gemini,
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
-                | (Family::GeminiInteractions, Kind::Video)
+                | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
         ) {
             return Err("family has no request shape for kind".into());
         }

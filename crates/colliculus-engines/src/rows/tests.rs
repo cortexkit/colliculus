@@ -30,8 +30,12 @@ fn compiled_rows_match_seed_bases_rate_keys_and_endpoints() {
         .iter()
         .filter(|row| row.engine.provider == "google" && row.engine.kind == Kind::Transcribe)
         .collect();
-    assert_eq!(google_transcription.len(), 1);
+    assert_eq!(google_transcription.len(), 2);
     assert_eq!(google_transcription[0].engine.model, "gemini-4-hydrogen");
+    assert_eq!(
+        google_transcription[1].engine.model,
+        "gemini-3.5-transcribe"
+    );
     assert_eq!(
         google_transcription[0].knobs.thinking_level.as_deref(),
         Some("low")
@@ -124,6 +128,7 @@ fn url_preserves_prefix_and_ignores_only_trailing_slashes() {
             "gemini-4-hydrogen",
             "models/gemini-4-hydrogen:generateContent",
         ),
+        ("google", "gemini-3.5-transcribe", "interactions"),
     ] {
         let row = selected(&rows, provider, model);
         for (base, expected_prefix) in [
@@ -152,6 +157,7 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         ("gemini", "image"),
         ("elevenlabs", "synthesize"),
         ("gemini_interactions", "video"),
+        ("gemini_interactions", "transcribe"),
     ] {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);

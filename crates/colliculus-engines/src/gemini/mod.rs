@@ -199,7 +199,7 @@ impl Engine for Gemini {
     }
 }
 
-fn sum<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+pub(crate) fn sum<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     let mut total = None::<u64>;
     for value in values {
         if let Some(value) = common::quantity(value).and_then(|value| value.parse::<u64>().ok()) {

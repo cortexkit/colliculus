@@ -3,6 +3,14 @@
   "engines": [
     {
       "provider": "google",
+      "model": "gemini-3.5-transcribe",
+      "wire_api": "https://generativelanguage.googleapis.com/v1beta",
+      "wire_family": "google.interactions",
+      "rate_keys": ["rate.input_audio", "rate.output"],
+      "url": "https://generativelanguage.googleapis.com/v1beta/interactions"
+    },
+    {
+      "provider": "google",
       "model": "gemini-3.8-flash-tts",
       "wire_api": "https://generativelanguage.googleapis.com/v1beta",
       "wire_family": "google.generate_content",

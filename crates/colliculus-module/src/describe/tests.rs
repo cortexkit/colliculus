@@ -5,17 +5,18 @@ use cortexkit_role_media::{
     describe::{Kind, LatencyClass},
 };
 
-fn transcription_engines(facts: &cortexkit_role_media::describe::Describe) -> [&Engine; 2] {
+fn transcription_engines(facts: &cortexkit_role_media::describe::Describe) -> [&Engine; 3] {
     [
         ("openai", "gpt-transcribe"),
         ("google", "gemini-4-hydrogen"),
+        ("google", "gemini-3.5-transcribe"),
     ]
     .map(|(provider, model)| {
         facts
             .engines
             .iter()
             .find(|engine| engine.provider == provider && engine.model == model)
-            .expect("seed transcription engine must be declared")
+            .expect("compiled transcription engine must be declared")
     })
 }
 
@@ -60,7 +61,8 @@ fn default_catalog_keeps_production_groups_and_engines() {
             .collect::<Vec<_>>(),
         [
             ("openai", "gpt-transcribe"),
-            ("google", "gemini-4-hydrogen")
+            ("google", "gemini-4-hydrogen"),
+            ("google", "gemini-3.5-transcribe")
         ]
     );
     assert_eq!(catalog.facts.jobs_survive_restart, Some(true));
@@ -82,7 +84,7 @@ fn production_facts_pass_the_contract_checker() {
         ]
     );
     assert_eq!(describe.jobs_survive_restart, Some(true));
-    let [first, second] = transcription_engines(&describe);
+    let [first, second, third] = transcription_engines(&describe);
     assert_eq!(
         (&*first.provider, &*first.model),
         ("openai", "gpt-transcribe")
@@ -114,4 +116,33 @@ fn production_facts_pass_the_contract_checker() {
             &["en", "tr", "de", "fr", "es", "it", "pt", "nl"]
         );
     }
+    assert_eq!(third.model, "gemini-3.5-transcribe");
+    assert_eq!(third.kind, Kind::Transcribe);
+    assert!(!third.local);
+    assert_eq!(third.latency_class, LatencyClass::Interactive);
+    assert_eq!(third.max_input_bytes, Some(73_400_320));
+    assert_eq!(third.max_duration_ms, Some(3_600_000));
+    assert_eq!(
+        third.bias_limit,
+        Some(BiasLimit::new(BiasUnit::Phrase, 1000))
+    );
+    assert_eq!(
+        third.formats,
+        [
+            "audio/wav",
+            "audio/mp3",
+            "audio/aiff",
+            "audio/aac",
+            "audio/ogg",
+            "audio/flac",
+            "audio/mpeg",
+            "audio/m4a",
+            "audio/l16",
+            "audio/opus",
+            "audio/alaw",
+            "audio/mulaw",
+            "audio/webm"
+        ]
+    );
+    assert!(third.languages.is_none());
 }

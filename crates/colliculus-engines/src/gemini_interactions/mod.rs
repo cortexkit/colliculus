@@ -1,4 +1,4 @@
-//! Video generation through Gemini Interactions.
+//! Transcription and video generation through Gemini Interactions.
 
 use crate::{
     engine::{Engine, EngineReport, EngineRequest},
@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const FAILURE: &str = "video provider did not return usable video";
+
+mod transcribe;
 
 pub struct GeminiInteractions {
     client: Client,
@@ -132,6 +134,9 @@ impl Engine for GeminiInteractions {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        if matches!(request.request.input, JobInput::Transcribe(_)) {
+            return self.run_transcribe(request).await;
+        }
         let body = Self::body(&request)?;
         let mut builder = self.client.post(&request.url).json(&body);
         let mut measurements = Vec::new();
