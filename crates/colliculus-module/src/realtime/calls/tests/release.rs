@@ -1,5 +1,97 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn served_call_reports_success_before_finish_and_start_has_run_id() {
+    let f = Fixture::new();
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.attach().await;
+    end(&f).await;
+    let facts = f.peers.observations.lock().unwrap().clone();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["admission_started", "attempt", "run_finished"]
+    );
+    assert_eq!(facts[0]["run_id"], "invented-call");
+    assert_eq!(
+        facts[1],
+        json!({"event_id":format!("{}/served", f.row().admission.admission.id),
+        "kind":"attempt", "admission_id":f.row().admission.admission.id,
+        "served_account_id":"invented-account", "credential_id":"invented-credential",
+        "observed_at_ms":1000, "attempt_outcome":{"status":"served"}})
+    );
+    assert!(f.row().admission_served);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn vendor_failed_call_sends_no_success() {
+    let f = Fixture::new();
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.attach().await;
+    f.updates
+        .send(CallUpdate::Finished(Some(EngineFailure::Classified {
+            outcome: colliculus_engines::engine::ClassifiedOutcome::Unavailable,
+            message: "invented vendor failure".into(),
+            provider_code: None,
+            retry_after_ms: None,
+        })))
+        .unwrap();
+    turns().await;
+    assert_eq!(f.releases(), 1);
+    assert!(!f.row().admission_served);
+    assert!(!f
+        .peers
+        .observations
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|v| v["kind"] == "attempt"));
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unused_lapsed_key_sends_no_observations() {
+    let f = Fixture::new();
+    f.peers.success.store(true, Ordering::SeqCst);
+    let _unused = f.mint().await;
+    f.set(1_000_000);
+    f.calls.settled();
+    tick(1000).await;
+    assert!(f.peers.observations.lock().unwrap().is_empty());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn served_call_success_timeout_or_refusal_keeps_finish_bounded() {
+    for silent in [false, true] {
+        let f = Fixture::new();
+        f.peers.success.store(true, Ordering::SeqCst);
+        if silent {
+            f.peers.served.timed_out.store(1, Ordering::SeqCst);
+        } else {
+            f.peers.served.refused.store(1, Ordering::SeqCst);
+        }
+        f.attach().await;
+        end(&f).await;
+        tick(100).await;
+        assert_eq!(f.releases(), 1);
+        assert_eq!(
+            f.peers
+                .observations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v["kind"] == "attempt")
+                .count(),
+            1
+        );
+        f.calls.shutdown().await;
+    }
+}
+
 async fn turns() {
     for _ in 0..32 {
         tokio::task::yield_now().await;

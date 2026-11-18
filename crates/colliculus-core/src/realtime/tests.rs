@@ -178,8 +178,10 @@ fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
     let call = f.call("release-marker");
     assert!(!call.admission_released);
     assert!(!call.admission_release_attempted);
+    assert!(!call.admission_served);
     let mut legacy = serde_json::to_value(&call).unwrap();
     legacy.as_object_mut().unwrap().remove("admission_released");
+    legacy.as_object_mut().unwrap().remove("admission_served");
     legacy
         .as_object_mut()
         .unwrap()
@@ -187,6 +189,7 @@ fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
     let legacy: Record = serde_json::from_value(legacy).unwrap();
     assert!(!legacy.admission_released);
     assert!(!legacy.admission_release_attempted);
+    assert!(!legacy.admission_served);
     f.live
         .mark_admission_release_attempted(&call.usage.record_id)
         .unwrap();

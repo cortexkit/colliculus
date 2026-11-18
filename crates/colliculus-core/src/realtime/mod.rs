@@ -67,6 +67,12 @@ pub struct Record {
     /// Routing acknowledged release, or a finish was attempted and its lease lapsed.
     #[serde(default)]
     pub admission_released: bool,
+    /// A call is served once the vendor confirmed its attachment, unless it
+    /// ends with a vendor-reported error. Caller end, silence, clean EOF,
+    /// lease expiry and local runtime/storage errors do not undo that service.
+    /// Streams are served when their terminal usage is Done.
+    #[serde(default)]
+    pub admission_served: bool,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
 }

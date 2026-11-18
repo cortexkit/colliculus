@@ -21,6 +21,15 @@ mod tests;
 
 #[async_trait]
 pub trait RoutingService: Send + Sync {
+    fn supports_account_observe_success(&self) -> bool {
+        false
+    }
+    /// Idempotently remember a served admission before releasing it. Call only
+    /// after the job's terminal state and usage have committed, so recovery can
+    /// lose a success report but can never credit work that was not served.
+    async fn mark_served(&self, _admission_id: &str) -> Result<(), Refusal> {
+        Err(not_implemented("routing.mark_served"))
+    }
     async fn engine_report(
         &self,
         _request: EngineReportRequest,
@@ -71,6 +80,26 @@ pub trait RoutingService: Send + Sync {
 #[derive(Default)]
 pub struct StubRouting;
 impl RoutingService for StubRouting {}
+
+pub fn served_observation(
+    admission: &AccountForAnswer,
+    observed_at_ms: u64,
+) -> AccountObserveRequest {
+    use cortexkit_role_routing::{
+        attempt::{AttemptOutcome, AttemptStatus},
+        observe::ObserveKind,
+    };
+    let mut request = AccountObserveRequest::new(
+        format!("{}/served", admission.admission.id),
+        ObserveKind::Attempt,
+    )
+    .with_admission_id(&admission.admission.id)
+    .with_served_account_id(&admission.account.account_id)
+    .with_credential_id(&admission.account.credential_id)
+    .with_observed_at_ms(observed_at_ms);
+    request.attempt_outcome = Some(AttemptOutcome::new(AttemptStatus::Served));
+    request
+}
 /// A durable handoff is not a claim that routing has already applied the fact.
 /// The untagged applied variant preserves answers persisted by older versions.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

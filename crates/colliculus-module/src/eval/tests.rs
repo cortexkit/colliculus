@@ -757,6 +757,19 @@ async fn failed_clip_reports_only_code_and_publishes_no_earlier_engine_score() {
     fixture.handler.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn submit_routing_refusal_reports_routing_code_in_run_status() {
+    let fixture = Fixture::new(false).await;
+    fixture
+        .routing
+        .refuse_admissions(json!({"code":"account_not_authorized", "detail":{}}));
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "failed", "{status}");
+    assert_eq!(status["reason"], "routing_refused:account_not_authorized");
+    fixture.handler.shutdown().await.unwrap();
+}
+
 #[test]
 fn clip_inventory_discovers_voices_and_rejects_missing_reference_audio() {
     std::fs::create_dir_all("target/scratch").unwrap();

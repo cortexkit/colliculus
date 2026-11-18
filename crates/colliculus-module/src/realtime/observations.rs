@@ -24,6 +24,7 @@ struct Inputs {
 pub(super) struct Release {
     record_id: String,
     request: AccountObserveRequest,
+    served: Option<AccountObserveRequest>,
     valid_until: u64,
     attempted: bool,
     acknowledged: bool,
@@ -66,6 +67,12 @@ impl Observations {
                 "finished",
                 record.usage.finished_at_ms,
             ),
+            served: record.admission_served.then(|| {
+                colliculus_core::routing::served_observation(
+                    &record.admission,
+                    record.usage.finished_at_ms,
+                )
+            }),
             valid_until: record.admission.pin.lease_valid_until_ms,
             attempted: record.admission_release_attempted,
             acknowledged: record.admission_released,
@@ -91,6 +98,14 @@ impl Observations {
         if !release.acknowledged
             && (!release.attempted || self.inputs.clock.now_ms() < release.valid_until)
         {
+            if self.inputs.routing.supports_account_observe_success() {
+                if let Some(served) = &release.served {
+                    // Success is a verdict for this admission, not telemetry.
+                    // Its bounded attempt precedes every finish, even on retry.
+                    self.attempt(served, release.valid_until, !release.attempted)
+                        .await;
+                }
+            }
             release.acknowledged = self
                 .attempt(&release.request, release.valid_until, !release.attempted)
                 .await;
@@ -152,6 +167,14 @@ impl Observations {
             ObserveKind::AdmissionStarted,
             "started",
             record.usage.started_at_ms,
+        )
+        .with_run_id(
+            record
+                .usage
+                .stream_id
+                .as_deref()
+                .or(record.usage.call_id.as_deref())
+                .unwrap(),
         );
         let valid_until = record.admission.pin.admission_valid_until_ms;
         while self.inputs.clock.now_ms() < valid_until {

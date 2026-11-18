@@ -2,6 +2,45 @@ use super::*;
 use cortexkit_role_routing::{observe::ObserveKind, wire::reply_body};
 use std::sync::Mutex;
 
+#[test]
+fn routing_observation_wire_examples_use_live_serializer() {
+    let admission: AccountForAnswer = serde_json::from_value(json!({
+        "admission":{"id":"invented-job/1","state":"active"},
+        "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
+        "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9000,"admission_valid_until_ms":8000,"lease_valid_until_ms":9000,"mode":"admit"},
+        "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
+    })).unwrap();
+    let success = colliculus_core::routing::served_observation(&admission, 2000);
+    let started =
+        AccountObserveRequest::new("invented-job/1/started", ObserveKind::AdmissionStarted)
+            .with_admission_id("invented-job/1")
+            .with_run_id("invented-job")
+            .with_observed_at_ms(1000);
+    for (name, request) in [("success", success), ("admission_started", started)] {
+        let params = serde_json::to_value(request).unwrap();
+        cortexkit_role_routing::observe::parse_account_observe_request_serving(
+            &params,
+            &["account_observe_success".to_owned()],
+        )
+        .unwrap();
+        let bytes = Envelope::Management
+            .encode("route.account_observe", params.clone())
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"method":"route.account_observe","params":params})
+        );
+        if let Ok(dir) = std::env::var("COLLICULUS_ROUTING_WIRE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.json")),
+                bytes,
+            )
+            .unwrap();
+        }
+    }
+}
+
 #[cfg(feature = "test-fakes")]
 mod bus {
     use super::*;

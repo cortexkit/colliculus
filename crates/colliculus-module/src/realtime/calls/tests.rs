@@ -42,9 +42,14 @@ struct Peers {
     bad_host: AtomicBool,
     advance_on_read: AtomicU64,
     finish: crate::realtime::observations::fake::Script,
+    success: AtomicBool,
+    served: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
+    fn supports_account_observe_success(&self) -> bool {
+        self.success.load(Ordering::SeqCst)
+    }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         self.admissions
             .lock()
@@ -67,6 +72,9 @@ impl RoutingService for Peers {
             .push(serde_json::to_value(&request).unwrap());
         if request.kind == ObserveKind::RunFinished {
             self.finish.observe().await?;
+        }
+        if request.kind == ObserveKind::Attempt {
+            self.served.observe().await?;
         }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
     }
@@ -254,6 +262,8 @@ impl Fixture {
             bad_host: AtomicBool::new(false),
             advance_on_read: AtomicU64::new(0),
             finish: Default::default(),
+            success: AtomicBool::new(false),
+            served: Default::default(),
         });
         let (updates, receive) = mpsc::unbounded_channel();
         let adapter = Arc::new(Adapter {

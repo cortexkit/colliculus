@@ -38,9 +38,14 @@ struct Peers {
     admission_valid_until: AtomicU64,
     finish: crate::realtime::observations::fake::Script,
     start: crate::realtime::observations::fake::Script,
+    success: AtomicBool,
+    served: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
+    fn supports_account_observe_success(&self) -> bool {
+        self.success.load(Ordering::SeqCst)
+    }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         self.calls
             .lock()
@@ -76,6 +81,7 @@ impl RoutingService for Peers {
         match request.kind {
             ObserveKind::RunFinished => self.finish.observe().await?,
             ObserveKind::AdmissionStarted => self.start.observe().await?,
+            ObserveKind::Attempt => self.served.observe().await?,
             _ => {}
         }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())

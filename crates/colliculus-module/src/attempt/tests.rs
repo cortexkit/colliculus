@@ -28,6 +28,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
+mod served;
+
 #[derive(Clone)]
 struct PeerClock(RecordingRoutingPeer);
 impl Clock for PeerClock {

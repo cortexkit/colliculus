@@ -56,6 +56,16 @@ enum Envelope {
     Tool,
 }
 
+impl Envelope {
+    fn encode(self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        let body = match self {
+            Self::Management => json!({"method":method, "params":params}),
+            Self::Tool => json!({"name":method, "arguments":params}),
+        };
+        serde_json::to_vec(&body).map_err(|_| PeerError::InvalidReply)
+    }
+}
+
 impl SubcPeerTransport {
     pub fn new(
         consumer: Arc<SubcConsumer>,
@@ -94,11 +104,7 @@ impl SubcPeerTransport {
 #[async_trait]
 impl PeerTransport for SubcPeerTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
-        let body = match self.envelope {
-            Envelope::Management => json!({"method":method, "params":params}),
-            Envelope::Tool => json!({"name":method, "arguments":params}),
-        };
-        let body = serde_json::to_vec(&body).map_err(|_| PeerError::InvalidReply)?;
+        let body = self.envelope.encode(method, params)?;
         self.consumer
             .call(
                 self.target.clone(),
@@ -209,6 +215,12 @@ fn routing_error(error: PeerError) -> Refusal {
 
 #[async_trait]
 impl RoutingService for RoutingClient {
+    fn supports_account_observe_success(&self) -> bool {
+        self.cached.lock().unwrap().1.as_ref().is_some_and(|d| {
+            d.serves(cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS)
+        })
+    }
+
     async fn engine_report(
         &self,
         request: EngineReportRequest,

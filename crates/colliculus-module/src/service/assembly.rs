@@ -299,6 +299,12 @@ impl RoutingPeer for CoordinatedPeer {
 
 #[async_trait]
 impl RoutingService for CoordinatedPeer {
+    fn supports_account_observe_success(&self) -> bool {
+        self.routing.supports_account_observe_success()
+    }
+    async fn mark_served(&self, admission_id: &str) -> Result<(), Refusal> {
+        self.routing.mark_served(admission_id).await
+    }
     async fn engine_eval(
         &self,
         request: cortexkit_role_routing::engine_measurements::EngineEvalRequest,

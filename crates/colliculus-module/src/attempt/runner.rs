@@ -604,6 +604,12 @@ impl AttemptRunner {
                 .usage
                 .finalize_attempt(record, outcome)
                 .await?;
+            if !value.job.engine.local && finalized.status == UsageStatus::Done {
+                self.services
+                    .routing
+                    .mark_served(&format!("{}/1", value.job.job_id))
+                    .await?;
+            }
             if !value.observations_interrupted.load(Ordering::Acquire) {
                 tokio::select! {
                     biased;
@@ -976,6 +982,7 @@ impl AttemptRunner {
                         ObserveKind::AdmissionStarted,
                     )
                     .with_admission_id(id)
+                    .with_run_id(&job.job_id)
                     .with_observed_at_ms(started),
                 )
                 .await

@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -22,6 +22,9 @@ pub enum FailureObservationBehavior {
 pub struct RoutingPeerFake {
     peer: RecordingRoutingPeer,
     config: Arc<Mutex<(bool, FailureObservationBehavior)>>,
+    success: Arc<Mutex<(bool, FailureObservationBehavior)>>,
+    fact_stream: Arc<AtomicBool>,
+    admission_refusal: Arc<Mutex<Option<Value>>>,
     measurements: Arc<Mutex<(bool, FailureObservationBehavior)>>,
     measurement_started: Arc<tokio::sync::Notify>,
     measurement_finished: Arc<tokio::sync::Notify>,
@@ -33,6 +36,9 @@ impl RoutingPeerFake {
         Self {
             peer,
             config: Arc::new(Mutex::new((true, FailureObservationBehavior::Answer))),
+            success: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
+            fact_stream: Arc::default(),
+            admission_refusal: Arc::default(),
             measurements: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
             measurement_started: Arc::default(),
             measurement_finished: Arc::default(),
@@ -50,6 +56,15 @@ impl RoutingPeerFake {
     }
     pub fn failure_observations(&self, behavior: FailureObservationBehavior) {
         self.config.lock().unwrap().1 = behavior;
+    }
+    pub fn success_observations(&self, enabled: bool, behavior: FailureObservationBehavior) {
+        *self.success.lock().unwrap() = (enabled, behavior);
+    }
+    pub fn declare_fact_stream(&self) {
+        self.fact_stream.store(true, Ordering::Release);
+    }
+    pub fn refuse_admissions(&self, refusal: Value) {
+        *self.admission_refusal.lock().unwrap() = Some(refusal);
     }
     pub fn declare_engine_measurements(&self, enabled: bool) {
         self.measurements.lock().unwrap().0 = enabled;
@@ -80,9 +95,16 @@ impl Drop for PendingMeasurement {
 impl PeerTransport for RoutingPeerFake {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         let (declared, behavior) = *self.config.lock().unwrap();
+        let (success, success_behavior) = *self.success.lock().unwrap();
         let (measurements, measurement_behavior) = *self.measurements.lock().unwrap();
         if method == "role.describe" {
             let mut describe = RoleDescribe::new(vec![], false);
+            if success {
+                describe = describe.with_capability("account_observe_success");
+            }
+            if self.fact_stream.load(Ordering::Acquire) {
+                describe = describe.with_capability("route_fact_stream");
+            }
             if declared {
                 describe = describe
                     .with_capability("observe_backoff")
@@ -106,6 +128,21 @@ impl PeerTransport for RoutingPeerFake {
         }
         // Even refused and unanswered observations reach the recording peer, so retries stay visible.
         let result = self.peer.call(method, params.clone());
+        if method == "route.account_for" {
+            if let Some(refusal) = self.admission_refusal.lock().unwrap().clone() {
+                return Err(PeerError::Refused(refusal));
+            }
+        }
+        if method == "route.account_observe" && params["attempt_outcome"].is_object() {
+            if !success || matches!(success_behavior, FailureObservationBehavior::Refuse) {
+                return Err(PeerError::Refused(json!({"code":"invalid_request"})));
+            }
+            if matches!(success_behavior, FailureObservationBehavior::NeverAnswer) {
+                return std::future::pending().await;
+            }
+            return reply_body(&json!({"observation":{"id":"invented-success","duplicate":false,"bound":true,"effects":[]}}))
+                .map_err(|_| PeerError::InvalidReply);
+        }
         if matches!(method, "route.engine_report" | "route.engine_eval") {
             self.measurements_pending.fetch_add(1, Ordering::AcqRel);
             let _pending = PendingMeasurement(

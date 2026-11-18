@@ -64,9 +64,17 @@ impl Calls {
         live: Arc<Live>,
         mut ended: watch::Receiver<bool>,
     ) {
-        self.observe(&record.admission, ObserveKind::AdmissionStarted, "started")
-            .await;
         let call = record.usage.call_id.clone().unwrap();
+        let start = AccountObserveRequest::new(
+            format!("{}/started", record.admission.admission.id),
+            ObserveKind::AdmissionStarted,
+        )
+        .with_admission_id(&record.admission.admission.id)
+        .with_run_id(&call)
+        .with_observed_at_ms(self.now());
+        let _ =
+            tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(start)).await;
+        let mut served = true;
         let mut pending = HashSet::new();
         let mut speech = false;
         let mut activity = self.now();
@@ -148,7 +156,11 @@ impl Calls {
                 _ = runtime::wait(&mut runtime.following) => { runtime.following = None; },
                 _ = tokio::time::sleep(Duration::from_millis(renew_at.min(record.admission.pin.lease_valid_until_ms).saturating_sub(now).clamp(1, 100))) => {},
                 update = session.next_update() => match update {
-                    Some(CallUpdate::Finished(_)) | None => break false,
+                    Some(CallUpdate::Finished(result)) => {
+                        served = result.is_none();
+                        break false;
+                    },
+                    None => break false,
                     Some(update) => {
                         match &update {
                             CallUpdate::SpeechStarted => { speech = true; activity = self.now(); },
@@ -172,7 +184,11 @@ impl Calls {
             let read = async {
                 while !owed.is_empty() || response_owed {
                     match session.next_update().await {
-                        Some(CallUpdate::Finished(_)) | None => break,
+                        Some(CallUpdate::Finished(result)) => {
+                            served = result.is_none();
+                            break;
+                        }
+                        None => break,
                         Some(CallUpdate::ItemOpened(_)) => {}
                         Some(update) => {
                             if matches!(update, CallUpdate::ResponseDone { .. }) {
@@ -192,9 +208,11 @@ impl Calls {
             }
         }
         drop(session);
-        let written = self
-            .store
-            .end_call(&record.usage.principal, &call, self.now());
+        record.admission_served = served;
+        record.usage.finished_at_ms = self.now();
+        let written =
+            self.store
+                .end_call_with_outcome(&record.usage.principal, &call, self.now(), served);
         tracing::info!(
             call_id = call,
             agent_id = live
@@ -267,10 +285,12 @@ impl Calls {
                     self.inputs.config.renewal_retry_ms.max(1),
                 ))
                 .await;
-                if let Ok(answer) = self
-                    .store
-                    .end_call(&record.usage.principal, &call, self.now())
-                {
+                if let Ok(answer) = self.store.end_call_with_outcome(
+                    &record.usage.principal,
+                    &call,
+                    self.now(),
+                    served,
+                ) {
                     tracing::info!(
                         call_id = call,
                         agent_id = live

@@ -60,6 +60,8 @@ struct Admission {
     finish_attempted: bool,
     finish_due_ms: Option<u64>,
     lapsed: bool,
+    #[serde(default)]
+    served_at_ms: Option<u64>,
 }
 
 impl Admission {
@@ -263,6 +265,7 @@ impl Routing {
             .checked_add(self.renewal_retry_ms)
             .filter(|due| *due < row.validity());
         self.save(row)?;
+        self.observe_served(row).await;
         if let Ok(answer) = self
             .call_observe(row.finish.clone().ok_or_else(storage)?)
             .await
@@ -273,6 +276,18 @@ impl Routing {
             self.save(row)?;
         }
         Ok(())
+    }
+
+    async fn observe_served(&self, row: &Admission) {
+        if self.peer.supports_account_observe_success() {
+            if let Some(at) = row.served_at_ms {
+                // The success and finish share durable admission state. A lost
+                // answer may replay the fact, but never changes its event id.
+                let _ = self
+                    .call_observe(super::served_observation(&row.answer, at))
+                    .await;
+            }
+        }
     }
 
     async fn renew(&self, row: &mut Admission, now: u64) -> Result<(), Refusal> {
@@ -431,6 +446,25 @@ impl Routing {
 
 #[async_trait]
 impl RoutingService for Routing {
+    fn supports_account_observe_success(&self) -> bool {
+        self.peer.supports_account_observe_success()
+    }
+
+    async fn mark_served(&self, admission_id: &str) -> Result<(), Refusal> {
+        let stopped = self.lease()?;
+        if *stopped {
+            return Err(unavailable());
+        }
+        let _gate = self.gate.lock().await;
+        let mut row = self
+            .rows()?
+            .into_iter()
+            .find(|row| row.request.admission_id == admission_id)
+            .ok_or_else(storage)?;
+        row.served_at_ms.get_or_insert_with(|| self.clock.now_ms());
+        self.save(&row)
+    }
+
     async fn engine_report(
         &self,
         request: EngineReportRequest,
@@ -493,6 +527,7 @@ impl RoutingService for Routing {
             finish_attempted: false,
             finish_due_ms: None,
             lapsed: false,
+            served_at_ms: None,
         };
         row.schedule();
         self.save(&row)?;
@@ -539,6 +574,7 @@ impl RoutingService for Routing {
                 .checked_add(self.renewal_retry_ms)
                 .filter(|due| *due < row.validity());
             self.save(&row)?;
+            self.observe_served(&row).await;
             let answer = self
                 .call_observe(row.finish.clone().ok_or_else(storage)?)
                 .await;

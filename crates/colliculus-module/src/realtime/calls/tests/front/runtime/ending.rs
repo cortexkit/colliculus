@@ -1,6 +1,26 @@
 use super::*;
 use crate::realtime::calls::front;
 
+#[tokio::test(start_paused = true)]
+async fn served_voice_front_reports_one_success_before_finish() {
+    let f = FrontFixture::new();
+    f.f.peers.success.store(true, Ordering::SeqCst);
+    let _updates = f.attach_runtime().await;
+    f.end_runtime().await;
+    until(|| f.f.releases() == 1).await;
+    let facts = f.f.peers.observations.lock().unwrap().clone();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["admission_started", "attempt", "run_finished"]
+    );
+    assert_eq!(facts[1]["attempt_outcome"], json!({"status":"served"}));
+    assert!(f.f.row().admission_served);
+    f.f.calls.shutdown().await;
+}
+
 fn live(f: &FrontFixture) -> Arc<Live> {
     f.f.calls
         .live

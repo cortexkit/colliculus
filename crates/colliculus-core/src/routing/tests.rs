@@ -33,6 +33,7 @@ struct Peer {
     unavailable_for: AtomicBool,
     silent_finish: AtomicBool,
     silent_start: AtomicBool,
+    success: AtomicBool,
 }
 
 fn peer_error(body: Option<Value>) -> Refusal {
@@ -59,6 +60,9 @@ fn peer_error(body: Option<Value>) -> Refusal {
 
 #[async_trait]
 impl RoutingService for Peer {
+    fn supports_account_observe_success(&self) -> bool {
+        self.success.load(Ordering::Acquire)
+    }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
         let result = self
             .recording
@@ -921,4 +925,43 @@ async fn lapse_rechecks_state_after_job_owner_already_delivered_release() {
     assert_eq!(f.peer.recording.calls(), calls);
     f.restart().await;
     assert_eq!(f.peer.recording.calls(), calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_restart() {
+    let mut f = Fixture::new(100);
+    f.peer.success.store(true, Ordering::Release);
+    let id = f.submit(false).await.unwrap();
+    let admission = format!("{id}/1");
+    f.routing.mark_served(&admission).await.unwrap();
+    let first = f.row()["served_at_ms"].clone();
+    f.peer.recording.advance_clock(1);
+    f.routing.mark_served(&admission).await.unwrap();
+    assert_eq!(f.row()["served_at_ms"], first);
+    f.peer.silent_finish.store(true, Ordering::Release);
+    let finish =
+        AccountObserveRequest::new(format!("{admission}/finished"), ObserveKind::RunFinished)
+            .with_admission_id(&admission);
+    assert!(f.routing.account_observe(finish).await.is_err());
+    f.peer.recording.advance_clock(100);
+    f.peer.silent_finish.store(false, Ordering::Release);
+    f.restart().await;
+    let facts: Vec<_> = f
+        .peer
+        .recording
+        .calls()
+        .into_iter()
+        .filter(|(op, _)| op == "route.account_observe")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["attempt", "run_finished", "attempt", "run_finished"]
+    );
+    assert_eq!(facts[0], facts[2], "retry reuses the entire original fact");
+    assert_eq!(facts[0]["event_id"], format!("{admission}/served"));
+    assert!(f.row()["run_finished_answered"].as_bool().unwrap());
 }

@@ -355,6 +355,7 @@ impl RealtimeStore {
             let mut record = lookup(tx, "stream", principal, stream_id)?
                 .ok_or_else(|| refuse("stream_closed"))?;
             if !record.terminal {
+                record.admission_served = status == UsageStatus::Done;
                 record.usage.status = status;
                 record.usage.failure = failure;
                 finish(tx, &mut record, now_ms)?;
@@ -371,9 +372,20 @@ impl RealtimeStore {
         call_id: &str,
         now_ms: u64,
     ) -> Result<CallEndedAnswer, Refusal> {
+        self.end_call_with_outcome(principal, call_id, now_ms, false)
+    }
+
+    pub fn end_call_with_outcome(
+        &self,
+        principal: &str,
+        call_id: &str,
+        now_ms: u64,
+        served: bool,
+    ) -> Result<CallEndedAnswer, Refusal> {
         self.transaction(|tx| {
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
                 if !record.terminal {
+                    record.admission_served = served;
                     finish(tx, &mut record, now_ms)?;
                 }
             }
@@ -534,6 +546,7 @@ fn new_record(
         cleanup_pending: false,
         admission_released: false,
         admission_release_attempted: false,
+        admission_served: false,
         forks: Vec::new(),
     })
 }

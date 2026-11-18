@@ -1,5 +1,132 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn served_stream_reports_success_before_finish_and_start_has_run_id() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.success.store(true, Ordering::SeqCst);
+    let mut call = f.open().await;
+    end(&f, &mut call).await;
+    let facts: Vec<_> = f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, _)| op == "observe")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["admission_started", "attempt", "run_finished"]
+    );
+    assert_eq!(facts[0]["run_id"], "invented-stream");
+    assert_eq!(
+        facts[1],
+        json!({"event_id":format!("{}/served", row(&f).admission.admission.id),
+        "kind":"attempt", "admission_id":row(&f).admission.admission.id,
+        "served_account_id":"invented-account", "credential_id":"invented-credential",
+        "observed_at_ms":1000, "attempt_outcome":{"status":"served"}})
+    );
+    assert!(row(&f).admission_served);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn served_stream_success_timeout_or_refusal_keeps_finish_bounded() {
+    for silent in [false, true] {
+        let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+        f.peers.success.store(true, Ordering::SeqCst);
+        if silent {
+            f.peers.served.timed_out.store(1, Ordering::SeqCst);
+        } else {
+            f.peers.served.refused.store(1, Ordering::SeqCst);
+        }
+        let mut call = f.open().await;
+        end(&f, &mut call).await;
+        tick(100).await;
+        assert_eq!(f.releases(), 1);
+        assert_eq!(
+            f.peers
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| v["kind"] == "attempt")
+                .count(),
+            1
+        );
+        f.streams.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn served_stream_recovery_replays_same_success_before_finish() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.peers.finish.refused.store(1, Ordering::SeqCst);
+    let mut call = f.open().await;
+    end(&f, &mut call).await;
+    f.streams.shutdown().await;
+    assert!(row(&f).admission_served);
+    f.streams.recover().await.unwrap();
+    turns().await;
+    let facts: Vec<_> = f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v["kind"] == "attempt" || v["kind"] == "run_finished")
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["attempt", "run_finished", "attempt", "run_finished"]
+    );
+    assert_eq!(facts[0], facts[2]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn vendor_failed_stream_sends_no_success() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.success.store(true, Ordering::SeqCst);
+    let mut call = f.open().await;
+    f.updates
+        .send(StreamUpdate::Finished(StreamEngineReport {
+            segments: vec![],
+            measurements: vec![],
+            failure: Some(EngineFailure::Classified {
+                outcome: colliculus_engines::engine::ClassifiedOutcome::Unavailable,
+                message: "invented vendor failure".into(),
+                provider_code: None,
+                retry_after_ms: None,
+            }),
+        }))
+        .unwrap();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Failure(_)
+    ));
+    turns().await;
+    assert_eq!(f.releases(), 1);
+    assert!(!row(&f).admission_served);
+    assert!(!f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, v)| v["kind"] == "attempt"));
+    f.streams.shutdown().await;
+}
+
 async fn turns() {
     for _ in 0..32 {
         tokio::task::yield_now().await;
