@@ -375,6 +375,14 @@ async fn transcript(
     }
 }
 
+/// How a clip refused for a vendor rate limit is retried: wait, then run it
+/// again, giving up after this many attempts (about four minutes in all).
+const RATE_LIMIT_ATTEMPTS: u32 = 8;
+#[cfg(not(test))]
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RATE_LIMIT_WAIT: Duration = Duration::from_millis(10);
+
 async fn evaluate(
     principal: &str,
     services: &Services,
@@ -393,20 +401,45 @@ async fn evaluate(
             let media = store_clip(services.objects.as_ref(), principal, &bytes).await?;
             // Exactly one admitted job is awaited at a time. The internal origin
             // keeps reference work out of the lane reserved for phone requests.
-            let text =
-                match transcript(principal, services, engine, media, options.bias.as_ref()).await {
-                    Ok(text) => text,
-                    // The engine answered but gave no transcript for this clip (a
-                    // vendor refusal or an empty result). That is the engine's
-                    // real accuracy on the clip, so it scores as an empty
-                    // transcript instead of ending the run; anything else (an
-                    // admission, key or transport failure) still ends it.
-                    Err(code) if code == "vendor_refused" || code == "engine_empty_result" => {
-                        without_text += 1;
-                        String::new()
+            let mut attempt = 0;
+            let result = loop {
+                attempt += 1;
+                match transcript(
+                    principal,
+                    services,
+                    engine,
+                    media.clone(),
+                    options.bias.as_ref(),
+                )
+                .await
+                {
+                    // A vendor's per-minute limit (and routing's hold on the key
+                    // that follows it) says nothing about the engine's accuracy,
+                    // and preview models allow only a few requests a minute. So
+                    // the clip waits and runs again, a bounded number of times,
+                    // instead of ending the whole run.
+                    Err(code)
+                        if (code == "vendor_rate_limited" || code == "routing_refused")
+                            && attempt < RATE_LIMIT_ATTEMPTS =>
+                    {
+                        tokio::time::sleep(RATE_LIMIT_WAIT).await;
                     }
-                    Err(code) => return Err(code),
-                };
+                    result => break result,
+                }
+            };
+            let text = match result {
+                Ok(text) => text,
+                // The engine answered but gave no transcript for this clip (a
+                // vendor refusal or an empty result). That is the engine's
+                // real accuracy on the clip, so it scores as an empty
+                // transcript instead of ending the run; anything else (an
+                // admission, key or transport failure) still ends it.
+                Err(code) if code == "vendor_refused" || code == "engine_empty_result" => {
+                    without_text += 1;
+                    String::new()
+                }
+                Err(code) => return Err(code),
+            };
             let (e, n) = scoring::wer(&phrases[&clip.phrase], &text);
             errors += e;
             words += n;

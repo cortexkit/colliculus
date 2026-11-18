@@ -720,6 +720,26 @@ async fn a_clip_the_engine_answers_without_text_scores_as_empty_and_the_run_cont
 }
 
 #[tokio::test]
+async fn a_rate_limited_clip_runs_again_and_the_run_finishes() {
+    let fixture = Fixture::new(false).await;
+    fixture.engine.script_engine(
+        "model-b",
+        Script::new(vec![
+            ScriptStep::Failure(
+                json!({"code":"vendor_rate_limited", "message":"slow down", "class":"transient", "retry_after_ms":20000}),
+            ),
+            ScriptStep::Output(json!({"text":"one two","words":[],"no_speech":false})),
+        ]),
+    );
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+    assert_eq!(status["engines"][1]["clips_without_text"], 0);
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_clip_reports_only_code_and_publishes_no_earlier_engine_score() {
     let fixture = Fixture::new(false).await;
     fixture.engine.script_engine("model-b", Script::new(vec![ScriptStep::Failure(json!({"code":"invented_failure", "message":"private vendor text", "class":"permanent"}))]));
