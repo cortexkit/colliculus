@@ -344,7 +344,19 @@ async fn transcript(
             },
         )
         .await
-        .map_err(|error| error.code)?;
+        .map_err(|error| {
+            // Routing's own code says why (a held key, no route, a lapsed
+            // decision), so a failed run names it instead of only the class.
+            match error
+                .detail
+                .members
+                .get("routing_code")
+                .and_then(|code| code.as_str())
+            {
+                Some(routing) => format!("{}:{routing}", error.code),
+                None => error.code,
+            }
+        })?;
     loop {
         services.jobs.settle().await.map_err(|error| error.code)?;
         let status = services
@@ -419,7 +431,8 @@ async fn evaluate(
                     // the clip waits and runs again, a bounded number of times,
                     // instead of ending the whole run.
                     Err(code)
-                        if (code == "vendor_rate_limited" || code == "routing_refused")
+                        if (code == "vendor_rate_limited"
+                            || code.starts_with("routing_refused"))
                             && attempt < RATE_LIMIT_ATTEMPTS =>
                     {
                         tokio::time::sleep(RATE_LIMIT_WAIT).await;
