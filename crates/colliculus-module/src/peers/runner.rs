@@ -48,8 +48,10 @@
 //!   the runtime owns serialization, retries and the 45 s deadline.
 //! * Repeated `fork_end` succeeds; unknown, foreign or revoked forks return
 //!   `unknown_fork` (6433–6436). Lease removal revokes forks with `unknown_fork`
-//!   (6522–6526), which is in the gone-fork set. A `tool_call_refused` finish
-//!   already ended the fork (6454–6457); do not send another end for it.
+//!   (6522–6526), which is in the gone-fork set. On an ask sent without
+//!   `allowed_tools`, a `tool_call_refused` finish already ended the fork
+//!   (`fork_answer.no_tools`); do not send another end for it. An ask with a
+//!   tool list keeps the fork open on a refused tool call.
 //! * `fork_prepare` returns only `{fork_id}` (6385–6386).
 //!   `fork_idle_s` comes from describe, where it is required exactly with
 //!   `fork_answer` (235–243), and is validated by `check_describe`.

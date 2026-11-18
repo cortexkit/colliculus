@@ -194,6 +194,10 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         event("voice quick question answered")["effort_applied"],
         "low"
     );
+    assert_eq!(event("voice quick question asked")["tools"], "false");
+    assert_eq!(event("voice quick question answered")["tools"], "false");
+    assert_eq!(event("voice quick question answered")["finish"], "end_turn");
+    assert_eq!(refused["tools"], "false");
     let send_id = cortexkit_role_media::handoff::hand_off_send_id(&request.call_id, "reader", 1);
     assert_eq!(event("voice handoff sent")["send_id"], send_id);
     assert_eq!(event("voice handoff sent")["urgent"], "true");
@@ -232,6 +236,8 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
                         "send_id",
                         "elapsed_ms",
                         "effort_applied",
+                        "tools",
+                        "finish",
                         "reason",
                         "outcome",
                         "urgent",

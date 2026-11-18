@@ -9,9 +9,15 @@ pub(super) fn describe_runner(runner: &RunnerFake, forks: bool) {
     describe_runner_with_effort(runner, forks, false);
 }
 pub(super) fn describe_runner_with_effort(runner: &RunnerFake, forks: bool, effort: bool) {
+    describe_fork_runner(runner, forks, effort, false);
+}
+/// Describes a runner that declares the chosen fork groups. Declaring
+/// `fork_tools` also needs its per-provider framing placement map.
+pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: bool, tools: bool) {
     use cortexkit_role_llm_runner::{
         capabilities,
         describe::{Major, RoleDescribe},
+        fork_answer::FramingPlacement,
         PROVIDES, REQUIRED_OPS,
     };
     let mut groups = vec!["steer", "run_ops", "run_status", "send_status"];
@@ -20,6 +26,9 @@ pub(super) fn describe_runner_with_effort(runner: &RunnerFake, forks: bool, effo
     }
     if effort {
         groups.push("fork_effort");
+    }
+    if tools {
+        groups.push("fork_tools");
     }
     let mut ops: Vec<String> = REQUIRED_OPS.iter().map(|s| (*s).into()).collect();
     for (group, methods) in capabilities::GROUPS {
@@ -33,6 +42,10 @@ pub(super) fn describe_runner_with_effort(runner: &RunnerFake, forks: bool, effo
             .with_session_capabilities_from("admission");
     if forks {
         description = description.with_fork_idle_s(120);
+    }
+    if tools {
+        description = description
+            .with_fork_tools([("anthropic-messages".to_owned(), FramingPlacement::System)].into());
     }
     runner.script(
         "role.describe",

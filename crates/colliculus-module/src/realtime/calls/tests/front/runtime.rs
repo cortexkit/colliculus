@@ -688,6 +688,7 @@ async fn ask_finishes_and_tool_refused_fork_is_never_ended() {
         ("end_turn", "answer", "answer"),
         ("max_tokens", "partial", "partial"),
         ("tool_call_refused", "answer", "answer"),
+        ("step_limit", "answer", "answer"),
         ("model_error", "hidden", "could not look that up"),
         ("future-finish", "hidden", "could not look that up"),
         ("end_turn", "", "could not look that up"),
@@ -755,19 +756,124 @@ async fn fork_ask_retries_preserve_original_effort() {
 }
 
 async fn ask_with_effort(declared: bool, replies: Vec<RunnerReply>) -> Vec<Value> {
+    let asked = ask_on(declared, false, replies).await;
+    assert_eq!(asked.output, "looked up");
+    asked.asks
+}
+
+struct Asked {
+    asks: Vec<Value>,
+    output: String,
+    ends: Vec<String>,
+}
+
+/// Asks one question of a runner declaring the chosen fork groups, then ends
+/// the call so the fork ids it ends can be checked.
+async fn ask_on(effort: bool, tools: bool, replies: Vec<RunnerReply>) -> Asked {
     let fixture = FrontFixture::new();
-    handoffs::describe_runner_with_effort(&fixture.runner, true, declared);
+    handoffs::describe_fork_runner(&fixture.runner, true, effort, tools);
     fixture.runner.script("session.fork_ask", replies);
     let updates = fixture.attach_runtime().await;
     updates
         .send(function("one", "ask", r#"{"question":"question"}"#))
         .unwrap();
     until(|| fixture.outputs().len() == 1).await;
-    assert_eq!(fixture.outputs()[0].1, "looked up");
+    let output = fixture.outputs()[0].1.clone();
     let asks = fixture.asks();
     fixture.end_runtime().await;
+    turns().await;
+    let ends = fixture.ends();
     fixture.f.calls.shutdown().await;
-    asks
+    Asked { asks, output, ends }
+}
+
+fn tools_request(effort: bool) -> Value {
+    let mut request = json!({
+        "fork_id": "fork-1",
+        "question": "question",
+        "framing": "You are answering your own voice on a live call. You may look things up with the read-only tools available; keep it quick. Answer in one to three plain spoken sentences.",
+        "allowed_tools": [
+            "ctx_search", "ctx_expand", "read", "grep", "glob", "aft_search",
+            "aft_outline", "aft_zoom", "aft_callgraph", "ast_grep_search"
+        ],
+    });
+    if effort {
+        request["effort"] = json!("low");
+    }
+    request
+}
+
+#[tokio::test]
+async fn tools_runner_gets_bare_question_with_separate_framing_and_tool_list() {
+    for effort in [true, false] {
+        let asked = ask_on(effort, true, vec![answer("looked up", "end_turn")]).await;
+        assert_eq!(asked.output, "looked up");
+        assert_eq!(asked.asks.len(), 1);
+        let mut expected = tools_request(effort);
+        expected["ask_id"] = asked.asks[0]["ask_id"].clone();
+        assert_eq!(asked.asks[0], expected);
+    }
+}
+
+#[tokio::test]
+async fn runner_without_tools_gets_the_framed_question_and_no_new_members() {
+    for effort in [true, false] {
+        let asked = ask_on(effort, false, vec![answer("looked up", "end_turn")]).await;
+        let mut expected = json!({
+            "fork_id": "fork-1",
+            "ask_id": asked.asks[0]["ask_id"].clone(),
+            "question": "You are answering your own voice on a live call. Answer in one to three plain spoken sentences, from what you know; don't run tools.\nquestion",
+        });
+        if effort {
+            expected["effort"] = json!("low");
+        }
+        assert_eq!(asked.asks, vec![expected]);
+    }
+}
+
+#[tokio::test]
+async fn retries_after_lost_replies_resend_byte_identical_requests() {
+    for (effort, tools) in [(true, true), (false, true), (true, false), (false, false)] {
+        let asked = ask_on(
+            effort,
+            tools,
+            vec![
+                RunnerReply::Unavailable,
+                RunnerReply::Unavailable,
+                answer("looked up", "end_turn"),
+            ],
+        )
+        .await;
+        assert_eq!(asked.output, "looked up");
+        assert_eq!(asked.asks.len(), 3);
+        assert_eq!(
+            asked.asks[0]
+                .as_object()
+                .unwrap()
+                .contains_key("allowed_tools"),
+            tools
+        );
+        let bytes: Vec<String> = asked.asks.iter().map(Value::to_string).collect();
+        assert_eq!(bytes[0], bytes[1]);
+        assert_eq!(bytes[0], bytes[2]);
+    }
+}
+
+#[tokio::test]
+async fn tools_step_limit_answer_is_spoken_and_the_fork_stays_open() {
+    let asked = ask_on(false, true, vec![answer("found it", "step_limit")]).await;
+    assert_eq!(asked.output, "found it");
+    // The fork was not retired, so ending the call still ends it.
+    assert!(asked.ends.contains(&"fork-1".into()));
+}
+
+#[tokio::test]
+async fn tools_refused_tool_call_does_not_retire_the_fork() {
+    // With a tool list the runner keeps the fork open on a refused call, so
+    // the call's end must still end it.
+    let asked = ask_on(false, true, vec![answer("answer", "tool_call_refused")]).await;
+    assert_eq!(asked.output, "answer");
+    assert!(asked.ends.contains(&"fork-1".into()));
 }
 
 #[tokio::test]

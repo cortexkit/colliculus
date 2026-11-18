@@ -232,6 +232,41 @@ async fn exact_management_methods_and_parameters_use_contract_replies() {
 }
 
 #[tokio::test]
+async fn fork_tools_vectors_decode_through_the_describe_and_ask_readers() {
+    use cortexkit_role_llm_runner::fork_answer::ForkFinish;
+    let file: Value =
+        serde_json::from_str(wire::vectors::file("fork-tools.json").unwrap()).unwrap();
+    let mut placed = description(&["fork_answer", "fork_tools"]);
+    placed["fork_tools"] = file["describe_placements"]["fork_tools"].clone();
+    // The group without its placement map is not a valid description.
+    let unplaced = description(&["fork_answer", "fork_tools"]);
+    let fake = RunnerFake::new();
+    fake.script(
+        "role.describe",
+        vec![RunnerReply::Answer(placed), RunnerReply::Answer(unplaced)],
+    );
+    fake.script(
+        "session.fork_ask",
+        vec![RunnerReply::Answer(file["cap"]["reply"].clone())],
+    );
+    let client = fake.client(Duration::from_secs(2));
+    let described = client.describe().await.unwrap();
+    assert!(described.declares(capabilities::FORK_TOOLS));
+    assert!(matches!(
+        client.describe().await,
+        Err(RunnerError::Peer(PeerError::InvalidReply))
+    ));
+    let request: ForkAskRequest = serde_json::from_value(file["ask"].clone()).unwrap();
+    let reply = client.fork_ask(request).await.unwrap();
+    assert_eq!(reply.finish, ForkFinish::StepLimit);
+    assert_eq!(reply.answer, "Here is what I found.");
+    assert_eq!(serde_json::to_value(&reply).unwrap(), file["cap"]["reply"]);
+    let calls = fake.calls();
+    assert_eq!(calls[2].method, "session.fork_ask");
+    assert_eq!(calls[2].params, file["ask"]);
+}
+
+#[tokio::test]
 async fn describe_validates_fork_metadata_and_preserves_unknown_groups() {
     let fake = RunnerFake::new();
     let mut missing = description(&["fork_answer"]);
