@@ -56,7 +56,8 @@ pub(super) enum Write {
 /// Opens each update appended to the conversation, so the voice can tell it
 /// from the person's words and from its own.
 const TAIL_HEADER: &str = "[your full self, since the call started]";
-/// Opens each question the voice asks of its full half when its runner cannot
+/// Opens each question the voice asks of its full half (the agent's own head
+/// session, through a fork of it) when that session's runner cannot
 /// run tools on a quick question. There any tool call ends the fork, so the
 /// framing tells the model not to try, and it rides inside the question text
 /// because such a runner refuses a separate framing member.
@@ -64,9 +65,11 @@ const ASK_FRAMING: &str = "You are answering your own voice on a live call. Answ
 /// Frames a quick question for a runner that can run read-only tools on it.
 /// Unlike [`ASK_FRAMING`] it allows quick look-ups, because a tool call no
 /// longer ends the fork, and it travels apart from the question so the runner
-/// can place it as a system message after the head's cached conversation.
+/// can place it as a system message after the head session's cached
+/// conversation.
 const ASK_FRAMING_WITH_TOOLS: &str = "You are answering your own voice on a live call. You may look things up with the read-only tools available; keep it quick. Answer in one to three plain spoken sentences.";
-/// Tools a quick question asks to use, by the names the head's model sees.
+/// Tools a quick question asks to use, by the names the head session's model
+/// sees.
 /// The list is only a request: the runner runs a listed tool only when its
 /// provider marks it read-only, and answers any other call with a fixed
 /// refusal while the fork goes on, so a name a provider doesn't mark is
