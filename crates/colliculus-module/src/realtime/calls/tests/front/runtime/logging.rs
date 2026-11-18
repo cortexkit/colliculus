@@ -13,25 +13,10 @@ async fn wait_for(label: &str, mut ready: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
-    const CHILD: &str = "COLLICULUS_LIFECYCLE_LOG_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // A fresh process prevents parallel tests from registering shared call
-        // sites without the capture subscriber before the scripted call runs.
-        let test = format!(
-            "{}::lifecycle_logs_capture_codes_ids_and_never_conversation_text",
-            module_path!().split_once("::").unwrap().1
-        );
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test, "--test-threads=1", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "isolated capture test failed: {stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !crate::logging::tests::in_fresh_process(&format!(
+        "{}::lifecycle_logs_capture_codes_ids_and_never_conversation_text",
+        module_path!().split_once("::").unwrap().1
+    )) {
         return;
     }
     let capture = crate::logging::tests::Capture::default();

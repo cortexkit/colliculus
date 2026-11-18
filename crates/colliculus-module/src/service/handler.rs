@@ -950,8 +950,15 @@ mod logging_tests {
 
     #[test]
     fn refusal_log_contains_codes_and_ids_not_secret_fields() {
+        if !crate::logging::tests::in_fresh_process(&format!(
+            "{}::refusal_log_contains_codes_and_ids_not_secret_fields",
+            module_path!().split_once("::").unwrap().1
+        )) {
+            return;
+        }
         let capture = crate::logging::tests::Capture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         let params = json!({"job_id":"invented-job", "call_id":"invented-call", "agent_id":"invented-agent",
             "decision_id":"invented-decision", "provider":"fixture", "model":"invented-model",
             "key":"private key marker", "client_secret":"private client marker",
@@ -973,14 +980,14 @@ mod logging_tests {
             .detail
             .members
             .insert("routing_code".into(), json!("account_hold"));
-        tracing::subscriber::with_default(subscriber, || {
+        {
             assert!(matches!(
                 outcome(&log, Ok(json!({}))),
                 HandlerOutcome::Response(_)
             ));
             assert!(capture.0.lock().unwrap().is_empty(), "success must not log");
             let _ = outcome(&log, Err(refusal));
-        });
+        }
         let events = capture.0.lock().unwrap();
         assert_eq!(events.len(), 1, "one refusal log per reply");
         let fields = &events[0];

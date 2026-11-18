@@ -462,7 +462,32 @@ fn error_logs_exclude_messages_and_totals_only_logs_are_counts() {
         fn exit(&self, _: &tracing::span::Id) {}
     }
     let logs = Arc::new(std::sync::Mutex::new(String::new()));
-    tracing::subscriber::with_default(Capture(logs.clone()), || {
+    const CHILD: &str = "COLLICULUS_ENGINES_ERROR_LOG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // `with_default` is per thread, but tracing caches each call site's
+        // interest for the whole process. A parallel test that reaches these
+        // log sites first, with no subscriber, caches them as disabled and this
+        // capture sees nothing. A fresh process with a global subscriber can't
+        // race that way.
+        let test = format!(
+            "{}::error_logs_exclude_messages_and_totals_only_logs_are_counts",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated capture test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tracing::subscriber::set_global_default(Capture(logs.clone())).unwrap();
+    {
         let mut state = state::State::new(RealtimePurpose::VoiceFront);
         // https://developers.openai.com/api/reference/resources/realtime/server-events#error
         ingest(
@@ -474,7 +499,7 @@ fn error_logs_exclude_messages_and_totals_only_logs_are_counts() {
             &mut state,
             r#"{"type":"response.done","response":{"id":"resp_private","usage":{"total_tokens":987654}}}"#,
         );
-    });
+    }
     let logs = logs.lock().unwrap();
     assert!(logs.contains("invalid_request_error"));
     assert!(logs.contains("invalid_event"));

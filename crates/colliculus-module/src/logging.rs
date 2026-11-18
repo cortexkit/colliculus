@@ -119,6 +119,32 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub struct Capture(pub Arc<Mutex<Vec<LogFields>>>);
 
+    /// Runs a log-capture test in a fresh copy of the test binary and returns
+    /// true only inside that copy, where the caller then captures with a global
+    /// subscriber. `with_default` is per thread, but tracing caches each call
+    /// site's interest for the whole process: a parallel test that reaches a
+    /// log site first, with no subscriber, caches it as disabled and the capture
+    /// sees nothing. In the parent this asserts the child passed and returns
+    /// false, so the caller returns at once.
+    pub fn in_fresh_process(test: &str) -> bool {
+        const CHILD: &str = "COLLICULUS_LOG_CAPTURE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated capture test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     struct Fields(BTreeMap<String, String>);
     impl tracing::field::Visit for Fields {
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
