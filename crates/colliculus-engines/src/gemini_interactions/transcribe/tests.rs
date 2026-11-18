@@ -324,3 +324,38 @@ async fn incomplete_and_empty_replies_preserve_reported_usage() {
         );
     }
 }
+
+#[test]
+fn language_hints_send_only_documented_codes() {
+    // Exact codes pass through in their documented spelling.
+    assert_eq!(super::hint("en-gb"), Some("en-GB"));
+    assert_eq!(super::hint("yue-Hant-HK"), Some("yue-Hant-HK"));
+    // A bare language with one documented code gets that code.
+    assert_eq!(super::hint("tr"), Some("tr-TR"));
+    assert_eq!(super::hint("de"), Some("de-DE"));
+    // A bare language with several regional codes, or an undocumented region,
+    // sends no hint, so the model detects the language instead of a guess.
+    assert_eq!(super::hint("en"), None);
+    assert_eq!(super::hint("pt"), None);
+    assert_eq!(super::hint("en-AU"), None);
+    assert_eq!(super::hint("xx"), None);
+}
+
+#[test]
+fn every_declared_language_has_a_documented_code() {
+    let row = crate::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.model == "gemini-3.5-transcribe")
+        .unwrap();
+    let languages = row.engine.languages.clone().unwrap();
+    assert!(languages.contains(&"en".to_owned()));
+    for language in languages {
+        assert!(
+            super::LANGUAGE_CODES
+                .iter()
+                .any(|code| code.split('-').next() == Some(language.as_str())),
+            "{language} has no documented code"
+        );
+    }
+}

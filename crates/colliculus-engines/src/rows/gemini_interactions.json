@@ -10,6 +10,7 @@
     "latency_class": "interactive",
     "max_input_bytes": 73400320,
     "max_duration_ms": 3600000,
+    "languages": ["af", "am", "ar", "hy", "as", "az", "be", "bn", "bs", "bg", "rup", "my", "yue", "ca", "ceb", "km", "hr", "cs", "da", "nl", "en", "et", "fa", "fil", "fi", "fr", "gl", "ka", "de", "el", "gu", "ha", "he", "hi", "hu", "is", "id", "it", "ja", "jv", "kea", "kn", "kk", "ko", "ky", "lv", "ln", "lt", "mk", "ms", "ml", "mt", "cmn", "mr", "mn", "ne", "nb", "or", "pl", "pt", "pa", "ro", "ru", "sr", "sd", "sk", "sl", "es", "sw", "sv", "tg", "te", "th", "tr", "uk", "uz", "vi"],
     "bias_limit": {"unit": "phrase", "max": 1000},
     "rate_keys": ["rate.input_audio", "rate.output"]
   },

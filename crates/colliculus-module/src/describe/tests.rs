@@ -144,5 +144,9 @@ fn production_facts_pass_the_contract_checker() {
             "audio/webm"
         ]
     );
-    assert!(third.languages.is_none());
+    // Primary subtags of Google's documented codes, so `en` and `en-GB` are
+    // both admitted; the adapter maps a tag to a documented code or none.
+    let languages = third.languages.as_ref().unwrap();
+    assert!(languages.iter().any(|language| language == "en"));
+    assert!(languages.iter().any(|language| language == "tr"));
 }
