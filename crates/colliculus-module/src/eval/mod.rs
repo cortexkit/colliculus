@@ -382,7 +382,7 @@ async fn transcript(
                     .map_or_else(|| "eval_job_failed".into(), |error| error.code))
             }
             "cancelled" => return Err("eval_job_cancelled".into()),
-            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+            _ => tokio::time::sleep(Duration::from_millis(250)).await,
         }
     }
 }

@@ -13,7 +13,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::account::AccountForRequest;
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, Params};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -34,7 +34,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 2,
     sql: "ALTER TABLE jobs ADD COLUMN origin TEXT CHECK(origin IS NULL OR origin='operator_eval');",
+}, Migration {
+    module: "jobs",
+    version: 3,
+    sql: "CREATE INDEX jobs_live ON jobs(status) WHERE status IN ('queued','running');
+          CREATE INDEX jobs_pending_objects ON jobs(objects_linked)
+              WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0);",
 }];
+
+const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin";
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
@@ -133,6 +141,49 @@ struct Row {
     objects_ended: bool,
 }
 
+impl Row {
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let request: String = row.get(3)?;
+        let engine: String = row.get(4)?;
+        let failure: Option<String> = row.get(9)?;
+        let output: Option<String> = row.get(10)?;
+        let parse = |error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        };
+        Ok(Self {
+            seq: row.get(0)?,
+            run: RunJob {
+                job_id: row.get(1)?,
+                principal: row.get(2)?,
+                request: serde_json::from_str(&request).map_err(parse)?,
+                engine: serde_json::from_str(&engine).map_err(parse)?,
+                decoded_duration_ms: row.get(5)?,
+                origin: row
+                    .get::<_, Option<String>>(14)?
+                    .map(|_| JobOrigin::OperatorEval),
+            },
+            status: row.get(6)?,
+            slot: row.get(7)?,
+            deadline: row.get(8)?,
+            failure: failure
+                .map(|value| serde_json::from_str(&value))
+                .transpose()
+                .map_err(parse)?,
+            output: output
+                .map(|value| serde_json::from_str(&value))
+                .transpose()
+                .map_err(parse)?,
+            ended_at: row.get(11)?,
+            objects_linked: row.get(12)?,
+            objects_ended: row.get(13)?,
+        })
+    }
+}
+
 impl Jobs {
     pub fn new(
         store: Arc<Mutex<Store>>,
@@ -191,65 +242,55 @@ impl Jobs {
         })
     }
 
-    fn rows(&self) -> Result<Vec<Row>, Refusal> {
+    fn select_rows(&self, scope: &str, params: impl Params) -> Result<Vec<Row>, Refusal> {
         let store = self.0.store.lock().map_err(|_| storage())?;
-        let mut statement = store.connection().prepare("SELECT rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin FROM jobs ORDER BY rowid").map_err(db)?;
+        let mut statement = store
+            .connection()
+            .prepare_cached(&format!(
+                "SELECT {ROW_COLUMNS} FROM jobs {scope} ORDER BY rowid"
+            ))
+            .map_err(db)?;
         let rows = statement
-            .query_map([], |row| {
-                let request: String = row.get(3)?;
-                let engine: String = row.get(4)?;
-                let failure: Option<String> = row.get(9)?;
-                let output: Option<String> = row.get(10)?;
-                let parse = |error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                };
-                Ok(Row {
-                    seq: row.get(0)?,
-                    run: RunJob {
-                        job_id: row.get(1)?,
-                        principal: row.get(2)?,
-                        request: serde_json::from_str(&request).map_err(parse)?,
-                        engine: serde_json::from_str(&engine).map_err(parse)?,
-                        decoded_duration_ms: row.get(5)?,
-                        origin: row
-                            .get::<_, Option<String>>(14)?
-                            .map(|_| JobOrigin::OperatorEval),
-                    },
-                    status: row.get(6)?,
-                    slot: row.get(7)?,
-                    deadline: row.get(8)?,
-                    failure: failure
-                        .map(|value| serde_json::from_str(&value))
-                        .transpose()
-                        .map_err(parse)?,
-                    output: output
-                        .map(|value| serde_json::from_str(&value))
-                        .transpose()
-                        .map_err(parse)?,
-                    ended_at: row.get(11)?,
-                    objects_linked: row.get(12)?,
-                    objects_ended: row.get(13)?,
-                })
-            })
+            .query_map(params, Row::decode)
             .map_err(db)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)?;
         Ok(rows)
     }
 
+    fn select_one(&self, predicate: &str, params: impl Params) -> Result<Option<Row>, Refusal> {
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let mut statement = store
+            .connection()
+            .prepare_cached(&format!("SELECT {ROW_COLUMNS} FROM jobs WHERE {predicate}"))
+            .map_err(db)?;
+        statement
+            .query_row(params, Row::decode)
+            .optional()
+            .map_err(db)
+    }
+
+    fn live_rows(&self) -> Result<Vec<Row>, Refusal> {
+        self.select_rows("WHERE status IN ('queued','running')", [])
+    }
+
+    fn pending_objects(&self) -> Result<Vec<Row>, Refusal> {
+        // A job can reach a terminal status before object retention is synced.
+        // Scan the pending-only index: SQLite can otherwise scan all jobs to avoid sorting by rowid.
+        self.select_rows(
+            "INDEXED BY jobs_pending_objects
+             WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0)",
+            [],
+        )
+    }
+
     fn lookup(&self, principal: &str, id: &str) -> Result<Row, Refusal> {
-        self.rows()?
-            .into_iter()
-            .find(|row| row.run.principal == principal && row.run.job_id == id)
+        self.select_one("id=?1 AND principal=?2", [id, principal])?
             .ok_or_else(|| refusal("unknown_job", false))
     }
 
     fn refresh(&self) -> Result<(), Refusal> {
-        let rows = self.rows()?;
+        let rows = self.live_rows()?;
         for (index, health) in self.0.health.iter().enumerate() {
             health.queued.store(
                 rows.iter()
@@ -405,7 +446,7 @@ impl Jobs {
         };
         if changed {
             self.refresh()?;
-            if let Some(row) = self.rows()?.into_iter().find(|row| row.run.job_id == id) {
+            if let Some(row) = self.select_one("id=?1", [id])? {
                 if let Some(failure) = &row.failure {
                     super::log_failure(
                         id,
@@ -429,9 +470,7 @@ impl Jobs {
     ) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
         let row = self
-            .rows()?
-            .into_iter()
-            .find(|row| row.run.job_id == id)
+            .select_one("id=?1", [id])?
             .ok_or_else(|| refusal("unknown_job", false))?;
         if !matches!(row.status.as_str(), "queued" | "running") {
             // Atomic accounting may already have fixed the outcome. Complete
@@ -470,14 +509,14 @@ impl Jobs {
             if self.0.stopping.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            for row in self.rows()? {
+            for row in self.pending_objects()? {
                 self.sync_objects(&row).await?;
             }
             let now = self.0.clock.now_ms();
-            for row in self.rows()?.iter().filter(|row| {
-                matches!(row.status.as_str(), "queued" | "running")
-                    && row.deadline.is_some_and(|due| due <= now)
-            }) {
+            for row in self.select_rows(
+                "WHERE status IN ('queued','running') AND deadline_at_ms<=?1",
+                [now.min(i64::MAX as u64)],
+            )? {
                 self.terminal(
                     &row.run.job_id,
                     "failed",
@@ -490,11 +529,7 @@ impl Jobs {
             let Some(runner) = &self.0.runner else {
                 return Ok(0);
             };
-            let mut queued: Vec<_> = self
-                .rows()?
-                .into_iter()
-                .filter(|row| row.status == "queued" && row.slot.is_none())
-                .collect();
+            let mut queued = self.select_rows("WHERE status='queued' AND lane_slot IS NULL", [])?;
             queued.sort_by_key(|row| (!self.interactive(row), row.seq));
             let mut started = 0;
             for row in queued {
@@ -510,7 +545,13 @@ impl Jobs {
                 let _lane = self.0.lanes[index(&row.run.request.kind).ok_or_else(storage)?]
                     .lock()
                     .await;
-                let Some(slot) = self.slot(&row, &self.rows()?) else {
+                let Some(slot) = self.slot(
+                    &row,
+                    &self.select_rows(
+                        "WHERE status IN ('queued','running') AND lane_slot IS NOT NULL",
+                        [],
+                    )?,
+                ) else {
                     continue;
                 };
                 if self.rate_due(&row, now)?.is_some() {
@@ -557,15 +598,20 @@ impl Jobs {
 #[async_trait]
 impl AdmissionWork for Jobs {
     async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
-        Ok(self
-            .rows()?
-            .into_iter()
-            .find(|row| row.run.job_id == job_id)
-            .map_or(AdmissionState::Missing, |row| match row.status.as_str() {
-                "queued" => AdmissionState::Queued,
-                "running" => AdmissionState::Running,
-                _ => AdmissionState::Terminal,
-            }))
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let status: Option<String> = store
+            .connection()
+            .query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db)?;
+        Ok(match status.as_deref() {
+            None => AdmissionState::Missing,
+            Some("queued") => AdmissionState::Queued,
+            Some("running") => AdmissionState::Running,
+            Some(_) => AdmissionState::Terminal,
+        })
     }
 
     async fn fail_admission(&self, job_id: &str, failure: Failure) -> Result<(), Refusal> {
@@ -588,9 +634,10 @@ impl Jobs {
     ) -> Result<SubmitAnswer, Refusal> {
         let gate = self.0.gate.lock().await;
         validate::shape(&request)?;
-        if let Some(row) = self.rows()?.into_iter().find(|row| {
-            row.run.principal == principal && row.run.request.client_job_id == request.client_job_id
-        }) {
+        if let Some(row) = self.select_one(
+            "principal=?1 AND client_job_id=?2",
+            [principal, request.client_job_id.as_str()],
+        )? {
             if pinned.is_none() && row.run.origin.is_some() {
                 return Err(field_error("invalid_params", "decision_id"));
             }
@@ -646,9 +693,9 @@ impl Jobs {
             return Err(refusal("lane_paused", true));
         }
         if self
-            .rows()?
+            .select_rows("WHERE status='queued'", [])?
             .iter()
-            .filter(|row| row.status == "queued" && row.run.request.kind == request.kind)
+            .filter(|row| row.run.request.kind == request.kind)
             .count()
             >= self.0.options.queue_depth
         {
@@ -791,7 +838,7 @@ impl JobService for Jobs {
 
     async fn startup(&self) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
-        for row in self.rows()?.iter().filter(|row| row.status == "running") {
+        for row in self.select_rows("WHERE status='running'", [])? {
             self.terminal(
                 &row.run.job_id,
                 "failed",
@@ -809,7 +856,7 @@ impl JobService for Jobs {
             .connection()
             .execute("UPDATE jobs SET lane_slot=NULL WHERE status='queued'", [])
             .map_err(db)?;
-        for row in self.rows()? {
+        for row in self.pending_objects()? {
             self.sync_objects(&row).await?;
         }
         self.refresh()
@@ -872,12 +919,8 @@ impl JobService for Jobs {
     }
 
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
-        let rows = self.rows()?;
-        let mut due = rows
-            .iter()
-            .filter(|row| matches!(row.status.as_str(), "queued" | "running"))
-            .filter_map(|row| row.deadline)
-            .min();
+        let rows = self.live_rows()?;
+        let mut due = rows.iter().filter_map(|row| row.deadline).min();
         for row in rows.iter().filter(|row| row.status == "queued") {
             if let Some(rate) = self
                 .rate_due(row, self.0.clock.now_ms())?

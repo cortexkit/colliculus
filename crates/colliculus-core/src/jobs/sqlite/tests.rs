@@ -390,6 +390,141 @@ fn output() -> JobOutput {
     JobOutput::Transcribe(TranscribeOutput::new("done".into(), vec![], false))
 }
 
+fn seed_finished_jobs(store: &Store, engine: &Engine, count: usize, corrupt: bool) {
+    let mut insert = store.connection().prepare(
+        "INSERT INTO jobs(id,principal,client_job_id,request,engine,accepted_at_ms,status,output,ended_at_ms,objects_linked,objects_ended)
+         VALUES (?1,'history',?1,?2,?3,0,'done',?4,1,1,1)",
+    ).unwrap();
+    let engine = serde_json::to_string(engine).unwrap();
+    let output = serde_json::to_string(&output()).unwrap();
+    for n in 0..count {
+        let id = format!("past-{n}");
+        let request = if corrupt {
+            "not JSON".into()
+        } else {
+            serde_json::to_string(&request(&id, Kind::Transcribe, 100)).unwrap()
+        };
+        insert
+            .execute(params![id, request, engine, output])
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dispatch_settle_and_status_ignore_synced_finished_payloads() {
+    let f = Fixture::new(LaneOptions::default(), true);
+    f.jobs
+        .set_model_available("transcribe", false)
+        .await
+        .unwrap();
+    let id = f.submit("live", Kind::Transcribe, 10).await;
+    seed_finished_jobs(&f.store.lock().unwrap(), &f.engines[0], 1_000, true);
+
+    assert_eq!(f.status(&id).await.status, JobStatus::Queued);
+    f.jobs
+        .set_model_available("transcribe", true)
+        .await
+        .unwrap();
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.status(&id).await.status, JobStatus::Running);
+    assert_eq!(f.jobs.health(&Kind::Transcribe).unwrap().running, 1);
+    let error = f
+        .jobs
+        .status("history", StatusRequest::new("past-0".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "job_store_unavailable");
+}
+
+#[tokio::test]
+async fn finished_replay_uses_principal_and_client_job_id() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let id = f.submit("past-0", Kind::Transcribe, 10).await;
+    f.jobs.finish(&id, Ok(output())).await.unwrap();
+    seed_finished_jobs(&f.store.lock().unwrap(), &f.engines[0], 10, true);
+
+    let replay = f
+        .jobs
+        .submit("alice", request("past-0", Kind::Transcribe, 10))
+        .await
+        .unwrap();
+    assert_eq!(replay.job_id, id);
+    assert_eq!(f.status(&id).await.status, JobStatus::Done);
+}
+
+#[tokio::test]
+async fn settle_and_restart_sync_retention_for_ended_jobs() {
+    for restart in [false, true] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let id = f.submit("retention", Kind::Synthesize, 0).await;
+        let bytes = wav(cortexkit_role_media::CHUNK_MAX as u32 / 16 + 1);
+        let output = f
+            .objects
+            .prepare_output(
+                "alice",
+                &id,
+                JobOutput::Synthesize(SynthesizeOutput::new(media(&bytes))),
+            )
+            .await
+            .unwrap();
+
+        // An attempt can commit the outcome before the lane syncs object retention.
+        let ended_at = 1234_u64;
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE jobs SET status='done', output=?2, ended_at_ms=?3 WHERE id=?1",
+                params![id, serde_json::to_string(&output).unwrap(), ended_at],
+            )
+            .unwrap();
+        seed_finished_jobs(&f.store.lock().unwrap(), &f.engines[0], 10, true);
+
+        if restart {
+            f.replacement().startup().await.unwrap();
+        } else {
+            f.jobs.settle().await.unwrap();
+        }
+        let store = f.store.lock().unwrap();
+        let retained: (bool, Option<u64>) = store
+            .connection()
+            .query_row(
+                "SELECT jobs.objects_ended, refs.ended_at FROM jobs
+             JOIN object_job_references AS refs ON refs.job_id=jobs.id WHERE jobs.id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(retained, (true, Some(ended_at)), "restart={restart}");
+    }
+}
+
+#[test]
+fn query_indexes_are_migrated_on_a_populated_store_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.sqlite");
+    let copy = dir.path().join("copy.sqlite");
+    let f = Fixture::new(LaneOptions::default(), false);
+    let mut store = Store::open(&original).unwrap();
+    store.migrate(&MIGRATIONS[..2]).unwrap();
+    seed_finished_jobs(&store, &f.engines[0], 1, false);
+    drop(store);
+    std::fs::copy(original, &copy).unwrap();
+
+    let mut store = Store::open(copy).unwrap();
+    store.migrate(MIGRATIONS).unwrap();
+    store.migrate(MIGRATIONS).unwrap();
+    let (version, indexes, rows): (u32, u32, u32) = store.connection().query_row(
+        "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
+                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects')),
+                (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!((version, indexes, rows), (3, 2, 1));
+}
+
 #[tokio::test]
 async fn shared_facts_admit_new_engines_and_replay_jobs_after_removal() {
     let f = Fixture::new(LaneOptions::default(), false);
@@ -596,7 +731,18 @@ async fn unavailable_model_never_reserves_or_starts_and_release_dispatches_it() 
     let id = f.submit("unavailable", Kind::Transcribe, 10).await;
     assert_eq!(f.status(&id).await.status, JobStatus::Queued);
     assert!(f.runner.started.lock().unwrap().is_empty());
-    assert!(f.jobs.rows().unwrap().iter().all(|row| row.slot.is_none()));
+    let reserved: bool = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE lane_slot IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!reserved);
     f.jobs
         .set_model_available("transcribe", true)
         .await
