@@ -605,10 +605,21 @@ impl AttemptRunner {
                 .finalize_attempt(record, outcome)
                 .await?;
             if !value.job.engine.local && finalized.status == UsageStatus::Done {
-                self.services
+                // The job and its usage are already committed. Failing to mark
+                // it served loses only routing's success report, so it must
+                // not turn a finished job into a failed attempt.
+                if let Err(error) = self
+                    .services
                     .routing
                     .mark_served(&format!("{}/1", value.job.job_id))
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(
+                        job_id = value.job.job_id,
+                        code = error.code,
+                        "served report not recorded"
+                    );
+                }
             }
             if !value.observations_interrupted.load(Ordering::Acquire) {
                 tokio::select! {

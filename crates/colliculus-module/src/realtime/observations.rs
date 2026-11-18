@@ -169,12 +169,14 @@ impl Observations {
             record.usage.started_at_ms,
         )
         .with_run_id(
+            // Every realtime record is a stream or a call; the admission id is
+            // only a fallback so a malformed record can't panic the reporter.
             record
                 .usage
                 .stream_id
                 .as_deref()
                 .or(record.usage.call_id.as_deref())
-                .unwrap(),
+                .unwrap_or(&record.admission.admission.id),
         );
         let valid_until = record.admission.pin.admission_valid_until_ms;
         while self.inputs.clock.now_ms() < valid_until {
