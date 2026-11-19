@@ -266,6 +266,64 @@ async fn fork_tools_vectors_decode_through_the_describe_and_ask_readers() {
     assert_eq!(calls[2].params, file["ask"]);
 }
 
+/// Thalamus's recorded `fork_tools` exchanges from its three hosts, pinned so
+/// a change in either side's wire shape fails here rather than on a live call.
+#[tokio::test]
+async fn thalamus_fork_tools_samples_decode_through_the_describe_and_ask_readers() {
+    use cortexkit_role_llm_runner::fork_answer::ForkFinish;
+    let samples = [
+        (
+            "opencode2",
+            include_str!("../../../test-vectors/thalamus-fork-tools-v1/opencode2.json"),
+        ),
+        (
+            "pi",
+            include_str!("../../../test-vectors/thalamus-fork-tools-v1/pi.json"),
+        ),
+        (
+            "claude-code",
+            include_str!("../../../test-vectors/thalamus-fork-tools-v1/claude-code.json"),
+        ),
+    ];
+    for (host, text) in samples {
+        let file: Value = serde_json::from_str(text).unwrap();
+        let fake = RunnerFake::new();
+        fake.script(
+            "role.describe",
+            vec![RunnerReply::Answer(file["role.describe"].clone())],
+        );
+        fake.script(
+            "session.fork_ask",
+            vec![RunnerReply::Answer(
+                file["session.fork_ask"]["reply"].clone(),
+            )],
+        );
+        let client = fake.client(Duration::from_secs(2));
+        let described = client.describe().await.unwrap();
+        assert!(described.declares(capabilities::FORK_TOOLS), "{host}");
+        assert!(described.declares(capabilities::FORK_EFFORT), "{host}");
+        let request: ForkAskRequest =
+            serde_json::from_value(file["session.fork_ask"]["request"].clone()).unwrap();
+        assert!(request.check().is_ok(), "{host}");
+        let declared: Vec<String> =
+            serde_json::from_value(file["role.describe"]["capabilities"].clone()).unwrap();
+        assert!(request.check_tools(&declared).is_ok(), "{host}");
+        let reply = client.fork_ask(request).await.unwrap();
+        assert_eq!(reply.finish, ForkFinish::StepLimit, "{host}");
+        assert!(!reply.answer.is_empty(), "{host}");
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            file["session.fork_ask"]["reply"],
+            "{host}"
+        );
+        assert_eq!(
+            fake.calls()[1].params,
+            file["session.fork_ask"]["request"],
+            "{host}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn describe_validates_fork_metadata_and_preserves_unknown_groups() {
     let fake = RunnerFake::new();
