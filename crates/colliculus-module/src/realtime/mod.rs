@@ -7,6 +7,7 @@ mod lane;
 pub(crate) mod notice;
 mod observations;
 mod streams;
+pub(crate) use calls::reply::VoiceReply;
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};

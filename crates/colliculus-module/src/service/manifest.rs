@@ -34,7 +34,7 @@ pub const QUERIES: &[&str] = &[
 ];
 
 // Module management operations are deliberately outside the media role contract.
-pub const OPERATOR_MUTATIONS: &[&str] = &["colliculus.eval_start"];
+pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
@@ -46,7 +46,7 @@ pub(super) fn manifest_for(
 ) -> Result<ModuleManifest, Refusal> {
     let operations = MUTATIONS
         .iter()
-        .chain(OPERATOR_MUTATIONS.iter())
+        .chain(MODULE_MUTATIONS.iter())
         .map(|name| (name, ManagementOperationKind::Mutate))
         .chain(
             QUERIES

@@ -62,7 +62,7 @@ pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: boo
             .collect(),
     );
 }
-fn live(f: &FrontFixture) -> Arc<Live> {
+pub(super) fn live(f: &FrontFixture) -> Arc<Live> {
     f.f.calls
         .live
         .lock()
@@ -71,7 +71,7 @@ fn live(f: &FrontFixture) -> Arc<Live> {
         .unwrap()
         .clone()
 }
-fn sends(f: &FrontFixture) -> Vec<Value> {
+pub(super) fn sends(f: &FrontFixture) -> Vec<Value> {
     f.runner
         .calls()
         .iter()
@@ -79,7 +79,7 @@ fn sends(f: &FrontFixture) -> Vec<Value> {
         .map(|call| call.params.clone())
         .collect()
 }
-fn spoken(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, text: &str) {
+pub(super) fn spoken(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, text: &str) {
     updates.send(CallUpdate::ItemOpened(id.into())).unwrap();
     updates
         .send(CallUpdate::InputTranscript {
@@ -92,7 +92,7 @@ fn spoken(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, text: &str) {
 fn handoff(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str) {
     updates.send(function(id, "hand_off", "{}")).unwrap();
 }
-fn receipt(state: &str) -> RunnerReply {
+pub(super) fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state":state,"run_id":"run-one"}))
 }
 

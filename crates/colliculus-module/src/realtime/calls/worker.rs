@@ -15,6 +15,7 @@ impl Calls {
         let (answer, _) = watch::channel(None);
         let (events, _) = broadcast::channel(32);
         let live = Arc::new(Live {
+            replies: Mutex::default(),
             record_id: record.usage.record_id.clone(),
             log: crate::logging::RequestLog::new(
                 "realtime.front_prepare",
@@ -176,7 +177,11 @@ impl Calls {
                         if !runtime.update(&update, &live, &call, self.now()) { break true; }
                         if self.update(&record, update, &mut pending).is_err() { break true; }
                     }
-                }
+                },
+                // Consume queued vendor updates before deciding the voice is idle.
+                () = std::future::ready(()), if runtime.reply_ready(&live) => {
+                    runtime.start_reply(&self, &live, &record);
+                },
             }
         };
         // No receive during the final read may dispatch tools or start a client write.

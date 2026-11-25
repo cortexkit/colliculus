@@ -17,6 +17,7 @@ use tokio::time::Instant;
 /// means a rename needs no colliculus change, and no call is spent opening a
 /// route to an id that no longer serves.
 const ROUTING_CAPABILITY: &str = "routing/v1";
+pub(crate) const HEAD_CAPABILITY: &str = "agent-orchestrator/v1";
 
 // The pinned SDK retries some route-open refusals internally until this budget
 // runs out. Keep it short so a module that stopped serving (target_unavailable)
@@ -48,11 +49,11 @@ fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<Str
 }
 
 #[async_trait]
-trait CapabilityDirectory: Send + Sync {
+pub(crate) trait CapabilityDirectory: Send + Sync {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError>;
 }
 
-struct DaemonCatalog(Arc<SubcConsumer>);
+pub(super) struct DaemonCatalog(pub(super) Arc<SubcConsumer>);
 
 #[async_trait]
 impl CapabilityDirectory for DaemonCatalog {

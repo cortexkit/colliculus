@@ -149,6 +149,54 @@ async fn context_head_call(
 }
 
 #[tokio::test]
+async fn voice_reply_admission_reads_the_current_verified_orchestrator() {
+    use subc_client_rs::{ConsumerOptions, SubcConsumer};
+
+    let daemon = Daemon::new().await;
+    let (consumer, accepted) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept()
+    );
+    let (mut socket, _) = accepted;
+    let catalog = super::super::routing_transport::DaemonCatalog(Arc::new(consumer.unwrap()));
+    let handler =
+        assembly(&Arc::new(Recording::default())).with_orchestrator_catalog(Arc::new(catalog));
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/prefrontal-voice-handoff-v1/voice-reply-no-call.json"
+    ))
+    .unwrap();
+    for (generation, allowed) in [(1, true), (2, false)] {
+        let (answer, ()) = tokio::join!(
+            handler.dispatch(
+                "reserved:renamed-orchestrator",
+                "voice_front.reply",
+                sample["request"]["params"].clone(),
+                None
+            ),
+            async {
+                let read = read_frame(&mut socket).await;
+                let body: Value = serde_json::from_slice(&read.body).unwrap();
+                assert_eq!(body["op"], "catalog.list");
+                write_frame(&mut socket, FrameType::Response, 0, read.header.corr, json!({
+                    "op":"catalog.list", "generation":generation, "subc_ops":[], "modules":[
+                        {"module_id":"renamed-orchestrator", "roles":[], "control_ops":[],
+                         "nonce_verified":allowed, "capabilities":{"provides":["agent-orchestrator/v1"]}},
+                        {"module_id":"replacement-orchestrator", "roles":[], "control_ops":[],
+                         "nonce_verified":!allowed,
+                         "capabilities":{"provides":["agent-orchestrator/v1"]}}
+                    ]
+                })).await;
+            }
+        );
+        if allowed {
+            assert_eq!(answer.unwrap(), sample["reply"]["result"]);
+        } else {
+            assert_eq!(answer.unwrap_err().code, "not_allowed");
+        }
+    }
+}
+
+#[tokio::test]
 async fn prefrontal_head_routes_follow_the_verified_capability_under_either_name() {
     use crate::context::SubcContextInputs;
     use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};

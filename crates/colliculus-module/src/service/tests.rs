@@ -389,7 +389,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "media.submit",
             "media.cancel",
             "usage.ack",
-            "colliculus.eval_start"
+            "colliculus.eval_start",
+            "voice_front.reply",
         ]
     );
     assert_eq!(
@@ -447,6 +448,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "media.cancel",
                 "usage.ack",
                 "colliculus.eval_start",
+                "voice_front.reply",
             ],
         ),
         (

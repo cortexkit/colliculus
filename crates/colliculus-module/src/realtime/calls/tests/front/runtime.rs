@@ -4,6 +4,7 @@ use colliculus_engines::engine::realtime::{CallSender, ClientEvent, FunctionCall
 mod ending;
 mod handoffs;
 mod logging;
+mod replies;
 
 #[tokio::test]
 async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
@@ -1104,130 +1105,14 @@ async fn dictation_still_ends_on_correlated_and_uncorrelated_errors() {
 }
 
 #[tokio::test]
-async fn update_after_handoff_creates_one_response_deferred_while_speaking_or_responding() {
+async fn board_and_session_lines_after_handoff_are_only_context() {
     let fixture = FrontFixture::new();
     fixture.directory.sections.store(true, Ordering::SeqCst);
+    fixture
+        .runner
+        .script("session.send", vec![handoffs::receipt("pending")]);
     let updates = fixture.attach_runtime().await;
-    let created = |id: &str| CallUpdate::ResponseCreated {
-        response_id: id.into(),
-    };
-    let finished = |id: &str| CallUpdate::ResponseDone {
-        response_id: id.into(),
-        usage: None,
-    };
-    // Without a hand-off, an update is appended but starts no response.
-    fixture.script_recent("[9] U: Unprompted", 9);
-    fixture.turn_wake().await;
-    until(|| fixture.appends().len() == 1).await;
-    turns().await;
-    assert!(fixture.creates().is_empty());
-    // A hand-off; its tool output is followed by the usual continuation.
-    updates.send(function("pass-1", "hand_off", "{}")).unwrap();
-    updates.send(done()).unwrap();
-    until(|| fixture.creates().len() == 1).await;
-    // A response is running when the agent's answer arrives: wait for its end.
-    updates.send(created("response-2")).unwrap();
-    turns().await;
-    fixture.script_recent("[10] A: Answer one", 10);
-    fixture.turn_wake().await;
-    until(|| fixture.appends().len() == 2).await;
-    turns().await;
-    assert_eq!(fixture.creates().len(), 1);
-    updates.send(finished("response-2")).unwrap();
-    until(|| fixture.creates().len() == 2).await;
-    // Only the first update after a hand-off is spoken unprompted.
-    fixture.script_recent("[11] A: More", 11);
-    fixture.turn_wake().await;
-    until(|| fixture.appends().len() == 3).await;
-    turns().await;
-    assert_eq!(fixture.creates().len(), 2);
-    // A second hand-off, and the person is speaking when the answer arrives.
-    updates.send(function("pass-2", "hand_off", "{}")).unwrap();
-    updates.send(done()).unwrap();
-    until(|| fixture.creates().len() == 3).await;
-    updates.send(CallUpdate::SpeechStarted).unwrap();
-    turns().await;
-    fixture.script_recent("[12] A: Answer two", 12);
-    fixture.turn_wake().await;
-    until(|| fixture.appends().len() == 4).await;
-    turns().await;
-    assert_eq!(fixture.creates().len(), 3);
-    updates.send(CallUpdate::SpeechStopped).unwrap();
-    until(|| fixture.creates().len() == 4).await;
-    // A rejected readback is not retried: another response already speaks.
-    updates
-        .send(error(Some(fixture.creates().last().unwrap())))
-        .unwrap();
-    updates.send(CallUpdate::TranscriptionActivity).unwrap();
-    turns().await;
-    assert_eq!(fixture.creates().len(), 4);
-    fixture.end_runtime().await;
-    fixture.f.calls.shutdown().await;
-}
-
-#[tokio::test]
-async fn handoff_readback_waits_for_ask_output_and_uses_its_continuation() {
-    let fixture = FrontFixture::new();
-    fixture.directory.sections.store(true, Ordering::SeqCst);
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    fixture.runner.script(
-        "session.fork_ask",
-        vec![RunnerReply::Held {
-            entered: entered.clone(),
-            release: release.clone(),
-            reply: Box::new(answer("Looked up", "end_turn")),
-        }],
-    );
-    let updates = fixture.attach_runtime().await;
-    updates.send(function("pass", "hand_off", "{}")).unwrap();
-    updates.send(done()).unwrap();
-    until(|| fixture.creates().len() == 1).await;
-
-    updates
-        .send(CallUpdate::ResponseCreated {
-            response_id: "response-2".into(),
-        })
-        .unwrap();
-    updates
-        .send(CallUpdate::FunctionCall(FunctionCall {
-            response_id: "response-2".into(),
-            call_id: "check".into(),
-            name: "ask".into(),
-            arguments: r#"{"question":"What changed?"}"#.into(),
-        }))
-        .unwrap();
-    updates
-        .send(CallUpdate::ResponseDone {
-            response_id: "response-2".into(),
-            usage: None,
-        })
-        .unwrap();
-    entered.notified().await;
-    fixture.script_recent("[9] A: Hand-off answer", 9);
-    fixture.turn_wake().await;
-    until(|| fixture.appends().len() == 1).await;
-    turns().await;
-    assert_eq!(fixture.outputs().len(), 1);
-    assert_eq!(fixture.creates().len(), 1, "ask is still pending");
-
-    release.notify_one();
-    until(|| fixture.creates().len() >= 2).await;
-    turns().await;
-    assert_eq!(fixture.outputs()[1], ("check".into(), "Looked up".into()));
-    assert_eq!(fixture.creates().len(), 2, "only the ask continuation");
-    fixture.end_runtime().await;
-    fixture.f.calls.shutdown().await;
-}
-
-#[tokio::test]
-async fn only_session_lines_trigger_handoff_readback() {
-    let fixture = FrontFixture::new();
-    fixture.directory.sections.store(true, Ordering::SeqCst);
-    let updates = fixture.attach_runtime().await;
-    updates.send(function("pass", "hand_off", "{}")).unwrap();
-    updates.send(done()).unwrap();
-    until(|| fixture.creates().len() == 1).await;
+    replies::hand_off(&fixture, &updates).await;
 
     fixture
         .directory
@@ -1246,16 +1131,16 @@ async fn only_session_lines_trigger_handoff_readback() {
 
     fixture.script_recent("[9] A: Hand-off answer", 9);
     fixture.turn_wake().await;
-    until(|| fixture.creates().len() >= 2).await;
+    until(|| fixture.appends().len() == 2).await;
     turns().await;
     assert!(fixture.appends()[1].1.contains("[9] A: Hand-off answer"));
-    assert_eq!(fixture.creates().len(), 2);
+    assert_eq!(fixture.creates().len(), 1, "session lines are only context");
     fixture.end_runtime().await;
     fixture.f.calls.shutdown().await;
 }
 
 #[tokio::test]
-async fn rejected_session_lines_leave_handoff_pending_for_the_next_append() {
+async fn rejected_session_lines_are_offered_again_without_a_response() {
     let fixture = FrontFixture::new();
     fixture.directory.sections.store(true, Ordering::SeqCst);
     let updates = fixture.attach_runtime().await;
@@ -1272,19 +1157,14 @@ async fn rejected_session_lines_leave_handoff_pending_for_the_next_append() {
     updates.send(error(Some(&fixture.appends()[0].0))).unwrap();
     updates.send(CallUpdate::SpeechStopped).unwrap();
     turns().await;
-    assert_eq!(
-        fixture.creates().len(),
-        1,
-        "rejected lines cannot be read back"
-    );
+    assert_eq!(fixture.creates().len(), 1);
 
     fixture.script_recent("[9] A: Hand-off answer", 9);
     fixture.turn_wake().await;
     until(|| fixture.appends().len() == 2).await;
-    until(|| fixture.creates().len() >= 2).await;
     turns().await;
     assert_eq!(fixture.appends()[0].1, fixture.appends()[1].1);
-    assert_eq!(fixture.creates().len(), 2);
+    assert_eq!(fixture.creates().len(), 1);
     fixture.end_runtime().await;
     fixture.f.calls.shutdown().await;
 }

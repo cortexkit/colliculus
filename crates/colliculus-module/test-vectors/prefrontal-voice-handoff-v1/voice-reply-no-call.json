@@ -1,0 +1,20 @@
+{
+  "reply": {
+    "result": {
+      "outcome": "no_call"
+    }
+  },
+  "request": {
+    "method": "voice_front.reply",
+    "params": {
+      "agent_id": "agent-sample",
+      "call_key": "voice-reply-no_call",
+      "has_media": false,
+      "level": "chat",
+      "mid": "runner-voice-message",
+      "send_id": "voice-send-1",
+      "session": "ses_caller",
+      "text": "I’ll check."
+    }
+  }
+}

@@ -211,6 +211,9 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
         token_checks,
     )
     .with_engine_sets(sets)
+    .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
+        consumer.clone(),
+    )))
     .with_bus(bus.clone());
     let refresh = async {
         let mut tick = tokio::time::interval(Duration::from_secs(60));

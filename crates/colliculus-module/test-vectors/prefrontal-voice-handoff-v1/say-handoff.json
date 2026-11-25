@@ -1,0 +1,38 @@
+{
+  "display_write": {
+    "arguments": {
+      "body": {
+        "level": "chat",
+        "media": [],
+        "quote": "check the build",
+        "reply_to": "runner-voice-message",
+        "v": 1
+      },
+      "call_key": "say-voice-handoff",
+      "kind": "message",
+      "runner": {
+        "kind": "reserved",
+        "module_id": "broca"
+      },
+      "schema_pin": "pin:say"
+    },
+    "name": "display.write"
+  },
+  "reply": {
+    "content": [
+      {
+        "text": "sent",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  },
+  "request": {
+    "arguments": {
+      "quote": "check the build",
+      "reply_to": 10658,
+      "text": "I’ll check."
+    },
+    "name": "say"
+  }
+}

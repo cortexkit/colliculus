@@ -1,5 +1,5 @@
 use crate::peers::{ContextInputs, PeerError, PeerTransport, SubcPeerTransport};
-use crate::service::routing_transport::CapabilityTransport;
+use crate::service::routing_transport::{CapabilityTransport, HEAD_CAPABILITY};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -9,7 +9,6 @@ use subc_protocol::{BindIdentity, RouteTarget};
 // Entorhinal owns the live agent and project directories, not head-session location.
 const DIRECTORY_MODULE_ID: &str = "entorhinal";
 // Find the owner of agents' active runner sessions even if its module is renamed.
-const HEAD_CAPABILITY: &str = "agent-orchestrator/v1";
 // Magic Context exposes its admitted cross-module reads on this internal service.
 const MAGIC_CONTEXT_MODULE_ID: &str = "magic-context";
 const MAGIC_CONTEXT_SERVICE_ID: &str = "mc-context-read";

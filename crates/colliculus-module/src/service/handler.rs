@@ -25,6 +25,7 @@ use subc_client_rs::{
 use subc_protocol::{ErrorBody, Principal, RouteTarget};
 
 use super::internal_error;
+use super::routing_transport::{CapabilityDirectory, HEAD_CAPABILITY, ROUTE_OPEN_BUDGET};
 use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
 
@@ -52,6 +53,7 @@ struct State {
     awaiting_routing: AtomicBool,
     routing_groups: OnceLock<Vec<String>>,
     principals: Mutex<HashMap<RouteHandle, Caller>>,
+    orchestrator_catalog: OnceLock<Arc<dyn CapabilityDirectory>>,
     realtime_lane: crate::realtime::Lane,
     token_checks: Arc<dyn crate::realtime::TokenChecks>,
     catalog: EngineCatalog,
@@ -123,6 +125,7 @@ impl Handler {
             awaiting_routing: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
             principals: Mutex::default(),
+            orchestrator_catalog: OnceLock::new(),
             realtime_lane,
             token_checks,
             catalog,
@@ -139,6 +142,37 @@ impl Handler {
             "engine sets already attached"
         );
         self
+    }
+
+    pub(crate) fn with_orchestrator_catalog(self, catalog: Arc<dyn CapabilityDirectory>) -> Self {
+        assert!(self.0.orchestrator_catalog.set(catalog).is_ok());
+        self
+    }
+
+    async fn admit_voice_reply(
+        &self,
+        principal: &str,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<(), Refusal> {
+        let not_allowed = || {
+            Refusal::new(
+                "not_allowed".into(),
+                "only the verified agent orchestrator may reply to voice hand-offs".into(),
+                RefusalDetail::new(RefusalClass::Permanent),
+            )
+        };
+        let module = principal
+            .strip_prefix("reserved:")
+            .ok_or_else(not_allowed)?;
+        if scope.is_some_and(|scope| scope.kind == subc_protocol::scope::ScopeKind::Federated) {
+            return Err(not_allowed());
+        }
+        let catalog = self.0.orchestrator_catalog.get().ok_or_else(not_allowed)?;
+        // Use a fresh catalog read for admission; a former provider must not keep access.
+        match tokio::time::timeout(ROUTE_OPEN_BUDGET, catalog.modules(HEAD_CAPABILITY)).await {
+            Ok(Ok(modules)) if matches!(modules.as_slice(), [id] if id == module) => Ok(()),
+            _ => Err(not_allowed()),
+        }
     }
 
     pub(super) fn set_module_handle(&self, handle: subc_client_rs::ModuleHandle) {
@@ -543,6 +577,15 @@ impl Handler {
                     .watch(principal, decode(params)?)?
                     .initial,
             ),
+            "voice_front.reply" => {
+                self.admit_voice_reply(principal, scope).await?;
+                let reply: crate::realtime::VoiceReply = decode(params)?;
+                let outcome = services
+                    .calls
+                    .as_ref()
+                    .map_or("no_call", |calls| calls.voice_reply(reply));
+                Ok(json!({"outcome":outcome}))
+            }
             "realtime.token" => {
                 let mut params = params;
                 if let Some(members) = params.as_object_mut() {

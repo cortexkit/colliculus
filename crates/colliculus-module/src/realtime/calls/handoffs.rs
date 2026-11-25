@@ -232,6 +232,7 @@ async fn deliver(
             state.send_replace(State::Failed);
             return terminal(&id, &live.log.agent_id, Outcome::Failed, "no_target");
         };
+        let original = &id;
         let id = if resend == 0 {
             id.clone()
         } else {
@@ -264,6 +265,11 @@ async fn deliver(
             send_id = id,
             "voice handoff sent"
         );
+        if matches!(mode, VoiceSend::HandOff(_)) {
+            // The agent can see the hand-off before the runner's send receipt
+            // reaches us, so register the id before putting the send on the wire.
+            live.replies.lock().unwrap().sent(&id, original, &target);
+        }
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut unknown = false;
         let mut receipt: Option<SendReply> = None;

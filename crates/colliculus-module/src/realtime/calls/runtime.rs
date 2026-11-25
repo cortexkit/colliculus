@@ -46,14 +46,9 @@ pub(super) enum Write {
     Append {
         text: String,
         previous: front::Tail,
-        lines: bool,
-        /// Set when written, so a rejection restores only the hand-off this append answered.
-        consumed_handoff: bool,
     },
-    /// The one response that speaks a fresh update after a hand-off. Unlike a
-    /// continuation, a rejected readback is not retried: the vendor rejects it
-    /// when another response already runs, and that response sees the update.
-    Readback,
+    ReplyAppend(reply::Speech),
+    ReplyResponse,
 }
 
 /// Opens each update appended to the conversation, so the voice can tell it
@@ -122,10 +117,8 @@ pub(super) struct Runtime {
     /// repeated until a newer change or the backstop timer.
     board_asked: u64,
     context_at: u64,
-    /// A hand-off still waiting for new session lines to reach the voice.
-    handoff_pending: bool,
-    /// The event id of the append waiting to be spoken after a hand-off.
-    readback: Option<String>,
+    reply_append: Option<String>,
+    reply_response: Option<String>,
     /// The person is speaking, between the vendor's speech start and stop.
     listening: bool,
     seen: HashSet<String>,
@@ -160,8 +153,8 @@ impl Runtime {
             tail: fork.map(|f| f.tail.clone()).unwrap_or_default(),
             board_asked: 0,
             context_at: now.saturating_add(120_000),
-            handoff_pending: false,
-            readback: None,
+            reply_append: None,
+            reply_response: None,
             listening: false,
             seen: HashSet::new(),
             tools: HashSet::new(),
@@ -217,59 +210,87 @@ impl Runtime {
         }
         if self.write.is_none() {
             self.continue_response();
-            // Speak a fresh update only when no tool or response is outstanding
-            // and the person is not speaking. The vendor may start its own response
-            // when they stop; if so, one response is rejected and the other hears
-            // the update.
-            if self.readback.is_some()
-                && self.queue.is_empty()
-                && self.active.is_empty()
-                && self.tools.is_empty()
-                && !self.listening
-            {
-                self.readback = None;
-                self.queue.push_back(Write::Readback);
-            }
             if let Some(write) = self.queue.pop_front() {
-                let event = match &write {
-                    Write::Output { call, output } => ClientEvent::FunctionOutput {
-                        call_id: call.clone(),
-                        output: output.clone(),
-                    },
-                    Write::Create { .. } | Write::Readback => ClientEvent::ResponseCreate,
-                    Write::Append { text, .. } => ClientEvent::SystemMessage { text: text.clone() },
-                };
-                let timeout = service.timeout();
-                let call_id = record.usage.call_id.clone().unwrap();
-                let agent_id = self.agent.clone();
-                self.write = Some(Box::pin(async move {
-                    let started = tokio::time::Instant::now();
-                    let result = tokio::time::timeout(timeout, sender.send(event)).await;
-                    if let Write::Append { .. } = &write {
-                        match &result {
-                            Ok(Ok(_)) => tracing::info!(
-                                call_id,
-                                agent_id,
-                                elapsed_ms = started.elapsed().as_millis() as u64,
-                                "voice context refresh applied"
-                            ),
-                            _ => tracing::warn!(
-                                call_id,
-                                agent_id,
-                                reason = if result.is_err() {
-                                    "timeout"
-                                } else {
-                                    "vendor_send_failed"
-                                },
-                                "voice context refresh failed"
-                            ),
-                        }
-                    }
-                    let id = result.map_err(|_| ())?.map_err(|_| ())?;
-                    Ok((id, write))
-                }));
+                self.start_write(sender, service, record, write);
             }
         }
+    }
+
+    pub fn reply_ready(&self, live: &Live) -> bool {
+        self.sender.is_some()
+            && self.write.is_none()
+            && self.queue.is_empty()
+            && self.active.is_empty()
+            && self.reply_response.is_none()
+            && self.tools.is_empty()
+            && !self.listening
+            && (self.reply_append.is_some() || !live.replies.lock().unwrap().pending.is_empty())
+    }
+
+    pub fn start_reply(&mut self, service: &Calls, live: &Live, record: &Record) {
+        let write = if self.reply_append.take().is_some() {
+            Write::ReplyResponse
+        } else {
+            let Some(speech) = live.replies.lock().unwrap().pending.pop_front() else {
+                return;
+            };
+            Write::ReplyAppend(speech)
+        };
+        self.start_write(
+            self.sender.as_ref().unwrap().clone(),
+            service,
+            record,
+            write,
+        );
+    }
+
+    fn start_write(
+        &mut self,
+        sender: Arc<dyn CallSender>,
+        service: &Calls,
+        record: &Record,
+        write: Write,
+    ) {
+        let event = match &write {
+            Write::Output { call, output } => ClientEvent::FunctionOutput {
+                call_id: call.clone(),
+                output: output.clone(),
+            },
+            Write::Create { .. } | Write::ReplyResponse => ClientEvent::ResponseCreate,
+            Write::Append { text, .. } => ClientEvent::SystemMessage { text: text.clone() },
+            Write::ReplyAppend(speech) => ClientEvent::SystemMessage {
+                text: speech.text.clone(),
+            },
+        };
+        let timeout = service.timeout();
+        let call_id = record.usage.call_id.clone().unwrap();
+        let agent_id = self.agent.clone();
+        self.write = Some(Box::pin(async move {
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(timeout, sender.send(event)).await;
+            if let Write::Append { .. } = &write {
+                match &result {
+                    Ok(Ok(_)) => tracing::info!(
+                        call_id,
+                        agent_id,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "voice context refresh applied"
+                    ),
+                    _ => tracing::warn!(
+                        call_id,
+                        agent_id,
+                        reason = if result.is_err() {
+                            "timeout"
+                        } else {
+                            "vendor_send_failed"
+                        },
+                        "voice context refresh failed"
+                    ),
+                }
+            }
+            let id = result.map_err(|_| ())?.map_err(|_| ())?;
+            Ok((id, write))
+        }));
     }
 
     fn continue_response(&mut self) {
@@ -305,9 +326,9 @@ impl Runtime {
         }
     }
 
-    pub fn written(&mut self, id: String, mut write: Write) {
+    pub fn written(&mut self, id: String, write: Write) {
         self.write = None;
-        match &mut write {
+        match &write {
             Write::Output { call, .. } => {
                 self.tools.remove(call);
                 for response in self.responses.values_mut() {
@@ -315,19 +336,9 @@ impl Runtime {
                 }
                 self.generation += 1;
             }
-            Write::Append {
-                lines,
-                consumed_handoff,
-                ..
-            } => {
-                *consumed_handoff = *lines && std::mem::take(&mut self.handoff_pending);
-                if *consumed_handoff {
-                    self.readback = Some(id.clone());
-                }
-            }
-            // A response created after the update was appended already sees it.
-            Write::Create { .. } => self.readback = None,
-            Write::Readback => {}
+            Write::ReplyAppend(_) => self.reply_append = Some(id.clone()),
+            Write::ReplyResponse => self.reply_response = Some(id.clone()),
+            Write::Append { .. } | Write::Create { .. } => {}
         }
         self.sent.insert(id, write);
     }
@@ -367,8 +378,11 @@ impl Runtime {
     }
 
     pub fn close(&mut self, live: &Live) {
+        let mut replies = live.replies.lock().unwrap();
         live.closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        replies.pending.clear();
+        drop(replies);
         self.ask = None;
         self.write = None;
         self.refresh = None;
@@ -488,7 +502,6 @@ impl Runtime {
                 self.tail.through = recent.through_message;
             }
         }
-        let lines = !parts.is_empty();
         if let Some(board) = refresh.board {
             if self
                 .tail
@@ -510,8 +523,6 @@ impl Runtime {
         self.queue.push_back(Write::Append {
             text: format!("{TAIL_HEADER}\n{}", parts.join("\n\n")),
             previous,
-            lines,
-            consumed_handoff: false,
         });
     }
 
@@ -525,10 +536,11 @@ impl Runtime {
     pub fn update(&mut self, update: &CallUpdate, live: &Live, call_id: &str, now: u64) -> bool {
         self.transcript.observe(update);
         match update {
-            CallUpdate::VendorError(error) => return self.error(error),
+            CallUpdate::VendorError(error) => return self.error(error, live),
             _ if self.sender.is_none() => return true,
             CallUpdate::FunctionCall(call) => self.dispatch(call, live, call_id, now),
             CallUpdate::ResponseCreated { response_id } => {
+                self.reply_response = None;
                 self.active.insert(response_id.clone());
                 self.created_generation = Some(self.generation);
             }
@@ -583,7 +595,6 @@ impl Runtime {
             "hand_off" => serde_json::from_str::<HandOff>(&call.arguments)
                 .ok()
                 .map(|_| {
-                    self.handoff_pending = true;
                     self.transcript.handoff(&call.call_id);
                     self.handoffs
                         .dispatch(call.call_id.clone(), &self.transcript);
@@ -601,7 +612,7 @@ impl Runtime {
         }
     }
 
-    fn error(&mut self, error: &VendorError) -> bool {
+    fn error(&mut self, error: &VendorError, live: &Live) -> bool {
         if self.sender.is_none() {
             return false;
         }
@@ -614,18 +625,19 @@ impl Runtime {
                     generation,
                     retry: false,
                 } => self.retry = Some(generation),
-                Write::Append {
-                    previous,
-                    consumed_handoff,
-                    ..
-                } => {
-                    self.tail = previous;
-                    if consumed_handoff {
-                        self.handoff_pending = true;
-                        if self.readback.as_ref() == Some(id) {
-                            self.readback = None;
-                        }
+                Write::Append { previous, .. } => self.tail = previous,
+                Write::ReplyAppend(mut speech) => {
+                    // The vendor does not confirm the reply was appended, so a
+                    // response may start before a late rejection arrives.
+                    self.reply_append.take_if(|waiting| waiting == id);
+                    if !speech.retried {
+                        speech.retried = true;
+                        live.replies.lock().unwrap().pending.push_front(speech);
                     }
+                }
+                // Another response can already see the appended reply.
+                Write::ReplyResponse => {
+                    self.reply_response.take_if(|waiting| waiting == id);
                 }
                 _ => {}
             }

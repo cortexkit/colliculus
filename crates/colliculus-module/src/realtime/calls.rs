@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, oneshot, watch, Notify};
 mod front;
 mod handoffs;
 mod reference;
+pub(crate) mod reply;
 mod runtime;
 mod transcript;
 pub use front::VoiceFrontInputs;
@@ -78,6 +79,7 @@ struct TokenState {
     fork: Option<front::Fork>,
 }
 struct Live {
+    replies: Mutex<reply::Replies>,
     record_id: String,
     log: crate::logging::RequestLog,
     cleanup_ready: std::sync::atomic::AtomicBool,
