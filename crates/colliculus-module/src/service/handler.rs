@@ -761,7 +761,11 @@ fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> 
 }
 
 fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
-    use cortexkit_role_tool_provider::{errors::invalid_request, ops::TOOL_VIEWS};
+    use cortexkit_role_tool_provider::{
+        describe::{Major, RoleDescribe},
+        errors::invalid_request,
+        ops, PROVIDES, REQUIRED_OPS, TOOL_VIEWS_CAPABILITY,
+    };
 
     #[derive(Deserialize)]
     struct NamedRequest {
@@ -775,17 +779,30 @@ fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
         }
         let request: NamedRequest = serde_json::from_slice(body)
             .map_err(|_| invalid_request("request", "expected a named tool request"))?;
-        if request.name != TOOL_VIEWS {
-            return Err(ErrorBody::new(
+        match request.name.as_str() {
+            ops::ROLE_DESCRIBE => {
+                let ops = REQUIRED_OPS.iter().copied().chain([ops::TOOL_VIEWS]);
+                let major = Major {
+                    version: PROVIDES.into(),
+                    ops: ops.map(str::to_owned).collect(),
+                    stability: "alpha".into(),
+                };
+                tool_reply(
+                    RoleDescribe::new(vec![major], env!("CARGO_PKG_VERSION"))
+                        .with_capabilities(vec![TOOL_VIEWS_CAPABILITY.into()]),
+                )
+            }
+            ops::TOOL_CATALOG => tool_catalog(request.arguments),
+            ops::TOOL_VIEWS => {
+                let args = serde_json::from_value(request.arguments)
+                    .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
+                tool_reply(crate::realtime::notice::views(args)?)
+            }
+            _ => Err(ErrorBody::new(
                 "unknown_operation",
-                "only tool.views is served",
-            ));
+                "this operation is not served on the tool provider route",
+            )),
         }
-        let args = serde_json::from_value(request.arguments)
-            .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
-        let reply = crate::realtime::notice::views(args)?;
-        serde_json::to_vec(&reply)
-            .map_err(|_| ErrorBody::new("internal_error", "view reply encoding failed"))
     })();
     match result {
         Ok(bytes) => HandlerOutcome::Response(bytes),
@@ -795,6 +812,54 @@ fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
             detail: error.detail.unwrap_or(Value::Null),
         },
     }
+}
+
+fn tool_reply(answer: impl Serialize) -> Result<Vec<u8>, ErrorBody> {
+    serde_json::to_vec(&answer)
+        .map_err(|_| ErrorBody::new("internal_error", "tool provider reply encoding failed"))
+}
+
+fn tool_catalog(args: Value) -> Result<Vec<u8>, ErrorBody> {
+    use cortexkit_role_tool_provider::{
+        catalog::{composition_digest, CatalogAnswer, CatalogRequest},
+        errors::invalid_request,
+    };
+    use sha2::{Digest, Sha256};
+
+    let request: CatalogRequest = serde_json::from_value(args)
+        .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
+    if let Some(key) = request.params.keys().next() {
+        return Err(invalid_request(
+            &format!("params.{key}"),
+            "no catalog parameters are served",
+        ));
+    }
+    for (present, field) in [
+        (request.preset.is_some(), "preset"),
+        (request.system_text.is_some(), "system_text"),
+        (request.notice_templates.is_some(), "notice_templates"),
+        (request.facts.is_some(), "facts"),
+    ] {
+        if present {
+            return Err(invalid_request(field, "not served by this provider"));
+        }
+    }
+
+    // The provider has no tools or other catalog content. The generation and
+    // digest stay fixed across requests, including the cheap change check.
+    let digest = format!("{:x}", Sha256::digest(b"[]"));
+    let mut answer = CatalogAnswer::new(digest.clone(), digest);
+    if request.digest_only == Some(true) {
+        return tool_reply(
+            json!({"generation":answer.generation, "catalog_digest":answer.catalog_digest}),
+        );
+    }
+    if let Some(composition) = request.composition {
+        let digest = composition_digest(&Value::Object(composition))
+            .map_err(|_| invalid_request("composition", "could not digest composition"))?;
+        answer = answer.with_composition_digest(digest);
+    }
+    tool_reply(answer)
 }
 
 #[async_trait]
@@ -811,8 +876,8 @@ impl ModuleHandler for Handler {
         let Some(caller) = caller else {
             return outcome(&log, Err(invalid("principal")));
         };
-        // This tool route handles requests for notice views only, not
-        // management methods or model tool catalogs.
+        // The tool route serves notice views and discovery without exposing
+        // management methods or callable model tools.
         if caller.tool_route {
             return tool_request(&body, matches!(ctx.request_payload(), Ok(None)));
         }

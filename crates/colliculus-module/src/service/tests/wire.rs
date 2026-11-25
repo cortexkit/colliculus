@@ -599,15 +599,9 @@ async fn notice_display_write_uses_capability_discovery_and_a_bare_tool_reply() 
     consumer.close().await;
 }
 
-#[tokio::test]
-async fn tool_views_serves_a_bare_hand_off_view_without_exposing_a_tool_catalog() {
-    use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
-
-    let daemon = Daemon::new().await;
-    let mut child = daemon.spawn("plain").await;
-    let mut stream = daemon.module().await;
+async fn bind_tool_provider(stream: &mut TcpStream) {
     write_frame(
-        &mut stream,
+        stream,
         FrameType::Request,
         0,
         10,
@@ -620,20 +614,41 @@ async fn tool_views_serves_a_bare_hand_off_view_without_exposing_a_tool_catalog(
         }),
     )
     .await;
-    assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+    assert_eq!(read_frame(stream).await.header.ty, FrameType::Response);
+}
+
+async fn tool_provider_request(
+    stream: &mut TcpStream,
+    corr: u64,
+    name: &str,
+    arguments: Value,
+) -> Frame {
+    write_frame(
+        stream,
+        FrameType::Request,
+        7,
+        corr,
+        json!({"name":name, "arguments":arguments}),
+    )
+    .await;
+    let response = read_frame(stream).await;
+    assert_eq!(response.header.corr, corr);
+    response
+}
+
+#[tokio::test]
+async fn tool_views_serves_a_bare_hand_off_view() {
+    use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
+
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    bind_tool_provider(&mut stream).await;
 
     let pin = "nv1:colliculus:hand_off:1";
     let unknown = "nv1:another-writer:hand_off:1";
     let request = ViewsRequest::new(vec![pin.into(), unknown.into()]);
-    write_frame(
-        &mut stream,
-        FrameType::Request,
-        7,
-        100,
-        json!({"name":"tool.views", "arguments":request}),
-    )
-    .await;
-    let response = read_frame(&mut stream).await;
+    let response = tool_provider_request(&mut stream, 100, "tool.views", json!(request)).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let reply: ViewsReply = serde_json::from_slice(&response.body).unwrap();
     reply.validate_for(&request).unwrap();
@@ -659,29 +674,85 @@ async fn tool_views_serves_a_bare_hand_off_view_without_exposing_a_tool_catalog(
         "<TextContent text={input.said} />\n"
     );
 
-    write_frame(
+    let response = tool_provider_request(
         &mut stream,
-        FrameType::Request,
-        7,
         101,
-        json!({"name":"tool.views", "arguments":{"pins":["with spaces"]}}),
+        "tool.views",
+        json!({"pins":["with spaces"]}),
     )
     .await;
-    let response = read_frame(&mut stream).await;
     assert_eq!(response.header.ty, FrameType::Error);
     let error: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(error["code"], "invalid_request");
     assert_eq!(error["detail"]["field"], "pins[0]");
 
-    write_frame(
+    drop(stream);
+    exit_success(&mut child).await;
+}
+
+#[tokio::test]
+async fn tool_catalog_serves_no_model_tools_and_describes_the_view_operation() {
+    use cortexkit_role_tool_provider::{catalog::CatalogAnswer, describe::check_describe};
+
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    bind_tool_provider(&mut stream).await;
+
+    let response =
+        tool_provider_request(&mut stream, 100, "tool.catalog", json!({"params":{}})).await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let full: Value = serde_json::from_slice(&response.body).unwrap();
+    let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
+    assert!(catalog.tools.is_empty());
+    assert_eq!(full["tools"], json!([]));
+    assert!(full.get("presets").is_none());
+    assert!(!catalog.generation.is_empty());
+    assert!(!catalog.catalog_digest.is_empty());
+
+    let response = tool_provider_request(&mut stream, 101, "role.describe", json!({})).await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let describe: Value = serde_json::from_slice(&response.body).unwrap();
+    let checked = check_describe(&describe).unwrap();
+    assert_eq!(checked.capabilities, ["tool-views/v1"]);
+    assert!(describe.get("tool_capabilities").is_none());
+    assert_eq!(
+        checked.major("tool-provider/v1").unwrap().ops,
+        ["role.describe", "tool.catalog", "tool.views"]
+    );
+
+    let response = tool_provider_request(
         &mut stream,
-        FrameType::Request,
-        7,
         102,
-        json!({"name":"tool.catalog", "arguments":{}}),
+        "tool.catalog",
+        json!({"params":{},"digest_only":true}),
     )
     .await;
-    assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Error);
+    assert_eq!(response.header.ty, FrameType::Response);
+    let digest: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        digest,
+        json!({"generation":catalog.generation,"catalog_digest":catalog.catalog_digest})
+    );
+
+    let response = tool_provider_request(
+        &mut stream,
+        103,
+        "tool.catalog",
+        json!({"params":{},"composition":{}}),
+    )
+    .await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let catalog: CatalogAnswer = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        catalog.composition_digest.as_deref(),
+        Some("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
+    );
+
+    let response = tool_provider_request(&mut stream, 104, "media.read", json!({})).await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error["code"], "unknown_operation");
     drop(stream);
     exit_success(&mut child).await;
 }

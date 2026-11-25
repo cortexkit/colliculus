@@ -7,7 +7,7 @@ use subc_protocol::manifest::{
 use super::internal_error;
 use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY;
-use cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY;
+use cortexkit_role_tool_provider::{PROVIDES as TOOL_PROVIDER_CAPABILITY, TOOL_VIEWS_CAPABILITY};
 
 pub const MUTATIONS: &[&str] = &[
     "media.stream_transcribe",
@@ -89,8 +89,9 @@ pub(super) fn manifest_for(
                     "media-provider/v1".into(),
                     "head-session-voice-front/v1".into(),
                     NOTICE_RECORD_WRITER_CAPABILITY.into(),
-                    // The display server discovers this RPC from the manifest;
-                    // role.describe still describes only the media role.
+                    TOOL_PROVIDER_CAPABILITY.into(),
+                    // The management route still describes only the media role.
+                    // Tool-provider discovery runs on its own route.
                     TOOL_VIEWS_CAPABILITY.into(),
                 ],
                 requires: vec![],
