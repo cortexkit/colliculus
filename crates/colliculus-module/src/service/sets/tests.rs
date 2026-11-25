@@ -1073,6 +1073,42 @@ async fn health_names_each_undeclared_engine_and_why() {
     );
 }
 
+/// The health count follows the live engine set. An engine the catalog
+/// restores after startup must be counted, or health reports fewer engines
+/// than the module actually declares.
+#[tokio::test]
+async fn health_counts_engines_restored_after_startup() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let google = &f.rows[1];
+    let mut priced_google = priced(google);
+    // Newer than the tombstone, so the catalog cache takes the restored row.
+    priced_google.resolved_at_ms = Some(30);
+    f.source.set(
+        &google.engine.provider,
+        &google.engine.model,
+        CatalogAnswer {
+            resolved_at_ms: Some(20),
+            value: CatalogValue::Tombstone,
+        },
+    );
+    let declared = f.sets.initialize().await.unwrap();
+    let at_start = declared.facts.engines.len();
+    let handler = f.handler(declared);
+    f.source
+        .set(&google.engine.provider, &google.engine.model, priced_google);
+    f.catalog.refresh(google).await.unwrap();
+    f.sets.recompute().await.unwrap();
+    let live = f.sets.snapshot().unwrap().runnable.len();
+    assert_eq!(live, at_start + 1);
+    let detail = handler.health().await.detail.unwrap();
+    assert!(
+        detail.contains(&format!("; {live} engines declared")),
+        "{detail}"
+    );
+    assert!(!detail.contains("unavailable"), "{detail}");
+}
+
 #[tokio::test]
 async fn an_unread_key_list_is_named_differently_from_no_key() {
     let f = Fixture::new();

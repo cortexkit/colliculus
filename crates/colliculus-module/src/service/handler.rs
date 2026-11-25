@@ -862,7 +862,8 @@ impl ModuleHandler for Handler {
         });
         // Name every engine missing from the declaration and why, so a
         // placement check can see a dropped engine without the store or logs.
-        let declared = self.0.catalog.facts.engines.len();
+        // The count comes from the live engine set, not the startup facts, so
+        // it follows engines that key or catalog changes add or withdraw.
         if let Some(bus) = self.0.bus.get() {
             detail.push_str(&format!("; bus {}", bus.health()));
         }
@@ -872,7 +873,7 @@ impl ModuleHandler for Handler {
             self.0.realtime_lane.limit()
         ));
         if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
-            detail.push_str(&format!("; {declared} engines declared"));
+            detail.push_str(&format!("; {} engines declared", snapshot.runnable.len()));
             for (engine, reason) in &snapshot.unavailable {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
             }
