@@ -848,7 +848,7 @@ async fn expiry_during_binding_and_binding_mismatch_preserve_the_fork() {
 
 #[tokio::test]
 async fn front_session_pins_instructions_persona_tools_and_default_voice() {
-    const ASK: &str = "When the person asks about your work and the answer isn't in your summary, call ask. Before the call, say one short line such as \"Hmm, let me check.\" Then wait for the answer and tell them what it says, in your own words. Never guess about your work.\n\n";
+    const ASK: &str = "When the person asks about your work and the answer isn't in your summary, call ask. Before the call, say one short line such as \"Hmm, let me check.\" Then wait for the answer and tell them what it says, in your own words. Never guess about your work. Until the answer comes back, if they ask again, say you're still checking; never work the answer out from your summary or board.\n\n";
     const HAND_OFF: &str = "When the person wants something done, changed or decided, call hand_off. Their words go to your full self. Then say you've started on it. Never say it's done until you hear back.\n\n";
     let fixture = FrontFixture::new();
     fixture.token("reader", fixture.request()).await.unwrap();

@@ -8,20 +8,13 @@ mod logging;
 #[tokio::test]
 async fn bus_context_wakes_match_live_head_and_coalesce_one_pending_rebuild() {
     use crate::peers::{
-        bus::{BusSession, Delivery, Event},
+        bus::{BusSession, Delivery},
         fake::bus::{RecordingBus, RecordingSettlement},
     };
     let fixture = FrontFixture::new();
     let _updates = fixture.attach_runtime().await;
     let boards = || fixture.directory.count("board");
     let recents = || fixture.directory.count("recent");
-    let board_event = |agent: &str, seq: u64| Event {
-        module: "prefrontal-core".into(),
-        event: "board_changed".into(),
-        version: 1,
-        body: serde_json::to_vec(&json!({"agent_id":agent,"seq":seq})).unwrap(),
-        headers: Default::default(),
-    };
     fixture
         .handler
         .bus_wake(&board_event("not-this-agent", 1))
@@ -263,6 +256,12 @@ impl FrontFixture {
             .await
             .unwrap();
     }
+    async fn board_wake(&self, seq: u64) {
+        self.handler
+            .bus_wake(&board_event(&self.request().agent_id, seq))
+            .await
+            .unwrap();
+    }
     pub(super) fn script_recent(&self, text: &str, through: u64) {
         self.directory.recent.lock().unwrap().push_back(Ok(
             colliculus_core::context::RecentLines {
@@ -289,6 +288,15 @@ impl FrontFixture {
             .ended("reader", CallEndedRequest::new(self.request().call_id))
             .await
             .unwrap();
+    }
+}
+fn board_event(agent: &str, seq: u64) -> crate::peers::bus::Event {
+    crate::peers::bus::Event {
+        module: "prefrontal-core".into(),
+        event: "board_changed".into(),
+        version: 1,
+        body: serde_json::to_vec(&json!({"agent_id":agent,"seq":seq})).unwrap(),
+        headers: Default::default(),
     }
 }
 fn function(id: &str, name: &str, arguments: &str) -> CallUpdate {
@@ -1163,6 +1171,136 @@ async fn update_after_handoff_creates_one_response_deferred_while_speaking_or_re
     updates.send(CallUpdate::TranscriptionActivity).unwrap();
     turns().await;
     assert_eq!(fixture.creates().len(), 4);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_readback_waits_for_ask_output_and_uses_its_continuation() {
+    let fixture = FrontFixture::new();
+    fixture.directory.sections.store(true, Ordering::SeqCst);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    fixture.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(answer("Looked up", "end_turn")),
+        }],
+    );
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+
+    updates
+        .send(CallUpdate::ResponseCreated {
+            response_id: "response-2".into(),
+        })
+        .unwrap();
+    updates
+        .send(CallUpdate::FunctionCall(FunctionCall {
+            response_id: "response-2".into(),
+            call_id: "check".into(),
+            name: "ask".into(),
+            arguments: r#"{"question":"What changed?"}"#.into(),
+        }))
+        .unwrap();
+    updates
+        .send(CallUpdate::ResponseDone {
+            response_id: "response-2".into(),
+            usage: None,
+        })
+        .unwrap();
+    entered.notified().await;
+    fixture.script_recent("[9] A: Hand-off answer", 9);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 1).await;
+    turns().await;
+    assert_eq!(fixture.outputs().len(), 1);
+    assert_eq!(fixture.creates().len(), 1, "ask is still pending");
+
+    release.notify_one();
+    until(|| fixture.creates().len() >= 2).await;
+    turns().await;
+    assert_eq!(fixture.outputs()[1], ("check".into(), "Looked up".into()));
+    assert_eq!(fixture.creates().len(), 2, "only the ask continuation");
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_session_lines_trigger_handoff_readback() {
+    let fixture = FrontFixture::new();
+    fixture.directory.sections.store(true, Ordering::SeqCst);
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+
+    fixture
+        .directory
+        .board
+        .lock()
+        .unwrap()
+        .push_back(Ok(colliculus_core::context::Board {
+            board_seq: 3,
+            lanes: vec![],
+        }));
+    fixture.board_wake(3).await;
+    until(|| fixture.appends().len() == 1).await;
+    turns().await;
+    assert!(fixture.appends()[0].1.contains("Your board now:"));
+    assert_eq!(fixture.creates().len(), 1, "board is not a hand-off answer");
+
+    fixture.script_recent("[9] A: Hand-off answer", 9);
+    fixture.turn_wake().await;
+    until(|| fixture.creates().len() >= 2).await;
+    turns().await;
+    assert!(fixture.appends()[1].1.contains("[9] A: Hand-off answer"));
+    assert_eq!(fixture.creates().len(), 2);
+    fixture.end_runtime().await;
+    fixture.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_session_lines_leave_handoff_pending_for_the_next_append() {
+    let fixture = FrontFixture::new();
+    fixture.directory.sections.store(true, Ordering::SeqCst);
+    let updates = fixture.attach_runtime().await;
+    updates
+        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
+        .unwrap();
+    updates.send(done()).unwrap();
+    until(|| fixture.creates().len() == 1).await;
+
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    fixture.script_recent("[9] A: Hand-off answer", 9);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 1).await;
+    turns().await;
+    updates.send(error(Some(&fixture.appends()[0].0))).unwrap();
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    turns().await;
+    assert_eq!(
+        fixture.creates().len(),
+        1,
+        "rejected lines cannot be read back"
+    );
+
+    fixture.script_recent("[9] A: Hand-off answer", 9);
+    fixture.turn_wake().await;
+    until(|| fixture.appends().len() == 2).await;
+    until(|| fixture.creates().len() >= 2).await;
+    turns().await;
+    assert_eq!(fixture.appends()[0].1, fixture.appends()[1].1);
+    assert_eq!(fixture.creates().len(), 2);
     fixture.end_runtime().await;
     fixture.f.calls.shutdown().await;
 }

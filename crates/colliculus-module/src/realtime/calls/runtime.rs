@@ -46,6 +46,9 @@ pub(super) enum Write {
     Append {
         text: String,
         previous: front::Tail,
+        lines: bool,
+        /// Set when written, so a rejection restores only the hand-off this append answered.
+        consumed_handoff: bool,
     },
     /// The one response that speaks a fresh update after a hand-off. Unlike a
     /// continuation, a rejected readback is not retried: the vendor rejects it
@@ -119,10 +122,10 @@ pub(super) struct Runtime {
     /// repeated until a newer change or the backstop timer.
     board_asked: u64,
     context_at: u64,
-    /// A hand-off was made and no update has reached the voice since.
+    /// A hand-off still waiting for new session lines to reach the voice.
     handoff_pending: bool,
-    /// An update after a hand-off is waiting for a moment to be spoken.
-    readback: bool,
+    /// The event id of the append waiting to be spoken after a hand-off.
+    readback: Option<String>,
     /// The person is speaking, between the vendor's speech start and stop.
     listening: bool,
     seen: HashSet<String>,
@@ -158,7 +161,7 @@ impl Runtime {
             board_asked: 0,
             context_at: now.saturating_add(120_000),
             handoff_pending: false,
-            readback: false,
+            readback: None,
             listening: false,
             seen: HashSet::new(),
             tools: HashSet::new(),
@@ -214,12 +217,17 @@ impl Runtime {
         }
         if self.write.is_none() {
             self.continue_response();
-            // Speak a fresh update only at an idle point: no response running
-            // and the person not speaking. When the person stops, the vendor may
-            // start its own response at the same moment; one of the two is then
-            // rejected, and either way the update is heard once.
-            if self.readback && self.queue.is_empty() && self.active.is_empty() && !self.listening {
-                self.readback = false;
+            // Speak a fresh update only when no tool or response is outstanding
+            // and the person is not speaking. The vendor may start its own response
+            // when they stop; if so, one response is rejected and the other hears
+            // the update.
+            if self.readback.is_some()
+                && self.queue.is_empty()
+                && self.active.is_empty()
+                && self.tools.is_empty()
+                && !self.listening
+            {
+                self.readback = None;
                 self.queue.push_back(Write::Readback);
             }
             if let Some(write) = self.queue.pop_front() {
@@ -297,9 +305,9 @@ impl Runtime {
         }
     }
 
-    pub fn written(&mut self, id: String, write: Write) {
+    pub fn written(&mut self, id: String, mut write: Write) {
         self.write = None;
-        match &write {
+        match &mut write {
             Write::Output { call, .. } => {
                 self.tools.remove(call);
                 for response in self.responses.values_mut() {
@@ -307,13 +315,18 @@ impl Runtime {
                 }
                 self.generation += 1;
             }
-            Write::Append { .. } => {
-                if std::mem::take(&mut self.handoff_pending) {
-                    self.readback = true;
+            Write::Append {
+                lines,
+                consumed_handoff,
+                ..
+            } => {
+                *consumed_handoff = *lines && std::mem::take(&mut self.handoff_pending);
+                if *consumed_handoff {
+                    self.readback = Some(id.clone());
                 }
             }
             // A response created after the update was appended already sees it.
-            Write::Create { .. } => self.readback = false,
+            Write::Create { .. } => self.readback = None,
             Write::Readback => {}
         }
         self.sent.insert(id, write);
@@ -475,6 +488,7 @@ impl Runtime {
                 self.tail.through = recent.through_message;
             }
         }
+        let lines = !parts.is_empty();
         if let Some(board) = refresh.board {
             if self
                 .tail
@@ -496,6 +510,8 @@ impl Runtime {
         self.queue.push_back(Write::Append {
             text: format!("{TAIL_HEADER}\n{}", parts.join("\n\n")),
             previous,
+            lines,
+            consumed_handoff: false,
         });
     }
 
@@ -600,7 +616,19 @@ impl Runtime {
                     generation,
                     retry: false,
                 } => self.retry = Some(generation),
-                Write::Append { previous, .. } => self.tail = previous,
+                Write::Append {
+                    previous,
+                    consumed_handoff,
+                    ..
+                } => {
+                    self.tail = previous;
+                    if consumed_handoff {
+                        self.handoff_pending = true;
+                        if self.readback.as_ref() == Some(id) {
+                            self.readback = None;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
