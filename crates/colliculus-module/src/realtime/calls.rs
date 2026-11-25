@@ -86,6 +86,7 @@ struct Live {
     events: broadcast::Sender<WatchEvent>,
     fork: Mutex<Option<front::Fork>>,
     target: Mutex<Option<front::Fork>>,
+    notice_display: Option<Arc<dyn crate::peers::PeerTransport>>,
     preparing: tokio::sync::Mutex<u64>,
     prepare_epoch: std::sync::atomic::AtomicU64,
     asking: Mutex<Option<ForkRecord>>,

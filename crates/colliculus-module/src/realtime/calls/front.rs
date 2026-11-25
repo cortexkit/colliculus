@@ -16,6 +16,7 @@ pub struct VoiceFrontInputs {
     pub context: Arc<dyn ContextService>,
     pub runner: Arc<RunnerFactory>,
     pub leases: Arc<dyn crate::peers::ContextInputs>,
+    pub notice_display: Arc<dyn crate::peers::PeerTransport>,
 }
 
 #[derive(Clone)]
@@ -458,8 +459,8 @@ Latest conversation:\n{lines}"
             },
             VoiceTool {
                 name: "hand_off".into(),
-                description: "Pass the person's own words to your full self. Set urgent only when they say it can't wait for your current step".into(),
-                parameters: serde_json::json!({"type":"object","properties":{"urgent":{"type":"boolean"}},"required":["urgent"],"additionalProperties":false}),
+                description: "Pass the person's own words to your full self".into(),
+                parameters: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             },
             VoiceTool {
                 name: "wait_for_user".into(),

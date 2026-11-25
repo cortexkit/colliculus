@@ -34,6 +34,7 @@ fn run_description() -> RunnerDescription {
     RunnerDescription {
         groups: vec!["run_ops".into(), "run_status".into()],
         fork_idle_s: None,
+        delivery_order_modes: Vec::new(),
     }
 }
 
@@ -455,6 +456,7 @@ async fn run_status_requires_both_discovery_groups_without_sending_when_undeclar
         let describe = RunnerDescription {
             groups,
             fork_idle_s: None,
+            delivery_order_modes: Vec::new(),
         };
         assert!(matches!(
             client.run_status(&describe, "run").await,

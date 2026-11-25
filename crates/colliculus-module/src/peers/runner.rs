@@ -114,6 +114,7 @@ impl fmt::Debug for RunnerError {
 pub struct RunnerDescription {
     pub groups: Vec<String>,
     pub fork_idle_s: Option<u64>,
+    pub delivery_order_modes: Vec<cortexkit_role_llm_runner::delivery_order::Mode>,
 }
 
 impl RunnerDescription {
@@ -185,11 +186,23 @@ impl RunnerClient {
     }
 
     pub async fn describe(&self) -> Result<RunnerDescription, RunnerError> {
+        use cortexkit_role_llm_runner::delivery_order::Mode;
         let raw: Value = self.request(ops::ROLE_DESCRIBE, &json!({}), true).await?;
         let reply = check_describe(&raw).map_err(|_| RunnerError::Peer(PeerError::InvalidReply))?;
+        let delivery_order_modes = [
+            Mode::ToolResult,
+            Mode::TurnSystem,
+            Mode::TurnSystemCleared,
+            Mode::Steer,
+            Mode::IdleStart,
+        ]
+        .into_iter()
+        .filter(|mode| mode.is_declared_by(&reply))
+        .collect();
         Ok(RunnerDescription {
             groups: reply.capabilities,
             fork_idle_s: reply.fork_idle_s,
+            delivery_order_modes,
         })
     }
 

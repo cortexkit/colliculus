@@ -1,4 +1,4 @@
-use crate::peers::{PeerError, PeerTransport};
+use crate::peers::{PeerError, PeerTransport, SubcPeerTransport};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{
@@ -21,11 +21,20 @@ const ROUTING_CAPABILITY: &str = "routing/v1";
 // The pinned SDK retries some route-open refusals internally until this budget
 // runs out. Keep it short so a module that stopped serving (target_unavailable)
 // hands control back in time to look routing up again within the call deadline.
-const ROUTE_OPEN_BUDGET: Duration = Duration::from_millis(750);
+pub(crate) const ROUTE_OPEN_BUDGET: Duration = Duration::from_millis(750);
 
 fn route_options(mut options: CallOptions) -> CallOptions {
     options.route_retry_deadline = ROUTE_OPEN_BUDGET;
     options
+}
+
+fn declares(module: &CatalogEntry, capability: &str) -> bool {
+    module.capabilities.as_ref().is_some_and(|capabilities| {
+        capabilities
+            .provides
+            .iter()
+            .any(|provided| provided == capability)
+    })
 }
 
 /// Only modules whose launch nonce the daemon verified may receive privileged
@@ -33,15 +42,7 @@ fn route_options(mut options: CallOptions) -> CallOptions {
 fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<String> {
     modules
         .into_iter()
-        .filter(|module| {
-            module.nonce_verified
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|provided| provided == capability)
-                })
-        })
+        .filter(|module| module.nonce_verified && declares(module, capability))
         .map(|module| module.module_id)
         .collect()
 }
@@ -120,6 +121,55 @@ impl RouteAttempt for ManagementRoute {
                     _ => PeerError::Unavailable,
                 })
             })
+    }
+}
+
+pub(super) struct NoticeDisplayTransport {
+    consumer: Arc<SubcConsumer>,
+    options: CallOptions,
+}
+
+impl NoticeDisplayTransport {
+    pub(super) fn new(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Self {
+        options
+            .role_versions
+            .get_or_insert_with(Default::default)
+            .insert("tool-provider".into(), "v1".into());
+        Self {
+            consumer,
+            options: route_options(options),
+        }
+    }
+}
+
+#[async_trait]
+impl PeerTransport for NoticeDisplayTransport {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        use cortexkit_role_tool_display::NOTICE_RECORD_DISPLAY_CAPABILITY;
+
+        let catalog = self
+            .consumer
+            .catalog_list()
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        // A notice belongs at the only live display server. A cached route could
+        // otherwise keep writing to the old server while two advertise the role.
+        let mut providers = catalog
+            .modules
+            .into_iter()
+            .filter(|entry| declares(entry, NOTICE_RECORD_DISPLAY_CAPABILITY));
+        let provider = providers.next().ok_or(PeerError::Unavailable)?;
+        if !provider.nonce_verified || providers.next().is_some() {
+            return Err(PeerError::Unavailable);
+        }
+        SubcPeerTransport::tool(
+            self.consumer.clone(),
+            &provider.module_id,
+            BindIdentity::new("colliculus", "voice-notice"),
+            self.options.clone(),
+        )
+        .call(method, params)
+        .await
     }
 }
 

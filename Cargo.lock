@@ -250,6 +250,8 @@ dependencies = [
  "cortexkit-role-media",
  "cortexkit-role-media-conformance",
  "cortexkit-role-routing",
+ "cortexkit-role-tool-display",
+ "cortexkit-role-tool-provider",
  "fusiform-protocol",
  "futures-util",
  "proc-macro2",
@@ -516,9 +518,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-display"
-version = "0.1.6"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73ba4cec0564b072acf1b853e66ddee383decf3dce87b713041da8364956afaa"
+checksum = "b747316be66c224ba1ff89d35edd6747de28a8d53dc56ac469e575d84d239a40"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -529,9 +531,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.12"
+version = "0.15.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22919ed36ffc8e253eb3bcc576a02eca9669cf58841f47544de4ee9f2a7c97e8"
+checksum = "4e095ca06056932225c809a14de198fdac3cbd3567667e5cdcc35a19dac04a00"
 dependencies = [
  "cortexkit-bus-naming 0.5.1",
  "cortexkit-role-tool-display",

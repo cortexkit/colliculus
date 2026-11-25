@@ -570,9 +570,7 @@ impl Runtime {
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct HandOff {
-            urgent: bool,
-        }
+        struct HandOff {}
         let tool = match call.name.as_str() {
             "ask" => serde_json::from_str::<Ask>(&call.arguments)
                 .ok()
@@ -584,11 +582,11 @@ impl Runtime {
                 }),
             "hand_off" => serde_json::from_str::<HandOff>(&call.arguments)
                 .ok()
-                .map(|a| {
+                .map(|_| {
                     self.handoff_pending = true;
                     self.transcript.handoff(&call.call_id);
                     self.handoffs
-                        .dispatch(call.call_id.clone(), a.urgent, &self.transcript);
+                        .dispatch(call.call_id.clone(), &self.transcript);
                     WatchTool::HandOff
                 }),
             _ => None,

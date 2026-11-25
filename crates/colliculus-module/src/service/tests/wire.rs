@@ -519,6 +519,173 @@ async fn catalog_reads_use_fusiform_tool_surface_and_enveloped_reply() {
     consumer.close().await;
 }
 
+#[tokio::test]
+async fn notice_display_write_uses_capability_discovery_and_a_bare_tool_reply() {
+    use crate::{realtime::notice, service::routing_transport::NoticeDisplayTransport};
+    use colliculus_core::context::HeadSession;
+    use cortexkit_role_tool_display::{NoticeBody, WriteReply};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+
+    let daemon = Daemon::new().await;
+    let (consumer, (mut socket, _)) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept()
+    );
+    let consumer = Arc::new(consumer.unwrap());
+    let peer = NoticeDisplayTransport::new(consumer.clone(), CallOptions::default());
+    let task = tokio::spawn(async move {
+        let head = HeadSession {
+            runner_module: "invented-runner".into(),
+            harness: "invented-harness".into(),
+            session: "head-session".into(),
+            residence_epoch: 3,
+        };
+        let data = serde_json::Map::from_iter([("said".into(), json!("How is the build?"))]);
+        notice::write(
+            &peer,
+            &head,
+            "invented-send",
+            NoticeBody::new("hand_off:1", None, data),
+        )
+        .await
+    });
+    let catalog = read_frame(&mut socket).await;
+    let body: Value = serde_json::from_slice(&catalog.body).unwrap();
+    assert_eq!(body["op"], "catalog.list");
+    write_frame(&mut socket, FrameType::Response, 0, catalog.header.corr, json!({
+        "op":"catalog.list", "generation":1, "subc_ops":[], "modules":[
+            {"module_id":"invented-app", "roles":[], "control_ops":[], "nonce_verified":true,
+                "capabilities":{"provides":["app-server/v1", "tool-display/v1"]}},
+            {"module_id":"invented-display", "roles":[], "control_ops":[], "nonce_verified":true,
+                "capabilities":{"provides":["notice-record-display/v1"]}}
+        ]
+    })).await;
+    let open = read_frame(&mut socket).await;
+    let body: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["op"], "route.open");
+    assert_eq!(
+        body["target"],
+        json!({"kind":"tool_provider", "module_id":"invented-display"})
+    );
+    assert_eq!(body["role_versions"], json!({"tool-provider":"v1"}));
+    write_frame(
+        &mut socket,
+        FrameType::Response,
+        0,
+        open.header.corr,
+        json!({"op":"route.open", "route_channel":33, "route_epoch":1}),
+    )
+    .await;
+    let request = read_frame(&mut socket).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.body).unwrap(),
+        json!({
+            "name":"display.write", "arguments":{
+                "kind":"notice", "runner":{"kind":"reserved", "module_id":"invented-runner"},
+                "session":"head-session", "send_id":"invented-send",
+                "body":{"view":"hand_off:1", "data":{"said":"How is the build?"}}
+            }
+        })
+    );
+    write_frame(
+        &mut socket,
+        FrameType::Response,
+        33,
+        request.header.corr,
+        json!({"result":"already_stored"}),
+    )
+    .await;
+    assert_eq!(task.await.unwrap().unwrap(), WriteReply::AlreadyStored);
+    consumer.close().await;
+}
+
+#[tokio::test]
+async fn tool_views_serves_a_bare_hand_off_view_without_exposing_a_tool_catalog() {
+    use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
+
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("plain").await;
+    let mut stream = daemon.module().await;
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        0,
+        10,
+        json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"tool_provider", "module_id":"colliculus"},
+            "identity":{"harness":"invented-harness", "session":"invented-session"},
+            "principal":{"kind":"reserved", "module_id":"invented-display"},
+            "role_versions":{"tool-provider":"v1"}
+        }),
+    )
+    .await;
+    assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+
+    let pin = "nv1:colliculus:hand_off:1";
+    let unknown = "nv1:another-writer:hand_off:1";
+    let request = ViewsRequest::new(vec![pin.into(), unknown.into()]);
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        7,
+        100,
+        json!({"name":"tool.views", "arguments":request}),
+    )
+    .await;
+    let response = read_frame(&mut stream).await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let reply: ViewsReply = serde_json::from_slice(&response.body).unwrap();
+    reply.validate_for(&request).unwrap();
+    assert_eq!(reply.views[unknown], ViewEntry::Unknown);
+    let ViewEntry::Notice(view) = &reply.views[pin] else {
+        panic!("expected a notice view")
+    };
+    view.check_pin("colliculus", pin).unwrap();
+    assert_eq!(
+        view.notice.data_schema,
+        json!({
+            "type":"object", "properties":{"said":{"type":"string"},"truncated":{"type":"boolean"}},
+            "required":["said"], "additionalProperties":false
+        })
+    );
+    assert_eq!(view.template_revision, 1);
+    assert_eq!(
+        view.template.row["source"],
+        "<ToolHeader icon=\"message\" title=\"From your call\" />\n"
+    );
+    assert_eq!(
+        view.template.page["source"],
+        "<TextContent text={input.said} />\n"
+    );
+
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        7,
+        101,
+        json!({"name":"tool.views", "arguments":{"pins":["with spaces"]}}),
+    )
+    .await;
+    let response = read_frame(&mut stream).await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(error["detail"]["field"], "pins[0]");
+
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        7,
+        102,
+        json!({"name":"tool.catalog", "arguments":{}}),
+    )
+    .await;
+    assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Error);
+    drop(stream);
+    exit_success(&mut child).await;
+}
+
 async fn read_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
 ) -> Frame {

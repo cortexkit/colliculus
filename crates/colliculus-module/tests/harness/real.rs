@@ -71,6 +71,7 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
             context: context.clone(),
             runner: Arc::new(move |_| runner.client(std::time::Duration::from_secs(1))),
             leases: fixtures.inputs.clone(),
+            notice_display: Arc::new(colliculus_module::peers::fake::RunnerFake::new()),
         }),
         stream_engines: inject.then(|| {
             facts

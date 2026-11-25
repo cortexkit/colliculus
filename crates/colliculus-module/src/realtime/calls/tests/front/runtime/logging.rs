@@ -83,7 +83,7 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
         .send(CallUpdate::ItemClosed("item-one".into()))
         .unwrap();
     updates
-        .send(function("handoff-one", "hand_off", r#"{"urgent":true}"#))
+        .send(function("handoff-one", "hand_off", "{}"))
         .unwrap();
     wait_for("handoff output", || fixture.outputs().len() == 3).await;
     fixture
@@ -200,7 +200,6 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
     assert_eq!(refused["tools"], "false");
     let send_id = cortexkit_role_media::handoff::hand_off_send_id(&request.call_id, "reader", 1);
     assert_eq!(event("voice handoff sent")["send_id"], send_id);
-    assert_eq!(event("voice handoff sent")["urgent"], "true");
     assert_eq!(event("voice handoff terminal")["send_id"], send_id);
     assert_eq!(event("voice handoff terminal")["outcome"], "Failed");
     assert_eq!(event("voice handoff terminal")["reason"], "host_refused");
@@ -240,7 +239,6 @@ async fn lifecycle_logs_capture_codes_ids_and_never_conversation_text() {
                         "finish",
                         "reason",
                         "outcome",
-                        "urgent",
                         "wake_kind",
                         "trigger",
                         "part"

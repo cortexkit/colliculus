@@ -22,7 +22,7 @@ use subc_client_rs::{
     BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler, RequestCtx,
     RouteBindRequest, RouteHandle,
 };
-use subc_protocol::Principal;
+use subc_protocol::{ErrorBody, Principal, RouteTarget};
 
 use super::internal_error;
 use crate::describe::EngineCatalog;
@@ -65,6 +65,7 @@ struct State {
 struct Caller {
     principal: String,
     scope: Option<subc_protocol::scope::ScopeStamp>,
+    tool_route: bool,
 }
 
 #[derive(Clone)]
@@ -759,19 +760,63 @@ fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> 
     }
 }
 
+fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
+    use cortexkit_role_tool_provider::{errors::invalid_request, ops::TOOL_VIEWS};
+
+    #[derive(Deserialize)]
+    struct NamedRequest {
+        name: String,
+        arguments: Value,
+    }
+
+    let result = (|| {
+        if !json_frame {
+            return Err(invalid_request("request", "expected a JSON tool request"));
+        }
+        let request: NamedRequest = serde_json::from_slice(body)
+            .map_err(|_| invalid_request("request", "expected a named tool request"))?;
+        if request.name != TOOL_VIEWS {
+            return Err(ErrorBody::new(
+                "unknown_operation",
+                "only tool.views is served",
+            ));
+        }
+        let args = serde_json::from_value(request.arguments)
+            .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
+        let reply = crate::realtime::notice::views(args)?;
+        serde_json::to_vec(&reply)
+            .map_err(|_| ErrorBody::new("internal_error", "view reply encoding failed"))
+    })();
+    match result {
+        Ok(bytes) => HandlerOutcome::Response(bytes),
+        Err(error) => HandlerOutcome::ErrorWithDetail {
+            code: error.code,
+            message: error.message,
+            detail: error.detail.unwrap_or(Value::Null),
+        },
+    }
+}
+
 #[async_trait]
 impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let mut log = crate::logging::RequestLog::new("unknown", "unknown", &Value::Null);
+        let caller = self
+            .0
+            .principals
+            .lock()
+            .unwrap()
+            .get(&ctx.route_handle())
+            .cloned();
+        let Some(caller) = caller else {
+            return outcome(&log, Err(invalid("principal")));
+        };
+        // This tool route handles requests for notice views only, not
+        // management methods or model tool catalogs.
+        if caller.tool_route {
+            return tool_request(&body, matches!(ctx.request_payload(), Ok(None)));
+        }
         let result = async {
-            let caller = self
-                .0
-                .principals
-                .lock()
-                .unwrap()
-                .get(&ctx.route_handle())
-                .cloned()
-                .ok_or_else(|| invalid("principal"))?;
             log.principal.clone_from(&caller.principal);
             match ctx.request_payload().map_err(|_| invalid("payload"))? {
                 Some((head, payload)) => {
@@ -842,6 +887,7 @@ impl ModuleHandler for Handler {
             Caller {
                 principal,
                 scope: req.scope.clone(),
+                tool_route: matches!(req.target, RouteTarget::ToolProvider { .. }),
             },
         );
         BindDecision::accept()

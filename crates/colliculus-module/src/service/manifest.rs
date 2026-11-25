@@ -6,6 +6,8 @@ use subc_protocol::manifest::{
 
 use super::internal_error;
 use cortexkit_role_media::errors::Refusal;
+use cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY;
+use cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY;
 
 pub const MUTATIONS: &[&str] = &[
     "media.stream_transcribe",
@@ -61,13 +63,23 @@ pub(super) fn manifest_for(
     Ok(
         ModuleManifest::builder("colliculus", env!("CARGO_PKG_VERSION"))
             .registration_channel(true)
-            .provides(vec![ProviderRole::ManagementSurface {
-                operations,
-                config_schema: serde_json::json!({}),
-                observability: vec![],
-                identity_scope: vec![],
-                concurrency: Concurrency::ModuleManaged,
-            }])
+            .provides(vec![
+                ProviderRole::ManagementSurface {
+                    operations,
+                    config_schema: serde_json::json!({}),
+                    observability: vec![],
+                    identity_scope: vec![],
+                    concurrency: Concurrency::ModuleManaged,
+                },
+                // The tool provider route serves notice views, not model tools.
+                ProviderRole::ToolProvider {
+                    tools: vec![],
+                    identity_scope: vec![],
+                    concurrency: Concurrency::ModuleManaged,
+                    emits_push: false,
+                    sub_supervises: false,
+                },
+            ])
             .capabilities(Some(CapabilityDeclarations {
                 // Not `flow-scopes/v1` yet. A flow is an automation Basal runs on
                 // an agent's behalf; declaring the capability lets the daemon route
@@ -76,6 +88,10 @@ pub(super) fn manifest_for(
                 provides: vec![
                     "media-provider/v1".into(),
                     "head-session-voice-front/v1".into(),
+                    NOTICE_RECORD_WRITER_CAPABILITY.into(),
+                    // The display server discovers this RPC from the manifest;
+                    // role.describe still describes only the media role.
+                    TOOL_VIEWS_CAPABILITY.into(),
                 ],
                 requires: vec![],
                 must_never_reach: vec![],

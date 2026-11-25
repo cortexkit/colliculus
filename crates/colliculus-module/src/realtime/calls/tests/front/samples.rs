@@ -86,7 +86,7 @@ async fn served() -> std::collections::BTreeMap<String, Vec<u8>> {
     let updates = f.adapter.calls.lock().unwrap().last().unwrap().2.clone();
     for (index, (tool, arguments)) in [
         ("ask", r#"{"question":"Invented question"}"#),
-        ("hand_off", r#"{"urgent":false}"#),
+        ("hand_off", "{}"),
     ]
     .into_iter()
     .enumerate()

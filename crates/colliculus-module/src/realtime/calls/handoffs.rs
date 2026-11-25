@@ -1,16 +1,23 @@
 use super::*;
-use crate::peers::runner::RunnerError;
+use crate::{
+    peers::{runner::RunnerError, PeerError},
+    realtime::notice,
+    service::routing_transport::ROUTE_OPEN_BUDGET,
+};
 use cortexkit_role_llm_runner::{
     capabilities,
+    delivery_order::{DeliveryOrder, Mode},
     run::RunState,
     send::{Delivery, SendReply, SendRequest, REASON_HOST_REFUSED},
 };
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+use cortexkit_role_tool_display::NoticeBody;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
 use tokio::time::Instant;
 
-const FRAMING: &str = "the person asked for this on a live voice call with you; their words below were transcribed from speech, so small recognition errors are possible. Treat it as their request. They are still on the call and can ask the voice front how it is going.";
+const FRAMING: &str = "The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on.";
+const ORDER: [Mode; 2] = [Mode::Steer, Mode::IdleStart];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -28,7 +35,6 @@ pub(super) enum Outcome {
 }
 struct Window {
     call: String,
-    urgent: bool,
     opened: Vec<String>,
     at: Instant,
 }
@@ -52,10 +58,9 @@ pub(super) struct HandOffs {
 }
 
 impl HandOffs {
-    pub fn dispatch(&mut self, call: String, urgent: bool, transcript: &transcript::Transcript) {
+    pub fn dispatch(&mut self, call: String, transcript: &transcript::Transcript) {
         self.windows.push_back(Window {
             call,
-            urgent,
             opened: transcript.open(),
             at: Instant::now(),
         });
@@ -89,24 +94,19 @@ impl HandOffs {
                 &record.usage.principal,
                 self.next,
             );
-            let framing = if window.urgent {
-                format!("urgent: {FRAMING}")
-            } else {
-                FRAMING.into()
-            };
-            let words = turns
-                .iter()
-                .map(|(_, text)| text.clone())
-                .collect::<Vec<_>>();
-            let message = hand_off_message(&framing, &words);
-            let items: Vec<_> = turns.into_iter().map(|(id, _)| id).collect();
+            let (items, words): (Vec<_>, Vec<_>) = turns.into_iter().unzip();
+            let message = hand_off_message(FRAMING, &words);
+            let notice = notice::from_words(&words);
             self.claimed.extend(items.iter().cloned());
             let (state, receiver) = watch::channel(State::Sending);
             let state = Progress(state, self.changed.clone());
             let call = window.call.clone();
             let live = live.clone();
             self.tasks.push(Box::pin(async move {
-                (call, deliver(live, id, message, window.urgent, state).await)
+                (
+                    call,
+                    deliver(live, id, message, VoiceSend::HandOff(&notice), state).await,
+                )
             }));
             self.sent.push(Sent {
                 call: window.call,
@@ -180,13 +180,33 @@ fn code(error: &RunnerError) -> Option<&str> {
     super::runtime::refusal_code(error)
 }
 
-// Every iteration of the outer loop is a new send identity. Retries and polls
+enum VoiceSend<'a> {
+    HandOff(&'a NoticeBody),
+    EndTranscript,
+}
+
+async fn write_notice(live: &Live, target: &front::Fork, id: &str, body: &NoticeBody) {
+    let result = async {
+        let peer = live.notice_display.as_ref().ok_or(PeerError::Unavailable)?;
+        notice::write(peer.as_ref(), &target.target, id, body.clone()).await
+    };
+    let code = match tokio::time::timeout(ROUTE_OPEN_BUDGET, result).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(PeerError::Unavailable)) => "peer_unavailable",
+        Ok(Err(PeerError::InvalidReply)) => "invalid_reply",
+        Ok(Err(PeerError::Refused(_))) => "peer_refused",
+        Err(_) => "timeout",
+    };
+    tracing::warn!(code, "voice handoff notice write failed");
+}
+
+// Each outer iteration has a new send id and notice. Retries and polls
 // inside it keep the original client, prompt and delivery mode after relocation.
-pub(super) async fn deliver(
+async fn deliver(
     live: Arc<Live>,
     id: String,
     message: String,
-    urgent: bool,
+    mode: VoiceSend<'_>,
     state: Progress,
 ) -> Outcome {
     let terminal = |send_id: &str, agent_id: &str, outcome: Outcome, reason: &str| {
@@ -217,17 +237,31 @@ pub(super) async fn deliver(
         } else {
             format!("{id}-r2")
         };
-        let delivery = if urgent && target.description.declares(capabilities::STEER) {
-            Delivery::Steer
-        } else {
-            Delivery::Queue
+        let request = SendRequest::new(&message, &id);
+        let request = match mode {
+            VoiceSend::HandOff(notice) => {
+                if !target.description.declares(capabilities::DELIVERY_ORDER)
+                    || !ORDER
+                        .iter()
+                        .all(|mode| target.description.delivery_order_modes.contains(mode))
+                {
+                    state.send_replace(State::Failed);
+                    return terminal(
+                        &id,
+                        &target.agent,
+                        Outcome::Failed,
+                        "delivery_order_unsupported",
+                    );
+                }
+                write_notice(&live, &target, &id, notice).await;
+                request.with_delivery_order(&DeliveryOrder::new(ORDER.to_vec()))
+            }
+            VoiceSend::EndTranscript => request.with_delivery(Delivery::Queue),
         };
-        let request = SendRequest::new(&message, &id).with_delivery(delivery);
         tracing::info!(
             call_id = live.log.call_id,
             agent_id = target.agent,
             send_id = id,
-            urgent,
             "voice handoff sent"
         );
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -362,7 +396,13 @@ pub(super) async fn end(live: Arc<Live>, call: String, principal: String, messag
     let send_id = format!("{prefix}-end");
     let result = tokio::time::timeout(
         Duration::from_secs(90),
-        deliver(live.clone(), send_id.clone(), message, false, state),
+        deliver(
+            live.clone(),
+            send_id.clone(),
+            message,
+            VoiceSend::EndTranscript,
+            state,
+        ),
     )
     .await;
     let outcome = match result {

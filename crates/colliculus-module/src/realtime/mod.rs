@@ -4,6 +4,7 @@ mod audio;
 mod calls;
 mod checks;
 mod lane;
+pub(crate) mod notice;
 mod observations;
 mod streams;
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};

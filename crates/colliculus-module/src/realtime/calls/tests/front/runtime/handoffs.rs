@@ -20,7 +20,14 @@ pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: boo
         fork_answer::FramingPlacement,
         PROVIDES, REQUIRED_OPS,
     };
-    let mut groups = vec!["steer", "run_ops", "run_status", "send_status"];
+    let mut groups = vec![
+        "steer",
+        "queue",
+        "delivery_order",
+        "run_ops",
+        "run_status",
+        "send_status",
+    ];
     if forks {
         groups.push("fork_answer");
     }
@@ -39,6 +46,7 @@ pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: boo
     let mut description =
         RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "invented-runner")
             .with_capabilities(groups.iter().map(|s| (*s).into()).collect())
+            .with_delivery_order_modes(vec!["steer".into(), "idle_start".into()])
             .with_session_capabilities_from("admission");
     if forks {
         description = description.with_fork_idle_s(120);
@@ -81,14 +89,8 @@ fn spoken(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, text: &str) {
         .unwrap();
     updates.send(CallUpdate::ItemClosed(id.into())).unwrap();
 }
-fn handoff(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str, urgent: bool) {
-    updates
-        .send(function(
-            id,
-            "hand_off",
-            &format!(r#"{{"urgent":{urgent}}}"#),
-        ))
-        .unwrap();
+fn handoff(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str) {
+    updates.send(function(id, "hand_off", "{}")).unwrap();
 }
 fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state":state,"run_id":"run-one"}))
@@ -121,7 +123,7 @@ async fn host_refused_send_fails_without_resending() {
     );
     let updates = f.attach_runtime().await;
     spoken(&updates, "one", "invented request");
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     until(|| f.outputs().len() == 1).await;
     assert_eq!(f.outputs()[0].1, "could not pass it on");
     assert_eq!(sends(&f).len(), 1);
@@ -147,7 +149,7 @@ async fn host_refused_status_clears_passed_marker_without_resending() {
         .script("session.send_status", vec![RunnerReply::Answer(reply)]);
     let updates = f.attach_runtime().await;
     spoken(&updates, "one", "invented request");
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     until(|| f.outputs().len() == 1).await;
     assert_eq!(f.outputs()[0].1, "passed on");
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -183,7 +185,7 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
     updates
         .send(CallUpdate::ItemOpened("early".into()))
         .unwrap();
-    handoff(&updates, "first", false);
+    handoff(&updates, "first");
     turns().await;
     assert!(sends(&f).is_empty());
     updates
@@ -202,11 +204,12 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
         first["send_id"],
         hand_off_send_id(&f.request().call_id, "reader", 1)
     );
-    assert_eq!(first["delivery"], "queue");
-    assert_eq!(first["prompt"], hand_off_message("the person asked for this on a live voice call with you; their words below were transcribed from speech, so small recognition errors are possible. Treat it as their request. They are still on the call and can ask the voice front how it is going.", &["Please build it\nnot model words".into()]));
+    assert_eq!(first["delivery"], json!(["steer", "idle_start"]));
+    assert!(first.get("yield").is_none());
+    assert_eq!(first["prompt"], hand_off_message("The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on.", &["Please build it\nnot model words".into()]));
     updates.send(CallUpdate::ItemOpened("late".into())).unwrap();
     spoken(&updates, "next", "second request");
-    handoff(&updates, "second", true);
+    handoff(&updates, "second");
     turns().await;
     tokio::time::advance(Duration::from_secs(5)).await;
     until(|| sends(&f).len() == 2).await;
@@ -214,11 +217,11 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
         .as_str()
         .unwrap()
         .contains("Please build"));
-    assert_eq!(sends(&f)[1]["delivery"], "queue");
+    assert_eq!(sends(&f)[1]["delivery"], json!(["steer", "idle_start"]));
     assert!(sends(&f)[1]["prompt"]
         .as_str()
         .unwrap()
-        .contains("urgent: the person"));
+        .contains("second request"));
     updates
         .send(CallUpdate::InputTranscript {
             item_id: "late".into(),
@@ -226,7 +229,7 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
         })
         .unwrap();
     updates.send(CallUpdate::ItemClosed("late".into())).unwrap();
-    handoff(&updates, "third", false);
+    handoff(&updates, "third");
     until(|| sends(&f).len() == 3).await;
     assert!(sends(&f)[2]["prompt"]
         .as_str()
@@ -241,7 +244,7 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn handoff_never_waits_for_ask_and_urgent_uses_declared_steer() {
+async fn ordered_handoff_never_waits_for_ask() {
     let f = FrontFixture::new();
     full_description(&f);
     let entered = Arc::new(Notify::new());
@@ -260,16 +263,128 @@ async fn handoff_never_waits_for_ask_and_urgent_uses_declared_steer() {
         .send(function("ask", "ask", r#"{"question":"status?"}"#))
         .unwrap();
     entered.notified().await;
-    spoken(&updates, "one", "urgent request");
-    handoff(&updates, "pass", true);
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass");
     until(|| sends(&f).len() == 1).await;
-    assert_eq!(sends(&f)[0]["delivery"], "steer");
+    assert_eq!(sends(&f)[0]["delivery"], json!(["steer", "idle_start"]));
     until(|| f.outputs().len() == 1).await;
     assert_eq!(f.outputs()[0], ("pass".into(), "passed on".into()));
     release.notify_one();
     until(|| f.outputs().len() == 2).await;
     f.end_runtime().await;
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_refuses_without_ordered_steer_and_idle_start() {
+    for order in [
+        None,
+        Some(["steer"].as_slice()),
+        Some(["idle_start"].as_slice()),
+    ] {
+        let f = FrontFixture::new();
+        f.describe_delivery(true, order);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "invented request");
+        handoff(&updates, "pass");
+        until(|| f.outputs().len() == 1).await;
+        assert_eq!(
+            f.outputs()[0],
+            ("pass".into(), "could not pass it on".into())
+        );
+        assert!(sends(&f).is_empty());
+        assert!(f.display.calls().is_empty());
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_writes_only_spoken_words_before_send_under_same_id() {
+    use cortexkit_role_tool_display::NoticeWrite;
+
+    let f = FrontFixture::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    f.display.script(
+        "display.write",
+        vec![RunnerReply::Held {
+            entered,
+            release: release.clone(),
+            reply: Box::new(RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec())),
+        }],
+    );
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "Is the release ready?\nPlease check.");
+    updates
+        .send(CallUpdate::FrontTranscript {
+            item_id: "voice".into(),
+            text: "I will check for you.".into(),
+        })
+        .unwrap();
+    spoken(&updates, "two", "And the café build?");
+    handoff(&updates, "pass");
+    until(|| !f.display.calls().is_empty() || !sends(&f).is_empty()).await;
+    assert!(sends(&f).is_empty(), "notice must precede the send");
+    let calls = f.display.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "display.write");
+    let write: NoticeWrite = serde_json::from_value(calls[0].params.clone()).unwrap();
+    assert_eq!(write.kind, "notice");
+    assert_eq!(
+        write.runner,
+        subc_protocol::Principal::Reserved {
+            module_id: "invented-runner".into()
+        }
+    );
+    assert_eq!(write.session, "invented-head");
+    assert_eq!(write.body.view, "hand_off:1");
+    assert!(write.body.key.is_none());
+    assert_eq!(
+        json!(write.body.data),
+        json!({"said":"Is the release ready?\nPlease check.\nAnd the café build?"})
+    );
+    release.notify_one();
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(sends(&f)[0]["send_id"], write.send_id);
+    assert_eq!(f.outputs()[0].1, "passed on");
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_sends_after_notice_refusal_or_short_deadline() {
+    for hangs in [false, true] {
+        let f = FrontFixture::new();
+        let refusal = RunnerReply::Refused(json!({"code":"module_warming"}));
+        let reply = if hangs {
+            RunnerReply::Held {
+                entered: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                reply: Box::new(refusal),
+            }
+        } else {
+            refusal
+        };
+        f.display.script("display.write", vec![reply]);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "invented request");
+        handoff(&updates, "pass");
+        until(|| !f.display.calls().is_empty() || !sends(&f).is_empty()).await;
+        if hangs {
+            assert!(sends(&f).is_empty());
+            tokio::time::advance(Duration::from_millis(750)).await;
+        }
+        until(|| f.outputs().len() == 1).await;
+        assert_eq!(f.outputs()[0].1, "passed on");
+        assert_eq!(sends(&f).len(), 1);
+        assert_eq!(f.display.calls().len(), 1);
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -285,7 +400,7 @@ async fn send_unknown_retries_same_id_and_deadline_never_releases_ambiguous_turn
         f.runner.script("session.send", replies);
         let updates = f.attach_runtime().await;
         spoken(&updates, "one", "request");
-        handoff(&updates, "pass", false);
+        handoff(&updates, "pass");
         until(|| sends(&f).len() == 1).await;
         for _ in 0..25 {
             tokio::time::advance(Duration::from_secs(5)).await;
@@ -293,7 +408,7 @@ async fn send_unknown_retries_same_id_and_deadline_never_releases_ambiguous_turn
         }
         assert!(sends(&f).iter().all(|send| send == &sends(&f)[0]));
         f.runner.script("session.send", vec![receipt("pending")]);
-        handoff(&updates, "again", false);
+        handoff(&updates, "again");
         until(|| f.outputs().len() == 2).await;
         assert_eq!(
             f.outputs()[1].1,
@@ -322,12 +437,12 @@ async fn lost_reply_then_other_refusal_checks_status_before_unclaiming() {
         .script("session.send_status", vec![receipt("pending")]);
     let updates = f.attach_runtime().await;
     spoken(&updates, "one", "request");
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     until(|| sends(&f).len() == 1).await;
     tokio::time::advance(Duration::from_secs(5)).await;
     until(|| f.outputs().len() == 1).await;
     assert_eq!(sends(&f)[0], sends(&f)[1]);
-    handoff(&updates, "again", false);
+    handoff(&updates, "again");
     until(|| f.outputs().len() == 2).await;
     assert_eq!(f.outputs()[1].1, "nothing new to pass on");
     f.end_runtime().await;
@@ -359,7 +474,7 @@ async fn retryable_not_delivered_and_handover_run_error_resend_once_then_fail() 
         }
         let updates = f.attach_runtime().await;
         spoken(&updates, "one", "request");
-        handoff(&updates, "pass", false);
+        handoff(&updates, "pass");
         until(|| f.outputs().len() == 1).await;
         assert_eq!(f.outputs()[0].1, "could not pass it on");
         let sends = sends(&f);
@@ -417,7 +532,7 @@ async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finis
     // The clean run's end reads the session again; its new line is appended.
     f.script_recent("[9] A: Done", 9);
     spoken(&updates, "one", "request");
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     until(|| sends(&f).len() == 1).await;
     tokio::time::advance(Duration::from_secs(2)).await;
     until(|| {
@@ -488,6 +603,8 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
         assert_eq!(ids.len(), 2);
         assert!(ids[0].ends_with("-end"));
         assert_eq!(ids[1], format!("{}-r2", ids[0]));
+        assert!(sends(&f).iter().all(|send| send["delivery"] == "queue"));
+        assert!(f.display.calls().is_empty());
         f.runner.script("session.send", vec![receipt("pending")]);
         let start = tokio::time::Instant::now();
         handoffs::end(
@@ -544,7 +661,7 @@ fn transcript_keeps_order_answers_markers_whole_entries_and_utf8_cap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn relocation_keeps_ask_end_retry_and_polls_on_old_target_but_resend_uses_new_steer() {
+async fn relocation_keeps_retries_and_polls_on_old_target_but_resend_uses_new_target() {
     let b = RunnerFake::new();
     describe_runner(&b, true);
     b.script(
@@ -580,7 +697,7 @@ async fn relocation_keeps_ask_end_retry_and_polls_on_old_target_but_resend_uses_
         .unwrap();
     entered.notified().await;
     spoken(&updates, "one", "request");
-    handoff(&updates, "pass", true);
+    handoff(&updates, "pass");
     until(|| sends(&f).len() == 1).await;
     tokio::time::advance(Duration::from_secs(5)).await;
     until(|| sends(&f).len() == 2).await;
@@ -606,8 +723,15 @@ async fn relocation_keeps_ask_end_retry_and_polls_on_old_target_but_resend_uses_
         resend["send_id"],
         format!("{}-r2", sends(&f)[0]["send_id"].as_str().unwrap())
     );
-    assert_eq!(sends(&f)[0]["delivery"], "queue");
-    assert_eq!(resend["delivery"], "steer");
+    assert_eq!(sends(&f)[0]["delivery"], json!(["steer", "idle_start"]));
+    assert_eq!(resend["delivery"], json!(["steer", "idle_start"]));
+    let display = f.display.calls();
+    assert_eq!(display.len(), 2, "only new send identities get a notice");
+    assert_eq!(display[0].params["send_id"], sends(&f)[0]["send_id"]);
+    assert_eq!(display[0].params["session"], "invented-head");
+    assert_eq!(display[1].params["send_id"], resend["send_id"]);
+    assert_eq!(display[1].params["session"], "relocated-head");
+    assert_eq!(display[0].params["body"], display[1].params["body"]);
     assert!(f
         .runner
         .calls()
@@ -663,7 +787,7 @@ async fn failed_or_unsupported_relocation_keeps_old_fork_and_send_target() {
             .send(function("ask", "ask", r#"{"question":"still old?"}"#))
             .unwrap();
         spoken(&updates, "one", "request");
-        handoff(&updates, "pass", true);
+        handoff(&updates, "pass");
         until(|| f.outputs().len() == 2).await;
         assert_eq!(f.asks()[0]["fork_id"], "fork-1");
         assert_eq!(sends(&f).len(), 1);
@@ -709,7 +833,7 @@ async fn clean_run_during_gone_fork_recovery_shares_one_prepare_and_closing_ends
             .unwrap();
         entered.notified().await;
         spoken(&updates, "one", "request");
-        handoff(&updates, "pass", false);
+        handoff(&updates, "pass");
         until(|| {
             f.runner
                 .calls()
@@ -774,7 +898,7 @@ async fn latest_failed_resend_removes_passed_marker_and_final_read_keeps_words()
     );
     let updates = f.attach_runtime().await;
     spoken(&updates, "one", "request");
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     until(|| f.outputs().len() == 1).await;
     tokio::time::advance(Duration::from_secs(2)).await;
     until(|| sends(&f).len() == 2).await;
@@ -822,7 +946,7 @@ async fn closing_transcript_preserves_pending_marker_and_abandoned_ask_positions
         .send(function("ask-one", "ask", r#"{"question":"first lookup"}"#))
         .unwrap();
     entered.notified().await;
-    handoff(&updates, "pass", false);
+    handoff(&updates, "pass");
     updates
         .send(function(
             "ask-two",

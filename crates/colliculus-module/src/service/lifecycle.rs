@@ -172,6 +172,12 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
                     directory,
                     context: context.clone(),
                     leases: core,
+                    notice_display: Arc::new(
+                        super::routing_transport::NoticeDisplayTransport::new(
+                            consumer.clone(),
+                            options.clone(),
+                        ),
+                    ),
                     runner: Arc::new({
                         let consumer = consumer.clone();
                         move |head| {

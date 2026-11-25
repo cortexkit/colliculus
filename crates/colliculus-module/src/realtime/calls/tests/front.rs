@@ -456,6 +456,7 @@ struct FrontFixture {
     f: Fixture,
     directory: Arc<Directory>,
     runner: RunnerFake,
+    display: RunnerFake,
     adapter: Arc<VoiceAdapter>,
     handler: crate::service::Handler,
     recovered: tokio::sync::OnceCell<()>,
@@ -508,12 +509,20 @@ impl FrontFixture {
         let directory = Arc::new(Directory::default());
         directory.named.store(true, Ordering::SeqCst);
         let runner = RunnerFake::new();
+        let display = RunnerFake::new();
+        display.script(
+            "display.write",
+            (0..8)
+                .map(|_| RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec()))
+                .collect(),
+        );
         let factory = runner.clone();
         let leases = Arc::new(crate::peers::fake::RecordingContextInputs::new());
         let front = VoiceFrontInputs {
             leases: leases.clone(),
             directory: directory.clone(),
             context: directory.clone(),
+            notice_display: Arc::new(display.clone()),
             runner: Arc::new(move |head| {
                 if head.session == "relocated-head" {
                     if let Some(runner) = &relocated {
@@ -556,6 +565,7 @@ impl FrontFixture {
             f,
             directory,
             runner,
+            display,
             adapter,
             handler,
             recovered: tokio::sync::OnceCell::new(),
@@ -571,30 +581,37 @@ impl FrontFixture {
         fixture
     }
     fn describe(&self, forks: bool) {
+        self.describe_delivery(forks, Some(&["steer", "idle_start"]));
+    }
+    fn describe_delivery(&self, forks: bool, order: Option<&[&str]>) {
         use cortexkit_role_llm_runner::{
             capabilities,
             describe::{Major, RoleDescribe},
             PROVIDES, REQUIRED_OPS,
         };
         let mut ops: Vec<_> = REQUIRED_OPS.iter().map(|op| (*op).to_owned()).collect();
+        let mut groups = vec!["steer", "queue"];
         if forks {
-            ops.extend(
-                capabilities::GROUPS
-                    .iter()
-                    .find(|(group, _)| *group == "fork_answer")
-                    .unwrap()
-                    .1
-                    .iter()
-                    .map(|op| (*op).to_owned()),
-            );
+            groups.push("fork_answer");
+        }
+        if order.is_some() {
+            groups.push("delivery_order");
+        }
+        for (group, methods) in capabilities::GROUPS {
+            if groups.contains(group) {
+                ops.extend(methods.iter().map(|s| (*s).into()));
+            }
         }
         let mut description =
             RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "invented-runner")
+                .with_capabilities(groups.into_iter().map(str::to_owned).collect())
                 .with_session_capabilities_from("admission");
         if forks {
-            description = description
-                .with_capabilities(vec!["fork_answer".into()])
-                .with_fork_idle_s(120);
+            description = description.with_fork_idle_s(120);
+        }
+        if let Some(order) = order {
+            description =
+                description.with_delivery_order_modes(order.iter().map(|s| (*s).into()).collect());
         }
         self.runner.script(
             "role.describe",
@@ -889,7 +906,11 @@ async fn front_session_pins_instructions_persona_tools_and_default_voice() {
         );
         assert_eq!(
             config.tools[1].parameters,
-            json!({"type":"object","properties":{"urgent":{"type":"boolean"}},"required":["urgent"],"additionalProperties":false})
+            json!({"type":"object","properties":{},"additionalProperties":false})
+        );
+        assert_eq!(
+            config.tools[1].description,
+            "Pass the person's own words to your full self"
         );
         assert_eq!(
             config.tools[2].parameters,

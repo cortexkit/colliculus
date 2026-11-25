@@ -362,9 +362,7 @@ async fn dispatch_deduplicates_answers_invalid_calls_and_waits_for_done() {
     updates
         .send(function("tool-3", "ask", r#"{"question":4}"#))
         .unwrap();
-    updates
-        .send(function("tool-4", "hand_off", r#"{"urgent":true}"#))
-        .unwrap();
+    updates.send(function("tool-4", "hand_off", "{}")).unwrap();
     until(|| fixture.outputs().len() == 4).await;
     assert!(fixture.creates().is_empty());
     assert_eq!(fixture.asks().len(), 1);
@@ -425,9 +423,7 @@ async fn handoff_does_not_wait_behind_serial_asks() {
     updates
         .send(function("two", "ask", r#"{"question":"two"}"#))
         .unwrap();
-    updates
-        .send(function("handoff", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("handoff", "hand_off", "{}")).unwrap();
     until(|| fixture.outputs().len() == 1).await;
     assert_eq!(fixture.outputs()[0].0, "handoff");
     assert_eq!(fixture.asks().len(), 1);
@@ -593,9 +589,7 @@ async fn stalled_client_write_times_out_but_closing_cancels_without_waiting() {
         let fixture = FrontFixture::new();
         let updates = fixture.attach_runtime().await;
         fixture.adapter.sender.blocked.store(true, Ordering::SeqCst);
-        updates
-            .send(function("one", "hand_off", r#"{"urgent":false}"#))
-            .unwrap();
+        updates.send(function("one", "hand_off", "{}")).unwrap();
         until(|| fixture.adapter.sender.entered.load(Ordering::SeqCst) == 1).await;
         updates
             .send(CallUpdate::ItemOpened("input".into()))
@@ -1128,9 +1122,7 @@ async fn update_after_handoff_creates_one_response_deferred_while_speaking_or_re
     turns().await;
     assert!(fixture.creates().is_empty());
     // A hand-off; its tool output is followed by the usual continuation.
-    updates
-        .send(function("pass-1", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("pass-1", "hand_off", "{}")).unwrap();
     updates.send(done()).unwrap();
     until(|| fixture.creates().len() == 1).await;
     // A response is running when the agent's answer arrives: wait for its end.
@@ -1150,9 +1142,7 @@ async fn update_after_handoff_creates_one_response_deferred_while_speaking_or_re
     turns().await;
     assert_eq!(fixture.creates().len(), 2);
     // A second hand-off, and the person is speaking when the answer arrives.
-    updates
-        .send(function("pass-2", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("pass-2", "hand_off", "{}")).unwrap();
     updates.send(done()).unwrap();
     until(|| fixture.creates().len() == 3).await;
     updates.send(CallUpdate::SpeechStarted).unwrap();
@@ -1190,9 +1180,7 @@ async fn handoff_readback_waits_for_ask_output_and_uses_its_continuation() {
         }],
     );
     let updates = fixture.attach_runtime().await;
-    updates
-        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("pass", "hand_off", "{}")).unwrap();
     updates.send(done()).unwrap();
     until(|| fixture.creates().len() == 1).await;
 
@@ -1237,9 +1225,7 @@ async fn only_session_lines_trigger_handoff_readback() {
     let fixture = FrontFixture::new();
     fixture.directory.sections.store(true, Ordering::SeqCst);
     let updates = fixture.attach_runtime().await;
-    updates
-        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("pass", "hand_off", "{}")).unwrap();
     updates.send(done()).unwrap();
     until(|| fixture.creates().len() == 1).await;
 
@@ -1273,9 +1259,7 @@ async fn rejected_session_lines_leave_handoff_pending_for_the_next_append() {
     let fixture = FrontFixture::new();
     fixture.directory.sections.store(true, Ordering::SeqCst);
     let updates = fixture.attach_runtime().await;
-    updates
-        .send(function("pass", "hand_off", r#"{"urgent":false}"#))
-        .unwrap();
+    updates.send(function("pass", "hand_off", "{}")).unwrap();
     updates.send(done()).unwrap();
     until(|| fixture.creates().len() == 1).await;
 

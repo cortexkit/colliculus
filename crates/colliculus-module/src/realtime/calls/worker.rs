@@ -29,6 +29,10 @@ impl Calls {
             answer,
             events,
             target: Mutex::new(fork.clone()),
+            notice_display: self
+                .front
+                .as_ref()
+                .map(|front| front.notice_display.clone()),
             fork: Mutex::new(fork),
             preparing: tokio::sync::Mutex::new(0),
             prepare_epoch: std::sync::atomic::AtomicU64::new(0),
