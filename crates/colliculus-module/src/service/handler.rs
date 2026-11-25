@@ -828,25 +828,12 @@ fn tool_catalog(args: Value) -> Result<Vec<u8>, ErrorBody> {
 
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
-    if let Some(key) = request.params.keys().next() {
-        return Err(invalid_request(
-            &format!("params.{key}"),
-            "no catalog parameters are served",
-        ));
-    }
-    for (present, field) in [
-        (request.preset.is_some(), "preset"),
-        (request.system_text.is_some(), "system_text"),
-        (request.notice_templates.is_some(), "notice_templates"),
-        (request.facts.is_some(), "facts"),
-    ] {
-        if present {
-            return Err(invalid_request(field, "not served by this provider"));
-        }
-    }
-
-    // The provider has no tools or other catalog content. The generation and
-    // digest stay fixed across requests, including the cheap change check.
+    // Plan composers send a preset, parameters and other catalog members on
+    // every provider read. This provider has nothing to offer for any of them,
+    // so it ignores them and answers the empty catalog; a refusal here would
+    // register as a failed provider on every head's plan composition.
+    // The generation and digest stay fixed across requests, including the
+    // cheap change check.
     let digest = format!("{:x}", Sha256::digest(b"[]"));
     let mut answer = CatalogAnswer::new(digest.clone(), digest);
     if request.digest_only == Some(true) {

@@ -710,6 +710,19 @@ async fn tool_catalog_serves_no_model_tools_and_describes_the_view_operation() {
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());
 
+    // A plan composer's read carries a preset and parameters; they are
+    // ignored, never refused, and the answer stays the same empty catalog.
+    let response = tool_provider_request(
+        &mut stream,
+        99,
+        "tool.catalog",
+        json!({"preset":"head","params":{"capabilities":["anything"]}}),
+    )
+    .await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let with_preset: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(with_preset, full);
+
     let response = tool_provider_request(&mut stream, 101, "role.describe", json!({})).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let describe: Value = serde_json::from_slice(&response.body).unwrap();
