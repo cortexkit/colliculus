@@ -260,8 +260,14 @@ async fn live_transcription() {
     assert!(!engine.local && engine.formats.iter().any(|format| format == mime));
     assert!(matches!(
         (engine.provider.as_str(), model.as_str()),
-        ("openai", "gpt-transcribe") | ("google", "gemini-4-hydrogen")
+        ("openai" | "openai-platform", "gpt-transcribe") | ("google", "gemini-4-hydrogen")
     ));
+    // Engines are declared under the key's account provider; usage records carry
+    // the catalog provider, which for the OpenAI API key is `openai`.
+    let catalog_provider = match engine.provider.as_str() {
+        "openai-platform" => "openai",
+        other => other,
+    };
 
     std::fs::create_dir_all("target/scratch").unwrap();
     let directory = tempfile::tempdir_in("target/scratch").unwrap();
@@ -353,7 +359,7 @@ async fn live_transcription() {
     check_usage_record(&record).unwrap();
     assert_eq!(record.status, UsageStatus::Done);
     assert!(record.failure.is_none());
-    assert_eq!(record.provider, engine.provider);
+    assert_eq!(record.provider, catalog_provider);
     assert_eq!(record.model, model);
     assert!(record.decision_id.as_deref() == Some(decision.as_str()));
     assert_eq!(record.charge_basis, ChargeBasis::Vendor);

@@ -87,9 +87,12 @@ async fn live_stream() {
         .unwrap_or_else(|_| panic!("route.select failed"));
     let selected: SelectMediaAnswer =
         cortexkit_role_routing::wire::read_reply(&reply).expect("routing answer shape");
-    assert_eq!(
-        selected.engine.provider, "openai",
-        "routing must choose OpenAI before opening a stream"
+    // The OpenAI API key's account provider is `openai-platform`; older vaults
+    // still list it as `openai`.
+    assert!(
+        ["openai-platform", "openai"].contains(&selected.engine.provider.as_str()),
+        "routing must choose OpenAI before opening a stream, chose {}",
+        selected.engine.provider
     );
     assert_eq!(
         selected.engine.model, "gpt-live-transcribe",
