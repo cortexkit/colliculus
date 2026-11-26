@@ -8,7 +8,8 @@ use cortexkit_claustrum_client::CredentialErrorClass;
 fn key(provider: Option<&str>, usable: bool) -> ListedKey {
     ListedKey {
         credential_id: "invented-inventory-credential".into(),
-        provider: provider.map(str::to_owned),
+        provider_ids: provider.into_iter().map(str::to_owned).collect(),
+        fusiform_provider_id: None,
         usable,
         hosts: None,
     }

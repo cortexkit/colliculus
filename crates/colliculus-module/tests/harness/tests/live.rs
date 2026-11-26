@@ -10,7 +10,7 @@ use cortexkit_role_media::{
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::MockServer;
 
 fn local_vendor(subject: &Harness, base: &str) {
     apply(
@@ -122,14 +122,10 @@ async fn production_assembly_without_vendor_injection_uses_openai() {
     let routing = RecordingRoutingPeer::new();
     routing.set_admission_ttl_ms(60_000);
     subject
-        .configure_peers(routing, RecordingVendor::new())
+        .configure_peers(routing.clone(), RecordingVendor::new())
         .await
         .unwrap();
     let http = MockServer::start().await;
-    Mock::given(wiremock::matchers::method("POST")).and(wiremock::matchers::path("/realtime/client_secrets"))
-        // https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value":"invented-client-secret","expires_at":60,"session":{"id":"invented-mint-session"}})))
-        .expect(1).mount(&http).await;
     local_vendor(&subject, &http.uri());
     let handler = subject.handler().await;
     let request = TokenRequest::new(
@@ -145,22 +141,13 @@ async fn production_assembly_without_vendor_injection_uses_openai() {
             &serde_json::to_vec(&json!({"method":"realtime.token","params":request})).unwrap(),
         )
         .await;
-    let HandlerOutcome::Response(bytes) = reply else {
-        panic!("OpenAI mint must answer")
-    };
-    let token: cortexkit_role_media::realtime::TokenAnswer =
-        cortexkit_role_media::wire::read_reply(&bytes).unwrap();
-    assert_eq!(token.provider, "openai");
-    let requests = http.received_requests().await.unwrap();
-    let minted: Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(
-        minted["expires_after"],
-        json!({"anchor":"created_at","seconds":60})
+    // A realtime token must give its client an HTTPS connect URL. The computer
+    // transcription stream opens its own socket, so it can use the loopback WebSocket below.
+    assert!(
+        matches!(reply, HandlerOutcome::ErrorWithDetail { code, .. } if code == "engine_unavailable")
     );
-    assert_eq!(
-        minted["session"]["audio"]["input"]["transcription"]["model"],
-        "gpt-live-transcribe"
-    );
+    assert!(http.received_requests().await.unwrap().is_empty());
+    assert!(routing.calls().is_empty());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     local_vendor(

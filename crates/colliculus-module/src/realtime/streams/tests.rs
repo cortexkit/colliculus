@@ -65,7 +65,7 @@ impl RoutingService for Peers {
         };
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
-            "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
+            "account":{"provider":request.provider,"account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
             "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":lease,"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
@@ -390,7 +390,7 @@ impl Fixture {
                 store,
                 Arc::new(crate::catalog::fake::RecordingCatalog::default()),
             )),
-            declared: Arc::new(RwLock::new(vec![row.engine.clone()])),
+            declared: Arc::new(RwLock::new(vec![row.engine.clone().into()])),
             rows: vec![row],
             config: Config {
                 vendor_timeout_s: 1,
@@ -924,6 +924,33 @@ async fn live_partials_and_finals_precede_end_and_usage_is_persisted_once() {
     assert_eq!(record.usage.model, "gpt-live-transcribe");
     assert_eq!(record.usage.status, UsageStatus::Done);
     assert_eq!(fixture.releases(), 1);
+}
+
+#[tokio::test]
+async fn openai_platform_stream_admits_account_provider_but_keeps_catalog_usage() {
+    let fixture = Fixture::new();
+    fixture.streams.inputs.declared.write().unwrap()[0].account_provider = "openai-platform".into();
+    let mut call = fixture.open().await;
+    fixture.usage();
+    fixture.final_text();
+    fixture
+        .streams
+        .audio(
+            "direct",
+            json!({"stream_id":"invented-stream","seq":0,"end":true}),
+        )
+        .await
+        .unwrap();
+    fixture.finish();
+    (&mut call.answer).await.unwrap().unwrap();
+    let record = fixture
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.usage.provider, "openai");
+    assert_eq!(record.admission.account.provider, "openai-platform");
 }
 
 #[tokio::test]

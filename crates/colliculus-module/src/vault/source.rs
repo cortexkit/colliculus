@@ -15,22 +15,38 @@ pub struct ScopedCredential {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedKey {
     pub credential_id: String,
-    pub provider: Option<String>,
+    pub provider_ids: Vec<String>,
+    pub fusiform_provider_id: Option<String>,
     pub usable: bool,
     pub hosts: Option<Vec<String>>,
 }
 
 impl ListedKey {
-    pub fn allows_host(&self, host: &str) -> bool {
+    pub fn account_providers<'a>(
+        &'a self,
+        catalog_provider: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        // Older vaults did not distinguish catalog and account identities. A
+        // legacy key opts in only to the matching provider, not its other ids.
+        self.provider_ids
+            .iter()
+            .map(String::as_str)
+            .filter(move |id| {
+                self.fusiform_provider_id
+                    .as_deref()
+                    .map_or(*id == catalog_provider, |provider| {
+                        provider == catalog_provider
+                    })
+            })
+    }
+
+    pub fn allows_host(&self, catalog_provider: &str, host: &str) -> bool {
         let legacy;
         let hosts = match &self.hosts {
             Some(hosts) => hosts,
             None => {
-                legacy = self
-                    .provider
-                    .as_deref()
-                    .and_then(legacy_descriptor)
-                    .and_then(|descriptor| descriptor.hosts);
+                legacy =
+                    legacy_descriptor(catalog_provider).and_then(|descriptor| descriptor.hosts);
                 let Some(hosts) = &legacy else {
                     return false;
                 };

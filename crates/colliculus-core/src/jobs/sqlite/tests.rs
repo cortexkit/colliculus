@@ -546,7 +546,7 @@ async fn shared_facts_admit_new_engines_and_replay_jobs_after_removal() {
             .code,
         "unsupported"
     );
-    *declared.write().unwrap() = f.engines.clone();
+    *declared.write().unwrap() = f.engines.iter().cloned().map(Into::into).collect();
     let accepted = jobs.submit("alice", submission.clone()).await.unwrap();
     declared.write().unwrap().clear();
     assert_eq!(

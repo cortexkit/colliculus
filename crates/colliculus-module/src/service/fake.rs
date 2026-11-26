@@ -24,7 +24,8 @@ pub async fn synthetic_inventory(
         .iter()
         .map(|row| ListedKey {
             credential_id: "fixture-credential".into(),
-            provider: Some(row.engine.provider.clone()),
+            provider_ids: vec![row.engine.provider.clone()],
+            fusiform_provider_id: None,
             usable: true,
             hosts: colliculus_engines::rows::seed_wire_api(&row.engine.provider)
                 .is_none()

@@ -13,7 +13,7 @@ use colliculus_engines::engine::{
     EngineCredential,
 };
 use cortexkit_role_media::{
-    describe::{Engine, Kind},
+    describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
     realtime::*,
     usage::{ChargeBasis, UsageRecord, UsageStatus},
@@ -420,9 +420,15 @@ impl Calls {
             return;
         };
         if let Some(engine) = self
-            .engine(&record.usage.model)
-            .ok()
-            .map(|(_, engine)| engine)
+            .inputs
+            .rows
+            .iter()
+            .find(|row| {
+                row.engine.kind == Kind::Realtime
+                    && row.engine.provider == record.usage.provider
+                    && row.engine.model == record.usage.model
+            })
+            .and_then(|row| self.adapter(row).ok())
         {
             let outcome = self
                 .hangup_at(
@@ -474,13 +480,10 @@ impl Calls {
         }
     }
 
-    fn engine(&self, model: &str) -> Result<(Engine, Arc<dyn RealtimeEngine>), Refusal> {
-        let row = self
-            .inputs
-            .rows
-            .iter()
-            .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
-            .ok_or_else(|| unsupported("model"))?;
+    fn adapter(
+        &self,
+        row: &colliculus_engines::rows::EngineRow,
+    ) -> Result<Arc<dyn RealtimeEngine>, Refusal> {
         let engine = self
             .injected
             .as_ref()
@@ -489,7 +492,7 @@ impl Calls {
             .ok_or_else(|| unsupported("model"))?;
         #[cfg(all(test, feature = "test-fakes"))]
         let engine = self.adapter.lock().unwrap().clone().unwrap_or(engine);
-        Ok((row.engine.clone(), engine))
+        Ok(engine)
     }
 
     pub async fn recover(&self) -> Result<(), Refusal> {

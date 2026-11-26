@@ -265,9 +265,18 @@ impl Publisher {
 fn key(provider: &str) -> ListedKey {
     ListedKey {
         credential_id: "invented-inventory-id".into(),
-        provider: Some(provider.into()),
+        provider_ids: vec![provider.into()],
+        fusiform_provider_id: None,
         usable: true,
         hosts: None,
+    }
+}
+
+fn platform_key() -> ListedKey {
+    ListedKey {
+        credential_id: "fixture-credential".into(),
+        fusiform_provider_id: Some("openai".into()),
+        ..key("openai-platform")
     }
 }
 
@@ -367,6 +376,21 @@ impl Fixture {
     }
 
     fn handler_with_routing(&self, declared: EngineCatalog, peer: RecordingRoutingPeer) -> Handler {
+        self.handler_with_engine(
+            declared,
+            peer,
+            Config::default(),
+            Arc::new(ScriptedEngine::new()),
+        )
+    }
+
+    fn handler_with_engine(
+        &self,
+        declared: EngineCatalog,
+        peer: RecordingRoutingPeer,
+        config: Config,
+        engine: Arc<dyn colliculus_engines::engine::Engine>,
+    ) -> Handler {
         let services = crate::service::assembly::assemble_with_declared(
             AssemblyInputs {
                 voice_front: None,
@@ -381,24 +405,162 @@ impl Fixture {
                 engines: self
                     .rows
                     .iter()
-                    .map(|row| {
-                        (
-                            row.key(),
-                            Arc::new(ScriptedEngine::new())
-                                as Arc<dyn colliculus_engines::engine::Engine>,
-                        )
-                    })
+                    .map(|row| (row.key(), engine.clone()))
                     .collect(),
                 rows: self.rows.clone(),
                 catalog: self.catalog.clone(),
                 facts: declared.facts.engines.clone(),
-                config: Config::default(),
+                config,
             },
             self.sets.declared(),
         )
         .unwrap();
         Handler::with_catalog(services, declared).with_engine_sets(self.sets.clone())
     }
+}
+
+#[tokio::test]
+async fn openai_declaration_uses_the_vault_account_provider_and_prefers_platform() {
+    for (keys, expected) in [
+        (vec![key("openai")], "openai"),
+        (vec![platform_key()], "openai-platform"),
+        (vec![key("openai"), platform_key()], "openai-platform"),
+        (vec![platform_key(), key("openai")], "openai-platform"),
+    ] {
+        let f = Fixture::new();
+        f.keys(keys);
+        let declared = f.sets.initialize().await.unwrap();
+        assert_eq!(declared.facts.engines.len(), 1);
+        assert_eq!(declared.facts.engines[0].provider, expected);
+        assert_eq!(declared.facts.engines[0].model, "gpt-transcribe");
+        assert_eq!(
+            f.sets.snapshot().unwrap().runnable[0].engine.provider,
+            "openai"
+        );
+        assert_eq!(f.source.calls()[0].0, "openai");
+        let handler = f.handler(declared);
+        let declaration = &handler.manifest().unwrap().role_declarations["media-provider/v1"];
+        assert_eq!(declaration["engines"][0]["provider"], expected);
+    }
+}
+
+#[tokio::test]
+async fn openai_platform_job_routes_to_its_key_but_uses_openai_catalog_privacy_and_usage() {
+    use colliculus_engines::engine::{
+        ClassifiedOutcome, EngineFailure, EngineReport, EngineRequest,
+    };
+    use cortexkit_role_media::bias::{MediaPrivacy, PrivacyRule};
+
+    #[derive(Default)]
+    struct Probe(Mutex<Vec<(String, usize)>>);
+
+    #[async_trait]
+    impl colliculus_engines::engine::Engine for Probe {
+        async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
+            Ok(request.decoded_duration_ms)
+        }
+
+        async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((request.url, request.terms.len()));
+            assert!(request.credential.is_some());
+            Ok(EngineReport::new(
+                Err(EngineFailure::Classified {
+                    outcome: ClassifiedOutcome::CredentialInvalid,
+                    message: "fixture refusal".into(),
+                    provider_code: None,
+                    retry_after_ms: None,
+                }),
+                None,
+                None,
+                request.decoded_duration_ms,
+            ))
+        }
+    }
+
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), platform_key()]);
+    let declared = f.sets.initialize().await.unwrap();
+    let row = f
+        .rows
+        .iter()
+        .find(|row| row.engine.provider == "openai")
+        .unwrap();
+    let routing = RecordingRoutingPeer::new();
+    use colliculus_core::clock::Clock;
+    routing.advance_clock(SystemClock.now_ms().saturating_sub(routing.now_ms()));
+    routing.set_admission_ttl_ms(60_000);
+    let mut config = Config {
+        bias_forwarding: true,
+        bias_remote_providers: vec!["openai".into()],
+        ..Config::default()
+    };
+    config.privacy.insert(
+        Kind::Transcribe,
+        PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+    );
+    let engine = Arc::new(Probe::default());
+    let handler = f.handler_with_engine(declared, routing.clone(), config, engine.clone());
+    let mut request = submission("invented-platform-job", row);
+    request["input"]["bias"] = json!({"terms":[{"text":"Juniper","weight":1.0}]});
+    let answer = handler
+        .dispatch("direct", "media.submit", request, None)
+        .await
+        .unwrap();
+    handler.settle().await.unwrap();
+
+    let admission = routing
+        .calls()
+        .into_iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap()
+        .1;
+    assert_eq!(admission["provider"], "openai-platform");
+    assert_eq!(admission["model"], "gpt-transcribe");
+    assert_eq!(admission["decision_id"], "invented-decision");
+    let status = handler
+        .dispatch(
+            "direct",
+            "media.status",
+            json!({"job_id":answer["job_id"]}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["failure"]["code"], "credential_invalid", "{status}");
+    assert_eq!(
+        f.vault.calls(),
+        [
+            VaultCall::List,
+            VaultCall::GetScoped {
+                credential_id: "fixture-credential".into()
+            },
+            VaultCall::ReportAuthFailure {
+                credential_id: "fixture-credential".into(),
+                record_version: 1,
+                provider_status: 401
+            },
+        ]
+    );
+    let record: Vec<u8> = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT bytes FROM usage_entries", [], |row| row.get(0))
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["job_id"], answer["job_id"]);
+    assert_eq!(record["provider"], "openai");
+    assert_eq!(record["credential_ref"], "fixture-credential");
+    assert_eq!(
+        *engine.0.lock().unwrap(),
+        [("https://api.openai.com/v1/audio/transcriptions".into(), 1)]
+    );
+    // The context stub has no shutdown operation; the other owners still drain.
+    let _ = handler.shutdown().await;
 }
 
 #[tokio::test]
@@ -528,7 +690,7 @@ async fn no_usable_key_never_reads_catalog_or_lists_an_engine() {
     let mut unusable = key("openai");
     unusable.usable = false;
     let mut unmapped = key("google");
-    unmapped.provider = None;
+    unmapped.provider_ids.clear();
     f.keys(vec![unusable, unmapped]);
     assert!(f.sets.initialize().await.unwrap().facts.engines.is_empty());
     assert!(f.sets.snapshot().unwrap().unpriced.is_empty());
@@ -977,7 +1139,10 @@ async fn decommissioned_engine_is_undeclared_refused_and_restored() {
     f.catalog.refresh(google).await.unwrap();
     f.sets.recompute().await.unwrap();
     let expected = vec![f.rows[0].engine.clone()];
-    assert_eq!(*f.sets.declared().read().unwrap(), expected);
+    assert_eq!(
+        *f.sets.declared().read().unwrap(),
+        vec![expected[0].clone().into()]
+    );
     assert_eq!(
         handler
             .dispatch("direct", "role.describe", json!({}), None)
@@ -1012,7 +1177,16 @@ async fn decommissioned_engine_is_undeclared_refused_and_restored() {
         .set(&google.engine.provider, &google.engine.model, restored);
     f.catalog.refresh(google).await.unwrap();
     f.sets.recompute().await.unwrap();
-    assert_eq!(*f.sets.declared().read().unwrap(), f.facts().engines);
+    assert_eq!(
+        f.sets
+            .declared()
+            .read()
+            .unwrap()
+            .iter()
+            .map(EngineBinding::declaration)
+            .collect::<Vec<_>>(),
+        f.facts().engines
+    );
     assert_eq!(
         handler
             .dispatch("direct", "role.describe", json!({}), None)
@@ -1154,7 +1328,7 @@ async fn batch1_rows_with_keys_and_fixture_prices_are_declared() {
             entry.model
         );
         let snapshot = f.sets.snapshot().unwrap();
-        assert_eq!(snapshot.runnable, vec![row.engine]);
+        assert_eq!(snapshot.runnable, vec![row.engine.into()]);
         assert!(snapshot.unpriced.is_empty());
         assert!(snapshot.unavailable.is_empty());
         assert_eq!(
@@ -1245,7 +1419,7 @@ async fn batch1_host_checks_use_the_fixture_request_url() {
                 assert_eq!(declared.facts, f.facts());
                 assert_eq!(
                     f.sets.snapshot().unwrap().runnable,
-                    vec![row.engine.clone()]
+                    vec![row.engine.clone().into()]
                 );
                 assert!(f.sets.snapshot().unwrap().unavailable.is_empty());
             } else {

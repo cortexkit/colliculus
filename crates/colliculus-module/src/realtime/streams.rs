@@ -11,6 +11,7 @@ use std::{
 
 use colliculus_core::{
     clock::Clock,
+    jobs::EngineBinding,
     realtime::{RealtimeStore, Record, Work},
     store::Store,
 };
@@ -22,7 +23,7 @@ use colliculus_engines::{
     rows::EngineRow,
 };
 use cortexkit_role_media::{
-    describe::{Engine, Kind},
+    describe::Kind,
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     streams::{StreamAnswer, StreamEvent, StreamFailure, StreamRequest, StreamSuccess},
     usage::{ChargeBasis, UsageRecord, UsageStatus},
@@ -55,7 +56,7 @@ pub struct StreamInputs {
     pub routing: Arc<dyn RoutingPeer>,
     pub vault: Arc<dyn VaultService>,
     pub catalog: Arc<CatalogService>,
-    pub declared: Arc<RwLock<Vec<Engine>>>,
+    pub declared: Arc<RwLock<Vec<EngineBinding>>>,
     pub rows: Vec<EngineRow>,
     pub config: Config,
 }
@@ -173,23 +174,32 @@ impl Streams {
     ) -> Result<StreamCall, Refusal> {
         cortexkit_role_media::check_caller_id(&request.stream_id, "stream_id")
             .map_err(|_| invalid("stream_id"))?;
-        let row = self
-            .inputs
-            .rows
-            .iter()
-            .find(|row| {
-                row.engine.kind == Kind::StreamTranscribe && row.engine.model == request.model
-            })
-            .ok_or_else(|| unsupported("model"))?;
         let declared = self
             .inputs
             .declared
             .read()
             .map_err(|_| unavailable())?
             .iter()
-            .find(|engine| engine.kind == Kind::StreamTranscribe && engine.model == request.model)
+            .find(|binding| {
+                binding.engine.kind == Kind::StreamTranscribe
+                    && binding.engine.model == request.model
+            })
             .cloned();
-        let engine = declared.clone().unwrap_or_else(|| row.engine.clone());
+        let row = self
+            .inputs
+            .rows
+            .iter()
+            .find(|row| {
+                row.engine.kind == Kind::StreamTranscribe
+                    && row.engine.model == request.model
+                    && declared
+                        .as_ref()
+                        .is_none_or(|binding| row.engine.provider == binding.engine.provider)
+            })
+            .ok_or_else(|| unsupported("model"))?;
+        let engine = declared
+            .as_ref()
+            .map_or(&row.engine, |binding| &binding.engine);
         if !engine
             .formats
             .iter()
@@ -231,9 +241,7 @@ impl Streams {
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(engine_unavailable("unpriced"));
         }
-        if declared.is_none() {
-            return Err(engine_unavailable("credential_unavailable"));
-        }
+        let binding = declared.ok_or_else(|| engine_unavailable("credential_unavailable"))?;
         let base = entry
             .wire_api
             .ok_or_else(|| engine_unavailable("no_catalog"))?;
@@ -266,7 +274,7 @@ impl Streams {
                     accepted: Some(accepted),
                     key: key.clone(),
                     request,
-                    engine,
+                    binding,
                     base,
                     adapter,
                     live: state.clone(),

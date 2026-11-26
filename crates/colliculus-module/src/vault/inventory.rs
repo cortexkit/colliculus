@@ -18,13 +18,17 @@ pub enum InventorySnapshot {
 }
 
 impl InventorySnapshot {
-    pub fn usable_keys<'a>(&'a self, provider: &'a str) -> impl Iterator<Item = &'a ListedKey> {
+    pub fn usable_keys<'a>(
+        &'a self,
+        catalog_provider: &'a str,
+    ) -> impl Iterator<Item = &'a ListedKey> {
         let keys = match self {
             Self::Unknown => &[][..],
             Self::Known(keys) => keys.as_slice(),
         };
-        keys.iter()
-            .filter(move |key| key.usable && key.provider.as_deref() == Some(provider))
+        keys.iter().filter(move |key| {
+            key.usable && key.account_providers(catalog_provider).next().is_some()
+        })
     }
 
     pub fn has_usable_key(&self, provider: &str) -> bool {

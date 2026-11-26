@@ -140,13 +140,33 @@ pub(super) fn role_declarations(
 /// Routing demand level for voice messages; see `consumer_declarations`.
 const VOICE_MESSAGE_LEVEL: u8 = 75;
 
+/// Routing matches kinds, not purposes. Restrict each token consumer to the
+/// engines that serve its purpose; an empty ladder refuses rather than widening.
+fn realtime_ladder(purpose: cortexkit_role_media::realtime::RealtimePurpose) -> Vec<String> {
+    use cortexkit_role_media::describe::Kind;
+
+    colliculus_engines::rows::compiled_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.engine.kind == Kind::Realtime && row.purposes.contains(&purpose))
+        .flat_map(|row| {
+            let model = row.engine.model;
+            let catalog = format!("{}/{model}", row.engine.provider);
+            (row.engine.provider == "openai")
+                .then(|| format!("openai-platform/{model}"))
+                .into_iter()
+                .chain(std::iter::once(catalog))
+        })
+        .collect()
+}
+
 /// The routing names that media work is selected under. Colliculus owns them,
 /// but it never selects: the person's apps choose an engine and colliculus
 /// spends against that choice. So each name lists Callosum, which relays every
 /// phone selection under its own attested identity, as its selector. Which
 /// devices reach Callosum is Callosum's own permission list.
 pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
-    use cortexkit_role_media::{describe::Kind as MediaKind, realtime::RealtimePurpose};
+    use cortexkit_role_media::realtime::RealtimePurpose;
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
         placement::Kind,
@@ -158,23 +178,12 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
                 .with_selectors(vec!["callosum".into()]),
         )
     };
-    // Both realtime purposes are kind `realtime`, and routing matches kinds, not
-    // purposes. Each token consumer therefore declares a ladder of exactly the
-    // engines whose rows serve its purpose, so routing never offers dictation the
-    // voice model or the reverse; with no such row the ladder is empty and
-    // routing refuses rather than widening.
     let realtime = |name: &str, purpose: RealtimePurpose| {
-        let ladder = colliculus_engines::rows::compiled_rows()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| row.engine.kind == MediaKind::Realtime && row.purposes.contains(&purpose))
-            .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
-            .collect();
         ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
             DemandDefaults::new()
                 .with_kind(Kind::Realtime)
                 .with_selectors(vec!["callosum".into()])
-                .with_ladder(ladder),
+                .with_ladder(realtime_ladder(purpose)),
         )
     };
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![

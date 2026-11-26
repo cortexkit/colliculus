@@ -1,4 +1,12 @@
 use super::*;
+use colliculus_core::jobs::EngineBinding;
+
+pub(super) struct MintTarget {
+    pub(super) binding: EngineBinding,
+    pub(super) adapter: Arc<dyn RealtimeEngine>,
+    pub(super) base: String,
+    pub(super) connect_url: String,
+}
 
 impl Calls {
     pub async fn token(
@@ -12,7 +20,30 @@ impl Calls {
         id(&request.decision_id, "decision_id")?;
         self.available(principal, &request.call_id)?;
         self.check_purpose_model(&request)?;
-        let (engine, adapter) = self.engine(&request.model)?;
+        let declared = self
+            .inputs
+            .declared
+            .read()
+            .map_err(|_| unavailable())?
+            .iter()
+            .find(|binding| {
+                binding.engine.kind == Kind::Realtime && binding.engine.model == request.model
+            })
+            .cloned();
+        let row = self
+            .inputs
+            .rows
+            .iter()
+            .find(|row| {
+                row.engine.kind == Kind::Realtime
+                    && row.engine.model == request.model
+                    && declared
+                        .as_ref()
+                        .is_none_or(|binding| row.engine.provider == binding.engine.provider)
+            })
+            .ok_or_else(|| unsupported("model"))?;
+        let engine = &row.engine;
+        let adapter = self.adapter(row)?;
         let entry = self
             .inputs
             .catalog
@@ -22,12 +53,6 @@ impl Calls {
         let CatalogValue::Entry(entry) = entry.value else {
             return Err(availability("no_catalog"));
         };
-        let row = self
-            .inputs
-            .rows
-            .iter()
-            .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == request.model)
-            .unwrap();
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(availability("unpriced"));
         }
@@ -48,46 +73,38 @@ impl Calls {
                 return Err(availability("unpriced"));
             }
         }
-        if !self
-            .inputs
-            .declared
-            .read()
-            .map_err(|_| unavailable())?
-            .iter()
-            .any(|declared| {
-                declared.kind == Kind::Realtime
-                    && declared.model == request.model
-                    && declared.provider == engine.provider
-            })
-        {
-            return Err(availability("credential_unavailable"));
-        }
+        let binding = declared.ok_or_else(|| availability("credential_unavailable"))?;
         let base = entry.wire_api.ok_or_else(|| availability("no_catalog"))?;
+        // Clients need a usable vendor URL; fail before spending an admission or minting.
+        let connect_url =
+            connect_url(&base).ok_or_else(|| availability("connect_url_unavailable"))?;
+        let target = MintTarget {
+            binding,
+            adapter,
+            base,
+            connect_url,
+        };
         let (send, receive) = oneshot::channel();
         let service = self.clone();
         let principal = principal.to_owned();
         let lane = lane.clone();
         self.spawn(async move {
-            let result = service
-                .issue(principal, request, engine, adapter, base, lane)
-                .await;
+            let result = service.issue(principal, request, target, lane).await;
             let _ = send.send(result);
         });
         receive.await.map_err(|_| unavailable())?
     }
 
-    async fn issue(
+    pub(super) async fn issue(
         self: &Arc<Self>,
         principal: String,
         request: TokenRequest,
-        engine: Engine,
-        adapter: Arc<dyn RealtimeEngine>,
-        base: String,
+        target: MintTarget,
         lane: Lane,
     ) -> Result<TokenAnswer, Refusal> {
         let (fork, session) = if request.purpose == RealtimePurpose::VoiceFront {
             let (fork, session) = self
-                .prepare_front(&principal, &request, &engine.model)
+                .prepare_front(&principal, &request, &target.binding.engine.model)
                 .await?;
             (Some(fork), session)
         } else {
@@ -95,17 +112,8 @@ impl Calls {
         };
         let result = async {
             let permit = lane.acquire()?;
-            self.mint(
-                principal,
-                request,
-                engine,
-                adapter,
-                base,
-                permit,
-                session,
-                fork.clone(),
-            )
-            .await
+            self.mint(principal, request, target, permit, session, fork.clone())
+                .await
         }
         .await;
         if result.is_err() {
@@ -119,13 +127,18 @@ impl Calls {
         self: &Arc<Self>,
         principal: String,
         request: TokenRequest,
-        engine: Engine,
-        adapter: Arc<dyn RealtimeEngine>,
-        base: String,
+        target: MintTarget,
         permit: Permit,
         session: SessionConfig,
         fork: Option<front::Fork>,
     ) -> Result<TokenAnswer, Refusal> {
+        let MintTarget {
+            binding,
+            adapter,
+            base,
+            connect_url,
+        } = target;
+        let engine = binding.engine;
         let conversation = format!(
             "call:{:x}",
             Sha256::digest(
@@ -136,7 +149,7 @@ impl Calls {
             )
         );
         let admission_request = AccountForRequest::new(
-            &engine.provider,
+            &binding.account_provider,
             &engine.model,
             &conversation,
             format!("{conversation}/t/{}", uuid::Uuid::new_v4().simple()),
@@ -242,16 +255,14 @@ impl Calls {
             expires_in_ms = expires_at_ms.saturating_sub(self.now()),
             "realtime key issued"
         );
-        let mut answer = TokenAnswer::new(
+        let answer = TokenAnswer::new(
             minted.secret.expose().into(),
             token_ref.clone(),
             expires_at_ms,
-            engine.provider,
+            binding.account_provider,
             engine.model,
-        );
-        if let Some(url) = connect_url(&base) {
-            answer = answer.with_connect_url(url);
-        }
+        )
+        .with_connect_url(connect_url);
         let token = Arc::new(Token {
             reference,
             session: minted.session_id,

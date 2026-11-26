@@ -91,17 +91,17 @@ fn legacy_mode_ignores_other_descriptor_fields_and_knows_only_two_providers() {
 fn listed_hosts_are_exact_and_empty_is_not_legacy() {
     let mut key = ListedKey {
         credential_id: "invented-listed-credential".into(),
-        provider: Some("openai".into()),
+        provider_ids: vec!["openai-platform".into()],
+        fusiform_provider_id: Some("openai".into()),
         usable: true,
         hosts: None,
     };
-    assert!(key.allows_host("API.OPENAI.COM"));
-    assert!(!key.allows_host("other.api.openai.com"));
+    assert!(key.allows_host("openai", "API.OPENAI.COM"));
+    assert!(!key.allows_host("openai", "other.api.openai.com"));
     key.hosts = Some(vec![]);
-    assert!(!key.allows_host("api.openai.com"));
-    key.provider = Some("invented-provider".into());
+    assert!(!key.allows_host("openai", "api.openai.com"));
     key.hosts = Some(vec!["invented.invalid".into()]);
-    assert!(key.allows_host("INVENTED.INVALID"));
+    assert!(key.allows_host("invented-provider", "INVENTED.INVALID"));
     key.hosts = None;
-    assert!(!key.allows_host("invented.invalid"));
+    assert!(!key.allows_host("invented-provider", "invented.invalid"));
 }

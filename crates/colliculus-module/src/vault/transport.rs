@@ -74,7 +74,7 @@ impl KeySource for ClientSource {
         Ok(listing
             .credentials
             .into_iter()
-            .flat_map(map_listed)
+            .filter_map(map_listed)
             .collect())
     }
 
@@ -140,46 +140,21 @@ fn decode_changes(events: impl Stream<Item = Vec<u8>> + Send + 'static) -> KeyCh
     )
 }
 
-fn map_listed(row: ListedCredential) -> Vec<ListedKey> {
+fn map_listed(row: ListedCredential) -> Option<ListedKey> {
     if !row
         .categories
         .iter()
         .any(|category| category == "media-provider")
     {
-        return Vec::new();
+        return None;
     }
-    // The vault's Fusiform provider id is the same id engine rows use, so it maps
-    // any provider. Without it (older vaults), only the two providers with
-    // compiled settings are mapped from the stored routing ids. `serves` names
-    // model vendors, not mapped provider identities or reachability.
-    let mut providers: Vec<_> = match &row.fusiform_provider_id {
-        Some(id) => vec![id.as_str()],
-        None => row
-            .provider_ids
-            .iter()
-            .filter_map(|id| match id.as_str() {
-                "openai" => Some("openai"),
-                "google" => Some("google"),
-                _ => None,
-            })
-            .collect(),
-    };
-    providers.sort_unstable();
-    providers.dedup();
-    let providers = if providers.is_empty() {
-        vec![None]
-    } else {
-        providers.into_iter().map(Some).collect()
-    };
-    providers
-        .into_iter()
-        .map(|provider| ListedKey {
-            credential_id: row.id.clone(),
-            provider: provider.map(str::to_owned),
-            usable: row.state == "active",
-            hosts: row.hosts.clone(),
-        })
-        .collect()
+    Some(ListedKey {
+        credential_id: row.id,
+        provider_ids: row.provider_ids,
+        fusiform_provider_id: row.fusiform_provider_id,
+        usable: row.state == "active",
+        hosts: row.hosts,
+    })
 }
 
 fn vault_target() -> RouteTarget {

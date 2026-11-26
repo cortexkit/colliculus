@@ -183,69 +183,61 @@ async fn sdk_read_bearer_scheme_and_empty_hosts_are_preserved() {
 }
 
 #[test]
-fn fusiform_provider_id_maps_any_provider_and_wins_over_routing_ids() {
+fn listed_key_preserves_catalog_and_account_provider_ids_separately() {
     let row = ListedCredential {
         id: "invented-fusiform-credential".into(),
         categories: vec!["media-provider".into()],
-        fusiform_provider_id: Some("elevenlabs".into()),
-        provider_ids: vec!["openai".into()],
+        fusiform_provider_id: Some("openai".into()),
+        provider_ids: vec!["openai-platform".into()],
         hosts: Some(vec!["invented.invalid".into()]),
         state: "active".into(),
         ..ListedCredential::default()
     };
     assert_eq!(
         map_listed(row),
-        vec![ListedKey {
+        Some(ListedKey {
             credential_id: "invented-fusiform-credential".into(),
-            provider: Some("elevenlabs".into()),
+            provider_ids: vec!["openai-platform".into()],
+            fusiform_provider_id: Some("openai".into()),
             usable: true,
             hosts: Some(vec!["invented.invalid".into()]),
-        }]
+        })
     );
 }
 
 #[test]
-fn legacy_listing_maps_only_explicit_openai_and_google_provider_ids() {
+fn legacy_listing_matches_explicit_provider_ids_not_serves() {
     let row = ListedCredential {
         id: "invented-list-credential".into(),
         categories: vec!["media-provider".into()],
-        provider_ids: vec![
-            "google".into(),
-            "openai".into(),
-            "invented-provider".into(),
-            "openai".into(),
-        ],
+        provider_ids: vec!["google".into(), "openai".into(), "invented-provider".into()],
         state: "active".into(),
         ..ListedCredential::default()
     };
+    let listed = map_listed(row.clone()).unwrap();
     assert_eq!(
-        map_listed(row.clone()),
-        vec![
-            ListedKey {
-                credential_id: row.id.clone(),
-                provider: Some("google".into()),
-                usable: true,
-                hosts: None
-            },
-            ListedKey {
-                credential_id: row.id.clone(),
-                provider: Some("openai".into()),
-                usable: true,
-                hosts: None
-            },
-        ]
+        listed.account_providers("google").collect::<Vec<_>>(),
+        ["google"]
+    );
+    assert_eq!(
+        listed.account_providers("openai").collect::<Vec<_>>(),
+        ["openai"]
     );
     let mut unmapped = row.clone();
     unmapped.provider_ids = vec!["invented-provider".into()];
     unmapped.serves = vec!["openai".into(), "google".into()];
-    assert_eq!(map_listed(unmapped)[0].provider, None);
+    assert!(map_listed(unmapped)
+        .unwrap()
+        .account_providers("openai")
+        .next()
+        .is_none());
     let mut not_media = row.clone();
     not_media.categories = vec!["invented-category".into()];
-    assert!(map_listed(not_media).is_empty());
+    assert!(map_listed(not_media).is_none());
     for state in ["", "invented-state", "ACTIVE", "needs_reauth", "disabled"] {
         let mut inactive = row.clone();
         inactive.state = state.into();
-        assert!(map_listed(inactive).iter().all(|key| !key.usable));
+        assert!(!map_listed(inactive).unwrap().usable);
     }
 }
 
@@ -256,8 +248,8 @@ async fn sdk_list_sends_metadata_only_and_maps_the_scoped_rows() {
             "type": "api_key", "serves": [], "provider_ids": ["openai"],
             "state": "active", "record_version": 3, "operations": ["read"] },
             { "id": "invented-catalog-credential", "categories": ["media-provider"],
-            "type": "api_key", "serves": [], "provider_ids": [],
-            "fusiform_provider_id": "elevenlabs", "hosts": ["invented.invalid"],
+             "type": "api_key", "serves": [], "provider_ids": ["openai-platform"],
+             "fusiform_provider_id": "openai", "hosts": ["invented.invalid"],
             "state": "active", "record_version": 5, "operations": ["read"] }],
         "view": "invented-view"
     }}))
@@ -267,13 +259,15 @@ async fn sdk_list_sends_metadata_only_and_maps_the_scoped_rows() {
         vec![
             ListedKey {
                 credential_id: "invented-listed-credential".into(),
-                provider: Some("openai".into()),
+                provider_ids: vec!["openai".into()],
+                fusiform_provider_id: None,
                 usable: true,
                 hosts: None,
             },
             ListedKey {
                 credential_id: "invented-catalog-credential".into(),
-                provider: Some("elevenlabs".into()),
+                provider_ids: vec!["openai-platform".into()],
+                fusiform_provider_id: Some("openai".into()),
                 usable: true,
                 hosts: Some(vec!["invented.invalid".into()]),
             },

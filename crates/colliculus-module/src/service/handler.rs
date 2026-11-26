@@ -204,7 +204,9 @@ impl Handler {
                 sets.declared()
                     .read()
                     .map_err(|_| internal_error("declared facts unavailable"))?
-                    .clone(),
+                    .iter()
+                    .map(colliculus_core::jobs::EngineBinding::declaration)
+                    .collect(),
             )),
             None => Ok(self.0.catalog.clone()),
         }

@@ -146,7 +146,8 @@ async fn attempt(
         let vault = Arc::new(RecordingVault::new());
         vault.script_list(vec![VaultListReply::Entries(vec![ListedKey {
             credential_id: "fixture-credential".into(),
-            provider: Some(row.engine.provider.clone()),
+            provider_ids: vec![row.engine.provider.clone()],
+            fusiform_provider_id: None,
             usable,
             hosts: None,
         }])]);
@@ -169,6 +170,7 @@ async fn attempt(
     let job = RunJob {
         job_id: "fixture-job".into(), principal: "fixture".into(),
         request: serde_json::from_value(json!({"client_job_id":"fixture-job","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
+        account_provider: row.engine.provider.clone(),
         engine: row.engine, decoded_duration_ms: Some(1), origin: None,
     };
     runner.pending.lock().unwrap().insert(

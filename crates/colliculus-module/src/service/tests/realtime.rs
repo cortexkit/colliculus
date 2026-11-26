@@ -87,7 +87,7 @@ async fn token_engine_kind_mismatch_logs_reason_and_ids() {
             clock: clock.clone(),
             routing: recording.clone(),
             vault: Arc::new(crate::vault::StubVault),
-            declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone()])),
+            declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone().into()])),
             rows: vec![row.clone()],
             config: crate::config::Config::default(),
         })

@@ -509,9 +509,9 @@ fn expected_consumer_slot() -> Value {
         // Each token consumer is held to its own engine, so routing can't hand
         // dictation the voice model or the reverse; both are kind `realtime`.
         json!({"name": "colliculus.dictation_token", "kind": "realtime", "selectors": ["callosum"],
-            "ladder": ["openai/gpt-live-transcribe"]}),
+            "ladder": ["openai-platform/gpt-live-transcribe", "openai/gpt-live-transcribe"]}),
         json!({"name": "colliculus.voice_front_token", "kind": "realtime", "selectors": ["callosum"],
-            "ladder": ["openai/gpt-realtime-2.1"]}),
+            "ladder": ["openai-platform/gpt-realtime-2.1", "openai/gpt-realtime-2.1"]}),
     ]})
 }
 

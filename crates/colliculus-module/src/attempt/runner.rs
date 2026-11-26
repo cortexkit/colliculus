@@ -105,7 +105,8 @@ mod identity_tests {
         async fn list(&self) -> Result<Vec<crate::vault::ListedKey>, Refusal> {
             Ok(vec![crate::vault::ListedKey {
                 credential_id: "fixture-credential".into(),
-                provider: Some("future-provider".into()),
+                provider_ids: vec!["future-provider".into()],
+                fusiform_provider_id: None,
                 usable: true,
                 hosts: None,
             }])
@@ -190,6 +191,7 @@ mod identity_tests {
             let job = RunJob {
                 job_id: row.engine.provider.clone(), principal: "fixture".into(),
                 request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
+                account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
             };
             runner.pending.lock().unwrap().insert(
@@ -272,7 +274,8 @@ mod identity_tests {
         let job = RunJob {
             job_id: "future-provider-job".into(), principal: "fixture".into(),
             request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
-            engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+            account_provider: row.engine.provider.clone(),
+                engine: row.engine, decoded_duration_ms: Some(1), origin: None,
         };
         runner.pending.lock().unwrap().insert(
             job.job_id.clone(),
@@ -678,7 +681,7 @@ impl AttemptRunner {
         let request = EngineReportRequest::new(
             decision,
             job.request.kind.clone(),
-            EngineIdentity::new(&job.engine.provider, &job.engine.model),
+            EngineIdentity::new(&job.account_provider, &job.engine.model),
             outcome,
             speed.input.clone(),
             speed
@@ -744,7 +747,7 @@ impl AttemptRunner {
         result
     }
 
-    fn remote_url(&self, key: &EngineKey) -> Result<String, Failure> {
+    fn remote_url(&self, key: &EngineKey, account_provider: &str) -> Result<String, Failure> {
         let inventory = self.services.inventory.snapshot();
         if inventory == InventorySnapshot::Unknown {
             return Err(Failure::new(
@@ -754,7 +757,11 @@ impl AttemptRunner {
             )
             .with_retry_after_ms(5_000));
         }
-        if !inventory.has_usable_key(&key.1) {
+        if !inventory.usable_keys(&key.1).any(|listed| {
+            listed
+                .account_providers(&key.1)
+                .any(|id| id == account_provider)
+        }) {
             return Err(Failure::new(
                 "credential_missing".into(),
                 RefusalClass::Permanent,
@@ -801,7 +808,7 @@ impl AttemptRunner {
         let url = if job.engine.local {
             String::new()
         } else {
-            self.remote_url(&key)?
+            self.remote_url(&key, &job.account_provider)?
         };
         let media = if let JobInput::Transcribe(input) = &job.request.input {
             if input.audio.object_id.is_some() {

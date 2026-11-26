@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use colliculus_core::{
     clock::Clock,
     context::ContextService,
-    jobs::{JobRunner, JobService, Jobs, LaneOptions},
+    jobs::{EngineBinding, JobRunner, JobService, Jobs, LaneOptions},
     objects::Objects,
     routing::{AdmissionState, AdmissionWork, Routing, RoutingService},
     store::Store,
@@ -60,13 +60,15 @@ pub struct AssemblyInputs {
 }
 
 pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
-    let declared = Arc::new(RwLock::new(inputs.facts.clone()));
+    let declared = Arc::new(RwLock::new(
+        inputs.facts.iter().cloned().map(Into::into).collect(),
+    ));
     assemble_with_declared(inputs, declared)
 }
 
 pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
-    declared: Arc<RwLock<Vec<Engine>>>,
+    declared: Arc<RwLock<Vec<EngineBinding>>>,
 ) -> Result<Services, Refusal> {
     let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {

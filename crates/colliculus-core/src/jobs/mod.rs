@@ -2,7 +2,31 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::{errors::Refusal, jobs::*};
+use cortexkit_role_media::{describe::Engine, errors::Refusal, jobs::*};
+
+/// An eligible compiled engine and the provider identity routing admits it under.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineBinding {
+    pub engine: Engine,
+    pub account_provider: String,
+}
+
+impl EngineBinding {
+    pub fn declaration(&self) -> Engine {
+        let mut engine = self.engine.clone();
+        engine.provider.clone_from(&self.account_provider);
+        engine
+    }
+}
+
+impl From<Engine> for EngineBinding {
+    fn from(engine: Engine) -> Self {
+        Self {
+            account_provider: engine.provider.clone(),
+            engine,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum JobOrigin {

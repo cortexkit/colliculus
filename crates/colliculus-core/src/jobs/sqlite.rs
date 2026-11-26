@@ -1,4 +1,4 @@
-use super::{audio, validate, EvaluationSubmission, JobOrigin, JobService};
+use super::{audio, validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService};
 use crate::{
     clock::Clock,
     objects::ObjectService,
@@ -42,7 +42,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
               WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0);",
 }];
 
-const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin";
+const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider')";
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
@@ -71,6 +71,7 @@ pub struct RunJob {
     pub principal: String,
     pub request: SubmitRequest,
     pub engine: Engine,
+    pub account_provider: String,
     pub decoded_duration_ms: Option<u64>,
     pub origin: Option<JobOrigin>,
 }
@@ -110,7 +111,7 @@ struct Task {
 struct Inner {
     store: Arc<Mutex<Store>>,
     clock: Arc<dyn Clock>,
-    engines: Arc<RwLock<Vec<Engine>>>,
+    engines: Arc<RwLock<Vec<EngineBinding>>>,
     options: LaneOptions,
     objects: Arc<dyn ObjectService>,
     routing: Arc<dyn RoutingService>,
@@ -154,13 +155,18 @@ impl Row {
                 Box::new(error),
             )
         };
+        let engine: Engine = serde_json::from_str(&engine).map_err(parse)?;
+        let account_provider = row
+            .get::<_, Option<String>>(15)?
+            .unwrap_or_else(|| engine.provider.clone());
         Ok(Self {
             seq: row.get(0)?,
             run: RunJob {
                 job_id: row.get(1)?,
                 principal: row.get(2)?,
                 request: serde_json::from_str(&request).map_err(parse)?,
-                engine: serde_json::from_str(&engine).map_err(parse)?,
+                engine,
+                account_provider,
                 decoded_duration_ms: row.get(5)?,
                 origin: row
                     .get::<_, Option<String>>(14)?
@@ -197,7 +203,9 @@ impl Jobs {
         Self::with_shared_engines(
             store,
             clock,
-            Arc::new(RwLock::new(engines)),
+            Arc::new(RwLock::new(
+                engines.into_iter().map(EngineBinding::from).collect(),
+            )),
             options,
             objects,
             routing,
@@ -210,7 +218,7 @@ impl Jobs {
     pub fn with_shared_engines(
         store: Arc<Mutex<Store>>,
         clock: Arc<dyn Clock>,
-        engines: Arc<RwLock<Vec<Engine>>>,
+        engines: Arc<RwLock<Vec<EngineBinding>>>,
         options: LaneOptions,
         objects: Arc<dyn ObjectService>,
         routing: Arc<dyn RoutingService>,
@@ -653,9 +661,10 @@ impl Jobs {
             return Ok(SubmitAnswer::new(row.run.job_id));
         }
         let engines = self.0.engines.read().map_err(|_| storage())?.clone();
-        let engine = validate::matching(&request, &engines)?;
+        let binding = validate::matching(&request, &engines)?;
+        let engine = binding.engine;
         if pinned.is_some_and(|pin| {
-            pin.provider != engine.provider || pin.model != engine.model || engine.local
+            pin.provider != binding.account_provider || pin.model != engine.model || engine.local
         }) {
             return Err(field_error("invalid_params", "model"));
         }
@@ -707,8 +716,12 @@ impl Jobs {
         let admission = if engine.local {
             None
         } else {
-            let mut admission =
-                AccountForRequest::new(&engine.provider, &engine.model, &id, format!("{id}/1"));
+            let mut admission = AccountForRequest::new(
+                &binding.account_provider,
+                &engine.model,
+                &id,
+                format!("{id}/1"),
+            );
             admission.decision_id = request.decision_id.clone();
             admission.hold_wait_max_s = Some(0);
             Some(self.0.routing.account_for(admission).await?)

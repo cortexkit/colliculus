@@ -7,6 +7,7 @@ use crate::{
     vault::{InventorySnapshot, VaultInventory, VaultService},
 };
 use async_trait::async_trait;
+use colliculus_core::jobs::EngineBinding;
 use colliculus_engines::rows::{request_url, EngineRow};
 use cortexkit_role_media::{
     describe::{Engine, Kind},
@@ -77,7 +78,7 @@ pub struct UnpricedEngine {
 }
 
 pub struct EngineSetSnapshot {
-    pub runnable: Vec<Engine>,
+    pub runnable: Vec<EngineBinding>,
     pub unpriced: Vec<UnpricedEngine>,
     /// Each compiled engine that is not runnable now, as `provider/model` with
     /// the first reason found, so an operator can tell from health alone why an
@@ -92,7 +93,7 @@ pub struct EngineSets {
     rows: Vec<EngineRow>,
     vault: Arc<dyn VaultService>,
     publisher: Arc<dyn EngineSetPublisher>,
-    declared: Arc<RwLock<Vec<Engine>>>,
+    declared: Arc<RwLock<Vec<EngineBinding>>>,
     unsupported: tokio::sync::Mutex<bool>,
 }
 
@@ -125,14 +126,15 @@ impl EngineSets {
             .map(|row| self.catalog.trigger(row).wait());
         futures_util::future::join_all(reads).await;
         let engines = self.snapshot()?.runnable;
+        let facts = engines.iter().map(EngineBinding::declaration).collect();
         *self
             .declared
             .write()
-            .map_err(|_| internal_error("declared facts unavailable"))? = engines.clone();
-        Ok(EngineCatalog::from_engines(engines))
+            .map_err(|_| internal_error("declared facts unavailable"))? = engines;
+        Ok(EngineCatalog::from_engines(facts))
     }
 
-    pub fn declared(&self) -> Arc<RwLock<Vec<Engine>>> {
+    pub fn declared(&self) -> Arc<RwLock<Vec<EngineBinding>>> {
         self.declared.clone()
     }
 
@@ -160,7 +162,7 @@ impl EngineSets {
                 continue;
             }
             if row.engine.local {
-                runnable.push(row.engine.clone());
+                runnable.push(row.engine.clone().into());
                 continue;
             }
             let id = format!("{}/{}", row.engine.provider, row.engine.model);
@@ -214,12 +216,28 @@ impl EngineSets {
                 skip("catalog wire.api is not a valid URL");
                 continue;
             };
-            if url.host_str().is_some_and(|host| {
+            let catalog_provider = row.engine.provider.as_str();
+            let account_provider = url.host_str().and_then(|host| {
                 inventory
-                    .usable_keys(&row.engine.provider)
-                    .any(|key| key.allows_host(host))
-            }) {
-                runnable.push(row.engine.clone());
+                    .usable_keys(catalog_provider)
+                    .filter(|key| key.allows_host(catalog_provider, host))
+                    .flat_map(|key| key.account_providers(catalog_provider))
+                    // Media requests carry a model and decision id, not a provider.
+                    // Prefer the new OpenAI account so the row has one routing identity
+                    // even while the vault contains both kinds of key.
+                    .min_by_key(|&id| {
+                        (
+                            !(catalog_provider == "openai" && id == "openai-platform"),
+                            id != catalog_provider,
+                            id,
+                        )
+                    })
+            });
+            if let Some(account_provider) = account_provider {
+                runnable.push(EngineBinding {
+                    engine: row.engine.clone(),
+                    account_provider: account_provider.into(),
+                });
             } else {
                 skip("no key allows the wire.api host");
             }
@@ -246,7 +264,12 @@ impl EngineSets {
                 .map_err(|_| internal_error("declared facts unavailable"))?
                 != snapshot.runnable
         {
-            match self.publisher.publish(snapshot.runnable.clone()).await {
+            let facts = snapshot
+                .runnable
+                .iter()
+                .map(EngineBinding::declaration)
+                .collect();
+            match self.publisher.publish(facts).await {
                 PublishResult::Accepted => {
                     *self
                         .declared

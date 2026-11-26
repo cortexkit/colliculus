@@ -57,7 +57,7 @@ impl RoutingService for Peers {
             .push(serde_json::to_value(&request).unwrap());
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
-            "account":{"provider":"openai","account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
+            "account":{"provider":request.provider,"account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
             "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":999999999_u64,"admission_valid_until_ms":self.valid.load(Ordering::SeqCst),"lease_valid_until_ms":self.lease.load(Ordering::SeqCst),"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
@@ -224,7 +224,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_base("http://127.0.0.1/v1")
+        Self::with_base("https://127.0.0.1/v1")
     }
     fn with_base(base: &str) -> Self {
         let mut store = Store::in_memory().unwrap();
@@ -290,7 +290,7 @@ impl Fixture {
                     store,
                     Arc::new(crate::catalog::fake::RecordingCatalog::default()),
                 )),
-                declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone()])),
+                declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone().into()])),
                 rows: vec![row],
                 config: Config {
                     vendor_timeout_s: 1,
@@ -381,7 +381,7 @@ async fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
-async fn dictation_token_connect_url_uses_mint_catalog_base_with_https_and_byte_bounds() {
+async fn dictation_token_connect_url_uses_mint_catalog_base() {
     let boundary_base = format!("https://127.0.0.1/{}", "a".repeat(2015));
     let boundary_url = format!("https://127.0.0.1/{}/realtime/calls", "a".repeat(2015));
     assert_eq!(boundary_url.len(), 2048);
@@ -394,10 +394,7 @@ async fn dictation_token_connect_url_uses_mint_catalog_base_with_https_and_byte_
             "https://127.0.0.1/catalog/v1/".to_owned(),
             Some("https://127.0.0.1/catalog/v1/realtime/calls".to_owned()),
         ),
-        (boundary_base.clone(), Some(boundary_url)),
-        (format!("{boundary_base}a"), None),
-        ("http://127.0.0.1/v1".to_owned(), None),
-        (format!("https://127.0.0.1/{}", "é".repeat(400)), None),
+        (boundary_base, Some(boundary_url)),
     ] {
         let f = Fixture::with_base(&base);
         let answer = f.mint().await;
@@ -412,6 +409,47 @@ async fn dictation_token_connect_url_uses_mint_catalog_base_with_https_and_byte_
         assert_eq!(decoded.connect_url, expected);
         f.calls.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn unusable_connect_url_refuses_before_admission_and_mint() {
+    for base in [
+        "http://127.0.0.1/v1".to_owned(),
+        "https://".to_owned(),
+        format!("https://127.0.0.1/{}", "a".repeat(2016)),
+        format!("https://127.0.0.1/{}", "é".repeat(400)),
+    ] {
+        let f = Fixture::with_base(&base);
+        let Err(error) = f.calls.token("reader", f.request(), &f.lane).await else {
+            panic!("unusable connect URL received a token answer");
+        };
+        assert_eq!(error.code, "engine_unavailable");
+        assert_eq!(error.detail.class, RefusalClass::Permanent);
+        assert_eq!(error.detail.members["reason"], "connect_url_unavailable");
+        assert!(f.peers.admissions.lock().unwrap().is_empty());
+        assert!(f.adapter.bases.lock().unwrap().is_empty());
+        assert_eq!(f.lane.in_use(), 0);
+    }
+}
+
+#[tokio::test]
+async fn openai_platform_token_and_admission_use_account_provider_but_usage_uses_catalog() {
+    let f = Fixture::new();
+    f.calls.inputs.declared.write().unwrap()[0].account_provider = "openai-platform".into();
+    let (answer, _) = f.attach().await;
+    assert_eq!(answer.provider, "openai-platform");
+    assert_eq!(
+        answer.connect_url.as_deref(),
+        Some("https://127.0.0.1/v1/realtime/calls")
+    );
+    let admissions = f.peers.admissions.lock().unwrap().clone();
+    assert_eq!(admissions[0]["provider"], "openai-platform");
+    assert_eq!(admissions[0]["model"], "gpt-live-transcribe");
+    assert_eq!(admissions[0]["decision_id"], "invented-decision");
+    let record = f.row();
+    assert_eq!(record.usage.provider, "openai");
+    assert_eq!(record.admission.account.provider, "openai-platform");
+    f.calls.shutdown().await;
 }
 
 #[tokio::test]
@@ -623,7 +661,6 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
     let f = Fixture::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    replace_catalog(&f, &base, true);
     *f.calls.adapter.lock().unwrap() = None;
     // The vendor secret has a ten-second floor; the clock then jumps
     // to leave 300 ms, which bounds the attach below.
@@ -683,7 +720,19 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
             "unconfirmed call must not receive a hangup"
         );
     });
-    let token = f.mint().await;
+    // Exercise the real mint and attach transport through a loopback HTTP fake.
+    // The separate token tests cover rejecting HTTP before this issuance step.
+    let target = super::tokens::MintTarget {
+        binding: f.calls.inputs.declared.read().unwrap()[0].clone(),
+        adapter: f.calls.adapter(&f.calls.inputs.rows[0]).unwrap(),
+        base,
+        connect_url: "https://127.0.0.1/v1/realtime/calls".into(),
+    };
+    let token = f
+        .calls
+        .issue("reader".into(), f.request(), target, f.lane.clone())
+        .await
+        .unwrap();
     f.set(11_000);
     let first = {
         let calls = f.calls.clone();
@@ -750,7 +799,7 @@ fn replace_catalog(f: &Fixture, base: &str, priced: bool) {
 async fn catalog_refresh_changes_new_work_not_minted_attach_or_recovery_hangup() {
     let f = Fixture::new();
     let token = f.mint().await;
-    replace_catalog(&f, "http://127.0.0.1/new", false);
+    replace_catalog(&f, "https://127.0.0.1/new", false);
     assert_eq!(
         f.calls
             .token("reader", f.request(), &f.lane)
@@ -766,15 +815,15 @@ async fn catalog_refresh_changes_new_work_not_minted_attach_or_recovery_hangup()
         .unwrap();
     assert_eq!(
         &*f.adapter.bases.lock().unwrap(),
-        &["http://127.0.0.1/v1", "http://127.0.0.1/v1"]
+        &["https://127.0.0.1/v1", "https://127.0.0.1/v1"]
     );
-    replace_catalog(&f, "http://127.0.0.1/new", true);
+    replace_catalog(&f, "https://127.0.0.1/new", true);
     let mut next = f.request();
     next.call_id = "invented-new-call".into();
     f.calls.token("reader", next, &f.lane).await.unwrap();
     assert_eq!(
         f.adapter.bases.lock().unwrap().last().unwrap(),
-        "http://127.0.0.1/new"
+        "https://127.0.0.1/new"
     );
     f.calls.shutdown().await;
     f.calls.recover().await.unwrap();
@@ -788,7 +837,7 @@ async fn catalog_refresh_changes_new_work_not_minted_attach_or_recovery_hangup()
     until(|| f.adapter.hangups.load(Ordering::SeqCst) == 1).await;
     assert_eq!(
         f.adapter.bases.lock().unwrap().last().unwrap(),
-        "http://127.0.0.1/v1"
+        "https://127.0.0.1/v1"
     );
     assert!(f.row().terminal);
     f.calls.shutdown().await;

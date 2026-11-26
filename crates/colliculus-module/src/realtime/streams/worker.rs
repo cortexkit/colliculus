@@ -9,7 +9,7 @@ pub(super) struct Run {
     pub next_segment: u64,
     pub key: (String, String),
     pub request: StreamRequest,
-    pub engine: Engine,
+    pub binding: EngineBinding,
     pub base: String,
     pub adapter: Arc<dyn StreamEngine>,
     pub live: Arc<Live>,
@@ -58,8 +58,8 @@ impl Streams {
         );
         let admission_id = format!("{conversation}/s/{}", uuid::Uuid::new_v4().simple());
         let request = AccountForRequest::new(
-            &run.engine.provider,
-            &run.engine.model,
+            &run.binding.account_provider,
+            &run.binding.engine.model,
             conversation,
             &admission_id,
         )
@@ -98,8 +98,8 @@ impl Streams {
                 .vault
                 .get_scoped(&admission.account.credential_id)
                 .await?;
-            let policy =
-                effective_key(&run.engine.provider, &credential.descriptor).map_err(|reason| {
+            let policy = effective_key(&run.binding.engine.provider, &credential.descriptor)
+                .map_err(|reason| {
                     scope_mismatch(match reason {
                         crate::vault::ScopeMismatch::NoHosts => "no_hosts",
                         crate::vault::ScopeMismatch::NoAuth => "no_auth",
@@ -120,8 +120,8 @@ impl Streams {
             let usage = UsageRecord::new(
                 uuid::Uuid::new_v4().to_string(),
                 run.key.0.clone(),
-                run.engine.provider.clone(),
-                run.engine.model.clone(),
+                run.binding.engine.provider.clone(),
+                run.binding.engine.model.clone(),
                 ChargeBasis::Vendor,
                 UsageStatus::Cancelled,
             )
@@ -422,9 +422,14 @@ impl Streams {
                         .split(';')
                         .find_map(|member| member.strip_prefix("channels=")?.parse::<u64>().ok())
                         .unwrap_or(1);
-                    let limit = if run.engine.max_input_bytes.is_some_and(|max| next > max) {
+                    let limit = if run
+                        .binding
+                        .engine
+                        .max_input_bytes
+                        .is_some_and(|max| next > max)
+                    {
                         Some("max_input_bytes")
-                    } else if run.engine.max_duration_ms.is_some_and(|max| {
+                    } else if run.binding.engine.max_duration_ms.is_some_and(|max| {
                         u128::from(next) * 1000
                             > u128::from(max) * u128::from(rate) * u128::from(channels) * 2
                     }) {

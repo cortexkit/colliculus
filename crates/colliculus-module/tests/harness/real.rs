@@ -47,7 +47,7 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
             (
                 row.key(),
                 colliculus_engines::rows::seed_wire_api(&row.engine.provider)
-                    .unwrap_or("http://127.0.0.1")
+                    .unwrap_or("https://127.0.0.1")
                     .to_owned(),
             )
         })

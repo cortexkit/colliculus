@@ -1,4 +1,7 @@
-use super::sqlite::{field_error, member};
+use super::{
+    sqlite::{field_error, member},
+    EngineBinding,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     bias::check_bias,
@@ -66,17 +69,23 @@ pub(super) fn shape(request: &SubmitRequest) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub(super) fn matching(request: &SubmitRequest, engines: &[Engine]) -> Result<Engine, Refusal> {
+pub(super) fn matching(
+    request: &SubmitRequest,
+    engines: &[EngineBinding],
+) -> Result<EngineBinding, Refusal> {
     if !matches!(
         request.kind,
         Kind::Transcribe | Kind::Synthesize | Kind::Image | Kind::Video
     ) {
         return Err(field_error("unsupported", "kind"));
     }
-    let engine = engines
+    let binding = engines
         .iter()
-        .find(|engine| engine.kind == request.kind && engine.model == request.model)
+        .find(|binding| {
+            binding.engine.kind == request.kind && binding.engine.model == request.model
+        })
         .ok_or_else(|| field_error("unsupported", "model"))?;
+    let engine = &binding.engine;
     let unsupported = |field| field_error("unsupported", field);
     match (&request.kind, &request.input) {
         (Kind::Transcribe, JobInput::Transcribe(input)) => {
@@ -129,7 +138,7 @@ pub(super) fn matching(request: &SubmitRequest, engines: &[Engine]) -> Result<En
             }
         }
     }
-    Ok(engine.clone())
+    Ok(binding.clone())
 }
 
 fn output_format(formats: &[String], value: Option<&str>) -> Result<(), Refusal> {

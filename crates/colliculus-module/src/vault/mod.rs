@@ -113,10 +113,10 @@ pub async fn report_provider_auth_failure(
     vault: &dyn VaultService,
     credential_id: &str,
     record_version: &str,
-    provider: &str,
+    catalog_provider: &str,
     status: u16,
 ) -> Result<Option<bool>, Refusal> {
-    if provider != "openai" || status != 401 {
+    if catalog_provider != "openai" || status != 401 {
         return Ok(None);
     }
     let Ok(record_version) = record_version.parse::<u64>() else {
