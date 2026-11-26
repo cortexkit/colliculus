@@ -178,6 +178,7 @@ async fn front_failure_outcomes_leave_no_admission_or_slot_and_end_prepared_fork
         "describe_transport",
         "describe_timeout",
         "fork_refused",
+        "prepare_unsupported",
         "prepare_transport",
         "prepare_timeout",
         "pack",
@@ -205,6 +206,10 @@ async fn front_failure_outcomes_leave_no_admission_or_slot_and_end_prepared_fork
                 "session.fork_prepare",
                 vec![RunnerReply::Refused(json!({"code":"scope_owner_mismatch"}))],
             ),
+            "prepare_unsupported" => fixture.runner.script(
+                "session.fork_prepare",
+                vec![RunnerReply::Refused(json!({"code":"fork_unsupported"}))],
+            ),
             "prepare_transport" => fixture
                 .runner
                 .script("session.fork_prepare", vec![RunnerReply::Unavailable]),
@@ -231,6 +236,11 @@ async fn front_failure_outcomes_leave_no_admission_or_slot_and_end_prepared_fork
         if ["no_head", "fork_unsupported", "fork_refused"].contains(&failure) {
             assert_eq!(error.code, "front_unavailable", "{failure}");
             assert_eq!(error.detail.members["reason"], failure);
+            assert_eq!(error.detail.class, RefusalClass::Permanent);
+        } else if failure == "prepare_unsupported" {
+            // A head that declares forks but can't fork now reads as unsupported.
+            assert_eq!(error.code, "front_unavailable");
+            assert_eq!(error.detail.members["reason"], "fork_unsupported");
             assert_eq!(error.detail.class, RefusalClass::Permanent);
         } else if !["lane", "mint"].contains(&failure) {
             assert_eq!(error.code, "vendor_unavailable", "{failure}");
