@@ -7,6 +7,9 @@ async fn main() -> std::process::ExitCode {
     let crates = cortexkit_log::Crates::new()
         .own(["colliculus_module", "colliculus_core", "colliculus_engines"])
         .ceiling("async_nats", cortexkit_log::LevelFilter::WARN)
+        // The bus client reports a dropped and restored link itself, once
+        // each; the connector's per-retry lines would only repeat that.
+        .ceiling("async_nats::connector", cortexkit_log::LevelFilter::OFF)
         .ceiling("hyper", cortexkit_log::LevelFilter::WARN)
         .ceiling("hyper_util", cortexkit_log::LevelFilter::WARN)
         .ceiling("reqwest", cortexkit_log::LevelFilter::WARN)
