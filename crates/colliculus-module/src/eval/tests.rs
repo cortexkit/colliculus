@@ -376,6 +376,7 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
     for entry in usage["entries"].as_array().unwrap() {
         assert_eq!(entry["record"]["principal"], "direct");
         assert_eq!(entry["record"]["status"], "done");
+        assert!(entry["record"].get("caller").is_none());
         // Evaluation spend prices at the engine's ordinary rates.
         assert!(entry["record"]["selectors"]
             .as_object()

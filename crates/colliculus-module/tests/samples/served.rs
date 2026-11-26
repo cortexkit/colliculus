@@ -12,10 +12,18 @@ use cortexkit_role_media_conformance::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
+use subc_protocol::{
+    scope::{
+        FederatedAttributes, FederatedPeerClass, RemoteClaim, ScopeAttributes, ScopeKind,
+        ScopeStamp,
+    },
+    Principal,
+};
 
-const PRINCIPAL: &str = "example-phone";
+const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 const MODEL: &str = "gpt-live-transcribe";
+const JOB_MODEL: &str = "example-synthesize";
 const TOKEN_REF: &str = "example-token-reference";
 const SECRET: &str = "invented-not-a-valid-secret";
 const EPOCH_MS: u64 = 1_800_000_000_000;
@@ -48,14 +56,21 @@ fn samples() -> Vec<(PathBuf, Exchange)> {
 /// epoch. Relative times, envelopes, codes, messages and all other fields survive.
 #[derive(Default)]
 struct Normalization {
-    tokens: Vec<(String, String)>,
+    replacements: Vec<(String, String)>,
 }
 
 impl Normalization {
     fn bind(&mut self, token: &TokenAnswer) {
-        self.tokens.push((token.token.clone(), SECRET.into()));
-        self.tokens
+        self.replacements.push((token.token.clone(), SECRET.into()));
+        self.replacements
             .push((token.token_ref.clone(), TOKEN_REF.into()));
+    }
+
+    fn bind_job(&mut self, job_id: &str) {
+        self.replacements
+            .push((job_id.into(), "example-job-id".into()));
+        self.replacements
+            .push((format!("{job_id}/1"), "example-job-id/1".into()));
     }
 
     fn apply(&self, mut body: Value) -> Value {
@@ -75,7 +90,10 @@ impl Normalization {
                 }
                 Value::Object(members) => {
                     for (key, value) in members {
-                        if matches!(key.as_str(), "at_ms" | "expires_at_ms") {
+                        if matches!(
+                            key.as_str(),
+                            "at_ms" | "expires_at_ms" | "started_at_ms" | "finished_at_ms"
+                        ) {
                             let at = value.as_u64().expect("served timestamp");
                             *value = json!(EPOCH_MS.checked_add(at).expect("example timestamp"));
                         } else {
@@ -86,12 +104,12 @@ impl Normalization {
                 _ => {}
             }
         }
-        visit(&mut body, &self.tokens);
+        visit(&mut body, &self.replacements);
         let bytes = serde_json::to_string(&body).unwrap();
-        for (actual, placeholder) in &self.tokens {
+        for (actual, placeholder) in &self.replacements {
             assert!(
                 actual == placeholder || !bytes.contains(actual),
-                "volatile token bytes must not enter a sample"
+                "volatile identifiers must not enter a sample"
             );
         }
         body
@@ -102,14 +120,25 @@ async fn subject() -> Harness {
     let subject = Harness::new().await.unwrap();
     subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
     subject
-        .configure_engines(vec![Engine::new(
-            Kind::Realtime,
-            "openai".into(),
-            MODEL.into(),
-            false,
-            vec!["audio/wav".into()],
-            LatencyClass::Realtime,
-        )])
+        .configure_engines(vec![
+            Engine::new(
+                Kind::Realtime,
+                "openai".into(),
+                MODEL.into(),
+                false,
+                vec!["audio/wav".into()],
+                LatencyClass::Realtime,
+            ),
+            Engine::new(
+                Kind::Synthesize,
+                "openai".into(),
+                JOB_MODEL.into(),
+                false,
+                vec!["audio/wav".into()],
+                LatencyClass::Batch,
+            )
+            .with_voices(vec!["example-voice".into()]),
+        ])
         .await
         .unwrap();
     subject
@@ -176,6 +205,142 @@ async fn end(subject: &Harness, call_id: &str) {
         )
         .await
         .unwrap();
+}
+
+fn phone_scope(pairing_id: &str) -> ScopeStamp {
+    let facts = FederatedAttributes::new(
+        FederatedPeerClass::Phone,
+        "a".repeat(32),
+        pairing_id.into(),
+        "Example Phone".into(),
+    )
+    .with_remote_claim(Some(RemoteClaim::agent("not-the-stated-agent")));
+    ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "callosum".into(),
+        },
+        "example-relay",
+        1,
+        ScopeKind::Federated,
+    )
+    .with_attributes(ScopeAttributes::new().with_federated(Some(facts)))
+}
+
+async fn served_attributed() -> BTreeMap<String, Exchange> {
+    let subject = subject().await;
+    let scope = phone_scope("example-pairing");
+    let submit = json!({"client_job_id":"example-client-job", "model":JOB_MODEL,
+        "kind":"synthesize", "decision_id":"example-routing-decision", "agent_id":AGENT,
+        "input":{"text":"Example speech.", "voice":"example-voice", "format":"audio/wav"}});
+    let accepted = subject
+        .call_as_scoped(
+            PRINCIPAL,
+            Some(&scope),
+            Request::new("media.submit", submit.clone()),
+        )
+        .await
+        .unwrap();
+    let job_id = accepted["result"]["job_id"].as_str().unwrap();
+    let replayed = subject
+        .call_as_scoped(
+            PRINCIPAL,
+            Some(&phone_scope("other-pairing")),
+            Request::new("media.submit", submit.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed, accepted);
+    let mut omitted = submit.clone();
+    omitted.as_object_mut().unwrap().remove("agent_id");
+    let refusal = subject
+        .call_as_scoped(
+            PRINCIPAL,
+            Some(&scope),
+            Request::new("media.submit", omitted),
+        )
+        .await
+        .unwrap_err()
+        .refusal
+        .unwrap();
+    assert_eq!(refusal["code"], "client_job_id_reuse");
+    assert_eq!(refusal["detail"]["field"], "agent_id");
+    let mut forged = submit.clone();
+    forged["device"] = json!({"class":"phone"});
+    let refusal = subject
+        .call_as_scoped(
+            PRINCIPAL,
+            Some(&scope),
+            Request::new("media.submit", forged),
+        )
+        .await
+        .unwrap_err()
+        .refusal
+        .unwrap();
+    assert_eq!(refusal["code"], "invalid_params");
+    subject.handler().await.settle().await.unwrap();
+
+    let call_id = "example-phone-call";
+    let mint = TokenRequest::new(
+        call_id.into(),
+        AGENT.into(),
+        RealtimePurpose::Dictation,
+        MODEL.into(),
+        "example-routing-decision".into(),
+    );
+    let minted = subject
+        .call_as_scoped(
+            PRINCIPAL,
+            Some(&scope),
+            Request::new("realtime.token", json!(mint)),
+        )
+        .await
+        .unwrap();
+    let token = serde_json::from_value(minted["result"].clone()).unwrap();
+    // Attach and end do not carry the mint's stamp, so they cannot replace attribution.
+    attach(&subject, call_id, &token, "example-vendor-call").await;
+    end(&subject, call_id).await;
+
+    let read = json!({"limit": 10});
+    let page = subject
+        .call_as(
+            "example-usage-reader",
+            Request::new("usage.read", read.clone()),
+        )
+        .await
+        .unwrap();
+    let entries = page["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["record"]["job_id"], job_id);
+    assert_eq!(entries[1]["record"]["call_id"], call_id);
+    for entry in entries {
+        assert_eq!(entry["record"]["principal"], PRINCIPAL);
+        assert_eq!(
+            entry["record"]["caller"],
+            json!({"agent_id":AGENT, "device": {
+                "class":"phone", "fingerprint":"a".repeat(32), "pairing_id":"example-pairing", "name":"Example Phone"
+            }})
+        );
+    }
+    let mut normalization = Normalization::default();
+    normalization.bind_job(job_id);
+    subject.shutdown().await.unwrap();
+    [
+        ("submit_ok", "media.submit", submit, accepted),
+        ("usage_read_with_caller", "usage.read", read, page),
+    ]
+    .into_iter()
+    .map(|(tag, method, params, answer)| {
+        (
+            tag.into(),
+            Exchange {
+                tag: tag.into(),
+                request: json!({"method":method, "params":params}),
+                frame: "response".into(),
+                answer: normalization.apply(answer),
+            },
+        )
+    })
+    .collect()
 }
 
 async fn replay(sample: &Exchange) -> Exchange {
@@ -294,8 +459,12 @@ fn bytes(exchange: &Exchange) -> Vec<u8> {
 
 #[tokio::test]
 async fn phone_dictation_samples_replay_served_handler_bytes() {
+    let mut attributed = served_attributed().await;
     for (path, sample) in samples() {
-        let served = replay(&sample).await;
+        let served = match attributed.remove(&sample.tag) {
+            Some(served) => served,
+            None => replay(&sample).await,
+        };
         assert_eq!(served.frame, sample.frame, "{}: served frame", sample.tag);
         assert_eq!(
             serde_json::to_vec_pretty(&served.answer).unwrap(),
@@ -310,13 +479,20 @@ async fn phone_dictation_samples_replay_served_handler_bytes() {
             sample.tag
         );
     }
+    assert!(attributed.is_empty(), "every served exchange is pinned");
 }
 
 #[tokio::test]
 #[ignore = "maintainer generator: rewrites the committed phone-dictation JSON and SHA256SUMS"]
 async fn regenerate_phone_dictation_samples() {
+    let attributed = served_attributed().await;
     for (path, sample) in samples() {
-        std::fs::write(path, bytes(&replay(&sample).await)).unwrap();
+        if !attributed.contains_key(&sample.tag) {
+            std::fs::write(path, bytes(&replay(&sample).await)).unwrap();
+        }
+    }
+    for (tag, sample) in attributed {
+        std::fs::write(directory().join(format!("{tag}.json")), bytes(&sample)).unwrap();
     }
     let mut hashes = BTreeMap::new();
     for entry in std::fs::read_dir(directory()).unwrap() {

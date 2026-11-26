@@ -2,7 +2,7 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::{describe::Engine, errors::Refusal, jobs::*};
+use cortexkit_role_media::{describe::Engine, errors::Refusal, jobs::*, usage::UsageDevice};
 
 /// An eligible compiled engine and the provider identity routing admits it under.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +103,14 @@ pub trait JobService: Send + Sync {
         &self,
         _principal: &str,
         _request: SubmitRequest,
+    ) -> Result<SubmitAnswer, Refusal> {
+        Err(not_implemented("media.submit"))
+    }
+    async fn submit_from_device(
+        &self,
+        _principal: &str,
+        _request: SubmitRequest,
+        _device: UsageDevice,
     ) -> Result<SubmitAnswer, Refusal> {
         Err(not_implemented("media.submit"))
     }

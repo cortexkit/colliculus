@@ -1,5 +1,6 @@
 use super::*;
 use colliculus_core::jobs::EngineBinding;
+use cortexkit_role_media::usage::{UsageCaller, UsageDevice};
 
 pub(super) struct MintTarget {
     pub(super) binding: EngineBinding,
@@ -14,6 +15,16 @@ impl Calls {
         principal: &str,
         request: TokenRequest,
         lane: &Lane,
+    ) -> Result<TokenAnswer, Refusal> {
+        self.token_from_route(principal, request, lane, None).await
+    }
+
+    pub(crate) async fn token_from_route(
+        self: &Arc<Self>,
+        principal: &str,
+        request: TokenRequest,
+        lane: &Lane,
+        device: Option<UsageDevice>,
     ) -> Result<TokenAnswer, Refusal> {
         id(&request.call_id, "call_id")?;
         id(&request.agent_id, "agent_id")?;
@@ -89,7 +100,9 @@ impl Calls {
         let principal = principal.to_owned();
         let lane = lane.clone();
         self.spawn(async move {
-            let result = service.issue(principal, request, target, lane).await;
+            let result = service
+                .issue(principal, request, target, lane, device)
+                .await;
             let _ = send.send(result);
         });
         receive.await.map_err(|_| unavailable())?
@@ -101,6 +114,7 @@ impl Calls {
         request: TokenRequest,
         target: MintTarget,
         lane: Lane,
+        device: Option<UsageDevice>,
     ) -> Result<TokenAnswer, Refusal> {
         let (fork, session) = if request.purpose == RealtimePurpose::VoiceFront {
             let (fork, session) = self
@@ -112,8 +126,16 @@ impl Calls {
         };
         let result = async {
             let permit = lane.acquire()?;
-            self.mint(principal, request, target, permit, session, fork.clone())
-                .await
+            self.mint(
+                principal,
+                request,
+                target,
+                permit,
+                session,
+                fork.clone(),
+                device,
+            )
+            .await
         }
         .await;
         if result.is_err() {
@@ -131,6 +153,7 @@ impl Calls {
         permit: Permit,
         session: SessionConfig,
         fork: Option<front::Fork>,
+        device: Option<UsageDevice>,
     ) -> Result<TokenAnswer, Refusal> {
         let MintTarget {
             binding,
@@ -264,6 +287,7 @@ impl Calls {
         )
         .with_connect_url(connect_url);
         let token = Arc::new(Token {
+            caller: UsageCaller::new(Some(reference.request.agent_id.clone()), device),
             reference,
             session: minted.session_id,
             base,
@@ -457,6 +481,7 @@ impl Calls {
         )
         .with_call_id(request.call_id.clone())
         .with_decision_id(token.reference.request.decision_id.clone())
+        .with_caller(token.caller.clone())
         .with_credential_ref(token.admission.account.credential_id.clone())
         .with_times(now, now);
         let forks = token

@@ -27,6 +27,8 @@ The fixed generated tags are:
 - `call_ended_ok`
 - `watch_started`
 - `watch_ended`
+- `submit_ok` with the app's stated `agent_id`
+- `usage_read_with_caller` for the submitted job and a completed dictation
 
 These are independent snapshots, not a sequence to replay. Every id and secret
 is invented. The successful token is for dictation. Voice-front token success,
@@ -41,12 +43,15 @@ Refusal scenarios use actual ended-call state, another call's
 token or vendor binding, a full lane, or a vendor mint that never replies.
 Watch samples capture the real handler's initial pushed event for an attached
 or ended call. No answer or reply envelope is constructed by the generator.
+The submit and usage samples keep `reserved:callosum` as principal and show the
+stated agent plus the paired phone from the daemon's federated route scope.
 
 All replies pass through one documented normalization step,
 `Normalization::apply`: minted secrets and authenticated token references
-become `invented-not-a-valid-secret` and `example-token-reference`; timestamps
-are shifted from the fixture's zero epoch to `1800000000000`, preserving their
-relative values. Caller-supplied call, agent and vendor ids are already fixed
+become `invented-not-a-valid-secret` and `example-token-reference`. The job UUID
+and its usage record id become `example-job-id` and `example-job-id/1`.
+Timestamps shift from the fixture's zero epoch to `1800000000000`, preserving
+their relative values. Caller-supplied call, agent and vendor ids are already fixed
 by the requests. To replay an attach, fixture setup expands only the documented
 `example-token-reference` placeholder into its freshly minted authenticated
 reference. No envelope, refusal code, message, class or other answer field is

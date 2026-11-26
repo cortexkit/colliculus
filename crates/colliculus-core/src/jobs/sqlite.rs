@@ -10,6 +10,7 @@ use cortexkit_role_media::{
     describe::{Engine, Kind},
     errors::{truncate_failure_message, Failure, Refusal, RefusalClass, RefusalDetail},
     jobs::*,
+    usage::UsageDevice,
 };
 use cortexkit_role_routing::account::AccountForRequest;
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
@@ -40,6 +41,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     sql: "CREATE INDEX jobs_live ON jobs(status) WHERE status IN ('queued','running');
           CREATE INDEX jobs_pending_objects ON jobs(objects_linked)
               WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0);",
+}, Migration {
+    module: "jobs",
+    version: 4,
+    sql: "ALTER TABLE jobs ADD COLUMN caller_device TEXT;",
 }];
 
 const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider')";
@@ -639,6 +644,7 @@ impl Jobs {
         principal: &str,
         request: SubmitRequest,
         pinned: Option<&EvaluationSubmission>,
+        caller_device: Option<UsageDevice>,
     ) -> Result<SubmitAnswer, Refusal> {
         let gate = self.0.gate.lock().await;
         validate::shape(&request)?;
@@ -649,13 +655,19 @@ impl Jobs {
             if pinned.is_none() && row.run.origin.is_some() {
                 return Err(field_error("invalid_params", "decision_id"));
             }
-            if let Some(field) = ["kind", "input", "model", "decision_id", "deadline_ms"]
-                .into_iter()
-                .find(|field| {
-                    serde_json::to_value(&row.run.request).unwrap()[field]
-                        != serde_json::to_value(&request).unwrap()[field]
-                })
-            {
+            if let Some(field) = [
+                "kind",
+                "input",
+                "model",
+                "decision_id",
+                "deadline_ms",
+                "agent_id",
+            ]
+            .into_iter()
+            .find(|field| {
+                serde_json::to_value(&row.run.request).unwrap()[field]
+                    != serde_json::to_value(&request).unwrap()[field]
+            }) {
                 return Err(field_error("client_job_id_reuse", field));
             }
             return Ok(SubmitAnswer::new(row.run.job_id));
@@ -742,7 +754,7 @@ impl Jobs {
                         .reference_for_job_in_transaction(&tx, principal, value, &field, &id)?;
                 }
             }
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval")]).map_err(db)?;
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(())
         })();
@@ -778,7 +790,17 @@ impl JobService for Jobs {
         principal: &str,
         request: SubmitRequest,
     ) -> Result<SubmitAnswer, Refusal> {
-        self.submit_request(principal, request, None).await
+        self.submit_request(principal, request, None, None).await
+    }
+
+    async fn submit_from_device(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+        device: UsageDevice,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.submit_request(principal, request, None, Some(device))
+            .await
     }
 
     async fn submit_evaluation(
@@ -797,7 +819,7 @@ impl JobService for Jobs {
             JobInput::Transcribe(submission.input.clone()),
             submission.model.clone(),
         );
-        self.submit_request(principal, request, Some(&submission))
+        self.submit_request(principal, request, Some(&submission), None)
             .await
     }
 

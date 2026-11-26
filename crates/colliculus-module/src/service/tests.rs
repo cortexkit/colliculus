@@ -413,6 +413,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
         manifest.capabilities.as_ref().unwrap().provides,
         [
             "media-provider/v1",
+            "scope-federated/v1",
             "head-session-voice-front/v1",
             "notice-record-writer/v1",
             "tool-provider/v1",
@@ -484,7 +485,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},
                 {"role":"tool_provider", "tools":[], "identity_scope":[], "concurrency":"module_managed",
                     "emits_push":false, "sub_supervises":false}],
-            "capabilities":{"provides":["media-provider/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(),

@@ -3,6 +3,7 @@ use subc_protocol::manifest::{
     ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
     OperationPayload, ProviderRole,
 };
+use subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY;
 
 use super::internal_error;
 use cortexkit_role_media::errors::Refusal;
@@ -87,6 +88,7 @@ pub(super) fn manifest_for(
                 // such calls on every operation except `colliculus.unpriced_engines`.
                 provides: vec![
                     "media-provider/v1".into(),
+                    SCOPE_FEDERATED_CAPABILITY.into(),
                     "head-session-voice-front/v1".into(),
                     NOTICE_RECORD_WRITER_CAPABILITY.into(),
                     TOOL_PROVIDER_CAPABILITY.into(),

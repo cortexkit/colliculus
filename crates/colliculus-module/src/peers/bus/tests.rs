@@ -38,7 +38,11 @@ async fn usage_cursor_orders_retries_acknowledgements_and_restart_independently_
     let bus = Arc::new(RecordingBus::default());
     let session = BusSession::default();
     session.install(bus.clone());
-    let records = [record("first"), record("second"), record("third")];
+    let records = [
+        record("first").with_caller(UsageCaller::new(Some("invented-agent".into()), None)),
+        record("second"),
+        record("third"),
+    ];
     for r in &records {
         feed.finalize(r.clone()).await.unwrap();
     }
@@ -93,6 +97,73 @@ async fn usage_cursor_orders_retries_acknowledgements_and_restart_independently_
             .acked_through_seq,
         2
     );
+}
+
+#[tokio::test]
+async fn typical_usage_with_attribution_near_bounds_still_publishes_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = usage(&dir.path().join("usage.sqlite"));
+    let bus = Arc::new(RecordingBus::default());
+    let session = BusSession::default();
+    session.install(bus.clone());
+
+    let record = UsageRecord::new(
+        colliculus_core::realtime::call_record_id(
+            "reserved:callosum",
+            "example-phone-call",
+            "openai",
+            "gpt-live-transcribe",
+        ),
+        "reserved:callosum".into(),
+        "openai".into(),
+        "gpt-live-transcribe".into(),
+        ChargeBasis::Vendor,
+        UsageStatus::Ended,
+    )
+    .with_call_id("example-phone-call".into())
+    .with_decision_id("example-routing-decision".into())
+    .with_credential_ref("invented-credential".into())
+    .with_auth_method(AuthMethod::ApiKey)
+    .with_times(1_800_000_000_000, 1_800_000_003_125)
+    .with_measurements(vec![Measurement::new(
+        MeasurementRole::InputAudio,
+        Unit::Second,
+        "3.125".into(),
+        Measure::Billed,
+        Source::VendorReply,
+    )]);
+    let before = serde_json::to_vec(&record).unwrap().len();
+    let typical = record.clone().with_caller(UsageCaller::new(
+        Some("example-agent".into()),
+        Some(UsageDevice::new(
+            "phone".into(),
+            "a".repeat(32),
+            "example-pairing".into(),
+            "Example Phone".into(),
+        )),
+    ));
+    let after = serde_json::to_vec(&typical).unwrap().len();
+    // Escaping expands a stated agent id and pairing id, and a roster name can be multibyte.
+    let bounded = record.with_caller(UsageCaller::new(
+        Some("\u{001f}".repeat(256)),
+        Some(UsageDevice::new(
+            "phone".into(),
+            "a".repeat(32),
+            "\\".repeat(256),
+            "🦀".repeat(80),
+        )),
+    ));
+    feed.finalize(bounded.clone()).await.unwrap();
+    assert_eq!(session.publish_usage_once(feed.as_ref()).await, Ok(true));
+    let attempts = bus.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let body = &attempts[0].body;
+    assert!(before < after && after < body.len() && body.len() <= 4096);
+    assert_eq!(
+        serde_json::from_slice::<UsageRecord>(body).unwrap(),
+        bounded
+    );
+    println!("Typical usage body: {before} bytes without caller, {after} with caller, {} at caller bounds", body.len());
 }
 
 #[tokio::test]

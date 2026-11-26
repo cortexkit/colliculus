@@ -416,10 +416,10 @@ impl Fixture {
         .with_decision_id("invented-decision".into())
     }
     async fn open(&self) -> StreamCall {
-        let call = self
-            .streams
-            .open("direct", self.request(), &self.lane)
-            .unwrap();
+        self.open_with(self.request()).await
+    }
+    async fn open_with(&self, request: StreamRequest) -> StreamCall {
+        let call = self.streams.open("direct", request, &self.lane).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if self
@@ -951,6 +951,43 @@ async fn openai_platform_stream_admits_account_provider_but_keeps_catalog_usage(
         .unwrap();
     assert_eq!(record.usage.provider, "openai");
     assert_eq!(record.admission.account.provider, "openai-platform");
+}
+
+#[tokio::test]
+async fn local_stream_persists_stated_agent_without_device() {
+    let fixture = Fixture::new();
+    let agent = "🦀".repeat(256);
+    let mut call = fixture
+        .open_with(fixture.request().with_agent_id(agent.clone()))
+        .await;
+    let read_record = || {
+        fixture
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .unwrap()
+    };
+    let accepted = read_record().usage;
+    let caller = serde_json::json!({"agent_id": agent, "device": null});
+    assert_eq!(serde_json::to_value(&accepted).unwrap()["caller"], caller);
+    assert_eq!(accepted.principal, "direct");
+    fixture.usage();
+    fixture.final_text();
+    fixture
+        .streams
+        .audio(
+            "direct",
+            json!({"stream_id":"invented-stream","seq":0,"end":true}),
+        )
+        .await
+        .unwrap();
+    fixture.finish();
+    (&mut call.answer).await.unwrap().unwrap();
+    let ended = read_record().usage;
+    assert_eq!(ended.status, UsageStatus::Done);
+    assert_eq!(ended.record_id, accepted.record_id);
+    assert_eq!(ended.caller, accepted.caller);
 }
 
 #[tokio::test]

@@ -174,6 +174,13 @@ impl Streams {
     ) -> Result<StreamCall, Refusal> {
         cortexkit_role_media::check_caller_id(&request.stream_id, "stream_id")
             .map_err(|_| invalid("stream_id"))?;
+        if request
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| id.chars().count() > 256)
+        {
+            return Err(invalid("agent_id"));
+        }
         let declared = self
             .inputs
             .declared

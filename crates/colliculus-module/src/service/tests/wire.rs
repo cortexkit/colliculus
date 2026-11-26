@@ -18,10 +18,29 @@ async fn live_publisher(
     TcpStream,
     tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
 ) {
-    use subc_client_rs::ServeOptions;
-    let daemon = Daemon::new().await;
     let recording = Arc::new(Recording::default());
     let handler = assembly(&recording);
+    let ops: &[_] = if advertised {
+        &["catalog.update_role_declarations"]
+    } else {
+        &[]
+    };
+    let (handle, stream, serving) = serve_handler(handler, ops).await;
+    let publisher = super::super::LivePublisher::default();
+    publisher.set_handle(handle);
+    (publisher, stream, serving)
+}
+
+async fn serve_handler(
+    handler: Handler,
+    ops: &[&str],
+) -> (
+    subc_client_rs::ModuleHandle,
+    TcpStream,
+    tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+) {
+    use subc_client_rs::ServeOptions;
+    let daemon = Daemon::new().await;
     let manifest = handler.manifest().unwrap();
     let connecting = tokio::spawn({
         let path = daemon.path.clone();
@@ -36,18 +55,59 @@ async fn live_publisher(
     let (mut stream, _) = daemon.accept().await;
     let hello = read_frame(&mut stream).await;
     assert_eq!(hello.header.ty, FrameType::Hello);
-    let ops = if advertised {
-        vec!["catalog.update_role_declarations"]
-    } else {
-        vec![]
-    };
     write_frame(&mut stream, FrameType::HelloAck, 0, hello.header.corr, json!({
         "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":ops, "subc_capabilities":[],
     })).await;
     let (handle, serving) = connecting.await.unwrap();
-    let publisher = super::super::LivePublisher::default();
-    publisher.set_handle(handle);
-    (publisher, stream, tokio::spawn(serving))
+    (handle, stream, tokio::spawn(serving))
+}
+
+#[tokio::test]
+async fn federated_route_bind_keeps_opener_principal_and_captures_device() {
+    const SUMS: &str = include_str!("../../../test-vectors/route-bind-federated-v1/SHA256SUMS");
+    let vectors: [(&str, &[u8]); 2] = [
+        (
+            "module_control_request_route_bind_with_federated_scope.json",
+            include_bytes!("../../../test-vectors/route-bind-federated-v1/module_control_request_route_bind_with_federated_scope.json"),
+        ),
+        (
+            "module_control_request_route_bind_with_federated_scope_agent_claim.json",
+            include_bytes!("../../../test-vectors/route-bind-federated-v1/module_control_request_route_bind_with_federated_scope_agent_claim.json"),
+        ),
+    ];
+    let mut sums = String::new();
+    for (name, bytes) in vectors {
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+        let handler = assembly(&Arc::new(Recording::default()));
+        handler.recover().await.unwrap();
+        let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+        write_bytes(
+            &mut stream,
+            FrameType::Request,
+            0,
+            10,
+            false,
+            bytes.to_vec(),
+        )
+        .await;
+        assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+        assert_eq!(
+            handler.bound_attribution(42, 7),
+            Some((
+                "reserved:callosum".into(),
+                Some(UsageDevice::new(
+                    "phone".into(),
+                    "0123456789abcdef0123456789abcdef".into(),
+                    "pairing:phone-7".into(),
+                    "Example Phone".into(),
+                )),
+            )),
+            "{name}",
+        );
+        drop(stream);
+        serving.await.unwrap().unwrap();
+    }
+    assert_eq!(SUMS, sums);
 }
 
 #[tokio::test]

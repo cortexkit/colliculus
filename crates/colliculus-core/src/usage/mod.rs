@@ -82,3 +82,9 @@ pub trait UsageService: Send + Sync {
 #[derive(Default)]
 pub struct StubUsage;
 impl UsageService for StubUsage {}
+pub fn caller_attribution(
+    agent_id: Option<String>,
+    device: Option<UsageDevice>,
+) -> Option<UsageCaller> {
+    (agent_id.is_some() || device.is_some()).then(|| UsageCaller::new(agent_id, device))
+}

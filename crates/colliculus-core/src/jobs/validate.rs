@@ -46,6 +46,13 @@ fn references(values: Option<&[MediaValue]>) -> Vec<(String, &MediaValue)> {
 
 pub(super) fn shape(request: &SubmitRequest) -> Result<(), Refusal> {
     check_caller_id(&request.client_job_id, "client_job_id").map_err(checked)?;
+    if request
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| id.chars().count() > 256)
+    {
+        return Err(field_error("invalid_params", "agent_id"));
+    }
     check_message_budget(
         &serde_json::to_value(request).map_err(|_| field_error("invalid_params", "params"))?,
     )

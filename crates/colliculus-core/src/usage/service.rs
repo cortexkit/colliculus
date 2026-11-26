@@ -261,6 +261,7 @@ impl UsageService for Usage {
         .with_job_id(job.to_owned())
         .with_times(started_at_ms, started_at_ms);
         record.decision_id = row.request.decision_id;
+        record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
         if !row.engine.local {
             let admission = row.admission.ok_or_else(|| refuse("admission_missing"))?;
             record.credential_ref = Some(admission.account.credential_id);

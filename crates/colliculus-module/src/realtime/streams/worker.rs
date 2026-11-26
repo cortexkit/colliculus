@@ -117,7 +117,7 @@ impl Streams {
                 return Err(lapsed(None));
             }
             let now = self.inputs.clock.now_ms();
-            let usage = UsageRecord::new(
+            let mut usage = UsageRecord::new(
                 uuid::Uuid::new_v4().to_string(),
                 run.key.0.clone(),
                 run.binding.engine.provider.clone(),
@@ -129,6 +129,8 @@ impl Streams {
             .with_decision_id(run.request.decision_id.clone().unwrap_or_default())
             .with_credential_ref(admission.account.credential_id.clone())
             .with_times(now, now);
+            usage.caller =
+                colliculus_core::usage::caller_attribution(run.request.agent_id.clone(), None);
             let record = self
                 .store
                 .begin_stream(usage, admission.clone(), run.base.clone())?;

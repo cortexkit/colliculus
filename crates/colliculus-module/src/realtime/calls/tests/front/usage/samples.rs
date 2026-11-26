@@ -1,16 +1,44 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use subc_protocol::{
+    scope::{
+        FederatedAttributes, FederatedPeerClass, RemoteClaim, ScopeAttributes, ScopeKind,
+        ScopeStamp,
+    },
+    Principal,
+};
 
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/astrocyte-voice-call-v1")
 }
 
 async fn served_page() -> (Vec<u8>, Vec<u8>) {
+    const CALLER: &str = "reserved:callosum";
     let f = FrontFixture::new();
-    let token = f.token("reader", f.request()).await.unwrap();
-    async fn call(f: &FrontFixture, principal: &str, request: &[u8]) -> Vec<u8> {
-        match f.handler.request_as(principal, request).await {
+    let facts = FederatedAttributes::new(
+        FederatedPeerClass::Computer,
+        "d".repeat(32),
+        "invented-pairing".into(),
+        "Example Desktop".into(),
+    )
+    .with_remote_claim(Some(RemoteClaim::agent("not-the-stated-agent")));
+    let scope = ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "callosum".into(),
+        },
+        "invented-relay",
+        1,
+        ScopeKind::Federated,
+    )
+    .with_attributes(ScopeAttributes::new().with_federated(Some(facts)));
+    async fn call(
+        f: &FrontFixture,
+        principal: &str,
+        scope: Option<&ScopeStamp>,
+        request: &[u8],
+    ) -> Vec<u8> {
+        match f.handler.request_as_scoped(principal, scope, request).await {
             subc_client_rs::HandlerOutcome::Response(bytes) => bytes,
             subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } => {
                 panic!("sample request refused: {code}, {detail:?}")
@@ -18,9 +46,21 @@ async fn served_page() -> (Vec<u8>, Vec<u8>) {
             _ => panic!("sample request must succeed"),
         }
     }
+    f.handler.recover().await.unwrap();
+    let token: TokenAnswer = cortexkit_role_media::wire::read_reply(
+        &call(
+            &f,
+            CALLER,
+            Some(&scope),
+            &serde_json::to_vec(&json!({"method":"realtime.token","params":f.request()})).unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
     call(
         &f,
-        "reader",
+        CALLER,
+        None,
         &serde_json::to_vec(&json!({"method":"realtime.call_started","params":{
             "call_id":f.request().call_id,"token_ref":token.token_ref,
             "vendor_session_id":"invented-vendor-call"
@@ -33,21 +73,40 @@ async fn served_page() -> (Vec<u8>, Vec<u8>) {
     updates
         .send(transcription("3.125", Unit::Second, Measure::Billed))
         .unwrap();
-    runtime::until(|| row(&f).transcription_usage.is_some()).await;
+    let persisted = || {
+        f.f.calls
+            .store
+            .call(CALLER, &f.request().call_id)
+            .unwrap()
+            .unwrap()
+    };
+    runtime::until(|| persisted().transcription_usage.is_some()).await;
+    let caller = json!({"agent_id": f.request().agent_id, "device": {
+        "class":"computer", "fingerprint":"d".repeat(32), "pairing_id":"invented-pairing", "name":"Example Desktop"
+    }});
+    assert_eq!(
+        serde_json::to_value(persisted().usage.caller).unwrap(),
+        caller
+    );
     call(
         &f,
-        "reader",
+        CALLER,
+        None,
         br#"{"method":"realtime.call_ended","params":{"call_id":"invented-call"}}"#,
     )
     .await;
     let request = br#"{"method":"usage.read","params":{"after_seq":0,"limit":10}}"#.to_vec();
-    let reply = call(&f, "reserved:astrocyte", &request).await;
+    let reply = call(&f, "reserved:astrocyte", None, &request).await;
     let value: Value = serde_json::from_slice(&reply).unwrap();
     let records = value["result"]["entries"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert!(records
         .iter()
         .all(|entry| entry["record"]["auth_method"] == "api_key"));
+    for entry in records {
+        assert_eq!(entry["record"]["principal"], CALLER);
+        assert_eq!(entry["record"]["caller"], caller);
+    }
     let records: Vec<UsageRecord> = records
         .iter()
         .map(|entry| serde_json::from_value(entry["record"].clone()).unwrap())

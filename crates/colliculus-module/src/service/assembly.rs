@@ -196,6 +196,16 @@ impl JobService for ManagedJobs {
     ) -> Result<SubmitAnswer, Refusal> {
         self.jobs.submit(principal, request).await
     }
+    async fn submit_from_device(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+        device: cortexkit_role_media::usage::UsageDevice,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.jobs
+            .submit_from_device(principal, request, device)
+            .await
+    }
     async fn status(
         &self,
         principal: &str,

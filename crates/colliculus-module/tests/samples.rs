@@ -82,12 +82,14 @@ fn phone_dictation_samples_match_the_contract() {
             "call_started_ok",
             "call_started_token_call_mismatch",
             "call_started_vendor_call_mismatch",
+            "submit_ok",
             "token_call_id_reuse",
             "token_ok",
             "token_realtime_lane_full",
             "token_unknown_agent",
             "token_unsupported",
             "token_vendor_unavailable",
+            "usage_read_with_caller",
             "watch_ended",
             "watch_started",
         ]
@@ -169,6 +171,30 @@ fn phone_dictation_samples_match_the_contract() {
                     event.tool.is_some(),
                     event.event_type == WatchType::ToolCall
                 );
+            }
+            "media.submit" => {
+                assert_eq!(exchange.frame, "response");
+                let request: SubmitRequest = decode(&call.params);
+                assert_eq!(request.agent_id.as_deref(), Some("example-agent"));
+                let accepted: SubmitAnswer = decode(answer);
+                assert_eq!(accepted.job_id, "example-job-id");
+            }
+            "usage.read" => {
+                use cortexkit_role_media::usage::{
+                    check_usage_record, UsageReadAnswer, UsageReadRequest,
+                };
+                assert_eq!(exchange.frame, "response");
+                let _: UsageReadRequest = decode(&call.params);
+                let page: UsageReadAnswer = decode(answer);
+                assert_eq!(page.entries.len(), 2);
+                for entry in page.entries {
+                    let record = entry.record.unwrap();
+                    check_usage_record(&record).unwrap();
+                    assert_eq!(record.principal, "reserved:callosum");
+                    let caller = record.caller.unwrap();
+                    assert_eq!(caller.agent_id.as_deref(), Some("example-agent"));
+                    assert_eq!(caller.device.unwrap().class, "phone");
+                }
             }
             other => panic!("unexpected method {other}"),
         }

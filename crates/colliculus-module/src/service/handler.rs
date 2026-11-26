@@ -14,7 +14,10 @@ use colliculus_core::{
     objects::{ObjectService, UploadAppendHead},
     usage::UsageService,
 };
-use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
+use cortexkit_role_media::{
+    errors::{Refusal, RefusalClass, RefusalDetail},
+    usage::UsageDevice,
+};
 use cortexkit_role_routing::describe::RoleDescribe;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +25,10 @@ use subc_client_rs::{
     BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler, RequestCtx,
     RouteBindRequest, RouteHandle,
 };
-use subc_protocol::{ErrorBody, Principal, RouteTarget};
+use subc_protocol::{
+    scope::{FederatedPeerClass, ScopeKind, ScopeStamp},
+    ErrorBody, Principal, RouteTarget,
+};
 
 use super::internal_error;
 use super::routing_transport::{CapabilityDirectory, HEAD_CAPABILITY, ROUTE_OPEN_BUDGET};
@@ -70,10 +76,57 @@ struct Caller {
     tool_route: bool,
 }
 
+fn usage_device(scope: Option<&ScopeStamp>) -> Option<UsageDevice> {
+    let scope = scope.filter(|scope| scope.kind == ScopeKind::Federated)?;
+    let facts = scope.attributes.federated.as_ref()?;
+    // Only the pairing-roster facts belong in usage, not the remote claim or
+    // origin principal. Neither can take the place of the opener's principal.
+    let class = match facts.peer_class {
+        FederatedPeerClass::Computer => "computer",
+        FederatedPeerClass::App => "app",
+        FederatedPeerClass::Phone => "phone",
+        FederatedPeerClass::Sim => "sim",
+        _ => "unknown",
+    };
+    if [&facts.peer_fingerprint, &facts.pairing_id, &facts.peer_name]
+        .into_iter()
+        .any(|value| value.chars().count() > 256)
+    {
+        return None;
+    }
+    Some(UsageDevice::new(
+        class.into(),
+        facts.peer_fingerprint.clone(),
+        facts.pairing_id.clone(),
+        facts.peer_name.clone(),
+    ))
+}
+
 #[derive(Clone)]
 pub struct Handler(Arc<State>);
 
 impl Handler {
+    #[cfg(test)]
+    pub(super) fn bound_attribution(
+        &self,
+        channel: u16,
+        epoch: u32,
+    ) -> Option<(String, Option<UsageDevice>)> {
+        self.0
+            .principals
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(handle, caller)| {
+                (handle.channel == channel && handle.epoch == epoch).then(|| {
+                    (
+                        caller.principal.clone(),
+                        usage_device(caller.scope.as_ref()),
+                    )
+                })
+            })
+    }
+
     pub fn with_bus(self, bus: Arc<crate::peers::bus::BusSession>) -> Self {
         let _ = self.0.bus.set(bus);
         self
@@ -215,6 +268,16 @@ impl Handler {
     /// Test principals enter the same request decoder and dispatcher as an SDK unary call.
     #[cfg(feature = "test-fakes")]
     pub async fn request_as(&self, principal: &str, body: &[u8]) -> HandlerOutcome {
+        self.request_as_scoped(principal, None, body).await
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub async fn request_as_scoped(
+        &self,
+        principal: &str,
+        scope: Option<&ScopeStamp>,
+        body: &[u8],
+    ) -> HandlerOutcome {
         let log = serde_json::from_slice::<Request>(body)
             .map(|request| self.request_log(principal, &request))
             .unwrap_or_else(|_| {
@@ -226,7 +289,7 @@ impl Handler {
                 Err(internal_error("startup recovery has not completed")),
             );
         }
-        outcome(&log, self.unary(principal, None, body).await)
+        outcome(&log, self.unary(principal, scope, body).await)
     }
 
     /// Test framed calls enter the same dispatch_scoped payload path as the SDK handler.
@@ -605,7 +668,12 @@ impl Handler {
                     calls.check_purpose_model(&request)?;
                     encode(
                         calls
-                            .token(principal, request, &self.0.realtime_lane)
+                            .token_from_route(
+                                principal,
+                                request,
+                                &self.0.realtime_lane,
+                                usage_device(scope),
+                            )
                             .await?,
                     )
                 } else {
@@ -686,7 +754,18 @@ impl Handler {
             "media.upload_commit" => call!(objects, upload_commit),
             "media.upload_status" => call!(objects, upload_status),
             "media.read" => call!(objects, read),
-            "media.submit" => call!(jobs, submit),
+            "media.submit" => {
+                if let Some(device) = usage_device(scope) {
+                    encode(
+                        services
+                            .jobs
+                            .submit_from_device(principal, decode(params)?, device)
+                            .await?,
+                    )
+                } else {
+                    call!(jobs, submit)
+                }
+            }
             "media.status" => call!(jobs, status),
             "media.result" => call!(jobs, result),
             "media.cancel" => call!(jobs, cancel),

@@ -518,11 +518,11 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
     let (version, indexes, rows): (u32, u32, u32) = store.connection().query_row(
         "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
                 (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects')),
-                (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done')",
+                (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done' AND caller_device IS NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (3, 2, 1));
+    assert_eq!((version, indexes, rows), (4, 2, 1));
 }
 
 #[tokio::test]

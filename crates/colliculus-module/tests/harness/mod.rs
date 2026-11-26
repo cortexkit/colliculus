@@ -207,6 +207,42 @@ impl Harness {
         self.instance.lock().await.clone()
     }
 
+    pub async fn call_as_scoped(
+        &self,
+        principal: &str,
+        scope: Option<&subc_protocol::scope::ScopeStamp>,
+        request: Request,
+    ) -> SubjectResult<Value> {
+        let body = serde_json::to_vec(&json!({"method":request.method, "params":request.params}))
+            .map_err(setup_error)?;
+        let handler = self.handler().await;
+        let outcome = handler.request_as_scoped(principal, scope, &body).await;
+        match outcome {
+            HandlerOutcome::Response(bytes) => {
+                let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
+                if request.method == "realtime.token" {
+                    self.fixtures.live.token(
+                        &serde_json::from_value(reply["result"].clone()).map_err(setup_error)?,
+                    );
+                }
+                Ok(reply)
+            }
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => Err(SubjectError::refused(
+                json!({"code":code, "message":message, "detail":detail}),
+            )),
+            HandlerOutcome::Error { code, message } => Err(SubjectError::refused(
+                json!({"code":code, "message":message}),
+            )),
+            HandlerOutcome::Streamed => {
+                Err(SubjectError::new("unary request unexpectedly streamed"))
+            }
+        }
+    }
+
     pub async fn shutdown(&self) -> SubjectResult<()> {
         self.instance
             .lock()
@@ -460,34 +496,7 @@ impl MediaSubject for Harness {
     }
 
     async fn call_as(&self, principal: &str, request: Request) -> SubjectResult<Value> {
-        let body = serde_json::to_vec(&json!({"method":request.method, "params":request.params}))
-            .map_err(setup_error)?;
-        let handler = self.handler().await;
-        let outcome = handler.request_as(principal, &body).await;
-        match outcome {
-            HandlerOutcome::Response(bytes) => {
-                let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
-                if request.method == "realtime.token" {
-                    self.fixtures.live.token(
-                        &serde_json::from_value(reply["result"].clone()).map_err(setup_error)?,
-                    );
-                }
-                Ok(reply)
-            }
-            HandlerOutcome::ErrorWithDetail {
-                code,
-                message,
-                detail,
-            } => Err(SubjectError::refused(
-                json!({"code":code, "message":message, "detail":detail}),
-            )),
-            HandlerOutcome::Error { code, message } => Err(SubjectError::refused(
-                json!({"code":code, "message":message}),
-            )),
-            HandlerOutcome::Streamed => {
-                Err(SubjectError::new("unary request unexpectedly streamed"))
-            }
-        }
+        self.call_as_scoped(principal, None, request).await
     }
 
     async fn configure_pack(

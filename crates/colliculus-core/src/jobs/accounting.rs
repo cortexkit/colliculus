@@ -4,6 +4,7 @@ use cortexkit_role_media::{
     describe::Engine,
     errors::{truncate_failure_message, Failure, Refusal},
     jobs::{JobOutput, SubmitRequest},
+    usage::UsageDevice,
 };
 use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -14,6 +15,7 @@ use super::sqlite::refusal;
 pub struct AccountingSnapshot {
     pub principal: String,
     pub request: SubmitRequest,
+    pub caller_device: Option<UsageDevice>,
     pub engine: Engine,
     pub admission: Option<AccountForAnswer>,
     pub status: String,
@@ -27,15 +29,21 @@ pub fn accounting_snapshot_in_transaction(
     job_id: &str,
 ) -> Result<AccountingSnapshot, Refusal> {
     let raw = tx.query_row(
-        "SELECT principal,request,engine,admission,status,failure,output,ended_at_ms FROM jobs WHERE id=?1",
+        "SELECT principal,request,engine,admission,status,failure,output,ended_at_ms,caller_device FROM jobs WHERE id=?1",
         [job_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?, row.get::<_, Option<u64>>(7)?)),
+            row.get::<_, Option<String>>(6)?, row.get::<_, Option<u64>>(7)?, row.get::<_, Option<String>>(8)?)),
     ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
         request: serde_json::from_str(&raw.1).map_err(|_| storage())?,
+        caller_device: raw
+            .8
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| storage())?,
         engine: serde_json::from_str(&raw.2).map_err(|_| storage())?,
         admission: raw
             .3
