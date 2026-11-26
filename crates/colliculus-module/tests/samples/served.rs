@@ -201,7 +201,8 @@ async fn served_usage() -> Exchange {
         .await
         .unwrap();
     let token = serde_json::from_value(minted["result"].clone()).unwrap();
-    // Attach and end do not carry the mint's stamp, so they cannot replace attribution.
+    // Only the key request carries the device's federated scope. Attach and end
+    // arrive without it, so the caller saved when the key was issued stands.
     attach(&subject, call_id, &token, "example-vendor-call").await;
     end(&subject, call_id).await;
 

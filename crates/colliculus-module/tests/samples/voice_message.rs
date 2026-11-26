@@ -209,7 +209,8 @@ async fn attributed_job(
     terms: &[Value],
     ids: &mut BTreeMap<String, String>,
 ) -> [Value; 2] {
-    // Give this scenario its own feed so the usage page names only its job.
+    // A fresh subject has its own usage records, so the page read below holds
+    // only this scenario's job.
     let subject = subject().await;
     let (upload_id, _) = upload(&subject, wav, false).await;
     ids.insert(upload_id.clone(), "example-upload-voice".into());
