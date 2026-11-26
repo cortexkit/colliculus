@@ -30,6 +30,7 @@ impl Calls {
             answer,
             events,
             target: Mutex::new(fork.clone()),
+            yield_refused: std::sync::atomic::AtomicBool::new(false),
             notice_display: self
                 .front
                 .as_ref()

@@ -88,6 +88,8 @@ struct Live {
     events: broadcast::Sender<WatchEvent>,
     fork: Mutex<Option<front::Fork>>,
     target: Mutex<Option<front::Fork>>,
+    // The call stays with one agent even if its head moves to another runner.
+    yield_refused: std::sync::atomic::AtomicBool,
     notice_display: Option<Arc<dyn crate::peers::PeerTransport>>,
     preparing: tokio::sync::Mutex<u64>,
     prepare_epoch: std::sync::atomic::AtomicU64,

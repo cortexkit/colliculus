@@ -1,8 +1,7 @@
-//! Session-bound `llm-runner/v1` management client, pinned to 0.8.58.
+//! Session-bound `llm-runner/v1` management client.
 //!
-//! The matching kit is `cortexkit-role-llm-runner-conformance` 0.17.69.
-//! Client tests use its management envelope and re-exported wire types;
-//! `run_suite` tests runner implementations, not this consumer or its fake.
+//! Client tests use `cortexkit-role-llm-runner-conformance` for management
+//! envelopes and wire types; its `run_suite` tests runners, not consumers.
 //! Contract line references below use `cortexkit-role-llm-runner` 0.8.54's
 //! `CONTRACT.md` from the crates.io registry source.
 //!

@@ -14,6 +14,36 @@ pub(super) fn describe_runner_with_effort(runner: &RunnerFake, forks: bool, effo
 /// Describes a runner that declares the chosen fork groups. Declaring
 /// `fork_tools` also needs its per-provider framing placement map.
 pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: bool, tools: bool) {
+    describe_with_groups(runner, forks, effort, tools, &[]);
+}
+
+fn describe_yield_runner(runner: &RunnerFake) {
+    use cortexkit_role_llm_runner::capabilities::*;
+    describe_with_groups(
+        runner,
+        true,
+        false,
+        false,
+        &[
+            NOTICE_YIELD,
+            CALL_YIELD,
+            PLANS,
+            NOTICES,
+            MESSAGE_MARKS,
+            READ_DISPLAY_FACTS,
+            HISTORY_DISPLAY,
+            LIVE_EVENTS,
+        ],
+    );
+}
+
+fn describe_with_groups(
+    runner: &RunnerFake,
+    forks: bool,
+    effort: bool,
+    tools: bool,
+    extra_groups: &[&str],
+) {
     use cortexkit_role_llm_runner::{
         capabilities,
         describe::{Major, RoleDescribe},
@@ -37,6 +67,7 @@ pub(super) fn describe_fork_runner(runner: &RunnerFake, forks: bool, effort: boo
     if tools {
         groups.push("fork_tools");
     }
+    groups.extend_from_slice(extra_groups);
     let mut ops: Vec<String> = REQUIRED_OPS.iter().map(|s| (*s).into()).collect();
     for (group, methods) in capabilities::GROUPS {
         if groups.contains(group) {
@@ -108,6 +139,172 @@ fn not_delivered_vector(file: &str, reason: &str) -> Value {
         .find(|case| case["reply"]["reason"] == reason)
         .unwrap()["reply"]
         .clone()
+}
+
+fn plan_lag_refusal() -> RunnerReply {
+    RunnerReply::Refused(json!({"code":"invalid_params","detail":{"field":"yield"}}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_yield_runner_gets_yield_with_ordered_delivery() {
+    let f = FrontFixture::new();
+    describe_yield_runner(&f.runner);
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass");
+    until(|| f.outputs().len() == 1).await;
+    let sent = sends(&f);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["yield"], true);
+    assert_eq!(sent[0]["delivery"], json!(["steer", "idle_start"]));
+    assert_eq!(f.outputs()[0].1, "passed on");
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yield_plan_lag_resends_with_a_notice_and_reply_id_then_skips_yield() {
+    use cortexkit_role_tool_display::NoticeWrite;
+
+    let f = FrontFixture::new();
+    describe_yield_runner(&f.runner);
+    let release = Arc::new(Notify::new());
+    f.runner.script(
+        "session.send",
+        vec![
+            plan_lag_refusal(),
+            RunnerReply::Held {
+                entered: Arc::new(Notify::new()),
+                release: release.clone(),
+                reply: Box::new(receipt("pending")),
+            },
+            receipt("pending"),
+        ],
+    );
+    f.display.script(
+        "display.write",
+        (0..3)
+            .map(|_| RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec()))
+            .collect(),
+    );
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass");
+    until(|| !sends(&f).is_empty()).await;
+    let first = sends(&f).remove(0);
+    let original = hand_off_send_id(&f.request().call_id, "reader", 1);
+    assert_eq!(first["send_id"], original);
+    assert_eq!(first["yield"], true);
+    until(|| sends(&f).len() >= 2 || !f.outputs().is_empty()).await;
+    let retry_id = format!("{original}-r2");
+    let mut retry = first;
+    retry.as_object_mut().unwrap().remove("yield");
+    retry["send_id"] = json!(retry_id);
+    assert_eq!(sends(&f)[1..], [retry]);
+    let writes = f.display.calls();
+    assert_eq!(writes.len(), 2);
+    for (write, id) in writes.iter().zip([&original, &retry_id]) {
+        assert_eq!(write.method, "display.write");
+        let write: NoticeWrite = serde_json::from_value(write.params.clone()).unwrap();
+        assert_eq!(&write.send_id, id);
+        assert_eq!(write.session, "invented-head");
+        assert_eq!(json!(write.body.data), json!({"said":"invented request"}));
+    }
+
+    // A reply can arrive before the send receipt does.
+    for (id, call_key, outcome) in [
+        (&retry_id, "answer-one", "accepted"),
+        (&original, "answer-two", "duplicate"),
+    ] {
+        let reply = serde_json::from_value(json!({
+            "agent_id": f.request().agent_id, "session": "invented-head", "send_id": id,
+            "mid": "invented-mid", "call_key": call_key, "text": "invented answer",
+            "has_media": false, "level": "chat"
+        }))
+        .unwrap();
+        assert_eq!(f.f.calls.voice_reply(reply), outcome);
+    }
+    release.notify_one();
+    until(|| f.outputs().len() == 1).await;
+    assert_eq!(f.outputs()[0].1, "passed on");
+
+    spoken(&updates, "two", "invented follow-up");
+    handoff(&updates, "pass-again");
+    until(|| f.outputs().len() == 2).await;
+    assert_eq!(f.outputs()[1].1, "passed on");
+    let sent = sends(&f);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        sent[2]["send_id"],
+        hand_off_send_id(&f.request().call_id, "reader", 2)
+    );
+    assert!(sent[2].get("yield").is_none());
+    assert_eq!(sent[2]["delivery"], json!(["steer", "idle_start"]));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yield_fallback_and_ordinary_delivery_each_get_one_resend() {
+    for plan_lag_first in [true, false] {
+        let f = FrontFixture::new();
+        describe_yield_runner(&f.runner);
+        let mut replies = vec![
+            plan_lag_refusal(),
+            RunnerReply::Answer(json!({"state":"not_delivered","reason":"withdrawn"})),
+            receipt("pending"),
+        ];
+        if !plan_lag_first {
+            replies.swap(0, 1);
+        }
+        f.runner.script("session.send", replies);
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "invented request");
+        handoff(&updates, "pass");
+        until(|| f.outputs().len() == 1).await;
+        assert_eq!(f.outputs()[0].1, "passed on");
+        let sent = sends(&f);
+        assert_eq!(sent.len(), 3);
+        let original = hand_off_send_id(&f.request().call_id, "reader", 1);
+        assert_eq!(sent[0]["send_id"], original);
+        assert_eq!(sent[1]["send_id"], format!("{original}-r2"));
+        assert_eq!(sent[2]["send_id"], format!("{original}-r3"));
+        assert_eq!(sent[0]["yield"], true);
+        if plan_lag_first {
+            assert!(sent[1].get("yield").is_none());
+        } else {
+            assert_eq!(sent[1]["yield"], true);
+        }
+        assert!(sent[2].get("yield").is_none());
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_direct_yield_refusal_allows_the_fallback() {
+    for (code, field) in [("invalid_params", "delivery"), ("send_id_reuse", "yield")] {
+        let f = FrontFixture::new();
+        describe_yield_runner(&f.runner);
+        f.runner.script(
+            "session.send",
+            vec![
+                RunnerReply::Refused(json!({"code":code,"detail":{"field":field}})),
+                receipt("pending"),
+            ],
+        );
+        let updates = f.attach_runtime().await;
+        spoken(&updates, "one", "invented request");
+        handoff(&updates, "pass");
+        until(|| f.outputs().len() == 1).await;
+        assert_eq!(f.outputs()[0].1, "could not pass it on");
+        let sent = sends(&f);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["yield"], true);
+        f.end_runtime().await;
+        f.f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -450,6 +647,38 @@ async fn lost_reply_then_other_refusal_checks_status_before_unclaiming() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lost_yield_reply_then_plan_lag_refusal_reconciles_the_original_id() {
+    let f = FrontFixture::new();
+    describe_yield_runner(&f.runner);
+    f.runner.script(
+        "session.send",
+        vec![RunnerReply::Unavailable, plan_lag_refusal()],
+    );
+    f.runner
+        .script("session.send_status", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    spoken(&updates, "one", "invented request");
+    handoff(&updates, "pass");
+    until(|| !sends(&f).is_empty()).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    until(|| f.outputs().len() == 1).await;
+    let sent = sends(&f);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["yield"], true);
+    assert_eq!(sent[0], sent[1]);
+    let status = f
+        .runner
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "session.send_status")
+        .unwrap();
+    assert_eq!(status.params["send_id"], sent[0]["send_id"]);
+    assert_eq!(f.outputs()[0].1, "passed on");
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn retryable_not_delivered_and_handover_run_error_resend_once_then_fail() {
     for reason in [
         "withdrawn",
@@ -574,7 +803,7 @@ async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finis
 async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bound() {
     for run_failure in [false, true] {
         let f = FrontFixture::new();
-        full_description(&f);
+        describe_yield_runner(&f.runner);
         let _updates = f.attach_runtime().await;
         f.runner
             .script("session.send", vec![receipt("pending"), receipt("active")]);
@@ -603,7 +832,9 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
         assert_eq!(ids.len(), 2);
         assert!(ids[0].ends_with("-end"));
         assert_eq!(ids[1], format!("{}-r2", ids[0]));
-        assert!(sends(&f).iter().all(|send| send["delivery"] == "queue"));
+        assert!(sends(&f)
+            .iter()
+            .all(|send| send["delivery"] == "queue" && send.get("yield").is_none()));
         assert!(f.display.calls().is_empty());
         f.runner.script("session.send", vec![receipt("pending")]);
         let start = tokio::time::Instant::now();

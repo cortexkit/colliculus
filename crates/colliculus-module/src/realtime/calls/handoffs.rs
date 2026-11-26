@@ -7,13 +7,17 @@ use crate::{
 use cortexkit_role_llm_runner::{
     capabilities,
     delivery_order::{DeliveryOrder, Mode},
+    errors,
     run::RunState,
     send::{Delivery, SendReply, SendRequest, REASON_HOST_REFUSED},
 };
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
 use cortexkit_role_tool_display::NoticeBody;
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::atomic::Ordering::Relaxed,
+};
 use tokio::time::Instant;
 
 const FRAMING: &str = "The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on.";
@@ -180,6 +184,14 @@ fn code(error: &RunnerError) -> Option<&str> {
     super::runtime::refusal_code(error)
 }
 
+fn yield_refused(error: &RunnerError) -> bool {
+    let RunnerError::Peer(PeerError::Refused(refusal)) = error else {
+        return false;
+    };
+    code(error) == Some(errors::INVALID_PARAMS)
+        && errors::refused_field(errors::INVALID_PARAMS, refusal.get("detail")) == Some("yield")
+}
+
 enum VoiceSend<'a> {
     HandOff(&'a NoticeBody),
     EndTranscript,
@@ -226,17 +238,19 @@ async fn deliver(
         );
         outcome
     };
-    for resend in 0..2 {
+    let mut delivery_resend_used = false;
+    // At most one ordinary delivery resend and one fallback without yield.
+    'send: for attempt in 1..=3 {
         state.send_replace(State::Sending);
         let Some(target) = live.target.lock().unwrap().clone() else {
             state.send_replace(State::Failed);
             return terminal(&id, &live.log.agent_id, Outcome::Failed, "no_target");
         };
         let original = &id;
-        let id = if resend == 0 {
+        let id = if attempt == 1 {
             id.clone()
         } else {
-            format!("{id}-r2")
+            format!("{id}-r{attempt}")
         };
         let request = SendRequest::new(&message, &id);
         let request = match mode {
@@ -270,6 +284,10 @@ async fn deliver(
             // reaches us, so register the id before putting the send on the wire.
             live.replies.lock().unwrap().sent(&id, original, &target);
         }
+        let request_yield = matches!(mode, VoiceSend::HandOff(_))
+            && target.description.declares(capabilities::NOTICE_YIELD)
+            && !live.yield_refused.load(Relaxed);
+        let request = request.with_yield(request_yield);
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut unknown = false;
         let mut receipt: Option<SendReply> = None;
@@ -278,6 +296,18 @@ async fn deliver(
                 Ok(Ok(reply)) => {
                     receipt = Some(reply);
                     break;
+                }
+                Ok(Err(error)) if request_yield && !unknown && yield_refused(&error) => {
+                    // The runner can advertise yield before the agent's plan allows it.
+                    // A direct refusal wrote nothing, but changing the flag requires a new id.
+                    if !live.yield_refused.swap(true, Relaxed) {
+                        tracing::info!(
+                            code = errors::INVALID_PARAMS,
+                            field = "yield",
+                            "voice handoff falling back without yield"
+                        );
+                    }
+                    continue 'send;
                 }
                 Ok(Err(error)) if code(&error) == Some("scope_owner_mismatch") => {}
                 Ok(Err(error)) if code(&error).is_some() && !unknown => {
@@ -387,6 +417,10 @@ async fn deliver(
                 receipt = reply;
             }
         }
+        if delivery_resend_used {
+            break;
+        }
+        delivery_resend_used = true;
         // Clear the earlier pending/delivered marker before starting the resend.
         state.send_replace(State::Sending);
     }
