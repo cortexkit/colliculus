@@ -12,9 +12,10 @@ cargo fmt --all --check
 cargo build --locked
 cargo test --locked --all-features
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+scripts/check-cortexkit-layout.sh
 ```
 
-Run the same four on Linux too, on the remote build server (the bash tool's
+Run the same cargo gates on Linux too, on the remote build server (the bash tool's
 `runon: "linux"` option). Run Windows clippy on the Windows builder
 (`runon: "windows"`), always: the Mac has the Rust target but no Windows C
 SDK, so `ring`'s C build fails there before clippy runs. The command is
