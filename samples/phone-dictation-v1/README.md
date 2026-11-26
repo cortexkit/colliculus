@@ -1,6 +1,6 @@
 # Phone dictation exchanges
 
-Tag: `phone-dictation-v1.1`. Token success includes `connect_url`.
+Set: `phone-dictation-v1.2`. Token success includes `connect_url`.
 
 Each JSON file is one management exchange generated from the served handler.
 `request` is the
@@ -27,8 +27,7 @@ The fixed generated tags are:
 - `call_ended_ok`
 - `watch_started`
 - `watch_ended`
-- `submit_ok` with the app's stated `agent_id`
-- `usage_read_with_caller` for the submitted job and a completed dictation
+- `usage_read_with_caller` for one completed dictation
 
 These are independent snapshots, not a sequence to replay. Every id and secret
 is invented. The successful token is for dictation. Voice-front token success,
@@ -43,13 +42,13 @@ Refusal scenarios use actual ended-call state, another call's
 token or vendor binding, a full lane, or a vendor mint that never replies.
 Watch samples capture the real handler's initial pushed event for an attached
 or ended call. No answer or reply envelope is constructed by the generator.
-The submit and usage samples keep `reserved:callosum` as principal and show the
-stated agent plus the paired phone from the daemon's federated route scope.
+The dictation usage record keeps `reserved:callosum` as principal and shows the
+agent stated when minting the token, plus the paired phone the daemon identified
+on the relayed connection. Voice-message submits are in `samples/phone-voice-message/`.
 
 All replies pass through one documented normalization step,
 `Normalization::apply`: minted secrets and authenticated token references
-become `invented-not-a-valid-secret` and `example-token-reference`. The job UUID
-and its usage record id become `example-job-id` and `example-job-id/1`.
+become `invented-not-a-valid-secret` and `example-token-reference`.
 Timestamps shift from the fixture's zero epoch to `1800000000000`, preserving
 their relative values. Caller-supplied call, agent and vendor ids are already fixed
 by the requests. To replay an attach, fixture setup expands only the documented

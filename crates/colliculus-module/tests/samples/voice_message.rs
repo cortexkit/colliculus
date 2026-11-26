@@ -1,6 +1,6 @@
 //! Voice-message exchanges are served by the real handler and attempt runner.
 
-use super::harness::Harness;
+use super::{harness::Harness, phone_scope};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     bias::{BiasLimit, BiasUnit, MediaPrivacy, PrivacyRule},
@@ -14,10 +14,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
 use subc_client_rs::HandlerOutcome;
+use subc_protocol::scope::ScopeStamp;
 
-const PRINCIPAL: &str = "example-phone";
+const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 const MODEL: &str = "gpt-transcribe";
+const USAGE_READER: &str = "example-usage-reader";
 const WAV: &str = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
 const BIAS_LIMIT: usize = 1;
 
@@ -46,7 +48,7 @@ async fn subject() -> Harness {
         .unwrap();
     subject
         .configure_principals(Principals::new(
-            "example-usage-reader",
+            USAGE_READER,
             vec![
                 Agent::new(AGENT, PRINCIPAL),
                 Agent::new("example-colleague", PRINCIPAL),
@@ -84,6 +86,32 @@ async fn exchange(
                 .await
         }
     };
+    let request = match payload {
+        Some(payload) => json!({"head":head,"payload_b64":STANDARD.encode(payload)}),
+        None => head,
+    };
+    exchange_frame(tag, request, outcome)
+}
+
+async fn scoped_exchange(
+    subject: &Harness,
+    tag: &str,
+    principal: &str,
+    scope: Option<&ScopeStamp>,
+    method: &str,
+    params: Value,
+) -> Value {
+    let request = json!({"method":method, "params":params});
+    let body = serde_json::to_vec(&request).unwrap();
+    let outcome = subject
+        .handler()
+        .await
+        .request_as_scoped(principal, scope, &body)
+        .await;
+    exchange_frame(tag, request, outcome)
+}
+
+fn exchange_frame(tag: &str, request: Value, outcome: HandlerOutcome) -> Value {
     let (frame, answer) = match outcome {
         HandlerOutcome::Response(bytes) => {
             ("response", serde_json::from_slice::<Value>(&bytes).unwrap())
@@ -97,10 +125,6 @@ async fn exchange(
             json!({"code":code,"message":message,"detail":detail}),
         ),
         other => panic!("{tag}: expected a unary frame, got {other:?}"),
-    };
-    let request = match payload {
-        Some(payload) => json!({"head":head,"payload_b64":STANDARD.encode(payload)}),
-        None => head,
     };
     json!({"tag":tag,"request":request,"frame":frame,"answer":answer})
 }
@@ -178,6 +202,105 @@ fn normalize(value: &mut Value, ids: &BTreeMap<String, String>) {
         Value::Object(values) => values.values_mut().for_each(|value| normalize(value, ids)),
         _ => {}
     }
+}
+
+async fn attributed_job(
+    wav: &[u8],
+    terms: &[Value],
+    ids: &mut BTreeMap<String, String>,
+) -> [Value; 2] {
+    // Give this scenario its own feed so the usage page names only its job.
+    let subject = subject().await;
+    let (upload_id, _) = upload(&subject, wav, false).await;
+    ids.insert(upload_id.clone(), "example-upload-voice".into());
+    let audio = json!({"mime":"audio/wav","bytes":wav.len(),
+        "sha256":format!("{:x}",Sha256::digest(wav)),"object_id":upload_id});
+    let mut params = submit(audio, "example-phone-message-agent");
+    params["input"]["bias"] = json!({"terms":terms});
+    params["agent_id"] = json!(AGENT);
+    let scope = phone_scope("example-pairing");
+    subject.hold_engine(MODEL).await.unwrap();
+    subject
+        .script_engine(MODEL, Script::new(vec![ScriptStep::Output(transcript())]))
+        .await
+        .unwrap();
+    let accepted = scoped_exchange(
+        &subject,
+        "submit_ok_agent",
+        PRINCIPAL,
+        Some(&scope),
+        "media.submit",
+        params.clone(),
+    )
+    .await;
+    assert_eq!(accepted["frame"], "response");
+    let job_id = accepted["answer"]["result"]["job_id"].as_str().unwrap();
+    ids.insert(job_id.into(), "example-job-voice-agent".into());
+    ids.insert(format!("{job_id}/1"), "example-job-voice-agent/1".into());
+
+    let replay = scoped_exchange(
+        &subject,
+        "replay",
+        PRINCIPAL,
+        Some(&phone_scope("other-pairing")),
+        "media.submit",
+        params.clone(),
+    )
+    .await;
+    assert_eq!(replay["answer"], accepted["answer"]);
+    let mut omitted = params.clone();
+    omitted.as_object_mut().unwrap().remove("agent_id");
+    let refusal = scoped_exchange(
+        &subject,
+        "replay_without_agent",
+        PRINCIPAL,
+        Some(&scope),
+        "media.submit",
+        omitted,
+    )
+    .await;
+    assert_eq!(refusal["answer"]["code"], "client_job_id_reuse");
+    assert_eq!(refusal["answer"]["detail"]["field"], "agent_id");
+    params["device"] = json!({"class":"phone"});
+    let forged = scoped_exchange(
+        &subject,
+        "submit_with_device",
+        PRINCIPAL,
+        Some(&scope),
+        "media.submit",
+        params,
+    )
+    .await;
+    assert_eq!(forged["answer"]["code"], "invalid_params");
+    subject.release_engine(MODEL).await.unwrap();
+    subject.handler().await.settle().await.unwrap();
+
+    let inputs = subject.engine_inputs(MODEL).await.unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["bias"]["terms"], json!(&terms[..BIAS_LIMIT]));
+    let usage = scoped_exchange(
+        &subject,
+        "usage_read_with_caller",
+        USAGE_READER,
+        None,
+        "usage.read",
+        json!({"limit":10}),
+    )
+    .await;
+    let entries = usage["answer"]["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let record = &entries[0]["record"];
+    assert_eq!(record["job_id"], job_id);
+    assert_eq!(record["principal"], PRINCIPAL);
+    assert_eq!(record["status"], "done");
+    assert_eq!(
+        record["caller"],
+        json!({"agent_id":AGENT, "device": {
+            "class":"phone", "fingerprint":"a".repeat(32), "pairing_id":"example-pairing", "name":"Example Phone"
+        }})
+    );
+    subject.shutdown().await.unwrap();
+    [accepted, usage]
 }
 
 async fn served() -> BTreeMap<String, Vec<u8>> {
@@ -400,6 +523,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
             .filter(|sample| sample["tag"] == "upload_append_framed"),
     );
     framed_subject.shutdown().await.unwrap();
+    exchanges.extend(attributed_job(&wav, &terms, &mut ids).await);
 
     exchanges
         .into_iter()

@@ -1,5 +1,7 @@
 # Phone voice-message exchanges
 
+Set: `phone-voice-message-v3`.
+
 Each JSON file is one generated management exchange. `request` is the
 Callosum body, with the contract's qualified `method` and its `params`.
 `frame` names the reply frame and `answer` is its body exactly as on the wire:
@@ -17,9 +19,10 @@ For JSON append, send `params.data` as base64 normally.
 The tiny WAV demonstrates binary transport and its SHA-256, not intelligible
 speech. Transcript content comes from a scripted engine, not those four PCM
 samples. All frame bodies come from the real handler, with real storage,
-context building and the attempt runner; only generated upload/job ids become
-fixed invented placeholders. The context version is computed by the real pack
-builder with the fixture clock. No vendor is contacted.
+context building and the attempt runner; only generated upload and job ids
+(including the job-derived usage record id) become fixed invented placeholders.
+The real pack builder computes the context version with the fixture clock.
+No vendor is contacted.
 
 ## Exchanges
 
@@ -35,6 +38,10 @@ builder with the fixture clock. No vendor is contacted.
   `privacy.transcribe.bias_remote` is true (and operator forwarding policy
   permits the provider). Send `input.language` only when the person chose a
   language; this request deliberately omits it.
+- `submit_ok_agent`: the same WAV and name list, with the phone app's stated
+  `agent_id` and the accepted job id. `usage_read_with_caller`: usage for that
+  job only, with the stated agent and the paired phone the daemon identified on
+  the relayed connection. The principal is still `reserved:callosum`.
 - `status_queued`, `status_running`, `status_done`: snapshots of that biased
   job, held before dispatch, paused inside the engine, then completed.
   `result_job_not_done`: a result read while it is still queued.

@@ -13,34 +13,6 @@
         {
           "record": {
             "auth_method": "api_key",
-            "caller": {
-              "agent_id": "example-agent",
-              "device": {
-                "class": "phone",
-                "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "name": "Example Phone",
-                "pairing_id": "example-pairing"
-              }
-            },
-            "charge_basis": "vendor",
-            "credential_ref": "fixture-credential",
-            "decision_id": "example-routing-decision",
-            "finished_at_ms": 1800000000000,
-            "job_id": "example-job-id",
-            "measurements": [],
-            "model": "example-synthesize",
-            "principal": "reserved:callosum",
-            "provider": "openai",
-            "record_id": "example-job-id/1",
-            "selectors": {},
-            "started_at_ms": 1800000000000,
-            "status": "done"
-          },
-          "seq": 1
-        },
-        {
-          "record": {
-            "auth_method": "api_key",
             "call_id": "example-phone-call",
             "caller": {
               "agent_id": "example-agent",
@@ -64,10 +36,10 @@
             "started_at_ms": 1800000000000,
             "status": "ended"
           },
-          "seq": 2
+          "seq": 1
         }
       ],
-      "last_seq": 2
+      "last_seq": 1
     }
   }
 }

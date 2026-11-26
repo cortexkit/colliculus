@@ -4,6 +4,9 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::usage::{
+    check_usage_record, UsageReadAnswer, UsageReadRequest, UsageRecord, UsageStatus,
+};
 use cortexkit_role_media::{bias::*, errors::Refusal, jobs::*, objects::*, realtime::*};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +20,33 @@ mod served;
 #[cfg(feature = "test-fakes")]
 #[path = "samples/voice_message.rs"]
 mod voice_message;
+
+#[cfg(feature = "test-fakes")]
+fn phone_scope(pairing_id: &str) -> subc_protocol::scope::ScopeStamp {
+    use subc_protocol::{
+        scope::{
+            FederatedAttributes, FederatedPeerClass, RemoteClaim, ScopeAttributes, ScopeKind,
+            ScopeStamp,
+        },
+        Principal,
+    };
+    let facts = FederatedAttributes::new(
+        FederatedPeerClass::Phone,
+        "a".repeat(32),
+        pairing_id.into(),
+        "Example Phone".into(),
+    )
+    .with_remote_claim(Some(RemoteClaim::agent("not-the-stated-agent")));
+    ScopeStamp::new(
+        Principal::Reserved {
+            module_id: "callosum".into(),
+        },
+        "example-relay",
+        1,
+        ScopeKind::Federated,
+    )
+    .with_attributes(ScopeAttributes::new().with_federated(Some(facts)))
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +85,21 @@ fn decode<T: DeserializeOwned + Serialize>(value: &Value) -> T {
     decoded
 }
 
+fn check_attributed_phone_usage(params: &Value, answer: &Value) -> UsageRecord {
+    let _: UsageReadRequest = decode(params);
+    let page: UsageReadAnswer = decode(answer);
+    let [entry] = page.entries.as_slice() else {
+        panic!("the sample must contain exactly one usage record")
+    };
+    let record = entry.record.clone().unwrap();
+    check_usage_record(&record).unwrap();
+    assert_eq!(record.principal, "reserved:callosum");
+    let caller = record.caller.as_ref().unwrap();
+    assert_eq!(caller.agent_id.as_deref(), Some("example-agent"));
+    assert_eq!(caller.device.as_ref().unwrap().class, "phone");
+    record
+}
+
 #[test]
 fn phone_dictation_samples_match_the_contract() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/phone-dictation-v1");
@@ -82,7 +127,6 @@ fn phone_dictation_samples_match_the_contract() {
             "call_started_ok",
             "call_started_token_call_mismatch",
             "call_started_vendor_call_mismatch",
-            "submit_ok",
             "token_call_id_reuse",
             "token_ok",
             "token_realtime_lane_full",
@@ -172,29 +216,11 @@ fn phone_dictation_samples_match_the_contract() {
                     event.event_type == WatchType::ToolCall
                 );
             }
-            "media.submit" => {
-                assert_eq!(exchange.frame, "response");
-                let request: SubmitRequest = decode(&call.params);
-                assert_eq!(request.agent_id.as_deref(), Some("example-agent"));
-                let accepted: SubmitAnswer = decode(answer);
-                assert_eq!(accepted.job_id, "example-job-id");
-            }
             "usage.read" => {
-                use cortexkit_role_media::usage::{
-                    check_usage_record, UsageReadAnswer, UsageReadRequest,
-                };
                 assert_eq!(exchange.frame, "response");
-                let _: UsageReadRequest = decode(&call.params);
-                let page: UsageReadAnswer = decode(answer);
-                assert_eq!(page.entries.len(), 2);
-                for entry in page.entries {
-                    let record = entry.record.unwrap();
-                    check_usage_record(&record).unwrap();
-                    assert_eq!(record.principal, "reserved:callosum");
-                    let caller = record.caller.unwrap();
-                    assert_eq!(caller.agent_id.as_deref(), Some("example-agent"));
-                    assert_eq!(caller.device.unwrap().class, "phone");
-                }
+                let record = check_attributed_phone_usage(&call.params, answer);
+                assert_eq!(record.call_id.as_deref(), Some("example-phone-call"));
+                assert_eq!(record.status, UsageStatus::Ended);
             }
             other => panic!("unexpected method {other}"),
         }
@@ -268,12 +294,14 @@ fn phone_voice_message_samples_match_the_contract() {
         "submit_accepted",
         "submit_input_too_large",
         "submit_missing_decision",
+        "submit_ok_agent",
         "submit_routing_refused",
         "upload_append_framed",
         "upload_append_json",
         "upload_begin",
         "upload_commit",
         "upload_status",
+        "usage_read_with_caller",
     ];
     assert_eq!(
         exchanges.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -320,11 +348,25 @@ fn phone_voice_message_samples_match_the_contract() {
             }
             "media.submit" => {
                 let request: SubmitRequest = decode(&call.params);
-                if exchange.tag == "submit_accepted" {
+                if matches!(exchange.tag.as_str(), "submit_accepted" | "submit_ok_agent") {
+                    assert_eq!(exchange.frame, "response");
                     assert!(request.decision_id.is_some());
+                    assert_eq!(
+                        request.agent_id.as_deref(),
+                        (exchange.tag == "submit_ok_agent").then_some("example-agent")
+                    );
+                    assert_eq!(
+                        request.kind,
+                        cortexkit_role_media::describe::Kind::Transcribe
+                    );
                     let JobInput::Transcribe(input) = &request.input else {
                         panic!("transcribe input")
                     };
+                    assert_eq!(input.audio.mime, "audio/wav");
+                    assert_eq!(
+                        serde_json::to_value(&input.audio).unwrap(),
+                        exchanges["submit_accepted"].request["params"]["input"]["audio"]
+                    );
                     assert!(input.language.is_none());
                     assert_eq!(
                         serde_json::to_value(&input.bias.as_ref().unwrap().terms).unwrap(),
@@ -347,6 +389,17 @@ fn phone_voice_message_samples_match_the_contract() {
                         _ => panic!("unexpected submit tag"),
                     }
                 }
+            }
+            "usage.read" => {
+                assert_eq!(exchange.frame, "response");
+                let record = check_attributed_phone_usage(&call.params, &exchange.answer);
+                let job_id = exchanges["submit_ok_agent"].answer["job_id"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(record.job_id.as_deref(), Some(job_id));
+                assert_eq!(record.record_id, format!("{job_id}/1"));
+                assert_eq!(record.model, "gpt-transcribe");
+                assert_eq!(record.status, UsageStatus::Done);
             }
             "media.status" => {
                 let _: StatusRequest = decode(&call.params);
