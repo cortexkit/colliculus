@@ -75,7 +75,9 @@ Media defines closed purposes `voice_front` and `dictation`, and permanent
 `voice-front/v1`. After reader, reuse, member, purpose/model, catalog, price
 and credential checks, voice-front tokens locate the head and describe its
 runner. No head gives `no_head`, missing `fork_answer` gives `fork_unsupported`,
-and a refused prepare gives `fork_refused`. A transport, timeout or failure to
+as does a prepare the runner refuses with `fork_unsupported` (a head that can't
+fork in its current state), and any other refused prepare gives `fork_refused`.
+A transport, timeout or failure to
 build the agent's front context pack is transient `vendor_unavailable` with a
 5,000 ms retry hint. A failed or refused summary, chunk-line or board read only
 leaves that part out of the pack. None holds
