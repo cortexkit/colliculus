@@ -160,7 +160,16 @@ impl Calls {
             return Err(front_unavailable("fork_unsupported"));
         }
         let prepared = runner.fork_prepare().await.map_err(|error| match error {
-            RunnerError::Peer(PeerError::Refused(_)) => front_unavailable("fork_refused"),
+            RunnerError::Peer(PeerError::Refused(_)) => {
+                // The caller only sees `fork_refused`; keep the runner's own code in
+                // the log, since it is what says why the head can't be forked.
+                tracing::warn!(
+                    agent_id = agent,
+                    runner_code = super::runtime::refusal_code(&error).unwrap_or(""),
+                    "voice fork prepare refused by the runner"
+                );
+                front_unavailable("fork_refused")
+            }
             _ => unavailable(),
         })?;
         Ok(Fork {
