@@ -13,7 +13,7 @@ base64 = "0.22"
 cortexkit-agent-identity = "0.1"
 cortexkit-project-identity = "0.1"
 cortexkit-log = "=0.3.7"
-cortexkit-bus-client = "=0.1.17"
+cortexkit-bus-client = "=0.1.20"
 cortexkit-bus-naming = "=0.4.0"
 async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-media = "=0.1.12"
