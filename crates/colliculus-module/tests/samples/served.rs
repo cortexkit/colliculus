@@ -102,7 +102,9 @@ impl Normalization {
 }
 
 async fn subject() -> Harness {
-    let subject = Harness::new().await.unwrap();
+    let subject = Harness::with_sample_feed_id("example-dictation-feed")
+        .await
+        .unwrap();
     subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
     subject
         .configure_engines(vec![Engine::new(
@@ -205,6 +207,13 @@ async fn served_usage() -> Exchange {
     // arrive without it, so the caller saved when the key was issued stands.
     attach(&subject, call_id, &token, "example-vendor-call").await;
     end(&subject, call_id).await;
+    let witness = subject
+        .fixtures
+        .directory
+        .path()
+        .join("media.sqlite.usage-high-water");
+    let witness: Value = serde_json::from_slice(&std::fs::read(witness).unwrap()).unwrap();
+    assert_eq!(witness, json!({"id":"example-dictation-feed","head_seq":1}));
 
     let read = json!({"limit": 10});
     let page = subject

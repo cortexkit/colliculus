@@ -41,7 +41,8 @@ No vendor is contacted.
 - `submit_ok_agent`: the same WAV and name list, with the phone app's stated
   `agent_id` and the accepted job id. `usage_read_with_caller`: usage for that
   job only, with the stated agent and the paired phone the daemon identified on
-  the relayed connection. The principal is still `reserved:callosum`.
+  the relayed connection. The principal is still `reserved:callosum`. The fixture
+  sets a known feed ID in its test store so the usage reply is reproducible.
 - `status_queued`, `status_running`, `status_done`: snapshots of that biased
   job, held before dispatch, paused inside the engine, then completed.
   `result_job_not_done`: a result read while it is still queued.

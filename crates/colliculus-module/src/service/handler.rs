@@ -1110,7 +1110,9 @@ impl ModuleHandler for Handler {
                 HealthStatus::Degraded
             },
             detail: Some(detail),
-            ..HealthReport::ok()
+            metrics: Some(serde_json::json!({
+                "feed_witness_stale": self.0.services.usage.feed_witness_stale(),
+            })),
         }
     }
 }

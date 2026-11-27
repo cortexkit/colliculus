@@ -100,9 +100,26 @@ impl Harness {
     }
 
     pub async fn with_factory(factory: ServiceFactory) -> SubjectResult<Self> {
+        Self::with_initial_feed(factory, None).await
+    }
+
+    pub async fn with_sample_feed_id(id: &str) -> SubjectResult<Self> {
+        Self::with_initial_feed(Arc::new(real::services), Some(id)).await
+    }
+
+    async fn with_initial_feed(factory: ServiceFactory, id: Option<&str>) -> SubjectResult<Self> {
         let directory = Arc::new(tempfile::tempdir().map_err(setup_error)?);
         let mut store = Store::open(directory.path().join("media.sqlite")).map_err(setup_error)?;
         migrate(&mut store).map_err(setup_error)?;
+        if let Some(id) = id {
+            store
+                .connection()
+                .execute(
+                    "UPDATE usage_feed_identity SET feed_id=?1 WHERE singleton=1",
+                    [id],
+                )
+                .map_err(setup_error)?;
+        }
         let routing = Arc::new(RwLock::new(RoutingPeerFake::new(
             RecordingRoutingPeer::new(),
         )));

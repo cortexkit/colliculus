@@ -81,6 +81,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "atomicwrites"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef1bb8d1b645fe38d51dfc331d720fb5fc2c94b440c76cc79c80ff265ca33e3"
+dependencies = [
+ "rustix 0.38.44",
+ "tempfile",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -193,6 +204,7 @@ name = "colliculus-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "atomicwrites",
  "base64 0.22.1",
  "cortexkit-role-media",
  "cortexkit-role-media-conformance",
@@ -479,9 +491,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-media"
-version = "0.1.12"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "230302be370878a132d5484ce874febe6dacc0ab6d1f1237dcf4b94a1e883535"
+checksum = "4fdb4497ad0c8519edfbef405540ac00416bba944266aa9893f5fe4e35213869"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -492,9 +504,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-media-conformance"
-version = "0.2.12"
+version = "0.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b6e1250993f24b36a5a82e47db831afe51447e07adc3ee829bcf031ff9ea01"
+checksum = "89fbb8a02a4db399acedd7566467ce67962ca27446c69288edc94bab18b67498"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1266,6 +1278,12 @@ dependencies = [
 
 [[package]]
 name = "linux-raw-sys"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
+
+[[package]]
+name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
@@ -1830,6 +1848,19 @@ dependencies = [
 
 [[package]]
 name = "rustix"
+version = "0.38.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
+dependencies = [
+ "bitflags 2.13.2",
+ "errno",
+ "libc",
+ "linux-raw-sys 0.4.15",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
@@ -1837,7 +1868,7 @@ dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
- "linux-raw-sys",
+ "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
 ]
 
@@ -2231,7 +2262,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f4a3f50e80bddf23968b1c4683d842fe232da42cf4e0f491267135a50299a8"
 dependencies = [
  "libc",
- "rustix",
+ "rustix 1.1.6",
  "tokio",
  "windows-sys 0.61.2",
  "zeroize",
@@ -2267,7 +2298,7 @@ checksum = "6325aac419b20781eb63e3f5e5fa77404ad3596d5f088c7e50c35c198a768486"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
- "rustix",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -2285,7 +2316,7 @@ checksum = "cb73c4a8aebcba6e7dd4f6fa889fc02479b7510eaafb889199c33d9ecbe2351f"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
- "rustix",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -2474,7 +2505,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 

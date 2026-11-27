@@ -4,6 +4,8 @@
 and response body bytes from the production request handler, without rewriting
 ids, timestamps or the reply envelope. The usage-reader principal is
 `reserved:astrocyte`. All account and credential identifiers are invented.
+The fixture sets a known feed ID in its test store so the handler can serve
+reproducible bytes; live stores mint their own IDs.
 
 The test assembly uses a fake vendor and runner. It mints and attaches one
 call relayed from a paired desktop, reports all six realtime token

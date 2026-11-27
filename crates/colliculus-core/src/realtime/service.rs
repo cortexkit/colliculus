@@ -29,10 +29,31 @@ impl RealtimeStore {
         &self,
         action: impl FnOnce(&Transaction<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        self.transact(false, |tx| action(tx).map(|result| (result, false)))
+    }
+
+    fn usage_transaction<T>(
+        &self,
+        action: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), Refusal>,
+    ) -> Result<T, Refusal> {
+        self.transact(true, action)
+    }
+
+    fn transact<T>(
+        &self,
+        may_write_usage: bool,
+        action: impl FnOnce(&Transaction<'_>) -> Result<(T, bool), Refusal>,
+    ) -> Result<T, Refusal> {
         let mut store = self.store.lock().map_err(|_| storage())?;
+        if may_write_usage {
+            store.prepare_usage_feed().map_err(|_| storage())?;
+        }
         let tx = store.transaction().map_err(|_| storage())?;
-        let result = action(&tx)?;
+        let (result, wrote_usage) = action(&tx)?;
         tx.commit().map_err(|_| storage())?;
+        if wrote_usage {
+            store.checkpoint_usage_feed();
+        }
         store.notify_usage_committed();
         Ok(result)
     }
@@ -351,16 +372,17 @@ impl RealtimeStore {
         {
             return Err(invalid());
         }
-        self.transaction(|tx| {
+        self.usage_transaction(|tx| {
             let mut record = lookup(tx, "stream", principal, stream_id)?
                 .ok_or_else(|| refuse("stream_closed"))?;
+            let mut wrote_usage = false;
             if !record.terminal {
                 record.admission_served = status == UsageStatus::Done;
                 record.usage.status = status;
                 record.usage.failure = failure;
-                finish(tx, &mut record, now_ms)?;
+                wrote_usage = finish(tx, &mut record, now_ms)?;
             }
-            Ok(record)
+            Ok((record, wrote_usage))
         })
     }
 
@@ -382,17 +404,18 @@ impl RealtimeStore {
         now_ms: u64,
         served: bool,
     ) -> Result<CallEndedAnswer, Refusal> {
-        self.transaction(|tx| {
+        self.usage_transaction(|tx| {
+            let mut wrote_usage = false;
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
                 if !record.terminal {
                     record.admission_served = served;
-                    finish(tx, &mut record, now_ms)?;
+                    wrote_usage = finish(tx, &mut record, now_ms)?;
                 }
             }
             let answer = ended_answer(tx, principal, call_id)?
                 .unwrap_or_else(|| CallEndedAnswer::new(call_id.to_owned(), CallStatus::Ended));
             remember_end(tx, principal, &answer, now_ms)?;
-            Ok(answer)
+            Ok((answer, wrote_usage))
         })
     }
 
@@ -401,7 +424,7 @@ impl RealtimeStore {
     /// in the background. Calls also require hangups after routing startup settles.
     /// Keep their marks until both actions finish, even when hangup fails.
     pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
-        self.transaction(|tx| {
+        self.usage_transaction(|tx| {
             let records = {
                 let mut statement = tx
                     .prepare("SELECT kind, body FROM realtime_records ORDER BY record_id")
@@ -424,6 +447,7 @@ impl RealtimeStore {
                 records
             };
             let mut pending = Vec::new();
+            let mut wrote_usage = false;
             for mut record in records {
                 // Older stream writers cleared cleanup even when release was not acknowledged.
                 if record.terminal
@@ -444,8 +468,9 @@ impl RealtimeStore {
                             "module restarted during stream".into(),
                         ));
                     }
-                    finish(tx, &mut record, now_ms)?;
+                    wrote_usage |= finish(tx, &mut record, now_ms)?;
                 } else if has_usage(&record) && publish(tx, &mut record)? {
+                    wrote_usage = true;
                     record.cleanup_pending = true;
                     save(tx, &record)?;
                 }
@@ -453,7 +478,7 @@ impl RealtimeStore {
                     pending.push(record);
                 }
             }
-            Ok(pending)
+            Ok((pending, wrote_usage))
         })
     }
 
@@ -551,7 +576,7 @@ fn new_record(
     })
 }
 
-fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     record.usage.finished_at_ms = now_ms;
     if let Work::Call { ended_answer, .. } = &mut record.work {
         record.usage.status = UsageStatus::Ended;
@@ -573,10 +598,11 @@ fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), 
     // Save first so a failing feed insertion proves the entire transition rolls back.
     save(tx, record)?;
     if has_usage(record) {
-        publish(tx, record)?;
+        let wrote_usage = publish(tx, record)?;
         save(tx, record)?;
+        return Ok(wrote_usage);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn accumulate(usage: &mut UsageRecord, measurements: &[Measurement]) -> Result<(), Refusal> {

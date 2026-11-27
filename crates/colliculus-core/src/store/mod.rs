@@ -1,5 +1,6 @@
 //! SQLite storage with ordered, transactional migrations supplied by each module.
 
+use crate::usage::feed::Witness;
 use rusqlite::{params, Connection, Transaction};
 use std::path::Path;
 
@@ -15,11 +16,15 @@ pub struct Migration {
 pub struct Store {
     connection: Connection,
     usage_changed: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) usage_witness: Witness,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        Self::from_connection(Connection::open(path)?)
+        let path = path.as_ref();
+        let mut store = Self::from_connection(Connection::open(path)?)?;
+        store.usage_witness = Witness::beside(path);
+        Ok(store)
     }
 
     pub fn in_memory() -> rusqlite::Result<Self> {
@@ -39,6 +44,7 @@ impl Store {
         Ok(Self {
             connection,
             usage_changed: Default::default(),
+            usage_witness: Witness::default(),
         })
     }
 
@@ -52,6 +58,15 @@ impl Store {
 
     pub fn notify_usage_committed(&self) {
         self.usage_changed.notify_one();
+    }
+
+    pub(crate) fn prepare_usage_feed(&mut self) -> StoreResult<()> {
+        self.usage_witness.prepare(&self.connection)
+    }
+
+    /// Call after a usage transaction commits, while still holding the store lock.
+    pub(crate) fn checkpoint_usage_feed(&mut self) {
+        self.usage_witness.committed(&self.connection);
     }
 
     pub fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {

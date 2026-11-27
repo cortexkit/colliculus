@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
+mod feed;
+
 struct TestClock;
 impl Clock for TestClock {
     fn now_ms(&self) -> u64 {

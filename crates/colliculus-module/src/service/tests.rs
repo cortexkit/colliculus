@@ -142,6 +142,7 @@ struct Recording {
     job_entered: tokio::sync::Notify,
     fail_at: Mutex<Option<String>>,
     describe_unavailable: Mutex<u32>,
+    feed_witness_stale: Mutex<bool>,
 }
 
 impl Recording {
@@ -263,6 +264,10 @@ impl JobService for Recording {
 
 #[async_trait]
 impl UsageService for Recording {
+    fn feed_witness_stale(&self) -> bool {
+        *self.feed_witness_stale.lock().unwrap()
+    }
+
     async fn startup(&self) -> Result<(), Refusal> {
         self.call("usage.startup")
     }
@@ -554,6 +559,22 @@ async fn recovery_orders_owner_hooks_and_keeps_open_routing_groups() {
         ]
     );
     assert_eq!(handler.health().await.status, HealthStatus::Ok);
+}
+
+#[tokio::test]
+async fn health_reports_a_stale_usage_witness_without_removing_readiness() {
+    let recording = Arc::new(Recording::default());
+    *recording.feed_witness_stale.lock().unwrap() = true;
+    let handler = assembly(&recording);
+    handler.recover().await.unwrap();
+
+    let health = handler.health().await;
+    assert_eq!(health.status, HealthStatus::Ok);
+    assert_eq!(health.metrics.unwrap()["feed_witness_stale"], true);
+
+    *recording.feed_witness_stale.lock().unwrap() = false;
+    let health = handler.health().await;
+    assert_eq!(health.metrics.unwrap()["feed_witness_stale"], false);
 }
 
 #[tokio::test]

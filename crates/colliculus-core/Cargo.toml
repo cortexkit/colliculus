@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tracing.workspace = true
+atomicwrites = "0.4.4"
 async-trait.workspace = true
 base64.workspace = true
 cortexkit-role-media.workspace = true

@@ -28,7 +28,9 @@ fn directory() -> PathBuf {
 }
 
 async fn subject() -> Harness {
-    let subject = Harness::new().await.unwrap();
+    let subject = Harness::with_sample_feed_id("example-voice-message-feed")
+        .await
+        .unwrap();
     subject.fixtures.config.write().unwrap().privacy.insert(
         Kind::Transcribe,
         PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),

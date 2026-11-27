@@ -45,6 +45,7 @@ or ended call. No answer or reply envelope is constructed by the generator.
 The dictation usage record keeps `reserved:callosum` as principal and shows the
 agent stated when minting the token, plus the paired phone the daemon identified
 on the relayed connection. Voice-message submits are in `samples/phone-voice-message/`.
+The fixture sets a known feed ID in its test store so the usage reply is reproducible.
 
 All replies pass through one documented normalization step,
 `Normalization::apply`: minted secrets and authenticated token references

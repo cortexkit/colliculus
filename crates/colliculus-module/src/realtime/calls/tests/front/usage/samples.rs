@@ -16,6 +16,17 @@ fn directory() -> PathBuf {
 async fn served_page() -> (Vec<u8>, Vec<u8>) {
     const CALLER: &str = "reserved:callosum";
     let f = FrontFixture::new();
+    f.f.calls
+        .inputs
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE usage_feed_identity SET feed_id='fixture-voice-call' WHERE singleton=1",
+            [],
+        )
+        .unwrap();
     let facts = FederatedAttributes::new(
         FederatedPeerClass::Computer,
         "d".repeat(32),
@@ -98,6 +109,10 @@ async fn served_page() -> (Vec<u8>, Vec<u8>) {
     let request = br#"{"method":"usage.read","params":{"after_seq":0,"limit":10}}"#.to_vec();
     let reply = call(&f, "reserved:astrocyte", None, &request).await;
     let value: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(
+        value["result"]["feed"],
+        json!({"id":"fixture-voice-call","head_seq":2})
+    );
     let records = value["result"]["entries"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert!(records

@@ -12,6 +12,12 @@ fn expected_failure(name: &str) -> bool {
     EXPECTED_FAILURES.contains(&name)
 }
 
+#[test]
+fn usage_feed_identity_answer() {
+    let outcome = harness::run_case("usage_feed_identity_answer");
+    assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
+}
+
 #[tokio::test]
 async fn repeated_voice_front_token_uses_its_own_prepared_fork() {
     use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};

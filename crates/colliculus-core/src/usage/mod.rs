@@ -4,6 +4,7 @@ use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, usage::*};
 
+pub(crate) mod feed;
 mod service;
 pub(crate) use service::insert_record_in_transaction;
 pub use service::Usage;
@@ -17,6 +18,10 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait UsageService: Send + Sync {
+    fn feed_witness_stale(&self) -> bool {
+        false
+    }
+
     fn bus_wake(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
         None
     }

@@ -1,4 +1,4 @@
-use super::UsageService;
+use super::{feed, UsageService};
 use crate::{
     jobs::{accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot},
     store::{Migration, Store},
@@ -25,6 +25,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         module: "usage",
         version: 2,
         sql: include_str!("bus_cursor.sql"),
+    },
+    Migration {
+        module: "usage",
+        version: 3,
+        sql: include_str!("feed_identity.sql"),
     },
 ];
 
@@ -71,6 +76,7 @@ impl Usage {
             .as_deref()
             .ok_or_else(|| field("invalid_usage_record", "job_id"))?;
         let mut store = self.store.lock().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
         let mut fixed = template(&tx, job)?.ok_or_else(|| refuse("attempt_not_started"))?;
         if fixed.principal != record.principal {
@@ -103,6 +109,7 @@ impl Usage {
         }
         insert(&tx, &fixed)?;
         tx.commit().map_err(|_| storage())?;
+        store.checkpoint_usage_feed();
         if was_running {
             if let Some(failure) = &snapshot.failure {
                 crate::jobs::log_failure(
@@ -121,6 +128,12 @@ impl Usage {
 
 #[async_trait]
 impl UsageService for Usage {
+    fn feed_witness_stale(&self) -> bool {
+        self.store
+            .lock()
+            .map_or(true, |store| store.usage_witness.stale)
+    }
+
     fn bus_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         self.store.lock().ok().map(|store| store.usage_changed())
     }
@@ -152,8 +165,11 @@ impl UsageService for Usage {
         self.admit(principal)?;
         check_usage_read(&request).map_err(check_error)?;
         let _lease = self.lease()?;
-        let store = self.store.lock().map_err(|_| storage())?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(|_| storage())?;
         let conn = store.connection();
+        let feed = feed::head(conn).map_err(|_| storage())?;
+        let mut answer = UsageReadAnswer::new(Vec::new()).with_feed(feed.clone());
         let watermark: u64 = conn
             .query_row(
                 "SELECT through_seq FROM usage_watermark WHERE id=1",
@@ -163,7 +179,7 @@ impl UsageService for Usage {
             .map_err(|_| storage())?;
         let after = request.after_seq.unwrap_or(0).max(watermark);
         if after > i64::MAX as u64 {
-            return Ok(UsageReadAnswer::new(Vec::new()));
+            return Ok(answer);
         }
         let mut statement = conn
             .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
@@ -173,7 +189,6 @@ impl UsageService for Usage {
                 Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
             .map_err(|_| storage())?;
-        let mut answer = UsageReadAnswer::new(Vec::new());
         for row in rows {
             let (seq, bytes) = row.map_err(|_| storage())?;
             answer.entries.push(entry(seq, bytes));
@@ -183,6 +198,14 @@ impl UsageService for Usage {
                 answer.last_seq = answer.entries.last().map(|entry| entry.seq);
                 break;
             }
+        }
+        drop(statement);
+        if answer.last_seq.unwrap_or(0) > store.usage_witness.witnessed_through(&feed) {
+            store.usage_witness.refresh(&feed, false);
+            // A cursor must not advance past the last durably witnessed sequence.
+            let through = store.usage_witness.witnessed_through(&feed);
+            answer.entries.retain(|entry| entry.seq <= through);
+            answer.last_seq = answer.entries.last().map(|entry| entry.seq);
         }
         Ok(answer)
     }
@@ -285,9 +308,11 @@ impl UsageService for Usage {
         if record.job_id.is_none() {
             let _lease = self.lease()?;
             let mut store = self.store.lock().map_err(|_| storage())?;
+            store.prepare_usage_feed().map_err(|_| storage())?;
             let tx = store.transaction().map_err(|_| storage())?;
             insert_record_in_transaction(&tx, &record)?;
             tx.commit().map_err(|_| storage())?;
+            store.checkpoint_usage_feed();
             store.notify_usage_committed();
             return Ok(());
         }
@@ -313,6 +338,7 @@ impl UsageService for Usage {
     async fn startup(&self) -> Result<(), Refusal> {
         let _lease = self.lease()?;
         let mut store = self.store.lock().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
         let jobs = {
             let mut statement = tx.prepare("SELECT job_id FROM usage_attempts WHERE NOT EXISTS (SELECT 1 FROM usage_entries WHERE usage_entries.record_id=usage_attempts.record_id) ORDER BY job_id").map_err(|_| storage())?;
@@ -323,6 +349,7 @@ impl UsageService for Usage {
                 .map_err(|_| storage())?;
             values
         };
+        let mut inserted = false;
         for job in jobs {
             let row = accounting_snapshot_in_transaction(&tx, &job)?;
             if matches!(row.status.as_str(), "queued" | "running") {
@@ -331,8 +358,12 @@ impl UsageService for Usage {
             let mut record = template(&tx, &job)?.ok_or_else(storage)?;
             copy_terminal(&mut record, &row)?;
             insert(&tx, &record)?;
+            inserted = true;
         }
         tx.commit().map_err(|_| storage())?;
+        if inserted {
+            store.checkpoint_usage_feed();
+        }
         store.notify_usage_committed();
         Ok(())
     }
@@ -344,16 +375,14 @@ impl UsageService for Usage {
 
     async fn seed_usage_entry(&self, bytes: Vec<u8>) -> Result<(), Refusal> {
         let _lease = self.lease()?;
-        self.store
-            .lock()
-            .map_err(|_| storage())?
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(|_| storage())?;
+        store
             .connection()
             .execute("INSERT INTO usage_entries(bytes) VALUES (?1)", [bytes])
             .map_err(|_| storage())?;
-        self.store
-            .lock()
-            .map_err(|_| storage())?
-            .notify_usage_committed();
+        store.checkpoint_usage_feed();
+        store.notify_usage_committed();
         Ok(())
     }
 }
