@@ -290,3 +290,113 @@ async fn resend_and_original_share_one_answer_and_late_append_rejection_retries_
     f.end_runtime().await;
     f.f.calls.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn reply_logs_capture_outcomes_and_retries_without_reply_text() {
+    use crate::logging::tests::{in_fresh_process, Capture};
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::prelude::*;
+
+    if !in_fresh_process(&format!(
+        "{}::reply_logs_capture_outcomes_and_retries_without_reply_text",
+        module_path!().split_once("::").unwrap().1
+    )) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+
+    const TEXT: &str = "private reply marker";
+    let f = fixture().await;
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    let id = hand_off(&f, &updates).await;
+    let body = say(&f, &id, "reply", TEXT);
+
+    let missing = json!("invented-missing-send");
+    assert_outcome(&f, &say(&f, &missing, "missing", TEXT), "no_call").await;
+    let mut mismatch = body.clone();
+    mismatch["params"]["agent_id"] = json!("invented-other-agent");
+    assert_outcome(&f, &mismatch, "no_call").await;
+    assert_outcome(&f, &body, "accepted").await;
+    assert_outcome(&f, &body, "duplicate").await;
+    until(|| f.creates().len() == 2).await;
+    updates.send(created("reply")).unwrap();
+    updates.send(error(Some(&f.appends()[0].0))).unwrap();
+    updates.send(finished("reply")).unwrap();
+    until(|| f.creates().len() == 3).await;
+    updates.send(created("retried")).unwrap();
+    updates.send(error(Some(&f.appends()[1].0))).unwrap();
+    updates.send(finished("retried")).unwrap();
+    turns().await;
+
+    let live = live(&f);
+    let reply = serde_json::from_value(body["params"].clone()).unwrap();
+    live.closing.store(true, Ordering::Release);
+    assert_eq!(f.f.calls.voice_reply(reply), "no_call");
+    live.closing.store(false, Ordering::Release);
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+
+    let request = f.request();
+    let captured = capture.0.lock().unwrap();
+    let events = |message| {
+        captured
+            .iter()
+            .filter(|fields| fields.get("message").is_some_and(|text| text == message))
+            .collect::<Vec<_>>()
+    };
+    let received = events("voice reply received");
+    let send_id = id.as_str().unwrap();
+    let agent = request.agent_id.as_str();
+    let call = Some(request.call_id.as_str());
+    let expected = [
+        (
+            missing.as_str().unwrap(),
+            agent,
+            "no_call",
+            None,
+            Some("send_not_found"),
+        ),
+        (
+            send_id,
+            "invented-other-agent",
+            "no_call",
+            None,
+            Some("agent_or_session_mismatch"),
+        ),
+        (send_id, agent, "accepted", call, None),
+        (send_id, agent, "duplicate", call, None),
+        (send_id, agent, "no_call", None, Some("call_closing")),
+    ];
+    assert_eq!(received.len(), expected.len(), "voice reply received");
+    for (fields, (send_id, agent, outcome, call_id, reason)) in received.into_iter().zip(expected) {
+        assert_eq!(fields["level"], "INFO");
+        assert_eq!(fields["send_id"], send_id);
+        assert_eq!(fields["agent_id"], agent);
+        assert_eq!(fields["outcome"], outcome);
+        assert_eq!(fields.get("call_id").map(String::as_str), call_id);
+        assert_eq!(fields.get("reason").map(String::as_str), reason);
+    }
+
+    let spoken = events("voice reply spoken");
+    assert_eq!(spoken.len(), 2, "voice reply spoken");
+    for (fields, retried) in spoken.into_iter().zip(["false", "true"]) {
+        assert_eq!(fields["level"], "INFO");
+        assert_eq!(fields["call_id"], request.call_id);
+        assert_eq!(fields["agent_id"], agent);
+        assert_eq!(fields["retried"], retried);
+    }
+
+    let rejected = events("voice reply write rejected");
+    assert_eq!(rejected.len(), 2, "voice reply write rejected");
+    for (fields, will_retry) in rejected.into_iter().zip(["true", "false"]) {
+        assert_eq!(fields["level"], "WARN");
+        assert_eq!(fields["call_id"], request.call_id);
+        assert_eq!(fields["will_retry"], will_retry);
+    }
+    assert!(captured.iter().all(|fields| {
+        !fields.contains_key("text") && fields.values().all(|value| !value.contains(TEXT))
+    }));
+}

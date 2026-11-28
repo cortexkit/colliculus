@@ -53,31 +53,54 @@ impl Replies {
 
 impl Calls {
     pub(crate) fn voice_reply(&self, reply: VoiceReply) -> &'static str {
+        let received = |outcome, call_id: Option<&str>, reason: Option<&str>| {
+            tracing::info!(
+                send_id = %reply.send_id,
+                agent_id = %reply.agent_id,
+                outcome,
+                call_id,
+                reason,
+                "voice reply received"
+            );
+            outcome
+        };
+        let mut closing = false;
+        let mut mismatch = false;
         for live in self.live.lock().unwrap().values() {
             let mut replies = live.replies.lock().unwrap();
-            if live.closing.load(Ordering::Acquire) || *live.end.borrow() {
-                continue;
-            }
             let Some(send) = replies.sends.get(&reply.send_id) else {
                 continue;
             };
             if send.agent != reply.agent_id || send.session != reply.session {
+                mismatch = true;
+                continue;
+            }
+            if live.closing.load(Ordering::Acquire) || *live.end.borrow() {
+                closing = true;
                 continue;
             }
             let original = send.original.clone();
             // The original send and its resend share one spoken answer, even
             // when a second say has a different call key.
             if !replies.answered.insert(original) {
-                return "duplicate";
+                return received("duplicate", Some(&live.log.call_id), None);
             }
             replies.pending.push_back(Speech {
                 text: reply.item_text(),
                 retried: false,
             });
+            let outcome = received("accepted", Some(&live.log.call_id), None);
             live.context_wake.notify_one();
-            return "accepted";
+            return outcome;
         }
-        "no_call"
+        let reason = if closing {
+            "call_closing"
+        } else if mismatch {
+            "agent_or_session_mismatch"
+        } else {
+            "send_not_found"
+        };
+        received("no_call", None, Some(reason))
     }
 }
 

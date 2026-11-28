@@ -234,6 +234,12 @@ impl Runtime {
             let Some(speech) = live.replies.lock().unwrap().pending.pop_front() else {
                 return;
             };
+            tracing::info!(
+                call_id = %live.log.call_id,
+                agent_id = %self.agent,
+                retried = speech.retried,
+                "voice reply spoken"
+            );
             Write::ReplyAppend(speech)
         };
         self.start_write(
@@ -630,7 +636,13 @@ impl Runtime {
                     // The vendor does not confirm the reply was appended, so a
                     // response may start before a late rejection arrives.
                     self.reply_append.take_if(|waiting| waiting == id);
-                    if !speech.retried {
+                    let will_retry = !speech.retried;
+                    tracing::warn!(
+                        call_id = %live.log.call_id,
+                        will_retry,
+                        "voice reply write rejected"
+                    );
+                    if will_retry {
                         speech.retried = true;
                         live.replies.lock().unwrap().pending.push_front(speech);
                     }
