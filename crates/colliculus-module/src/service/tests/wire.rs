@@ -1188,11 +1188,16 @@ async fn supervised_child() {
         return;
     };
     if mode == "real" {
-        lifecycle::startup(crate::config::Config {
-            usage_reader: "reserved:callosum".into(),
-            context_readers: vec![],
-            ..crate::config::Config::default()
-        })
+        use colliculus_core::clock::{Clock, SystemClock};
+
+        lifecycle::startup(
+            crate::config::Config {
+                usage_reader: "reserved:callosum".into(),
+                context_readers: vec![],
+                ..crate::config::Config::default()
+            },
+            SystemClock.now_ms(),
+        )
         .await
         .unwrap();
         return;

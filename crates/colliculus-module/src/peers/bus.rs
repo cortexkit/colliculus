@@ -4,6 +4,7 @@ mod tests;
 pub mod wakes;
 use async_trait::async_trait;
 use colliculus_core::usage::UsageService;
+use cortexkit_bus_client::ConnectionState;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -62,13 +63,29 @@ pub struct Health {
 }
 
 #[derive(Default)]
+struct Connection {
+    bus: Option<Arc<dyn Bus>>,
+    unreachable_since_ms: Option<u64>,
+}
+
+#[derive(Default)]
 pub struct BusSession {
-    bus: RwLock<Option<Arc<dyn Bus>>>,
+    connection: RwLock<Connection>,
     health: Mutex<Health>,
     tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl BusSession {
+    pub(crate) fn starting_at(started_ms: u64) -> Self {
+        Self {
+            connection: RwLock::new(Connection {
+                unreachable_since_ms: Some(started_ms),
+                ..Connection::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn set_route_fact_stream(&self, enabled: bool) {
         self.health.lock().unwrap().route_fact_stream = enabled;
     }
@@ -92,25 +109,54 @@ impl BusSession {
     }
 
     pub fn install(&self, bus: Arc<dyn Bus>) {
-        *self.bus.write().unwrap() = Some(bus);
-        self.health.lock().unwrap().connected = true;
+        *self.connection.write().unwrap() = Connection {
+            bus: Some(bus),
+            unreachable_since_ms: None,
+        };
+    }
+
+    pub(crate) fn observe_connection(&self, state: ConnectionState) {
+        // Use the client's timestamp: a watch can skip a brief Connected
+        // state, but the next outage has its own start time.
+        let since = match state {
+            ConnectionState::Connected => None,
+            ConnectionState::Reconnecting { since_unix_ms } => Some(since_unix_ms),
+            _ => return,
+        };
+        self.connection.write().unwrap().unreachable_since_ms = since;
+    }
+
+    pub(crate) fn connect_failed(&self, attempted_ms: u64) {
+        self.connection
+            .write()
+            .unwrap()
+            .unreachable_since_ms
+            .get_or_insert(attempted_ms);
+        self.health.lock().unwrap().last_failure = Some("connect_failed");
     }
 
     pub fn health(&self) -> String {
-        self.health.lock().unwrap().connected = self
-            .bus
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|bus| bus.connected());
-        serde_json::to_string(&*self.health.lock().unwrap()).unwrap_or_default()
+        self.health_snapshot().0
+    }
+
+    pub(crate) fn health_snapshot(&self) -> (String, Option<u64>) {
+        let connection = self.connection.read().unwrap();
+        let mut health = self.health.lock().unwrap();
+        health.connected = connection.bus.as_ref().is_some_and(|bus| bus.connected());
+        (
+            serde_json::to_string(&*health).unwrap_or_default(),
+            connection.unreachable_since_ms,
+        )
     }
 
     pub fn disconnect(&self, reason: &'static str) {
-        *self.bus.write().unwrap() = None;
-        let mut h = self.health.lock().unwrap();
-        h.connected = false;
-        h.last_failure = Some(reason);
+        // Dropping a client is not itself a failed connection attempt.
+        self.connection.write().unwrap().bus = None;
+        self.health.lock().unwrap().last_failure = Some(reason);
+    }
+
+    fn bus(&self) -> Option<Arc<dyn Bus>> {
+        self.connection.read().unwrap().bus.clone()
     }
 
     pub async fn publish(
@@ -130,7 +176,7 @@ impl BusSession {
         body: Vec<u8>,
         budget: Duration,
     ) -> Result<bool, &'static str> {
-        let bus = self.bus.read().unwrap().clone();
+        let bus = self.bus();
         let result = if body.len() > 4096 {
             Err("body_too_large")
         } else if let Some(bus) = bus {
@@ -203,7 +249,7 @@ impl BusSession {
         let mut delay = Duration::from_millis(250);
         let mut logged = false;
         loop {
-            let bus = self.bus.read().unwrap().clone();
+            let bus = self.bus();
             let attached = match bus {
                 Some(bus) => bus.attach().await,
                 None => Err("bus_unavailable"),

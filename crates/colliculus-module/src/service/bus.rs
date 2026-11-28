@@ -1,7 +1,9 @@
 use crate::peers::bus::{Bus, BusSession, Delivery, Event, Reader, Settlement};
 use async_trait::async_trait;
-use cortexkit_bus_client::{BusClient, BusClientOptions, EventItem};
+use colliculus_core::clock::Clock;
+use cortexkit_bus_client::{BusClient, BusClientOptions, ConnectionState, EventItem};
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 struct LocalBus(BusClient);
 
@@ -78,24 +80,45 @@ impl Settlement for LocalSettlement {
     }
 }
 
-pub(super) async fn connect(session: Arc<BusSession>, consumer: Arc<subc_client_rs::SubcConsumer>) {
+pub(super) async fn connect(
+    session: Arc<BusSession>,
+    consumer: Arc<subc_client_rs::SubcConsumer>,
+    clock: &dyn Clock,
+) {
     let mut delay = Duration::from_millis(250);
     loop {
         let options = BusClientOptions::new("colliculus").expect("valid module name");
+        let attempted_ms = clock.now_ms();
         match BusClient::connect(consumer.clone(), options).await {
             Ok(client) => {
-                let mut changes = client.connection_changes();
+                let states = client.connection_state();
+                let changes = client.connection_changes();
                 session.install(Arc::new(LocalBus(client)));
-                // BusClient replaces ended connections and rebinds readers during
-                // outages. Only a closed change stream means maintenance has
-                // stopped and requires a fresh client here.
-                while changes.changed().await.is_ok() {}
-                session.disconnect("maintenance_stopped");
+                watch_connection(&session, states, changes).await;
                 delay = Duration::from_millis(250);
             }
-            Err(_) => session.disconnect("connect_failed"),
+            Err(_) => session.connect_failed(attempted_ms),
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(120));
     }
+}
+
+pub(super) async fn watch_connection(
+    session: &BusSession,
+    mut states: watch::Receiver<ConnectionState>,
+    mut replacements: watch::Receiver<u64>,
+) {
+    loop {
+        session.observe_connection(*states.borrow_and_update());
+        tokio::select! {
+            // Record an unseen state before handling maintenance shutdown.
+            biased;
+            result = states.changed() => if result.is_err() { break; },
+            // The maintenance task owns the sender that announces replacement
+            // connections. When it drops the sender, the caller must rebuild.
+            result = replacements.changed() => if result.is_err() { break; },
+        }
+    }
+    session.disconnect("maintenance_stopped");
 }

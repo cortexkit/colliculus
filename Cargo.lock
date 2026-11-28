@@ -253,7 +253,7 @@ dependencies = [
  "colliculus-engines",
  "cortexkit-agent-identity",
  "cortexkit-bus-client",
- "cortexkit-bus-naming 0.4.0",
+ "cortexkit-bus-naming 0.4.5",
  "cortexkit-claustrum-client",
  "cortexkit-log",
  "cortexkit-project-identity",
@@ -328,9 +328,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.1.20"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dbdeb7a423ebdbd54ea53e85a337148f586a14c4081b80d12579b5958e30696"
+checksum = "566b876fa400bab6e29278c9c4ab94cafe97f36b192ca2d3c07356fe275c2678"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -351,9 +351,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.4.0"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be84df2874202cd171f19acd2a38f6e13db498b31813a0f0e7a6e91235ddcc54"
+checksum = "8567a3bdaf332e0959806dca5c582cbd419338cd02b341d83d4432c554c3283d"
 
 [[package]]
 name = "cortexkit-bus-naming"

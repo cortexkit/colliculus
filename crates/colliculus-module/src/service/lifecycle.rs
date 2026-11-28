@@ -94,7 +94,7 @@ pub(super) fn secure_store_path(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
+pub(super) async fn startup(config: Config, started_ms: u64) -> Result<(), Refusal> {
     let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
     let consumer = Arc::new(
@@ -102,7 +102,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
             .await
             .map_err(|_| internal_error("consumer connection unavailable"))?,
     );
-    let bus = Arc::new(crate::peers::bus::BusSession::default());
+    let bus = Arc::new(crate::peers::bus::BusSession::starting_at(started_ms));
     let routing = Arc::new(
         RoutingClient::new(Arc::new(
             super::routing_transport::RoutingTransport::with_consumer(
@@ -193,7 +193,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
                 stream_engines: None,
                 realtime_engines: None,
                 store,
-                clock,
+                clock: clock.clone(),
                 routing,
                 vault,
                 inventory: sets.inventory.clone(),
@@ -225,7 +225,7 @@ pub(super) async fn startup(config: Config) -> Result<(), Refusal> {
     };
     let result = tokio::select! {
         result = serve(handler) => result,
-        _ = super::bus::connect(bus, consumer.clone()) => Ok(()),
+        _ = super::bus::connect(bus, consumer.clone(), clock.as_ref()) => Ok(()),
         _ = refresh => Ok(()),
     };
     consumer.close().await;

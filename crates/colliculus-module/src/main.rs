@@ -1,5 +1,8 @@
+use colliculus_core::clock::{Clock, SystemClock};
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let started_ms = SystemClock.now_ms();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("{}", colliculus_module::version::version());
         return std::process::ExitCode::SUCCESS;
@@ -31,7 +34,7 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    match colliculus_module::service::startup(config).await {
+    match colliculus_module::service::startup(config, started_ms).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(refusal) => {
             eprintln!("{}: {}", refusal.code, refusal.message);

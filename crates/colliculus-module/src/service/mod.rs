@@ -63,7 +63,7 @@ pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
     store.migrate(&migrations)
 }
 
-pub async fn startup(config: Config) -> Result<(), Refusal> {
+pub async fn startup(config: Config, started_ms: u64) -> Result<(), Refusal> {
     if std::env::args().nth(1).as_deref() == Some("--manifest") {
         println!(
             "{}",
@@ -71,6 +71,6 @@ pub async fn startup(config: Config) -> Result<(), Refusal> {
         );
         return Ok(());
     }
-    lifecycle::startup(config).await
+    lifecycle::startup(config, started_ms).await
 }
 mod bus;

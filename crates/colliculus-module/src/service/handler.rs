@@ -41,6 +41,7 @@ use crate::peers::RoutingPeer;
 /// (5 s for an unreachable peer).
 const ROUTING_RETRY_MIN_MS: u64 = 250;
 const ROUTING_RETRY_MAX_MS: u64 = 5_000;
+const BUS_DEGRADED_AFTER_MS: u64 = 60_000;
 
 pub struct Services {
     pub calls: Option<Arc<crate::realtime::Calls>>,
@@ -1082,18 +1083,23 @@ impl ModuleHandler for Handler {
         } else {
             "startup recovery pending"
         });
-        // Name every engine missing from the declaration and why, so a
-        // placement check can see a dropped engine without the store or logs.
-        // The count comes from the live engine set, not the startup facts, so
-        // it follows engines that key or catalog changes add or withdraw.
-        if let Some(bus) = self.0.bus.get() {
-            detail.push_str(&format!("; bus {}", bus.health()));
+        let bus_unreachable_age_ms = self.0.bus.get().and_then(|bus| {
+            let (bus_detail, unreachable_since_ms) = bus.health_snapshot();
+            detail.push_str(&format!("; bus {bus_detail}"));
+            unreachable_since_ms.map(|since| self.0.services.clock.now_ms().saturating_sub(since))
+        });
+        let bus_unreachable =
+            bus_unreachable_age_ms.is_some_and(|age| age >= BUS_DEGRADED_AFTER_MS);
+        if bus_unreachable {
+            detail.push_str("; bus_unreachable");
         }
         detail.push_str(&format!(
             "; realtime lane in-use {} limit {}",
             self.0.realtime_lane.in_use(),
             self.0.realtime_lane.limit()
         ));
+        // Explain why engines are missing from the live declaration without
+        // requiring an operator to inspect the store or logs.
         if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
             detail.push_str(&format!("; {} engines declared", snapshot.runnable.len()));
             for (engine, reason) in &snapshot.unavailable {
@@ -1104,7 +1110,7 @@ impl ModuleHandler for Handler {
             // Zero engines stays Ok: a machine whose vault holds no speech, image
             // or video provider key is a valid setup, and the detail already
             // names why each engine is missing.
-            status: if ready {
+            status: if ready && !bus_unreachable {
                 HealthStatus::Ok
             } else {
                 HealthStatus::Degraded
@@ -1112,6 +1118,7 @@ impl ModuleHandler for Handler {
             detail: Some(detail),
             metrics: Some(serde_json::json!({
                 "feed_witness_stale": self.0.services.usage.feed_witness_stale(),
+                "bus_unreachable_age_ms": bus_unreachable_age_ms,
             })),
         }
     }

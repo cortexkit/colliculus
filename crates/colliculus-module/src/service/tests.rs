@@ -1,6 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use colliculus_core::{
+    clock::{Clock, SystemClock},
     context::ContextService,
     jobs::JobService,
     objects::{ObjectService, UploadAppendHead},
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use subc_client_rs::{HealthStatus, ModuleHandler};
 
+mod bus_health;
 mod realtime;
 
 #[cfg(feature = "test-fakes")]
@@ -323,6 +325,10 @@ impl crate::peers::RoutingPeer for Recording {
 }
 
 fn assembly(recording: &Arc<Recording>) -> Handler {
+    assembly_with_clock(recording, Arc::new(SystemClock))
+}
+
+fn assembly_with_clock(recording: &Arc<Recording>, clock: Arc<dyn Clock>) -> Handler {
     Handler::new(Services {
         calls: None,
         streams: None,
@@ -331,7 +337,7 @@ fn assembly(recording: &Arc<Recording>) -> Handler {
         usage: recording.clone(),
         context: recording.clone(),
         routing: recording.clone(),
-        clock: Arc::new(colliculus_core::clock::SystemClock),
+        clock,
     })
 }
 
