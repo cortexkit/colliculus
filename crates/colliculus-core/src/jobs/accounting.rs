@@ -1,5 +1,6 @@
 //! Transaction-scoped job operations for atomic attempt accounting.
 
+use crate::store::read_optional_u64;
 use cortexkit_role_media::{
     describe::Engine,
     errors::{truncate_failure_message, Failure, Refusal},
@@ -33,7 +34,7 @@ pub fn accounting_snapshot_in_transaction(
         [job_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?, row.get::<_, Option<u64>>(7)?, row.get::<_, Option<String>>(8)?)),
+            row.get::<_, Option<String>>(6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?)),
     ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
@@ -101,7 +102,8 @@ pub fn terminal_in_transaction(
         "UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status='running'",
         params![job_id, status,
             failure.map(|value| serde_json::to_string(&value)).transpose().map_err(|_| storage())?,
-            output.map(|value| serde_json::to_string(&value)).transpose().map_err(|_| storage())?, ended_at_ms],
+            output.map(|value| serde_json::to_string(&value)).transpose().map_err(|_| storage())?,
+            i64::try_from(ended_at_ms).map_err(|_| storage())?],
     ).map_err(|_| storage())?;
     accounting_snapshot_in_transaction(tx, job_id)
 }

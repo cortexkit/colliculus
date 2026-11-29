@@ -227,7 +227,7 @@ impl Fixture {
             .unwrap();
         serde_json::from_str(&state).unwrap()
     }
-    fn count(&self, table: &str) -> u64 {
+    fn count(&self, table: &str) -> i64 {
         self.store
             .lock()
             .unwrap()
@@ -261,7 +261,7 @@ async fn admission_refusal_converts_absolute_retry_hint_at_the_module_clock() {
                 .lock()
                 .unwrap()
                 .connection()
-                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
             0
         );

@@ -3,7 +3,7 @@ use crate::{
     clock::Clock,
     objects::ObjectService,
     routing::{AdmissionState, AdmissionWork, RoutingService},
-    store::{Migration, Store},
+    store::{read_optional_u64, read_u64, Migration, Store},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{
@@ -172,14 +172,14 @@ impl Row {
                 request: serde_json::from_str(&request).map_err(parse)?,
                 engine,
                 account_provider,
-                decoded_duration_ms: row.get(5)?,
+                decoded_duration_ms: read_optional_u64(row, 5)?,
                 origin: row
                     .get::<_, Option<String>>(14)?
                     .map(|_| JobOrigin::OperatorEval),
             },
             status: row.get(6)?,
             slot: row.get(7)?,
-            deadline: row.get(8)?,
+            deadline: read_optional_u64(row, 8)?,
             failure: failure
                 .map(|value| serde_json::from_str(&value))
                 .transpose()
@@ -188,7 +188,7 @@ impl Row {
                 .map(|value| serde_json::from_str(&value))
                 .transpose()
                 .map_err(parse)?,
-            ended_at: row.get(11)?,
+            ended_at: read_optional_u64(row, 11)?,
             objects_linked: row.get(12)?,
             objects_ended: row.get(13)?,
         })
@@ -375,7 +375,12 @@ impl Jobs {
             return Ok(None);
         };
         let store = self.0.store.lock().map_err(|_| storage())?;
-        let (count, first): (u64, Option<u64>) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![row.run.engine.provider, now.checked_sub(60_000)], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db)?;
+        let cutoff = now
+            .checked_sub(60_000)
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| storage())?;
+        let (count, first) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![row.run.engine.provider, cutoff], |row| Ok((read_u64(row, 0)?, read_optional_u64(row, 1)?))).map_err(db)?;
         Ok(if count >= limit {
             Some(first.map_or(u64::MAX, |first| first.saturating_add(60_000)))
         } else {
@@ -455,7 +460,7 @@ impl Jobs {
         let now = self.0.clock.now_ms();
         let changed = {
             let store = self.0.store.lock().map_err(|_| storage())?;
-            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.map(|failure| serde_json::to_string(&failure)).transpose().map_err(|_| storage())?, output.map(|output| serde_json::to_string(&output)).transpose().map_err(|_| storage())?, now]).map_err(db)? != 0
+            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.map(|failure| serde_json::to_string(&failure)).transpose().map_err(|_| storage())?, output.map(|output| serde_json::to_string(&output)).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?]).map_err(db)? != 0
         };
         if changed {
             self.refresh()?;
@@ -528,7 +533,7 @@ impl Jobs {
             let now = self.0.clock.now_ms();
             for row in self.select_rows(
                 "WHERE status IN ('queued','running') AND deadline_at_ms<=?1",
-                [now.min(i64::MAX as u64)],
+                [i64::try_from(now).unwrap_or(i64::MAX)],
             )? {
                 self.terminal(
                     &row.run.job_id,
@@ -581,7 +586,10 @@ impl Jobs {
                     if !row.run.engine.local {
                         tx.execute(
                             "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
-                            params![row.run.engine.provider, now],
+                            params![
+                                row.run.engine.provider,
+                                i64::try_from(now).map_err(|_| storage())?
+                            ],
                         )
                         .map_err(db)?;
                     }
@@ -741,7 +749,7 @@ impl Jobs {
         let now = self.0.clock.now_ms();
         let deadline = request
             .deadline_ms
-            .map(|duration| now.saturating_add(duration).min(i64::MAX as u64));
+            .map(|duration| i64::try_from(now.saturating_add(duration)).unwrap_or(i64::MAX));
         let persisted = (|| -> Result<(), Refusal> {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             let tx = store.transaction().map_err(db)?;
@@ -754,7 +762,12 @@ impl Jobs {
                         .reference_for_job_in_transaction(&tx, principal, value, &field, &id)?;
                 }
             }
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration_ms, now, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
+            let decoded_duration = decoded_duration_ms
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| storage())?;
+            let accepted_at = i64::try_from(now).map_err(|_| storage())?;
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(())
         })();

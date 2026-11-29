@@ -240,7 +240,7 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 self.handler.settle().await.unwrap();
-                let count: u64 = self
+                let count: i64 = self
                     .store
                     .lock()
                     .unwrap()
@@ -661,7 +661,7 @@ async fn active_run_refuses_second_start_preserves_phone_slot_and_shutdown_abort
         )
         .unwrap();
     assert_eq!(slot, "interactive");
-    let count: u64 = fixture
+    let count: i64 = fixture
         .store
         .lock()
         .unwrap()

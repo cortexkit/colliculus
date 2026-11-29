@@ -103,7 +103,7 @@ async fn isolated_stores_shared_peer_clock_and_capabilities() {
         .connection()
         .execute("CREATE TABLE isolated_marker (value INTEGER)", [])
         .unwrap();
-    let count: u64 = second
+    let count: i64 = second
         .fixtures
         .store
         .lock()

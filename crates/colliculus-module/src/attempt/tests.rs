@@ -632,7 +632,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
                 .unwrap()
                 .connection()
                 .query_row("SELECT count(*) FROM usage_attempts", [], |row| row
-                    .get::<_, u64>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );

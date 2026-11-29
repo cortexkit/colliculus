@@ -415,7 +415,7 @@ async fn module_clock_deletes_idle_uploads_and_unreferenced_committed_bytes() {
         .unwrap_err();
     assert_eq!(error.refusal.unwrap()["code"], "unknown_object");
     for table in ["object_uploads", "object_values"] {
-        let count: u64 = subject
+        let count: i64 = subject
             .fixtures
             .store
             .lock()

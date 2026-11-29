@@ -1,7 +1,7 @@
 use super::{feed, UsageService};
 use crate::{
     jobs::{accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot},
-    store::{Migration, Store},
+    store::{read_u64, Migration, Store},
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -143,7 +143,7 @@ impl UsageService for Usage {
         let store = self.store.lock().map_err(|_| storage())?;
         let next = store.connection().query_row(
             "SELECT seq,bytes FROM usage_entries WHERE seq > (SELECT through_seq FROM usage_bus_cursor WHERE id=1) ORDER BY seq LIMIT 1",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
+            [], |row| Ok((read_u64(row, 0)?, row.get(1)?)),
         ).optional().map_err(|_| storage())?;
         Ok(next.map(|(seq, bytes)| entry(seq, bytes)))
     }
@@ -153,7 +153,7 @@ impl UsageService for Usage {
         let mut store = self.store.lock().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
         // Advance only the next entry; a failed publish cannot strand an earlier fact.
-        tx.execute("UPDATE usage_bus_cursor SET through_seq=?1 WHERE id=1 AND ?1=(SELECT MIN(seq) FROM usage_entries WHERE seq>through_seq)", [seq]).map_err(|_| storage())?;
+        tx.execute("UPDATE usage_bus_cursor SET through_seq=?1 WHERE id=1 AND ?1=(SELECT MIN(seq) FROM usage_entries WHERE seq>through_seq)", [i64::try_from(seq).map_err(|_| storage())?]).map_err(|_| storage())?;
         tx.commit().map_err(|_| storage())
     }
 
@@ -174,19 +174,19 @@ impl UsageService for Usage {
             .query_row(
                 "SELECT through_seq FROM usage_watermark WHERE id=1",
                 [],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
             .map_err(|_| storage())?;
-        let after = request.after_seq.unwrap_or(0).max(watermark);
-        if after > i64::MAX as u64 {
+        let Ok(after) = i64::try_from(request.after_seq.unwrap_or(0).max(watermark)) else {
             return Ok(answer);
-        }
+        };
+        let limit = i64::try_from(request.limit).map_err(|_| storage())?;
         let mut statement = conn
             .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
             .map_err(|_| storage())?;
         let rows = statement
-            .query_map(params![after, request.limit], |row| {
-                Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            .query_map(params![after, limit], |row| {
+                Ok((read_u64(row, 0)?, row.get::<_, Vec<u8>>(1)?))
             })
             .map_err(|_| storage())?;
         for row in rows {
@@ -223,20 +223,20 @@ impl UsageService for Usage {
             .query_row(
                 "SELECT through_seq FROM usage_watermark WHERE id=1",
                 [],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
             .map_err(|_| storage())?;
         let highest = tx
             .query_row(
                 "SELECT COALESCE(MAX(seq),0) FROM usage_entries",
                 [],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
             .map_err(|_| storage())?;
         let answer = usage_ack(request.through_seq, watermark, highest).map_err(check_error)?;
         tx.execute(
             "UPDATE usage_watermark SET through_seq=?1 WHERE id=1",
-            [answer.acked_through_seq],
+            [i64::try_from(answer.acked_through_seq).map_err(|_| storage())?],
         )
         .map_err(|_| storage())?;
         tx.commit().map_err(|_| storage())?;

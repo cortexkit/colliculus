@@ -1,3 +1,4 @@
+use crate::store::read_u64;
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_media::usage::UsageFeed;
 use rusqlite::Connection;
@@ -12,7 +13,7 @@ pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
         "SELECT feed_id, (SELECT COALESCE(MAX(seq),0) FROM usage_entries) \
          FROM usage_feed_identity WHERE singleton=1",
         [],
-        |row| Ok(UsageFeed::new(row.get(0)?, row.get(1)?)),
+        |row| Ok(UsageFeed::new(row.get(0)?, read_u64(row, 1)?)),
     )
 }
 

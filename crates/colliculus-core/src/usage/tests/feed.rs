@@ -82,6 +82,54 @@ async fn upgraded_store_mints_feed_id_without_resetting_sequences() {
 }
 
 #[tokio::test]
+async fn reopened_store_preserves_wide_usage_sequences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let mut legacy = Store::open(&path).unwrap();
+    legacy.migrate(crate::usage::migrations()).unwrap();
+    legacy
+        .connection()
+        .execute_batch(
+            "INSERT INTO usage_entries(seq, bytes) VALUES
+                (9223372036854775806, x'ff'), (9223372036854775807, x'ff');
+             UPDATE usage_watermark SET through_seq=9223372036854775806 WHERE id=1;
+             UPDATE usage_bus_cursor SET through_seq=9223372036854775806 WHERE id=1;",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let reopened = open(&path);
+    let seq = 9_223_372_036_854_775_807_u64;
+    let page = read(&reopened, 0, 2).await;
+    assert_eq!(page.feed.unwrap().head_seq, seq);
+    assert_eq!(page.last_seq, Some(seq));
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seq, seq);
+    assert_eq!(reopened.usage.bus_next().await.unwrap().unwrap().seq, seq);
+
+    reopened.usage.bus_advance(seq).await.unwrap();
+    let ack = reopened
+        .usage
+        .ack("reader", UsageAckRequest::new(seq))
+        .await
+        .unwrap();
+    assert_eq!(ack.acked_through_seq, seq);
+    let cursors: (i64, i64) = reopened
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT usage_watermark.through_seq, usage_bus_cursor.through_seq
+             FROM usage_watermark, usage_bus_cursor",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(cursors, (i64::MAX, i64::MAX));
+}
+
+#[tokio::test]
 async fn feed_head_reports_store_head_on_empty_and_paginated_replies() {
     let f = Fixture::new();
     let empty = read(&f, 0, 2).await;

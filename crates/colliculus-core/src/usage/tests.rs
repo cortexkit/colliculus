@@ -624,7 +624,7 @@ async fn feed_admission_limits_watermark_and_ack_boundaries() {
             .code,
         "invalid_params"
     );
-    let count: u64 = f
+    let count: i64 = f
         .store
         .lock()
         .unwrap()

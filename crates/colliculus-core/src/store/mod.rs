@@ -1,10 +1,24 @@
 //! SQLite storage with ordered, transactional migrations supplied by each module.
 
 use crate::usage::feed::Witness;
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, Row, Transaction};
 use std::path::Path;
 
 pub type StoreResult<T> = rusqlite::Result<T>;
+
+pub(crate) fn read_u64(row: &Row<'_>, column: usize) -> StoreResult<u64> {
+    unsigned_integer(row.get(column)?, column)
+}
+
+pub(crate) fn read_optional_u64(row: &Row<'_>, column: usize) -> StoreResult<Option<u64>> {
+    row.get::<_, Option<i64>>(column)?
+        .map(|value| unsigned_integer(value, column))
+        .transpose()
+}
+
+fn unsigned_integer(value: i64, column: usize) -> StoreResult<u64> {
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -116,6 +130,22 @@ mod tests {
             sql: "CREATE TABLE objects (id TEXT);",
         },
     ];
+
+    #[test]
+    fn bundled_sqlite_has_wal_reset_fix() {
+        let store = Store::in_memory().unwrap();
+        let version: String = store
+            .connection()
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+            .unwrap();
+        let parts: [u32; 3] = version
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(parts >= [3, 51, 3], "linked SQLite {version} is too old");
+    }
 
     #[test]
     fn module_migrations_are_ordered_persistent_and_idempotent() {

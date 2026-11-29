@@ -1,7 +1,7 @@
 use super::{ObjectService, UploadAppendHead};
 use crate::{
     clock::Clock,
-    store::{Migration, Store},
+    store::{read_optional_u64, read_u64, Migration, Store},
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -79,7 +79,7 @@ impl Objects {
                 )
                 .map_err(db_error)?;
             bytes.extend_from_slice(payload);
-            let received = bytes.len() as u64;
+            let received = u64::try_from(bytes.len()).map_err(|_| storage_error())?;
             tx.execute(
                 "UPDATE object_uploads SET payload=?2, idle_at=?3 WHERE id=?1",
                 params![head.upload_id, bytes, deadline(self.clock.now_ms())],
@@ -87,7 +87,10 @@ impl Objects {
             .map_err(db_error)?;
             tx.execute(
                 "UPDATE object_ids SET received=?2 WHERE id=?1",
-                params![head.upload_id, received],
+                params![
+                    head.upload_id,
+                    i64::try_from(received).map_err(|_| storage_error())?
+                ],
             )
             .map_err(db_error)?;
             Ok(UploadAppendAnswer::new(received))
@@ -127,10 +130,10 @@ fn check_error(error: CheckError) -> Refusal {
         result
     }
 }
-fn timestamp(now: u64) -> u64 {
-    now.min(i64::MAX as u64)
+fn timestamp(now: u64) -> i64 {
+    i64::try_from(now).unwrap_or(i64::MAX)
 }
-fn deadline(now: u64) -> u64 {
+fn deadline(now: u64) -> i64 {
     timestamp(now.saturating_add(RETENTION_MS))
 }
 
@@ -138,7 +141,7 @@ fn upload(tx: &Connection, principal: &str, id: &str) -> Result<(String, u64), R
     tx.query_row(
         "SELECT state, received FROM object_ids WHERE principal=?1 AND id=?2",
         params![principal, id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, read_u64(row, 1)?)),
     )
     .optional()
     .map_err(db_error)?
@@ -330,10 +333,12 @@ impl ObjectService for Objects {
                 _ => {}
             }
             check_read(&request, received).map_err(check_error)?;
+            let start = i64::try_from(request.offset + 1).map_err(|_| storage_error())?;
+            let length = i64::try_from(request.length).map_err(|_| storage_error())?;
             let bytes: Vec<u8> = tx
                 .query_row(
                     "SELECT coalesce(substr(payload, ?2, ?3), X'') FROM object_values WHERE id=?1",
-                    params![request.object_id, request.offset + 1, request.length],
+                    params![request.object_id, start, length],
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
@@ -359,7 +364,7 @@ impl ObjectService for Objects {
     }
 
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
-        self.transaction(|tx| tx.query_row(&format!("SELECT min(due) FROM (SELECT idle_at AS due FROM object_uploads UNION ALL SELECT due FROM ({VALUE_DEADLINES}))"), [], |row| row.get(0)).map_err(db_error))
+        self.transaction(|tx| tx.query_row(&format!("SELECT min(due) FROM (SELECT idle_at AS due FROM object_uploads UNION ALL SELECT due FROM ({VALUE_DEADLINES}))"), [], |row| read_optional_u64(row, 0)).map_err(db_error))
     }
 
     async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {

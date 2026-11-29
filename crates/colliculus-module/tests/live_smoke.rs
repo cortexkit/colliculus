@@ -193,14 +193,14 @@ fn allowed_measurements(provider: &str, measurements: &[Measurement]) -> bool {
     token_form || duration_form
 }
 
-fn record_for(store: &Store, after: u64, job_id: &str) -> (u64, UsageRecord) {
+fn record_for(store: &Store, after: i64, job_id: &str) -> (i64, UsageRecord) {
     let mut statement = store
         .connection()
         .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq")
         .unwrap();
     let rows = statement
         .query_map([after], |row| {
-            Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
         })
         .unwrap();
     let mut found = None;
@@ -234,7 +234,7 @@ async fn live_transcription() {
         .connection()
         .pragma_update(None, "query_only", true)
         .unwrap();
-    let after: u64 = store
+    let after: i64 = store
         .connection()
         .query_row(
             "SELECT COALESCE(MAX(seq),0) FROM usage_entries",
@@ -376,7 +376,7 @@ async fn live_transcription() {
     // Observe the consumer's persisted ack, never manufacture it by calling usage.ack.
     timeout(ack_timeout, async {
         loop {
-            let watermark: u64 = store
+            let watermark: i64 = store
                 .connection()
                 .query_row(
                     "SELECT through_seq FROM usage_watermark WHERE id=1",

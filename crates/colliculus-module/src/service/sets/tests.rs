@@ -633,8 +633,7 @@ async fn priced_stream_and_token_rows_are_declared_and_submit_refuses_the_model(
             .lock()
             .unwrap()
             .connection()
-            .query_row("SELECT count(*) FROM jobs", [], |row| row
-                .get::<_, usize>(0))
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
             .unwrap(),
         0
     );

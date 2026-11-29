@@ -41,7 +41,7 @@ impl Fixture {
                     ID,
                     serde_json::to_string(&metadata).unwrap(),
                     &[] as &[u8],
-                    RETENTION_MS
+                    i64::try_from(RETENTION_MS).unwrap()
                 ],
             )
             .unwrap();

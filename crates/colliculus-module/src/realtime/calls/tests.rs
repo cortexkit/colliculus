@@ -962,7 +962,7 @@ async fn ending_reads_only_items_already_open_and_commits_usage_before_answering
     assert_eq!(f.row().usage.provider, "openai");
     assert_eq!(f.row().usage.model, "gpt-live-transcribe");
     until(|| f.releases() == 1).await;
-    let count: u64 = f
+    let count: i64 = f
         .calls
         .inputs
         .store

@@ -52,7 +52,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn entries(&self) -> Vec<(u64, UsageRecord)> {
+    fn entries(&self) -> Vec<(i64, UsageRecord)> {
         let db = self.db.lock().unwrap();
         let mut statement = db
             .connection()
@@ -814,7 +814,7 @@ fn confirmed_binding_and_key_survive_without_any_unattached_token_record() {
         let f = Fixture::open(Store::open(&path).unwrap());
         key = f.live.token_reference_key(&random()).unwrap();
         assert_eq!(format!("{key:?}"), "TokenReferenceKey([REDACTED])");
-        let count: u64 =
+        let count: i64 =
             f.db.lock()
                 .unwrap()
                 .connection()
@@ -931,7 +931,7 @@ async fn usage_finalize_accepts_non_job_records_without_job_templates() {
         2
     );
     assert!(usage.finalize(call).await.is_err());
-    let attempts: u64 =
+    let attempts: i64 =
         f.db.lock()
             .unwrap()
             .connection()
@@ -943,7 +943,7 @@ async fn usage_finalize_accepts_non_job_records_without_job_templates() {
     wrong.status = UsageStatus::Ended;
     wrong.principal = "bob".into();
     assert!(usage.finalize(wrong).await.is_err());
-    let count: u64 =
+    let count: i64 =
         f.db.lock()
             .unwrap()
             .connection()

@@ -469,7 +469,7 @@ async fn settle_and_restart_sync_retention_for_ended_jobs() {
             .unwrap();
 
         // An attempt can commit the outcome before the lane syncs object retention.
-        let ended_at = 1234_u64;
+        let ended_at = 1234_i64;
         f.store
             .lock()
             .unwrap()
@@ -487,7 +487,7 @@ async fn settle_and_restart_sync_retention_for_ended_jobs() {
             f.jobs.settle().await.unwrap();
         }
         let store = f.store.lock().unwrap();
-        let retained: (bool, Option<u64>) = store
+        let retained: (bool, Option<i64>) = store
             .connection()
             .query_row(
                 "SELECT jobs.objects_ended, refs.ended_at FROM jobs
@@ -633,7 +633,7 @@ async fn reserved_work_stays_queued_and_cancel_or_restart_writes_no_attempt_reco
                 .unwrap()
                 .connection()
                 .query_row("SELECT count(*) FROM usage_attempts", [], |row| row
-                    .get::<_, u64>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );
@@ -1473,7 +1473,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
         assert_eq!(
             store
                 .connection()
-                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, u64>(0))
+                .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
             0
         );
@@ -1481,7 +1481,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             store
                 .connection()
                 .query_row("SELECT count(*) FROM object_job_references", [], |row| row
-                    .get::<_, u64>(
+                    .get::<_, i64>(
                     0
                 ))
                 .unwrap(),

@@ -777,7 +777,8 @@ fn remember_end(
 ) -> Result<(), Refusal> {
     tx.execute(
         "INSERT OR IGNORE INTO realtime_ended_calls(principal,call_id,answer,ended_at_ms) VALUES (?1,?2,?3,?4)",
-        params![principal, answer.call_id, serde_json::to_vec(answer).map_err(|_| storage())?, now_ms],
+        params![principal, answer.call_id, serde_json::to_vec(answer).map_err(|_| storage())?,
+            i64::try_from(now_ms).map_err(|_| storage())?],
     ).map_err(|_| storage())?;
     Ok(())
 }
