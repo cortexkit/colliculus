@@ -21,6 +21,7 @@ base64.workspace = true
 cortexkit-agent-identity.workspace = true
 cortexkit-project-identity.workspace = true
 cortexkit-log.workspace = true
+cortexkit-store-types.workspace = true
 cortexkit-bus-client.workspace = true
 cortexkit-bus-naming.workspace = true
 async-nats.workspace = true

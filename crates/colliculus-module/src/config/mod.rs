@@ -148,30 +148,30 @@ impl Config {
         Ok(())
     }
 
-    /// Resolve once so tests can supply an environment without changing the process environment.
+    /// `explicit` is `COLLICULUS_CONFIG_PATH`; `config_home` is the CortexKit
+    /// config folder every module shares, which on Windows is the roaming
+    /// app-data folder rather than `~/.config`.
     pub fn path_from(
-        mut get: impl FnMut(&str) -> Option<OsString>,
+        explicit: Option<OsString>,
+        config_home: &Path,
     ) -> Result<PathBuf, ConfigError> {
-        if let Some(path) = get("COLLICULUS_CONFIG_PATH") {
+        if let Some(path) = explicit {
             if path.is_empty() {
                 return Err(ConfigError("COLLICULUS_CONFIG_PATH: path is empty".into()));
             }
             return Ok(path.into());
         }
-        let base =
-            if let Some(path) = get("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
-                PathBuf::from(path)
-            } else {
-                PathBuf::from(get("HOME").or_else(|| get("USERPROFILE")).ok_or_else(|| {
-                    ConfigError("HOME: needed when XDG_CONFIG_HOME is unset".into())
-                })?)
-                .join(".config")
-            };
-        Ok(base.join("cortexkit/colliculus/config.toml"))
+        Ok(config_home
+            .join("cortexkit")
+            .join("colliculus")
+            .join("config.toml"))
     }
 
     pub fn load() -> Result<Self, ConfigError> {
-        Self::load_path(&Self::path_from(|key| std::env::var_os(key))?)
+        Self::load_path(&Self::path_from(
+            std::env::var_os("COLLICULUS_CONFIG_PATH"),
+            Path::new(&cortexkit_store_types::resolve_config_home()),
+        )?)
     }
 
     pub fn load_path(path: &Path) -> Result<Self, ConfigError> {
@@ -258,34 +258,19 @@ mod tests {
     }
 
     #[test]
-    fn path_precedence_is_explicit_then_xdg_then_home() {
-        for (environment, expected) in [
-            (
-                vec![
-                    ("COLLICULUS_CONFIG_PATH", "explicit.toml"),
-                    ("XDG_CONFIG_HOME", "xdg"),
-                    ("HOME", "home"),
-                ],
-                PathBuf::from("explicit.toml"),
-            ),
-            (
-                vec![("XDG_CONFIG_HOME", "xdg"), ("HOME", "home")],
-                PathBuf::from("xdg/cortexkit/colliculus/config.toml"),
-            ),
-            (
-                vec![("HOME", "home")],
-                PathBuf::from("home/.config/cortexkit/colliculus/config.toml"),
-            ),
-        ] {
-            assert_eq!(
-                Config::path_from(|key| environment
-                    .iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| OsString::from(value)))
-                .unwrap(),
-                expected
-            );
-        }
+    fn explicit_path_wins_over_the_fleet_config_home() {
+        let home = Path::new("config-home");
+        assert_eq!(
+            Config::path_from(Some("explicit.toml".into()), home).unwrap(),
+            PathBuf::from("explicit.toml")
+        );
+        assert_eq!(
+            Config::path_from(None, home).unwrap(),
+            home.join("cortexkit")
+                .join("colliculus")
+                .join("config.toml")
+        );
+        assert!(Config::path_from(Some(OsString::new()), home).is_err());
     }
 
     #[test]

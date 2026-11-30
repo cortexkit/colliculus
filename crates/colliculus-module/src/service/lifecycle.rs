@@ -55,13 +55,11 @@ pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
     Ok(CallOptions::default())
 }
 
+/// The CortexKit data folder for this module, the one its logs also use, so
+/// the store resolves on every system (local app data on Windows, where `HOME`
+/// is usually unset).
 fn store_path() -> Result<PathBuf, Refusal> {
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or_else(|| internal_error("data directory unavailable"))?;
-    Ok(root.join("cortexkit/colliculus/media.sqlite"))
+    Ok(PathBuf::from(cortexkit_store_types::module_data_dir("colliculus")).join("media.sqlite"))
 }
 
 /// The store holds transcripts and uploaded audio, so its folder is owner-only
