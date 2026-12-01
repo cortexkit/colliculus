@@ -1,7 +1,29 @@
 use colliculus_core::clock::{Clock, SystemClock};
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    // On Windows, other programs running as the same user could otherwise
+    // suspend or rewrite this module's threads; protect each one this module
+    // starts, first thing. A failure means a broken environment, so the module
+    // stops rather than run unprotected. Elsewhere these calls do nothing.
+    if let Err(error) = subc_os::protect_current_thread() {
+        eprintln!("could not protect the main thread: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(|| subc_os::protect_current_thread().expect("protect runtime thread"))
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("could not start the async runtime: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(run())
+}
+
+async fn run() -> std::process::ExitCode {
     let started_ms = SystemClock.now_ms();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("{}", colliculus_module::version::version());
