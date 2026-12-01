@@ -533,6 +533,7 @@ impl Handler {
         }
         services.objects.startup().await?;
         self.0.ready.store(true, Ordering::Release);
+        tracing::info!("startup recovery complete");
         Ok(())
     }
 
@@ -542,16 +543,28 @@ impl Handler {
     /// refusal is retried until routing answers. Callers are still refused
     /// meanwhile, and health names the wait. Any other refusal ends startup.
     async fn describe_routing(&self) -> Result<RoleDescribe, Refusal> {
+        let started = std::time::Instant::now();
         let mut delay_ms = ROUTING_RETRY_MIN_MS;
+        let mut attempts = 0u32;
         loop {
+            attempts += 1;
             match self.0.services.routing.role_describe().await {
                 Err(refusal) if refusal.detail.class == RefusalClass::Transient => {
+                    if attempts == 1 {
+                        tracing::info!(code = %refusal.code, "startup waiting for routing");
+                    }
                     self.0.awaiting_routing.store(true, Ordering::Release);
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     delay_ms = (delay_ms * 2).min(ROUTING_RETRY_MAX_MS);
                 }
                 result => {
                     self.0.awaiting_routing.store(false, Ordering::Release);
+                    tracing::info!(
+                        attempts,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        answered = result.is_ok(),
+                        "startup routing describe finished"
+                    );
                     return result;
                 }
             }
