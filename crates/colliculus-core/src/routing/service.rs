@@ -279,15 +279,26 @@ impl Routing {
     }
 
     async fn observe_served(&self, row: &Admission) {
-        if self.peer.supports_account_observe_success() {
-            if let Some(at) = row.served_at_ms {
+        let Some(at) = row.served_at_ms else {
+            return;
+        };
+        // Routing's describe may not have arrived yet, for example when this
+        // module finished its own recovery before routing started. Ask for it
+        // before the support check, so a served report is never skipped only
+        // because the describe was missing. The describe and the report share
+        // one bounded attempt, so a routing that never answers costs no more
+        // time than the report alone did.
+        let _ = tokio::time::timeout(Duration::from_millis(self.renewal_retry_ms), async {
+            self.peer.capability_groups().await;
+            if self.peer.supports_account_observe_success() {
                 // The success and finish share durable admission state. A lost
                 // answer may replay the fact, but never changes its event id.
                 let _ = self
                     .call_observe(super::served_observation(&row.answer, at))
                     .await;
             }
-        }
+        })
+        .await;
     }
 
     async fn renew(&self, row: &mut Admission, now: u64) -> Result<(), Refusal> {
@@ -448,6 +459,10 @@ impl Routing {
 impl RoutingService for Routing {
     fn supports_account_observe_success(&self) -> bool {
         self.peer.supports_account_observe_success()
+    }
+
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        self.peer.capability_groups().await
     }
 
     async fn mark_served(&self, admission_id: &str) -> Result<(), Refusal> {

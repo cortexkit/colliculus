@@ -311,8 +311,8 @@ impl crate::peers::RoutingPeer for Recording {
             return Err(internal_error("routing still starting"));
         }
         drop(unavailable);
-        // A transient describe refusal is retried, so a scripted failure here
-        // must be permanent to stop recovery.
+        // A scripted failure is permanent, which the background describe
+        // asks again only after a minute rather than on the transient backoff.
         self.call("routing.describe").map_err(|refusal| {
             Refusal::new(
                 refusal.code,
@@ -543,28 +543,58 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         .all(|consumer| consumer.name.starts_with("colliculus.")));
 }
 
+/// Recovery's owner hooks in call order, without the background describe.
+const OWNER_HOOKS: [&str; 5] = [
+    "jobs.startup",
+    "usage.startup",
+    "routing.startup",
+    "routing.settle",
+    "objects.startup",
+];
+
+fn owner_hooks(recording: &Recording) -> Vec<String> {
+    recording
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| *call != "routing.describe")
+        .cloned()
+        .collect()
+}
+
+fn describes(recording: &Recording) -> usize {
+    recording
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| *call == "routing.describe")
+        .count()
+}
+
 #[tokio::test]
 async fn recovery_orders_owner_hooks_and_keeps_open_routing_groups() {
     let recording = Arc::new(Recording::default());
     let handler = assembly(&recording);
     assert_eq!(handler.health().await.status, HealthStatus::Degraded);
     handler.recover().await.unwrap();
+    assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
+    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+    // Routing's describe is learned in the background, apart from the hooks.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while handler.routing_groups().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the background describe must land");
     assert_eq!(
         handler.routing_groups(),
         Some(["future-group".into()].as_slice())
     );
-    assert_eq!(
-        *recording.calls.lock().unwrap(),
-        [
-            "routing.describe",
-            "jobs.startup",
-            "usage.startup",
-            "routing.startup",
-            "routing.settle",
-            "objects.startup",
-        ]
-    );
-    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+    assert_eq!(describes(&recording), 1);
+    assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
 }
 
 #[tokio::test]
@@ -585,20 +615,12 @@ async fn health_reports_a_stale_usage_witness_without_removing_readiness() {
 
 #[tokio::test]
 async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
-    let order = [
-        "routing.describe",
-        "jobs.startup",
-        "usage.startup",
-        "routing.startup",
-        "routing.settle",
-        "objects.startup",
-    ];
-    for (index, hook) in order.iter().enumerate() {
+    for (index, hook) in OWNER_HOOKS.iter().enumerate() {
         let recording = Arc::new(Recording::default());
         *recording.fail_at.lock().unwrap() = Some((*hook).into());
         let handler = assembly(&recording);
         assert!(handler.recover().await.is_err());
-        assert_eq!(*recording.calls.lock().unwrap(), order[..=index]);
+        assert_eq!(owner_hooks(&recording), OWNER_HOOKS[..=index]);
         assert_eq!(handler.health().await.status, HealthStatus::Degraded);
     }
 }
@@ -606,42 +628,58 @@ async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
 mod wire;
 
 #[tokio::test(start_paused = true)]
-async fn recovery_waits_for_routing_that_is_still_starting() {
+async fn recovery_accepts_work_before_routing_answers() {
     let recording = Arc::new(Recording::default());
     *recording.describe_unavailable.lock().unwrap() = 3;
     let handler = assembly(&recording);
-    let recovery = tokio::spawn({
-        let handler = handler.clone();
-        async move { handler.recover().await }
-    });
-    // Paused time advances only when every task is idle, so the recovery task
-    // has reached its first retry wait by the time this sleep returns.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let health = handler.health().await;
-    assert_eq!(health.status, HealthStatus::Degraded);
-    assert!(health.detail.unwrap().contains("waiting for routing"));
     let started = tokio::time::Instant::now();
-    recovery.await.unwrap().unwrap();
-    // Three refusals wait 250, 500 and 1000 ms before the fourth describe.
-    assert_eq!(
-        started.elapsed() + std::time::Duration::from_millis(100),
-        std::time::Duration::from_millis(1750)
-    );
-    let calls = recording.calls.lock().unwrap().clone();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|call| *call == "routing.describe")
-            .count(),
-        4
-    );
-    assert_eq!(calls.last().map(String::as_str), Some("objects.startup"));
+    handler.recover().await.unwrap();
+    // Local recovery needs no answer from routing, so no time passes waiting.
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
+    assert_eq!(handler.routing_groups(), None);
     let health = handler.health().await;
     assert_eq!(health.status, HealthStatus::Ok);
     assert!(health
         .detail
         .unwrap()
         .starts_with("startup recovery complete"));
+    // Three transient refusals wait 250, 500 and 1000 ms before the fourth
+    // describe answers, at 1750 ms.
+    tokio::time::sleep(std::time::Duration::from_millis(1_749)).await;
+    assert_eq!(describes(&recording), 3);
+    assert_eq!(handler.routing_groups(), None);
+    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    assert_eq!(describes(&recording), 4);
+    assert_eq!(
+        handler.routing_groups(),
+        Some(["future-group".into()].as_slice())
+    );
+    assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_describe_refusal_at_startup_does_not_end_the_module() {
+    let recording = Arc::new(Recording::default());
+    *recording.fail_at.lock().unwrap() = Some("routing.describe".into());
+    let handler = assembly(&recording);
+    handler.recover().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+    assert_eq!(describes(&recording), 1);
+    assert_eq!(handler.routing_groups(), None);
+    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+    // The refused describe is asked again a minute later.
+    *recording.fail_at.lock().unwrap() = None;
+    tokio::time::sleep(std::time::Duration::from_millis(58_999)).await;
+    assert_eq!(describes(&recording), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    assert_eq!(describes(&recording), 2);
+    assert_eq!(
+        handler.routing_groups(),
+        Some(["future-group".into()].as_slice())
+    );
+    assert_eq!(handler.health().await.status, HealthStatus::Ok);
 }
 
 #[tokio::test]

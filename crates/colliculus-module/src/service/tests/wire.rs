@@ -174,7 +174,7 @@ async fn live_sdk_publisher_sends_nothing_without_hello_ack_operation() {
 
 /// Answers the transport's catalog read with the given routing providers.
 async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
-    let read = read_frame(socket).await;
+    let read = read_peer_frame(socket).await;
     let body: Value = serde_json::from_slice(&read.body).unwrap();
     assert_eq!(body["op"], "catalog.list");
     let modules: Vec<Value> = providers
@@ -932,6 +932,32 @@ async fn read_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+/// Reads the next consumer frame, refusing each vault route along the way.
+/// Recovery does not wait for routing's describe, so the module's engine-set
+/// refresh can ask the vault again while routing's catalog read, route open
+/// and describe are still in flight. These fixtures have no vault.
+async fn read_peer_frame(stream: &mut TcpStream) -> Frame {
+    loop {
+        let frame = read_frame(stream).await;
+        let vault_open = frame.header.ty == FrameType::Request
+            && frame.header.channel == 0
+            && serde_json::from_slice::<Value>(&frame.body).is_ok_and(|body| {
+                body["op"] == "route.open" && body["target"]["module_id"] == "claustrum"
+            });
+        if !vault_open {
+            return frame;
+        }
+        write_frame(
+            stream,
+            FrameType::Error,
+            0,
+            frame.header.corr,
+            json!({"code":"unknown_module", "message":"invented vault unavailable"}),
+        )
+        .await;
+    }
+}
+
 async fn write_frame<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     ty: FrameType,
@@ -1281,7 +1307,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     cortexkit_role_media::describe::check_describe_value(&expected).unwrap();
     write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[]})).await;
     answer_catalog(&mut consumer, &["striatum"]).await;
-    let open = read_frame(&mut consumer).await;
+    let open = read_peer_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
     assert_eq!(body["target"]["module_id"], "striatum");
     // This daemon fake does not bind consumers through a registration channel,
@@ -1296,7 +1322,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         json!({"op":"route.open", "route_channel":30, "route_epoch":1}),
     )
     .await;
-    let request = read_frame(&mut consumer).await;
+    let request = read_peer_frame(&mut consumer).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap()["method"],
         "role.describe"

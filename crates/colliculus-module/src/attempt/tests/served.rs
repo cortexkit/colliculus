@@ -63,6 +63,40 @@ async fn served_batch_direct_reports_exact_success_before_finish() {
 }
 
 #[tokio::test]
+async fn served_batch_reports_success_when_no_describe_was_held_at_startup() {
+    // Startup does not wait for routing's describe. A finish that runs before
+    // the background describe lands must ask routing for it, not read its
+    // absence as routing lacking success reports.
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("served transcript"))]),
+    );
+    let f = Fixture::with_options(
+        engine,
+        "fixture",
+        Config {
+            renewal_retry_ms: 100,
+            ..Config::default()
+        },
+        FixtureOptions {
+            declared: true,
+            skip_startup_describe: true,
+            ..FixtureOptions::default()
+        },
+        |peer| {
+            peer.success_observations(true, FailureObservationBehavior::Answer);
+            peer.client()
+        },
+    )
+    .await;
+    let id = f.submit().await;
+    f.settle().await;
+    assert_eq!(f.status(&id).await.status.as_str(), "done");
+    assert_facts(&f.observations(), &id);
+}
+
+#[tokio::test]
 async fn served_batch_bus_reports_exact_success_before_finish() {
     let fake = Arc::new(RecordingBus::default());
     let bus = Arc::new(BusSession::default());

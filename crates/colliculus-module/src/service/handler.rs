@@ -18,7 +18,6 @@ use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
     usage::UsageDevice,
 };
-use cortexkit_role_routing::describe::RoleDescribe;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_client_rs::{
@@ -35,12 +34,15 @@ use super::routing_transport::{CapabilityDirectory, HEAD_CAPABILITY, ROUTE_OPEN_
 use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
 
-/// Startup retries of routing's describe double from the first delay up to the
-/// second. A local peer that is still starting answers within seconds, so the
-/// retries start short instead of using the refusal's own `retry_after_ms`
-/// (5 s for an unreachable peer).
+/// The background describe retries a transient refusal with a delay that
+/// doubles from the first value up to the second. A local peer that is still
+/// starting answers within seconds, so the retries start short instead of
+/// using the refusal's own `retry_after_ms` (5 s for an unreachable peer).
 const ROUTING_RETRY_MIN_MS: u64 = 250;
 const ROUTING_RETRY_MAX_MS: u64 = 5_000;
+/// A permanent describe refusal is asked again on the same one-minute cadence
+/// as the routing capability refresh.
+const ROUTING_REFUSED_RETRY_MS: u64 = 60_000;
 const BUS_DEGRADED_AFTER_MS: u64 = 60_000;
 
 pub struct Services {
@@ -57,8 +59,11 @@ pub struct Services {
 struct State {
     services: Services,
     ready: AtomicBool,
-    awaiting_routing: AtomicBool,
+    recovery_started: AtomicBool,
+    /// Learned from routing's describe after startup, in the background; unset
+    /// until routing has answered one.
     routing_groups: OnceLock<Vec<String>>,
+    describe_task: Mutex<Option<tokio::task::AbortHandle>>,
     principals: Mutex<HashMap<RouteHandle, Caller>>,
     orchestrator_catalog: OnceLock<Arc<dyn CapabilityDirectory>>,
     realtime_lane: crate::realtime::Lane,
@@ -176,8 +181,9 @@ impl Handler {
         Self(Arc::new(State {
             services,
             ready: AtomicBool::new(false),
-            awaiting_routing: AtomicBool::new(false),
+            recovery_started: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
+            describe_task: Mutex::default(),
             principals: Mutex::default(),
             orchestrator_catalog: OnceLock::new(),
             realtime_lane,
@@ -459,6 +465,9 @@ impl Handler {
     /// Every owner is drained, even if another owner's shutdown reports a failure.
     pub async fn shutdown(&self) -> Result<(), Refusal> {
         self.0.ready.store(false, Ordering::Release);
+        if let Some(task) = self.0.describe_task.lock().unwrap().take() {
+            task.abort();
+        }
         let services = &self.0.services;
         self.0.evaluator.shutdown().await;
         if let Some(streams) = &services.streams {
@@ -507,17 +516,36 @@ impl Handler {
     }
 
     /// Recovery hooks have distinct owners and run before any caller is admitted.
+    ///
+    /// Routing is often still starting when this module starts, for example
+    /// after a daemon restart brings every module up at once. Recovery needs
+    /// only this module's own store, so it never waits for routing: routing's
+    /// describe is learned in the background, and the hooks below that talk to
+    /// routing make bounded attempts whose undelivered reports stay saved for
+    /// a later retry.
     pub async fn recover(&self) -> Result<(), Refusal> {
+        if self.0.recovery_started.swap(true, Ordering::AcqRel) {
+            return Err(internal_error("recovery already started"));
+        }
+        self.learn_routing_in_background();
+        let recovered = self.recover_locally().await;
+        if recovered.is_err() {
+            if let Some(task) = self.0.describe_task.lock().unwrap().take() {
+                task.abort();
+            }
+        }
+        recovered
+    }
+
+    async fn recover_locally(&self) -> Result<(), Refusal> {
         let services = &self.0.services;
-        let describe = self.describe_routing().await?;
-        self.0
-            .routing_groups
-            .set(describe.capabilities)
-            .map_err(|_| internal_error("recovery already started"))?;
         // Mark interrupted running jobs failed before usage inserts missing records
         // for attempts whose start was persisted before shutdown.
         services.jobs.startup().await?;
         services.usage.startup().await?;
+        // Streams and calls make one bounded finish report per unfinished
+        // record before callers are admitted; failed reports retry in the
+        // background.
         if let Some(streams) = &services.streams {
             streams.recover().await?;
         }
@@ -533,42 +561,78 @@ impl Handler {
         }
         services.objects.startup().await?;
         self.0.ready.store(true, Ordering::Release);
-        tracing::info!("startup recovery complete");
+        tracing::info!(
+            routing_described = self.routing_groups().is_some(),
+            "startup recovery complete"
+        );
         Ok(())
     }
 
-    /// Routing is often still starting when this module starts, for example
-    /// after a daemon restart brings every module up at once. Exiting then
-    /// would spend the daemon's restart budget on a wait, so a transient
-    /// refusal is retried until routing answers. Callers are still refused
-    /// meanwhile, and health names the wait. Any other refusal ends startup.
-    async fn describe_routing(&self) -> Result<RoleDescribe, Refusal> {
-        let started = std::time::Instant::now();
-        let mut delay_ms = ROUTING_RETRY_MIN_MS;
-        let mut attempts = 0u32;
-        loop {
-            attempts += 1;
-            match self.0.services.routing.role_describe().await {
-                Err(refusal) if refusal.detail.class == RefusalClass::Transient => {
-                    if attempts == 1 {
-                        tracing::info!(code = %refusal.code, "startup waiting for routing");
+    /// Asks routing for its describe until it answers, then keeps its groups
+    /// for this handler and, through the routing peer, for the attempt runner.
+    /// The task holds only a weak reference, so it ends with the handler.
+    fn learn_routing_in_background(&self) {
+        let state = Arc::downgrade(&self.0);
+        let task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut delay_ms = ROUTING_RETRY_MIN_MS;
+            let mut attempts = 0u32;
+            loop {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                attempts += 1;
+                let wait_ms = match state.services.routing.role_describe().await {
+                    Ok(describe) => {
+                        let _ = state.routing_groups.set(describe.capabilities);
+                        tracing::info!(
+                            attempts,
+                            waited_ms = started.elapsed().as_millis() as u64,
+                            "routing describe learned"
+                        );
+                        return;
                     }
-                    self.0.awaiting_routing.store(true, Ordering::Release);
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    delay_ms = (delay_ms * 2).min(ROUTING_RETRY_MAX_MS);
-                }
-                result => {
-                    self.0.awaiting_routing.store(false, Ordering::Release);
-                    tracing::info!(
-                        attempts,
-                        waited_ms = started.elapsed().as_millis() as u64,
-                        answered = result.is_ok(),
-                        "startup routing describe finished"
-                    );
-                    return result;
-                }
+                    Err(refusal) if refusal.detail.class == RefusalClass::Transient => {
+                        if attempts == 1 {
+                            tracing::info!(
+                                code = %refusal.code,
+                                "routing not answering yet; asking again in the background"
+                            );
+                        }
+                        let wait_ms = delay_ms;
+                        delay_ms = (delay_ms * 2).min(ROUTING_RETRY_MAX_MS);
+                        wait_ms
+                    }
+                    // A permanent refusal must not stop a module that is
+                    // already serving; routing may be replaced or fixed.
+                    Err(refusal) => {
+                        tracing::warn!(
+                            code = %refusal.code,
+                            "routing refused its describe; asking again in a minute"
+                        );
+                        ROUTING_REFUSED_RETRY_MS
+                    }
+                };
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
+        });
+        *self.0.describe_task.lock().unwrap() = Some(task.abort_handle());
+    }
+
+    /// The routing groups held, or routing's describe asked for now when the
+    /// background one has not landed: an unknown group list must not read as
+    /// routing lacking a group.
+    async fn known_routing_groups(&self) -> Result<Vec<String>, Refusal> {
+        if let Some(groups) = self.routing_groups() {
+            return Ok(groups.to_vec());
         }
+        let describe = self.0.services.routing.role_describe().await?;
+        Ok(self
+            .0
+            .routing_groups
+            .get_or_init(|| describe.capabilities)
+            .clone())
     }
 
     #[cfg(test)]
@@ -706,8 +770,10 @@ impl Handler {
                     encode(self.0.evaluator.status(&request.run_id)?)
                 } else {
                     if !self
-                        .routing_groups()
-                        .is_some_and(|groups| groups.iter().any(|group| group == "engine_evals"))
+                        .known_routing_groups()
+                        .await?
+                        .iter()
+                        .any(|group| group == "engine_evals")
                     {
                         return Err(crate::eval::refusal("not_implemented"));
                     }
@@ -1091,8 +1157,6 @@ impl ModuleHandler for Handler {
         let ready = self.0.ready.load(Ordering::Acquire);
         let mut detail = String::from(if ready {
             "startup recovery complete"
-        } else if self.0.awaiting_routing.load(Ordering::Acquire) {
-            "startup recovery pending; waiting for routing to answer"
         } else {
             "startup recovery pending"
         });

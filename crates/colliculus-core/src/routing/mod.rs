@@ -24,6 +24,15 @@ pub trait RoutingService: Send + Sync {
     fn supports_account_observe_success(&self) -> bool {
         false
     }
+    /// Routing's capability groups from its `role.describe`, asking routing
+    /// for a describe when none is held yet. This module starts serving before
+    /// routing has answered one, so `None` means the groups are unknown, which
+    /// is not the same as routing lacking a group. A caller about to decide
+    /// which reports to send calls this first, so the decision reads routing's
+    /// answer rather than its absence.
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        None
+    }
     /// Idempotently remember a served admission before releasing it. Call only
     /// after the job's terminal state and usage have committed, so recovery can
     /// lose a success report but can never credit work that was not served.

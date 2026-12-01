@@ -314,6 +314,9 @@ impl RoutingService for CoordinatedPeer {
     fn supports_account_observe_success(&self) -> bool {
         self.routing.supports_account_observe_success()
     }
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        self.routing.capability_groups().await
+    }
     async fn mark_served(&self, admission_id: &str) -> Result<(), Refusal> {
         self.routing.mark_served(admission_id).await
     }

@@ -57,6 +57,26 @@ pub struct RunnerServices {
     pub inventory: VaultInventory,
 }
 
+/// The groups held, or, when no describe has arrived yet, routing's answer
+/// asked for now and kept. A job reaches this only after routing admitted it,
+/// so routing is up and a report must not be skipped just because the
+/// describe asked for at startup had not landed. Empty only when routing
+/// gives no describe within `timeout`.
+async fn known_groups(
+    groups: &Mutex<Option<Vec<String>>>,
+    routing: &dyn RoutingService,
+    timeout: Duration,
+) -> Vec<String> {
+    let held = groups.lock().unwrap().clone();
+    if let Some(held) = held {
+        return held;
+    }
+    match tokio::time::timeout(timeout, routing.capability_groups()).await {
+        Ok(Some(fetched)) => groups.lock().unwrap().get_or_insert(fetched).clone(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;
@@ -334,7 +354,10 @@ pub struct AttemptRunner {
     rows: BTreeMap<EngineKey, EngineRow>,
     catalog: Arc<CatalogService>,
     config: Config,
-    groups: Mutex<Vec<String>>,
+    /// Routing's capability groups from the describe this instance holds;
+    /// `None` until one has arrived, which is not the same as routing lacking
+    /// every group.
+    groups: Arc<Mutex<Option<Vec<String>>>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     progress: Arc<Progress>,
     // Jobs whose task Jobs has joined but whose progress is still kept, because
@@ -358,7 +381,7 @@ impl AttemptRunner {
             rows: rows.into_iter().map(|row| (row.key(), row)).collect(),
             catalog,
             config,
-            groups: Mutex::default(),
+            groups: Arc::default(),
             pending: Mutex::default(),
             progress: Arc::default(),
             joined_jobs: Mutex::default(),
@@ -368,7 +391,7 @@ impl AttemptRunner {
     }
 
     pub fn set_routing_groups(&self, groups: Vec<String>) {
-        *self.groups.lock().unwrap() = groups;
+        *self.groups.lock().unwrap() = Some(groups);
     }
 
     pub fn stop(&self) {
@@ -544,7 +567,12 @@ impl AttemptRunner {
                 }
             }
         }
-        let groups = self.groups.lock().unwrap().clone();
+        let groups = known_groups(
+            &self.groups,
+            self.services.routing.as_ref(),
+            Duration::from_millis(self.config.renewal_retry_ms.max(1)),
+        )
+        .await;
         if !groups.iter().any(|group| group == "observe_backoff")
             || (kind == ObserveKind::CredentialRefused
                 && !groups
@@ -653,13 +681,11 @@ impl AttemptRunner {
         let Some(decision) = &job.request.decision_id else {
             return;
         };
+        let held = self.groups.lock().unwrap().clone();
         if job.engine.local
-            || !self
-                .groups
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|group| group == "engine_reports")
+            || held
+                .as_ref()
+                .is_some_and(|groups| !groups.iter().any(|group| group == "engine_reports"))
         {
             return;
         }
@@ -690,6 +716,7 @@ impl AttemptRunner {
         );
         let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
         let routing = self.services.routing.clone();
+        let groups = self.groups.clone();
         let mut reports = self.reports.lock().unwrap();
         while reports.try_join_next().is_some() {}
         if self.stopped.load(Ordering::Acquire) {
@@ -698,6 +725,16 @@ impl AttemptRunner {
         // Telemetry owns no job state and must never delay finish or cancel.
         // Keep its task owned so shutdown can abort and join it before restart.
         reports.spawn(async move {
+            // With no describe held yet, the decision waits for one here, off
+            // the finish path, rather than reading its absence as a refusal.
+            if held.is_none()
+                && !known_groups(&groups, routing.as_ref(), timeout)
+                    .await
+                    .iter()
+                    .any(|group| group == "engine_reports")
+            {
+                return;
+            }
             if !matches!(
                 tokio::time::timeout(timeout, routing.engine_report(request)).await,
                 Ok(Ok(_))

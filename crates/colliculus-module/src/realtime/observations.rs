@@ -98,13 +98,11 @@ impl Observations {
         if !release.acknowledged
             && (!release.attempted || self.inputs.clock.now_ms() < release.valid_until)
         {
-            if self.inputs.routing.supports_account_observe_success() {
-                if let Some(served) = &release.served {
-                    // Success is a verdict for this admission, not telemetry.
-                    // Its bounded attempt precedes every finish, even on retry.
-                    self.attempt(served, release.valid_until, !release.attempted)
-                        .await;
-                }
+            if let Some(served) = &release.served {
+                // Success is a verdict for this admission, not telemetry.
+                // Its bounded attempt precedes every finish, even on retry.
+                self.attempt_served(served, release.valid_until, !release.attempted)
+                    .await;
             }
             release.acknowledged = self
                 .attempt(&release.request, release.valid_until, !release.attempted)
@@ -204,14 +202,8 @@ impl Observations {
         valid_until: u64,
         first_finish: bool,
     ) -> bool {
-        let remaining = valid_until.saturating_sub(self.inputs.clock.now_ms());
-        if remaining == 0 && !first_finish {
+        let Some(timeout_ms) = self.attempt_timeout_ms(valid_until, first_finish) else {
             return false;
-        }
-        let timeout_ms = if remaining == 0 {
-            self.inputs.retry_ms
-        } else {
-            remaining.min(self.inputs.retry_ms)
         };
         matches!(
             tokio::time::timeout(
@@ -221,6 +213,45 @@ impl Observations {
             .await,
             Ok(Ok(_))
         )
+    }
+
+    /// Sends the served report when routing supports it. Routing's describe
+    /// may not have arrived yet, for example on a recovery that ran before
+    /// routing started, so it is asked for first: the report must not be
+    /// skipped only because the describe was missing. Both share one bounded
+    /// attempt, so a routing that never answers costs no more time than the
+    /// report alone did.
+    async fn attempt_served(
+        &self,
+        served: &AccountObserveRequest,
+        valid_until: u64,
+        first_finish: bool,
+    ) {
+        let Some(timeout_ms) = self.attempt_timeout_ms(valid_until, first_finish) else {
+            return;
+        };
+        let routing = &self.inputs.routing;
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            routing.capability_groups().await;
+            if routing.supports_account_observe_success() {
+                let _ = routing.account_observe(served.clone()).await;
+            }
+        })
+        .await;
+    }
+
+    /// The time one attempt may take, or `None` when the admission has expired
+    /// and this is not the first finish, which is owed even after expiry.
+    fn attempt_timeout_ms(&self, valid_until: u64, first_finish: bool) -> Option<u64> {
+        let remaining = valid_until.saturating_sub(self.inputs.clock.now_ms());
+        if remaining == 0 && !first_finish {
+            return None;
+        }
+        Some(if remaining == 0 {
+            self.inputs.retry_ms
+        } else {
+            remaining.min(self.inputs.retry_ms)
+        })
     }
 
     async fn wait(&self, valid_until: u64) {

@@ -221,6 +221,25 @@ impl RoutingService for RoutingClient {
         })
     }
 
+    /// A held describe answers at once, however old: the minute refresh keeps
+    /// it current. Only with none held is routing asked, once.
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        let held = self
+            .cached
+            .lock()
+            .unwrap()
+            .1
+            .as_ref()
+            .map(|describe| describe.capabilities.clone());
+        match held {
+            Some(groups) => Some(groups),
+            None => RoutingPeer::role_describe(self)
+                .await
+                .ok()
+                .map(|describe| describe.capabilities),
+        }
+    }
+
     async fn engine_report(
         &self,
         request: EngineReportRequest,

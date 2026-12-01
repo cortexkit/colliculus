@@ -54,6 +54,9 @@ struct FixtureOptions {
     declared: bool,
     expire_at_vault: bool,
     bias_limit: Option<cortexkit_role_media::bias::BiasLimit>,
+    /// Leave the runner without routing's describe, as a job admitted before
+    /// the background startup describe lands would find it.
+    skip_startup_describe: bool,
 }
 
 impl Fixture {
@@ -150,7 +153,9 @@ impl Fixture {
             config,
         })
         .unwrap();
-        services.routing.role_describe().await.unwrap();
+        if !options.skip_startup_describe {
+            services.routing.role_describe().await.unwrap();
+        }
         services.jobs.startup().await.unwrap();
         services.usage.startup().await.unwrap();
         services.routing.startup().await.unwrap();
@@ -852,6 +857,57 @@ async fn engine_report_retains_failed_outcome_without_changing_usage() {
     let entries = fixture.entries().await;
     assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
     assert_eq!(entries["entries"][0]["record"]["status"], "failed");
+    let calls = fixture.peer.calls();
+    let reports: Vec<_> = calls
+        .iter()
+        .filter(|(method, _)| method == "route.engine_report")
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].1["outcome"], "failed");
+}
+
+#[tokio::test]
+async fn job_admitted_before_any_describe_fetches_one_and_sends_its_reports() {
+    // Startup does not wait for routing's describe, so a job can reach its
+    // reports before the background describe lands. Routing admitted the job,
+    // so it is up: the runner must ask for the describe rather than read the
+    // missing groups as routing lacking them.
+    let fixture = Fixture::with_options(
+        Arc::new(ClassifiedEngine(
+            ClassifiedOutcome::RateLimited,
+            Some("rate_limit".into()),
+            Some(37_000),
+        )),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            skip_startup_describe: true,
+            ..FixtureOptions::default()
+        },
+        |peer| {
+            peer.declare_engine_measurements(true);
+            peer.client()
+        },
+    )
+    .await;
+    let id = fixture.submit().await;
+    fixture.settle().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        fixture.routing_fake.measurement_started(),
+    )
+    .await
+    .expect("the engine report must be sent once the describe is fetched");
+    let observations = fixture.observations();
+    assert_eq!(
+        observations
+            .iter()
+            .map(|body| body["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["admission_started", "transient_backoff", "run_finished"]
+    );
+    assert_eq!(observations[1]["event_id"], format!("{id}/1/backoff"));
     let calls = fixture.peer.calls();
     let reports: Vec<_> = calls
         .iter()
