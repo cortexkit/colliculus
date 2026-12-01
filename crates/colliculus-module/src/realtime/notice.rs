@@ -95,7 +95,10 @@ pub(crate) fn views(request: ViewsRequest) -> Result<ViewsReply, subc_protocol::
                             ),
                             template("tool_page", "<TextContent text={input.said} />\n"),
                         ),
-                        1,
+                        // The template revision. Occipital keeps a stored view
+                        // until a higher revision arrives, so it rises with any
+                        // template change, including a new catalog digest.
+                        2,
                     ))
                 } else {
                     ViewEntry::Unknown
@@ -107,12 +110,16 @@ pub(crate) fn views(request: ViewsRequest) -> Result<ViewsReply, subc_protocol::
 }
 
 fn template(profile: &str, source: &str) -> Value {
+    // The tool catalog these templates are checked against, as printed by
+    // `occipital-check --catalog`. Until the apps' first release the catalog
+    // changes in place, and a template naming an earlier digest no longer
+    // draws.
     json!({
         "schema": "occipital.template/1",
         "profile": profile,
         "catalog": {
             "version": "1.1",
-            "digest": "sha256:f144092fdccf4813f84f84f034356532bc6770e7ae63dce3bf0fc2f7600f20d3"
+            "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
         },
         "executionDialect": "1.0",
         "reads": [],

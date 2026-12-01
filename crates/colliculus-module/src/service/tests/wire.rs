@@ -772,7 +772,13 @@ async fn tool_views_serves_a_bare_hand_off_view() {
             "required":["said"], "additionalProperties":false
         })
     );
-    assert_eq!(view.template_revision, 1);
+    assert_eq!(view.template_revision, 2);
+    for template in [&view.template.row, &view.template.page] {
+        assert_eq!(
+            template["catalog"],
+            json!({"version":"1.1", "digest":"sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"})
+        );
+    }
     assert_eq!(
         view.template.row["source"],
         "<ToolHeader icon=\"message\" title=\"From your call\" />\n"
