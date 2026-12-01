@@ -322,6 +322,44 @@ impl PeerTransport for Transport {
 }
 
 #[tokio::test]
+async fn a_failed_first_describe_asks_routing_again_at_once() {
+    // Routing is often still starting when Colliculus starts. A failed first
+    // describe must not be remembered, or startup waits a minute per failure.
+    let describe = RoleDescribe::new(vec![], false);
+    let transport = Arc::new(Sequence {
+        calls: Mutex::default(),
+        replies: Mutex::new(vec![
+            Err(PeerError::Unavailable),
+            Ok(reply_body(&describe).unwrap()),
+            Err(PeerError::Unavailable),
+        ]),
+    });
+    let client = RoutingClient::new(transport.clone());
+    assert_eq!(
+        client.role_describe().await.unwrap_err().code,
+        "routing_unavailable"
+    );
+    assert_eq!(client.role_describe().await.unwrap(), describe);
+    assert_eq!(*transport.calls.lock().unwrap(), 2);
+    // Once an answer is held, calls inside the minute are served from it.
+    assert_eq!(client.role_describe().await.unwrap(), describe);
+    assert_eq!(*transport.calls.lock().unwrap(), 2);
+}
+
+struct Sequence {
+    calls: Mutex<usize>,
+    replies: Mutex<Vec<Result<Vec<u8>, PeerError>>>,
+}
+
+#[async_trait]
+impl PeerTransport for Sequence {
+    async fn call(&self, _method: &str, _params: Value) -> Result<Vec<u8>, PeerError> {
+        *self.calls.lock().unwrap() += 1;
+        self.replies.lock().unwrap().remove(0)
+    }
+}
+
+#[tokio::test]
 async fn describe_retains_open_groups_and_checks_routing_identity() {
     let describe = RoleDescribe::new(vec![], false).with_capability("future-group");
     let transport = Arc::new(Transport {

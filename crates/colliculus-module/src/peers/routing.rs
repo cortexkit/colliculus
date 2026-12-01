@@ -279,17 +279,12 @@ impl RoutingPeer for RoutingClient {
         let _guard = self.describe.lock().await;
         {
             let cache = self.cached.lock().unwrap();
-            if cache
-                .0
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-            {
-                return cache
-                    .1
-                    .clone()
-                    .ok_or_else(|| routing_error(PeerError::Unavailable));
+            if let (Some(at), Some(describe)) = &*cache {
+                if at.elapsed() < Duration::from_secs(60) {
+                    return Ok(describe.clone());
+                }
             }
         }
-        self.cached.lock().unwrap().0 = Some(Instant::now());
         let result = self
             .request::<_, RoleDescribe>("role.describe", &json!({}))
             .await
@@ -303,10 +298,20 @@ impl RoutingPeer for RoutingClient {
                 if let Some(bus) = &self.bus {
                     bus.set_route_fact_stream(d.serves(ROUTE_FACT_STREAM));
                 }
-                cache.1 = Some(d.clone());
+                *cache = (Some(Instant::now()), Some(d.clone()));
                 Ok(d)
             }
-            Err(error) => cache.1.clone().ok_or(error),
+            // A failed refresh keeps serving the last answer for another
+            // minute. With no answer yet there is nothing to serve, so the
+            // next call asks routing again: startup retries this while routing
+            // is still coming up, and must not wait out a minute per failure.
+            Err(error) => match cache.1.clone() {
+                Some(describe) => {
+                    cache.0 = Some(Instant::now());
+                    Ok(describe)
+                }
+                None => Err(error),
+            },
         }
     }
 }
