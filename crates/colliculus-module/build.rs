@@ -36,22 +36,15 @@ fn main() {
         git(&["status", "--porcelain", "--untracked-files=no"]),
         git(&["rev-parse", "HEAD"]),
     ) {
-        (Some(status), Some(sha)) if status.is_empty() && is_commit(&sha) => sha,
-        // The build server's Windows jobs run on a plain export of one commit,
-        // with no Git metadata, and name that commit in this variable. An export
-        // is clean by construction, so the named commit is the verified one.
-        (None, None) => std::env::var("CK_REMOTE_SOURCE_COMMIT")
-            .ok()
-            .filter(|sha| is_commit(sha))
-            .unwrap_or_else(|| "declined_dirty".to_owned()),
-        // A dirty tree, or an archive with no commit to name, cannot claim a
-        // verified clean revision.
+        (Some(status), Some(sha))
+            if status.is_empty()
+                && sha.len() == 40
+                && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            sha
+        }
+        // An archive without Git metadata cannot claim a verified clean revision.
         _ => "declined_dirty".to_owned(),
     };
-    println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_COMMIT");
     println!("cargo:rustc-env=build_git_sha={sha}");
-}
-
-fn is_commit(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
