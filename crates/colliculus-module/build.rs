@@ -36,15 +36,28 @@ fn main() {
         git(&["status", "--porcelain", "--untracked-files=no"]),
         git(&["rev-parse", "HEAD"]),
     ) {
-        (Some(status), Some(sha))
-            if status.is_empty()
-                && sha.len() == 40
-                && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            sha
-        }
-        // An archive without Git metadata cannot claim a verified clean revision.
+        (Some(status), Some(sha)) if status.is_empty() && is_commit(&sha) => sha,
+        // A build-server job runs on a copy of the sender's checkout with no
+        // Git metadata. The server names the commit and says, in
+        // CK_REMOTE_SOURCE_CLEAN, whether the copy's tracked files equal that
+        // commit exactly (1) or not (0); absent means it cannot tell. Only an
+        // exact copy may claim the commit.
+        (None, None) => match (
+            std::env::var("CK_REMOTE_SOURCE_CLEAN").as_deref(),
+            std::env::var("CK_REMOTE_SOURCE_COMMIT"),
+        ) {
+            (Ok("1"), Ok(sha)) if is_commit(&sha) => sha,
+            _ => "declined_dirty".to_owned(),
+        },
+        // A dirty tree, or an archive with nothing to vouch for it, cannot
+        // claim a verified clean revision.
         _ => "declined_dirty".to_owned(),
     };
+    println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_CLEAN");
+    println!("cargo:rerun-if-env-changed=CK_REMOTE_SOURCE_COMMIT");
     println!("cargo:rustc-env=build_git_sha={sha}");
+}
+
+fn is_commit(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
