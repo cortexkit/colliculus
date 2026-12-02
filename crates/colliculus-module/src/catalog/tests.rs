@@ -134,13 +134,27 @@ async fn pinned_retired_and_unknown_replies_decode_as_tombstones() {
     }
 }
 
+#[test]
+fn fusiforms_served_decommission_mark_decodes() {
+    // A real served reply: `quality.decommissioned` comes bare, not as
+    // `{value, from}` like `wire.api`, and must still mark the row.
+    let bytes = include_bytes!("../../test-vectors/fusiform-catalog-v1/one-model-current.json");
+    let CatalogValue::Entry(entry) = super::decode(bytes, "anthropic", "claude-sonnet-4-5", &[])
+        .unwrap()
+        .value
+    else {
+        panic!("expected entry")
+    };
+    assert!(entry.decommissioned);
+}
+
 #[tokio::test]
 async fn decommissioned_fact_survives_restart_and_omission_restores_live_entry() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("catalog.sqlite");
     let transport = Arc::new(WireTransport::default());
     let mut body = wire_answer(&row(), 20, priced());
-    body["models"]["openai/gpt-transcribe"]["quality.decommissioned"] = json!({"value":true});
+    body["models"]["openai/gpt-transcribe"]["quality.decommissioned"] = json!(true);
     transport.answer(body);
     let catalog = service(&path, Arc::new(CatalogClient::new(transport.clone())));
     catalog.refresh(&row()).await.unwrap();

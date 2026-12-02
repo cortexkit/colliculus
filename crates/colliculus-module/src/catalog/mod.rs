@@ -159,13 +159,11 @@ fn decode(
     let value = match (retired, reply.models.get(&identity)) {
         (true, None) => CatalogValue::Tombstone,
         (false, Some(facts)) => {
+            // Served bare (`true` only; absence means not decommissioned),
+            // unlike `wire.api`, which comes as `{value, from}`.
             let decommissioned = facts
                 .get("quality.decommissioned")
-                .map(|fact| {
-                    fact.get("value")
-                        .and_then(Value::as_bool)
-                        .ok_or(CatalogError::InvalidReply)
-                })
+                .map(|fact| fact.as_bool().ok_or(CatalogError::InvalidReply))
                 .transpose()?
                 .unwrap_or(false);
             let wire_api = facts

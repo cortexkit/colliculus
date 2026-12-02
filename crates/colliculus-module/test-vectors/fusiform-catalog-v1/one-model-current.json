@@ -1,0 +1,177 @@
+{
+  "catalog_version": 0,
+  "fact_overrides": [
+    {
+      "established_at_ms": 1795564800000,
+      "established_by": "fusiform",
+      "fact_key": "rate.reasoning",
+      "model": "anthropic/claude-sonnet-4-5",
+      "model_id": "*",
+      "provider_id": "anthropic",
+      "quote": "Thinking tokens are billed as output tokens once, when they are generated.",
+      "reason": "Claude bills generated thinking tokens at the output price.",
+      "replaces": null,
+      "review_by_ms": 1800748800000,
+      "source_ref": "https://platform.claude.com/docs/en/build-with-claude/context-windows (accessed 2026-11-25)",
+      "value": {
+        "key": "rate.output",
+        "state": "billed_as"
+      }
+    }
+  ],
+  "models": {
+    "anthropic/claude-sonnet-4-5": {
+      "capability.attachment": true,
+      "capability.cache_lifetimes": [
+        "5m",
+        "1h"
+      ],
+      "capability.document_formats": [
+        "application/pdf",
+        "text/plain"
+      ],
+      "capability.image_formats": [
+        "image/gif",
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+      ],
+      "capability.input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "capability.output_modalities": [
+        "text"
+      ],
+      "capability.reasoning": true,
+      "capability.reasoning_options": [
+        {
+          "min": 1024,
+          "type": "budget_tokens"
+        }
+      ],
+      "capability.structured_output": true,
+      "capability.temperature": true,
+      "capability.tool_call": true,
+      "existence": "present",
+      "limit.context": 1000000,
+      "limit.document_pages": 600,
+      "limit.image_bytes": 7500000,
+      "limit.image_long_edge_px": 8000,
+      "limit.image_long_edge_px.above_images.20": 3000,
+      "limit.images_per_request": 600,
+      "limit.images_per_request.counted_kinds": [
+        "image"
+      ],
+      "limit.output": 64000,
+      "limit.request_bytes": 128000000,
+      "limit.temperature_max": 1.0,
+      "limit.temperature_min": 0.0,
+      "model.canonical_id": null,
+      "model.family": "claude-sonnet",
+      "model.lineage": "claude",
+      "model.name": "Claude Sonnet 4.5 (latest)",
+      "model.open_weights": false,
+      "model.status": null,
+      "model.type": "chat",
+      "provider.name": "Anthropic",
+      "quality.decommissioned": true,
+      "rate.cache_read": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 300000000
+      },
+      "rate.cache_write": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 3750000000
+      },
+      "rate.cache_write.ttl.1h": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 6000000000
+      },
+      "rate.cache_write.ttl.5m": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 3750000000
+      },
+      "rate.input": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 3000000000
+      },
+      "rate.output": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 15000000000
+      },
+      "rate.reasoning": {
+        "key": "rate.output",
+        "state": "billed_as"
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.anthropic.com/v1"
+      },
+      "wire.family": "anthropic.messages",
+      "wire.npm": {
+        "from": "model",
+        "value": "@ai-sdk/anthropic"
+      }
+    }
+  },
+  "quality_scores": {
+    "graded_at_ms": 1794564000000,
+    "graded_by": "operator"
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1792713600000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "claude-sonnet-4-5",
+      "provider": "anthropic",
+      "review_by_ms": 1797897600000,
+      "source_ref": {
+        "commit": "accessed 2026-10-23",
+        "file": "https://docs.anthropic.com/claude/reference/getting-started-with-the-api; https://docs.anthropic.com/en/api/messages#messages-create",
+        "repo": "https://docs.anthropic.com"
+      },
+      "withheld": false
+    }
+  ]
+}
