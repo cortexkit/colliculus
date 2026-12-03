@@ -35,6 +35,7 @@ cortexkit-claustrum-client.workspace = true
 fusiform-protocol.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -57,5 +58,6 @@ proc-macro2 = "=1.0.107"
 syn = { version = "=2.0.119", features = ["full", "visit"] }
 cortexkit-role-llm-runner-conformance.workspace = true
 cortexkit-role-media-conformance.workspace = true
+subc-config.workspace = true
 tokio-tungstenite.workspace = true
 wiremock.workspace = true

@@ -370,6 +370,7 @@ async fn any_error_during_voice_attach_still_refuses_binding() {
 
 #[tokio::test]
 async fn writes_are_bounded_nonblocking_and_cancelled_with_session() {
+    let client = common::client();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let (emit, emission) = tokio::sync::oneshot::channel();
@@ -393,7 +394,7 @@ async fn writes_are_bounded_nonblocking_and_cancelled_with_session() {
         socket: stream,
         sender: sender.clone(),
         _alive: alive,
-        client: Client::new(),
+        client,
         timeout: Duration::from_millis(40),
         hangup_request: None,
         hangup_result: None,

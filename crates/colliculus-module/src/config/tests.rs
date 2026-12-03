@@ -1,6 +1,6 @@
 use super::{managed::validate_document, *};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs};
+use std::fs;
 use subc_client_rs::config::{
     ApplyKind, ConfigLayer, ConfigLayerSnapshot, ConfigReviewRequest, ConfigStatus, ConfigView,
     Layer, LayerValue, Schema, ValidationContext,
@@ -23,7 +23,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
         13
     );
 
-    fn headings(schema: &Value, parent: &str, paths: &mut BTreeSet<String>) {
+    fn check_metadata(schema: &Value, parent: &str) {
         if let Some(fields) = schema["properties"].as_object() {
             for (key, node) in fields {
                 let path = format!("{parent}/{key}");
@@ -36,28 +36,30 @@ fn declaration_is_valid_and_matches_documented_settings() {
                             .is_some_and(|text| !text.is_empty()),
                         "{path}"
                     );
-                    paths.insert(path.clone());
                 }
-                headings(node, &path, paths);
+                check_metadata(node, &path);
             }
         }
     }
-    let mut declared = BTreeSet::new();
-    headings(schema.normalized(), "", &mut declared);
+    check_metadata(schema.normalized(), "");
     let docs = include_str!("../../../../docs/module/colliculus.md");
-    let documented = docs
-        .split_once("\n## Settings\n")
-        .unwrap()
-        .1
-        .lines()
-        .take_while(|line| !line.starts_with("## "))
-        .filter_map(|line| {
-            line.strip_prefix("### `")
-                .and_then(|line| line.strip_suffix('`'))
-        })
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(declared, documented);
+    let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
+    assert!(coverage.section_found, "missing Settings section");
+    assert!(
+        coverage.missing.is_empty(),
+        "missing: {:?}",
+        coverage.missing
+    );
+    assert!(
+        coverage.unknown.is_empty(),
+        "unknown: {:?}",
+        coverage.unknown
+    );
+    assert!(
+        coverage.duplicate.is_empty(),
+        "duplicate: {:?}",
+        coverage.duplicate
+    );
     assert_eq!(
         validate_document(&schema.defaults(), MODULE).unwrap(),
         Config::default()

@@ -1,5 +1,24 @@
 use super::*;
 use cortexkit_role_media::jobs::{ImageOutput, SynthesizeOutput, VideoOutput};
+use rustls::{ClientConfig, NamedGroup, RootCertStore};
+
+#[test]
+fn vendor_tls_prefers_hybrid_key_exchange_with_x25519_fallback() {
+    let _client = client();
+    // The HTTPS and WebSocket clients both use the process default provider.
+    // Trust roots do not affect its key exchange groups.
+    let config = ClientConfig::builder()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+    let groups = &config.crypto_provider().kx_groups;
+    assert_eq!(
+        groups.first().map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert!(groups
+        .iter()
+        .any(|group| group.name() == NamedGroup::X25519));
+}
 
 #[test]
 fn inline_media_integrity_describes_decoded_bytes() {

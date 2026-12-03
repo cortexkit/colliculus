@@ -17,6 +17,10 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub(crate) fn client() -> Client {
+    // Unit tests construct adapters without going through the module binary.
+    #[cfg(test)]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     // Redirects must not forward an attempt's authentication to another endpoint.
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())

@@ -27,4 +27,5 @@ zeroize.workspace = true
 
 [dev-dependencies]
 cortexkit-role-media-conformance.workspace = true
+rustls.workspace = true
 wiremock.workspace = true

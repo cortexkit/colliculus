@@ -1231,6 +1231,7 @@ async fn supervised_child() {
     if matches!(mode.as_str(), "real" | "real-no-gate") {
         use colliculus_core::clock::{Clock, SystemClock};
 
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let result = lifecycle::startup(SystemClock.now_ms()).await;
         if mode == "real-no-gate" {
             assert_eq!(

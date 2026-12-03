@@ -227,6 +227,7 @@ impl Fixture {
         Self::with_base("https://127.0.0.1/v1")
     }
     fn with_base(base: &str) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()

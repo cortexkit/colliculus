@@ -21,6 +21,7 @@ fn check_upgrade(request: &Request, response: Response) -> Result<Response, Erro
 
 #[tokio::test]
 async fn websocket_upgrade_preserves_caller_headers() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

@@ -10,6 +10,9 @@ pub(super) fn services(fixtures: &Fixtures) -> Services {
 }
 
 pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Services {
+    if !inject {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
     let config = fixtures.config.read().unwrap().clone();
     let clock: Arc<dyn Clock> = Arc::new(fixtures.clock.clone());
     let facts = fixtures.catalog.read().unwrap().facts.engines.clone();

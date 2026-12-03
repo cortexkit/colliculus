@@ -1,10 +1,12 @@
 use colliculus_core::clock::{Clock, SystemClock};
 
 fn main() -> std::process::ExitCode {
+    // Both vendor clients use this provider even though the bus also links ring.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // On Windows, other programs running as the same user could otherwise
-    // suspend or rewrite this module's threads; protect each one this module
-    // starts, first thing. A failure means a broken environment, so the module
-    // stops rather than run unprotected. Elsewhere these calls do nothing.
+    // suspend or rewrite this module's threads. Protect the main thread before
+    // building the runtime, and each worker as it starts. Stop rather than run
+    // unprotected if this fails. Elsewhere these calls do nothing.
     if let Err(error) = subc_os::protect_current_thread() {
         eprintln!("could not protect the main thread: {error}");
         return std::process::ExitCode::FAILURE;

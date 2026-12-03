@@ -349,6 +349,7 @@ impl Fixture {
         Self::with_clock(Arc::new(SystemClock))
     }
     fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()

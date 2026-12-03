@@ -282,6 +282,7 @@ fn measurement() -> Value {
 
 #[tokio::test]
 async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
     use colliculus_engines::engine::{
         AuthDescriptor, AuthScheme, InvalidKeyEvidence, KeyDescriptor,
@@ -374,6 +375,7 @@ async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
 
 #[tokio::test]
 async fn never_invalid_key_rule_preserves_billing_but_does_not_report_openai_401() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     use colliculus_core::catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue};
     use colliculus_engines::engine::{AuthDescriptor, AuthScheme, KeyDescriptor};
     use wiremock::{Mock, MockServer, ResponseTemplate};

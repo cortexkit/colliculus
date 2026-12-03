@@ -78,6 +78,16 @@ Where live dictation audio may go: `remote_allowed` or `local_only`. If you omit
 
 Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. If you omit the live dictation settings, this follows `/privacy/transcribe/bias_remote`.
 
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), images (`/privacy/image`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
+
+### `/privacy/media`
+
+Whether a cloud engine may handle the media: `remote_allowed` or `local_only`.
+
+### `/privacy/bias_remote`
+
+Whether a cloud engine may receive the names of your agents, projects, and modules. Only engines that accept names use this list.
+
 ### `/voice_front_voice`
 
 The voice you hear on calls. Default: `marin`.

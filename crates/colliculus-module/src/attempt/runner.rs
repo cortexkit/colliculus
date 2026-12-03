@@ -245,6 +245,7 @@ mod identity_tests {
 
     #[tokio::test]
     async fn production_unknown_provider_never_sends_with_invented_auth() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = wiremock::MockServer::start().await;
         let mut row = compiled_rows().unwrap().remove(0);
         row.engine.provider = "future-provider".into();
