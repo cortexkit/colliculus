@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use subc_client_rs::{
-    consumer::{CallError, CallOptions, SubcConsumer},
+    consumer::{CallOptions, SubcConsumer},
     CatalogEntry,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -115,12 +115,7 @@ impl RouteAttempt for ManagementRoute {
                 if let Some(body) = error.route_open_refusal() {
                     return RouteError::Open(serde_json::to_value(body).unwrap_or(Value::Null));
                 }
-                RouteError::Final(match error {
-                    CallError::Module(body) => {
-                        PeerError::Refused(serde_json::to_value(body).unwrap_or(Value::Null))
-                    }
-                    _ => PeerError::Unavailable,
-                })
+                RouteError::Final(PeerError::from_call_error(&error))
             })
     }
 }

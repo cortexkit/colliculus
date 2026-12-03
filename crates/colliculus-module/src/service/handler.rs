@@ -1183,20 +1183,24 @@ impl ModuleHandler for Handler {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
             }
         }
+        // Zero engines stays Ok: a machine whose vault holds no speech, image
+        // or video provider key is a valid setup, and the detail already
+        // names why each engine is missing.
+        let (status, summary) = if !ready {
+            (HealthStatus::Degraded, Some("Starting up"))
+        } else if bus_unreachable {
+            (HealthStatus::Degraded, Some("Can't reach the message bus"))
+        } else {
+            (HealthStatus::Ok, None)
+        };
         HealthReport {
-            // Zero engines stays Ok: a machine whose vault holds no speech, image
-            // or video provider key is a valid setup, and the detail already
-            // names why each engine is missing.
-            status: if ready && !bus_unreachable {
-                HealthStatus::Ok
-            } else {
-                HealthStatus::Degraded
-            },
+            status,
             detail: Some(detail),
             metrics: Some(serde_json::json!({
                 "feed_witness_stale": self.0.services.usage.feed_witness_stale(),
                 "bus_unreachable_age_ms": bus_unreachable_age_ms,
             })),
+            summary: summary.map(str::to_owned),
         }
     }
 }

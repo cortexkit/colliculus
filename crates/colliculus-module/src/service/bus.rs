@@ -80,6 +80,13 @@ impl Settlement for LocalSettlement {
     }
 }
 
+pub(super) fn bus_client_options() -> BusClientOptions {
+    let mut options = BusClientOptions::new("colliculus").expect("valid module name");
+    // Let the connection loop own startup backoff so health records failed attempts promptly.
+    options.startup_grace = Duration::ZERO;
+    options
+}
+
 pub(super) async fn connect(
     session: Arc<BusSession>,
     consumer: Arc<subc_client_rs::SubcConsumer>,
@@ -87,9 +94,8 @@ pub(super) async fn connect(
 ) {
     let mut delay = Duration::from_millis(250);
     loop {
-        let options = BusClientOptions::new("colliculus").expect("valid module name");
         let attempted_ms = clock.now_ms();
-        match BusClient::connect(consumer.clone(), options).await {
+        match BusClient::connect(consumer.clone(), bus_client_options()).await {
             Ok(client) => {
                 let states = client.connection_state();
                 let changes = client.connection_changes();

@@ -33,6 +33,19 @@ pub enum PeerError {
     InvalidReply,
 }
 
+impl PeerError {
+    pub(crate) fn from_call_error(error: &CallError) -> Self {
+        let body = match error {
+            CallError::Module(body) => body,
+            // A terminal route error still carries the refusal body. Only a
+            // failure without that body should be treated as transport loss.
+            CallError::RouteDead(body) => body.as_ref(),
+            _ => return Self::Unavailable,
+        };
+        Self::Refused(serde_json::to_value(body).unwrap_or(Value::Null))
+    }
+}
+
 #[async_trait]
 pub trait PeerTransport: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError>;
@@ -113,12 +126,7 @@ impl PeerTransport for SubcPeerTransport {
                 self.options.clone(),
             )
             .await
-            .map_err(|error| match error {
-                CallError::Module(body) => {
-                    PeerError::Refused(serde_json::to_value(body).unwrap_or(Value::Null))
-                }
-                _ => PeerError::Unavailable,
-            })
+            .map_err(|error| PeerError::from_call_error(&error))
     }
 }
 

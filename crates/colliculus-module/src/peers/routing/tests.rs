@@ -3,6 +3,19 @@ use cortexkit_role_routing::{observe::ObserveKind, wire::reply_body};
 use std::sync::Mutex;
 
 #[test]
+fn terminal_route_error_retains_the_peer_refusal() {
+    let body = subc_protocol::ErrorBody::new("unknown_channel", "route has closed");
+    let error = CallError::RouteDead(Box::new(body));
+    let PeerError::Refused(refusal) = PeerError::from_call_error(&error) else {
+        panic!("a terminal route error must retain the refusal body");
+    };
+    assert_eq!(
+        refusal,
+        json!({"code":"unknown_channel", "message":"route has closed"})
+    );
+}
+
+#[test]
 fn routing_observation_wire_examples_use_live_serializer() {
     let admission: AccountForAnswer = serde_json::from_value(json!({
         "admission":{"id":"invented-job/1","state":"active"},

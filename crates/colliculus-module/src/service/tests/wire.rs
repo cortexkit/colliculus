@@ -1431,6 +1431,24 @@ async fn health<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream:
     serde_json::from_slice(&reply.body).unwrap()
 }
 
+#[tokio::test]
+async fn health_check_includes_startup_summary_and_omits_it_when_ready() {
+    let handler = assembly(&Arc::new(Recording::default()));
+    let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+
+    let report = health(&mut stream).await;
+    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["summary"], "Starting up");
+
+    handler.recover().await.unwrap();
+    let report = health(&mut stream).await;
+    assert_eq!(report["status"], "ok");
+    assert!(report.get("summary").is_none());
+
+    drop(stream);
+    serving.await.unwrap().unwrap();
+}
+
 async fn exit_success(child: &mut Child) {
     assert!(timeout(Duration::from_secs(5), child.wait())
         .await

@@ -1,5 +1,8 @@
 use super::{assembly_with_clock, Recording};
-use crate::{peers::bus::BusSession, service::bus::watch_connection};
+use crate::{
+    peers::bus::BusSession,
+    service::bus::{bus_client_options, watch_connection},
+};
 use colliculus_core::clock::Clock;
 use cortexkit_bus_client::ConnectionState::{Connected, Reconnecting};
 use futures_util::poll;
@@ -9,6 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
+    time::Duration,
 };
 use subc_client_rs::{HealthStatus, ModuleHandler};
 use tokio::sync::watch;
@@ -34,6 +38,11 @@ fn setup() -> (super::Handler, Arc<BusSession>, Arc<ManualClock>) {
     let bus = Arc::new(BusSession::starting_at(clock.now_ms()));
     let handler = assembly_with_clock(&Arc::new(Recording::default()), clock.clone());
     (handler.with_bus(bus.clone()), bus, clock)
+}
+
+#[test]
+fn bus_client_leaves_startup_retries_to_the_service() {
+    assert_eq!(bus_client_options().startup_grace, Duration::ZERO);
 }
 
 #[tokio::test]
@@ -62,6 +71,10 @@ async fn reconnecting_degrades_at_60_seconds_and_connected_clears_it() {
     clock.set(outage + 60_000);
     let health = handler.health().await;
     assert_eq!(health.status, HealthStatus::Degraded);
+    assert_eq!(
+        health.summary.as_deref(),
+        Some("Can't reach the message bus")
+    );
     let detail = health.detail.unwrap();
     assert!(detail.contains("; bus_unreachable"));
     assert!(detail.contains("; bus {"));
@@ -71,6 +84,7 @@ async fn reconnecting_degrades_at_60_seconds_and_connected_clears_it() {
     assert!(poll!(&mut monitor).is_pending());
     let health = handler.health().await;
     assert_eq!(health.status, HealthStatus::Ok);
+    assert!(health.summary.is_none());
     assert!(!health.detail.unwrap().contains("bus_unreachable"));
     assert!(health.metrics.unwrap()["bus_unreachable_age_ms"].is_null());
 }
@@ -128,6 +142,7 @@ async fn bus_outage_keeps_the_existing_degraded_reason() {
     clock.set(STARTED_MS + 60_000);
     let health = handler.health().await;
     assert_eq!(health.status, HealthStatus::Degraded);
+    assert_eq!(health.summary.as_deref(), Some("Starting up"));
     let detail = health.detail.unwrap();
     assert!(detail.starts_with("startup recovery pending"));
     assert!(detail.contains("; bus_unreachable"));
