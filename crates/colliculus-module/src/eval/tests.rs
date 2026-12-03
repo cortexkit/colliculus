@@ -224,7 +224,10 @@ impl Fixture {
             .unwrap()
     }
     async fn finished(&self, id: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // A guard against a hung run, not a speed check: every clip commits
+        // several store transactions, which take seconds on slow-disk hosts
+        // such as GitHub's Windows x64 runners.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let status = self.status(id).await;
                 if status["state"] != "running" {
