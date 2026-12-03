@@ -1,0 +1,4 @@
+# Check every file out byte for byte as committed. Samples, fixtures and the
+# docs page are compared byte for byte or by digest, so Windows line-ending
+# conversion (core.autocrlf) must never rewrite them.
+* -text
