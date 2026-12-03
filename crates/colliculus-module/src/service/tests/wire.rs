@@ -1219,19 +1219,18 @@ async fn supervised_child() {
     let Ok(mode) = std::env::var("COLLICULUS_SERVICE_CHILD") else {
         return;
     };
-    if mode == "real" {
+    if matches!(mode.as_str(), "real" | "real-no-gate") {
         use colliculus_core::clock::{Clock, SystemClock};
 
-        lifecycle::startup(
-            crate::config::Config {
-                usage_reader: "reserved:callosum".into(),
-                context_readers: vec![],
-                ..crate::config::Config::default()
-            },
-            SystemClock.now_ms(),
-        )
-        .await
-        .unwrap();
+        let result = lifecycle::startup(SystemClock.now_ms()).await;
+        if mode == "real-no-gate" {
+            assert_eq!(
+                result.unwrap_err().message,
+                "daemon is missing config.gate; upgrade the CortexKit daemon"
+            );
+        } else {
+            result.unwrap();
+        }
         return;
     }
     let recording = Arc::new(Recording::default());
@@ -1276,10 +1275,7 @@ async fn supervised_child() {
     }
 }
 
-#[tokio::test]
-async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
-    let daemon = Daemon::new().await;
-    let mut child = daemon.spawn("real").await;
+async fn accept_without_vault(daemon: &Daemon) -> TcpStream {
     let (mut consumer, _) = daemon.accept().await;
     let open = read_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
@@ -1292,6 +1288,27 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         json!({"code":"unknown_module", "message":"invented vault unavailable"}),
     )
     .await;
+    consumer
+}
+
+#[tokio::test]
+async fn supervised_startup_refuses_a_daemon_without_config_gate() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("real-no-gate").await;
+    let _consumer = accept_without_vault(&daemon).await;
+    let _module = daemon.module().await;
+    exit_success(&mut child).await;
+}
+
+#[tokio::test]
+async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
+    use subc_client_rs::config::{
+        ConfigDeclareRequest, ConfigGetReply, ConfigStatus, ConfigView, Schema,
+    };
+
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("real").await;
+    let mut consumer = accept_without_vault(&daemon).await;
     let (mut module, _) = daemon.accept().await;
     let hello = read_frame(&mut module).await;
     let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
@@ -1311,7 +1328,52 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         .contains(&json!("media-provider/v1")));
     subc_protocol::manifest::validate_hello_role_declarations(&hello_body).unwrap();
     cortexkit_role_media::describe::check_describe_value(&expected).unwrap();
-    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":[]})).await;
+    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
+    let declare = read_frame(&mut module).await;
+    let declaration: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
+    let schema = Schema::new(declaration.schema).unwrap();
+    assert!(PathBuf::from(declaration.user_file).ends_with("cortexkit/colliculus.jsonc"));
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        declare.header.corr,
+        json!({"op":"config.declare"}),
+    )
+    .await;
+    let get = read_frame(&mut module).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get.body).unwrap()["op"],
+        "config.get"
+    );
+    let starting = health(&mut module).await;
+    assert_eq!(starting["status"], "degraded");
+    assert_eq!(starting["summary"], "Starting up");
+    let early_bind = bind_reply(&mut module).await;
+    assert_eq!(early_bind.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&early_bind.body).unwrap()["code"],
+        "not_ready"
+    );
+    let mut effective = schema.defaults();
+    effective["usage_reader"] = json!("reserved:callosum");
+    effective["context_readers"] = json!([]);
+    effective["realtime_concurrency"] = json!(9);
+    let view = ConfigView::new(
+        1,
+        effective,
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        get.header.corr,
+        json!(ConfigGetReply::new(Some(view), None)),
+    )
+    .await;
     answer_catalog(&mut consumer, &["striatum"]).await;
     let open = read_peer_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
@@ -1341,13 +1403,18 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         json!({"result":cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)}),
     )
     .await;
-    timeout(Duration::from_secs(5), async {
-        while health(&mut module).await["status"] != "ok" {
+    let report = timeout(Duration::from_secs(5), async {
+        loop {
+            let report = health(&mut module).await;
+            if report["status"] == "ok" {
+                break report;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+    assert!(report["detail"].as_str().unwrap().contains("limit 9"));
     bind(&mut module).await;
     let requests = [
         ("role.describe", json!({}), None),
@@ -1399,6 +1466,10 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
 }
 
 async fn bind(stream: &mut TcpStream) {
+    assert_eq!(bind_reply(stream).await.header.ty, FrameType::Response);
+}
+
+async fn bind_reply(stream: &mut TcpStream) -> Frame {
     write_frame(
         stream,
         FrameType::Request,
@@ -1412,8 +1483,7 @@ async fn bind(stream: &mut TcpStream) {
         }),
     )
     .await;
-    let reply = read_frame(stream).await;
-    assert_eq!(reply.header.ty, FrameType::Response);
+    read_frame(stream).await
 }
 
 async fn health<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> Value {

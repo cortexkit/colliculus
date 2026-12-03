@@ -49,14 +49,7 @@ async fn run() -> std::process::ExitCode {
             None
         }
     };
-    let config = match colliculus_module::config::Config::load() {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("{error}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-    match colliculus_module::service::startup(config, started_ms).await {
+    match colliculus_module::service::startup(started_ms).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(refusal) => {
             eprintln!("{}: {}", refusal.code, refusal.message);

@@ -50,7 +50,9 @@ What you need:
 
 ## Settings
 
-Settings live in `config.toml` in Voice and Media's folder under your CortexKit configuration directory. A missing file means every default. The apps don't show these settings yet: edit `config.toml`, then restart Voice and Media with `ck module restart colliculus` to apply the change. It reads the file only when it starts, and refuses to start on an unknown key or a bad value.
+You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit daemon manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the daemon supplies the defaults. It refuses unknown keys and invalid values. Every setting has `x-ck-apply: module_restart`: an approved change takes effect when the daemon restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade the daemon.
+
+If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place.
 
 ### `/privacy/transcribe`
 
@@ -70,11 +72,11 @@ The same choice for live dictation. If you leave it out, both of its fields copy
 
 ### `/privacy/stream_transcribe/media`
 
-Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
+Where live dictation audio may go: `remote_allowed` or `local_only`. If you omit the live dictation settings, this follows `/privacy/transcribe/media`.
 
 ### `/privacy/stream_transcribe/bias_remote`
 
-Whether the name list may go to a cloud engine with live dictation. Default: `true`.
+Whether the name list may go to a cloud engine with live dictation. If you omit the live dictation settings, this follows `/privacy/transcribe/bias_remote`.
 ### `/bias_forwarding`
 
 Sends the name list with speech jobs. On by default. Turn it off to keep names from the speech provider, at the cost of names transcribed wrong.

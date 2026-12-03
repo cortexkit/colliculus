@@ -1,0 +1,320 @@
+use super::{managed::validate_document, *};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, fs};
+use subc_client_rs::config::{
+    ApplyKind, ConfigLayer, ConfigLayerSnapshot, ConfigReviewRequest, ConfigStatus, ConfigView,
+    Layer, LayerValue, Schema, ValidationContext,
+};
+
+const MODULE: &str = "colliculus";
+
+#[test]
+fn declaration_is_valid_and_matches_documented_settings() {
+    let home = Path::new("config-home");
+    let declaration = declaration(home);
+    assert_eq!(
+        Path::new(&declaration.user_file),
+        home.join("cortexkit/colliculus.jsonc")
+    );
+    assert!(declaration.project_dirs.is_empty());
+    let schema = Schema::new(declaration.schema).unwrap();
+    assert_eq!(
+        schema.normalized()["properties"].as_object().unwrap().len(),
+        15
+    );
+
+    fn headings(schema: &Value, parent: &str, paths: &mut BTreeSet<String>) {
+        if let Some(fields) = schema["properties"].as_object() {
+            for (key, node) in fields {
+                let path = format!("{parent}/{key}");
+                assert_eq!(node["x-ck-apply"], "module_restart", "{path}");
+                assert_eq!(node["x-ck-layers"], json!(["user"]), "{path}");
+                if path != "/privacy" {
+                    assert!(
+                        node["description"]
+                            .as_str()
+                            .is_some_and(|text| !text.is_empty()),
+                        "{path}"
+                    );
+                    paths.insert(path.clone());
+                }
+                headings(node, &path, paths);
+            }
+        }
+    }
+    let mut declared = BTreeSet::new();
+    headings(schema.normalized(), "", &mut declared);
+    let docs = include_str!("../../../../docs/module/colliculus.md");
+    let documented = docs
+        .split_once("\n## Settings\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .filter_map(|line| {
+            line.strip_prefix("### `")
+                .and_then(|line| line.strip_suffix('`'))
+        })
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(declared, documented);
+    assert_eq!(
+        validate_document(&schema.defaults(), MODULE).unwrap(),
+        Config::default()
+    );
+    assert_eq!(
+        Config::default().privacy,
+        colliculus_core::context::ContextConfig::default().privacy
+    );
+}
+
+fn tuple(document: Value) -> (Value, BTreeMap<String, Layer>) {
+    let tuple = schema::checked()
+        .review_tuple(
+            &[LayerValue::new(Layer::User, document)],
+            &ValidationContext::new(MODULE, None),
+        )
+        .unwrap();
+    (tuple.effective, tuple.sources)
+}
+
+fn view(document: Value) -> ConfigView {
+    let (effective, sources) = tuple(document);
+    ConfigView::new(1, effective, sources, vec![], ConfigStatus::Active)
+}
+
+fn review_text(text: &str, base: Option<ConfigView>) -> subc_client_rs::config::ConfigReviewReply {
+    let snapshot = ConfigLayerSnapshot::file(
+        MODULE,
+        ConfigLayer::User,
+        "unused.jsonc",
+        Some(text.as_bytes().to_vec()),
+    );
+    review(MODULE, ConfigReviewRequest::new(1, vec![snapshot], base))
+}
+
+#[test]
+fn review_reports_exact_value_and_source_changes_without_expanding_stream_inheritance() {
+    let base = view(json!({}));
+    let reply = review_text(
+        r#"{
+      // The privacy choice also applies to live dictation until overridden.
+      "privacy": {"transcribe": {"media":"local_only", "bias_remote": true}},
+    }"#,
+        Some(base),
+    );
+    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+    assert_eq!(reply.fields.len(), 2);
+    for (field, path, old, new) in [
+        (
+            &reply.fields[0],
+            "/privacy/transcribe/bias_remote",
+            json!(true),
+            json!(true),
+        ),
+        (
+            &reply.fields[1],
+            "/privacy/transcribe/media",
+            json!("remote_allowed"),
+            json!("local_only"),
+        ),
+    ] {
+        assert_eq!(field.path, path);
+        assert_eq!(field.old, subc_client_rs::config::RecordedValue::new(old));
+        assert_eq!(field.new, subc_client_rs::config::RecordedValue::new(new));
+        assert_eq!(field.old_source, Layer::Default);
+        assert_eq!(field.new_source, Layer::User);
+        assert_eq!(field.apply, ApplyKind::ModuleRestart);
+    }
+}
+
+#[test]
+fn review_reports_a_populated_map_and_escapes_its_keys_as_json_pointers() {
+    let reply = review_text(
+        r#"{"provider_rate_per_min":{"provider/name~test":3}}"#,
+        Some(view(json!({}))),
+    );
+    assert!(reply.refusals.is_empty());
+    let [map, entry] = reply.fields.as_slice() else {
+        panic!("expected the previously empty map and its new entry");
+    };
+    assert_eq!(map.path, "/provider_rate_per_min");
+    assert_eq!(map.new_source, Layer::User);
+    assert_eq!(entry.path, "/provider_rate_per_min/provider~1name~0test");
+    assert_eq!(
+        entry.new,
+        subc_client_rs::config::RecordedValue::new(json!(3))
+    );
+    assert_eq!(entry.apply, ApplyKind::ModuleRestart);
+}
+
+#[test]
+fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
+    for (text, path) in [
+        (r#"{"unknown":1}"#, "/unknown"),
+        (r#"{"bias_forwarding":"yes"}"#, "/bias_forwarding"),
+        (r#"{"transcribe_concurrency":0}"#, "/transcribe_concurrency"),
+        (r#"{"realtime_concurrency":-1}"#, "/realtime_concurrency"),
+        (r#"{"queue_depth":0}"#, "/queue_depth"),
+        (r#"{"queue_full_retry_ms":1.5}"#, "/queue_full_retry_ms"),
+        (r#"{"usage_reader":""}"#, "/usage_reader"),
+        (r#"{"context_readers":[""]}"#, "/context_readers"),
+        (
+            r#"{"bias_remote_providers":[" "]}"#,
+            "/bias_remote_providers",
+        ),
+        (
+            r#"{"provider_rate_per_min":{"openai":-1}}"#,
+            "/provider_rate_per_min/openai",
+        ),
+        (
+            r#"{"privacy":{"transcribe":{"media":"unsafe","bias_remote":true}}}"#,
+            "/privacy/transcribe/media",
+        ),
+        (
+            r#"{"privacy":{"transcribe":{"media":"local_only","bias_remote":true,"extra":3}}}"#,
+            "/privacy/transcribe/extra",
+        ),
+        (
+            r#"{"privacy":{"transcribe":{"media":"local_only"}}}"#,
+            "/privacy/transcribe",
+        ),
+        (
+            r#"{"privacy":{"misspelled":{"media":"local_only","bias_remote":false}}}"#,
+            "/privacy/misspelled",
+        ),
+    ] {
+        let reply = review_text(text, None);
+        assert!(reply.fields.is_empty(), "accepted {text}");
+        assert!(
+            reply.refusals[0].paths[0].starts_with(path),
+            "{text}: {:?}",
+            reply.refusals
+        );
+    }
+}
+
+#[test]
+fn explicit_stream_policy_overrides_inheritance() {
+    for (document, expected_media, expected_bias) in [
+        (
+            json!({"privacy":{"transcribe":{"media":"local_only","bias_remote":false}}}),
+            MediaPrivacy::LocalOnly,
+            false,
+        ),
+        (
+            json!({"privacy":{"transcribe":{"media":"local_only","bias_remote":false},
+                           "stream_transcribe":{"media":"remote_allowed","bias_remote":true}}}),
+            MediaPrivacy::RemoteAllowed,
+            true,
+        ),
+    ] {
+        let config = validate_document(&view(document).effective, MODULE).unwrap();
+        assert_eq!(
+            config.privacy[&Kind::StreamTranscribe],
+            PrivacyRule::new(expected_media, expected_bias)
+        );
+        assert_eq!(
+            config.privacy[&Kind::Transcribe],
+            PrivacyRule::new(MediaPrivacy::LocalOnly, false)
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_builds_once_and_preserves_running_services_on_bad_or_changed_views() {
+    let active = Applied::default();
+    let initial = view(json!({"queue_depth":7}));
+    let mut invalid = initial.clone();
+    invalid.effective["queue_depth"] = json!(0);
+    let never_build = |_| async { panic!("a refused or unchanged view must not build services") };
+    assert!(active
+        .apply(invalid.clone(), never_build)
+        .await
+        .unwrap_err()[0]
+        .contains("queue_depth"));
+    assert!(active.get().is_none());
+
+    active
+        .apply(
+            initial.clone(),
+            |config| async move { Ok(config.queue_depth) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(active.wait().await, &7);
+    active.apply(initial, never_build).await.unwrap();
+    assert!(active.apply(invalid, never_build).await.unwrap_err()[0].contains("queue_depth"));
+    let changed = view(json!({"queue_depth":10}));
+    assert!(active.apply(changed, never_build).await.unwrap_err()[0].contains("restart"));
+    assert_eq!(active.get(), Some(&7));
+}
+
+fn legacy_file(home: &Path) -> PathBuf {
+    let legacy = home.join("cortexkit/colliculus/config.toml");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    legacy
+}
+
+#[test]
+fn migration_preserves_values_and_original_toml_and_never_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let legacy = legacy_file(home);
+    let text = "# Old settings\nbias_forwarding = false\n[provider_rate_per_min]\nopenai = 31\n\
+                [privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
+                [privacy.image]\nmedia = 'local_only'\nbias_remote = false\n";
+    fs::write(&legacy, text).unwrap();
+    migrate_legacy_settings(home).unwrap();
+    let destination = user_file(home);
+    let expected = fs::read(&destination).unwrap();
+    let document: Value = serde_json::from_slice(&expected).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "bias_forwarding":false,
+            "provider_rate_per_min":{"openai":31},
+            "privacy":{
+                "transcribe":{"media":"local_only","bias_remote":false},
+                "image":{"media":"local_only","bias_remote":false},
+            },
+        })
+    );
+    let config = validate_document(&document, MODULE).unwrap();
+    assert_eq!(
+        config.privacy[&Kind::StreamTranscribe],
+        config.privacy[&Kind::Transcribe]
+    );
+    assert_eq!(config.privacy[&Kind::Image].media, MediaPrivacy::LocalOnly);
+
+    let backup = legacy.with_file_name("config.toml.migrated");
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(&backup).unwrap(), text);
+    fs::write(&legacy, "bias_forwarding = true").unwrap();
+    migrate_legacy_settings(home).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), expected);
+    assert!(legacy.exists());
+    fs::remove_file(&destination).unwrap();
+    migrate_legacy_settings(home).unwrap();
+    assert!(!destination.exists());
+    assert_eq!(fs::read_to_string(backup).unwrap(), text);
+}
+
+#[test]
+fn migration_leaves_invalid_toml_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let legacy = legacy_file(home);
+    for original in [
+        "[invalid",
+        "queue_depth = 0",
+        "unknown = true",
+        "vendor_timeout_s = 9007199254740992",
+    ] {
+        fs::write(&legacy, original).unwrap();
+        migrate_legacy_settings(home).unwrap();
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), original);
+        assert!(!user_file(home).exists());
+        assert!(!legacy.with_file_name("config.toml.migrated").exists());
+    }
+}

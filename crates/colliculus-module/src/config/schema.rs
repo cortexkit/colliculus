@@ -1,0 +1,109 @@
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+use subc_client_rs::config::Schema;
+
+const IDENTIFIER: &str = r"^[^\s\p{Cc}]{1,256}$";
+// Settings digests use canonical JSON, which only admits exactly representable integers.
+const MAX_INTEGER: u64 = (1 << 53) - 1;
+
+pub(super) fn document() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Voice and Media",
+        "type": "object",
+        "unevaluatedProperties": false,
+        "x-ck-apply": "module_restart",
+        "x-ck-layers": ["user"],
+        "properties": {
+            "privacy": {
+                "type": "object",
+                "unevaluatedProperties": false,
+                "properties": {
+                    "transcribe": privacy_rule(
+                        "Controls privacy for voice messages.",
+                        "Choose whether voice message audio can go to a cloud engine or stays on your devices.",
+                        "Allow the name list to go to a cloud engine with a voice message.",
+                        true,
+                    ),
+                    "stream_transcribe": privacy_rule(
+                        "Controls privacy for live dictation. If omitted, it uses the voice message settings.",
+                        "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
+                        "Allow the name list to go to a cloud engine with live dictation.",
+                        false,
+                    ),
+                },
+                "patternProperties": {
+                    "^(synthesize|image|video|realtime)$": privacy_rule(
+                        "Override privacy for this type of media.",
+                        "Choose whether media can go to a cloud engine or stays on your devices.",
+                        "Allow the name list to go to a cloud engine with this media.",
+                        false,
+                    ),
+                },
+            },
+            "bias_forwarding": {"type": "boolean", "default": true,
+                "description": "Send the name list with speech jobs to improve name recognition."},
+            "bias_remote_providers": {"type": "array", "default": ["openai", "google"],
+                "description": "Choose which providers may receive the name list.",
+                "items": identifier("The ID of a provider allowed to receive the name list.")},
+            "voice_front_voice": {"type": "string", "default": "marin",
+                "description": "Choose the voice you hear on calls."},
+            "provider_rate_per_min": {
+                "type": "object", "default": {}, "unevaluatedProperties": false,
+                "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
+                "patternProperties": {(IDENTIFIER): {
+                    "type": "integer", "minimum": 0, "maximum": MAX_INTEGER, "x-ck-required": false,
+                    "description": "The cap on requests per minute for this provider. Zero prevents requests.",
+                }},
+            },
+            "transcribe_concurrency": integer(2, 1, "Set how many transcription jobs can run at once."),
+            "realtime_concurrency": integer(4, 1, "Set how many calls and live dictation sessions can run at once, together."),
+            "queue_depth": integer(32, 1, "Set how many jobs can wait."),
+            "queue_full_retry_ms": integer(5000, 0, "Set how long callers are told to wait when the queue is full, in milliseconds."),
+            "interactive_max_s": integer(120, 0, "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
+            "vendor_timeout_s": integer(300, 0, "Set how long a provider request may take, in seconds."),
+            "renewal_retry_ms": integer(5000, 0, "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
+            "pack_max_bytes": integer(65536, 0, "Set the largest name list sent with a job, in bytes."),
+            "usage_reader": {"type": "string", "pattern": IDENTIFIER, "default": "reserved:astrocyte",
+                "description": "Choose the module allowed to read usage records. The default is Spending Tracker."},
+            "context_readers": {"type": "array", "default": ["reserved:callosum"],
+                "description": "Choose the modules allowed to read name lists. The default is Connected Devices.",
+                "items": identifier("The ID of a module allowed to read name lists.")},
+        },
+    })
+}
+
+fn privacy_rule(description: &str, media: &str, bias: &str, defaulted: bool) -> Value {
+    let mut rule = json!({
+        "type": "object", "unevaluatedProperties": false, "description": description,
+        "required": ["media", "bias_remote"],
+        "properties": {
+            "media": {"type": "string", "enum": ["remote_allowed", "local_only"], "description": media},
+            "bias_remote": {"type": "boolean", "description": bias},
+        },
+    });
+    if defaulted {
+        rule["properties"]["media"]["default"] = json!("remote_allowed");
+        rule["properties"]["bias_remote"]["default"] = json!(true);
+    } else {
+        // A static default here would mask the fallback to the user's transcribe policy.
+        rule["x-ck-required"] = json!(false);
+        rule["properties"]["media"]["x-ck-required"] = json!(true);
+        rule["properties"]["bias_remote"]["x-ck-required"] = json!(true);
+    }
+    rule
+}
+
+fn identifier(description: &str) -> Value {
+    json!({"type": "string", "pattern": IDENTIFIER, "description": description, "x-ck-required": true})
+}
+
+fn integer(default: u64, minimum: u64, description: &str) -> Value {
+    json!({"type": "integer", "minimum": minimum, "maximum": MAX_INTEGER,
+        "default": default, "description": description})
+}
+
+pub(super) fn checked() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| Schema::new(document()).expect("Voice and Media schema must be valid"))
+}

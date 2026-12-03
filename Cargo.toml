@@ -35,6 +35,7 @@ serde_path_to_error = "0.1"
 sha2 = "0.10"
 signal-hook = "0.3"
 subc-client-rs = "=0.47.2"
+subc-jsonc = "=0.1.5"
 subc-protocol = "=0.39.0"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "isomp4", "aac", "flac"] }
 tempfile = "3"

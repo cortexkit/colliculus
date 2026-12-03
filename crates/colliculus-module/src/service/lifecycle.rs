@@ -1,28 +1,35 @@
 use super::{
-    assembly::assemble_with_declared, internal_error, migrate, AssemblyInputs, EngineSets, Handler,
-    LivePublisher,
+    assembly::assemble_with_declared, internal_error, manifest::manifest_for, migrate,
+    AssemblyInputs, EngineSets, Handler, LivePublisher,
 };
 use crate::{
     catalog::{CatalogClient, CatalogService},
-    config::Config,
+    config::{self, Applied, Config},
+    describe::EngineCatalog,
     peers::RoutingClient,
     vault::ScopedVault,
 };
+use async_trait::async_trait;
 use colliculus_core::{
     clock::{Clock, SystemClock},
     store::Store,
 };
-use colliculus_engines::rows::compiled_rows;
+use colliculus_engines::rows::{compiled_rows, EngineRow};
 use cortexkit_role_media::errors::Refusal;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use subc_client_rs::{
+    config::{
+        ConfigDeclareRequest, ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView,
+        CONFIG_GATE_CAPABILITY,
+    },
     consumer::{CallOptions, ConsumerOptions, SubcConsumer},
-    ModuleStopHandle, ServeOptions,
+    BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandle, ModuleHandler,
+    ModuleStopHandle, RequestCtx, RouteBindRequest, RouteHandle, ServeOptions,
 };
 
 fn connection_path() -> Result<PathBuf, Refusal> {
@@ -92,7 +99,10 @@ pub(super) fn secure_store_path(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn startup(config: Config, started_ms: u64) -> Result<(), Refusal> {
+pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
+    let config_home = PathBuf::from(cortexkit_store_types::resolve_config_home());
+    config::migrate_legacy_settings(&config_home)
+        .map_err(|_| internal_error("could not migrate legacy settings"))?;
     let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
     let consumer = Arc::new(
@@ -101,48 +111,15 @@ pub(super) async fn startup(config: Config, started_ms: u64) -> Result<(), Refus
             .map_err(|_| internal_error("consumer connection unavailable"))?,
     );
     let bus = Arc::new(crate::peers::bus::BusSession::starting_at(started_ms));
-    let routing = Arc::new(
-        RoutingClient::new(Arc::new(
-            super::routing_transport::RoutingTransport::with_consumer(
-                consumer.clone(),
-                options.clone(),
-            ),
-        ))
-        .with_bus(bus.clone())
-        .with_observation_timeout(config.renewal_retry_ms),
-    );
-    let routing_refresh = routing.clone();
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let path = store_path()?;
     secure_store_path(&path).map_err(|_| internal_error("data directory unavailable"))?;
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
-    let timeout = Duration::from_secs(config.vendor_timeout_s);
-    let engines: BTreeMap<_, _> = rows
-        .iter()
-        .map(|row| (row.key(), row.adapter(timeout)))
-        .collect();
-    let core = Arc::new(crate::context::SubcContextInputs::new(
-        consumer.clone(),
-        options.clone(),
-        timeout,
-    ));
-    let directory = Arc::new(crate::context::DirectoryInputs::new(core.clone()));
-    let context = Arc::new(crate::context::with_directory(
-        directory.clone(),
-        clock.clone(),
-        &config,
-    ));
     let vault = Arc::new(ScopedVault::with_consumer(
         consumer.clone(),
         options.clone(),
     ));
     let store = Arc::new(Mutex::new(store));
-    let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks {
-        readers: config.context_readers.clone(),
-        directory: directory.clone(),
-        store: colliculus_core::realtime::RealtimeStore::new(store.clone()),
-    });
     let catalog = Arc::new(CatalogService::new(
         store.clone(),
         Arc::new(CatalogClient::with_consumer(
@@ -156,78 +133,300 @@ pub(super) async fn startup(config: Config, started_ms: u64) -> Result<(), Refus
         catalog.clone(),
         Arc::new(LivePublisher::default()),
     ));
+    // Engine declarations depend on inventory and pricing, not on settings.
     let declared = sets.initialize().await?;
-    let facts = declared.facts.engines.clone();
-    let lane = crate::realtime::Lane::new(
-        std::num::NonZeroUsize::new(config.realtime_concurrency)
-            .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
-        clock.clone(),
-    );
-    let handler = Handler::with_realtime(
-        assemble_with_declared(
-            AssemblyInputs {
-                voice_front: Some(crate::realtime::VoiceFrontInputs {
-                    directory,
-                    context: context.clone(),
-                    leases: core,
-                    notice_display: Arc::new(
-                        super::routing_transport::NoticeDisplayTransport::new(
-                            consumer.clone(),
-                            options.clone(),
-                        ),
-                    ),
-                    runner: Arc::new({
-                        let consumer = consumer.clone();
-                        move |head| {
-                            crate::peers::runner::RunnerClient::live(
-                                consumer.clone(),
-                                head,
-                                options.clone(),
-                                timeout,
-                            )
-                        }
-                    }),
-                }),
-                stream_engines: None,
-                realtime_engines: None,
-                store,
-                clock: clock.clone(),
-                routing,
-                vault,
-                inventory: sets.inventory.clone(),
-                context,
-                engines,
-                rows,
-                catalog,
-                facts,
-                config,
-            },
-            sets.declared(),
-        )?,
-        declared,
-        lane,
-        token_checks,
-    )
-    .with_engine_sets(sets)
-    .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
-        consumer.clone(),
-    )))
-    .with_bus(bus.clone());
-    let refresh = async {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            routing_refresh.refresh_capabilities().await;
-        }
-    };
+    let manifest = manifest_for(&declared)?;
+    let module_id =
+        std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
+    let module = ManagedHandler(Arc::new(Registration {
+        config_home,
+        module_id,
+        boot: Bootstrap {
+            consumer: consumer.clone(),
+            options,
+            bus: bus.clone(),
+            store,
+            rows,
+            vault,
+            catalog,
+            sets,
+            declared,
+        },
+        handle: OnceLock::new(),
+        applied: Applied::default(),
+    }));
     let result = tokio::select! {
-        result = serve(handler) => result,
-        _ = super::bus::connect(bus, consumer.clone(), clock.as_ref()) => Ok(()),
-        _ = refresh => Ok(()),
+        result = serve_managed(manifest, module) => result,
+        _ = super::bus::connect(bus, consumer.clone(), &SystemClock) => Ok(()),
     };
     consumer.close().await;
     result
+}
+
+struct Bootstrap {
+    consumer: Arc<SubcConsumer>,
+    options: CallOptions,
+    bus: Arc<crate::peers::bus::BusSession>,
+    store: Arc<Mutex<Store>>,
+    rows: Vec<EngineRow>,
+    vault: Arc<ScopedVault>,
+    catalog: Arc<CatalogService>,
+    sets: Arc<EngineSets>,
+    declared: EngineCatalog,
+}
+
+struct Running {
+    handler: Handler,
+    routing: Arc<RoutingClient>,
+}
+
+impl Bootstrap {
+    fn assemble(&self, config: Config) -> Result<Running, Refusal> {
+        let Self {
+            consumer,
+            options,
+            bus,
+            store,
+            rows,
+            vault,
+            catalog,
+            sets,
+            declared,
+        } = self;
+        let routing = Arc::new(
+            RoutingClient::new(Arc::new(
+                super::routing_transport::RoutingTransport::with_consumer(
+                    consumer.clone(),
+                    options.clone(),
+                ),
+            ))
+            .with_bus(bus.clone())
+            .with_observation_timeout(config.renewal_retry_ms),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let timeout = Duration::from_secs(config.vendor_timeout_s);
+        let engines: BTreeMap<_, _> = rows
+            .iter()
+            .map(|row| (row.key(), row.adapter(timeout)))
+            .collect();
+        let core = Arc::new(crate::context::SubcContextInputs::new(
+            consumer.clone(),
+            options.clone(),
+            timeout,
+        ));
+        let directory = Arc::new(crate::context::DirectoryInputs::new(core.clone()));
+        let context = Arc::new(crate::context::with_directory(
+            directory.clone(),
+            clock.clone(),
+            &config,
+        ));
+        let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks {
+            readers: config.context_readers.clone(),
+            directory: directory.clone(),
+            store: colliculus_core::realtime::RealtimeStore::new(store.clone()),
+        });
+        let facts = declared.facts.engines.clone();
+        let lane = crate::realtime::Lane::new(
+            std::num::NonZeroUsize::new(config.realtime_concurrency)
+                .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
+            clock.clone(),
+        );
+        let handler = Handler::with_realtime(
+            assemble_with_declared(
+                AssemblyInputs {
+                    voice_front: Some(crate::realtime::VoiceFrontInputs {
+                        directory,
+                        context: context.clone(),
+                        leases: core,
+                        notice_display: Arc::new(
+                            super::routing_transport::NoticeDisplayTransport::new(
+                                consumer.clone(),
+                                options.clone(),
+                            ),
+                        ),
+                        runner: Arc::new({
+                            let consumer = consumer.clone();
+                            let options = options.clone();
+                            move |head| {
+                                crate::peers::runner::RunnerClient::live(
+                                    consumer.clone(),
+                                    head,
+                                    options.clone(),
+                                    timeout,
+                                )
+                            }
+                        }),
+                    }),
+                    stream_engines: None,
+                    realtime_engines: None,
+                    store: store.clone(),
+                    clock,
+                    routing: routing.clone(),
+                    vault: vault.clone(),
+                    inventory: sets.inventory.clone(),
+                    context,
+                    engines,
+                    rows: rows.clone(),
+                    catalog: catalog.clone(),
+                    facts,
+                    config,
+                },
+                sets.declared(),
+            )?,
+            declared.clone(),
+            lane,
+            token_checks,
+        )
+        .with_engine_sets(sets.clone())
+        .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
+            consumer.clone(),
+        )))
+        .with_bus(bus.clone());
+        Ok(Running { handler, routing })
+    }
+}
+
+struct Registration {
+    config_home: PathBuf,
+    module_id: String,
+    boot: Bootstrap,
+    handle: OnceLock<ModuleHandle>,
+    applied: Applied<Running>,
+}
+
+// The daemon sends the settings view only after registration. Until it arrives
+// and the services built from it recover, there is no media handler to delegate to.
+#[derive(Clone)]
+struct ManagedHandler(Arc<Registration>);
+
+#[async_trait]
+impl ModuleHandler for ManagedHandler {
+    fn config_declaration(&self) -> Option<ConfigDeclareRequest> {
+        Some(config::declaration(&self.0.config_home))
+    }
+
+    async fn config_review(&self, request: ConfigReviewRequest) -> ConfigReviewReply {
+        config::review(&self.0.module_id, request)
+    }
+
+    async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
+        self.0
+            .applied
+            .apply(view, |config| async move {
+                let running = self
+                    .0
+                    .boot
+                    .assemble(config)
+                    .map_err(|error| error.message)?;
+                let handle = self.0.handle.get().ok_or("missing module handle")?;
+                running.handler.set_module_handle(handle.clone());
+                running
+                    .handler
+                    .recover()
+                    .await
+                    .map_err(|error| error.message)?;
+                Ok(running)
+            })
+            .await
+    }
+
+    async fn on_config_state(&self, state: ConfigState) {
+        if matches!(
+            state,
+            ConfigState::Failed { .. } | ConfigState::ConfigGated { .. }
+        ) {
+            tracing::warn!(
+                status = state.as_str(),
+                "Voice and Media settings were not applied"
+            );
+        }
+    }
+
+    async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
+        match self.0.applied.get() {
+            Some(running) => running.handler.on_bind(request).await,
+            None => BindDecision::reject("not_ready", "startup recovery has not completed"),
+        }
+    }
+
+    async fn on_route_gone(&self, handle: &RouteHandle) {
+        if let Some(running) = self.0.applied.get() {
+            running.handler.on_route_gone(handle).await;
+        }
+    }
+
+    async fn health(&self) -> HealthReport {
+        match self.0.applied.get() {
+            Some(running) => running.handler.health().await,
+            None => HealthReport {
+                status: HealthStatus::Degraded,
+                summary: Some("Starting up".into()),
+                detail: Some("Waiting for settings and startup recovery".into()),
+                metrics: None,
+            },
+        }
+    }
+
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        match self.0.applied.get() {
+            Some(running) => running.handler.handle(ctx, body).await,
+            None => HandlerOutcome::Error {
+                code: "not_ready".into(),
+                message: "startup recovery has not completed".into(),
+            },
+        }
+    }
+}
+
+async fn serve_managed(
+    manifest: subc_protocol::manifest::ModuleManifest,
+    module: ManagedHandler,
+) -> Result<(), Refusal> {
+    let _signals = Signals::install().map_err(|_| internal_error("signal registration failed"))?;
+    let stop = ModuleStopHandle::new();
+    let Some((handle, mut serving)) = ServeOptions::default()
+        .with_stop_handle(stop.clone())
+        .serve_from_env_with_handle(manifest, module.clone())
+        .await
+        .map_err(|_| internal_error("module connection failed"))?
+    else {
+        return Ok(());
+    };
+    if !handle.daemon_supports(CONFIG_GATE_CAPABILITY) {
+        stop.stop();
+        let _ = serving.await;
+        return Err(internal_error(
+            "daemon is missing config.gate; upgrade the CortexKit daemon",
+        ));
+    }
+    let _ = module.0.handle.set(handle);
+    let result = tokio::select! {
+        result = &mut serving => result.map_err(|_| internal_error("module connection failed")),
+        result = async {
+            let running = module.0.applied.wait().await;
+            let refresh = async {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    running.routing.refresh_capabilities().await;
+                }
+            };
+            tokio::select! {
+                result = running.handler.drive() => result,
+                _ = refresh => Ok(()),
+            }
+        } => {
+            stop.stop();
+            let _ = serving.await;
+            result
+        },
+    };
+    let drained = match module.0.applied.get() {
+        Some(running) => running.handler.shutdown().await,
+        None => Ok(()),
+    };
+    result.and(drained)
 }
 
 pub async fn serve(handler: Handler) -> Result<(), Refusal> {

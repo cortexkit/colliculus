@@ -1,4 +1,4 @@
-//! Immutable startup configuration. No environment mutation or reload task is needed.
+//! Immutable startup configuration supplied by the daemon.
 
 use cortexkit_role_media::{
     bias::{MediaPrivacy, Privacy, PrivacyRule},
@@ -7,10 +7,19 @@ use cortexkit_role_media::{
 use serde::{Deserialize, Deserializer};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
-    fs,
     path::{Path, PathBuf},
 };
+
+mod managed;
+mod migration;
+mod schema;
+
+pub(crate) use managed::{declaration, review, Applied};
+pub(crate) use migration::migrate_legacy_settings;
+
+fn user_file(config_home: &Path) -> PathBuf {
+    config_home.join("cortexkit").join("colliculus.jsonc")
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -57,7 +66,7 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
     let inherited_stream_rule = if rules.contains_key(&Kind::StreamTranscribe) {
         None
     } else {
-        // Older configs must tighten live microphone audio along with uploaded transcription.
+        // A privacy choice for uploaded audio also covers live dictation unless overridden.
         rules
             .get(&Kind::Transcribe)
             .map(|rule| PrivacyRule::new(rule.media, rule.bias_remote))
@@ -109,9 +118,11 @@ impl Default for Config {
 pub struct ConfigError(String);
 
 impl Config {
-    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = serde_path_to_error::deserialize(toml::Deserializer::new(text))
-            .map_err(|error| ConfigError(error.to_string()))?;
+    pub(crate) fn from_document(value: &serde_json::Value) -> Result<Self, ConfigError> {
+        let config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
+            // Decoder messages can contain submitted values. Only report the field path.
+            ConfigError(format!("{}: invalid settings value", error.path()))
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -143,186 +154,11 @@ impl Config {
             identifier(&format!("bias_remote_providers[{index}]"), provider)?;
         }
         for provider in self.provider_rate_per_min.keys() {
-            identifier(&format!("provider_rate_per_min.{provider}"), provider)?;
+            identifier("provider_rate_per_min", provider)?;
         }
         Ok(())
-    }
-
-    /// `explicit` is `COLLICULUS_CONFIG_PATH`; `config_home` is the CortexKit
-    /// config folder every module shares, which on Windows is the roaming
-    /// app-data folder rather than `~/.config`.
-    pub fn path_from(
-        explicit: Option<OsString>,
-        config_home: &Path,
-    ) -> Result<PathBuf, ConfigError> {
-        if let Some(path) = explicit {
-            if path.is_empty() {
-                return Err(ConfigError("COLLICULUS_CONFIG_PATH: path is empty".into()));
-            }
-            return Ok(path.into());
-        }
-        Ok(config_home
-            .join("cortexkit")
-            .join("colliculus")
-            .join("config.toml"))
-    }
-
-    pub fn load() -> Result<Self, ConfigError> {
-        Self::load_path(&Self::path_from(
-            std::env::var_os("COLLICULUS_CONFIG_PATH"),
-            Path::new(&cortexkit_store_types::resolve_config_home()),
-        )?)
-    }
-
-    pub fn load_path(path: &Path) -> Result<Self, ConfigError> {
-        match fs::read_to_string(path) {
-            Ok(text) => Self::from_toml(&text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(ConfigError(format!(
-                "config file {}: {error}",
-                path.display()
-            ))),
-        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_default_is_explicit_and_missing_files_use_it() {
-        let config = Config::from_toml("").unwrap();
-        assert!(config.bias_forwarding);
-        assert_eq!(config.bias_remote_providers, ["openai", "google"]);
-        assert_eq!(config.usage_reader, "reserved:astrocyte");
-        assert_eq!(config.context_readers, ["reserved:callosum"]);
-        assert_eq!(config.privacy.len(), 2);
-        assert_eq!(
-            config.privacy,
-            colliculus_core::context::ContextConfig::default().privacy
-        );
-        for kind in [Kind::Transcribe, Kind::StreamTranscribe] {
-            let privacy = &config.privacy[&kind];
-            assert_eq!(privacy.media, MediaPrivacy::RemoteAllowed);
-            assert!(privacy.bias_remote);
-        }
-        assert_eq!(config.transcribe_concurrency, 2);
-        assert_eq!(config.realtime_concurrency, 4);
-        assert_eq!(
-            Config::from_toml("realtime_concurrency = 7")
-                .unwrap()
-                .realtime_concurrency,
-            7
-        );
-        assert_eq!(config.queue_depth, 32);
-        assert_eq!(config.queue_full_retry_ms, 5000);
-        assert!(config.provider_rate_per_min.is_empty());
-        assert_eq!(config.interactive_max_s, 120);
-        assert_eq!(config.pack_max_bytes, 65536);
-        assert_eq!(config.vendor_timeout_s, 300);
-        assert_eq!(config.renewal_retry_ms, 5000);
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            Config::load_path(&dir.path().join("absent.toml")).unwrap(),
-            config
-        );
-    }
-
-    #[test]
-    fn explicit_stream_transcribe_privacy_overrides_inheritance() {
-        for text in [
-            "[privacy.stream_transcribe]\nmedia = 'local_only'\nbias_remote = false",
-            "[privacy.transcribe]\nmedia = 'remote_allowed'\nbias_remote = true\n\
-             [privacy.stream_transcribe]\nmedia = 'local_only'\nbias_remote = false",
-        ] {
-            let config = Config::from_toml(text).unwrap();
-            let transcribe = &config.privacy[&Kind::Transcribe];
-            assert_eq!(transcribe.media, MediaPrivacy::RemoteAllowed);
-            assert!(transcribe.bias_remote);
-            let stream = &config.privacy[&Kind::StreamTranscribe];
-            assert_eq!(stream.media, MediaPrivacy::LocalOnly);
-            assert!(!stream.bias_remote);
-        }
-        let config = Config::from_toml(
-            "[privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
-             [privacy.stream_transcribe]\nmedia = 'remote_allowed'\nbias_remote = true",
-        )
-        .unwrap();
-        let stream = &config.privacy[&Kind::StreamTranscribe];
-        assert_eq!(stream.media, MediaPrivacy::RemoteAllowed);
-        assert!(stream.bias_remote);
-        let transcribe = &config.privacy[&Kind::Transcribe];
-        assert_eq!(transcribe.media, MediaPrivacy::LocalOnly);
-        assert!(!transcribe.bias_remote);
-    }
-
-    #[test]
-    fn explicit_path_wins_over_the_fleet_config_home() {
-        let home = Path::new("config-home");
-        assert_eq!(
-            Config::path_from(Some("explicit.toml".into()), home).unwrap(),
-            PathBuf::from("explicit.toml")
-        );
-        assert_eq!(
-            Config::path_from(None, home).unwrap(),
-            home.join("cortexkit")
-                .join("colliculus")
-                .join("config.toml")
-        );
-        assert!(Config::path_from(Some(OsString::new()), home).is_err());
-    }
-
-    #[test]
-    fn unknown_keys_and_bad_values_name_the_key() {
-        for (text, key) in [
-            ("unknown_key = 1", "unknown_key"),
-            ("bias_forwarding = 'yes'", "bias_forwarding"),
-            ("transcribe_concurrency = 0", "transcribe_concurrency"),
-            ("realtime_concurrency = 0", "realtime_concurrency"),
-            ("realtime_concurrency = -1", "realtime_concurrency"),
-            ("queue_depth = 0", "queue_depth"),
-            ("queue_depth = -1", "queue_depth"),
-            ("queue_full_retry_ms = 1.5", "queue_full_retry_ms"),
-            ("usage_reader = ''", "usage_reader"),
-            ("context_readers = ['']", "context_readers"),
-            ("bias_remote_providers = ['']", "bias_remote_providers"),
-            (
-                "[provider_rate_per_min]\nopenai = -1",
-                "provider_rate_per_min",
-            ),
-            (
-                "[privacy.transcribe]\nmedia = 'unsafe'\nbias_remote = true",
-                "privacy.transcribe.media",
-            ),
-            (
-                "[privacy.transcribe]\nmedia = 'local_only'\nbias_remote = true\nextra = 3",
-                "extra",
-            ),
-            (
-                "[privacy.misspelled]\nmedia = 'local_only'\nbias_remote = false",
-                "privacy.misspelled",
-            ),
-        ] {
-            let error = Config::from_toml(text).unwrap_err().to_string();
-            assert!(error.contains(key), "expected {key} in {error}");
-        }
-    }
-
-    #[test]
-    fn overrides_are_loaded_once_and_other_keys_keep_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(
-            &path,
-            "bias_forwarding = false\n[privacy.image]\nmedia = 'local_only'\nbias_remote = false\n",
-        )
-        .unwrap();
-        let loaded = Config::load_path(&path).unwrap();
-        fs::write(&path, "bias_forwarding = true").unwrap();
-        assert!(!loaded.bias_forwarding);
-        assert_eq!(loaded.queue_depth, 32);
-        assert!(loaded.privacy.contains_key(&Kind::Transcribe));
-        assert!(loaded.privacy.contains_key(&Kind::Image));
-    }
-}
+mod tests;

@@ -137,15 +137,16 @@ fn weight(pack: &BiasPack, text: &str) -> f64 {
 
 #[tokio::test]
 async fn stream_transcribe_privacy_is_served_from_empty_and_transcribe_only_configs() {
+    use serde_json::json;
     for (text, media, bias_remote) in [
-        ("", MediaPrivacy::RemoteAllowed, true),
+        (json!({}), MediaPrivacy::RemoteAllowed, true),
         (
-            "[privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false",
+            json!({"privacy": {"transcribe": {"media": "local_only", "bias_remote": false}}}),
             MediaPrivacy::LocalOnly,
             false,
         ),
     ] {
-        let config = crate::config::Config::from_toml(text).unwrap();
+        let config = crate::config::Config::from_document(&text).unwrap();
         let fake = RecordingContextInputs::new();
         directory(&fake, 2);
         let service = with_inputs(Arc::new(fake), Arc::new(FixedClock), &config);
