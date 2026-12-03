@@ -36,7 +36,7 @@ What you need:
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
 - **On the phone:** voice messages, dictation and calls, through the phone app.
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Calls and dictation use OpenAI's realtime models.
-- **Accuracy on names:** sending the name list raised correct names in our recordings from about 50% to 91–100%, depending on the engine.
+- **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending the name list raised correct names from about 50% to between 91% and 100%, depending on the engine.
 
 ## Security
 
@@ -46,20 +46,35 @@ What you need:
 - **Who can use it:** the phone and desktop apps through Connected Devices, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and only to a caller allowed to read that agent's name list.
 - **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
 - **Approvals:** Voice and Media asks for none. Spending is limited by your provider accounts and by AI Model Routing.
-- **Known limits:** speech providers receive what you say. Calls use your OpenAI key, at roughly $0.14 for a short call. A voice message costs about a tenth of a cent.
+- **Known limits:** speech providers receive what you say. Calls run on your OpenAI account's realtime model and cost the most of these features: as of December 2026, about $0.14 for a short call, against about a tenth of a cent for a 30-second voice message.
 
 ## Settings
 
-Settings live in `config.toml` in Voice and Media's folder under your CortexKit configuration directory. A missing file means every default. Voice and Media reads them when it starts, and refuses to start on an unknown key or a bad value.
+Settings live in `config.toml` in Voice and Media's folder under your CortexKit configuration directory. A missing file means every default. The apps don't show these settings yet: edit `config.toml`, then restart Voice and Media with `ck module restart colliculus` to apply the change. It reads the file only when it starts, and refuses to start on an unknown key or a bad value.
 
 ### `/privacy/transcribe`
 
-Where voice message audio may go. `media = "remote_allowed"` (default) lets a cloud engine transcribe it; `"local_only"` keeps it on your devices, and the phone transcribes it itself. `bias_remote = true` (default) lets the name list go to that engine.
+The privacy choice for voice messages. If you set it, give both of its fields.
+
+### `/privacy/transcribe/media`
+
+Where voice message audio may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps it on your devices, and the phone transcribes it itself.
+
+### `/privacy/transcribe/bias_remote`
+
+Whether the name list may go to a cloud engine with a voice message. Default: `true`.
 
 ### `/privacy/stream_transcribe`
 
-The same choice for live dictation. If you don't set it, it follows `/privacy/transcribe`.
+The same choice for live dictation. If you leave it out, both of its fields copy `/privacy/transcribe`. If you set it, give both fields.
 
+### `/privacy/stream_transcribe/media`
+
+Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
+
+### `/privacy/stream_transcribe/bias_remote`
+
+Whether the name list may go to a cloud engine with live dictation. Default: `true`.
 ### `/bias_forwarding`
 
 Sends the name list with speech jobs. On by default. Turn it off to keep names from the speech provider, at the cost of names transcribed wrong.
@@ -118,11 +133,15 @@ The modules allowed to read name lists. Default: Connected Devices. Leave it unc
 
 ## Commands
 
-Voice and Media has no `ck` commands of its own. Use `ck health colliculus` and `ck module logs colliculus` to check on it.
+Voice and Media has no `ck` commands of its own. To check on it:
+
+- `ck health colliculus` shows its status and a one-line summary when something is wrong; add `--verbose` for the full detail line.
+- `ck module logs colliculus` shows its log.
+- `ck module restart colliculus` restarts it, for example after you change its settings.
 
 ## Troubleshooting
 
-- **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe` isn't `local_only`.
+- **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **"Can't take calls right now":** the agent's host program can't answer side questions yet, or the agent hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/bias_forwarding` is on.
 - **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
