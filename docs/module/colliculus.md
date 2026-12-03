@@ -1,0 +1,129 @@
+# Voice and Media
+
+Voice and Media turns speech into text, and text into speech, images and video, using the AI providers you already have keys for. It transcribes your voice messages, writes down live dictation as you speak, and lets you call an agent from your phone and talk with it. It runs on each of your computers, spends only on your own provider keys, and records what each job cost.
+
+## What it does
+
+- **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. It gives the engine the names of your agents, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
+- **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider.
+- **Calls with an agent.** From the phone you can call an agent and talk with it. A fast voice model answers you, using the agent's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the agent's conversation, which answers from everything the agent knows but can't change anything. When you ask for something to be done, it passes your words to the agent's chat and reads you the agent's answer when it comes. When you hang up, the agent gets a transcript of the call.
+- **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
+
+The phone and desktop apps use Voice and Media through Connected Devices. To do its work it uses:
+
+- **Credential Vault** for provider keys.
+- **AI Model Routing** to pick the engine and the key.
+- **Model Catalog** for engine addresses and prices.
+- **Context and Memory Manager**, **Agent Coordination** and **Agents and Projects** for names and call context.
+- **Spending Tracker**, which reads each job's usage.
+
+## How to use it
+
+There is nothing to start or configure for the common tasks:
+
+- **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
+- **Dictate on the phone:** dictate into the phone app's message field.
+- **Call an agent:** start a call from the agent's chat in the phone app. Speak naturally; you can interrupt. Ask the agent to do something and it is passed on; stay on the line to hear the answer.
+
+What you need:
+
+- A provider key in Credential Vault for at least one speech provider: OpenAI, Google or ElevenLabs. An engine is offered only when a key, a price and an allowed address exist for it.
+- Your phone paired with your computer through Connected Devices.
+- For calls, an agent whose host program can answer such side questions. If it can't, the phone says the agent can't take calls right now.
+
+## Features
+
+- **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
+- **On the phone:** voice messages, dictation and calls, through the phone app.
+- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Calls and dictation use OpenAI's realtime models.
+- **Accuracy on names:** sending the name list raised correct names in our recordings from about 50% to 91–100%, depending on the engine.
+
+## Security
+
+- **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
+- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. With the name list on, the names of your agents, projects and modules go with speech jobs. Choose "keep on my devices" to send no audio at all.
+- **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
+- **Who can use it:** the phone and desktop apps through Connected Devices, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and only to a caller allowed to read that agent's name list.
+- **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
+- **Approvals:** Voice and Media asks for none. Spending is limited by your provider accounts and by AI Model Routing.
+- **Known limits:** speech providers receive what you say. Calls use your OpenAI key, at roughly $0.14 for a short call. A voice message costs about a tenth of a cent.
+
+## Settings
+
+Settings live in `config.toml` in Voice and Media's folder under your CortexKit configuration directory. A missing file means every default. Voice and Media reads them when it starts, and refuses to start on an unknown key or a bad value.
+
+### `/privacy/transcribe`
+
+Where voice message audio may go. `media = "remote_allowed"` (default) lets a cloud engine transcribe it; `"local_only"` keeps it on your devices, and the phone transcribes it itself. `bias_remote = true` (default) lets the name list go to that engine.
+
+### `/privacy/stream_transcribe`
+
+The same choice for live dictation. If you don't set it, it follows `/privacy/transcribe`.
+
+### `/bias_forwarding`
+
+Sends the name list with speech jobs. On by default. Turn it off to keep names from the speech provider, at the cost of names transcribed wrong.
+
+### `/bias_remote_providers`
+
+Which providers may receive the name list. Default: `["openai", "google"]`.
+
+### `/voice_front_voice`
+
+The voice you hear on calls. Default: `marin`.
+
+### `/provider_rate_per_min`
+
+A cap on requests per minute for each provider, for accounts that rate-limit. No cap by default.
+
+### `/transcribe_concurrency`
+
+How many transcription jobs run at once. Default: 2.
+
+### `/realtime_concurrency`
+
+How many calls and live dictation sessions run at once, together. Default: 4.
+
+### `/queue_depth`
+
+How many jobs may wait. Default: 32.
+
+### `/queue_full_retry_ms`
+
+How long a caller is told to wait when the queue is full, in milliseconds. Default: 5000.
+
+### `/interactive_max_s`
+
+Clips up to this length, in seconds, count as interactive: a slot is kept free for them, so a long recording can't hold up a short voice message. Default: 120.
+
+### `/vendor_timeout_s`
+
+How long a provider request may take, in seconds. Default: 300.
+
+### `/renewal_retry_ms`
+
+A long job keeps its permission from AI Model Routing by renewing it. If a renewal is refused, this is how soon it is tried again, in milliseconds. Default: 5000.
+
+### `/pack_max_bytes`
+
+The largest name list sent with a job, in bytes. Default: 65536.
+
+### `/usage_reader`
+
+The module allowed to read usage records. Default: Spending Tracker. Leave it unchanged.
+
+### `/context_readers`
+
+The modules allowed to read name lists. Default: Connected Devices. Leave it unchanged.
+
+## Commands
+
+Voice and Media has no `ck` commands of its own. Use `ck health colliculus` and `ck module logs colliculus` to check on it.
+
+## Troubleshooting
+
+- **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe` isn't `local_only`.
+- **"Can't take calls right now":** the agent's host program can't answer side questions yet, or the agent hasn't replied since it restarted. Try again after it has replied once.
+- **Names come out wrong:** check that `/bias_forwarding` is on.
+- **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
+- **A job fails with a rate limit:** the provider is limiting your account. AI Model Routing holds that key for a while and uses another key for the same provider if you have one; otherwise wait and try again.
