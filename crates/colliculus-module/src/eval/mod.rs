@@ -382,10 +382,16 @@ async fn transcript(
                     .map_or_else(|| "eval_job_failed".into(), |error| error.code))
             }
             "cancelled" => return Err("eval_job_cancelled".into()),
-            _ => tokio::time::sleep(Duration::from_millis(250)).await,
+            _ => tokio::time::sleep(JOB_POLL).await,
         }
     }
 }
+
+/// How often a running evaluation job's status is read again.
+#[cfg(not(test))]
+const JOB_POLL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const JOB_POLL: Duration = Duration::from_millis(10);
 
 /// How a clip refused for a vendor rate limit is retried: wait, then run it
 /// again, giving up after this many attempts (about four minutes in all).
