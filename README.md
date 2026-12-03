@@ -1,4 +1,4 @@
-# colliculus
+# Colliculus (Voice and Media)
 
 > [!WARNING]
 > **Alpha.** Colliculus is in early development and is not yet released for general use.
