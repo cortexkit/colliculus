@@ -880,17 +880,11 @@ impl AttemptRunner {
         let mut applied = None;
         if let JobInput::Transcribe(input) = &mut request.request.input {
             if let Some(bias) = input.bias.take() {
-                // Operator evaluation measures whether forwarding should be
-                // enabled, so it must send bias while forwarding is still off.
+                // Operator evaluation compares runs with and without names, so
+                // it can send bias independently of the feature's privacy rule.
                 let allowed = job.origin == Some(JobOrigin::OperatorEval)
-                    || (self.config.bias_forwarding
-                        && (job.engine.local
-                            || (self
-                                .config
-                                .bias_remote_providers
-                                .contains(&job.engine.provider)
-                                && privacy_for(&self.config.privacy, &job.request.kind)
-                                    .bias_remote)));
+                    || job.engine.local
+                    || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
                 let used = if allowed {
                     let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
                     let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);

@@ -492,11 +492,7 @@ async fn openai_platform_job_routes_to_its_key_but_uses_openai_catalog_privacy_a
     use colliculus_core::clock::Clock;
     routing.advance_clock(SystemClock.now_ms().saturating_sub(routing.now_ms()));
     routing.set_admission_ttl_ms(60_000);
-    let mut config = Config {
-        bias_forwarding: true,
-        bias_remote_providers: vec!["openai".into()],
-        ..Config::default()
-    };
+    let mut config = Config::default();
     config.privacy.insert(
         Kind::Transcribe,
         PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),

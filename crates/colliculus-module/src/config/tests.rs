@@ -20,7 +20,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        15
+        13
     );
 
     fn headings(schema: &Value, parent: &str, paths: &mut BTreeSet<String>) {
@@ -152,17 +152,17 @@ fn review_reports_a_populated_map_and_escapes_its_keys_as_json_pointers() {
 fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
     for (text, path) in [
         (r#"{"unknown":1}"#, "/unknown"),
-        (r#"{"bias_forwarding":"yes"}"#, "/bias_forwarding"),
+        (r#"{"bias_forwarding":true}"#, "/bias_forwarding"),
+        (
+            r#"{"bias_remote_providers":["openai"]}"#,
+            "/bias_remote_providers",
+        ),
         (r#"{"transcribe_concurrency":0}"#, "/transcribe_concurrency"),
         (r#"{"realtime_concurrency":-1}"#, "/realtime_concurrency"),
         (r#"{"queue_depth":0}"#, "/queue_depth"),
         (r#"{"queue_full_retry_ms":1.5}"#, "/queue_full_retry_ms"),
         (r#"{"usage_reader":""}"#, "/usage_reader"),
         (r#"{"context_readers":[""]}"#, "/context_readers"),
-        (
-            r#"{"bias_remote_providers":[" "]}"#,
-            "/bias_remote_providers",
-        ),
         (
             r#"{"provider_rate_per_min":{"openai":-1}}"#,
             "/provider_rate_per_min/openai",
@@ -261,7 +261,7 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let legacy = legacy_file(home);
-    let text = "# Old settings\nbias_forwarding = false\n[provider_rate_per_min]\nopenai = 31\n\
+    let text = "# Old settings\nqueue_depth = 12\n[provider_rate_per_min]\nopenai = 31\n\
                 [privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
                 [privacy.image]\nmedia = 'local_only'\nbias_remote = false\n";
     fs::write(&legacy, text).unwrap();
@@ -272,7 +272,7 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
     assert_eq!(
         document,
         json!({
-            "bias_forwarding":false,
+            "queue_depth":12,
             "provider_rate_per_min":{"openai":31},
             "privacy":{
                 "transcribe":{"media":"local_only","bias_remote":false},
@@ -290,7 +290,7 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
     let backup = legacy.with_file_name("config.toml.migrated");
     assert!(!legacy.exists());
     assert_eq!(fs::read_to_string(&backup).unwrap(), text);
-    fs::write(&legacy, "bias_forwarding = true").unwrap();
+    fs::write(&legacy, "queue_depth = 24").unwrap();
     migrate_legacy_settings(home).unwrap();
     assert_eq!(fs::read(&destination).unwrap(), expected);
     assert!(legacy.exists());

@@ -24,8 +24,6 @@ fn user_file(config_home: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub bias_forwarding: bool,
-    pub bias_remote_providers: Vec<String>,
     pub usage_reader: String,
     pub context_readers: Vec<String>,
     #[serde(deserialize_with = "read_privacy")]
@@ -90,12 +88,6 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // On by default: on Ufuk's own voice, bias raised correct names
-            // from 53% to 91% (OpenAI) and 47% to 94% (Gemini), and without it
-            // Gemini returned no text for some clips. Set false to stop sending
-            // name lists to vendors.
-            bias_forwarding: true,
-            bias_remote_providers: vec!["openai".into(), "google".into()],
             usage_reader: "reserved:astrocyte".into(),
             context_readers: vec!["reserved:callosum".into()],
             privacy: default_privacy(),
@@ -149,9 +141,6 @@ impl Config {
         identifier("usage_reader", &self.usage_reader)?;
         for (index, reader) in self.context_readers.iter().enumerate() {
             identifier(&format!("context_readers[{index}]"), reader)?;
-        }
-        for (index, provider) in self.bias_remote_providers.iter().enumerate() {
-            identifier(&format!("bias_remote_providers[{index}]"), provider)?;
         }
         for provider in self.provider_rate_per_min.keys() {
             identifier("provider_rate_per_min", provider)?;

@@ -41,11 +41,6 @@ pub(super) fn document() -> Value {
                     ),
                 },
             },
-            "bias_forwarding": {"type": "boolean", "default": true,
-                "description": "Send the name list with speech jobs to improve name recognition."},
-            "bias_remote_providers": {"type": "array", "default": ["openai", "google"],
-                "description": "Choose which providers may receive the name list.",
-                "items": identifier("The ID of a provider allowed to receive the name list.")},
             "voice_front_voice": {"type": "string", "default": "marin",
                 "description": "Choose the voice you hear on calls."},
             "provider_rate_per_min": {

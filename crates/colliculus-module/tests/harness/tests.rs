@@ -173,14 +173,6 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
     let manifest = serde_json::to_value(subject.handler().await.manifest().unwrap()).unwrap();
     assert_eq!(manifest["role_declarations"]["media-provider/v1"], describe);
     assert_eq!(subject.engine_declaration().await.unwrap(), [engine]);
-    {
-        let config = subject.fixtures.config.read().unwrap();
-        assert!(config.bias_forwarding);
-        assert_eq!(
-            config.bias_remote_providers,
-            ["fixture", "invented-provider", "local"]
-        );
-    }
     subject.restart().await.unwrap();
     assert_eq!(
         subject
@@ -191,15 +183,6 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
     );
     subject.configure_engines(vec![]).await.unwrap();
     assert!(subject.engine_declaration().await.unwrap().is_empty());
-    assert_eq!(
-        subject
-            .fixtures
-            .config
-            .read()
-            .unwrap()
-            .bias_remote_providers,
-        ["fixture", "local"]
-    );
     assert_eq!(
         colliculus_module::describe::describe().unwrap().groups,
         [
@@ -508,8 +491,6 @@ async fn service_factory_receives_configuration_before_startup() {
         let (config, facts) = snapshots.last().unwrap();
         assert_eq!(config.usage_reader, "configured-reader");
         assert_eq!(config.context_readers, ["bob"]);
-        assert!(config.bias_forwarding);
-        assert_eq!(config.bias_remote_providers, ["fixture", "local"]);
         assert_eq!(facts.engines, [engine]);
         assert_eq!(snapshots.len(), 3);
     }

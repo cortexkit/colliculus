@@ -128,10 +128,7 @@ impl Harness {
             bus_fake: Arc::new(colliculus_module::peers::fake::bus::RecordingBus::default()),
             directory,
             store: Arc::new(Mutex::new(store)),
-            config: Arc::new(RwLock::new(Config {
-                bias_forwarding: true,
-                ..Config::default()
-            })),
+            config: Arc::new(RwLock::new(Config::default())),
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
             live: Arc::default(),
@@ -430,18 +427,10 @@ impl MediaSubject for Harness {
     }
 
     async fn configure_engines(&self, engines: Vec<Engine>) -> SubjectResult<()> {
-        let providers = engines
-            .iter()
-            .map(|engine| engine.provider.clone())
-            .chain(["fixture".into(), "local".into()])
-            .collect::<BTreeSet<_>>();
         let catalog = EngineCatalog::from_engines(engines);
         let mut instance = self.instance.lock().await;
         instance.shutdown().await.map_err(setup_error)?;
-        self.fixtures.config.write().unwrap().bias_remote_providers =
-            providers.into_iter().collect();
         *self.fixtures.catalog.write().unwrap() = catalog;
-        // Concrete services may snapshot immutable startup config in their constructors.
         *instance = Self::start(&self.fixtures, &self.factory).await?;
         Ok(())
     }

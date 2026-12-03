@@ -4,7 +4,7 @@ Voice and Media turns speech into text, and text into speech, images and video, 
 
 ## What it does
 
-- **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. It gives the engine the names of your agents, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
+- **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your agents, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
 - **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider.
 - **Calls with an agent.** From the phone you can call an agent and talk with it. A fast voice model answers you, using the agent's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the agent's conversation, which answers from everything the agent knows but can't change anything. When you ask for something to be done, it passes your words to the agent's chat and reads you the agent's answer when it comes. When you hang up, the agent gets a transcript of the call.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
@@ -41,7 +41,7 @@ What you need:
 ## Security
 
 - **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
-- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. With the name list on, the names of your agents, projects and modules go with speech jobs. Choose "keep on my devices" to send no audio at all.
+- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your agents, projects and modules go to a cloud engine that accepts names. Choose "keep on my devices" to send no audio at all.
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
 - **Who can use it:** the phone and desktop apps through Connected Devices, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and only to a caller allowed to read that agent's name list.
 - **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
@@ -64,7 +64,7 @@ Where voice message audio may go. `remote_allowed` (default) lets a cloud engine
 
 ### `/privacy/transcribe/bias_remote`
 
-Whether the name list may go to a cloud engine with a voice message. Default: `true`.
+Controls whether any cloud engine may receive the name list with a voice message. Only engines that accept names use it. Default: `true`.
 
 ### `/privacy/stream_transcribe`
 
@@ -76,14 +76,7 @@ Where live dictation audio may go: `remote_allowed` or `local_only`. If you omit
 
 ### `/privacy/stream_transcribe/bias_remote`
 
-Whether the name list may go to a cloud engine with live dictation. If you omit the live dictation settings, this follows `/privacy/transcribe/bias_remote`.
-### `/bias_forwarding`
-
-Sends the name list with speech jobs. On by default. Turn it off to keep names from the speech provider, at the cost of names transcribed wrong.
-
-### `/bias_remote_providers`
-
-Which providers may receive the name list. Default: `["openai", "google"]`.
+Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. If you omit the live dictation settings, this follows `/privacy/transcribe/bias_remote`.
 
 ### `/voice_front_voice`
 
@@ -145,6 +138,6 @@ Voice and Media has no `ck` commands of its own. To check on it:
 
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **"Can't take calls right now":** the agent's host program can't answer side questions yet, or the agent hasn't replied since it restarted. Try again after it has replied once.
-- **Names come out wrong:** check that `/bias_forwarding` is on.
+- **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
 - **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
 - **A job fails with a rate limit:** the provider is limiting your account. AI Model Routing holds that key for a while and uses another key for the same provider if you have one; otherwise wait and try again.

@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::store::Store;
 use colliculus_engines::engine::fake::ScriptedEngine;
 use cortexkit_role_media::{
-    bias::{BiasLimit, BiasUnit},
+    bias::{BiasLimit, BiasUnit, MediaPrivacy, PrivacyRule},
     describe::{Describe, Group, LatencyClass},
 };
 use cortexkit_role_media_conformance::{
@@ -83,11 +83,12 @@ impl Fixture {
         let clock: Arc<dyn Clock> = Arc::new(PeerClock(peer.clone()));
         let routing = RoutingPeerFake::new(peer.clone());
         routing.declare_engine_measurements(true);
-        // Forwarding off proves an evaluation still sends its bias terms.
-        let config = Config {
-            bias_forwarding: false,
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        // Allow audio but not names so the test exercises the evaluation exception.
+        config.privacy.insert(
+            Kind::Transcribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, false),
+        );
         let engine = Arc::new(ScriptedEngine::new());
         let mut facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
@@ -478,7 +479,7 @@ async fn biased_evaluation_requires_a_nonempty_single_line_bias_file() {
 }
 
 #[tokio::test]
-async fn eval_bias_reaches_engine_with_forwarding_off_and_respects_limit() {
+async fn eval_bias_reaches_engine_with_remote_bias_disabled_and_respects_limit() {
     let fixture = Fixture::new(false).await;
     std::fs::write(
         fixture.directory.path().join("bias.txt"),

@@ -79,12 +79,12 @@ clips (20 phrases × 5 voices). Transcription uses English.
 
 With `bias: true`, `bias.txt` must contain one comma-separated line of terms.
 Terms are trimmed, empty entries are dropped, and each term has weight 1.0.
-A missing file or no remaining terms receives `eval_invalid_set`. Evaluation
-jobs can forward these terms even while production `bias_forwarding` is false:
-the comparison measures whether forwarding should be enabled. The engine's
-`bias_limit` still caps the terms, and `BiasApplied` records used/dropped counts.
-Jobs submitted through `media.submit` keep the production forwarding, provider,
-and privacy gates unchanged.
+A missing file or no remaining terms receives `eval_invalid_set`. Operator
+evaluation can send these terms regardless of the feature's `bias_remote` setting
+so that the operator can compare runs with and without names. Jobs submitted
+through `media.submit` send names to local engines, and to cloud engines only
+if the feature's privacy rule allows it. In both cases the engine's `bias_limit`
+caps the terms, and `BiasApplied` records used/dropped counts.
 
 The TSV columns are `model`, `bias`, `phrase`, `voice`, `text`, compatible with
 the original `score.py`; `bias` is `on` or `off` for the requested run. Rows are

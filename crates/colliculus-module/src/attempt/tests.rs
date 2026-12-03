@@ -2366,32 +2366,25 @@ impl Engine for BiasEngine {
 }
 
 #[tokio::test]
-async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_reports_drops() {
+async fn bias_terms_follow_feature_privacy_for_remote_engines_and_report_drops() {
     use cortexkit_role_media::bias::{
         Bias, BiasLimit, BiasTerm, BiasUnit, MediaPrivacy, PrivacyRule,
     };
-    for provider in ["openai", "google"] {
-        for (forwarding, providers, privacy, limit, expected_used) in [
-            (false, vec!["openai", "google"], true, 2, 0),
-            (
-                true,
-                vec!["openai"],
-                true,
-                2,
-                if provider == "openai" { 2 } else { 0 },
-            ),
-            (true, vec!["openai", "google"], false, 2, 0),
-            (true, vec![], true, 2, 0),
-            (true, vec!["openai", "google"], true, 0, 0),
+    for (provider, local) in [
+        ("openai", false),
+        ("google", false),
+        ("fixture", false),
+        ("local", true),
+    ] {
+        for (bias_remote, limit, expected_used) in [
+            (true, 2, 2),
+            (false, 2, if local { 2 } else { 0 }),
+            (true, 0, 0),
         ] {
-            let mut config = Config {
-                bias_forwarding: forwarding,
-                bias_remote_providers: providers.into_iter().map(str::to_owned).collect(),
-                ..Config::default()
-            };
+            let mut config = Config::default();
             config.privacy.insert(
                 Kind::Transcribe,
-                PrivacyRule::new(MediaPrivacy::RemoteAllowed, privacy),
+                PrivacyRule::new(MediaPrivacy::RemoteAllowed, bias_remote),
             );
             let engine = Arc::new(BiasEngine::default());
             let fixture = Fixture::with_options(
@@ -2399,6 +2392,7 @@ async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_report
                 provider,
                 config,
                 FixtureOptions {
+                    local,
                     declared: true,
                     bias_limit: Some(BiasLimit::new(BiasUnit::Phrase, limit)),
                     ..FixtureOptions::default()
@@ -2429,7 +2423,8 @@ async fn bias_forwarding_requires_opt_in_allowed_provider_and_privacy_and_report
             fixture.settle().await;
             assert_eq!(
                 *engine.0.lock().unwrap(),
-                vec![terms[..expected_used].to_vec()]
+                vec![terms[..expected_used].to_vec()],
+                "{provider}: local={local}, bias_remote={bias_remote}, limit={limit}"
             );
             let result = fixture
                 .services
