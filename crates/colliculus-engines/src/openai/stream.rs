@@ -61,6 +61,23 @@ fn failure(outcome: Outcome, code: Option<String>) -> EngineFailure {
     )
 }
 
+/// Why a vendor connection failed, for the log only. It names the error kind
+/// and, for an HTTP refusal, its status, never the request: the handshake
+/// carries the provider key.
+fn connect_cause(error: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::Http(response) => format!("http {}", response.status().as_u16()),
+        Error::Io(error) => format!("io {:?}", error.kind()),
+        Error::Tls(_) => "tls".into(),
+        Error::Url(_) => "url".into(),
+        Error::HttpFormat(_) => "http_format".into(),
+        Error::Protocol(_) => "protocol".into(),
+        Error::ConnectionClosed | Error::AlreadyClosed => "closed".into(),
+        _ => "other".into(),
+    }
+}
+
 #[async_trait]
 impl StreamEngine for OpenAi {
     async fn open(
@@ -79,9 +96,13 @@ impl StreamEngine for OpenAi {
             )
             .map_err(|_| failure(Outcome::Refused, None))?;
             handshake.headers_mut().insert(name, header);
-            let (mut socket, _) = connect_async(handshake)
-                .await
-                .map_err(|_| failure(Outcome::Unavailable, None))?;
+            let (mut socket, _) = connect_async(handshake).await.map_err(|error| {
+                tracing::warn!(
+                    cause = %connect_cause(&error),
+                    "realtime transcription connect failed"
+                );
+                failure(Outcome::Unavailable, None)
+            })?;
             socket
                 .send(Message::text(SETUP))
                 .await
@@ -111,7 +132,13 @@ impl StreamEngine for OpenAi {
         };
         tokio::time::timeout(self.timeout, open)
             .await
-            .map_err(|_| failure(Outcome::Unavailable, None))?
+            .map_err(|_| {
+                tracing::warn!(
+                    timeout_ms = self.timeout.as_millis() as u64,
+                    "realtime transcription open timed out"
+                );
+                failure(Outcome::Unavailable, None)
+            })?
     }
 }
 
@@ -122,8 +149,16 @@ async fn read_frame(socket: &mut Socket) -> Result<serde_json::Value, EngineFail
                 return common::exact_json(text.as_bytes())
                     .map_err(|_| failure(Outcome::MalformedReply, None))
             }
-            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                return Err(failure(Outcome::Unavailable, None))
+            Some(Ok(Message::Close(frame))) => {
+                tracing::warn!(
+                    close_code = frame.as_ref().map(|frame| u16::from(frame.code)),
+                    "realtime transcription connection closed by the provider"
+                );
+                return Err(failure(Outcome::Unavailable, None));
+            }
+            None | Some(Err(_)) => {
+                tracing::warn!("realtime transcription connection lost");
+                return Err(failure(Outcome::Unavailable, None));
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                 socket
