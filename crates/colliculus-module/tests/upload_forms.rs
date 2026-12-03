@@ -97,16 +97,24 @@ async fn connect(
     .concat();
     let daemon = uuid::Uuid::new_v4().as_bytes().to_vec();
     let path = directory.path().join("connection.json");
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&json!({
-            "schema":1, "wire_version":subc_protocol::PROTOCOL_VERSION,
-            "endpoints":[{"host":"127.0.0.1", "port":listener.local_addr().unwrap().port()}],
-            "key":key, "daemon_id":daemon, "pid":std::process::id(), "daemon_ver":"0.40.0",
-        }))
-        .unwrap(),
-    )
+    let bytes = serde_json::to_vec(&json!({
+        "schema":1, "wire_version":subc_protocol::PROTOCOL_VERSION,
+        "endpoints":[{"host":"127.0.0.1", "port":listener.local_addr().unwrap().port()}],
+        "key":key, "daemon_id":daemon, "pid":std::process::id(), "daemon_ver":"0.40.0",
+    }))
     .unwrap();
+    // The SDK refuses a connection file other accounts can read; on Windows a
+    // plain write inherits the folder's access list, which may grant them.
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        subc_os::windows_acl::create_private_file(&path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+    }
+    #[cfg(not(windows))]
+    std::fs::write(&path, bytes).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
