@@ -63,6 +63,8 @@ pub(super) fn manifest_for(
         .collect();
     Ok(
         ModuleManifest::builder("colliculus", env!("CARGO_PKG_VERSION"))
+            .display_name(Some("Voice and Media".into()))
+            .map_err(|error| internal_error(&error.to_string()))?
             .registration_channel(true)
             .provides(vec![
                 ProviderRole::ManagementSurface {
