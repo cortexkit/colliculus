@@ -14,17 +14,30 @@ dirty=$(git status --porcelain --untracked-files=all)
 
 # build.rs gets the revision from Git itself when the checkout is clean.
 printf 'building ck-colliculus at %s\n' "$revision"
-CARGO_TARGET_DIR=target cargo build --locked --release -p colliculus-module --bin ck-colliculus
+platform=$(uname -s)
+artifact_dir=target/release
+build=(build --locked --release)
+if [[ "$platform" == Linux ]]; then
+    rust_target=${RUST_TARGET:-$(rustc -vV | awk '/^host: / { print $2 }')}
+    case "$rust_target" in
+        x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+        *) die "unsupported Linux Rust target: $rust_target" ;;
+    esac
+    # Pin the linker sysroot so AWS-LC and SQLite cannot pick up the runner's glibc.
+    build=(zigbuild --locked --release --target "$rust_target.2.28")
+    artifact_dir="target/$rust_target/release"
+fi
+CARGO_TARGET_DIR=target cargo "${build[@]}" -p colliculus-module --bin ck-colliculus
 
 after_revision=$(git rev-parse HEAD)
 dirty=$(git status --porcelain --untracked-files=all)
 [[ "$after_revision" == "$revision" && -z "$dirty" ]] || die "checkout changed during the build (expected clean $revision)"
 
 binary=ck-colliculus
-case "$(uname -s)" in
+case "$platform" in
     MINGW*|MSYS*|CYGWIN*) binary+=.exe ;;
+    Linux) bash scripts/check-release-binaries.sh "$artifact_dir/$binary" ;;
 esac
-artifact_dir=target/release
 version=$("$artifact_dir/$binary" --version) || die 'the --version probe failed'
 [[ "$version" != *$'\n'* ]] || die 'expected a single line from --version'
 read -r name package_version build_git_sha marker control extra <<< "$version"
