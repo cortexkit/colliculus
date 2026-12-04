@@ -16,10 +16,12 @@ scripts/check-cortexkit-layout.sh
 ```
 
 Run the same cargo gates on Linux too, on the remote build server (the bash tool's
-`runon: "linux"` option). Run Windows clippy on the Windows builder
-(`runon: "windows"`), always: the Mac has the Rust target but no Windows C
-SDK, so `ring`'s C build fails there before clippy runs. The command is
-`cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings`.
+`runon: "linux"` option). Don't run Windows gates yourself: the repository's
+GitHub CI runs fmt, clippy and the tests natively on Windows x64 and arm64 (and
+on every other release target) for each commit on main, and the head merges only
+what CI passes. If your change touches Windows-only code (`#[cfg(windows)]`, paths,
+processes, file permissions), say so in your report so the head watches that CI
+run.
 Run tests and clippy with `--all-features` everywhere, so the test-only fakes
 compile and run.
 
