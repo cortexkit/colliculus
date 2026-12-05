@@ -506,7 +506,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         "realtime.watch",
         "role.describe",
     ]
-    .map(|name| json!({"surface":"management", "name":name, "audience":["phone"]}))
+    .map(|name| json!({"surface":"management", "name":name, "audience":["app", "phone"]}))
     .into();
     // The daemon checks the declarations' size and shape at registration.
     subc_protocol::provider_declarations::validate_hello_provider_declarations(
@@ -520,7 +520,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
             "registration_channel":true,
             "hosts_third_party_code":false,
-            // Exactly the operations Connected Devices granted the phone by hand.
+            // Exactly the operations Connected Devices granted the phone and
+            // the desktop app by hand.
             "provider_declarations":{"callosum":{"version":1, "phone_operations":phone}},
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},

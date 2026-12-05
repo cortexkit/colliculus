@@ -38,7 +38,8 @@ pub const QUERIES: &[&str] = &[
 pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
-/// The operations a paired phone may call through Connected Devices:
+/// The operations a paired phone, or a desktop app paired from another
+/// computer, may call through Connected Devices:
 /// voice messages, phone dictation keys and calls. Computer dictation streams,
 /// usage reads and operator tools stay off this list, so the phone gets them
 /// from no declaration.
@@ -61,12 +62,13 @@ pub const PHONE_OPERATIONS: &[&str] = &[
 ];
 
 /// Connected Devices grants these operations to a paired phone running a
-/// release build of the app (a simulator or development build gets none), so
-/// the person never has to approve each one by hand.
+/// release build of the app (a simulator or development build gets none) and
+/// to a desktop app paired from another computer, so the person never has to
+/// approve each one by hand.
 fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let operations = PHONE_OPERATIONS
         .iter()
-        .map(|name| serde_json::json!({"surface": "management", "name": name, "audience": ["phone"]}))
+        .map(|name| serde_json::json!({"surface": "management", "name": name, "audience": ["app", "phone"]}))
         .collect::<Vec<_>>();
     let serde_json::Value::Object(callosum) =
         serde_json::json!({"version": 1, "phone_operations": operations})
