@@ -64,6 +64,14 @@ impl RecordingCatalog {
         });
     }
 
+    /// Forget a model's answer, so its reads fail as unavailable until `set`.
+    pub fn remove(&self, provider: &str, model: &str) {
+        self.entries
+            .lock()
+            .unwrap()
+            .remove(&(provider.into(), model.into()));
+    }
+
     pub fn push_blocked(&self, answer: Answer) -> Arc<Semaphore> {
         let release = Arc::new(Semaphore::new(0));
         self.steps.lock().unwrap().push_back(Step {

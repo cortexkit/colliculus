@@ -20,6 +20,8 @@ use std::{
 };
 use subc_client_rs::{CatalogUpdateError, ModuleHandle};
 
+const UNREAD_RETRY: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishResult {
     Accepted,
@@ -290,6 +292,26 @@ impl EngineSets {
         }
     }
 
+    /// A keyed engine whose catalog was never read successfully, as on a fresh
+    /// install while the catalog is still fetching its first release, retries
+    /// on a short timer so it does not stay unavailable until the hourly
+    /// refresh. A bus wake may arrive sooner, but the module must not depend
+    /// on one.
+    fn refresh_unread(&self) {
+        let inventory = self.inventory.snapshot();
+        for row in &self.rows {
+            if !row.engine.local
+                && inventory.has_usable_key(&row.engine.provider)
+                && matches!(
+                    self.catalog.record(&row.engine.provider, &row.engine.model),
+                    Ok(None)
+                )
+            {
+                drop(self.catalog.trigger(row));
+            }
+        }
+    }
+
     pub(super) async fn refresh_from_bus(&self) {
         let tickets: Vec<_> = self
             .rows
@@ -313,6 +335,9 @@ impl EngineSets {
         let hour = Duration::from_secs(3_600);
         let mut hourly = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
         hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut unread =
+            tokio::time::interval_at(tokio::time::Instant::now() + UNREAD_RETRY, UNREAD_RETRY);
+        unread.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let monitor = async {
             self.recompute().await?;
             loop {
@@ -327,6 +352,7 @@ impl EngineSets {
                         self.recompute().await?;
                     }
                     _ = hourly.tick() => self.refresh_all(),
+                    _ = unread.tick() => self.refresh_unread(),
                 }
             }
         };

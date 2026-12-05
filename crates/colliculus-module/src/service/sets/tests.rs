@@ -1040,6 +1040,37 @@ async fn rejected_or_failed_update_keeps_facts_and_retries_next_recompute() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_catalog_still_warming_up_is_retried_before_the_hourly_refresh() {
+    // A fresh install starts before the catalog has applied its first release,
+    // so every read fails and no record is stored yet.
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    let row = f.rows[0].clone();
+    f.source.remove(&row.engine.provider, &row.engine.model);
+    assert!(f.sets.initialize().await.unwrap().facts.engines.is_empty());
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+    let calls = f.source.calls().len();
+    f.source
+        .set(&row.engine.provider, &row.engine.model, priced(&row));
+    tokio::time::advance(Duration::from_secs(29)).await;
+    settle().await;
+    assert_eq!(f.source.calls().len(), calls);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    published(&f.publisher, std::slice::from_ref(&row.engine)).await;
+    // Once a read has succeeded the short timer stops reading that model.
+    let read = f.source.calls().len();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    settle().await;
+    assert_eq!(f.source.calls().len(), read);
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
 async fn hourly_refresh_publishes_authoritative_price_changes() {
     let f = Fixture::new();
     f.keys(vec![key("openai")]);
