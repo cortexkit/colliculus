@@ -73,7 +73,10 @@ fn privacy_rule(description: &str, media: &str, bias: &str, defaulted: bool) -> 
         "type": "object", "unevaluatedProperties": false, "description": description,
         "required": ["media", "bias_remote"],
         "properties": {
-            "media": {"type": "string", "enum": ["remote_allowed", "local_only"], "description": media},
+            "media": {"type": "string", "description": media, "oneOf": [
+                {"const": "remote_allowed", "title": "Cloud engines allowed"},
+                {"const": "local_only", "title": "Keep on my devices"},
+            ]},
             "bias_remote": {"type": "boolean", "description": bias},
         },
     });

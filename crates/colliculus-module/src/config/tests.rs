@@ -68,6 +68,24 @@ fn declaration_is_valid_and_matches_documented_settings() {
         Config::default().privacy,
         colliculus_core::context::ContextConfig::default().privacy
     );
+    // The settings screen labels the audio choice with these titles; the
+    // stored values stay the media contract's words.
+    for kind in ["transcribe", "stream_transcribe"] {
+        assert_eq!(
+            schema.normalized()["properties"]["privacy"]["properties"][kind]["properties"]["media"]
+                ["oneOf"],
+            json!([
+                {"const": "remote_allowed", "title": "Cloud engines allowed"},
+                {"const": "local_only", "title": "Keep on my devices"},
+            ]),
+            "{kind}"
+        );
+    }
+    let mut refused = schema.defaults();
+    refused["privacy"]["transcribe"] = json!({"media": "cloud", "bias_remote": true});
+    assert!(validate_document(&refused, MODULE).is_err());
+    refused["privacy"]["transcribe"]["media"] = json!("local_only");
+    assert!(validate_document(&refused, MODULE).is_ok());
 }
 
 fn tuple(document: Value) -> (Value, BTreeMap<String, Layer>) {
