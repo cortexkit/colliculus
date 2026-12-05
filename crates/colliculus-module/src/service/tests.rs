@@ -489,12 +489,39 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 .map(|name| json!({"name":name,"kind":kind})),
         );
     }
+    let phone: Vec<Value> = [
+        "context.for_agent",
+        "media.cancel",
+        "media.read",
+        "media.result",
+        "media.status",
+        "media.submit",
+        "media.upload_append",
+        "media.upload_begin",
+        "media.upload_commit",
+        "media.upload_status",
+        "realtime.call_ended",
+        "realtime.call_started",
+        "realtime.token",
+        "realtime.watch",
+        "role.describe",
+    ]
+    .map(|name| json!({"surface":"management", "name":name, "audience":["phone"]}))
+    .into();
+    // The daemon checks the declarations' size and shape at registration.
+    subc_protocol::provider_declarations::validate_hello_provider_declarations(
+        &json!({"manifest": manifest}),
+    )
+    .unwrap();
     assert_eq!(
         manifest,
         json!({
             "module_id":"colliculus", "display_name":"Voice and Media", "module_name":"Colliculus", "module_version":env!("CARGO_PKG_VERSION"),
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
             "registration_channel":true,
+            "hosts_third_party_code":false,
+            // Exactly the operations Connected Devices granted the phone by hand.
+            "provider_declarations":{"callosum":{"version":1, "phone_operations":phone}},
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},
                 {"role":"tool_provider", "tools":[], "identity_scope":[], "concurrency":"module_managed",

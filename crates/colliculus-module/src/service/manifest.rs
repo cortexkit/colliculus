@@ -38,6 +38,44 @@ pub const QUERIES: &[&str] = &[
 pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
+/// The operations a paired phone may call through Connected Devices:
+/// voice messages, phone dictation keys and calls. Computer dictation streams,
+/// usage reads and operator tools stay off this list, so the phone gets them
+/// from no declaration.
+pub const PHONE_OPERATIONS: &[&str] = &[
+    "context.for_agent",
+    "media.cancel",
+    "media.read",
+    "media.result",
+    "media.status",
+    "media.submit",
+    "media.upload_append",
+    "media.upload_begin",
+    "media.upload_commit",
+    "media.upload_status",
+    "realtime.call_ended",
+    "realtime.call_started",
+    "realtime.token",
+    "realtime.watch",
+    "role.describe",
+];
+
+/// Connected Devices grants these operations to a paired phone running a
+/// release build of the app (a simulator or development build gets none), so
+/// the person never has to approve each one by hand.
+fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let operations = PHONE_OPERATIONS
+        .iter()
+        .map(|name| serde_json::json!({"surface": "management", "name": name, "audience": ["phone"]}))
+        .collect::<Vec<_>>();
+    let serde_json::Value::Object(callosum) =
+        serde_json::json!({"version": 1, "phone_operations": operations})
+    else {
+        unreachable!()
+    };
+    [("callosum".to_owned(), callosum)].into()
+}
+
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
     manifest_for(&crate::describe::EngineCatalog::default())
 }
@@ -68,6 +106,9 @@ pub(super) fn manifest_for(
             .module_name(Some("Colliculus".into()))
             .map_err(|error| internal_error(&error.to_string()))?
             .registration_channel(true)
+            // Colliculus loads no plugins or other third-party code in its process.
+            .hosts_third_party_code(false)
+            .provider_declarations(Some(phone_declarations()))
             .provides(vec![
                 ProviderRole::ManagementSurface {
                     operations,
