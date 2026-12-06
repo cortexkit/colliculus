@@ -17,15 +17,18 @@ pub(super) fn document() -> Value {
         "properties": {
             "privacy": {
                 "type": "object",
+                "title": "Privacy",
                 "unevaluatedProperties": false,
                 "properties": {
                     "transcribe": privacy_rule(
+                        "Voice messages",
                         "Controls privacy for voice messages.",
                         "Choose whether voice message audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
                         true,
                     ),
                     "stream_transcribe": privacy_rule(
+                        "Live dictation",
                         "Controls privacy for live dictation. If omitted, it uses the voice message settings.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with live dictation.",
@@ -34,6 +37,7 @@ pub(super) fn document() -> Value {
                 },
                 "patternProperties": {
                     "^(synthesize|image|video|realtime)$": privacy_rule(
+                        "Other media",
                         "Override privacy for this type of media.",
                         "Choose whether media can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with this media.",
@@ -41,43 +45,47 @@ pub(super) fn document() -> Value {
                     ),
                 },
             },
-            "voice_front_voice": {"type": "string", "default": "marin",
+            "voice_front_voice": {"type": "string", "default": "marin", "title": "Call voice",
                 "description": "Choose the voice you hear on calls."},
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
+                "title": "Provider request caps",
                 "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
                 "patternProperties": {(IDENTIFIER): {
                     "type": "integer", "minimum": 0, "maximum": MAX_INTEGER, "x-ck-required": false,
+                    "title": "Requests per minute",
                     "description": "The cap on requests per minute for this provider. Zero prevents requests.",
                 }},
             },
-            "transcribe_concurrency": integer(2, 1, "Set how many transcription jobs can run at once."),
-            "realtime_concurrency": integer(4, 1, "Set how many calls and live dictation sessions can run at once, together."),
-            "queue_depth": integer(32, 1, "Set how many jobs can wait."),
-            "queue_full_retry_ms": integer(5000, 0, "Set how long callers are told to wait when the queue is full, in milliseconds."),
-            "interactive_max_s": integer(120, 0, "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
-            "vendor_timeout_s": integer(300, 0, "Set how long a provider request may take, in seconds."),
-            "renewal_retry_ms": integer(5000, 0, "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
-            "pack_max_bytes": integer(65536, 0, "Set the largest name list sent with a job, in bytes."),
+            "transcribe_concurrency": integer(2, 1, "Transcriptions at once", "Set how many transcription jobs can run at once."),
+            "realtime_concurrency": integer(4, 1, "Calls and dictation at once", "Set how many calls and live dictation sessions can run at once, together."),
+            "queue_depth": integer(32, 1, "Queue size", "Set how many jobs can wait."),
+            "queue_full_retry_ms": integer(5000, 0, "Retry wait when queue is full", "Set how long callers are told to wait when the queue is full, in milliseconds."),
+            "interactive_max_s": integer(120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
+            "vendor_timeout_s": integer(300, 0, "Provider timeout", "Set how long a provider request may take, in seconds."),
+            "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
+            "pack_max_bytes": integer(65536, 0, "Name list size limit", "Set the largest name list sent with a job, in bytes."),
             "usage_reader": {"type": "string", "pattern": IDENTIFIER, "default": "reserved:astrocyte",
+                "title": "Usage reader",
                 "description": "Choose the module allowed to read usage records. The default is Spending Tracker."},
             "context_readers": {"type": "array", "default": ["reserved:callosum"],
+                "title": "Name list readers",
                 "description": "Choose the modules allowed to read name lists. The default is Connected Devices.",
                 "items": identifier("The ID of a module allowed to read name lists.")},
         },
     })
 }
 
-fn privacy_rule(description: &str, media: &str, bias: &str, defaulted: bool) -> Value {
+fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, defaulted: bool) -> Value {
     let mut rule = json!({
-        "type": "object", "unevaluatedProperties": false, "description": description,
+        "type": "object", "unevaluatedProperties": false, "title": title, "description": description,
         "required": ["media", "bias_remote"],
         "properties": {
-            "media": {"type": "string", "description": media, "oneOf": [
+            "media": {"type": "string", "title": "Audio", "description": media, "oneOf": [
                 {"const": "remote_allowed", "title": "Cloud engines allowed"},
                 {"const": "local_only", "title": "Keep on my devices"},
             ]},
-            "bias_remote": {"type": "boolean", "description": bias},
+            "bias_remote": {"type": "boolean", "title": "Share name list", "description": bias},
         },
     });
     if defaulted {
@@ -96,9 +104,9 @@ fn identifier(description: &str) -> Value {
     json!({"type": "string", "pattern": IDENTIFIER, "description": description, "x-ck-required": true})
 }
 
-fn integer(default: u64, minimum: u64, description: &str) -> Value {
+fn integer(default: u64, minimum: u64, title: &str, description: &str) -> Value {
     json!({"type": "integer", "minimum": minimum, "maximum": MAX_INTEGER,
-        "default": default, "description": description})
+        "default": default, "title": title, "description": description})
 }
 
 pub(super) fn checked() -> &'static Schema {

@@ -29,6 +29,11 @@ fn declaration_is_valid_and_matches_documented_settings() {
                 let path = format!("{parent}/{key}");
                 assert_eq!(node["x-ck-apply"], "module_restart", "{path}");
                 assert_eq!(node["x-ck-layers"], json!(["user"]), "{path}");
+                // The desktop Settings page shows the title, not the key.
+                assert!(
+                    node["title"].as_str().is_some_and(|text| !text.is_empty()),
+                    "{path} has no title"
+                );
                 if path != "/privacy" {
                     assert!(
                         node["description"]
