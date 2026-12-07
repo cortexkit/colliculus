@@ -81,11 +81,15 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
         "type": "object", "unevaluatedProperties": false, "title": title, "description": description,
         "required": ["media", "bias_remote"],
         "properties": {
+            // Bounds name the safer direction, so a change that only keeps audio
+            // or names local is recognised as tightening and needs no approval
+            // prompt from the desktop app.
             "media": {"type": "string", "title": "Audio", "description": media, "oneOf": [
                 {"const": "remote_allowed", "title": "Cloud engines allowed"},
                 {"const": "local_only", "title": "Keep on my devices"},
-            ]},
-            "bias_remote": {"type": "boolean", "title": "Share name list", "description": bias},
+            ], "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"]},
+            "bias_remote": {"type": "boolean", "title": "Share name list", "description": bias,
+                "x-ck-bound": "lower_only", "x-ck-ordering": [false, true]},
         },
     });
     if defaulted {

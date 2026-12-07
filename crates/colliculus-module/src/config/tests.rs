@@ -47,6 +47,18 @@ fn declaration_is_valid_and_matches_documented_settings() {
         }
     }
     check_metadata(schema.normalized(), "");
+    // Keeping audio or names local is the tighter direction, so a change toward
+    // it counts as tightening only.
+    for rule in ["transcribe", "stream_transcribe"] {
+        let rule = &schema.normalized()["properties"]["privacy"]["properties"][rule]["properties"];
+        assert_eq!(rule["media"]["x-ck-bound"], "raise_only");
+        assert_eq!(
+            rule["media"]["x-ck-ordering"],
+            json!(["remote_allowed", "local_only"])
+        );
+        assert_eq!(rule["bias_remote"]["x-ck-bound"], "lower_only");
+        assert_eq!(rule["bias_remote"]["x-ck-ordering"], json!([false, true]));
+    }
     let docs = include_str!("../../../../docs/module/colliculus.md");
     let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
     assert!(coverage.section_found, "missing Settings section");
