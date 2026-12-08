@@ -1,4 +1,4 @@
-//! Desktop voice calls stay local even when the selected engine runs remotely.
+//! Generates desktop voice-message samples served over a local route the daemon marks as the Alfonso desktop app.
 
 use super::{
     canonical_exchanges, check_drift, configure_subject, submit, transcript, upload_as, Route,

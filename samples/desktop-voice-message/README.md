@@ -2,8 +2,8 @@
 
 Set: `desktop-voice-message-v1`.
 
-Each JSON file is one generated management exchange. `request` is the
-Callosum body, with the contract's qualified `method` and its `params`.
+Each JSON file is one generated management exchange. `request` is the body the
+desktop app sends, with the contract's qualified `method` and its `params`.
 `frame` names the reply frame and `answer` is its body exactly as on the wire:
 a `response` carries `{"result": <answer>}`, and an `error` carries the
 refusal `{code, message, detail}` with no envelope. There is no extra JSON-RPC

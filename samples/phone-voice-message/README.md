@@ -35,8 +35,8 @@ No vendor is contacted.
   from `context_full.terms` as-is: the same `{text, weight}` terms in pack order.
   Colliculus trims the list per engine and reports `bias_applied` in the result.
   Bias is forwarded remotely only when the pack's
-   `privacy.transcribe.bias_remote` is true. Send `input.language` only when
-   the person chose a language; this request deliberately omits it.
+  `privacy.transcribe.bias_remote` is true. Send `input.language` only when
+  the person chose a language; this request deliberately omits it.
 - `submit_ok_agent`: the same WAV and name list, with the phone app's stated
   `agent_id` and the accepted job id. `usage_read_with_caller`: usage for that
   job only, with the stated agent and the paired phone the daemon identified on
