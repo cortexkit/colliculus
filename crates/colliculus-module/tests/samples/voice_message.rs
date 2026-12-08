@@ -16,6 +16,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::scope::ScopeStamp;
 
+#[path = "desktop_voice_message.rs"]
+mod desktop_voice_message;
+
 const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 const MODEL: &str = "gpt-transcribe";
@@ -31,6 +34,18 @@ async fn subject() -> Harness {
     let subject = Harness::with_sample_feed_id("example-voice-message-feed")
         .await
         .unwrap();
+    configure_subject(
+        &subject,
+        vec![
+            Agent::new(AGENT, PRINCIPAL),
+            Agent::new("example-colleague", PRINCIPAL),
+        ],
+    )
+    .await;
+    subject
+}
+
+async fn configure_subject(subject: &Harness, agents: Vec<Agent>) {
     subject.fixtures.config.write().unwrap().privacy.insert(
         Kind::Transcribe,
         PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
@@ -49,13 +64,7 @@ async fn subject() -> Harness {
         .await
         .unwrap();
     subject
-        .configure_principals(Principals::new(
-            USAGE_READER,
-            vec![
-                Agent::new(AGENT, PRINCIPAL),
-                Agent::new("example-colleague", PRINCIPAL),
-            ],
-        ))
+        .configure_principals(Principals::new(USAGE_READER, agents))
         .await
         .unwrap();
     let routing = RecordingRoutingPeer::new();
@@ -64,7 +73,12 @@ async fn subject() -> Harness {
         .configure_peers(routing, RecordingVendor::new())
         .await
         .unwrap();
-    subject
+}
+
+#[derive(Clone, Copy)]
+enum Route<'a> {
+    Principal(&'a str),
+    DesktopApp,
 }
 
 async fn exchange(
@@ -74,25 +88,49 @@ async fn exchange(
     params: Value,
     payload: Option<&[u8]>,
 ) -> Value {
-    let head = json!({"method":method, "params":params});
-    let handler = subject.handler().await;
-    let outcome = match payload {
-        Some(payload) => {
-            handler
-                .request_payload_as(PRINCIPAL, method, params, payload)
-                .await
-        }
-        None => {
-            handler
-                .request_as(PRINCIPAL, &serde_json::to_vec(&head).unwrap())
-                .await
-        }
-    };
-    let request = match payload {
-        Some(payload) => json!({"head":head,"payload_b64":STANDARD.encode(payload)}),
-        None => head,
-    };
-    exchange_frame(tag, request, outcome)
+    Route::Principal(PRINCIPAL)
+        .exchange(subject, tag, method, params, payload)
+        .await
+}
+
+impl Route<'_> {
+    async fn exchange(
+        self,
+        subject: &Harness,
+        tag: &str,
+        method: &str,
+        params: Value,
+        payload: Option<&[u8]>,
+    ) -> Value {
+        let head = json!({"method":method, "params":params});
+        let handler = subject.handler().await;
+        let (request, outcome) = if let Some(payload) = payload {
+            let outcome = match self {
+                Self::Principal(principal) => {
+                    handler
+                        .request_payload_as(principal, method, params, payload)
+                        .await
+                }
+                Self::DesktopApp => {
+                    handler
+                        .request_payload_as_desktop_app(method, params, payload)
+                        .await
+                }
+            };
+            (
+                json!({"head":head,"payload_b64":STANDARD.encode(payload)}),
+                outcome,
+            )
+        } else {
+            let body = serde_json::to_vec(&head).unwrap();
+            let outcome = match self {
+                Self::Principal(principal) => handler.request_as(principal, &body).await,
+                Self::DesktopApp => handler.request_as_desktop_app(&body).await,
+            };
+            (head, outcome)
+        };
+        exchange_frame(tag, request, outcome)
+    }
 }
 
 async fn scoped_exchange(
@@ -132,7 +170,16 @@ fn exchange_frame(tag: &str, request: Value, outcome: HandlerOutcome) -> Value {
 }
 
 async fn upload(subject: &Harness, bytes: &[u8], framed: bool) -> (String, Vec<Value>) {
-    let begin = exchange(
+    upload_as(Route::Principal(PRINCIPAL), subject, bytes, framed).await
+}
+
+async fn upload_as(
+    route: Route<'_>,
+    subject: &Harness,
+    bytes: &[u8],
+    framed: bool,
+) -> (String, Vec<Value>) {
+    let begin = route.exchange(
         subject,
         "upload_begin",
         "media.upload_begin",
@@ -150,35 +197,38 @@ async fn upload(subject: &Harness, bytes: &[u8], framed: bool) -> (String, Vec<V
     if !framed {
         params["data"] = json!(STANDARD.encode(bytes));
     }
-    let append = exchange(
-        subject,
-        if framed {
-            "upload_append_framed"
-        } else {
-            "upload_append_json"
-        },
-        "media.upload_append",
-        params,
-        framed.then_some(bytes),
-    )
-    .await;
+    let append = route
+        .exchange(
+            subject,
+            if framed {
+                "upload_append_framed"
+            } else {
+                "upload_append_json"
+            },
+            "media.upload_append",
+            params,
+            framed.then_some(bytes),
+        )
+        .await;
     assert_eq!(append["answer"]["result"]["received"], bytes.len());
-    let status = exchange(
-        subject,
-        "upload_status",
-        "media.upload_status",
-        json!({"upload_id":id}),
-        None,
-    )
-    .await;
-    let commit = exchange(
-        subject,
-        "upload_commit",
-        "media.upload_commit",
-        json!({"upload_id":id}),
-        None,
-    )
-    .await;
+    let status = route
+        .exchange(
+            subject,
+            "upload_status",
+            "media.upload_status",
+            json!({"upload_id":id}),
+            None,
+        )
+        .await;
+    let commit = route
+        .exchange(
+            subject,
+            "upload_commit",
+            "media.upload_commit",
+            json!({"upload_id":id}),
+            None,
+        )
+        .await;
     assert_eq!(commit["answer"]["result"]["state"], "committed");
     (id, vec![begin, append, status, commit])
 }
@@ -528,10 +578,17 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
     framed_subject.shutdown().await.unwrap();
     exchanges.extend(attributed_job(&wav, &terms, &mut ids).await);
 
+    canonical_exchanges(exchanges, &ids)
+}
+
+fn canonical_exchanges(
+    exchanges: Vec<Value>,
+    ids: &BTreeMap<String, String>,
+) -> BTreeMap<String, Vec<u8>> {
     exchanges
         .into_iter()
         .map(|mut sample| {
-            normalize(&mut sample, &ids);
+            normalize(&mut sample, ids);
             let name = format!("{}.json", sample["tag"].as_str().unwrap());
             let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
             bytes.push(b'\n');
@@ -540,8 +597,8 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn checksums() -> String {
-    let mut files: Vec<_> = std::fs::read_dir(directory())
+fn checksums(directory: &std::path::Path) -> String {
+    let mut files: Vec<_> = std::fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.file_name().unwrap() != "SHA256SUMS")
@@ -561,14 +618,25 @@ fn checksums() -> String {
 
 #[tokio::test]
 async fn phone_voice_message_samples_replay_served_handler_bytes() {
-    let served = served().await;
-    if std::env::var("COLLICULUS_REGENERATE_VOICE_MESSAGE_SAMPLES").as_deref() == Ok("1") {
+    check_drift(
+        &directory(),
+        served().await,
+        "COLLICULUS_REGENERATE_VOICE_MESSAGE_SAMPLES",
+    );
+}
+
+fn check_drift(
+    directory: &std::path::Path,
+    served: BTreeMap<String, Vec<u8>>,
+    regenerate_var: &str,
+) {
+    if std::env::var(regenerate_var).as_deref() == Ok("1") {
         for (name, bytes) in &served {
-            std::fs::write(directory().join(name), bytes).unwrap();
+            std::fs::write(directory.join(name), bytes).unwrap();
         }
-        std::fs::write(directory().join("SHA256SUMS"), checksums()).unwrap();
+        std::fs::write(directory.join("SHA256SUMS"), checksums(directory)).unwrap();
     }
-    let files: std::collections::BTreeSet<_> = std::fs::read_dir(directory())
+    let files: std::collections::BTreeSet<_> = std::fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -580,14 +648,14 @@ async fn phone_voice_message_samples_replay_served_handler_bytes() {
     assert_eq!(files, expected);
     for (name, bytes) in served {
         assert_eq!(
-            std::fs::read(directory().join(&name)).unwrap(),
+            std::fs::read(directory.join(&name)).unwrap(),
             bytes,
             "{name}: served exchange bytes"
         );
     }
     assert_eq!(
-        std::fs::read_to_string(directory().join("SHA256SUMS")).unwrap(),
-        checksums(),
+        std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+        checksums(directory),
         "SHA256SUMS"
     );
 }

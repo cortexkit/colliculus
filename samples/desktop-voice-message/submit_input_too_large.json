@@ -1,0 +1,30 @@
+{
+  "answer": {
+    "code": "input_too_large",
+    "detail": {
+      "class": "permanent",
+      "field": "input.audio",
+      "limit": "max_input_bytes"
+    },
+    "message": "input too large"
+  },
+  "frame": "error",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "client_job_id": "example-desktop-too-large",
+      "decision_id": "example-decision-voice",
+      "input": {
+        "audio": {
+          "bytes": 53,
+          "mime": "audio/wav",
+          "object_id": "example-upload-long-recording",
+          "sha256": "15fdc7ef832efc4eba153829aadaeccfe15182267e77f922f78dd307249abfdc"
+        }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
+    }
+  },
+  "tag": "submit_input_too_large"
+}

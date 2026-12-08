@@ -1,0 +1,15 @@
+{
+  "answer": {
+    "result": {
+      "status": "queued"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.status",
+    "params": {
+      "job_id": "example-job-voice"
+    }
+  },
+  "tag": "status_queued"
+}

@@ -1,0 +1,16 @@
+{
+  "answer": {
+    "result": {
+      "received": 52,
+      "state": "open"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.upload_status",
+    "params": {
+      "upload_id": "example-upload-voice"
+    }
+  },
+  "tag": "upload_status"
+}

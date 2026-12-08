@@ -1,0 +1,39 @@
+{
+  "answer": {
+    "result": {
+      "job_id": "example-job-voice"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "agent_id": "example-agent",
+      "client_job_id": "example-desktop-message",
+      "decision_id": "example-decision-voice",
+      "input": {
+        "audio": {
+          "bytes": 52,
+          "mime": "audio/wav",
+          "object_id": "example-upload-voice",
+          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+        },
+        "bias": {
+          "terms": [
+            {
+              "text": "example-agent",
+              "weight": 1.0
+            },
+            {
+              "text": "example-colleague",
+              "weight": 0.4
+            }
+          ]
+        }
+      },
+      "kind": "transcribe",
+      "model": "gpt-transcribe"
+    }
+  },
+  "tag": "submit_accepted"
+}

@@ -1,0 +1,18 @@
+{
+  "answer": {
+    "code": "unknown_agent",
+    "detail": {
+      "class": "permanent"
+    },
+    "message": "agent is unknown or not readable by this principal"
+  },
+  "frame": "error",
+  "request": {
+    "method": "context.for_agent",
+    "params": {
+      "agent_id": "example-agent",
+      "purpose": "bias"
+    }
+  },
+  "tag": "context_refused_plain_direct"
+}

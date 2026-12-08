@@ -1,0 +1,23 @@
+{
+  "answer": {
+    "result": {
+      "bias_applied": {
+        "prompt_used": false,
+        "terms_dropped": 1,
+        "terms_used": 1
+      },
+      "language": "en",
+      "no_speech": false,
+      "text": "Please open the example project.",
+      "words": []
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.result",
+    "params": {
+      "job_id": "example-job-voice"
+    }
+  },
+  "tag": "result_done_bias"
+}

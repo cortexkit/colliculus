@@ -1,0 +1,17 @@
+{
+  "answer": {
+    "result": {
+      "upload_id": "example-upload-voice"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.upload_begin",
+    "params": {
+      "bytes": 52,
+      "mime": "audio/wav",
+      "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+    }
+  },
+  "tag": "upload_begin"
+}

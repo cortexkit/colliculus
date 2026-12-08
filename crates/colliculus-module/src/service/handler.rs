@@ -305,6 +305,23 @@ impl Handler {
         scope: Option<&ScopeStamp>,
         body: &[u8],
     ) -> HandlerOutcome {
+        self.test_unary(principal, scope, false, body).await
+    }
+
+    /// Exercise a local route marked by the daemon as the Alfonso desktop app.
+    #[cfg(feature = "test-fakes")]
+    pub async fn request_as_desktop_app(&self, body: &[u8]) -> HandlerOutcome {
+        self.test_unary("direct", None, true, body).await
+    }
+
+    #[cfg(feature = "test-fakes")]
+    async fn test_unary(
+        &self,
+        principal: &str,
+        scope: Option<&ScopeStamp>,
+        desktop_app: bool,
+        body: &[u8],
+    ) -> HandlerOutcome {
         let log = serde_json::from_slice::<Request>(body)
             .map(|request| self.request_log(principal, &request))
             .unwrap_or_else(|_| {
@@ -316,7 +333,7 @@ impl Handler {
                 Err(internal_error("startup recovery has not completed")),
             );
         }
-        outcome(&log, self.unary(principal, scope, false, body).await)
+        outcome(&log, self.unary(principal, scope, desktop_app, body).await)
     }
 
     /// Test framed calls enter the same dispatch_scoped payload path as the SDK handler.
@@ -328,10 +345,35 @@ impl Handler {
         params: Value,
         payload: &[u8],
     ) -> HandlerOutcome {
+        self.test_payload(principal, false, method, params, payload)
+            .await
+    }
+
+    /// Exercise framed payload dispatch on the same local desktop app route.
+    #[cfg(feature = "test-fakes")]
+    pub async fn request_payload_as_desktop_app(
+        &self,
+        method: &str,
+        params: Value,
+        payload: &[u8],
+    ) -> HandlerOutcome {
+        self.test_payload("direct", true, method, params, payload)
+            .await
+    }
+
+    #[cfg(feature = "test-fakes")]
+    async fn test_payload(
+        &self,
+        principal: &str,
+        desktop_app: bool,
+        method: &str,
+        params: Value,
+        payload: &[u8],
+    ) -> HandlerOutcome {
         let log = crate::logging::RequestLog::new(method, principal, &params);
         outcome(
             &log,
-            self.dispatch_scoped(principal, None, false, method, params, Some(payload))
+            self.dispatch_scoped(principal, None, desktop_app, method, params, Some(payload))
                 .await,
         )
     }

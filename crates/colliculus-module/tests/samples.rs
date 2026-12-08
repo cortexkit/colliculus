@@ -250,7 +250,66 @@ fn phone_dictation_samples_match_the_contract() {
 
 #[test]
 fn phone_voice_message_samples_match_the_contract() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/phone-voice-message");
+    check_voice_message_sample_contract(
+        "phone-voice-message",
+        &[
+            "context_full",
+            "context_unchanged",
+            "result_done",
+            "result_done_bias",
+            "result_job_not_done",
+            "status_done",
+            "status_failed",
+            "status_queued",
+            "status_running",
+            "submit_accepted",
+            "submit_input_too_large",
+            "submit_missing_decision",
+            "submit_ok_agent",
+            "submit_routing_refused",
+            "upload_append_framed",
+            "upload_append_json",
+            "upload_begin",
+            "upload_commit",
+            "upload_status",
+            "usage_read_with_caller",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn desktop_voice_message_samples_match_the_contract() {
+    check_voice_message_sample_contract(
+        "desktop-voice-message",
+        &[
+            "context_full",
+            "context_refused_plain_direct",
+            "result_done_bias",
+            "result_job_not_done",
+            "result_no_speech",
+            "status_done",
+            "status_failed",
+            "status_queued",
+            "status_running",
+            "submit_accepted",
+            "submit_input_too_large",
+            "submit_missing_decision",
+            "submit_routing_refused",
+            "upload_append_framed",
+            "upload_append_json",
+            "upload_begin",
+            "upload_commit",
+            "upload_status",
+        ],
+        Some("example-agent"),
+    );
+}
+
+fn check_voice_message_sample_contract(set: &str, expected: &[&str], accepted_agent: Option<&str>) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples")
+        .join(set);
     let mut exchanges = BTreeMap::new();
     for entry in std::fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
@@ -281,28 +340,6 @@ fn phone_voice_message_samples_match_the_contract() {
         }
         assert!(exchanges.insert(exchange.tag.clone(), exchange).is_none());
     }
-    let expected = [
-        "context_full",
-        "context_unchanged",
-        "result_done",
-        "result_done_bias",
-        "result_job_not_done",
-        "status_done",
-        "status_failed",
-        "status_queued",
-        "status_running",
-        "submit_accepted",
-        "submit_input_too_large",
-        "submit_missing_decision",
-        "submit_ok_agent",
-        "submit_routing_refused",
-        "upload_append_framed",
-        "upload_append_json",
-        "upload_begin",
-        "upload_commit",
-        "upload_status",
-        "usage_read_with_caller",
-    ];
     assert_eq!(
         exchanges.keys().map(String::as_str).collect::<Vec<_>>(),
         expected
@@ -353,7 +390,9 @@ fn phone_voice_message_samples_match_the_contract() {
                     assert!(request.decision_id.is_some());
                     assert_eq!(
                         request.agent_id.as_deref(),
-                        (exchange.tag == "submit_ok_agent").then_some("example-agent")
+                        (exchange.tag == "submit_ok_agent")
+                            .then_some("example-agent")
+                            .or(accepted_agent)
                     );
                     assert_eq!(
                         request.kind,
@@ -409,12 +448,17 @@ fn phone_voice_message_samples_match_the_contract() {
             }
             "media.result" => {
                 let _: ResultRequest = decode(&call.params);
-                if matches!(exchange.tag.as_str(), "result_done" | "result_done_bias") {
+                if matches!(
+                    exchange.tag.as_str(),
+                    "result_done" | "result_done_bias" | "result_no_speech"
+                ) {
+                    assert_eq!(exchange.frame, "response");
                     let output: JobOutput = decode(&exchange.answer);
                     let JobOutput::Transcribe(output) = output else {
                         panic!("transcribe result")
                     };
                     check_transcribe_output(&output).unwrap();
+                    assert_eq!(output.no_speech, exchange.tag == "result_no_speech");
                     if exchange.tag == "result_done_bias" {
                         let applied = output.bias_applied.unwrap();
                         assert!(applied.terms_used > 0);
@@ -438,6 +482,13 @@ fn phone_voice_message_samples_match_the_contract() {
             }
             "context.for_agent" => {
                 let request: ContextRequest = decode(&call.params);
+                if exchange.tag == "context_refused_plain_direct" {
+                    assert_eq!(exchange.frame, "error");
+                    assert_eq!(exchange.request, exchanges["context_full"].request);
+                    let refusal: Refusal = decode(&exchange.answer);
+                    assert_eq!(refusal.code, "unknown_agent");
+                    continue;
+                }
                 let answer: ContextAnswer = decode(&exchange.answer);
                 match answer {
                     ContextAnswer::Bias(pack) => {
