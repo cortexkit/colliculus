@@ -20,20 +20,20 @@ pub(super) fn document() -> Value {
                 "title": "Privacy",
                 "unevaluatedProperties": false,
                 "properties": {
-                    "transcribe": privacy_rule(
+                    "transcribe": with_safety_levels(privacy_rule(
                         "Voice messages",
                         "Controls privacy for voice messages.",
                         "Choose whether voice message audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
                         true,
-                    ),
-                    "stream_transcribe": privacy_rule(
+                    )),
+                    "stream_transcribe": with_safety_levels(privacy_rule(
                         "Live dictation",
                         "Controls privacy for live dictation. If omitted, it uses the voice message settings.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with live dictation.",
                         false,
-                    ),
+                    )),
                 },
                 "patternProperties": {
                     "^(synthesize|image|video|realtime)$": privacy_rule(
@@ -104,6 +104,33 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
     rule
 }
 
+/// What each safety level sets for a speech feature. Only Locked keeps audio
+/// and names on the person's devices. Voice messages and live dictation carry
+/// the same marks and lines, so a level covers both even when live dictation
+/// has its own rule, and the setup cards show each line once.
+fn with_safety_levels(mut rule: Value) -> Value {
+    let levels = |open: Value, locked: Value, loose: &str, tight: &str| {
+        json!({
+            "open": {"value": open, "line": loose},
+            "balanced": {"value": open, "line": loose},
+            "careful": {"value": open, "line": loose},
+            "locked": {"value": locked, "line": tight},
+        })
+    };
+    rule["properties"]["media"]["x-ck-safety"] = levels(
+        json!("remote_allowed"),
+        json!("local_only"),
+        "Voice messages and dictation use cloud speech engines",
+        "Voice stays on your devices",
+    );
+    rule["properties"]["bias_remote"]["x-ck-safety"] = levels(
+        json!(true),
+        json!(false),
+        "Agent names go with the audio for better transcripts",
+        "Agent names never go to a speech service",
+    );
+    rule
+}
 fn identifier(description: &str) -> Value {
     json!({"type": "string", "pattern": IDENTIFIER, "description": description, "x-ck-required": true})
 }
