@@ -159,7 +159,7 @@ async fn not_local_first(op: &str) {
         ] {
             for payload in [None, Some(&b"not a stream payload"[..])] {
                 let refusal = handler
-                    .dispatch_scoped(principal, scope, op, params.clone(), payload)
+                    .dispatch_scoped(principal, scope, false, op, params.clone(), payload)
                     .await
                     .unwrap_err();
                 assert_eq!(refusal.code, "stream_not_local");

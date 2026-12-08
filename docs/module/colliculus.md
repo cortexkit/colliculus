@@ -43,7 +43,7 @@ What you need:
 - **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
 - **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your agents, projects and modules go to a cloud engine that accepts names. Choose "keep on my devices" to send no audio at all.
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
-- **Who can use it:** the phone and desktop apps through Connected Devices, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and only to a caller allowed to read that agent's name list.
+- **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
 - **Approvals:** Voice and Media asks for none. Spending is limited by your provider accounts and by AI Model Routing.
 - **Known limits:** speech providers receive what you say. Calls run on your OpenAI account's realtime model and cost the most of these features: as of December 2026, about $0.14 for a short call, against about a tenth of a cent for a 30-second voice message.
@@ -134,7 +134,7 @@ The module allowed to read usage records. Default: Spending Tracker. Leave it un
 
 ### `/context_readers`
 
-The modules allowed to read name lists. Default: Connected Devices. Leave it unchanged.
+Who may read name lists. Default: Connected Devices (`reserved:callosum`) and the Alfonso desktop app on this computer (`operator_app:alfonso-desktop`, which admits only the routes the daemon recognises as that app's, not the `ck` command line or other local programs). Leave it unchanged.
 
 ## Commands
 

@@ -68,9 +68,9 @@ pub(super) fn document() -> Value {
             "usage_reader": {"type": "string", "pattern": IDENTIFIER, "default": "reserved:astrocyte",
                 "title": "Usage reader",
                 "description": "Choose the module allowed to read usage records. The default is Spending Tracker."},
-            "context_readers": {"type": "array", "default": ["reserved:callosum"],
+            "context_readers": {"type": "array", "default": ["reserved:callosum", "operator_app:alfonso-desktop"],
                 "title": "Name list readers",
-                "description": "Choose the modules allowed to read name lists. The default is Connected Devices.",
+                "description": "Choose who may read name lists. The default is Connected Devices and the Alfonso desktop app on this computer.",
                 "items": identifier("The ID of a module allowed to read name lists.")},
         },
     })

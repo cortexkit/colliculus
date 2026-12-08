@@ -3,6 +3,7 @@ use subc_protocol::manifest::{
     ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
     OperationPayload, ProviderRole,
 };
+use subc_protocol::peer::OPERATOR_APP_CAPABILITY;
 use subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY;
 
 use super::internal_error;
@@ -136,6 +137,10 @@ pub(super) fn manifest_for(
                 provides: vec![
                     "media-provider/v1".into(),
                     SCOPE_FEDERATED_CAPABILITY.into(),
+                    // Asks the daemon to mark routes the Alfonso desktop app
+                    // opened, so it can read name lists without opening them
+                    // to every local operator connection.
+                    OPERATOR_APP_CAPABILITY.into(),
                     "head-session-voice-front/v1".into(),
                     NOTICE_RECORD_WRITER_CAPABILITY.into(),
                     TOOL_PROVIDER_CAPABILITY.into(),

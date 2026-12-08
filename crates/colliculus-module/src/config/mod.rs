@@ -89,7 +89,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             usage_reader: "reserved:astrocyte".into(),
-            context_readers: vec!["reserved:callosum".into()],
+            context_readers: vec![
+                "reserved:callosum".into(),
+                crate::service::DESKTOP_APP_READER.into(),
+            ],
             privacy: default_privacy(),
             transcribe_concurrency: 2,
             realtime_concurrency: 4,

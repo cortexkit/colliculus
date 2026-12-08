@@ -23,7 +23,10 @@ pub struct ContextConfig {
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
-            context_readers: vec!["reserved:callosum".into()],
+            context_readers: vec![
+                "reserved:callosum".into(),
+                "operator_app:alfonso-desktop".into(),
+            ],
             privacy: BTreeMap::from([
                 (
                     Kind::Transcribe,

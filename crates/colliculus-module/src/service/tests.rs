@@ -428,6 +428,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
         [
             "media-provider/v1",
             "scope-federated/v1",
+            "operator-app/v1",
             "head-session-voice-front/v1",
             "notice-record-writer/v1",
             "tool-provider/v1",
@@ -527,7 +528,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},
                 {"role":"tool_provider", "tools":[], "identity_scope":[], "concurrency":"module_managed",
                     "emits_push":false, "sub_supervises":false}],
-            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "operator-app/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(),
@@ -711,6 +712,53 @@ async fn permanent_describe_refusal_at_startup_does_not_end_the_module() {
         Some(["future-group".into()].as_slice())
     );
     assert_eq!(handler.health().await.status, HealthStatus::Ok);
+}
+
+#[tokio::test]
+async fn only_the_desktop_app_reads_name_lists_under_its_own_entry() {
+    let recording = Arc::new(Recording::default());
+    let handler = assembly(&recording);
+    let request = json!({"agent_id":"invented-agent", "purpose":"bias"});
+    for desktop_app in [true, false] {
+        let _ = handler
+            .dispatch_scoped(
+                "direct",
+                None,
+                desktop_app,
+                "context.for_agent",
+                request.clone(),
+                None,
+            )
+            .await;
+        // Uploads and jobs keep the route's own principal either way.
+        let _ = handler
+            .dispatch_scoped(
+                "direct",
+                None,
+                desktop_app,
+                "media.status",
+                json!({"job_id":"invented-job"}),
+                None,
+            )
+            .await;
+    }
+    let principals: Vec<String> = recording
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(principal, _)| principal.clone())
+        .collect();
+    assert_eq!(
+        principals,
+        ["operator_app:alfonso-desktop", "direct", "direct", "direct"]
+    );
+    // The default reader list admits the app's entry, never bare `direct`.
+    let readers = crate::config::Config::default().context_readers;
+    assert!(readers
+        .iter()
+        .any(|reader| reader == super::DESKTOP_APP_READER));
+    assert!(!readers.iter().any(|reader| reader == "direct"));
 }
 
 #[tokio::test]

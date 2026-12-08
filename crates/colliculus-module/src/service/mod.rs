@@ -12,7 +12,7 @@ mod manifest;
 pub(crate) mod routing_transport;
 mod sets;
 pub use assembly::{assemble, AssemblyInputs};
-pub use handler::{Handler, Services};
+pub use handler::{Handler, Services, DESKTOP_APP_READER};
 pub use lifecycle::serve;
 pub use manifest::manifest;
 pub use sets::{

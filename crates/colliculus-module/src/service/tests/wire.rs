@@ -110,6 +110,35 @@ async fn federated_route_bind_keeps_opener_principal_and_captures_device() {
     assert_eq!(SUMS, sums);
 }
 
+/// The daemon's recorded bind request: a route the Alfonso desktop app opened
+/// carries `operator_app` beside principal `direct`, and the handler keeps
+/// that mark for the route's later requests.
+#[tokio::test]
+async fn operator_app_bind_marks_the_route_as_the_desktop_app() {
+    const SUMS: &str = include_str!("../../../test-vectors/route-bind-operator-app-v1/SHA256SUMS");
+    const NAME: &str = "module_control_request_route_bind_with_operator_app.json";
+    let bytes: &[u8] = include_bytes!(
+        "../../../test-vectors/route-bind-operator-app-v1/module_control_request_route_bind_with_operator_app.json"
+    );
+    assert_eq!(SUMS, format!("{:x}  {NAME}\n", Sha256::digest(bytes)));
+    let mut unstamped: Value = serde_json::from_slice(bytes).unwrap();
+    unstamped.as_object_mut().unwrap().remove("operator_app");
+    for (bind, expected) in [
+        (bytes.to_vec(), true),
+        (serde_json::to_vec(&unstamped).unwrap(), false),
+    ] {
+        let handler = assembly(&Arc::new(Recording::default()));
+        handler.recover().await.unwrap();
+        let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+        write_bytes(&mut stream, FrameType::Request, 0, 10, false, bind).await;
+        assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+        assert_eq!(handler.bound_desktop_app(42, 7), Some(expected));
+        assert_eq!(handler.bound_attribution(42, 7).unwrap().0, "direct");
+        drop(stream);
+        serving.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     use super::super::{EngineSetPublisher, PublishResult};

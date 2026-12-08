@@ -80,7 +80,15 @@ struct Caller {
     principal: String,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     tool_route: bool,
+    /// The daemon recognised this route as opened by the Alfonso desktop app.
+    /// Its principal stays `direct`, so this is the only way to tell it apart
+    /// from the `ck` command line and other local operator connections.
+    desktop_app: bool,
 }
+
+/// The context reader entry that admits the Alfonso desktop app's own routes.
+pub const DESKTOP_APP_READER: &str = "operator_app:alfonso-desktop";
+const DESKTOP_APP: &str = "alfonso-desktop";
 
 fn usage_device(scope: Option<&ScopeStamp>) -> Option<UsageDevice> {
     let scope = scope.filter(|scope| scope.kind == ScopeKind::Federated)?;
@@ -130,6 +138,18 @@ impl Handler {
                         usage_device(caller.scope.as_ref()),
                     )
                 })
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_desktop_app(&self, channel: u16, epoch: u32) -> Option<bool> {
+        self.0
+            .principals
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(handle, caller)| {
+                (handle.channel == channel && handle.epoch == epoch).then_some(caller.desktop_app)
             })
     }
 
@@ -296,7 +316,7 @@ impl Handler {
                 Err(internal_error("startup recovery has not completed")),
             );
         }
-        outcome(&log, self.unary(principal, scope, body).await)
+        outcome(&log, self.unary(principal, scope, false, body).await)
     }
 
     /// Test framed calls enter the same dispatch_scoped payload path as the SDK handler.
@@ -311,7 +331,7 @@ impl Handler {
         let log = crate::logging::RequestLog::new(method, principal, &params);
         outcome(
             &log,
-            self.dispatch_scoped(principal, None, method, params, Some(payload))
+            self.dispatch_scoped(principal, None, false, method, params, Some(payload))
                 .await,
         )
     }
@@ -354,11 +374,19 @@ impl Handler {
         &self,
         principal: &str,
         scope: Option<&subc_protocol::scope::ScopeStamp>,
+        desktop_app: bool,
         body: &[u8],
     ) -> Result<Value, Refusal> {
         let request: Request = serde_json::from_slice(body).map_err(|_| invalid("request"))?;
-        self.dispatch_scoped(principal, scope, &request.method, request.params, None)
-            .await
+        self.dispatch_scoped(
+            principal,
+            scope,
+            desktop_app,
+            &request.method,
+            request.params,
+            None,
+        )
+        .await
     }
 
     /// Drain runnable routing work before starting jobs with the resulting live admissions.
@@ -643,7 +671,7 @@ impl Handler {
         params: Value,
         payload: Option<&[u8]>,
     ) -> Result<Value, Refusal> {
-        self.dispatch_scoped(principal, None, op, params, payload)
+        self.dispatch_scoped(principal, None, false, op, params, payload)
             .await
     }
 
@@ -651,6 +679,7 @@ impl Handler {
         &self,
         principal: &str,
         scope: Option<&subc_protocol::scope::ScopeStamp>,
+        desktop_app: bool,
         op: &str,
         params: Value,
         payload: Option<&[u8]>,
@@ -849,7 +878,17 @@ impl Handler {
             "media.status" => call!(jobs, status),
             "media.result" => call!(jobs, result),
             "media.cancel" => call!(jobs, cancel),
-            "context.for_agent" => call!(context, for_agent),
+            // The desktop app reads name lists under its own reader entry, not
+            // as `direct`, so a reader list naming it admits no other local
+            // operator connection.
+            "context.for_agent" => {
+                let reader = if desktop_app {
+                    DESKTOP_APP_READER
+                } else {
+                    principal
+                };
+                encode(services.context.for_agent(reader, decode(params)?).await?)
+            }
             "usage.read" => call!(usage, read),
             "usage.ack" => call!(usage, ack),
             _ => Err(Refusal::new(
@@ -1081,6 +1120,7 @@ impl ModuleHandler for Handler {
                     self.dispatch_scoped(
                         &caller.principal,
                         caller.scope.as_ref(),
+                        caller.desktop_app,
                         &request.method,
                         request.params,
                         Some(payload),
@@ -1119,7 +1159,7 @@ impl ModuleHandler for Handler {
                             }
                         };
                     }
-                    self.unary(&caller.principal, caller.scope.as_ref(), &body)
+                    self.unary(&caller.principal, caller.scope.as_ref(), caller.desktop_app, &body)
                         .await
                 }
             }
@@ -1144,6 +1184,11 @@ impl ModuleHandler for Handler {
                 principal,
                 scope: req.scope.clone(),
                 tool_route: matches!(req.target, RouteTarget::ToolProvider { .. }),
+                desktop_app: req
+                    .peer
+                    .operator_app
+                    .as_ref()
+                    .is_some_and(|app| app.app == DESKTOP_APP),
             },
         );
         BindDecision::accept()
