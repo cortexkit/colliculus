@@ -249,7 +249,13 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
         ConsumerDeclaration::new("colliculus.voice_message").with_defaults(
             DemandDefaults::new()
                 .with_kind(Kind::Transcribe)
-                .with_selectors(vec!["callosum".into()])
+                // The phone selects through Connected Devices; the desktop app
+                // selects on its own route, which the daemon marks as the
+                // Alfonso app. Other local programs stay refused.
+                .with_selectors(vec![
+                    "callosum".into(),
+                    super::handler::DESKTOP_APP_READER.into(),
+                ])
                 .with_iq(VOICE_MESSAGE_LEVEL),
         ),
         consumer("speech", Kind::Synthesize),

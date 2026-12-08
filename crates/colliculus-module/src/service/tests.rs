@@ -546,7 +546,7 @@ fn expected_consumer_slot() -> Value {
     json!({"consumers": [
         // Voice messages declare a quality level, so routing's bar excludes the
         // phone's own recognizer whenever a remote engine is allowed.
-        json!({"name": "colliculus.voice_message", "kind": "transcribe", "selectors": ["callosum"], "iq": 75}),
+        json!({"name": "colliculus.voice_message", "kind": "transcribe", "selectors": ["callosum", "operator_app:alfonso-desktop"], "iq": 75}),
         consumer("speech", "synthesize"),
         consumer("image", "image"),
         consumer("video", "video"),
