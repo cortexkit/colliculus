@@ -1,5 +1,160 @@
 use super::*;
 
+const BILLING_CODE: &str = "Credit_Balance-Exhausted";
+
+fn billing() -> EngineFailure {
+    EngineFailure::Classified {
+        outcome: colliculus_engines::engine::ClassifiedOutcome::Billing,
+        message: "invented vendor failure".into(),
+        provider_code: Some(BILLING_CODE.into()),
+        retry_after_ms: None,
+    }
+}
+
+async fn fail_billing(f: &Fixture, call: &mut StreamCall) {
+    f.updates
+        .send(StreamUpdate::Finished(StreamEngineReport {
+            segments: vec![],
+            measurements: vec![],
+            failure: Some(billing()),
+        }))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(1), &mut call.answer)
+            .await
+            .expect("routing must not delay the stream answer")
+            .unwrap()
+            .unwrap(),
+        StreamAnswer::Failure(_)
+    ));
+    turns().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_open_billing_reuses_id_and_recovers_before_finish() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.failure.timed_out.store(1, Ordering::SeqCst);
+    *f.adapter.open_failure.lock().unwrap() = Some(billing());
+    let mut refused = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    assert_eq!(
+        (&mut refused.answer).await.unwrap().unwrap_err().code,
+        "vendor_billing"
+    );
+    turns().await;
+    let request = f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(op, _)| op == "admit")
+        .unwrap()
+        .1
+        .clone();
+    let admission = &request["admission_id"];
+    assert_eq!(
+        f.releases(),
+        0,
+        "first failure observation is still pending"
+    );
+    assert!(f
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .is_none());
+    let mut retried = f.open().await;
+    end(&f, &mut retried).await;
+    f.streams.shutdown().await;
+    f.streams.recover().await.unwrap();
+    turns().await;
+    let facts: Vec<_> = f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, v)| op == "observe" && &v["admission_id"] == admission)
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert_eq!(
+        facts
+            .iter()
+            .map(|v| v["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["credential_refused", "credential_refused", "run_finished"]
+    );
+    assert_eq!(facts[0], facts[1]);
+    assert_eq!(facts[1]["provider_code"], BILLING_CODE);
+    f.streams.shutdown().await;
+}
+
+fn assert_billing_before_finish(f: &Fixture) -> Vec<Value> {
+    let facts: Vec<_> = f
+        .peers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, v)| op == "observe" && v["kind"] != "admission_started")
+        .map(|(_, v)| v.clone())
+        .collect();
+    let admission = row(f).admission.admission.id;
+    for pair in facts.chunks(2) {
+        assert_eq!(
+            pair[0],
+            json!({
+                "event_id": format!("{admission}/credential_refused"),
+                "kind": "credential_refused", "admission_id": admission,
+                "observed_at_ms": 1000, "provider_code": BILLING_CODE,
+            })
+        );
+        assert_eq!(pair[1]["kind"], "run_finished");
+        assert_eq!(pair[1]["admission_id"], admission);
+    }
+    facts
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_billing_reports_before_finish_and_replays_on_recovery() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.finish.refused.store(1, Ordering::SeqCst);
+    let mut call = f.open().await;
+    fail_billing(&f, &mut call).await;
+    f.streams.shutdown().await;
+    assert_eq!(assert_billing_before_finish(&f).len(), 2);
+    f.streams.recover().await.unwrap();
+    turns().await;
+    let facts = assert_billing_before_finish(&f);
+    assert_eq!(facts.len(), 4);
+    assert_eq!(facts[0..2], facts[2..4]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_billing_observe_timeout_or_refusal_keeps_finish_bounded() {
+    for silent in [false, true] {
+        let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+        let script = &f.peers.failure;
+        if silent {
+            &script.timed_out
+        } else {
+            &script.refused
+        }
+        .store(1, Ordering::SeqCst);
+        let mut call = f.open().await;
+        fail_billing(&f, &mut call).await;
+        assert_eq!(f.releases(), usize::from(!silent));
+        if silent {
+            tick(100).await;
+        }
+        assert_eq!(assert_billing_before_finish(&f).len(), 2);
+        assert_eq!(script.acknowledged.load(Ordering::SeqCst), 0);
+        assert_eq!(f.peers.finish.acknowledged.load(Ordering::SeqCst), 1);
+        f.streams.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn served_stream_reports_success_before_finish_and_start_has_run_id() {
     let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));

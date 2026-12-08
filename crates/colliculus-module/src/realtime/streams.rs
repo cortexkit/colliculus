@@ -276,6 +276,7 @@ impl Streams {
         let task = tokio::spawn(async move {
             let result = service
                 .run(worker::Run {
+                    routing_failure: None,
                     segments: Vec::new(),
                     next_segment: 0,
                     accepted: Some(accepted),
@@ -483,9 +484,13 @@ impl Streams {
         Ok(())
     }
 
-    fn release(&self, admission: AccountForAnswer) {
+    fn release(
+        &self,
+        admission: AccountForAnswer,
+        failure: Option<cortexkit_role_routing::observe::AccountObserveRequest>,
+    ) {
         let delivery = super::observations::Observations::new(&self.inputs);
-        self.spawn(async move { delivery.release(&admission).await });
+        self.spawn(async move { delivery.release(&admission, failure.as_ref()).await });
     }
 
     async fn answer(&self, principal: &str, answer: StreamAnswer) -> Result<StreamAnswer, Refusal> {

@@ -242,10 +242,12 @@ impl Calls {
             log.decision_id = reference.request.decision_id;
             log.model = reference.request.model;
             log.provider = reference.provider;
+            log.credential_id = reference.admission.account.credential_id;
         } else if let Ok(Some(record)) = self.store.call(&log.principal, &log.call_id) {
             log.decision_id = record.usage.decision_id.unwrap_or_default();
             log.model = record.usage.model;
             log.provider = record.usage.provider;
+            log.credential_id = record.admission.account.credential_id;
         }
         log.requested_kind = "realtime".into();
         log.engine_kind = "realtime".into();

@@ -1,5 +1,48 @@
 use colliculus_engines::engine::{ClassifiedOutcome, EngineFailure};
 use cortexkit_role_media::errors::{truncate_failure_message, Failure, Refusal, RefusalClass};
+use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+
+pub(crate) fn account_failure(
+    error: &EngineFailure,
+    admission: &str,
+    now_ms: u64,
+) -> Option<AccountObserveRequest> {
+    let EngineFailure::Classified {
+        outcome,
+        provider_code,
+        retry_after_ms,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    let (kind, suffix) = match outcome {
+        ClassifiedOutcome::CredentialInvalid | ClassifiedOutcome::Billing => {
+            (ObserveKind::CredentialRefused, "credential_refused")
+        }
+        ClassifiedOutcome::RateLimited => (ObserveKind::TransientBackoff, "backoff"),
+        _ => return None,
+    };
+    let mut observation = AccountObserveRequest::new(format!("{admission}/{suffix}"), kind)
+        .with_admission_id(admission)
+        .with_observed_at_ms(now_ms);
+    observation.provider_code = provider_code
+        .as_ref()
+        .filter(|code| !code.is_empty() && code.chars().count() <= 128)
+        .cloned();
+    if observation.kind == ObserveKind::TransientBackoff {
+        observation.retry_at_ms = Some(now_ms.saturating_add(retry_after_ms.unwrap_or(20_000)));
+    }
+    Some(observation)
+}
+
+pub(crate) fn supports_account_failure(groups: &[String], kind: &ObserveKind) -> bool {
+    groups.iter().any(|group| group == "observe_backoff")
+        && (*kind != ObserveKind::CredentialRefused
+            || groups
+                .iter()
+                .any(|group| group == "observe_credential_refused"))
+}
 
 pub(crate) fn refusal(value: Refusal) -> Failure {
     let mut failure = Failure::new(value.code, value.detail.class, value.message);

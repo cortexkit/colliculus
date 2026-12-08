@@ -61,6 +61,45 @@ fn failure(outcome: Outcome, code: Option<String>) -> EngineFailure {
     )
 }
 
+fn event_failure(code: Option<String>) -> EngineFailure {
+    failure(
+        super::realtime_error_outcome(code.as_deref()).unwrap_or(Outcome::Refused),
+        code,
+    )
+}
+
+fn connect_failure(
+    error: &tokio_tungstenite::tungstenite::Error,
+    rule: &crate::engine::InvalidKeyRule,
+) -> EngineFailure {
+    use tokio_tungstenite::tungstenite::Error;
+    let Error::Http(response) = error else {
+        return failure(Outcome::Unavailable, None);
+    };
+    let body = response
+        .body()
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let code = common::provider_code(body.pointer("/error/code"));
+    let status = response.status().as_u16();
+    let hint = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(common::seconds_to_ms);
+    common::failure(
+        super::error_outcome(
+            status,
+            code.as_deref(),
+            rule.matches(status, &body, status == 401),
+        ),
+        code,
+        hint,
+        "realtime transcription provider failed",
+    )
+}
+
 /// Why a vendor connection failed, for the log only. It names the error kind
 /// and, for an HTTP refusal, its status, never the request: the handshake
 /// carries the provider key.
@@ -101,7 +140,7 @@ impl StreamEngine for OpenAi {
                     cause = %connect_cause(&error),
                     "realtime transcription connect failed"
                 );
-                failure(Outcome::Unavailable, None)
+                connect_failure(&error, &request.credential.invalid_key)
             })?;
             socket
                 .send(Message::text(SETUP))
@@ -121,10 +160,9 @@ impl StreamEngine for OpenAi {
                         }) as Box<dyn StreamSession>)
                     }
                     Some("error") => {
-                        return Err(failure(
-                            Outcome::Refused,
-                            common::provider_code(frame.pointer("/error/code")),
-                        ))
+                        return Err(event_failure(common::provider_code(
+                            frame.pointer("/error/code"),
+                        )))
                     }
                     _ => {}
                 }

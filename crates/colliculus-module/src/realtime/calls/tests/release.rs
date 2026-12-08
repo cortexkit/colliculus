@@ -1,5 +1,131 @@
 use super::*;
 
+const BILLING_CODE: &str = "Credit_Balance-Exhausted";
+
+fn billing() -> EngineFailure {
+    EngineFailure::Classified {
+        outcome: colliculus_engines::engine::ClassifiedOutcome::Billing,
+        message: "invented vendor failure".into(),
+        provider_code: Some(BILLING_CODE.into()),
+        retry_after_ms: None,
+    }
+}
+
+fn assert_billing_before_finish(f: &Fixture) -> Vec<Value> {
+    let facts: Vec<_> = f
+        .peers
+        .observations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] != "admission_started")
+        .cloned()
+        .collect();
+    let admission = f.peers.admissions.lock().unwrap()[0]["admission_id"].clone();
+    for pair in facts.chunks(2) {
+        assert_eq!(
+            pair[0],
+            json!({
+                "event_id": format!("{}/credential_refused", admission.as_str().unwrap()),
+                "kind": "credential_refused", "admission_id": admission,
+                "observed_at_ms": 1000, "provider_code": BILLING_CODE,
+            })
+        );
+        assert_eq!(pair[1]["kind"], "run_finished");
+        assert_eq!(pair[1]["admission_id"], admission);
+    }
+    facts
+}
+
+async fn mint_billing(f: &Fixture) -> Refusal {
+    *f.adapter.mint_failure.lock().unwrap() = Some(billing());
+    f.calls
+        .token("reader", f.request(), &f.lane)
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test(start_paused = true)]
+async fn mint_billing_reports_before_finish() {
+    let f = Fixture::new();
+    assert_eq!(mint_billing(&f).await.code, "vendor_billing");
+    turns().await;
+    assert_eq!(assert_billing_before_finish(&f).len(), 2);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mint_billing_observe_timeout_or_refusal_keeps_finish_bounded() {
+    for silent in [false, true] {
+        let f = Fixture::new();
+        let script = &f.peers.failure;
+        if silent {
+            &script.timed_out
+        } else {
+            &script.refused
+        }
+        .store(1, Ordering::SeqCst);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(150), mint_billing(&f))
+                .await
+                .expect("finish must not wait for the vendor timeout")
+                .code,
+            "vendor_billing"
+        );
+        turns().await;
+        assert_eq!(assert_billing_before_finish(&f).len(), 2);
+        assert_eq!(script.acknowledged.load(Ordering::SeqCst), 0);
+        assert_eq!(f.peers.finish.acknowledged.load(Ordering::SeqCst), 1);
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn attached_call_billing_reports_before_finish_and_replays_on_recovery() {
+    let f = Fixture::new();
+    f.peers.finish.refused.store(1, Ordering::SeqCst);
+    f.attach().await;
+    f.updates
+        .send(CallUpdate::Finished(Some(billing())))
+        .unwrap();
+    turns().await;
+    f.calls.shutdown().await;
+    assert_eq!(assert_billing_before_finish(&f).len(), 2);
+    f.calls.recover().await.unwrap();
+    turns().await;
+    let facts = assert_billing_before_finish(&f);
+    assert_eq!(facts.len(), 4);
+    assert_eq!(facts[0..2], facts[2..4]);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn attached_call_billing_observe_timeout_or_refusal_keeps_finish_bounded() {
+    for silent in [false, true] {
+        let f = Fixture::new();
+        let script = &f.peers.failure;
+        if silent {
+            &script.timed_out
+        } else {
+            &script.refused
+        }
+        .store(1, Ordering::SeqCst);
+        f.attach().await;
+        f.updates
+            .send(CallUpdate::Finished(Some(billing())))
+            .unwrap();
+        turns().await;
+        assert_eq!(f.releases(), usize::from(!silent));
+        if silent {
+            tick(100).await;
+        }
+        assert_eq!(assert_billing_before_finish(&f).len(), 2);
+        assert_eq!(script.acknowledged.load(Ordering::SeqCst), 0);
+        assert_eq!(f.peers.finish.acknowledged.load(Ordering::SeqCst), 1);
+        f.calls.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn served_call_reports_success_before_finish_and_start_has_run_id() {
     let f = Fixture::new();

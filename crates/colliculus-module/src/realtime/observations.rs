@@ -25,6 +25,7 @@ pub(super) struct Release {
     record_id: String,
     request: AccountObserveRequest,
     served: Option<AccountObserveRequest>,
+    failure: Option<AccountObserveRequest>,
     valid_until: u64,
     attempted: bool,
     acknowledged: bool,
@@ -73,6 +74,7 @@ impl Observations {
                     record.usage.finished_at_ms,
                 )
             }),
+            failure: record.admission_failure.clone(),
             valid_until: record.admission.pin.lease_valid_until_ms,
             attempted: record.admission_release_attempted,
             acknowledged: record.admission_released,
@@ -98,7 +100,10 @@ impl Observations {
         if !release.acknowledged
             && (!release.attempted || self.inputs.clock.now_ms() < release.valid_until)
         {
-            if let Some(served) = &release.served {
+            if let Some(failure) = &release.failure {
+                self.attempt_failure(failure, release.valid_until, !release.attempted)
+                    .await;
+            } else if let Some(served) = &release.served {
                 // Success is a verdict for this admission, not telemetry.
                 // Its bounded attempt precedes every finish, even on retry.
                 self.attempt_served(served, release.valid_until, !release.attempted)
@@ -125,7 +130,11 @@ impl Observations {
                 .is_ok();
     }
 
-    pub(super) async fn release(&self, admission: &AccountForAnswer) {
+    pub(super) async fn release(
+        &self,
+        admission: &AccountForAnswer,
+        failure: Option<&AccountObserveRequest>,
+    ) {
         let request = Self::request(
             admission,
             ObserveKind::RunFinished,
@@ -135,6 +144,9 @@ impl Observations {
         let valid_until = admission.pin.lease_valid_until_ms;
         let mut attempted = false;
         while !attempted || self.inputs.clock.now_ms() < valid_until {
+            if let Some(failure) = failure {
+                self.attempt_failure(failure, valid_until, !attempted).await;
+            }
             if self.attempt(&request, valid_until, !attempted).await {
                 return;
             }
@@ -144,6 +156,22 @@ impl Observations {
             }
             self.wait(valid_until).await;
         }
+    }
+
+    pub(super) async fn release_failed_setup(
+        &self,
+        admission: &AccountForAnswer,
+        failure: &AccountObserveRequest,
+    ) {
+        let valid_until = admission.pin.lease_valid_until_ms;
+        let finish = Self::request(
+            admission,
+            ObserveKind::RunFinished,
+            "finished",
+            self.inputs.clock.now_ms(),
+        );
+        self.attempt_failure(failure, valid_until, true).await;
+        self.attempt(&finish, valid_until, true).await;
     }
 
     pub(super) async fn start(
@@ -235,6 +263,28 @@ impl Observations {
             routing.capability_groups().await;
             if routing.supports_account_observe_success() {
                 let _ = routing.account_observe(served.clone()).await;
+            }
+        })
+        .await;
+    }
+
+    async fn attempt_failure(
+        &self,
+        failure: &AccountObserveRequest,
+        valid_until: u64,
+        first_finish: bool,
+    ) {
+        let Some(timeout_ms) = self.attempt_timeout_ms(valid_until, first_finish) else {
+            return;
+        };
+        let routing = &self.inputs.routing;
+        // Give the failure report a head start, but never retry it on its own
+        // or require an acknowledgement before moving on to run_finished.
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            if let Some(groups) = routing.capability_groups().await {
+                if crate::attempt::outcome::supports_account_failure(&groups, &failure.kind) {
+                    let _ = routing.account_observe(failure.clone()).await;
+                }
             }
         })
         .await;

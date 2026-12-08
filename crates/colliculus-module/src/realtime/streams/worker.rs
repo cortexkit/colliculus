@@ -1,6 +1,8 @@
 use super::*;
 use crate::attempt::outcome;
+use colliculus_engines::engine::EngineFailure;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
+use cortexkit_role_routing::observe::AccountObserveRequest;
 use futures_util::FutureExt;
 
 pub(super) struct Run {
@@ -16,9 +18,34 @@ pub(super) struct Run {
     pub cancelled: watch::Receiver<bool>,
     pub events: mpsc::UnboundedSender<StreamEvent>,
     pub _permit: Option<Permit>,
+    pub routing_failure: Option<AccountObserveRequest>,
 }
 
 impl Run {
+    fn vendor_failure(
+        &mut self,
+        admission: &AccountForAnswer,
+        error: &EngineFailure,
+        now_ms: u64,
+    ) -> Failure {
+        self.routing_failure = outcome::account_failure(error, &admission.admission.id, now_ms);
+        let failure = outcome::failure(error);
+        let mut log = crate::logging::RequestLog::new(
+            "media.stream_transcribe",
+            &self.key.0,
+            &serde_json::json!({
+                "stream_id": self.key.1, "agent_id": self.request.agent_id,
+                "decision_id": self.request.decision_id, "provider": self.binding.engine.provider,
+                "model": self.binding.engine.model, "kind": self.binding.engine.kind,
+            }),
+        );
+        log.credential_id
+            .clone_from(&admission.account.credential_id);
+        log.engine_kind.clone_from(&log.requested_kind);
+        log.refusal(&refusal(failure.clone()));
+        failure
+    }
+
     fn emit(&mut self, event: StreamEvent) -> Result<(), Failure> {
         let events =
             colliculus_engines::engine::stream::normalize_event(event, &mut self.next_segment)
@@ -85,6 +112,8 @@ impl Streams {
             error
         })?;
         let cancelled = *run.cancelled.borrow();
+        let mut setup_record_id = None;
+        let mut setup_vendor_error = None;
         let setup = async {
             if cancelled {
                 return Err(permanent("stream_closed"));
@@ -134,7 +163,9 @@ impl Streams {
             let record = self
                 .store
                 .begin_stream(usage, admission.clone(), run.base.clone())?;
-            let open = run.adapter.open(StreamEngineRequest {
+            setup_record_id = Some(record.usage.record_id.clone());
+            let adapter = run.adapter.clone();
+            let open = adapter.open(StreamEngineRequest {
                 base_url: run.base.clone(),
                 credential: EngineCredential::new(
                     credential.credential.expose().to_vec(),
@@ -201,7 +232,11 @@ impl Streams {
                     continue;
                 }
                 tokio::select! {
-                    result = &mut open => break result.map_err(|error| refusal(outcome::failure(&error)))?,
+                    result = &mut open => break result.map_err(|error| {
+                        let refused = refusal(outcome::failure(&error));
+                        setup_vendor_error = Some(error);
+                        refused
+                    })?,
                     _ = tokio::time::sleep(Duration::from_millis(lease.renew_at.saturating_sub(now).clamp(1, 100))) => {},
                 }
             };
@@ -215,26 +250,48 @@ impl Streams {
             result = tokio::time::timeout(self.timeout(), setup) => result.unwrap_or_else(|_| Err(unavailable())),
             _ = run.cancelled.changed() => Err(permanent("stream_closed")),
         };
-        let (record, mut session, mut lease) = match setup {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = self.store.discard_stream_setup(&run.key.0, &run.key.1);
-                drop(run._permit.take());
-                self.release(admission);
-                if let Some(accepted) = run.accepted.take() {
-                    let _ = accepted.send(Err(error.clone()));
+        let (record, mut session, mut lease) =
+            match setup {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(vendor_error) = setup_vendor_error {
+                        run.vendor_failure(&admission, &vendor_error, self.inputs.clock.now_ms());
+                    }
+                    let pending = run.routing_failure.take();
+                    let cleanup = setup_record_id.as_deref().zip(pending.as_ref()).and_then(
+                        |(id, failure)| {
+                            self.store
+                                .finish_stream_setup_with_failure(
+                                    id,
+                                    failure.clone(),
+                                    self.inputs.clock.now_ms(),
+                                )
+                                .ok()
+                        },
+                    );
+                    drop(run._permit.take());
+                    if let Some(record) = cleanup {
+                        self.release_record(record, None);
+                    } else {
+                        if setup_record_id.is_some() {
+                            let _ = self.store.discard_stream_setup(&run.key.0, &run.key.1);
+                        }
+                        self.release(admission, pending);
+                    }
+                    if let Some(accepted) = run.accepted.take() {
+                        let _ = accepted.send(Err(error.clone()));
+                    }
+                    if run.live.audio.lock().unwrap().has_frames()
+                        && matches!(error.code.as_str(), "routing_refused" | "admission_lapsed")
+                    {
+                        return Ok(StreamAnswer::Failure(StreamFailure::new(
+                            vec![],
+                            outcome::refusal(error),
+                        )));
+                    }
+                    return Err(error);
                 }
-                if run.live.audio.lock().unwrap().has_frames()
-                    && matches!(error.code.as_str(), "routing_refused" | "admission_lapsed")
-                {
-                    return Ok(StreamAnswer::Failure(StreamFailure::new(
-                        vec![],
-                        outcome::refusal(error),
-                    )));
-                }
-                return Err(error);
-            }
-        };
+            };
         run.live.ready.store(true, Ordering::Release);
         if let Some(accepted) = run.accepted.take() {
             let _ = accepted.send(Ok(()));
@@ -288,7 +345,12 @@ impl Streams {
             }
         }
         let failure = failure
-            .or_else(|| report.failure.as_ref().map(outcome::failure))
+            .or_else(|| {
+                report
+                    .failure
+                    .as_ref()
+                    .map(|error| run.vendor_failure(&admission, error, self.inputs.clock.now_ms()))
+            })
             .or_else(|| {
                 run.segments.is_empty().then(|| {
                     Failure::new(
@@ -304,12 +366,13 @@ impl Streams {
         } else {
             UsageStatus::Done
         };
-        let written = self.store.finish_stream(
+        let written = self.store.finish_stream_with_observation(
             &run.key.0,
             &run.key.1,
             status,
             failure.clone(),
             self.inputs.clock.now_ms(),
+            run.routing_failure.clone(),
         );
         drop(run._permit.take());
         match written {
@@ -317,6 +380,7 @@ impl Streams {
             Err(error) => {
                 let mut cleanup = record;
                 cleanup.admission = admission;
+                cleanup.admission_failure = run.routing_failure;
                 self.release_record(cleanup, Some(released));
                 return Err(error);
             }
@@ -343,6 +407,7 @@ impl Streams {
         let mut bytes = 0u64;
         let mut ending = false;
         let mut end_deadline = None;
+        let live = run.live.clone();
         loop {
             let now = self.inputs.clock.now_ms();
             if now >= admission.pin.lease_valid_until_ms {
@@ -403,7 +468,7 @@ impl Streams {
                 }
                 continue;
             }
-            let changed = run.live.changed.notified();
+            let changed = live.changed.notified();
             let frame = if ending {
                 None
             } else {
@@ -453,7 +518,13 @@ impl Streams {
                             .await
                             .map_err(|_| unavailable())
                             .and_then(|result| {
-                                result.map_err(|error| refusal(outcome::failure(&error)))
+                                result.map_err(|error| {
+                                    refusal(run.vendor_failure(
+                                        admission,
+                                        &error,
+                                        self.inputs.clock.now_ms(),
+                                    ))
+                                })
                             })
                     }
                 } else {
@@ -463,7 +534,13 @@ impl Streams {
                         .await
                         .map_err(|_| unavailable())
                         .and_then(|result| {
-                            result.map_err(|error| refusal(outcome::failure(&error)))
+                            result.map_err(|error| {
+                                refusal(run.vendor_failure(
+                                    admission,
+                                    &error,
+                                    self.inputs.clock.now_ms(),
+                                ))
+                            })
                         })
                 };
                 let failure = result.as_ref().err().cloned();
@@ -498,7 +575,7 @@ impl Streams {
                     Some(StreamUpdate::Usage(measurements)) => {
                         if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return Some(outcome::refusal(error)); }
                     }
-                    Some(StreamUpdate::Finished(report)) => return report.failure.as_ref().map(outcome::failure),
+                    Some(StreamUpdate::Finished(report)) => return report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms())),
                     None => return Some(outcome::refusal(unavailable())),
                 }
             }

@@ -81,6 +81,7 @@ impl Calls {
         let _ =
             tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(start)).await;
         let mut served = true;
+        let mut vendor_failure = None;
         let mut pending = HashSet::new();
         let mut speech = false;
         let mut activity = self.now();
@@ -164,6 +165,7 @@ impl Calls {
                 update = session.next_update() => match update {
                     Some(CallUpdate::Finished(result)) => {
                         served = result.is_none();
+                        vendor_failure = result;
                         break false;
                     },
                     None => break false,
@@ -196,6 +198,7 @@ impl Calls {
                     match session.next_update().await {
                         Some(CallUpdate::Finished(result)) => {
                             served = result.is_none();
+                            vendor_failure = result;
                             break;
                         }
                         None => break,
@@ -220,9 +223,33 @@ impl Calls {
         drop(session);
         record.admission_served = served;
         record.usage.finished_at_ms = self.now();
-        let written =
-            self.store
-                .end_call_with_outcome(&record.usage.principal, &call, self.now(), served);
+        if let Some(error) = &vendor_failure {
+            record.admission_failure = outcome::account_failure(
+                error,
+                &record.admission.admission.id,
+                record.usage.finished_at_ms,
+            );
+            let mut log = crate::logging::RequestLog::new(
+                "realtime.call",
+                &record.usage.principal,
+                &serde_json::json!({
+                    "call_id": call, "decision_id": record.usage.decision_id,
+                    "provider": record.usage.provider, "model": record.usage.model,
+                    "kind": "realtime",
+                }),
+            );
+            log.engine_kind.clone_from(&log.requested_kind);
+            log.credential_id
+                .clone_from(&record.admission.account.credential_id);
+            log.refusal(&refusal(outcome::failure(error)));
+        }
+        let written = self.store.end_call_with_observation(
+            &record.usage.principal,
+            &call,
+            self.now(),
+            served,
+            record.admission_failure.clone(),
+        );
         tracing::info!(
             call_id = call,
             agent_id = live
@@ -295,11 +322,12 @@ impl Calls {
                     self.inputs.config.renewal_retry_ms.max(1),
                 ))
                 .await;
-                if let Ok(answer) = self.store.end_call_with_outcome(
+                if let Ok(answer) = self.store.end_call_with_observation(
                     &record.usage.principal,
                     &call,
                     self.now(),
                     served,
+                    record.admission_failure.clone(),
                 ) {
                     tracing::info!(
                         call_id = call,

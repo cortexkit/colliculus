@@ -10,7 +10,7 @@ use cortexkit_role_media::{
         Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
     },
 };
-use cortexkit_role_routing::account::AccountForAnswer;
+use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::sync::{Arc, Mutex};
 
@@ -77,7 +77,7 @@ impl RealtimeStore {
     }
 
     /// Persist setup before opening the vendor connection. Only a started
-    /// stream can later publish usage. A refused setup must be discarded.
+    /// stream can later publish usage.
     pub fn begin_stream(
         &self,
         usage: UsageRecord,
@@ -195,6 +195,30 @@ impl RealtimeStore {
                 .map_err(|_| storage())?;
             }
             Ok(())
+        })
+    }
+
+    pub fn finish_stream_setup_with_failure(
+        &self,
+        record_id: &str,
+        observation: AccountObserveRequest,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal || !matches!(record.work, Work::Stream { started: false }) {
+                return Err(invalid());
+            }
+            // A refused open must not reserve the caller's stream id. The
+            // cleanup key exceeds the 128-character limit on caller ids.
+            tx.execute(
+                "UPDATE realtime_records SET work_id=?1 WHERE record_id=?2",
+                params![format!("{:>129}{record_id}", "refused-setup:"), record_id],
+            )
+            .map_err(|_| storage())?;
+            record.admission_failure = Some(observation);
+            finish(tx, &mut record, now_ms)?;
+            Ok(record)
         })
     }
 
@@ -365,6 +389,19 @@ impl RealtimeStore {
         failure: Option<Failure>,
         now_ms: u64,
     ) -> Result<Record, Refusal> {
+        self.finish_stream_with_observation(principal, stream_id, status, failure, now_ms, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_stream_with_observation(
+        &self,
+        principal: &str,
+        stream_id: &str,
+        status: UsageStatus,
+        failure: Option<Failure>,
+        now_ms: u64,
+        observation: Option<AccountObserveRequest>,
+    ) -> Result<Record, Refusal> {
         if !matches!(
             status,
             UsageStatus::Done | UsageStatus::Failed | UsageStatus::Cancelled
@@ -378,6 +415,7 @@ impl RealtimeStore {
             let mut wrote_usage = false;
             if !record.terminal {
                 record.admission_served = status == UsageStatus::Done;
+                record.admission_failure = observation;
                 record.usage.status = status;
                 record.usage.failure = failure;
                 wrote_usage = finish(tx, &mut record, now_ms)?;
@@ -404,11 +442,23 @@ impl RealtimeStore {
         now_ms: u64,
         served: bool,
     ) -> Result<CallEndedAnswer, Refusal> {
+        self.end_call_with_observation(principal, call_id, now_ms, served, None)
+    }
+
+    pub fn end_call_with_observation(
+        &self,
+        principal: &str,
+        call_id: &str,
+        now_ms: u64,
+        served: bool,
+        observation: Option<AccountObserveRequest>,
+    ) -> Result<CallEndedAnswer, Refusal> {
         self.usage_transaction(|tx| {
             let mut wrote_usage = false;
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
                 if !record.terminal {
                     record.admission_served = served;
+                    record.admission_failure = observation;
                     wrote_usage = finish(tx, &mut record, now_ms)?;
                 }
             }
@@ -489,6 +539,16 @@ impl RealtimeStore {
             let mut record = by_id(tx, record_id)?;
             if !record.terminal {
                 return Err(invalid());
+            }
+            if record.admission_failure.is_some()
+                && matches!(record.work, Work::Stream { started: false })
+            {
+                tx.execute(
+                    "DELETE FROM realtime_records WHERE record_id=?1",
+                    [record_id],
+                )
+                .map_err(|_| storage())?;
+                return Ok(());
             }
             record.cleanup_pending = !record.forks.is_empty();
             save(tx, &record)
@@ -572,6 +632,7 @@ fn new_record(
         admission_released: false,
         admission_release_attempted: false,
         admission_served: false,
+        admission_failure: None,
         forks: Vec::new(),
     })
 }

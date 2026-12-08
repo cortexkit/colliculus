@@ -21,16 +21,29 @@ pub(super) fn error_outcome(status: u16, code: Option<&str>, invalid_key: bool) 
         // retrying cannot succeed. As billing, the attempt reports the key to
         // routing, which then stops choosing it for a while.
         // `credit_balance_exhausted` is what prepaid-credit keys return.
-        429 if matches!(
-            code,
-            Some("insufficient_quota" | "credit_balance_exhausted")
-        ) =>
-        {
-            common::Outcome::Billing
-        }
+        429 if billing_code(code) => common::Outcome::Billing,
         429 => common::Outcome::RateLimited,
         400..=499 => common::Outcome::Refused,
         _ => common::Outcome::Unavailable,
+    }
+}
+
+fn billing_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("insufficient_quota" | "credit_balance_exhausted")
+    )
+}
+
+/// WebSocket error events carry a code but no HTTP status. Ordinary event
+/// errors may reject just one operation, not the credential or account.
+fn realtime_error_outcome(code: Option<&str>) -> Option<common::Outcome> {
+    if billing_code(code) {
+        Some(common::Outcome::Billing)
+    } else if code == Some("rate_limit_exceeded") {
+        Some(common::Outcome::RateLimited)
+    } else {
+        None
     }
 }
 

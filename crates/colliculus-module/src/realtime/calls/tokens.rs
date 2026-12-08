@@ -189,6 +189,7 @@ impl Calls {
         // All attaches share one monotonic bound, including time spent minting and queued.
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(admission.pin.admission_valid_until_ms.saturating_sub(issue));
+        let mut pending_failure = None;
         let mint = async {
             let url = colliculus_engines::openai::realtime::mint_url(&base)
                 .map_err(|error| refusal(outcome::failure(&error)))?;
@@ -227,7 +228,20 @@ impl Calls {
                     expires_after_s: remaining_s.clamp(10, 60),
                 })
                 .await
-                .map_err(|error| refusal(outcome::failure(&error)))
+                .map_err(|error| {
+                    pending_failure =
+                        outcome::account_failure(&error, &admission.admission.id, self.now());
+                    let error = refusal(outcome::failure(&error));
+                    credential_refusal(
+                        "realtime.token",
+                        &principal,
+                        &request,
+                        &engine.provider,
+                        &admission.account.credential_id,
+                        &error,
+                    );
+                    error
+                })
         };
         let minted = match tokio::time::timeout(self.timeout(), mint)
             .await
@@ -236,7 +250,13 @@ impl Calls {
             Ok(minted) => minted,
             Err(error) => {
                 drop(permit);
-                self.release(&admission).await;
+                if let Some(failure) = pending_failure {
+                    super::super::observations::Observations::new(&self.inputs)
+                        .release_failed_setup(&admission, &failure)
+                        .await;
+                } else {
+                    self.release(&admission).await;
+                }
                 return Err(error);
             }
         };

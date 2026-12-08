@@ -44,9 +44,14 @@ struct Peers {
     finish: crate::realtime::observations::fake::Script,
     success: AtomicBool,
     served: crate::realtime::observations::fake::Script,
+    failure: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        Some(self.role_describe().await.unwrap().capabilities)
+    }
+
     fn supports_account_observe_success(&self) -> bool {
         self.success.load(Ordering::SeqCst)
     }
@@ -76,6 +81,12 @@ impl RoutingService for Peers {
         if request.kind == ObserveKind::Attempt {
             self.served.observe().await?;
         }
+        if matches!(
+            request.kind,
+            ObserveKind::CredentialRefused | ObserveKind::TransientBackoff
+        ) {
+            self.failure.observe().await?;
+        }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
     }
 }
@@ -84,10 +95,11 @@ impl RoutingPeer for Peers {
     async fn role_describe(
         &self,
     ) -> Result<cortexkit_role_routing::describe::RoleDescribe, Refusal> {
-        Ok(cortexkit_role_routing::describe::RoleDescribe::new(
-            vec![],
-            false,
-        ))
+        Ok(
+            cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
+                .with_capability("observe_backoff")
+                .with_capability("observe_credential_refused"),
+        )
     }
 }
 #[async_trait]
@@ -134,12 +146,16 @@ struct Adapter {
     max_checks: AtomicUsize,
     hang: AtomicBool,
     mismatch: AtomicBool,
+    mint_failure: Mutex<Option<EngineFailure>>,
     gate: Notify,
     wait: AtomicBool,
 }
 #[async_trait]
 impl RealtimeEngine for Adapter {
     async fn mint(&self, request: MintRequest) -> Result<Minted, EngineFailure> {
+        if let Some(error) = self.mint_failure.lock().unwrap().take() {
+            return Err(error);
+        }
         self.headers
             .lock()
             .unwrap()
@@ -265,6 +281,7 @@ impl Fixture {
             finish: Default::default(),
             success: AtomicBool::new(false),
             served: Default::default(),
+            failure: Default::default(),
         });
         let (updates, receive) = mpsc::unbounded_channel();
         let adapter = Arc::new(Adapter {
@@ -278,6 +295,7 @@ impl Fixture {
             max_checks: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             mismatch: AtomicBool::new(false),
+            mint_failure: Mutex::default(),
             gate: Notify::new(),
             wait: AtomicBool::new(false),
         });

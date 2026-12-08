@@ -6,7 +6,7 @@ use cortexkit_role_media::{
     realtime::{CallEndedAnswer, CallStartedAnswer, CallStartedRequest},
     usage::UsageRecord,
 };
-use cortexkit_role_routing::account::AccountForAnswer;
+use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
 use serde::{Deserialize, Serialize};
 
 mod service;
@@ -73,6 +73,9 @@ pub struct Record {
     /// Streams are served when their terminal usage is Done.
     #[serde(default)]
     pub admission_served: bool,
+    /// Evidence to replay before attempting to finish this admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_failure: Option<AccountObserveRequest>,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
 }

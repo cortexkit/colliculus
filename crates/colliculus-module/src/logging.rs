@@ -8,6 +8,7 @@ pub(crate) struct RequestLog {
     pub principal: String,
     pub job_id: String,
     pub call_id: String,
+    pub stream_id: String,
     pub agent_id: String,
     pub decision_id: String,
     pub provider: String,
@@ -33,6 +34,7 @@ impl RequestLog {
             principal: principal.into(),
             job_id: text("job_id"),
             call_id: text("call_id"),
+            stream_id: text("stream_id"),
             agent_id: text("agent_id"),
             decision_id: text("decision_id"),
             provider: text("provider"),
@@ -82,11 +84,13 @@ impl RequestLog {
             ($level:expr) => {
                 tracing::event!($level,
                     operation = %self.operation, principal = %self.principal, code = %refusal.code,
-                    job_id = %self.job_id, call_id = %self.call_id, agent_id = %self.agent_id,
+                    job_id = %self.job_id, call_id = %self.call_id, stream_id = %self.stream_id,
+                    agent_id = %self.agent_id,
                     decision_id = %self.decision_id, provider = %self.provider, model = %self.model,
                     requested_kind = %self.requested_kind, engine_kind = %self.engine_kind,
                     purpose = %self.purpose, reason,
-                    routing_code = member("routing_code"), credential_id = %self.credential_id,
+                    routing_code = member("routing_code"), provider_code = member("provider_code"),
+                    credential_id = %self.credential_id,
                     "request refused"
                 );
             };

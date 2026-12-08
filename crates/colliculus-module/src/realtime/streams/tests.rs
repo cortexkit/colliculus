@@ -40,9 +40,14 @@ struct Peers {
     start: crate::realtime::observations::fake::Script,
     success: AtomicBool,
     served: crate::realtime::observations::fake::Script,
+    failure: crate::realtime::observations::fake::Script,
 }
 #[async_trait]
 impl RoutingService for Peers {
+    async fn capability_groups(&self) -> Option<Vec<String>> {
+        Some(self.role_describe().await.unwrap().capabilities)
+    }
+
     fn supports_account_observe_success(&self) -> bool {
         self.success.load(Ordering::SeqCst)
     }
@@ -82,6 +87,9 @@ impl RoutingService for Peers {
             ObserveKind::RunFinished => self.finish.observe().await?,
             ObserveKind::AdmissionStarted => self.start.observe().await?,
             ObserveKind::Attempt => self.served.observe().await?,
+            ObserveKind::CredentialRefused | ObserveKind::TransientBackoff => {
+                self.failure.observe().await?
+            }
             _ => {}
         }
         Ok(serde_json::from_value(json!({"observation":{"id":"invented-observation","duplicate":false,"bound":true,"effects":[]}})).unwrap())
@@ -92,10 +100,11 @@ impl RoutingPeer for Peers {
     async fn role_describe(
         &self,
     ) -> Result<cortexkit_role_routing::describe::RoleDescribe, Refusal> {
-        Ok(cortexkit_role_routing::describe::RoleDescribe::new(
-            vec![],
-            false,
-        ))
+        Ok(
+            cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
+                .with_capability("observe_backoff")
+                .with_capability("observe_credential_refused"),
+        )
     }
 }
 #[async_trait]
@@ -127,11 +136,15 @@ struct Adapter {
     blocked: Arc<AtomicBool>,
     opens: AtomicUsize,
     hang_setup: AtomicBool,
+    open_failure: Mutex<Option<EngineFailure>>,
 }
 #[async_trait]
 impl StreamEngine for Adapter {
     async fn open(&self, _: StreamEngineRequest) -> Result<Box<dyn StreamSession>, EngineFailure> {
         self.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.open_failure.lock().unwrap().take() {
+            return Err(error);
+        }
         if self.hang_setup.load(Ordering::SeqCst) {
             return std::future::pending().await;
         }
@@ -381,6 +394,7 @@ impl Fixture {
             blocked: Arc::new(AtomicBool::new(false)),
             opens: AtomicUsize::new(0),
             hang_setup: AtomicBool::new(false),
+            open_failure: Mutex::default(),
         });
         let streams = Arc::new(Streams::new(StreamInputs {
             store: store.clone(),

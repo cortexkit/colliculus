@@ -494,6 +494,26 @@ async fn failed_item_closes_without_measurement_and_error_ends_immediately() {
 }
 
 #[tokio::test]
+async fn billing_error_terminates_an_attached_session() {
+    let peer = peer(
+        BOUND,
+        vec![r#"{"type":"error","error":{"code":"credit_balance_exhausted"}}"#],
+    )
+    .await;
+    let mut session = OpenAi::new()
+        .attach(attach_request(peer.base))
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.next_update().await,
+        Some(CallUpdate::Finished(Some(EngineFailure::Classified {
+            outcome: Outcome::Billing, provider_code: Some(code), ..
+        }))) if code == "credit_balance_exhausted"
+    ));
+    peer.task.await.unwrap();
+}
+
+#[tokio::test]
 async fn hangup_pins_empty_post_and_ignores_all_http_answers() {
     // https://developers.openai.com/api/reference/resources/realtime/subresources/calls/methods/hangup
     // Statuses/bodies below are deliberately arbitrary: no success or already-ended

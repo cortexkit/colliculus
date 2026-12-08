@@ -495,6 +495,101 @@ async fn setup_requires_updated_and_error_refuses_without_waiting_for_timeout() 
 }
 
 #[tokio::test]
+async fn billing_codes_classify_stream_setup_and_session_errors() {
+    for (started, code) in [
+        (false, "credit_balance_exhausted"),
+        (true, "insufficient_quota"),
+    ] {
+        let (request, peer) = fixture(move |mut peer| async move {
+            if started {
+                ready(&mut peer).await;
+            }
+            error(&mut peer, Some(code)).await;
+            no_more_audio(peer).await;
+        })
+        .await;
+        let result = OpenAi::new().with_timeout(BOUND).open(request).await;
+        let failure = if started {
+            let mut session = result.unwrap();
+            let Some(StreamUpdate::Finished(report)) = session.next_update().await else {
+                panic!("the session must terminate on billing refusal");
+            };
+            report.failure.unwrap()
+        } else {
+            let Err(error) = result else {
+                panic!("setup must reject billing failure");
+            };
+            error
+        };
+        assert!(
+            matches!(failure, EngineFailure::Classified {
+            outcome: ClassifiedOutcome::Billing, provider_code: Some(ref actual), ..
+        } if actual == code),
+            "{failure:?}"
+        );
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn billing_and_auth_http_refusals_classify_stream_upgrade_errors() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    for (status, code, expected, retry) in [
+        (
+            401,
+            "invalid_api_key",
+            ClassifiedOutcome::CredentialInvalid,
+            None,
+        ),
+        (
+            429,
+            "credit_balance_exhausted",
+            ClassifiedOutcome::Billing,
+            None,
+        ),
+        (
+            429,
+            "rate_limit_exceeded",
+            ClassifiedOutcome::RateLimited,
+            Some(2300),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("retry-after", "2.3")
+                    .set_body_json(json!({"error":{"code":code}})),
+            )
+            .mount(&server)
+            .await;
+        let result = OpenAi::new()
+            .with_timeout(BOUND)
+            .open(StreamEngineRequest {
+                base_url: server.uri(),
+                credential: EngineCredential::new(
+                    vec![],
+                    legacy_descriptor("openai").unwrap().auth.unwrap(),
+                    InvalidKeyRule::Legacy,
+                ),
+            })
+            .await;
+        let Err(EngineFailure::Classified {
+            outcome,
+            provider_code,
+            retry_after_ms,
+            ..
+        }) = result
+        else {
+            panic!("expected a classified HTTP refusal");
+        };
+        assert_eq!(outcome, expected);
+        assert_eq!(provider_code.as_deref(), Some(code));
+        assert_eq!(retry_after_ms, retry);
+    }
+}
+
+#[tokio::test]
 async fn setup_without_updated_is_bounded_even_after_created() {
     let (request, peer) = fixture(|mut peer| async move {
         send(&mut peer, json!({"type":"session.created","event_id":"event_created","session":{"id":"sess_fixture","type":"realtime"}})).await;

@@ -92,10 +92,9 @@ impl State {
                 self.flush(updates)?;
             }
             "conversation.item.input_audio_transcription.failed" => {
-                return Err(failure(
-                    Outcome::Refused,
-                    common::provider_code(frame.pointer("/error/code")),
-                ));
+                return Err(super::event_failure(common::provider_code(
+                    frame.pointer("/error/code"),
+                )));
             }
             "response.done" => {
                 let response = &frame["response"];
@@ -110,15 +109,16 @@ impl State {
                     }
                 }
             }
-            "error" if self.awaiting_commit => {
-                // The rejected end commit opened no item. Earlier committed items are still owed.
-                self.awaiting_commit = false;
-            }
             "error" => {
-                return Err(failure(
-                    Outcome::Refused,
-                    common::provider_code(frame.pointer("/error/code")),
-                ))
+                let code = common::provider_code(frame.pointer("/error/code"));
+                if self.awaiting_commit
+                    && super::super::realtime_error_outcome(code.as_deref()).is_none()
+                {
+                    // This rejected commit opened no item. Earlier committed items are still owed.
+                    self.awaiting_commit = false;
+                } else {
+                    return Err(super::event_failure(code));
+                }
             }
             _ => {}
         }

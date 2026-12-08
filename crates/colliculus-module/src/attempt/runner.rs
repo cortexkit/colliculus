@@ -515,27 +515,26 @@ impl AttemptRunner {
     }
 
     async fn failure_observation(&self, value: &Pending) {
-        let Some(EngineFailure::Classified {
-            outcome,
-            provider_code,
-            retry_after_ms,
-            ..
-        }) = &value.error
-        else {
+        let Some(error) = &value.error else {
             return;
         };
         let job = &value.job;
         if job.engine.local {
             return;
         }
-        let (kind, suffix) = match outcome {
-            ClassifiedOutcome::CredentialInvalid | ClassifiedOutcome::Billing => {
-                (ObserveKind::CredentialRefused, "credential_refused")
-            }
-            ClassifiedOutcome::RateLimited => (ObserveKind::TransientBackoff, "backoff"),
-            _ => return,
+        let admission = format!("{}/1", job.job_id);
+        let Some(request) =
+            super::outcome::account_failure(error, &admission, self.services.clock.now_ms())
+        else {
+            return;
         };
-        if *outcome == ClassifiedOutcome::CredentialInvalid {
+        if matches!(
+            error,
+            EngineFailure::Classified {
+                outcome: ClassifiedOutcome::CredentialInvalid,
+                ..
+            }
+        ) {
             if let (Some(version), Some(record)) = (&value.record_version, &value.record) {
                 if let Some(credential) = &record.credential_ref {
                     match &value.invalid_key {
@@ -574,31 +573,8 @@ impl AttemptRunner {
             Duration::from_millis(self.config.renewal_retry_ms.max(1)),
         )
         .await;
-        if !groups.iter().any(|group| group == "observe_backoff")
-            || (kind == ObserveKind::CredentialRefused
-                && !groups
-                    .iter()
-                    .any(|group| group == "observe_credential_refused"))
-        {
+        if !super::outcome::supports_account_failure(&groups, &request.kind) {
             return;
-        }
-        let admission = format!("{}/1", job.job_id);
-        let mut request = AccountObserveRequest::new(format!("{admission}/{suffix}"), kind.clone())
-            .with_admission_id(admission)
-            .with_observed_at_ms(self.services.clock.now_ms());
-        if let Some(code) = provider_code
-            .as_ref()
-            .filter(|code| !code.is_empty() && code.chars().count() <= 128)
-        {
-            request.provider_code = Some(code.clone());
-        }
-        if kind == ObserveKind::TransientBackoff {
-            request.retry_at_ms = Some(
-                self.services
-                    .clock
-                    .now_ms()
-                    .saturating_add(retry_after_ms.unwrap_or(20_000)),
-            );
         }
         // A failed observation cannot change the already committed outcome. Reuse
         // its event id so a delayed answer cannot produce a second observation.

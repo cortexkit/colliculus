@@ -111,6 +111,10 @@ impl State {
                 }
             }
             "conversation.item.input_audio_transcription.failed" => {
+                let code = common::provider_code(frame.pointer("/error/code"));
+                if let Some(outcome) = super::super::realtime_error_outcome(code.as_deref()) {
+                    return Err(failure(outcome, code));
+                }
                 let item = id(&frame, "item_id")?;
                 let index = content_index(&frame)?;
                 let first = self.completed.insert((item.into(), index));
@@ -197,11 +201,18 @@ impl State {
                         .to_owned(),
                 })
             }
-            "error" if self.voice_front => {
+            "error" => {
+                let code = common::provider_code(frame.pointer("/error/code"));
+                if let Some(outcome) = super::super::realtime_error_outcome(code.as_deref()) {
+                    return Err(failure(outcome, code));
+                }
+                if !self.voice_front {
+                    return Err(failure(Outcome::Refused, code));
+                }
                 let error = VendorError {
                     event_id: common::provider_code(frame.pointer("/error/event_id")),
                     error_type: common::provider_code(frame.pointer("/error/type")),
-                    code: common::provider_code(frame.pointer("/error/code")),
+                    code,
                 };
                 tracing::warn!(
                     error_type = error.error_type,
@@ -210,12 +221,6 @@ impl State {
                     "realtime vendor error"
                 );
                 updates.push_back(CallUpdate::VendorError(error));
-            }
-            "error" => {
-                return Err(failure(
-                    Outcome::Refused,
-                    common::provider_code(frame.pointer("/error/code")),
-                ));
             }
             _ => {}
         }
