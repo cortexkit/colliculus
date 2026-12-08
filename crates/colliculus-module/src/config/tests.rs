@@ -58,7 +58,22 @@ fn declaration_is_valid_and_matches_documented_settings() {
         );
         assert_eq!(rule["bias_remote"]["x-ck-bound"], "lower_only");
         assert_eq!(rule["bias_remote"]["x-ck-ordering"], json!([false, true]));
+        // Only Locked keeps audio and names on the person's devices.
+        for (leaf, loose, tight) in [
+            ("media", json!("remote_allowed"), json!("local_only")),
+            ("bias_remote", json!(true), json!(false)),
+        ] {
+            let marks = &rule[leaf]["x-ck-safety"];
+            for level in ["open", "balanced", "careful"] {
+                assert_eq!(marks[level]["value"], loose, "{leaf} {level}");
+            }
+            assert_eq!(marks["locked"]["value"], tight, "{leaf}");
+        }
     }
+    // The other media kinds aren't in the safety-level table.
+    let other = &schema.normalized()["properties"]["privacy"]["patternProperties"]
+        ["^(synthesize|image|video|realtime)$"]["properties"];
+    assert!(other["media"].get("x-ck-safety").is_none());
     let docs = include_str!("../../../../docs/module/colliculus.md");
     let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
     assert!(coverage.section_found, "missing Settings section");
