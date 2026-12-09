@@ -98,7 +98,7 @@ pub(crate) fn views(request: ViewsRequest) -> Result<ViewsReply, subc_protocol::
                         // The template revision. Occipital keeps a stored view
                         // until a higher revision arrives, so it rises with any
                         // template change, including a new catalog digest.
-                        2,
+                        3,
                     ))
                 } else {
                     ViewEntry::Unknown
@@ -119,7 +119,7 @@ fn template(profile: &str, source: &str) -> Value {
         "profile": profile,
         "catalog": {
             "version": "1.1",
-            "digest": "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654"
+            "digest": "sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"
         },
         "executionDialect": "1.0",
         "reads": [],
