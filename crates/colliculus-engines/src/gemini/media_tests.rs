@@ -10,6 +10,7 @@ use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 const TTS: &str = "gemini-3.8-flash-tts";
 const IMAGE: &str = "gemini-3.1-flash-image";
+const NANO_BANANA_3: &str = "gemini-nano-banana-3";
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const JPEG: &str = "/9j/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9sAQwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/90ABAAB/9oACAEBAAA/APwDr//Z";
@@ -73,6 +74,8 @@ fn request(origin: &str, model: &str, format: Option<&str>) -> EngineRequest {
 fn response(model: &str, usage: Value) -> Value {
     let part = if model == TTS {
         json!({"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=16000", "data":"AAABAAIAAwA="}})
+    } else if model == NANO_BANANA_3 {
+        json!({"inlineData":{"mimeType":"image/jpeg", "data":JPEG}})
     } else {
         json!({"inlineData":{"mimeType":"image/png", "data":PNG}})
     };
@@ -121,7 +124,7 @@ fn bytes(value: &MediaValue) -> Vec<u8> {
 // PNG image example are used here pending confirmation by the first live job.
 #[tokio::test]
 async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
-    for model in [TTS, IMAGE] {
+    for model in [TTS, IMAGE, NANO_BANANA_3] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(response(model, Value::Null)))
@@ -129,7 +132,7 @@ async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
             .mount(&server)
             .await;
         let mut request = request(&server.uri(), model, None);
-        if model == IMAGE {
+        if model != TTS {
             request.request.input = serde_json::from_value(json!({
                 "prompt":"A small blue square", "size":"16:9", "quality":"2K", "format":"image/jpeg"
             }))
@@ -152,11 +155,15 @@ async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
             json!({"contents":[{"role":"user","parts":[{"text":"Merhaba dünya"}]}],
                 "generationConfig":{"responseModalities":["AUDIO"],
                     "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}}}})
-        } else {
+        } else if model == IMAGE {
             json!({"contents":[{"role":"user","parts":[{"text":"A small blue square"}]}],
                 "generationConfig":{"responseModalities":["TEXT","IMAGE"],
                     "imageConfig":{"aspectRatio":"16:9","imageSize":"2K"},
                     "thinkingConfig":{"thinkingLevel":"minimal"}}})
+        } else {
+            json!({"contents":[{"role":"user","parts":[{"text":"A small blue square"}]}],
+                "generationConfig":{"responseModalities":["TEXT","IMAGE"],
+                    "imageConfig":{"aspectRatio":"16:9","imageSize":"2K","background":"OPAQUE"}}})
         };
         assert_eq!(body, expected);
     }
@@ -167,9 +174,18 @@ async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
 // https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-image
 // Voices: https://ai.google.dev/gemini-api/docs/speech-generation
 // Ratios and sizes: https://ai.google.dev/gemini-api/docs/generate-content/image-generation
+// Nano Banana 3 uses the stable ID gemini-nano-banana-3 and prices thinking as
+// text output: https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-3
+// GenerateContent v1beta accepts imageConfig.background. AUTO may yield JPEG
+// or PNG; TRANSPARENT yields RGBA PNG. Colliculus sends OPAQUE for JPEG only:
+// https://ai.google.dev/gemini-api/docs/generate-content/image-generation#native-alpha-transparency
+// The model supports 1K/2K/4K/8K, but the row doesn't offer 8K or override the default:
+// https://ai.google.dev/gemini-api/docs/generate-content/image-generation#aspect-ratios-and-image-size
+// Thinking supports minimal/medium/high; omitting the setting uses medium:
+// https://ai.google.dev/gemini-api/docs/generate-content/image-generation#thinking-levels
 #[test]
 fn compiled_media_rows_match_catalog_fixture_and_documented_limits() {
-    for model in [TTS, IMAGE] {
+    for model in [TTS, IMAGE, NANO_BANANA_3] {
         let row = row(model);
         let pinned = fixture(model);
         assert_eq!(json!(row.rate_keys), pinned["rate_keys"]);
@@ -183,17 +199,22 @@ fn compiled_media_rows_match_catalog_fixture_and_documented_limits() {
     let voices = tts.engine.voices.unwrap();
     assert_eq!(voices.len(), 30);
     assert!(voices.contains(&"Kore".into()));
-    let image = row(IMAGE);
-    assert_eq!(image.engine.kind.as_str(), "image");
-    assert_eq!(image.engine.formats, ["image/jpeg"]);
-    assert_eq!(image.engine.qualities.unwrap(), ["512", "1K", "2K", "4K"]);
-    assert_eq!(
-        image.engine.sizes.unwrap(),
-        [
-            "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16",
-            "16:9", "21:9"
-        ]
-    );
+    for (model, qualities) in [
+        (IMAGE, &["512", "1K", "2K", "4K"][..]),
+        (NANO_BANANA_3, &["1K", "2K", "4K"][..]),
+    ] {
+        let image = row(model);
+        assert_eq!(image.engine.kind.as_str(), "image");
+        assert_eq!(image.engine.formats, ["image/jpeg"]);
+        assert_eq!(image.engine.qualities.unwrap(), qualities);
+        assert_eq!(
+            image.engine.sizes.unwrap(),
+            [
+                "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1",
+                "9:16", "16:9", "21:9"
+            ]
+        );
+    }
 }
 
 // UsageMetadata/ModalityTokenCount are documented at https://ai.google.dev/api/generate-content
@@ -238,7 +259,7 @@ async fn tts_thought_tokens_keep_their_own_role_and_pcm_uses_the_reply_rate() {
 // https://ai.google.dev/api/generate-content (UsageMetadata and ModalityTokenCount).
 #[tokio::test]
 async fn image_text_and_image_tokens_are_separate_billed_measurements() {
-    let report = answer(IMAGE, response(IMAGE, json!({
+    let usage = json!({
         "promptTokenCount":13,
         "promptTokensDetails":[{"modality":"TEXT","tokenCount":8},{"modality":"IMAGE","tokenCount":5}],
         "candidatesTokenCount":10,
@@ -247,16 +268,21 @@ async fn image_text_and_image_tokens_are_separate_billed_measurements() {
             {"modality":"TEXT","tokenCount":3}, {"modality":"IMAGE","tokenCount":4}
         ],
         "thoughtsTokenCount":4
-    })), 200).await;
-    assert_eq!(media(&report, IMAGE).mime, "image/png");
-    assert_eq!(
-        serde_json::to_value(report.measurements).unwrap(),
-        json!([
-            billed("input", "token", "13"),
-            billed("output_image", "token", "5"),
-            billed("output", "token", "9")
-        ])
-    );
+    });
+    for (model, mime) in [(IMAGE, "image/png"), (NANO_BANANA_3, "image/jpeg")] {
+        let report = answer(model, response(model, usage.clone()), 200).await;
+        let value = media(&report, model);
+        assert_eq!(value.mime, mime);
+        assert_eq!((value.width, value.height), (Some(1), Some(1)));
+        assert_eq!(
+            serde_json::to_value(report.measurements).unwrap(),
+            json!([
+                billed("input", "token", "13"),
+                billed("output_image", "token", "5"),
+                billed("output", "token", "9")
+            ])
+        );
+    }
 }
 
 #[tokio::test]
@@ -306,25 +332,31 @@ async fn image_replies_store_the_decoded_bytes_with_their_reply_mime() {
 
 #[tokio::test]
 async fn image_without_format_sends_no_format_and_keeps_reply_mime() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(response(IMAGE, Value::Null)))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let report = row(IMAGE)
-        .adapter(Duration::from_secs(5))
-        .run(request(&server.uri(), IMAGE, None))
-        .await
-        .unwrap();
-    let value = media(&report, IMAGE);
-    assert_eq!(value.mime, "image/png");
-    let requests = server.received_requests().await.unwrap();
-    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(
-        body["generationConfig"]["imageConfig"],
-        json!({"aspectRatio":"1:1"})
-    );
+    for (model, mime, config) in [
+        (IMAGE, "image/png", json!({"aspectRatio":"1:1"})),
+        (
+            NANO_BANANA_3,
+            "image/jpeg",
+            json!({"aspectRatio":"1:1","background":"OPAQUE"}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response(model, Value::Null)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let report = row(model)
+            .adapter(Duration::from_secs(5))
+            .run(request(&server.uri(), model, None))
+            .await
+            .unwrap();
+        let value = media(&report, model);
+        assert_eq!(value.mime, mime);
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["generationConfig"]["imageConfig"], config);
+    }
 }
 
 #[tokio::test]
@@ -420,7 +452,7 @@ async fn media_mime_and_base64_failures_are_malformed_with_usage_kept() {
 // https://protobuf.dev/programming-guides/json/
 #[tokio::test]
 async fn each_media_engine_uses_google_error_precedence_and_never_vendor_messages() {
-    for model in [TTS, IMAGE] {
+    for model in [TTS, IMAGE, NANO_BANANA_3] {
         for (status, code, outcome, hint) in [
             (
                 400,
@@ -508,17 +540,17 @@ async fn reply_urls_and_redirects_never_reach_a_second_host() {
 #[tokio::test]
 async fn image_request_for_an_undeclared_format_sends_nothing() {
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(response(IMAGE, Value::Null)))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let result = row(IMAGE)
-        .adapter(Duration::from_secs(5))
-        .run(request(&server.uri(), IMAGE, Some("image/png")))
-        .await;
-    assert!(
-        result.is_err(),
-        "a PNG request must be refused before sending"
-    );
+    for model in [IMAGE, NANO_BANANA_3] {
+        let engine = row(model).adapter(Duration::from_secs(5));
+        for format in ["image/png", "image/webp"] {
+            let result = engine
+                .run(request(&server.uri(), model, Some(format)))
+                .await;
+            assert!(
+                result.is_err(),
+                "{model} must refuse {format} before sending"
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

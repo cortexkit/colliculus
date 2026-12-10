@@ -24,13 +24,13 @@ impl Gemini {
                 if let Some(size) = &input.quality {
                     image_config["imageSize"] = json!(size);
                 }
-                // The Gemini API has no output-format option (Google's ImageConfig
-                // reference marks outputMimeType and imageOutputOptions as
-                // unsupported there), and live replies are JPEG. So this engine's
-                // definition in rows/gemini.json declares only image/jpeg, and
-                // no format is sent in the request.
                 if !matches!(input.format.as_deref(), None | Some("image/jpeg")) {
                     return Err(common::invalid_input());
+                }
+                // Nano Banana 3 can choose PNG for transparent prompts. Force an
+                // opaque background on that model to keep the declared JPEG output.
+                if self.opaque_image_background {
+                    image_config["background"] = json!("OPAQUE");
                 }
                 (
                     &input.prompt,

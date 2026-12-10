@@ -27,6 +27,7 @@ pub fn migrations() -> &'static [Migration] {
 
 pub struct Gemini {
     thinking_level: Option<String>,
+    opaque_image_background: bool,
     client: Client,
     timeout: Duration,
 }
@@ -35,6 +36,7 @@ impl Gemini {
     pub fn new() -> Self {
         Self {
             thinking_level: Some("low".into()),
+            opaque_image_background: false,
             client: common::client(),
             timeout: Duration::from_secs(300),
         }
@@ -42,6 +44,11 @@ impl Gemini {
 
     pub fn with_thinking_level(mut self, level: Option<String>) -> Self {
         self.thinking_level = level;
+        self
+    }
+
+    pub(crate) fn with_opaque_image_background(mut self, opaque: bool) -> Self {
+        self.opaque_image_background = opaque;
         self
     }
 

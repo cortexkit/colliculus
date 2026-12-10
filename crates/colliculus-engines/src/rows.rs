@@ -45,6 +45,8 @@ pub enum Family {
 #[serde(deny_unknown_fields)]
 pub struct FamilyKnobs {
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opaque_image_background: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,7 @@ impl EngineRow {
             Family::Gemini => Arc::new(
                 Gemini::new()
                     .with_thinking_level(self.knobs.thinking_level.clone())
+                    .with_opaque_image_background(self.knobs.opaque_image_background)
                     .with_timeout(timeout),
             ),
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),

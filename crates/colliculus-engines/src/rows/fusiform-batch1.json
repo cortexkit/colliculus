@@ -48,6 +48,15 @@
       "wire_family": "google.interactions",
       "rate_keys": ["rate.input", "rate.output", "rate.output_video"],
       "url": "https://generativelanguage.googleapis.com/v1beta/interactions"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-nano-banana-3",
+      "source": {"command": "ck models get", "read_on": "2026-12-10"},
+      "wire_api": "https://generativelanguage.googleapis.com/v1beta",
+      "wire_family": "google.generate_content",
+      "rate_keys": ["rate.input", "rate.output", "rate.output_image"],
+      "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
     }
   ]
 }
