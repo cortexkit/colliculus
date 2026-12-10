@@ -45,9 +45,20 @@ fn exists(path: &Path) -> io::Result<bool> {
 
 fn convert(bytes: &[u8]) -> Option<serde_json::Value> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let old: Config = toml::from_str(text).ok()?;
-    let document = serde_json::to_value(toml::from_str::<toml::Value>(text).ok()?).ok()?;
+    let mut value = toml::from_str::<toml::Value>(text).ok()?;
+    // Legacy settings let live dictation follow the voice-message privacy rule
+    // when it had none of its own. The managed settings have no such follow,
+    // so write the rule out explicitly rather than loosen live dictation.
+    if let Some(privacy) = value.get_mut("privacy").and_then(toml::Value::as_table_mut) {
+        if !privacy.contains_key("stream_transcribe") {
+            if let Some(rule) = privacy.get("transcribe").cloned() {
+                privacy.insert("stream_transcribe".into(), rule);
+            }
+        }
+    }
+    let old: Config = value.clone().try_into().ok()?;
+    let document = serde_json::to_value(value).ok()?;
     // Do not materialize defaults in the destination: omitted settings should
-    // keep inheriting defaults, including the live dictation privacy fallback.
+    // keep inheriting defaults.
     (validate_document(&document, "colliculus").ok()? == old).then_some(document)
 }

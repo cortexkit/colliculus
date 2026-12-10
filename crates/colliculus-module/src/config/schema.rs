@@ -29,10 +29,10 @@ pub(super) fn document() -> Value {
                     )),
                     "stream_transcribe": with_safety_levels(privacy_rule(
                         "Live dictation",
-                        "Controls privacy for live dictation. If omitted, it uses the voice message settings.",
+                        "Controls privacy for live dictation.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with live dictation.",
-                        false,
+                        true,
                     )),
                 },
                 "patternProperties": {

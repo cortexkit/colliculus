@@ -61,14 +61,6 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
         bias_remote: bool,
     }
     let rules = BTreeMap::<Kind, Rule>::deserialize(deserializer)?;
-    let inherited_stream_rule = if rules.contains_key(&Kind::StreamTranscribe) {
-        None
-    } else {
-        // A privacy choice for uploaded audio also covers live dictation unless overridden.
-        rules
-            .get(&Kind::Transcribe)
-            .map(|rule| PrivacyRule::new(rule.media, rule.bias_remote))
-    };
     let mut privacy = default_privacy();
     for (kind, rule) in rules {
         if kind.group().is_none() {
@@ -78,9 +70,6 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
             )));
         }
         privacy.insert(kind, PrivacyRule::new(rule.media, rule.bias_remote));
-    }
-    if let Some(rule) = inherited_stream_rule {
-        privacy.insert(Kind::StreamTranscribe, rule);
     }
     Ok(privacy)
 }

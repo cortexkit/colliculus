@@ -64,6 +64,9 @@ fn declaration_is_valid_and_matches_documented_settings() {
             ("bias_remote", json!(true), json!(false)),
         ] {
             let marks = &rule[leaf]["x-ck-safety"];
+            // A marked leaf needs a default, or the safety level can't read it
+            // as matching any level.
+            assert_eq!(rule[leaf]["default"], loose, "{leaf} default");
             for level in ["open", "balanced", "careful"] {
                 assert_eq!(marks[level]["value"], loose, "{leaf} {level}");
             }
@@ -247,18 +250,20 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
 }
 
 #[test]
-fn explicit_stream_policy_overrides_inheritance() {
+fn live_dictation_privacy_defaults_on_its_own() {
+    // Live dictation no longer follows the voice-message rule: unset, it is
+    // the schema default, so the safety level reads it the way it is served.
     for (document, expected_media, expected_bias) in [
         (
             json!({"privacy":{"transcribe":{"media":"local_only","bias_remote":false}}}),
-            MediaPrivacy::LocalOnly,
-            false,
+            MediaPrivacy::RemoteAllowed,
+            true,
         ),
         (
             json!({"privacy":{"transcribe":{"media":"local_only","bias_remote":false},
-                           "stream_transcribe":{"media":"remote_allowed","bias_remote":true}}}),
-            MediaPrivacy::RemoteAllowed,
-            true,
+                           "stream_transcribe":{"media":"local_only","bias_remote":false}}}),
+            MediaPrivacy::LocalOnly,
+            false,
         ),
     ] {
         let config = validate_document(&view(document).effective, MODULE).unwrap();
@@ -328,6 +333,7 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
             "provider_rate_per_min":{"openai":31},
             "privacy":{
                 "transcribe":{"media":"local_only","bias_remote":false},
+                "stream_transcribe":{"media":"local_only","bias_remote":false},
                 "image":{"media":"local_only","bias_remote":false},
             },
         })

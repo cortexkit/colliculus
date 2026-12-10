@@ -68,15 +68,15 @@ Controls whether any cloud engine may receive the name list with a voice message
 
 ### `/privacy/stream_transcribe`
 
-The same choice for live dictation. If you leave it out, both of its fields copy `/privacy/transcribe`. If you set it, give both fields.
+The same choice for live dictation. If you set it, give both fields.
 
 ### `/privacy/stream_transcribe/media`
 
-Where live dictation audio may go: `remote_allowed` or `local_only`. If you omit the live dictation settings, this follows `/privacy/transcribe/media`.
+Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
 
 ### `/privacy/stream_transcribe/bias_remote`
 
-Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. If you omit the live dictation settings, this follows `/privacy/transcribe/bias_remote`.
+Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. Default: `true`.
 
 You can also set privacy rules for speech synthesis (`/privacy/synthesize`), images (`/privacy/image`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
 

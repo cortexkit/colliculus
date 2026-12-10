@@ -136,12 +136,13 @@ fn weight(pack: &BiasPack, text: &str) -> f64 {
 }
 
 #[tokio::test]
-async fn stream_transcribe_privacy_is_served_from_empty_and_transcribe_only_configs() {
+async fn stream_transcribe_privacy_is_served_from_empty_and_explicit_configs() {
     use serde_json::json;
     for (text, media, bias_remote) in [
         (json!({}), MediaPrivacy::RemoteAllowed, true),
         (
-            json!({"privacy": {"transcribe": {"media": "local_only", "bias_remote": false}}}),
+            json!({"privacy": {"transcribe": {"media": "local_only", "bias_remote": false},
+                                "stream_transcribe": {"media": "local_only", "bias_remote": false}}}),
             MediaPrivacy::LocalOnly,
             false,
         ),
