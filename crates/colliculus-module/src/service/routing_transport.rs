@@ -40,10 +40,15 @@ fn declares(module: &CatalogEntry, capability: &str) -> bool {
 
 /// Only modules whose launch nonce the daemon verified may receive privileged
 /// peer calls; a capability declaration alone is not an authenticated provider.
+/// The catalog also lists installed modules that are stopped or starting, and
+/// those can't answer, so only running ones (or entries with no state, from a
+/// daemon that lists only running modules) are candidates.
 fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<String> {
     modules
         .into_iter()
-        .filter(|module| module.nonce_verified && declares(module, capability))
+        .filter(|module| {
+            module.is_running() && module.nonce_verified && declares(module, capability)
+        })
         .map(|module| module.module_id)
         .collect()
 }
@@ -150,10 +155,9 @@ impl PeerTransport for NoticeDisplayTransport {
             .map_err(|_| PeerError::Unavailable)?;
         // A notice belongs at the only live display server. A cached route could
         // otherwise keep writing to the old server while two advertise the role.
-        let mut providers = catalog
-            .modules
-            .into_iter()
-            .filter(|entry| declares(entry, NOTICE_RECORD_DISPLAY_CAPABILITY));
+        let mut providers = catalog.modules.into_iter().filter(|entry| {
+            entry.is_running() && declares(entry, NOTICE_RECORD_DISPLAY_CAPABILITY)
+        });
         let provider = providers.next().ok_or(PeerError::Unavailable)?;
         if !provider.nonce_verified || providers.next().is_some() {
             return Err(PeerError::Unavailable);
@@ -400,6 +404,35 @@ mod tests {
                 ROUTING_CAPABILITY
             ),
             ["striatum"]
+        );
+    }
+
+    #[test]
+    fn only_running_providers_count() {
+        use subc_client_rs::CatalogState;
+        let module = |id: &str, state: Option<CatalogState>| {
+            let mut entry = CatalogEntry::new(id, vec![], vec![]).with_capabilities(Some(
+                CapabilityDeclarations {
+                    provides: vec![ROUTING_CAPABILITY.into()],
+                    requires: vec![],
+                    must_never_reach: vec![],
+                },
+            ));
+            entry.nonce_verified = true;
+            entry.state = state;
+            entry
+        };
+        assert_eq!(
+            capability_providers(
+                vec![
+                    module("stopped", Some(CatalogState::Stopped)),
+                    module("starting", Some(CatalogState::Starting)),
+                    module("running", Some(CatalogState::Running)),
+                    module("unstated", None),
+                ],
+                ROUTING_CAPABILITY
+            ),
+            ["running", "unstated"]
         );
     }
 
