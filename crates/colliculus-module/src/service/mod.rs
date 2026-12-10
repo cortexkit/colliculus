@@ -23,6 +23,10 @@ pub use sets::{
 #[cfg(test)]
 mod tests;
 
+// Keep image tools off until scoped access to routing, artifact storage and
+// consent is verified, along with the caller timeout and Locked upgrade behavior.
+pub(crate) const IMAGE_TOOLS_ENABLED: bool = false;
+
 fn internal_error(message: &str) -> Refusal {
     Refusal::new(
         "service_unavailable".into(),

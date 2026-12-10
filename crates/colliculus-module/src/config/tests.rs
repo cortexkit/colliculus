@@ -9,6 +9,150 @@ use subc_client_rs::config::{
 const MODULE: &str = "colliculus";
 
 #[test]
+fn image_tools_off_settings_preserve_wire_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let schema = declaration(Path::new("config-home")).schema;
+    let bytes = serde_json::to_vec(&schema).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "793ddfbdbeee38f749d1d1cf035a38281e6d71038821ae4612ebbf325395d87d",
+    );
+    assert!(validate_document(&json!({"image":{"approval":"card"}}), MODULE).is_err());
+}
+
+#[test]
+fn image_tools_settings_declare_unmarked_privacy_and_marked_approval() {
+    let enabled = schema::document(true);
+    let privacy = &enabled["properties"]["privacy"];
+    assert_eq!(
+        privacy["properties"]["image"],
+        json!({
+            "type": "object", "unevaluatedProperties": false, "title": "Images",
+            "description": "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
+            "required": ["media", "bias_remote"], "x-ck-required": false,
+            "properties": {
+                "media": {
+                    "type": "string", "title": "Images",
+                    "description": "Choose whether images can use a cloud engine or must stay on your devices.",
+                    "oneOf": [
+                        {"const": "remote_allowed", "title": "Cloud engines allowed"},
+                        {"const": "local_only", "title": "Keep on my devices"},
+                    ],
+                    "x-ck-required": true, "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"],
+                },
+                "bias_remote": {
+                    "type": "boolean", "title": "Share name list", "description": "Not used: an image prompt carries no name list.",
+                    "x-ck-required": true, "x-ck-bound": "lower_only", "x-ck-ordering": [false, true],
+                },
+            },
+        }),
+    );
+    assert_eq!(
+        privacy["patternProperties"],
+        json!({
+            "^(synthesize|video|realtime)$": schema::document(false)["properties"]["privacy"]
+                ["patternProperties"]["^(synthesize|image|video|realtime)$"],
+        }),
+    );
+    assert_eq!(
+        enabled["properties"]["image"]["properties"]["approval"],
+        json!({
+            "type": "string", "default": "none", "title": "Approve each image",
+            "description": "Ask before an Alfonso makes images, one card per request. Each image costs money.",
+            "x-ck-bound": "raise_only", "x-ck-ordering": ["none", "card"],
+            "oneOf": [
+                {"const": "none", "title": "Don't ask"},
+                {"const": "card", "title": "Ask each time"},
+            ],
+            "x-ck-safety": {
+                "open": {"value": "none", "line": "Alfonsos make images without asking."},
+                "balanced": {"value": "none", "line": "Alfonsos make images without asking."},
+                "careful": {"value": "none", "line": "Alfonsos make images without asking."},
+                "locked": {"value": "card", "line": "You approve each image request first."},
+            },
+        }),
+    );
+    let defaults = schema::checked_for(true).defaults();
+    assert_eq!(defaults["image"]["approval"], "none");
+    assert!(defaults.pointer("/privacy/image").is_none());
+}
+
+#[test]
+fn image_tool_privacy_does_not_inherit_the_voice_message_rule_at_any_safety_level() {
+    let schema = schema::checked_for(true);
+    let normalized = schema.normalized();
+    let voice = &normalized["properties"]["privacy"]["properties"]["transcribe"]["properties"];
+    let approval = &normalized["properties"]["image"]["properties"]["approval"];
+    for level in ["open", "balanced", "careful", "locked"] {
+        // The module reads written settings, not the daemon's safety level.
+        let document = json!({
+            "image": {"approval": approval["x-ck-safety"][level]["value"]},
+            "privacy": {"transcribe": {
+                "media": voice["media"]["x-ck-safety"][level]["value"],
+                "bias_remote": voice["bias_remote"]["x-ck-safety"][level]["value"],
+            }},
+        });
+        let config = managed::validate_with_schema(&document, MODULE, schema).unwrap();
+        assert!(!config.privacy.contains_key(&Kind::Image));
+        assert_eq!(
+            config.image_tool_privacy(false).unwrap(),
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, false),
+            "{level}",
+        );
+        if level == "locked" {
+            assert_eq!(
+                config.privacy[&Kind::Transcribe].media,
+                MediaPrivacy::LocalOnly
+            );
+            assert_eq!(config.image.approval, ImageApproval::Card);
+        } else {
+            assert_eq!(config.image.approval, ImageApproval::None);
+        }
+    }
+}
+
+#[test]
+fn explicit_local_only_image_privacy_survives_managed_review_and_refuses_without_a_local_engine() {
+    let schema = schema::checked_for(true);
+    let document = json!({
+        "image": {"approval": "card"},
+        "privacy": {"image": {"media": "local_only", "bias_remote": false}},
+    });
+    let review = |document: &Value| {
+        let snapshot = ConfigLayerSnapshot::file(
+            MODULE,
+            ConfigLayer::User,
+            "unused.jsonc",
+            Some(serde_json::to_vec(document).unwrap()),
+        );
+        managed::review_with_schema(
+            MODULE,
+            ConfigReviewRequest::new(1, vec![snapshot], None),
+            schema,
+        )
+    };
+    let reply = review(&document);
+    assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+    assert!(reply
+        .fields
+        .iter()
+        .any(|field| field.path == "/privacy/image/media"
+            && field.new == subc_client_rs::config::RecordedValue::new(json!("local_only"))));
+    let config = managed::validate_with_schema(&document, MODULE, schema).unwrap();
+    let refusal = config.image_tool_privacy(false).unwrap_err();
+    assert_eq!(refusal.code, "privacy_local_only");
+    assert_eq!(refusal.detail.class, RefusalClass::Permanent);
+    assert_eq!(
+        config.image_tool_privacy(true).unwrap(),
+        PrivacyRule::new(MediaPrivacy::LocalOnly, false)
+    );
+
+    let incomplete = json!({"privacy": {"image": {"media": "local_only"}}});
+    assert_eq!(review(&incomplete).refusals[0].code, "value_invalid");
+}
+
+#[test]
 fn declaration_is_valid_and_matches_documented_settings() {
     let home = Path::new("config-home");
     let declaration = declaration(home);

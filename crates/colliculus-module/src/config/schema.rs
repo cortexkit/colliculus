@@ -6,8 +6,13 @@ const IDENTIFIER: &str = r"^[^\s\p{Cc}]{1,256}$";
 // Settings digests use canonical JSON, which only admits exactly representable integers.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 
-pub(super) fn document() -> Value {
-    json!({
+pub(super) fn document(image_tools_enabled: bool) -> Value {
+    let other_kinds = if image_tools_enabled {
+        "^(synthesize|video|realtime)$"
+    } else {
+        "^(synthesize|image|video|realtime)$"
+    };
+    let mut document = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Voice and Media",
         "type": "object",
@@ -46,7 +51,7 @@ pub(super) fn document() -> Value {
                     }),
                 },
                 "patternProperties": {
-                    "^(synthesize|image|video|realtime)$": privacy_rule(
+                    (other_kinds): privacy_rule(
                         "Other media",
                         "Override privacy for this type of media.",
                         "Choose whether media can go to a cloud engine or stays on your devices.",
@@ -83,7 +88,39 @@ pub(super) fn document() -> Value {
                 "description": "Choose who may read name lists. The default is Connected Devices and the Alfonso desktop app on this computer.",
                 "items": identifier("The ID of a module allowed to read name lists.")},
         },
-    })
+    });
+    if image_tools_enabled {
+        let mut images = privacy_rule(
+            "Images",
+            "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
+            "Choose whether images can use a cloud engine or must stay on your devices.",
+            "Not used: an image prompt carries no name list.",
+            false,
+        );
+        images["properties"]["media"]["title"] = json!("Images");
+        document["properties"]["privacy"]["properties"]["image"] = images;
+        document["properties"]["image"] = json!({
+            "type": "object", "title": "Image generation", "unevaluatedProperties": false,
+            "description": "Controls how Alfonsos make images.",
+            "properties": {
+                "approval": {
+                    "type": "string", "default": "none", "title": "Approve each image",
+                    "description": "Ask before an Alfonso makes images, one card per request. Each image costs money.",
+                    "x-ck-bound": "raise_only", "x-ck-ordering": ["none", "card"],
+                    "oneOf": [
+                        {"const": "none", "title": "Don't ask"},
+                        {"const": "card", "title": "Ask each time"},
+                    ],
+                    "x-ck-safety": safety_levels(
+                        json!("none"), json!("card"),
+                        "Alfonsos make images without asking.",
+                        "You approve each image request first.",
+                    ),
+                },
+            },
+        });
+    }
+    document
 }
 
 fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, defaulted: bool) -> Value {
@@ -91,7 +128,7 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
         "type": "object", "unevaluatedProperties": false, "title": title, "description": description,
         "required": ["media", "bias_remote"],
         "properties": {
-            // Bounds name the safer direction, so a change that only keeps audio
+            // Bounds name the safer direction, so a change that only keeps media
             // or names local is recognised as tightening and needs no approval
             // prompt from the desktop app.
             "media": {"type": "string", "title": "Audio", "description": media, "oneOf": [
@@ -106,7 +143,7 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
         rule["properties"]["media"]["default"] = json!("remote_allowed");
         rule["properties"]["bias_remote"]["default"] = json!(true);
     } else {
-        // A static default here would mask the fallback to the user's transcribe policy.
+        // A static default would mask the runtime rule for an unset policy.
         rule["x-ck-required"] = json!(false);
         rule["properties"]["media"]["x-ck-required"] = json!(true);
         rule["properties"]["bias_remote"]["x-ck-required"] = json!(true);
@@ -127,21 +164,13 @@ struct SafetyLines {
 /// and names on the person's devices. Voice messages and live dictation carry
 /// the same values, so a level covers both.
 fn with_safety_levels(mut rule: Value, lines: SafetyLines) -> Value {
-    let levels = |open: Value, locked: Value, loose: &str, tight: &str| {
-        json!({
-            "open": {"value": open, "line": loose},
-            "balanced": {"value": open, "line": loose},
-            "careful": {"value": open, "line": loose},
-            "locked": {"value": locked, "line": tight},
-        })
-    };
-    rule["properties"]["media"]["x-ck-safety"] = levels(
+    rule["properties"]["media"]["x-ck-safety"] = safety_levels(
         json!("remote_allowed"),
         json!("local_only"),
         lines.media_loose,
         lines.media_tight,
     );
-    rule["properties"]["bias_remote"]["x-ck-safety"] = levels(
+    rule["properties"]["bias_remote"]["x-ck-safety"] = safety_levels(
         json!(true),
         json!(false),
         lines.names_loose,
@@ -149,6 +178,16 @@ fn with_safety_levels(mut rule: Value, lines: SafetyLines) -> Value {
     );
     rule
 }
+
+fn safety_levels(open: Value, locked: Value, loose: &str, tight: &str) -> Value {
+    json!({
+        "open": {"value": open, "line": loose},
+        "balanced": {"value": open, "line": loose},
+        "careful": {"value": open, "line": loose},
+        "locked": {"value": locked, "line": tight},
+    })
+}
+
 fn identifier(description: &str) -> Value {
     json!({"type": "string", "pattern": IDENTIFIER, "description": description, "x-ck-required": true})
 }
@@ -159,6 +198,14 @@ fn integer(default: u64, minimum: u64, title: &str, description: &str) -> Value 
 }
 
 pub(super) fn checked() -> &'static Schema {
-    static SCHEMA: OnceLock<Schema> = OnceLock::new();
-    SCHEMA.get_or_init(|| Schema::new(document()).expect("Voice and Media schema must be valid"))
+    checked_for(crate::service::IMAGE_TOOLS_ENABLED)
+}
+
+pub(super) fn checked_for(image_tools_enabled: bool) -> &'static Schema {
+    static OFF: OnceLock<Schema> = OnceLock::new();
+    static ON: OnceLock<Schema> = OnceLock::new();
+    let schema = if image_tools_enabled { &ON } else { &OFF };
+    schema.get_or_init(|| {
+        Schema::new(document(image_tools_enabled)).expect("Voice and Media schema must be valid")
+    })
 }

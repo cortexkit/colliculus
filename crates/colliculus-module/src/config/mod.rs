@@ -3,6 +3,7 @@
 use cortexkit_role_media::{
     bias::{MediaPrivacy, Privacy, PrivacyRule},
     describe::Kind,
+    errors::{Refusal, RefusalClass, RefusalDetail},
 };
 use serde::{Deserialize, Deserializer};
 use std::{
@@ -28,6 +29,7 @@ pub struct Config {
     pub context_readers: Vec<String>,
     #[serde(deserialize_with = "read_privacy")]
     pub privacy: Privacy,
+    pub image: ImageSettings,
     pub transcribe_concurrency: usize,
     pub realtime_concurrency: usize,
     pub voice_front_voice: String,
@@ -38,6 +40,20 @@ pub struct Config {
     pub pack_max_bytes: usize,
     pub vendor_timeout_s: u64,
     pub renewal_retry_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageSettings {
+    pub approval: ImageApproval,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageApproval {
+    #[default]
+    None,
+    Card,
 }
 
 fn default_privacy() -> Privacy {
@@ -83,6 +99,7 @@ impl Default for Config {
                 crate::service::DESKTOP_APP_READER.into(),
             ],
             privacy: default_privacy(),
+            image: ImageSettings::default(),
             transcribe_concurrency: 2,
             realtime_concurrency: 4,
             voice_front_voice: "marin".into(),
@@ -102,6 +119,24 @@ impl Default for Config {
 pub struct ConfigError(String);
 
 impl Config {
+    /// Resolve image tool privacy before opening any peer routes or asking for approval.
+    /// An unset image rule is independent of the settings for voice messages.
+    pub fn image_tool_privacy(&self, has_local_image_engine: bool) -> Result<PrivacyRule, Refusal> {
+        let rule = self
+            .privacy
+            .get(&Kind::Image)
+            .cloned()
+            .unwrap_or_else(|| PrivacyRule::new(MediaPrivacy::RemoteAllowed, false));
+        if rule.media == MediaPrivacy::LocalOnly && !has_local_image_engine {
+            return Err(Refusal::new(
+                "privacy_local_only".into(),
+                "Images must stay on your devices, but no local image engine is available.".into(),
+                RefusalDetail::new(RefusalClass::Permanent),
+            ));
+        }
+        Ok(rule)
+    }
+
     pub(crate) fn from_document(value: &serde_json::Value) -> Result<Self, ConfigError> {
         let config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
             // Decoder messages can contain submitted values. Only report the field path.

@@ -80,11 +80,15 @@ fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclara
 }
 
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
-    manifest_for(&crate::describe::EngineCatalog::default())
+    manifest_for(
+        &crate::describe::EngineCatalog::default(),
+        super::IMAGE_TOOLS_ENABLED,
+    )
 }
 
 pub(super) fn manifest_for(
     catalog: &crate::describe::EngineCatalog,
+    image_tools_enabled: bool,
 ) -> Result<ModuleManifest, Refusal> {
     let operations = MUTATIONS
         .iter()
@@ -151,7 +155,7 @@ pub(super) fn manifest_for(
                 requires: vec![],
                 must_never_reach: vec![],
             }))
-            .role_declarations(role_declarations(catalog)?)
+            .role_declarations(role_declarations(catalog, image_tools_enabled)?)
             .operation_payload(
                 [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
             )
@@ -169,11 +173,12 @@ pub(super) fn manifest_for(
 
 pub(super) fn role_declarations(
     catalog: &crate::describe::EngineCatalog,
+    image_tools_enabled: bool,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
 {
     let declaration =
         serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
-    let consumers = serde_json::to_value(consumer_declarations())
+    let consumers = serde_json::to_value(consumer_declarations(image_tools_enabled))
         .map_err(|_| internal_error("consumer encoding"))?;
     let object = |value: serde_json::Value, what| {
         value
@@ -214,22 +219,26 @@ fn realtime_ladder(purpose: cortexkit_role_media::realtime::RealtimePurpose) -> 
         .collect()
 }
 
-/// The routing names that media work is selected under. Colliculus owns them,
-/// but it never selects: the person's apps choose an engine and colliculus
-/// spends against that choice. So each name lists Callosum, which relays every
-/// phone selection under its own attested identity, as its selector. Which
-/// devices reach Callosum is Callosum's own permission list.
-pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
+/// Each consumer lists Callosum, which relays phone selections under the module
+/// ID verified by the daemon. Colliculus can select for its own image tool calls
+/// when enabled; other media requests use the app's routing decision.
+pub(super) fn consumer_declarations(
+    image_tools_enabled: bool,
+) -> cortexkit_role_routing::ConsumerDeclarations {
     use cortexkit_role_media::realtime::RealtimePurpose;
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
         placement::Kind,
     };
     let consumer = |name: &str, kind| {
+        let mut selectors = vec!["callosum".into()];
+        if image_tools_enabled && kind == Kind::Image {
+            selectors.push("colliculus".into());
+        }
         ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
             DemandDefaults::new()
                 .with_kind(kind)
-                .with_selectors(vec!["callosum".into()]),
+                .with_selectors(selectors),
         )
     };
     let realtime = |name: &str, purpose: RealtimePurpose| {

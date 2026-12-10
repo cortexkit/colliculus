@@ -58,6 +58,7 @@ pub struct Services {
 
 struct State {
     services: Services,
+    image_tools_enabled: bool,
     ready: AtomicBool,
     recovery_started: AtomicBool,
     /// Learned from routing's describe after startup, in the background; unset
@@ -178,6 +179,13 @@ impl Handler {
         Self::with_catalog(services, EngineCatalog::default())
     }
 
+    #[cfg(test)]
+    pub(super) fn with_image_tools_for_test(services: Services) -> Self {
+        let mut handler = Self::new(services);
+        Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
+        handler
+    }
+
     pub fn with_catalog(services: Services, catalog: EngineCatalog) -> Self {
         let lane = crate::realtime::Lane::new(
             std::num::NonZeroUsize::new(crate::config::Config::default().realtime_concurrency)
@@ -200,6 +208,7 @@ impl Handler {
     ) -> Self {
         Self(Arc::new(State {
             services,
+            image_tools_enabled: super::IMAGE_TOOLS_ENABLED,
             ready: AtomicBool::new(false),
             recovery_started: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
@@ -275,7 +284,7 @@ impl Handler {
     }
 
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
-        super::manifest::manifest_for(&self.catalog()?)
+        super::manifest::manifest_for(&self.catalog()?, self.0.image_tools_enabled)
     }
 
     fn catalog(&self) -> Result<EngineCatalog, Refusal> {
@@ -1155,10 +1164,22 @@ impl ModuleHandler for Handler {
         }
         let result = async {
             log.principal.clone_from(&caller.principal);
-            match ctx.request_payload().map_err(|_| invalid("payload"))? {
-                Some((head, payload)) => {
-                    let request: Request = decode(head)?;
-                    log = self.request_log(&caller.principal, &request);
+            let (request, payload): (Request, _) = match ctx.request_payload().map_err(|_| invalid("payload"))? {
+                Some((head, payload)) => (decode(head)?, Some(payload)),
+                None => (serde_json::from_slice(&body).map_err(|_| invalid("request"))?, None),
+            };
+            log = self.request_log(&caller.principal, &request);
+            // Only tool calls may use this principal for jobs once it is reserved.
+            // Decode the envelope first so malformed frames keep their normal error.
+            if self.0.image_tools_enabled && caller.principal == colliculus_core::jobs::TOOL_PRINCIPAL {
+                return Err(Refusal::new(
+                    "not_admitted".into(),
+                    "The Colliculus principal is reserved for tool jobs.".into(),
+                    RefusalDetail::new(RefusalClass::Permanent),
+                ));
+            }
+            match payload {
+                Some(payload) => {
                     self.dispatch_scoped(
                         &caller.principal,
                         caller.scope.as_ref(),
@@ -1170,8 +1191,6 @@ impl ModuleHandler for Handler {
                     .await
                 }
                 None => {
-                    let request: Request = serde_json::from_slice(&body).map_err(|_| invalid("request"))?;
-                    log = self.request_log(&caller.principal, &request);
                     if request.method == "media.stream_transcribe" {
                         crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
@@ -1289,6 +1308,56 @@ impl ModuleHandler for Handler {
             })),
             summary: summary.map(str::to_owned),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_tools_off_preserves_tool_route_wire_bytes() {
+    const EMPTY_DIGEST: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
+    let response = |name, arguments| {
+        let body = serde_json::to_vec(&json!({"name": name, "arguments": arguments})).unwrap();
+        let HandlerOutcome::Response(body) = tool_request(&body, true) else {
+            panic!("expected a tool route response for {name}");
+        };
+        String::from_utf8(body).unwrap()
+    };
+    assert_eq!(
+        response("role.describe", json!({})),
+        concat!(
+            r#"{"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog","tool.views"],"stability":"alpha"}],"implementation_version":""#,
+            env!("CARGO_PKG_VERSION"),
+            r#"","capabilities":["tool-views/v1"]}"#,
+        ),
+    );
+    assert_eq!(
+        response(
+            "tool.catalog",
+            json!({"preset":"head","params":{"capabilities":["anything"]}})
+        ),
+        format!(
+            r#"{{"generation":"{EMPTY_DIGEST}","catalog_digest":"{EMPTY_DIGEST}","tools":[]}}"#
+        ),
+    );
+    assert_eq!(
+        response("tool.catalog", json!({"digest_only": true})),
+        format!(r#"{{"catalog_digest":"{EMPTY_DIGEST}","generation":"{EMPTY_DIGEST}"}}"#),
+    );
+
+    for (body, expected) in [
+        (
+            br#"{"name":"generate_image","arguments":{"prompt":"A fox"}}"#.as_slice(),
+            "unknown_operation",
+        ),
+        (
+            br#"{"name":"generate_image"}"#.as_slice(),
+            "invalid_request",
+        ),
+    ] {
+        let HandlerOutcome::ErrorWithDetail { code, .. } = tool_request(body, true) else {
+            panic!("expected a refusal for an unserved image invocation");
+        };
+        assert_eq!(code, expected);
     }
 }
 

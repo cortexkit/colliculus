@@ -7,13 +7,14 @@ use std::{
 };
 use subc_client_rs::config::{
     ApplyKind, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply, ConfigReviewRequest,
-    ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue, ValidationContext,
+    ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue, Schema,
+    ValidationContext,
 };
 use tokio::sync::{Notify, OnceCell};
 
 pub(crate) fn declaration(config_home: &Path) -> ConfigDeclareRequest {
     ConfigDeclareRequest::new(
-        schema::document(),
+        schema::document(crate::service::IMAGE_TOOLS_ENABLED),
         user_file(config_home).to_string_lossy(),
         vec![],
     )
@@ -91,16 +92,23 @@ pub(super) fn validate_document(
     value: &Value,
     module_id: &str,
 ) -> Result<Config, ConfigReviewRefusal> {
-    schema::checked()
+    validate_with_schema(value, module_id, schema::checked())
+}
+
+pub(super) fn validate_with_schema(
+    value: &Value,
+    module_id: &str,
+    schema: &Schema,
+) -> Result<Config, ConfigReviewRefusal> {
+    schema
         .validate_layer(Layer::User, value, &ValidationContext::new(module_id, None))
         .map_err(|refusal| {
             let path = refusal.path;
             // The first path segment may be an unrecognized key supplied by the user.
-            let field = path.split('/').nth(1).filter(|key| {
-                schema::checked().normalized()["properties"]
-                    .get(*key)
-                    .is_some()
-            });
+            let field = path
+                .split('/')
+                .nth(1)
+                .filter(|key| schema.normalized()["properties"].get(*key).is_some());
             let reason = field.map_or_else(
                 || "Settings do not match the schema".into(),
                 |key| format!("/{key}: value does not match the settings schema"),
@@ -126,7 +134,15 @@ pub(super) fn validate_document(
 }
 
 pub(crate) fn review(module_id: &str, request: ConfigReviewRequest) -> ConfigReviewReply {
-    match review_fields(module_id, request) {
+    review_with_schema(module_id, request, schema::checked())
+}
+
+pub(super) fn review_with_schema(
+    module_id: &str,
+    request: ConfigReviewRequest,
+    schema: &Schema,
+) -> ConfigReviewReply {
+    match review_fields(module_id, request, schema) {
         Ok(fields) => ConfigReviewReply::new(fields, vec![]),
         Err(refusal) => ConfigReviewReply::new(vec![], vec![refusal]),
     }
@@ -135,6 +151,7 @@ pub(crate) fn review(module_id: &str, request: ConfigReviewRequest) -> ConfigRev
 fn review_fields(
     module_id: &str,
     request: ConfigReviewRequest,
+    schema: &Schema,
 ) -> Result<Vec<FieldChange>, ConfigReviewRefusal> {
     let user_only = || {
         ConfigReviewRefusal::new(
@@ -167,11 +184,11 @@ fn review_fields(
             let text = std::str::from_utf8(bytes).map_err(|_| invalid_json())?;
             let json = subc_jsonc::jsonc_to_json(text).map_err(|_| invalid_json())?;
             let value = serde_json::from_str(&json).map_err(|_| invalid_json())?;
-            validate_document(&value, module_id)?;
+            validate_with_schema(&value, module_id, schema)?;
             vec![LayerValue::new(Layer::User, value)]
         }
     };
-    let tuple = schema::checked()
+    let tuple = schema
         .review_tuple(&layers, &ValidationContext::new(module_id, None))
         .map_err(|refusal| {
             ConfigReviewRefusal::new(
@@ -180,7 +197,7 @@ fn review_fields(
                 vec!["Invalid effective settings".into()],
             )
         })?;
-    validate_document(&tuple.effective, module_id)?;
+    validate_with_schema(&tuple.effective, module_id, schema)?;
     let base = request.base.as_ref();
     if base.is_some_and(|view| view.project_id.is_some()) {
         return Err(user_only());

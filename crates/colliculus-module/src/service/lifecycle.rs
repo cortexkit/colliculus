@@ -135,7 +135,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     ));
     // Engine declarations depend on inventory and pricing, not on settings.
     let declared = sets.initialize().await?;
-    let manifest = manifest_for(&declared)?;
+    let manifest = manifest_for(&declared, super::IMAGE_TOOLS_ENABLED)?;
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
     let module = ManagedHandler(Arc::new(Registration {

@@ -329,7 +329,11 @@ fn assembly(recording: &Arc<Recording>) -> Handler {
 }
 
 fn assembly_with_clock(recording: &Arc<Recording>, clock: Arc<dyn Clock>) -> Handler {
-    Handler::new(Services {
+    Handler::new(recording_services(recording, clock))
+}
+
+fn recording_services(recording: &Arc<Recording>, clock: Arc<dyn Clock>) -> Services {
+    Services {
         calls: None,
         streams: None,
         objects: recording.clone(),
@@ -338,7 +342,7 @@ fn assembly_with_clock(recording: &Arc<Recording>, clock: Arc<dyn Clock>) -> Han
         context: recording.clone(),
         routing: recording.clone(),
         clock,
-    })
+    }
 }
 
 #[test]
@@ -560,8 +564,22 @@ fn expected_consumer_slot() -> Value {
 }
 
 #[test]
+fn image_tools_off_manifest_preserves_wire_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let mut manifest = crate::service::manifest().unwrap();
+    // Build provenance depends on the checkout used to build the module.
+    manifest.provenance = None;
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "528d36c5abd58b7faef00381ee702c1b8f512f58ce3c26f97eb538535865b040",
+    );
+}
+
+#[test]
 fn consumer_slot_passes_a_declaring_routers_validation() {
-    let slot = super::manifest::consumer_declarations();
+    let slot = super::manifest::consumer_declarations(false);
     slot.validate_serving(&["consumer_declarations"]).unwrap();
     let decoded = cortexkit_role_routing::parse_consumer_declarations_serving(
         &expected_consumer_slot(),
@@ -573,6 +591,26 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         .consumers
         .iter()
         .all(|consumer| consumer.name.starts_with("colliculus.")));
+}
+
+#[test]
+fn image_tools_enable_only_colliculus_image_as_a_selector() {
+    let mut expected = expected_consumer_slot();
+    let image = expected["consumers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|consumer| consumer["name"] == "colliculus.image")
+        .unwrap();
+    image["selectors"] = json!(["callosum", "colliculus"]);
+    let slot = super::manifest::consumer_declarations(true);
+    slot.validate_serving(&["consumer_declarations"]).unwrap();
+    let handler = Handler::with_image_tools_for_test(recording_services(
+        &Arc::new(Recording::default()),
+        Arc::new(SystemClock),
+    ));
+    let manifest = serde_json::to_value(handler.manifest().unwrap()).unwrap();
+    assert_eq!(manifest["role_declarations"]["routing/v1"], expected);
 }
 
 /// Recovery's owner hooks in call order, without the background describe.

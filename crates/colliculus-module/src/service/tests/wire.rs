@@ -1509,6 +1509,10 @@ async fn bind(stream: &mut TcpStream) {
 }
 
 async fn bind_reply(stream: &mut TcpStream) -> Frame {
+    bind_reserved_management(stream, "callosum").await
+}
+
+async fn bind_reserved_management(stream: &mut TcpStream, module_id: &str) -> Frame {
     write_frame(
         stream,
         FrameType::Request,
@@ -1518,11 +1522,87 @@ async fn bind_reply(stream: &mut TcpStream) -> Frame {
         "op":"route.bind", "route_channel":7, "epoch":1,
             "target":{"kind":"management_surface","module_id":"colliculus-fixture"},
             "identity":{"harness":"invented-harness", "session":"invented-session"},
-            "principal":{"kind":"reserved", "module_id":"callosum"},
+            "principal":{"kind":"reserved", "module_id":module_id},
         }),
     )
     .await;
     read_frame(stream).await
+}
+
+#[tokio::test]
+async fn image_tools_reserve_the_colliculus_principal_on_all_management_request_forms() {
+    for enabled in [false, true] {
+        let recording = Arc::new(Recording::default());
+        let handler = if enabled {
+            Handler::with_image_tools_for_test(recording_services(
+                &recording,
+                Arc::new(SystemClock),
+            ))
+        } else {
+            assembly(&recording)
+        };
+        handler.recover().await.unwrap();
+        let (_handle, mut stream, serving) = serve_handler(handler, &[]).await;
+        let bound = bind_reserved_management(&mut stream, "colliculus").await;
+        assert_eq!(bound.header.ty, FrameType::Response);
+
+        let code = if enabled {
+            "not_admitted"
+        } else {
+            "media.status"
+        };
+        let mut requests = vec![(
+            json!({"method":"media.status", "params":{"job_id":"invented-job"}}),
+            code,
+        )];
+        if enabled {
+            for method in [
+                "media.submit",
+                "media.read",
+                "media.stream_transcribe",
+                "realtime.watch",
+            ] {
+                requests.push((json!({"method":method, "params":{}}), "not_admitted"));
+            }
+        }
+        requests.push((json!({"params":{}}), "invalid_params"));
+        for (index, (request, code)) in requests.into_iter().enumerate() {
+            write_frame(
+                &mut stream,
+                FrameType::Request,
+                7,
+                100 + index as u64,
+                request,
+            )
+            .await;
+            let response = read_frame(&mut stream).await;
+            assert_eq!(response.header.ty, FrameType::Error);
+            let error: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(error["code"], code);
+        }
+
+        let framed = subc_protocol::framed_body::encode(
+            &json!({"method":"media.upload_append", "params":{"upload_id":"invented-upload", "offset":0}}),
+            b"some audio",
+        ).unwrap();
+        write_bytes(&mut stream, FrameType::Request, 7, 200, true, framed).await;
+        let response = read_frame(&mut stream).await;
+        assert_eq!(response.header.ty, FrameType::Error);
+        let error: Value = serde_json::from_slice(&response.body).unwrap();
+        if enabled {
+            assert_eq!(error["code"], "not_admitted");
+            assert!(recording.requests.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(error["code"], "upload_append_framed");
+            let requests = recording.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests
+                .iter()
+                .all(|(principal, _)| principal == "reserved:colliculus"));
+        }
+        drop(stream);
+        serving.await.unwrap().unwrap();
+    }
 }
 
 async fn health<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> Value {

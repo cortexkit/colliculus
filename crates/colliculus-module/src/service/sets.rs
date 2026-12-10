@@ -49,9 +49,10 @@ impl EngineSetPublisher for LivePublisher {
         let Some(handle) = self.0.get() else {
             return PublishResult::Retry;
         };
-        let Ok(declarations) =
-            super::manifest::role_declarations(&EngineCatalog::from_engines(engines))
-        else {
+        let Ok(declarations) = super::manifest::role_declarations(
+            &EngineCatalog::from_engines(engines),
+            super::IMAGE_TOOLS_ENABLED,
+        ) else {
             return PublishResult::Retry;
         };
         match handle.update_role_declarations(declarations).await {
