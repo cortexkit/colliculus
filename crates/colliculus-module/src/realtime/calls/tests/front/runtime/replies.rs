@@ -10,6 +10,10 @@ const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/test-vectors/prefrontal-voice-handoff-v1"
 );
+const VECTORS_KEYED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/prefrontal-voice-handoff-v1.1"
+);
 const HEADER: &str = "[your full self answered the request you passed on]";
 const PROGRESS: &str = "[your full self sent progress on the request you passed on]";
 const CHAT: &str = "The rest of the answer is in the chat; say so briefly.";
@@ -133,6 +137,64 @@ async fn prefrontal_samples_replay_exact_handler_replies() {
     );
     f.end_runtime().await;
     assert_sample(reply_bytes(&f, &no_call["request"]).await, &no_call);
+    f.f.calls.shutdown().await;
+}
+
+/// Prefrontal's recorded `voice_front.reply` bodies for a keyed `say`: a
+/// progress note (`key`, no `done`) is spoken as progress and leaves the
+/// request open, and the keyed final (`done: true`) is spoken as the answer.
+#[tokio::test(start_paused = true)]
+async fn prefrontal_keyed_samples_speak_progress_then_answer() {
+    use sha2::{Digest, Sha256};
+
+    let path = std::path::Path::new(VECTORS_KEYED);
+    for pin in std::fs::read_to_string(path.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+    {
+        let (checksum, file) = pin.split_once("  ").unwrap();
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(path.join(file)).unwrap())
+            ),
+            checksum
+        );
+    }
+    let sample = |name| -> Value {
+        serde_json::from_slice(
+            &std::fs::read(path.join(format!("voice-reply-{name}.json"))).unwrap(),
+        )
+        .unwrap()
+    };
+    let f = fixture().await;
+    let updates = f.attach_runtime().await;
+    let live = live(&f);
+    let mut target = live.target.lock().unwrap().clone().unwrap();
+    // The recorded handler samples use invented send, agent and session ids.
+    target.agent = "agent-sample".into();
+    target.target.session = "ses_caller".into();
+    live.replies
+        .lock()
+        .unwrap()
+        .sent("voice-send-1", "voice-send-1", &target);
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    for name in ["keyed-progress", "keyed-done"] {
+        let body = sample(name);
+        assert_eq!(
+            reply_bytes(&f, &body["request"]).await,
+            serde_json::to_vec(&body["reply"]).unwrap()
+        );
+    }
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    until(|| f.creates().len() == 1).await;
+    assert_eq!(f.appends()[0].1, format!("{PROGRESS}\nI’ll check."));
+    updates.send(created("progress")).unwrap();
+    updates.send(finished("progress")).unwrap();
+    until(|| f.creates().len() == 2).await;
+    assert_eq!(f.appends()[1].1, format!("{HEADER}\nI’ll check."));
+    f.end_runtime().await;
     f.f.calls.shutdown().await;
 }
 

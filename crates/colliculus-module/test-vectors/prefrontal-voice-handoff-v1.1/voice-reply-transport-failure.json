@@ -1,0 +1,26 @@
+{
+  "attempts": 3,
+  "request": {
+    "method": "voice_front.reply",
+    "params": {
+      "agent_id": "agent-sample",
+      "call_key": "voice-reply-transport-failure",
+      "has_media": false,
+      "level": "chat",
+      "mid": "runner-voice-message",
+      "send_id": "voice-send-1",
+      "session": "ses_caller",
+      "text": "I’ll check."
+    }
+  },
+  "say_reply": {
+    "content": [
+      {
+        "text": "sent\nQueued for the voice call this replies to; that doesn't confirm the call spoke it.",
+        "type": "text"
+      }
+    ],
+    "isError": false
+  },
+  "transport": "disconnect_before_reply"
+}

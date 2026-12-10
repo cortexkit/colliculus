@@ -1,0 +1,40 @@
+{
+  "display_write": {
+    "arguments": {
+      "body": {
+        "level": "chat",
+        "media": [],
+        "v": 1
+      },
+      "call_key": "say-voice-unlinked",
+      "kind": "message",
+      "runner": {
+        "kind": "reserved",
+        "module_id": "broca"
+      },
+      "schema_pin": "pin:say"
+    },
+    "name": "display.write"
+  },
+  "reply": {
+    "content": [
+      {
+        "text": "sent\nSent, but not linked: tag 10658 isn't a message the user typed, so no quote is shown.",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "tag": 10658,
+      "warning": "reply_not_person"
+    }
+  },
+  "request": {
+    "arguments": {
+      "quote": "check the build",
+      "reply_to": 10658,
+      "text": "I’ll check."
+    },
+    "name": "say"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "reply": {
+    "result": {
+      "outcome": "accepted"
+    }
+  },
+  "request": {
+    "method": "voice_front.reply",
+    "params": {
+      "agent_id": "agent-sample",
+      "call_key": "voice-reply-keyed-done",
+      "done": true,
+      "has_media": false,
+      "key": "build-check",
+      "level": "chat",
+      "mid": "runner-voice-message",
+      "send_id": "voice-send-1",
+      "session": "ses_caller",
+      "text": "I’ll check."
+    }
+  }
+}

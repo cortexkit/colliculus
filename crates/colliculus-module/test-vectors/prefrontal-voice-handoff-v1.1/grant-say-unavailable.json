@@ -1,0 +1,19 @@
+{
+  "operator_route": "phone",
+  "reply": {
+    "error": {
+      "code": "voice_front_unavailable",
+      "detail": {
+        "reason": "say_unavailable"
+      },
+      "message": "This agent doesn't use the say tool, so it can't answer a live call. Calls work only with agents whose active persona uses say."
+    }
+  },
+  "request": {
+    "method": "head_reader.grant",
+    "params": {
+      "agent_id": "head-reader-test",
+      "purpose": "voice_front"
+    }
+  }
+}
