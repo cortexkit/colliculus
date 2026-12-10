@@ -11,6 +11,7 @@ const VECTORS: &str = concat!(
     "/test-vectors/prefrontal-voice-handoff-v1"
 );
 const HEADER: &str = "[your full self answered the request you passed on]";
+const PROGRESS: &str = "[your full self sent progress on the request you passed on]";
 const CHAT: &str = "The rest of the answer is in the chat; say so briefly.";
 
 struct Catalog;
@@ -52,8 +53,8 @@ async fn reply_bytes(f: &FrontFixture, request_body: &Value) -> Vec<u8> {
 
 async fn assert_outcome(f: &FrontFixture, request: &Value, outcome: &str) {
     assert_eq!(
-        reply_bytes(f, request).await,
-        serde_json::to_vec(&json!({"result":{"outcome":outcome}})).unwrap()
+        String::from_utf8(reply_bytes(f, request).await).unwrap(),
+        json!({"result":{"outcome":outcome}}).to_string()
     );
 }
 
@@ -142,6 +143,22 @@ fn say(f: &FrontFixture, id: &Value, key: &str, text: &str) -> Value {
     }})
 }
 
+fn keyed_say(
+    f: &FrontFixture,
+    id: &Value,
+    call_key: &str,
+    text: &str,
+    done: Option<bool>,
+) -> Value {
+    // Build the keyed request for the test; the recorded replies above are unkeyed.
+    let mut body = say(f, id, call_key, text);
+    body["params"]["key"] = json!("build-check");
+    if let Some(done) = done {
+        body["params"]["done"] = json!(done);
+    }
+    body
+}
+
 fn created(id: &str) -> CallUpdate {
     CallUpdate::ResponseCreated {
         response_id: id.into(),
@@ -165,6 +182,208 @@ pub(super) async fn hand_off(
     until(|| f.creates().len() == 1).await;
     assert_eq!(f.outputs()[0].1, "passed on");
     sends(f)[0]["send_id"].clone()
+}
+
+async fn reply_fixture() -> (FrontFixture, mpsc::UnboundedSender<CallUpdate>, Value) {
+    let f = fixture().await;
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let updates = f.attach_runtime().await;
+    let id = hand_off(&f, &updates).await;
+    (f, updates, id)
+}
+
+fn append_texts(f: &FrontFixture) -> Vec<String> {
+    f.appends().into_iter().map(|(_, text)| text).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_and_final_are_both_spoken_in_order() {
+    let (f, updates, id) = reply_fixture().await;
+    let progress = keyed_say(&f, &id, "one", "Checking the build.", None);
+    let answer = keyed_say(&f, &id, "two", "The build passed.", Some(true));
+
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    assert_outcome(&f, &progress, "accepted").await;
+    assert_outcome(&f, &answer, "accepted").await;
+    assert!(f.appends().is_empty());
+
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    until(|| f.creates().len() == 2).await;
+    assert_eq!(
+        append_texts(&f),
+        [format!("{PROGRESS}\nChecking the build.")]
+    );
+    updates.send(created("progress")).unwrap();
+    updates.send(finished("progress")).unwrap();
+    until(|| f.creates().len() == 3).await;
+    assert_eq!(
+        append_texts(&f),
+        [
+            format!("{PROGRESS}\nChecking the build."),
+            format!("{HEADER}\nThe build passed.")
+        ]
+    );
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_resend_with_the_same_call_key_is_duplicate() {
+    let (f, updates, id) = reply_fixture().await;
+    let progress = keyed_say(&f, &id, "one", "Checking the build.", None);
+    assert_outcome(&f, &progress, "accepted").await;
+    until(|| f.creates().len() == 2).await;
+    assert_outcome(&f, &progress, "duplicate").await;
+
+    updates.send(created("progress")).unwrap();
+    updates.send(finished("progress")).unwrap();
+    turns().await;
+    assert_eq!(
+        append_texts(&f),
+        [format!("{PROGRESS}\nChecking the build.")]
+    );
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_progress_replaces_an_unspoken_note() {
+    let (f, updates, id) = reply_fixture().await;
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    let older = keyed_say(&f, &id, "one", "Checking the build.", None);
+    let newer = keyed_say(&f, &id, "two", "Checking the tests.", Some(false));
+    assert_outcome(&f, &older, "accepted").await;
+    assert_outcome(&f, &newer, "accepted").await;
+    assert_outcome(&f, &older, "duplicate").await;
+    assert!(f.appends().is_empty());
+
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    until(|| f.creates().len() == 2).await;
+    updates.send(created("progress")).unwrap();
+    updates.send(finished("progress")).unwrap();
+    turns().await;
+    assert_eq!(
+        append_texts(&f),
+        [format!("{PROGRESS}\nChecking the tests.")]
+    );
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_after_final_is_duplicate_even_while_the_final_is_pending() {
+    let (f, updates, id) = reply_fixture().await;
+    updates.send(CallUpdate::SpeechStarted).unwrap();
+    turns().await;
+    let progress = keyed_say(&f, &id, "one", "Checking the build.", None);
+    let answer = keyed_say(&f, &id, "two", "The build passed.", Some(true));
+    let late = keyed_say(&f, &id, "three", "Do not speak this.", None);
+    assert_outcome(&f, &progress, "accepted").await;
+    assert_outcome(&f, &answer, "accepted").await;
+    assert_outcome(&f, &late, "duplicate").await;
+    assert!(f.appends().is_empty());
+
+    updates.send(CallUpdate::SpeechStopped).unwrap();
+    until(|| f.creates().len() == 2).await;
+    updates.send(created("progress")).unwrap();
+    updates.send(finished("progress")).unwrap();
+    until(|| f.creates().len() == 3).await;
+    updates.send(created("final")).unwrap();
+    updates.send(finished("final")).unwrap();
+    turns().await;
+    assert_eq!(f.appends().len(), 2);
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unkeyed_reply_still_closes_the_request_after_progress() {
+    let (f, updates, id) = reply_fixture().await;
+    let progress = keyed_say(&f, &id, "one", "Checking the build.", None);
+    let answer = say(&f, &id, "two", "The build passed.");
+    let duplicate = say(&f, &id, "three", "Do not speak this.");
+    assert_outcome(&f, &progress, "accepted").await;
+    until(|| f.creates().len() == 2).await;
+    updates.send(created("progress")).unwrap();
+    turns().await;
+    assert_outcome(&f, &answer, "accepted").await;
+    assert_outcome(&f, &duplicate, "duplicate").await;
+
+    updates.send(finished("progress")).unwrap();
+    until(|| f.creates().len() == 3).await;
+    assert_eq!(f.appends()[1].1, format!("{HEADER}\nThe build passed."));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_true_is_final_without_earlier_progress() {
+    let (f, updates, id) = reply_fixture().await;
+    let answer = keyed_say(&f, &id, "one", "The build passed.", Some(true));
+    let late = keyed_say(&f, &id, "two", "Do not speak this.", Some(false));
+    assert_outcome(&f, &answer, "accepted").await;
+    assert_outcome(&f, &late, "duplicate").await;
+    until(|| f.creates().len() == 2).await;
+    assert_eq!(append_texts(&f), [format!("{HEADER}\nThe build passed.")]);
+
+    // The same done: false reply is progress when its own request has no final.
+    let live = live(&f);
+    let target = live.target.lock().unwrap().clone().unwrap();
+    live.replies.lock().unwrap().sent("other", "other", &target);
+    updates.send(created("final")).unwrap();
+    turns().await;
+    let other_progress = keyed_say(
+        &f,
+        &json!("other"),
+        "two",
+        "Checking the tests.",
+        Some(false),
+    );
+    assert_outcome(&f, &other_progress, "accepted").await;
+    updates.send(finished("final")).unwrap();
+    until(|| f.creates().len() == 3).await;
+    assert_eq!(f.appends()[1].1, format!("{PROGRESS}\nChecking the tests."));
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+async fn rejected_progress_is_not_retried_after(next_done: Option<bool>, next_header: &str) {
+    let (f, updates, id) = reply_fixture().await;
+    let progress = keyed_say(&f, &id, "one", "Checking the build.", None);
+    let next = keyed_say(&f, &id, "two", "The tests passed.", next_done);
+    assert_outcome(&f, &progress, "accepted").await;
+    until(|| f.creates().len() == 2).await;
+    updates.send(created("first-attempt")).unwrap();
+    turns().await;
+    assert_outcome(&f, &next, "accepted").await;
+    updates.send(error(Some(&f.appends()[0].0))).unwrap();
+    updates.send(finished("first-attempt")).unwrap();
+
+    until(|| f.creates().len() == 3).await;
+    updates.send(created("next")).unwrap();
+    updates.send(finished("next")).unwrap();
+    turns().await;
+    assert_eq!(
+        append_texts(&f),
+        [
+            format!("{PROGRESS}\nChecking the build."),
+            format!("{next_header}\nThe tests passed.")
+        ]
+    );
+    f.end_runtime().await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_progress_is_not_retried_after_newer_progress() {
+    rejected_progress_is_not_retried_after(None, PROGRESS).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_progress_is_not_retried_after_final() {
+    rejected_progress_is_not_retried_after(Some(true), HEADER).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -315,7 +534,12 @@ async fn reply_logs_capture_outcomes_and_retries_without_reply_text() {
     let body = say(&f, &id, "reply", TEXT);
 
     let missing = json!("invented-missing-send");
-    assert_outcome(&f, &say(&f, &missing, "missing", TEXT), "no_call").await;
+    assert_outcome(
+        &f,
+        &keyed_say(&f, &missing, "missing", TEXT, None),
+        "no_call",
+    )
+    .await;
     let mut mismatch = body.clone();
     mismatch["params"]["agent_id"] = json!("invented-other-agent");
     assert_outcome(&f, &mismatch, "no_call").await;
@@ -355,6 +579,7 @@ async fn reply_logs_capture_outcomes_and_retries_without_reply_text() {
         (
             missing.as_str().unwrap(),
             agent,
+            "progress",
             "no_call",
             None,
             Some("send_not_found"),
@@ -362,19 +587,30 @@ async fn reply_logs_capture_outcomes_and_retries_without_reply_text() {
         (
             send_id,
             "invented-other-agent",
+            "final",
             "no_call",
             None,
             Some("agent_or_session_mismatch"),
         ),
-        (send_id, agent, "accepted", call, None),
-        (send_id, agent, "duplicate", call, None),
-        (send_id, agent, "no_call", None, Some("call_closing")),
+        (send_id, agent, "final", "accepted", call, None),
+        (send_id, agent, "final", "duplicate", call, None),
+        (
+            send_id,
+            agent,
+            "final",
+            "no_call",
+            None,
+            Some("call_closing"),
+        ),
     ];
     assert_eq!(received.len(), expected.len(), "voice reply received");
-    for (fields, (send_id, agent, outcome, call_id, reason)) in received.into_iter().zip(expected) {
+    for (fields, (send_id, agent, kind, outcome, call_id, reason)) in
+        received.into_iter().zip(expected)
+    {
         assert_eq!(fields["level"], "INFO");
         assert_eq!(fields["send_id"], send_id);
         assert_eq!(fields["agent_id"], agent);
+        assert_eq!(fields["kind"], kind);
         assert_eq!(fields["outcome"], outcome);
         assert_eq!(fields.get("call_id").map(String::as_str), call_id);
         assert_eq!(fields.get("reason").map(String::as_str), reason);

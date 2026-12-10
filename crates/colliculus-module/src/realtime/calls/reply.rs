@@ -11,8 +11,11 @@ pub(crate) struct VoiceReply {
     send_id: String,
     #[serde(rename = "mid")]
     _mid: String,
-    #[serde(rename = "call_key")]
-    _call_key: String,
+    call_key: String,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    done: Option<bool>,
     text: String,
     has_media: bool,
     #[serde(rename = "level")]
@@ -23,12 +26,26 @@ pub(crate) struct VoiceReply {
 pub(super) struct Speech {
     pub text: String,
     pub retried: bool,
+    progress: Option<ProgressId>,
+}
+
+#[derive(Clone)]
+struct ProgressId {
+    original: String,
+    call_key: String,
+}
+
+#[derive(Default)]
+struct ProgressReplies {
+    seen: HashSet<String>,
+    latest: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct Replies {
     sends: HashMap<String, SentHandOff>,
     answered: HashSet<String>,
+    progress: HashMap<String, ProgressReplies>,
     pub pending: VecDeque<Speech>,
 }
 
@@ -49,14 +66,69 @@ impl Replies {
             },
         );
     }
+
+    fn enqueue(&mut self, original: String, reply: &VoiceReply, is_progress: bool) -> bool {
+        // The original send and its resend share one final answer.
+        if self.answered.contains(&original) {
+            return false;
+        }
+        if is_progress {
+            let progress = self.progress.entry(original.clone()).or_default();
+            if !progress.seen.insert(reply.call_key.clone()) {
+                return false;
+            }
+            progress.latest = Some(reply.call_key.clone());
+
+            let pending = self.pending.iter_mut().find(|speech| {
+                speech
+                    .progress
+                    .as_ref()
+                    .is_some_and(|id| id.original == original)
+            });
+            let speech = Speech {
+                text: reply.item_text(is_progress),
+                retried: false,
+                progress: Some(ProgressId {
+                    original,
+                    call_key: reply.call_key.clone(),
+                }),
+            };
+            if let Some(pending) = pending {
+                *pending = speech;
+            } else {
+                self.pending.push_back(speech);
+            }
+        } else {
+            self.progress.remove(&original);
+            self.answered.insert(original);
+            self.pending.push_back(Speech {
+                text: reply.item_text(is_progress),
+                retried: false,
+                progress: None,
+            });
+        }
+        true
+    }
+
+    pub fn superseded(&self, speech: &Speech) -> bool {
+        speech.progress.as_ref().is_some_and(|id| {
+            self.progress
+                .get(&id.original)
+                .and_then(|progress| progress.latest.as_deref())
+                != Some(id.call_key.as_str())
+        })
+    }
 }
 
 impl Calls {
     pub(crate) fn voice_reply(&self, reply: VoiceReply) -> &'static str {
+        let is_progress = reply.key.is_some() && reply.done != Some(true);
+        let kind = if is_progress { "progress" } else { "final" };
         let received = |outcome, call_id: Option<&str>, reason: Option<&str>| {
             tracing::info!(
                 send_id = %reply.send_id,
                 agent_id = %reply.agent_id,
+                kind,
                 outcome,
                 call_id,
                 reason,
@@ -80,15 +152,9 @@ impl Calls {
                 continue;
             }
             let original = send.original.clone();
-            // The original send and its resend share one spoken answer, even
-            // when a second say has a different call key.
-            if !replies.answered.insert(original) {
+            if !replies.enqueue(original, &reply, is_progress) {
                 return received("duplicate", Some(&live.log.call_id), None);
             }
-            replies.pending.push_back(Speech {
-                text: reply.item_text(),
-                retried: false,
-            });
             let outcome = received("accepted", Some(&live.log.call_id), None);
             live.context_wake.notify_one();
             return outcome;
@@ -105,12 +171,14 @@ impl Calls {
 }
 
 impl VoiceReply {
-    fn item_text(&self) -> String {
-        let mut item = format!(
-            "[your full self answered the request you passed on]\n{}",
-            self.text
-        );
-        if self.has_media || markdown_table(&self.text) {
+    fn item_text(&self, is_progress: bool) -> String {
+        let header = if is_progress {
+            "[your full self sent progress on the request you passed on]"
+        } else {
+            "[your full self answered the request you passed on]"
+        };
+        let mut item = format!("{header}\n{}", self.text);
+        if !is_progress && (self.has_media || markdown_table(&self.text)) {
             item.push_str("\nThe rest of the answer is in the chat; say so briefly.");
         }
         item

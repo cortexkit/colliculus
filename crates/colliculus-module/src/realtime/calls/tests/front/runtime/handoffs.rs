@@ -403,7 +403,7 @@ async fn windows_wait_claim_pending_turns_and_carry_late_turns_in_item_order() {
     );
     assert_eq!(first["delivery"], json!(["steer", "idle_start"]));
     assert!(first.get("yield").is_none());
-    assert_eq!(first["prompt"], hand_off_message("The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on. These are their spoken words, transcribed. Talking something over is not approval for something hard to undo: ask first. If these words correct or cancel something they asked earlier on this call, follow the latest. Put links, commands and anything long in the chat, and keep the spoken answer short.", &["Please build it\nnot model words".into()]));
+    assert_eq!(first["prompt"], hand_off_message("The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on. These are their spoken words, transcribed. Talking something over is not approval for something hard to undo: ask first. If these words correct or cancel something they asked earlier on this call, follow the latest. Put links, commands and anything long in the chat, and keep the spoken answer short. If it will take more than a minute, first send a short say with a key saying what you're doing, then answer with the same key and done: true.", &["Please build it\nnot model words".into()]));
     updates.send(CallUpdate::ItemOpened("late".into())).unwrap();
     spoken(&updates, "next", "second request");
     handoff(&updates, "second");

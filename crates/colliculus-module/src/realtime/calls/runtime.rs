@@ -636,16 +636,20 @@ impl Runtime {
                     // The vendor does not confirm the reply was appended, so a
                     // response may start before a late rejection arrives.
                     self.reply_append.take_if(|waiting| waiting == id);
-                    let will_retry = !speech.retried;
+                    let mut replies = live.replies.lock().unwrap();
+                    let superseded = replies.superseded(&speech);
+                    let will_retry = !speech.retried && !superseded;
+                    if will_retry {
+                        speech.retried = true;
+                        replies.pending.push_front(speech);
+                    }
+                    drop(replies);
                     tracing::warn!(
                         call_id = %live.log.call_id,
                         will_retry,
+                        superseded,
                         "voice reply write rejected"
                     );
-                    if will_retry {
-                        speech.retried = true;
-                        live.replies.lock().unwrap().pending.push_front(speech);
-                    }
                 }
                 // Another response can already see the appended reply.
                 Write::ReplyResponse => {
