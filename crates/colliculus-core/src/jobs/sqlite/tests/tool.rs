@@ -148,10 +148,12 @@ fn lane(f: &Fixture, router: Arc<dyn RoutingService>, runner: Option<Arc<dyn Job
 }
 
 fn snapshot(jobs: &Jobs, call: &ToolCall) -> Vec<(String, StatusAnswer)> {
-    call.close_with(|| jobs.tool_job_statuses(call.id()))
+    jobs.close_tool_call(call)
         .unwrap()
         .unwrap()
-        .unwrap()
+        .into_iter()
+        .map(|job| (job.job_id, job.status))
+        .collect()
 }
 
 #[tokio::test]

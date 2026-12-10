@@ -1,8 +1,8 @@
 use super::{
     audio,
     tool::{release_request, ToolJobs},
-    validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall, ToolJobTask,
-    ToolSubmission, TOOL_PRINCIPAL,
+    validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall,
+    ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };
 use crate::{
     clock::Clock,
@@ -735,8 +735,15 @@ impl Jobs {
         self.0.tool_jobs.call(job_id)
     }
 
-    /// Read all accepted jobs in submit order as part of the call-end snapshot.
-    pub fn tool_job_statuses(&self, call_id: &str) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
+    /// Close the call and snapshot all accepted jobs and their replies in submit order.
+    pub fn close_tool_call(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<Vec<ToolJobSnapshot>>, Refusal> {
+        call.close_with(|| self.tool_job_statuses(call.id()))
+    }
+
+    fn tool_job_statuses(&self, call_id: &str) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
         Ok(self
             .select_rows(
                 "WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1)",
@@ -755,8 +762,8 @@ impl Jobs {
         let gate = self.0.gate.lock().await;
         let now = self.0.clock.now_ms();
         let cancelled = {
-            let closed = call.lock()?;
-            if !*closed {
+            let state = call.lock()?;
+            if !state.closed {
                 return Err(refusal("internal_error", false));
             }
             let mut store = self.0.store.lock().map_err(|_| storage())?;
