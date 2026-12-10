@@ -1,4 +1,9 @@
-use super::{audio, validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService};
+use super::{
+    audio,
+    tool::{release_request, ToolJobs},
+    validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall, ToolJobTask,
+    ToolSubmission, TOOL_PRINCIPAL,
+};
 use crate::{
     clock::Clock,
     objects::ObjectService,
@@ -13,7 +18,6 @@ use cortexkit_role_media::{
     usage::UsageDevice,
 };
 use cortexkit_role_routing::account::AccountForRequest;
-use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use rusqlite::{params, OptionalExtension, Params};
 use serde_json::{json, Value};
 use std::{
@@ -45,9 +49,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 4,
     sql: "ALTER TABLE jobs ADD COLUMN caller_device TEXT;",
+}, Migration {
+    module: "jobs",
+    version: 5,
+    sql: "CREATE TABLE tool_jobs (
+              job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+              call_id TEXT NOT NULL
+          );
+          CREATE INDEX tool_jobs_by_call ON tool_jobs(call_id);",
 }];
 
-const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider')";
+const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider'),EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)";
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
@@ -91,6 +103,10 @@ pub struct RunJob {
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure>;
+    /// Tool jobs cannot use the ordinary runner path, which uses module routing.
+    async fn run_tool(&self, _job: RunJob, _task: &ToolJobTask) -> Result<JobOutput, Failure> {
+        Err(failure("call_closed"))
+    }
     async fn settle(&self, dispatched: &[String]) -> Vec<String>;
     /// Jobs has removed this job's task from its task set and awaited it, so
     /// no later barrier call can name the job again.
@@ -125,6 +141,7 @@ struct Inner {
     lanes: [AsyncMutex<()>; 4],
     health: [Health; 4],
     tasks: Mutex<HashMap<String, Task>>,
+    tool_jobs: Arc<ToolJobs>,
     unavailable: Mutex<BTreeSet<String>>,
     stopping: AtomicBool,
 }
@@ -145,6 +162,7 @@ struct Row {
     ended_at: Option<u64>,
     objects_linked: bool,
     objects_ended: bool,
+    tool_job: bool,
 }
 
 impl Row {
@@ -191,6 +209,7 @@ impl Row {
             ended_at: read_optional_u64(row, 11)?,
             objects_linked: row.get(12)?,
             objects_ended: row.get(13)?,
+            tool_job: row.get(16)?,
         })
     }
 }
@@ -241,6 +260,7 @@ impl Jobs {
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
             health: std::array::from_fn(|_| Health::default()),
             tasks: Mutex::default(),
+            tool_jobs: Arc::default(),
             unavailable: Mutex::default(),
             stopping: AtomicBool::new(false),
         }))
@@ -459,10 +479,13 @@ impl Jobs {
     ) -> Result<bool, Refusal> {
         let now = self.0.clock.now_ms();
         let changed = {
+            let call = self.0.tool_jobs.call(id);
+            let _close = call.as_deref().map(ToolCall::lock).transpose()?;
             let store = self.0.store.lock().map_err(|_| storage())?;
             store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.map(|failure| serde_json::to_string(&failure)).transpose().map_err(|_| storage())?, output.map(|output| serde_json::to_string(&output)).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?]).map_err(db)? != 0
         };
         if changed {
+            self.0.tool_jobs.finish(id, now);
             self.refresh()?;
             if let Some(row) = self.select_one("id=?1", [id])? {
                 if let Some(failure) = &row.failure {
@@ -493,6 +516,7 @@ impl Jobs {
         if !matches!(row.status.as_str(), "queued" | "running") {
             // Atomic accounting may already have fixed the outcome. Complete
             // object retention and schedule the next job without repeating that write.
+            self.0.tool_jobs.finish(id, self.0.clock.now_ms());
             self.sync_objects(&row).await?;
             self.refresh()?;
             drop(_gate);
@@ -502,6 +526,9 @@ impl Jobs {
         match outcome {
             Ok(output) => {
                 self.terminal(id, "done", None, Some(output)).await?;
+            }
+            Err(error) if row.tool_job && row.status == "queued" && error.code == "call_closed" => {
+                self.terminal(id, "cancelled", None, None).await?;
             }
             Err(mut failure) => {
                 failure.message = truncate_failure_message(&failure.message);
@@ -550,7 +577,7 @@ impl Jobs {
             let mut queued = self.select_rows("WHERE status='queued' AND lane_slot IS NULL", [])?;
             queued.sort_by_key(|row| (!self.interactive(row), row.seq));
             let mut started = 0;
-            for row in queued {
+            for mut row in queued {
                 if self
                     .0
                     .unavailable
@@ -575,7 +602,18 @@ impl Jobs {
                 if self.rate_due(&row, now)?.is_some() {
                     continue;
                 }
-                {
+                let tool_task = if row.tool_job {
+                    let Some((task, provider)) = self.0.tool_jobs.attempt(&row.run.job_id) else {
+                        self.terminal(&row.run.job_id, "cancelled", None, None)
+                            .await?;
+                        continue;
+                    };
+                    row.run.account_provider = provider;
+                    Some(task)
+                } else {
+                    None
+                };
+                let reserve = || {
                     let mut store = self.0.store.lock().map_err(|_| storage())?;
                     let tx = store.transaction().map_err(db)?;
                     tx.execute(
@@ -593,7 +631,15 @@ impl Jobs {
                         )
                         .map_err(db)?;
                     }
-                    tx.commit().map_err(db)?;
+                    tx.commit().map_err(db)
+                };
+                if let Some(task) = &tool_task {
+                    match task.call().while_open(reserve) {
+                        Err(error) if error.code == "call_closed" => continue,
+                        result => result?,
+                    }
+                } else {
+                    reserve()?;
                 }
                 self.refresh()?;
                 let service = self.clone();
@@ -601,8 +647,13 @@ impl Jobs {
                 let id = row.run.job_id.clone();
                 let task_id = id.clone();
                 let handle = tokio::spawn(async move {
-                    let outcome = runner.run(row.run).await;
-                    service.finish(&id, outcome).await
+                    let outcome = match &tool_task {
+                        Some(task) => runner.run_tool(row.run, task).await,
+                        None => runner.run(row.run).await,
+                    };
+                    let finished = service.finish(&id, outcome).await;
+                    drop(tool_task);
+                    finished
                 });
                 self.0
                     .tasks
@@ -647,12 +698,107 @@ impl AdmissionWork for Jobs {
 }
 
 impl Jobs {
+    /// Internal image submission. Attribution and the deadline are not taken
+    /// from a wire media request.
+    pub async fn submit_tool(
+        &self,
+        call: &Arc<ToolCall>,
+        mut submission: ToolSubmission,
+    ) -> Result<SubmitAnswer, Refusal> {
+        if submission.client_job_id.get_version_num() != 4
+            || submission.client_job_id.get_variant() != uuid::Variant::RFC4122
+        {
+            return Err(field_error("invalid_params", "client_job_id"));
+        }
+        submission.input.quality = None;
+        submission.input.references = None;
+        let mut request = SubmitRequest::new(
+            submission.client_job_id.to_string(),
+            Kind::Image,
+            JobInput::Image(submission.input),
+            submission.binding.engine.model.clone(),
+        )
+        .with_agent_id(submission.agent_id);
+        request.decision_id = submission.decision_id;
+        self.submit_request(
+            TOOL_PRINCIPAL,
+            request,
+            None,
+            None,
+            Some((call, &submission.binding)),
+        )
+        .await
+    }
+
+    /// Includes terminal jobs whose attempt or routing reports have not ended.
+    pub fn tool_call(&self, job_id: &str) -> Option<Arc<ToolCall>> {
+        self.0.tool_jobs.call(job_id)
+    }
+
+    /// Read all accepted jobs in submit order as part of the call-end snapshot.
+    pub fn tool_job_statuses(&self, call_id: &str) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
+        Ok(self
+            .select_rows(
+                "WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1)",
+                [call_id],
+            )?
+            .into_iter()
+            .map(|row| {
+                let mut status = StatusAnswer::new(JobStatus::new(row.status));
+                status.failure = row.failure;
+                (row.run.job_id, status)
+            })
+            .collect())
+    }
+
+    pub async fn cancel_queued_tool_jobs(&self, call: &ToolCall) -> Result<(), Refusal> {
+        let gate = self.0.gate.lock().await;
+        let now = self.0.clock.now_ms();
+        let cancelled = {
+            let closed = call.lock()?;
+            if !*closed {
+                return Err(refusal("internal_error", false));
+            }
+            let mut store = self.0.store.lock().map_err(|_| storage())?;
+            let tx = store.transaction().map_err(db)?;
+            let ids = tx
+                .prepare(
+                    "UPDATE jobs SET status='cancelled', ended_at_ms=?2, lane_slot=NULL
+                          WHERE status='queued' AND id IN
+                              (SELECT job_id FROM tool_jobs WHERE call_id=?1) RETURNING id",
+                )
+                .map_err(db)?
+                .query_map(
+                    params![call.id(), i64::try_from(now).map_err(|_| storage())?],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(db)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db)?;
+            tx.commit().map_err(db)?;
+            ids
+        };
+        for id in &cancelled {
+            self.0.tool_jobs.finish(id, now);
+        }
+        let mut result = Ok(());
+        for id in &cancelled {
+            result = self.stop_task(id).await.and(result);
+        }
+        result?;
+        self.refresh()?;
+        drop(gate);
+        self.dispatch().await?;
+        Ok(())
+    }
+
     async fn submit_request(
         &self,
         principal: &str,
         request: SubmitRequest,
         pinned: Option<&EvaluationSubmission>,
         caller_device: Option<UsageDevice>,
+        tool: Option<(&Arc<ToolCall>, &EngineBinding)>,
     ) -> Result<SubmitAnswer, Refusal> {
         let gate = self.0.gate.lock().await;
         validate::shape(&request)?;
@@ -660,6 +806,9 @@ impl Jobs {
             "principal=?1 AND client_job_id=?2",
             [principal, request.client_job_id.as_str()],
         )? {
+            if tool.is_some() {
+                return Err(field_error("client_job_id_reuse", "client_job_id"));
+            }
             if pinned.is_none() && row.run.origin.is_some() {
                 return Err(field_error("invalid_params", "decision_id"));
             }
@@ -681,6 +830,18 @@ impl Jobs {
             return Ok(SubmitAnswer::new(row.run.job_id));
         }
         let engines = self.0.engines.read().map_err(|_| storage())?.clone();
+        if let Some((_, chosen)) = tool {
+            let mut matches = engines.iter().filter(|binding| {
+                binding.engine.kind == request.kind && binding.engine.model == request.model
+            });
+            if matches.next().is_none_or(|binding| {
+                chosen.account_provider != binding.account_provider
+                    || chosen.engine.local != binding.engine.local
+            }) || matches.next().is_some()
+            {
+                return Err(refusal("internal_error", false));
+            }
+        }
         let binding = validate::matching(&request, &engines)?;
         let engine = binding.engine;
         if pinned.is_some_and(|pin| {
@@ -744,13 +905,21 @@ impl Jobs {
             );
             admission.decision_id = request.decision_id.clone();
             admission.hold_wait_max_s = Some(0);
-            Some(self.0.routing.account_for(admission).await?)
+            let answer = if let Some((call, _)) = tool {
+                let reply = call.while_open(|| call.routing().enqueue_account_for(admission))?;
+                reply
+                    .await
+                    .map_err(|_| refusal("route_unavailable", true))??
+            } else {
+                self.0.routing.account_for(admission).await?
+            };
+            Some(answer)
         };
         let now = self.0.clock.now_ms();
         let deadline = request
             .deadline_ms
             .map(|duration| i64::try_from(now.saturating_add(duration)).unwrap_or(i64::MAX));
-        let persisted = (|| -> Result<(), Refusal> {
+        let persist = || -> Result<(), Refusal> {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             let tx = store.transaction().map_err(db)?;
             // Admission can wait across a retention deadline. Re-check facts and
@@ -767,21 +936,47 @@ impl Jobs {
                 .transpose()
                 .map_err(|_| storage())?;
             let accepted_at = i64::try_from(now).map_err(|_| storage())?;
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, admission.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
+            let durable_admission = if tool.is_none() {
+                admission.as_ref()
+            } else {
+                None
+            };
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?]).map_err(db)?;
+            if let Some((call, _)) = tool {
+                tx.execute(
+                    "INSERT INTO tool_jobs(job_id,call_id) VALUES (?1,?2)",
+                    params![id, call.id()],
+                )
+                .map_err(db)?;
+            }
             tx.commit().map_err(db)?;
+            if let Some((call, _)) = tool {
+                // The lane gate, close lock and store lock still cover this
+                // registration, so neither dispatch nor a snapshot can miss it.
+                self.0.tool_jobs.register(
+                    id.clone(),
+                    call.clone(),
+                    binding.account_provider.clone(),
+                    admission.as_ref().map(|grant| grant.admission.id.clone()),
+                );
+            }
             Ok(())
-        })();
+        };
+        let persisted = if let Some((call, _)) = tool {
+            call.while_open(persist)
+        } else {
+            persist()
+        };
         if let Err(error) = persisted {
             if let Some(admission) = admission {
                 // No job survived the refusal, but routing already allocated a
                 // pin. Routing owns delivery retries under this stable event id.
-                let release = AccountObserveRequest::new(
-                    format!("{}/finished", admission.admission.id),
-                    ObserveKind::RunFinished,
-                )
-                .with_admission_id(admission.admission.id)
-                .with_observed_at_ms(now);
-                let _ = self.0.routing.account_observe(release).await;
+                let release = release_request(&admission.admission.id, now);
+                if let Some((call, _)) = tool {
+                    let _ = call.routing().enqueue_release(release);
+                } else {
+                    let _ = self.0.routing.account_observe(release).await;
+                }
             }
             return Err(error);
         }
@@ -803,7 +998,8 @@ impl JobService for Jobs {
         principal: &str,
         request: SubmitRequest,
     ) -> Result<SubmitAnswer, Refusal> {
-        self.submit_request(principal, request, None, None).await
+        self.submit_request(principal, request, None, None, None)
+            .await
     }
 
     async fn submit_from_device(
@@ -812,7 +1008,7 @@ impl JobService for Jobs {
         request: SubmitRequest,
         device: UsageDevice,
     ) -> Result<SubmitAnswer, Refusal> {
-        self.submit_request(principal, request, None, Some(device))
+        self.submit_request(principal, request, None, Some(device), None)
             .await
     }
 
@@ -832,7 +1028,7 @@ impl JobService for Jobs {
             JobInput::Transcribe(submission.input.clone()),
             submission.model.clone(),
         );
-        self.submit_request(principal, request, Some(&submission), None)
+        self.submit_request(principal, request, Some(&submission), None, None)
             .await
     }
 
@@ -886,7 +1082,10 @@ impl JobService for Jobs {
 
     async fn startup(&self) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
-        for row in self.select_rows("WHERE status='running'", [])? {
+        for row in self.select_rows(
+            "WHERE status='running' OR (status='queued' AND id IN (SELECT job_id FROM tool_jobs))",
+            [],
+        )? {
             self.terminal(
                 &row.run.job_id,
                 "failed",

@@ -19,6 +19,7 @@ pub struct AccountingSnapshot {
     pub caller_device: Option<UsageDevice>,
     pub engine: Engine,
     pub admission: Option<AccountForAnswer>,
+    pub tool_job: bool,
     pub status: String,
     pub failure: Option<Failure>,
     pub output: Option<JobOutput>,
@@ -30,11 +31,12 @@ pub fn accounting_snapshot_in_transaction(
     job_id: &str,
 ) -> Result<AccountingSnapshot, Refusal> {
     let raw = tx.query_row(
-        "SELECT principal,request,engine,admission,status,failure,output,ended_at_ms,caller_device FROM jobs WHERE id=?1",
+        "SELECT principal,request,engine,admission,status,failure,output,ended_at_ms,caller_device,
+                EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id) FROM jobs WHERE id=?1",
         [job_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?)),
+            row.get::<_, Option<String>>(6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?)),
     ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
@@ -51,6 +53,7 @@ pub fn accounting_snapshot_in_transaction(
             .map(|value| serde_json::from_str(&value))
             .transpose()
             .map_err(|_| storage())?,
+        tool_job: raw.9,
         status: raw.4,
         failure: raw
             .5

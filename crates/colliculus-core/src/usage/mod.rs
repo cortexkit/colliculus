@@ -1,8 +1,9 @@
 //! Attempt accounting and the durable usage feed.
 
-use crate::{objects::not_implemented, store::Migration};
+use crate::{jobs::ToolJobTask, objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, usage::*};
+use cortexkit_role_routing::account::AccountForAnswer;
 
 pub(crate) mod feed;
 mod service;
@@ -53,6 +54,17 @@ pub trait UsageService: Send + Sync {
         _started_at_ms: u64,
     ) -> Result<(), Refusal> {
         Err(not_implemented("usage.attempt_started"))
+    }
+    /// Commits the attempt start under the call's close lock. The scoped
+    /// admission supplies credential attribution but is not written to jobs.
+    fn attempt_started_tool(
+        &self,
+        _task: &ToolJobTask,
+        _attempt: u32,
+        _started_at_ms: u64,
+        _admission: Option<&AccountForAnswer>,
+    ) -> Result<(), Refusal> {
+        Err(not_implemented("usage.attempt_started_tool"))
     }
     /// Publish terminal usage, including stream and call records with no job.
     async fn finalize(&self, _record: UsageRecord) -> Result<(), Refusal> {

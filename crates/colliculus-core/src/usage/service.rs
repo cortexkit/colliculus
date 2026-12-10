@@ -1,6 +1,9 @@
 use super::{feed, UsageService};
 use crate::{
-    jobs::{accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot},
+    jobs::{
+        accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot,
+        ToolJobTask, TOOL_PRINCIPAL,
+    },
     store::{read_u64, Migration, Store},
 };
 use async_trait::async_trait;
@@ -11,6 +14,7 @@ use cortexkit_role_media::{
     usage::*,
     CheckError, MESSAGE_MAX, USAGE_RECORD_MAX,
 };
+use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,6 +45,11 @@ pub struct Usage {
     stopped: Mutex<bool>,
 }
 
+enum AttemptAdmission<'a> {
+    Durable,
+    Scoped(Option<&'a AccountForAnswer>),
+}
+
 impl Usage {
     pub fn new(store: Arc<Mutex<Store>>, usage_reader: String) -> Self {
         Self {
@@ -63,6 +72,73 @@ impl Usage {
             return Err(refuse("feed_not_admitted"));
         }
         Ok(())
+    }
+
+    fn start(
+        &self,
+        principal: &str,
+        job: &str,
+        attempt: u32,
+        started_at_ms: u64,
+        admission: AttemptAdmission<'_>,
+    ) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        if attempt == 0 {
+            return Err(field("invalid_params", "attempt"));
+        }
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let row = accounting_snapshot_in_transaction(&tx, job)?;
+        if row.principal != principal {
+            return Err(refuse("unknown_job"));
+        }
+        let admission = match admission {
+            AttemptAdmission::Durable if !row.tool_job => row.admission.as_ref(),
+            AttemptAdmission::Scoped(admission) if row.tool_job => admission,
+            _ => return Err(refuse("call_closed")),
+        };
+        if let Some(existing) = template(&tx, job)? {
+            if existing.record_id == record_id(job, attempt)
+                && existing.started_at_ms == started_at_ms
+            {
+                return Ok(());
+            }
+            return Err(refuse("attempt_already_started"));
+        }
+        crate::jobs::start_in_transaction(&tx, job)?;
+        let mut record = UsageRecord::new(
+            record_id(job, attempt),
+            principal.to_owned(),
+            row.engine.provider,
+            row.engine.model,
+            if row.engine.local {
+                ChargeBasis::Local
+            } else {
+                ChargeBasis::Vendor
+            },
+            UsageStatus::Cancelled,
+        )
+        .with_job_id(job.to_owned())
+        .with_times(started_at_ms, started_at_ms);
+        record.decision_id = row.request.decision_id;
+        record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
+        if !row.engine.local {
+            let admission = admission.ok_or_else(|| refuse("admission_missing"))?;
+            record.credential_ref = Some(admission.account.credential_id.clone());
+            record.auth_method = Some(AuthMethod::ApiKey);
+        }
+        check_usage_record(&record).map_err(check_error)?;
+        tx.execute(
+            "INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES (?1,?2,?3,?4)",
+            params![
+                job,
+                attempt,
+                record.record_id,
+                serde_json::to_vec(&record).map_err(|_| storage())?
+            ],
+        )
+        .map_err(|_| storage())?;
+        tx.commit().map_err(|_| storage())
     }
 
     fn finish(
@@ -250,58 +326,31 @@ impl UsageService for Usage {
         attempt: u32,
         started_at_ms: u64,
     ) -> Result<(), Refusal> {
-        let _lease = self.lease()?;
-        if attempt == 0 {
-            return Err(field("invalid_params", "attempt"));
-        }
-        let mut store = self.store.lock().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
-        let row = accounting_snapshot_in_transaction(&tx, job)?;
-        if row.principal != principal {
-            return Err(refuse("unknown_job"));
-        }
-        if let Some(existing) = template(&tx, job)? {
-            if existing.record_id == record_id(job, attempt)
-                && existing.started_at_ms == started_at_ms
-            {
-                return Ok(());
-            }
-            return Err(refuse("attempt_already_started"));
-        }
-        crate::jobs::start_in_transaction(&tx, job)?;
-        let mut record = UsageRecord::new(
-            record_id(job, attempt),
-            principal.to_owned(),
-            row.engine.provider,
-            row.engine.model,
-            if row.engine.local {
-                ChargeBasis::Local
-            } else {
-                ChargeBasis::Vendor
-            },
-            UsageStatus::Cancelled,
+        self.start(
+            principal,
+            job,
+            attempt,
+            started_at_ms,
+            AttemptAdmission::Durable,
         )
-        .with_job_id(job.to_owned())
-        .with_times(started_at_ms, started_at_ms);
-        record.decision_id = row.request.decision_id;
-        record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
-        if !row.engine.local {
-            let admission = row.admission.ok_or_else(|| refuse("admission_missing"))?;
-            record.credential_ref = Some(admission.account.credential_id);
-            record.auth_method = Some(AuthMethod::ApiKey);
-        }
-        check_usage_record(&record).map_err(check_error)?;
-        tx.execute(
-            "INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES (?1,?2,?3,?4)",
-            params![
-                job,
+    }
+
+    fn attempt_started_tool(
+        &self,
+        task: &ToolJobTask,
+        attempt: u32,
+        started_at_ms: u64,
+        admission: Option<&AccountForAnswer>,
+    ) -> Result<(), Refusal> {
+        task.call().while_open(|| {
+            self.start(
+                TOOL_PRINCIPAL,
+                task.job_id(),
                 attempt,
-                record.record_id,
-                serde_json::to_vec(&record).map_err(|_| storage())?
-            ],
-        )
-        .map_err(|_| storage())?;
-        tx.commit().map_err(|_| storage())
+                started_at_ms,
+                AttemptAdmission::Scoped(admission),
+            )
+        })
     }
 
     async fn finalize(&self, record: UsageRecord) -> Result<(), Refusal> {

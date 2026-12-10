@@ -8,6 +8,7 @@ use cortexkit_role_routing::{
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::AccountObserveRequest,
 };
+use tokio::sync::oneshot;
 
 pub fn migrations() -> &'static [Migration] {
     service::MIGRATIONS
@@ -84,6 +85,22 @@ pub trait RoutingService: Send + Sync {
     async fn shutdown(&self) -> Result<(), Refusal> {
         Err(not_implemented("routing.shutdown"))
     }
+}
+
+/// A call-owned routing service with nonblocking handoff at lane commit points.
+/// Dropping a completion receiver must not cancel work already handed off.
+pub trait ScopedRouting: RoutingService {
+    /// The handle enforces the admission timeout and owns any late grant.
+    fn enqueue_account_for(
+        &self,
+        request: AccountForRequest,
+    ) -> Result<oneshot::Receiver<Result<AccountForAnswer, Refusal>>, Refusal>;
+
+    /// Completes when the release is answered or retired at pin validity.
+    fn enqueue_release(
+        &self,
+        request: AccountObserveRequest,
+    ) -> Result<oneshot::Receiver<()>, Refusal>;
 }
 
 #[derive(Default)]
