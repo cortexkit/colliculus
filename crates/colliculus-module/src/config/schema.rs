@@ -26,14 +26,24 @@ pub(super) fn document() -> Value {
                         "Choose whether voice message audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
                         true,
-                    )),
+                    ), SafetyLines {
+                        media_loose: "Voice messages use cloud speech engines",
+                        media_tight: "Voice messages stay on your devices",
+                        names_loose: "Agent names go with voice messages for better transcripts",
+                        names_tight: "Agent names never go with voice messages",
+                    }),
                     "stream_transcribe": with_safety_levels(privacy_rule(
                         "Live dictation",
                         "Controls privacy for live dictation.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with live dictation.",
                         true,
-                    )),
+                    ), SafetyLines {
+                        media_loose: "Live dictation uses cloud speech engines",
+                        media_tight: "Live dictation stays on your devices",
+                        names_loose: "Agent names go with live dictation for better transcripts",
+                        names_tight: "Agent names never go with live dictation",
+                    }),
                 },
                 "patternProperties": {
                     "^(synthesize|image|video|realtime)$": privacy_rule(
@@ -104,11 +114,19 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
     rule
 }
 
+/// The setup cards and the Safety level page show these per setting, so each
+/// names the feature it covers.
+struct SafetyLines {
+    media_loose: &'static str,
+    media_tight: &'static str,
+    names_loose: &'static str,
+    names_tight: &'static str,
+}
+
 /// What each safety level sets for a speech feature. Only Locked keeps audio
 /// and names on the person's devices. Voice messages and live dictation carry
-/// the same marks and lines, so a level covers both even when live dictation
-/// has its own rule, and the setup cards show each line once.
-fn with_safety_levels(mut rule: Value) -> Value {
+/// the same values, so a level covers both.
+fn with_safety_levels(mut rule: Value, lines: SafetyLines) -> Value {
     let levels = |open: Value, locked: Value, loose: &str, tight: &str| {
         json!({
             "open": {"value": open, "line": loose},
@@ -120,14 +138,14 @@ fn with_safety_levels(mut rule: Value) -> Value {
     rule["properties"]["media"]["x-ck-safety"] = levels(
         json!("remote_allowed"),
         json!("local_only"),
-        "Voice messages and dictation use cloud speech engines",
-        "Voice stays on your devices",
+        lines.media_loose,
+        lines.media_tight,
     );
     rule["properties"]["bias_remote"]["x-ck-safety"] = levels(
         json!(true),
         json!(false),
-        "Agent names go with the audio for better transcripts",
-        "Agent names never go to a speech service",
+        lines.names_loose,
+        lines.names_tight,
     );
     rule
 }
