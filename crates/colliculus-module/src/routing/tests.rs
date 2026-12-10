@@ -1,0 +1,562 @@
+use super::*;
+use crate::peers::PeerError;
+use cortexkit_role_routing::{
+    account::{Account, AccountPin, AccountReason, AccountReasonCode, Admission},
+    engine_measurements::{EngineIdentity, EngineInput},
+    observe::{AccountObserveAnswer, Observation},
+    select_engine::{EngineRequirements, Kind, Privacy},
+    select_media::MediaRequirements,
+    wire::reply_body,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::time::{advance, timeout};
+
+const RETRY_MS: u64 = 20;
+
+struct TestClock(Instant);
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+}
+
+type WireReply = Result<Vec<u8>, PeerError>;
+
+struct Rpc {
+    method: String,
+    params: Value,
+    reply: oneshot::Sender<WireReply>,
+}
+
+impl Rpc {
+    fn answer(self, body: &impl Serialize) {
+        self.reply.send(Ok(reply_body(body).unwrap())).unwrap();
+    }
+
+    fn refuse(self, code: &str, retry_after_ms: u64) {
+        let body = json!({"code": code, "detail": {"retry_after_ms": retry_after_ms}});
+        self.reply.send(Err(PeerError::Refused(body))).unwrap();
+    }
+
+    fn accepted(self) {
+        self.answer(&AccountObserveAnswer {
+            observation: Observation {
+                id: "recorded".into(),
+                duplicate: false,
+                bound: true,
+                effects: vec![],
+            },
+        });
+    }
+}
+
+struct Wire(mpsc::UnboundedSender<Rpc>);
+
+#[async_trait]
+impl PeerTransport for Wire {
+    async fn call(&self, method: &str, params: Value) -> WireReply {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .send(Rpc {
+                method: method.into(),
+                params,
+                reply,
+            })
+            .unwrap();
+        result.await.unwrap()
+    }
+}
+
+struct Harness {
+    wire: Arc<Wire>,
+    inbox: mpsc::UnboundedReceiver<Rpc>,
+    clock: Arc<TestClock>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let (outbox, inbox) = mpsc::unbounded_channel();
+        Self {
+            wire: Arc::new(Wire(outbox)),
+            inbox,
+            clock: Arc::new(TestClock(Instant::now())),
+        }
+    }
+
+    fn handle(&self) -> ScopedRoutingHandle {
+        ScopedRoutingHandle::with_transport(
+            self.wire.clone(),
+            self.clock.clone(),
+            None,
+            RETRY_MS,
+            None,
+        )
+    }
+
+    async fn next(&mut self, method: &str) -> Rpc {
+        let rpc = timeout(Duration::from_millis(1), self.inbox.recv())
+            .await
+            .expect("expected routing request")
+            .unwrap();
+        assert_eq!(rpc.method, method);
+        rpc
+    }
+
+    fn no_requests(&mut self) {
+        assert!(self.inbox.try_recv().is_err());
+    }
+
+    async fn grant(&mut self, handle: &ScopedRoutingHandle, id: &str, validity: u64, lease: u64) {
+        let admitted = handle.enqueue_account_for(request(id)).unwrap();
+        let rpc = self.next("route.account_for").await;
+        assert_eq!(rpc.params["admission_id"], id);
+        assert_eq!(rpc.params["decision_id"], "selection");
+        assert_eq!(rpc.params["hold_wait_max_s"], 0);
+        rpc.answer(&grant(id, 1, validity, lease));
+        assert_eq!(admitted.await.unwrap().unwrap().admission.id, id);
+    }
+}
+
+fn request(id: &str) -> AccountForRequest {
+    AccountForRequest::new("example-provider", "example-model", id, id)
+        .with_decision_id("selection")
+}
+
+fn grant(id: &str, generation: u64, admitted_until: u64, lease_until: u64) -> AccountForAnswer {
+    AccountForAnswer::new(
+        Admission {
+            id: id.into(),
+            state: "granted".into(),
+        },
+        Account {
+            provider: "example-provider".into(),
+            account_id: "account-a".into(),
+            credential_id: "reference-a".into(),
+            method: "example".into(),
+        },
+        AccountPin::new(
+            "pin-a",
+            generation,
+            lease_until,
+            admitted_until,
+            lease_until,
+            AccountMode::Admit,
+        ),
+        AccountReason {
+            code: AccountReasonCode::Decision,
+            decision_id: "selection".into(),
+            policy_version: "one".into(),
+            quota_fetched_at_ms: None,
+            quota_age_band: "unknown".into(),
+        },
+    )
+}
+
+fn finish(id: &str) -> AccountObserveRequest {
+    AccountObserveRequest::new(format!("{id}/finished"), ObserveKind::RunFinished)
+        .with_admission_id(id)
+}
+
+async fn tick(ms: u64) {
+    advance(Duration::from_millis(ms)).await;
+    tokio::task::yield_now().await;
+}
+
+async fn closed_promptly(handle: &ScopedRoutingHandle) {
+    timeout(Duration::from_millis(1), handle.close())
+        .await
+        .expect("coordinator did not drain");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_admission_times_out_at_ten_seconds_without_delaying_close() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    let mut result = handle.enqueue_account_for(request("unknown")).unwrap();
+    let pending = h.next("route.account_for").await;
+    tick(9_999).await;
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    tick(1).await;
+    assert_eq!(result.await.unwrap().unwrap_err().code, ROUTE_UNAVAILABLE);
+    assert_eq!(h.clock.now_ms(), 10_000);
+    assert!(!pending.reply.is_closed());
+    closed_promptly(&handle).await;
+    assert!(pending.reply.is_closed());
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_grant_is_released_once_without_joining_its_black_holed_finish() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    let result = handle.enqueue_account_for(request("late")).unwrap();
+    let pending = h.next("route.account_for").await;
+    assert_eq!(result.await.unwrap().unwrap_err().code, ROUTE_UNAVAILABLE);
+    pending.answer(&grant("late", 1, 10_100, 10_200));
+    let finish = h.next("route.account_observe").await;
+    assert_eq!(finish.params["kind"], "run_finished");
+    assert_eq!(finish.params["admission_id"], "late");
+    assert_eq!(finish.params["event_id"], "late/finished");
+    assert_eq!(
+        handle.live_admission("late").await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    closed_promptly(&handle).await;
+    tick(200).await;
+    assert!(finish.reply.is_closed());
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusing_reports_retires_them_at_pin_validity_with_stable_event_ids() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 100, 50).await;
+    let started = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .account_observe(
+                    AccountObserveRequest::new("job/started", ObserveKind::AdmissionStarted)
+                        .with_admission_id("job"),
+                )
+                .await
+        }
+    });
+    let first = h.next("route.account_observe").await;
+    assert_eq!(first.params["event_id"], "job/started");
+    first.refuse("not_applied", 100);
+    assert!(started.await.unwrap().is_err());
+    let mut released = handle.enqueue_release(finish("job")).unwrap();
+    h.next("route.account_observe")
+        .await
+        .refuse("not_applied", 100);
+    let closing = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.close().await }
+    });
+    for _ in 0..2 {
+        tick(RETRY_MS).await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let rpc = h.next("route.account_observe").await;
+            ids.push(rpc.params["event_id"].as_str().unwrap().to_string());
+            rpc.refuse("not_applied", 100);
+        }
+        ids.sort();
+        assert_eq!(ids, ["job/finished", "job/started"]);
+    }
+    tick(9).await;
+    assert!(!closing.is_finished());
+    assert!(matches!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    tick(1).await;
+    timeout(Duration::from_millis(1), closing)
+        .await
+        .unwrap()
+        .unwrap();
+    released.await.unwrap();
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn black_holed_finish_retries_bounded_attempts_and_retires_at_validity() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 45, 80).await;
+    let mut released = handle.enqueue_release(finish("job")).unwrap();
+    let first = h.next("route.account_observe").await;
+    assert_eq!(first.params["event_id"], "job/finished");
+    let closing = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.close().await }
+    });
+    tick(RETRY_MS).await;
+    let second = h.next("route.account_observe").await;
+    assert!(first.reply.is_closed());
+    assert_eq!(second.params, first.params);
+    tick(RETRY_MS).await;
+    let third = h.next("route.account_observe").await;
+    assert!(second.reply.is_closed());
+    assert_eq!(third.params, first.params);
+    assert!(!closing.is_finished());
+    assert!(matches!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    tick(5).await;
+    timeout(Duration::from_millis(1), closing)
+        .await
+        .unwrap()
+        .unwrap();
+    released.await.unwrap();
+    assert!(third.reply.is_closed());
+    tick(RETRY_MS).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_one_call_does_not_close_the_other_call_on_the_same_route() {
+    let mut h = Harness::new();
+    let left = h.handle();
+    let right = h.handle();
+    h.grant(&left, "left", 200, 300).await;
+    h.grant(&right, "right", 200, 300).await;
+    assert!(left.live_admission("right").await.is_err());
+    let release = left.enqueue_release(finish("left")).unwrap();
+    let rpc = h.next("route.account_observe").await;
+    assert_eq!(rpc.params["admission_id"], "left");
+    let closing = tokio::spawn({
+        let left = left.clone();
+        async move { left.close().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!closing.is_finished());
+    rpc.accepted();
+    release.await.unwrap();
+    timeout(Duration::from_millis(1), closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        right.live_admission("right").await.unwrap().admission.id,
+        "right"
+    );
+    h.grant(&right, "another", 200, 300).await;
+    for id in ["right", "another"] {
+        // A dropped waiter does not withdraw the lane's release.
+        drop(right.enqueue_release(finish(id)).unwrap());
+        let rpc = h.next("route.account_observe").await;
+        assert_eq!(rpc.params["admission_id"], id);
+        rpc.accepted();
+    }
+    closed_promptly(&right).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn speed_sample_drains_at_its_bound_without_describing_or_retrying() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    let sample = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            let request = EngineReportRequest::new(
+                "selection",
+                Kind::Image,
+                EngineIdentity::new("example-provider", "example-model"),
+                "done",
+                EngineInput::default(),
+                10,
+            );
+            handle.engine_report(request).await
+        }
+    });
+    let rpc = h.next("route.engine_report").await;
+    assert_eq!(rpc.params["decision_id"], "selection");
+    let closing = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.close().await }
+    });
+    tick(RETRY_MS - 1).await;
+    assert!(!closing.is_finished());
+    tick(1).await;
+    assert!(sample.await.unwrap().is_err());
+    timeout(Duration::from_millis(1), closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rpc.reply.is_closed());
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_after_start_uses_the_lease_midpoint_and_preserves_the_admission_id() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 40, 100).await;
+    let started = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .account_observe(
+                    AccountObserveRequest::new("job/started", ObserveKind::AdmissionStarted)
+                        .with_admission_id("job"),
+                )
+                .await
+        }
+    });
+    h.next("route.account_observe").await.accepted();
+    assert!(started.await.unwrap().is_ok());
+    tick(49).await;
+    h.no_requests();
+    tick(1).await;
+    let rpc = h.next("route.account_for").await;
+    assert_eq!(rpc.params["admission_id"], "job/renew/1");
+    assert_eq!(rpc.params["mode"], "renew");
+    assert_eq!(
+        rpc.params["expected_pin"],
+        json!({"id":"pin-a", "generation":1})
+    );
+    assert!(rpc.params.get("decision_id").is_none());
+    rpc.answer(&grant("job/renew/1", 2, 55, 180));
+    tokio::task::yield_now().await;
+    let renewed = handle.live_admission("job").await.unwrap();
+    assert_eq!(renewed.admission.id, "job");
+    assert_eq!(renewed.pin.generation, 2);
+    let released = handle.enqueue_release(finish("job")).unwrap();
+    h.next("route.account_observe").await.accepted();
+    released.await.unwrap();
+    closed_promptly(&handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_and_select_tag_routing_refusals_without_erasing_the_retry_hint() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    let admit = handle.enqueue_account_for(request("job")).unwrap();
+    h.next("route.account_for")
+        .await
+        .refuse("admission_lapsed", 321);
+    let refusal = admit.await.unwrap().unwrap_err();
+    assert_eq!(refusal.code, ROUTE_UNAVAILABLE);
+    assert_eq!(refusal.detail.members["routing_code"], "admission_lapsed");
+    assert_eq!(refusal.detail.retry_after_ms, Some(321));
+    let select = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .select(SelectMediaRequest::new(
+                    "colliculus.image",
+                    Kind::Image,
+                    MediaRequirements::new(
+                        EngineRequirements::new().with_format("image/png".into()),
+                    ),
+                    Privacy::RemoteAllowed,
+                ))
+                .await
+        }
+    });
+    let rpc = h.next("route.select").await;
+    assert_eq!(rpc.params["requirements"], json!({"format":"image/png"}));
+    assert_eq!(rpc.params["kind"], "image");
+    rpc.refuse("account_pool_exhausted", 777);
+    let refusal = select.await.unwrap().unwrap_err();
+    assert_eq!(refusal.code, ROUTE_UNAVAILABLE);
+    assert_eq!(
+        refusal.detail.members["routing_code"],
+        "account_pool_exhausted"
+    );
+    assert_eq!(refusal.detail.retry_after_ms, Some(777));
+    closed_promptly(&handle).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_cancels_an_outstanding_selection_without_admitting() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    let select = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .select(SelectMediaRequest::new(
+                    "colliculus.image",
+                    Kind::Image,
+                    MediaRequirements::new(EngineRequirements::new()),
+                    Privacy::RemoteAllowed,
+                ))
+                .await
+        }
+    });
+    let pending = h.next("route.select").await;
+    closed_promptly(&handle).await;
+    assert!(pending.reply.is_closed());
+    assert_eq!(select.await.unwrap().unwrap_err().code, ROUTE_UNAVAILABLE);
+    assert!(handle.enqueue_account_for(request("job")).is_err());
+    h.no_requests();
+}
+
+struct Work(mpsc::UnboundedSender<(String, cortexkit_role_media::errors::Failure)>);
+
+#[async_trait]
+impl AdmissionWork for Work {
+    async fn admission_state(
+        &self,
+        _: &str,
+    ) -> Result<colliculus_core::routing::AdmissionState, Refusal> {
+        Ok(colliculus_core::routing::AdmissionState::Queued)
+    }
+
+    async fn fail_admission(
+        &self,
+        id: &str,
+        failure: cortexkit_role_media::errors::Failure,
+    ) -> Result<(), Refusal> {
+        self.0.send((id.into(), failure)).unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_renewal_lapses_the_job_and_cannot_reopen_the_admission() {
+    let mut h = Harness::new();
+    let (failure, mut failed) = mpsc::unbounded_channel();
+    let work: Arc<dyn AdmissionWork> = Arc::new(Work(failure));
+    let handle = ScopedRoutingHandle::with_transport(
+        h.wire.clone(),
+        h.clock.clone(),
+        Some(Arc::downgrade(&work)),
+        RETRY_MS,
+        None,
+    );
+    h.grant(&handle, "job", 30, 50).await;
+    tick(15).await;
+    let renewal = h.next("route.account_for").await;
+    assert_eq!(renewal.params["mode"], "renew");
+    tick(15).await;
+    let (id, failure) = timeout(Duration::from_millis(1), failed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, "job");
+    assert_eq!(failure.code, "admission_lapsed");
+    assert!(renewal.reply.is_closed());
+    assert_eq!(
+        handle.live_admission("job").await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    handle
+        .enqueue_release(finish("job"))
+        .unwrap()
+        .await
+        .unwrap();
+    closed_promptly(&handle).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_last_handle_does_not_keep_an_unused_pin_alive() {
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 100, 200).await;
+    let mut closed = handle.closed.clone();
+    drop(handle);
+    tokio::task::yield_now().await;
+    tick(50).await;
+    h.no_requests();
+    assert!(!*closed.borrow());
+    tick(50).await;
+    timeout(Duration::from_millis(1), closed.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    h.no_requests();
+}

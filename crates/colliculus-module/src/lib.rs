@@ -9,6 +9,7 @@ pub mod eval;
 mod logging;
 pub mod peers;
 pub mod realtime;
+pub mod routing;
 pub mod service;
 pub mod vault;
 pub mod version;

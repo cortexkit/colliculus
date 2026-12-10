@@ -1,0 +1,614 @@
+use super::{lapsed, route_refusal, transport, unavailable};
+use crate::peers::{PeerTransport, RoutingClient};
+use colliculus_core::{
+    clock::Clock,
+    routing::{served_observation, AdmissionWork, ObserveDelivery, RoutingService},
+};
+use cortexkit_role_media::errors::{routing_refusal_class, Failure, Refusal, RefusalClass};
+use cortexkit_role_routing::{
+    account::{AccountForAnswer, AccountForRequest, AccountMode, ExpectedPin},
+    engine_measurements::{EngineMeasurementAnswer, EngineReportRequest},
+    observe::{AccountObserveRequest, ObserveKind},
+    select_media::{SelectMediaAnswer, SelectMediaRequest},
+};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
+use std::{
+    collections::HashMap,
+    future::{pending, Future},
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{self, Instant},
+};
+
+pub(super) type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
+type Grant = Result<AccountForAnswer, Refusal>;
+
+pub(super) enum Command {
+    Select(Box<SelectMediaRequest>, Reply<SelectMediaAnswer>),
+    Admit(Box<AccountForRequest>, Instant, Reply<AccountForAnswer>),
+    Live(String, Reply<AccountForAnswer>),
+    Observe(Box<AccountObserveRequest>, Reply<ObserveDelivery>),
+    Served(String, Reply<()>),
+    Release(Box<AccountObserveRequest>, oneshot::Sender<()>),
+    Speed(Box<EngineReportRequest>, Reply<EngineMeasurementAnswer>),
+    Close,
+}
+
+pub(super) struct Settings {
+    pub client: RoutingClient,
+    pub transport: Arc<dyn PeerTransport>,
+    pub clock: Arc<dyn Clock>,
+    pub work: Option<Weak<dyn AdmissionWork>>,
+    pub retry_ms: u64,
+    pub observe_success: bool,
+}
+
+impl Settings {
+    async fn bounded<T>(
+        &self,
+        call: impl Future<Output = Result<T, Refusal>>,
+    ) -> Result<T, Refusal> {
+        time::timeout(Duration::from_millis(self.retry_ms), call)
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+    }
+}
+
+type Tasks<T> = FuturesUnordered<BoxFuture<'static, T>>;
+
+enum Done {
+    Admit(Box<AccountForRequest>, Reply<AccountForAnswer>, Box<Grant>),
+    Unknown(BoxFuture<'static, ()>),
+    Renew(String, Box<Grant>),
+    Release(String),
+    Other,
+}
+
+struct Admission {
+    request: AccountForRequest,
+    answer: AccountForAnswer,
+    answered_at: u64,
+    started: bool,
+    served: bool,
+    validity: watch::Sender<u64>,
+    renew_at: Option<u64>,
+    renewing: bool,
+    renewals: u64,
+    last_refusal: Option<String>,
+    release: Option<Vec<oneshot::Sender<()>>>,
+}
+
+impl Admission {
+    fn new(request: AccountForRequest, answer: AccountForAnswer, now: u64) -> Self {
+        let (validity, _) = watch::channel(answer.pin.admission_valid_until_ms);
+        let mut row = Self {
+            request,
+            answer,
+            answered_at: now,
+            started: false,
+            served: false,
+            validity,
+            renew_at: None,
+            renewing: false,
+            renewals: 0,
+            last_refusal: None,
+            release: None,
+        };
+        row.schedule_renewal();
+        row
+    }
+
+    fn expires_at(&self) -> u64 {
+        *self.validity.borrow()
+    }
+
+    fn schedule_renewal(&mut self) {
+        let end = if self.started {
+            self.answer.pin.lease_valid_until_ms
+        } else {
+            self.answer.pin.admission_valid_until_ms
+        };
+        self.validity.send_replace(end);
+        let remaining = end.saturating_sub(self.answered_at);
+        self.renew_at = (remaining > 1).then(|| self.answered_at + remaining / 2);
+    }
+
+    fn lapse_failure(&self) -> Failure {
+        if let Some(code) = &self.last_refusal {
+            Failure::new(
+                "routing_refused".into(),
+                routing_refusal_class(code),
+                "routing admission expired after a refusal".into(),
+            )
+            .with_detail([("routing_code".into(), code.clone())].into())
+        } else {
+            Failure::new(
+                "admission_lapsed".into(),
+                RefusalClass::Transient,
+                "routing admission expired without a renewal answer".into(),
+            )
+        }
+    }
+}
+
+struct Service {
+    settings: Arc<Settings>,
+    admissions: HashMap<String, Admission>,
+    active: Tasks<Done>,
+    selecting: Tasks<()>,
+    late: Tasks<()>,
+    closing: bool,
+}
+
+pub(super) async fn run(
+    mut inbox: mpsc::UnboundedReceiver<Command>,
+    finished: watch::Sender<bool>,
+    settings: Settings,
+) {
+    let mut service = Service {
+        settings: Arc::new(settings),
+        admissions: HashMap::new(),
+        active: Tasks::new(),
+        selecting: Tasks::new(),
+        late: Tasks::new(),
+        closing: false,
+    };
+    let mut disconnected = false;
+    loop {
+        // If the last sender disappears, no job can use these admissions.
+        // Drain handed-off reports, but don't keep unused pins alive.
+        let allow_renewal = !inbox.is_closed();
+        service.run_due(allow_renewal);
+        if service.closing
+            && service.admissions.is_empty()
+            && service.active.is_empty()
+            && inbox.is_empty()
+        {
+            // Give replies already at hand one chance to release their grant.
+            // Requests still in flight after their deadline, and any resulting
+            // releases, never delay close.
+            while service.late.next().now_or_never().flatten().is_some() {}
+            break;
+        }
+        let next_timer = service.next_timer(allow_renewal);
+        let clock = service.settings.clock.clone();
+        tokio::select! {
+            done = service.active.next(), if !service.active.is_empty() => {
+                service.complete(done.expect("a nonempty task set"));
+            }
+            _ = service.selecting.next(), if !service.selecting.is_empty() => {}
+            _ = service.late.next(), if !service.late.is_empty() => {}
+            command = inbox.recv(), if !disconnected => match command {
+                Some(command) => service.handle(command),
+                None => {
+                    disconnected = true;
+                    service.begin_close();
+                }
+            },
+            _ = wait_until(clock.as_ref(), next_timer) => {}
+        }
+    }
+    drop(service);
+    drop(inbox);
+    let _ = finished.send(true);
+}
+
+async fn wait_until(clock: &dyn Clock, due: Option<u64>) {
+    let Some(due) = due else {
+        return pending().await;
+    };
+    while let Some(remaining) = due.checked_sub(clock.now_ms()).filter(|ms| *ms != 0) {
+        time::sleep(Duration::from_millis(remaining)).await;
+    }
+}
+
+async fn pin_expired(clock: &dyn Clock, mut validity: watch::Receiver<u64>) {
+    loop {
+        let until = *validity.borrow_and_update();
+        tokio::select! {
+            biased;
+            changed = validity.changed() => if changed.is_err() {
+                wait_until(clock, Some(until)).await;
+                return;
+            },
+            _ = wait_until(clock, Some(until)) => return,
+        }
+    }
+}
+
+fn release_request(id: &str, now: u64) -> AccountObserveRequest {
+    AccountObserveRequest::new(format!("{id}/finished"), ObserveKind::RunFinished)
+        .with_admission_id(id)
+        .with_observed_at_ms(now)
+}
+
+impl Service {
+    fn begin_close(&mut self) {
+        self.closing = true;
+        // A selection does not allocate an admission, so there is no work
+        // to retain after the call or its selection waiter ends.
+        self.selecting.clear();
+    }
+
+    fn handle(&mut self, command: Command) {
+        let settings = self.settings.clone();
+        match command {
+            Command::Close => self.begin_close(),
+            Command::Admit(request, deadline, reply) => self.admit(request, deadline, reply),
+            Command::Select(_, reply) if self.closing => {
+                let _ = reply.send(Err(unavailable()));
+            }
+            Command::Select(request, mut reply) => self.selecting.push(
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => {},
+                        result = transport::select(settings.transport.as_ref(), *request) => {
+                            let _ = reply.send(result);
+                        }
+                    }
+                }
+                .boxed(),
+            ),
+            Command::Live(job, reply) => {
+                let result = self
+                    .admissions
+                    .values()
+                    .find(|row| row.request.conversation_key == job)
+                    .filter(|row| {
+                        row.release.is_none() && settings.clock.now_ms() < row.expires_at()
+                    })
+                    .map(|row| row.answer.clone())
+                    .ok_or_else(lapsed);
+                let _ = reply.send(result);
+            }
+            Command::Observe(request, reply) => self.observe(*request, reply),
+            Command::Served(id, reply) => self.served(&id, reply),
+            Command::Release(request, reply) => self.release(*request, reply),
+            Command::Speed(request, reply) => self.active.push(
+                async move {
+                    let _ = reply.send(
+                        settings
+                            .bounded(settings.client.engine_report(*request))
+                            .await,
+                    );
+                    Done::Other
+                }
+                .boxed(),
+            ),
+        }
+    }
+
+    fn admit(
+        &self,
+        request: Box<AccountForRequest>,
+        deadline: Instant,
+        reply: Reply<AccountForAnswer>,
+    ) {
+        if self.closing {
+            let _ = reply.send(Err(unavailable()));
+            return;
+        }
+        if let Some(row) = self
+            .admissions
+            .values()
+            .find(|row| row.request.admission_id == request.admission_id)
+        {
+            let result = if row.request.same_body(&request)
+                && row.release.is_none()
+                && self.settings.clock.now_ms() < row.expires_at()
+            {
+                Ok(row.answer.clone())
+            } else {
+                Err(route_refusal(lapsed()))
+            };
+            let _ = reply.send(result);
+            return;
+        }
+        let settings = self.settings.clone();
+        self.active.push(
+            async move {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(unavailable()));
+                    return Done::Other;
+                }
+                let client = settings.client.clone();
+                let outbound = (*request).clone();
+                let mut answer = async move { client.account_for(outbound).await }.boxed();
+                tokio::select! {
+                    biased;
+                    _ = time::sleep_until(deadline) => {
+                        let _ = reply.send(Err(unavailable()));
+                        // This future already sent the request. Keep polling it,
+                        // but do not save or renew a grant arriving after the bound.
+                        Done::Unknown(async move {
+                            if let Ok(grant) = answer.await {
+                                late_release(settings, grant).await;
+                            }
+                        }.boxed())
+                    }
+                    result = &mut answer => Done::Admit(request, reply, Box::new(result)),
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    fn complete(&mut self, done: Done) {
+        match done {
+            Done::Admit(request, reply, result) => match *result {
+                Ok(grant) => {
+                    let id = grant.admission.id.clone();
+                    let now = self.settings.clock.now_ms();
+                    if now >= grant.pin.admission_valid_until_ms {
+                        let _ = reply.send(Err(route_refusal(lapsed())));
+                        self.late.push(late_release(self.settings.clone(), grant));
+                    } else if reply.send(Ok(grant.clone())).is_err() {
+                        self.late.push(late_release(self.settings.clone(), grant));
+                    } else {
+                        self.admissions
+                            .insert(id, Admission::new(*request, grant, now));
+                    }
+                }
+                Err(mut refusal) => {
+                    if refusal.detail.retry_after_ms.is_none() {
+                        refusal.detail.retry_after_ms = retry_at(&refusal)
+                            .map(|until| until.saturating_sub(self.settings.clock.now_ms()));
+                    }
+                    let _ = reply.send(Err(route_refusal(refusal)));
+                }
+            },
+            Done::Unknown(late) => self.late.push(late),
+            Done::Renew(id, result) => self.renewed(&id, *result),
+            Done::Release(id) => {
+                if let Some(mut row) = self.admissions.remove(&id) {
+                    for waiter in row.release.take().unwrap_or_default() {
+                        let _ = waiter.send(());
+                    }
+                }
+            }
+            Done::Other => {}
+        }
+    }
+
+    fn observe(&mut self, request: AccountObserveRequest, reply: Reply<ObserveDelivery>) {
+        let Some(row) = request
+            .admission_id
+            .as_ref()
+            .and_then(|id| self.admissions.get_mut(id))
+        else {
+            let _ = reply.send(Err(lapsed()));
+            return;
+        };
+        if row.release.is_some() || self.settings.clock.now_ms() >= row.expires_at() {
+            let _ = reply.send(Err(lapsed()));
+            return;
+        }
+        if request.kind == ObserveKind::AdmissionStarted && !row.started {
+            row.started = true;
+            row.schedule_renewal();
+        }
+        let settings = self.settings.clone();
+        let validity = row.validity.subscribe();
+        self.active.push(
+            async move {
+                deliver(settings, request, validity, Some(reply)).await;
+                Done::Other
+            }
+            .boxed(),
+        );
+    }
+
+    fn served(&mut self, id: &str, reply: Reply<()>) {
+        let Some(row) = self
+            .admissions
+            .get_mut(id)
+            .filter(|row| row.release.is_none())
+        else {
+            let _ = reply.send(Err(lapsed()));
+            return;
+        };
+        if self.settings.observe_success && !row.served {
+            row.served = true;
+            let settings = self.settings.clone();
+            let validity = row.validity.subscribe();
+            let request = served_observation(&row.answer, settings.clock.now_ms());
+            self.active.push(
+                async move {
+                    deliver(settings, request, validity, None).await;
+                    Done::Other
+                }
+                .boxed(),
+            );
+        }
+        let _ = reply.send(Ok(()));
+    }
+
+    fn release(&mut self, request: AccountObserveRequest, reply: oneshot::Sender<()>) {
+        let id = request
+            .admission_id
+            .clone()
+            .expect("release requests carry an admission id");
+        let Some(row) = self.admissions.get_mut(&id) else {
+            let _ = reply.send(());
+            return;
+        };
+        if let Some(waiters) = &mut row.release {
+            waiters.push(reply);
+            return;
+        }
+        row.release = Some(vec![reply]);
+        let settings = self.settings.clone();
+        let validity = row.validity.subscribe();
+        self.active.push(
+            async move {
+                deliver(settings, request, validity, None).await;
+                Done::Release(id)
+            }
+            .boxed(),
+        );
+    }
+
+    fn next_timer(&self, allow_renewal: bool) -> Option<u64> {
+        self.admissions
+            .values()
+            .filter(|row| row.release.is_none())
+            .map(|row| {
+                if row.renewing || !allow_renewal {
+                    row.expires_at()
+                } else {
+                    row.expires_at().min(row.renew_at.unwrap_or(u64::MAX))
+                }
+            })
+            .min()
+    }
+
+    fn run_due(&mut self, allow_renewal: bool) {
+        let now = self.settings.clock.now_ms();
+        self.admissions.retain(|_, row| {
+            if row.release.is_some() || now < row.expires_at() {
+                return true;
+            }
+            if let Some(work) = self.settings.work.as_ref().and_then(Weak::upgrade) {
+                let job_id = row.request.conversation_key.clone();
+                let failure = row.lapse_failure();
+                // Job finalization may take the lane gate and hand a release
+                // back to us. Keep the coordinator responsive during it.
+                self.active.push(
+                    async move {
+                        if let Err(error) = work.fail_admission(&job_id, failure).await {
+                            tracing::warn!(
+                                code = error.code,
+                                "could not fail a job with an expired admission"
+                            );
+                        }
+                        Done::Other
+                    }
+                    .boxed(),
+                );
+            }
+            false
+        });
+        if !allow_renewal {
+            return;
+        }
+        for (id, row) in &mut self.admissions {
+            if row.release.is_some() || row.renewing || row.renew_at.is_none_or(|due| now < due) {
+                continue;
+            }
+            row.renew_at = None;
+            row.renewing = true;
+            row.renewals += 1;
+            let mut request = row.request.clone();
+            request.mode = Some(AccountMode::Renew);
+            request.decision_id = None;
+            request.expected_pin = Some(ExpectedPin {
+                id: row.answer.pin.id.clone(),
+                generation: row.answer.pin.generation,
+            });
+            request.admission_id = format!("{}/renew/{}", row.request.admission_id, row.renewals);
+            let id = id.clone();
+            let settings = self.settings.clone();
+            let validity = row.validity.subscribe();
+            self.active.push(
+                async move {
+                    let grant = tokio::select! {
+                        biased;
+                        _ = pin_expired(settings.clock.as_ref(), validity) => Err(lapsed()),
+                        reply = settings.bounded(settings.client.account_for(request)) => reply,
+                    };
+                    Done::Renew(id, Box::new(grant))
+                }
+                .boxed(),
+            );
+        }
+    }
+
+    fn renewed(&mut self, id: &str, grant: Grant) {
+        let now = self.settings.clock.now_ms();
+        let Some(row) = self
+            .admissions
+            .get_mut(id)
+            .filter(|row| row.release.is_none() && now < row.expires_at())
+        else {
+            return;
+        };
+        row.renewing = false;
+        match grant {
+            Ok(mut answer) => {
+                answer.admission.id = id.into();
+                row.answer = answer;
+                row.answered_at = now;
+                row.last_refusal = None;
+                row.schedule_renewal();
+            }
+            Err(error) => {
+                if let Some(code) = error
+                    .detail
+                    .members
+                    .get("routing_code")
+                    .and_then(|value| value.as_str())
+                {
+                    row.last_refusal = Some(code.into());
+                }
+                let retry = retry_at(&error)
+                    .filter(|due| *due > now)
+                    .unwrap_or_else(|| now.saturating_add(self.settings.retry_ms));
+                row.renew_at = (retry < row.expires_at()).then_some(retry);
+            }
+        }
+    }
+}
+
+fn retry_at(error: &Refusal) -> Option<u64> {
+    ["until_ms", "reset_at_ms"]
+        .iter()
+        .find_map(|key| error.detail.members.get(*key)?.as_u64())
+}
+
+fn late_release(settings: Arc<Settings>, grant: AccountForAnswer) -> BoxFuture<'static, ()> {
+    async move {
+        let request = release_request(&grant.admission.id, settings.clock.now_ms());
+        // A late grant was never usable by the lane. Don't renew it, retry
+        // the release, or make closure wait for this best-effort report.
+        let _ = settings
+            .bounded(settings.client.account_observe(request))
+            .await;
+    }
+    .boxed()
+}
+
+async fn deliver(
+    settings: Arc<Settings>,
+    request: AccountObserveRequest,
+    validity: watch::Receiver<u64>,
+    mut first_reply: Option<Reply<ObserveDelivery>>,
+) {
+    let delivery = async {
+        loop {
+            let retry_at = Instant::now() + Duration::from_millis(settings.retry_ms);
+            let result = settings
+                .bounded(settings.client.account_observe(request.clone()))
+                .await;
+            let answered = result.is_ok();
+            if let Some(reply) = first_reply.take() {
+                let _ = reply.send(result);
+            }
+            if answered {
+                return;
+            }
+            time::sleep_until(retry_at).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = pin_expired(settings.clock.as_ref(), validity) => {},
+        _ = delivery => {},
+    }
+    if let Some(reply) = first_reply {
+        let _ = reply.send(Err(lapsed()));
+    }
+}
