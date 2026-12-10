@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     catalog::CatalogValue,
     clock::Clock,
-    jobs::{JobOrigin, JobRunner, RunJob},
+    jobs::{normalize_tool_image, JobOrigin, JobRunner, RunJob, ToolJobTask},
     objects::ObjectService,
     routing::RoutingService,
     usage::UsageService,
@@ -214,23 +214,11 @@ mod identity_tests {
                 account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
             };
-            runner.pending.lock().unwrap().insert(
-                job.job_id.clone(),
-                Pending {
-                    job: job.clone(),
-                    record: None,
-                    outcome: None,
-                    error: None,
-                    record_version: None,
-                    invalid_key: None,
-                    deadline: None,
-                    timer: Arc::new(Notify::new()),
-                    observation_stop: Arc::new(Notify::new()),
-                    observations_interrupted: Arc::new(AtomicBool::new(false)),
-                    speed: None,
-                    report_attempted: false,
-                },
-            );
+            runner
+                .pending
+                .lock()
+                .unwrap()
+                .insert(job.job_id.clone(), Pending::new(&job, None));
             assert!(runner.send(&job).await.is_err());
         }
         assert_eq!(
@@ -298,23 +286,11 @@ mod identity_tests {
             account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
         };
-        runner.pending.lock().unwrap().insert(
-            job.job_id.clone(),
-            Pending {
-                job: job.clone(),
-                record: None,
-                outcome: None,
-                error: None,
-                record_version: None,
-                invalid_key: None,
-                deadline: None,
-                timer: Arc::new(Notify::new()),
-                observation_stop: Arc::new(Notify::new()),
-                observations_interrupted: Arc::new(AtomicBool::new(false)),
-                speed: None,
-                report_attempted: false,
-            },
-        );
+        runner
+            .pending
+            .lock()
+            .unwrap()
+            .insert(job.job_id.clone(), Pending::new(&job, None));
         let failure = runner.send(&job).await.unwrap_err();
         assert_eq!(failure.code, "credential_scope_mismatch");
         assert_eq!(failure.detail.unwrap()["reason"], "no_hosts");
@@ -326,9 +302,15 @@ mod identity_tests {
 #[path = "checks_tests.rs"]
 mod checks_tests;
 
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "tool_tests.rs"]
+mod tool_tests;
+
 #[derive(Clone)]
 struct Pending {
     job: RunJob,
+    tool: Option<ToolJobTask>,
+    admission_id: Option<String>,
     record: Option<UsageRecord>,
     outcome: Option<Result<JobOutput, Failure>>,
     error: Option<EngineFailure>,
@@ -340,6 +322,27 @@ struct Pending {
     observations_interrupted: Arc<AtomicBool>,
     speed: Option<Speed>,
     report_attempted: bool,
+}
+
+impl Pending {
+    fn new(job: &RunJob, tool: Option<&ToolJobTask>) -> Self {
+        Self {
+            job: job.clone(),
+            tool: tool.cloned(),
+            admission_id: None,
+            record: None,
+            outcome: None,
+            error: None,
+            record_version: None,
+            invalid_key: None,
+            deadline: None,
+            timer: Arc::new(Notify::new()),
+            observation_stop: Arc::new(Notify::new()),
+            observations_interrupted: Arc::new(AtomicBool::new(false)),
+            speed: None,
+            report_attempted: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -484,25 +487,46 @@ impl AttemptRunner {
         }
     }
 
-    async fn observe(&self, id: &str, request: AccountObserveRequest) -> bool {
+    fn routing<'a>(&'a self, tool: Option<&'a ToolJobTask>) -> &'a dyn RoutingService {
+        match tool {
+            Some(task) => task.call().routing(),
+            None => self.services.routing.as_ref(),
+        }
+    }
+
+    async fn observe(
+        &self,
+        id: &str,
+        tool: Option<&ToolJobTask>,
+        request: AccountObserveRequest,
+    ) -> bool {
+        let routing = self.routing(tool);
+        if tool.is_some() {
+            // The scoped handle owns report timeouts and retries.
+            return routing.account_observe(request).await.is_ok();
+        }
         let due = self
             .services
             .clock
             .now_ms()
             .saturating_add(self.config.renewal_retry_ms.max(1));
         let result = tokio::select! {
-            result = self.services.routing.account_observe(request) => result.is_ok(),
+            result = routing.account_observe(request) => result.is_ok(),
             _ = self.wait_until(id, due) => false,
         };
         self.clear_timer(id);
         result
     }
 
-    async fn release(&self, job: &RunJob) {
-        if !job.engine.local {
+    async fn release(&self, value: &Pending) {
+        let job = &value.job;
+        // The lane releases tool admissions once, regardless of which path
+        // moves the row to a terminal state.
+        if value.tool.is_none() && !job.engine.local {
             let admission = format!("{}/1", job.job_id);
             self.observe(
                 &job.job_id,
+                None,
                 AccountObserveRequest::new(
                     format!("{admission}/finished"),
                     ObserveKind::RunFinished,
@@ -522,9 +546,10 @@ impl AttemptRunner {
         if job.engine.local {
             return;
         }
-        let admission = format!("{}/1", job.job_id);
+        let ordinary_admission = format!("{}/1", job.job_id);
+        let admission = value.admission_id.as_deref().unwrap_or(&ordinary_admission);
         let Some(request) =
-            super::outcome::account_failure(error, &admission, self.services.clock.now_ms())
+            super::outcome::account_failure(error, admission, self.services.clock.now_ms())
         else {
             return;
         };
@@ -567,19 +592,33 @@ impl AttemptRunner {
                 }
             }
         }
-        let groups = known_groups(
-            &self.groups,
-            self.services.routing.as_ref(),
-            Duration::from_millis(self.config.renewal_retry_ms.max(1)),
-        )
-        .await;
+        let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
+        let tool = value.tool.as_ref();
+        let routing = self.routing(tool);
+        let groups = if tool.is_some() {
+            let held = self.groups.lock().unwrap().clone();
+            match held {
+                Some(groups) => groups,
+                None => tokio::time::timeout(timeout, routing.capability_groups())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            }
+        } else {
+            known_groups(&self.groups, routing, timeout).await
+        };
         if !super::outcome::supports_account_failure(&groups, &request.kind) {
+            return;
+        }
+        if tool.is_some() {
+            self.observe(&job.job_id, tool, request).await;
             return;
         }
         // A failed observation cannot change the already committed outcome. Reuse
         // its event id so a delayed answer cannot produce a second observation.
         for retry in 0..=3 {
-            if self.observe(&job.job_id, request.clone()).await {
+            if self.observe(&job.job_id, None, request.clone()).await {
                 return;
             }
             if retry < 3 {
@@ -616,10 +655,10 @@ impl AttemptRunner {
                 // The job and its usage are already committed. Failing to mark
                 // it served loses only routing's success report, so it must
                 // not turn a finished job into a failed attempt.
+                let ordinary_admission = format!("{}/1", value.job.job_id);
                 if let Err(error) = self
-                    .services
-                    .routing
-                    .mark_served(&format!("{}/1", value.job.job_id))
+                    .routing(value.tool.as_ref())
+                    .mark_served(value.admission_id.as_deref().unwrap_or(&ordinary_admission))
                     .await
                 {
                     tracing::warn!(
@@ -639,11 +678,11 @@ impl AttemptRunner {
             }
             // Release the account before best-effort telemetry, so a slow or
             // refused report cannot hold the lease or reorder run_finished.
-            self.release(&value.job).await;
+            self.release(&value).await;
             self.report_speed(&value, finalized);
             return Ok(());
         }
-        self.release(&value.job).await;
+        self.release(&value).await;
         Ok(())
     }
 
@@ -659,7 +698,9 @@ impl AttemptRunner {
             return;
         };
         let held = self.groups.lock().unwrap().clone();
+        let tool = value.tool.as_ref();
         if job.engine.local
+            || (tool.is_some() && held.is_none())
             || held
                 .as_ref()
                 .is_some_and(|groups| !groups.iter().any(|group| group == "engine_reports"))
@@ -692,7 +733,8 @@ impl AttemptRunner {
                 .unwrap_or_else(|| finalized.finished_at_ms.saturating_sub(speed.started_at_ms)),
         );
         let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
-        let routing = self.services.routing.clone();
+        let ordinary_routing = self.services.routing.clone();
+        let tool = tool.cloned();
         let groups = self.groups.clone();
         let mut reports = self.reports.lock().unwrap();
         while reports.try_join_next().is_some() {}
@@ -702,10 +744,14 @@ impl AttemptRunner {
         // Telemetry owns no job state and must never delay finish or cancel.
         // Keep its task owned so shutdown can abort and join it before restart.
         reports.spawn(async move {
+            let routing: &dyn RoutingService = match &tool {
+                Some(task) => task.call().routing(),
+                None => ordinary_routing.as_ref(),
+            };
             // With no describe held yet, the decision waits for one here, off
             // the finish path, rather than reading its absence as a refusal.
             if held.is_none()
-                && !known_groups(&groups, routing.as_ref(), timeout)
+                && !known_groups(&groups, routing, timeout)
                     .await
                     .iter()
                     .any(|group| group == "engine_reports")
@@ -736,6 +782,7 @@ impl AttemptRunner {
             .collect();
         for id in aborted {
             self.complete(&id).await?;
+            self.forget_tool_task(&id);
             self.progress
                 .jobs
                 .lock()
@@ -749,16 +796,43 @@ impl AttemptRunner {
 
     async fn execute(&self, job: &RunJob) -> Result<JobOutput, Failure> {
         let result = self.send(job).await;
-        if let Some(value) = self.pending.lock().unwrap().get_mut(&job.job_id) {
+        let tool = {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            let tool = value.tool.is_some();
+            if tool
+                && value.record.is_none()
+                && result.as_ref().is_err_and(|e| e.code == "call_closed")
+            {
+                // There is no usage attempt to finalize, and the lane owns
+                // the cancellation and the release of the unused admission.
+                return result;
+            }
             value.outcome = Some(result.clone());
-        }
+            tool
+        };
         if self.complete(&job.job_id).await.is_err() {
+            if tool {
+                // Never publish an unaccounted success. Startup recovers the
+                // usage record from the durable start and the failure Jobs::finish commits.
+                return Err(Failure::new(
+                    "attempt_accounting_failed".into(),
+                    RefusalClass::Transient,
+                    "could not finalize attempt accounting".into(),
+                ));
+            }
             // Do not let Jobs commit an outcome alone after accounting failed.
             // Shutdown leaves the durable start for recovery at restart.
             eprintln!("attempt finalization failed; durable recovery required");
             std::future::pending::<()>().await;
         }
         result
+    }
+
+    fn forget_tool_task(&self, id: &str) {
+        if let Some(value) = self.pending.lock().unwrap().get_mut(id) {
+            value.tool = None;
+        }
     }
 
     fn remote_url(&self, key: &EngineKey, account_provider: &str) -> Result<String, Failure> {
@@ -811,6 +885,13 @@ impl AttemptRunner {
     }
 
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
+        let tool = self.pending.lock().unwrap()[&job.job_id].tool.clone();
+        if let Some(task) = &tool {
+            task.call()
+                .while_open(|| Ok(()))
+                .map_err(outcome::refusal)?;
+        }
+        let routing = self.routing(tool.as_ref());
         let key = (
             job.request.kind.clone(),
             job.engine.provider.clone(),
@@ -899,9 +980,7 @@ impl AttemptRunner {
         let mut version = None;
         let mut invalid_key = None;
         if !job.engine.local {
-            let live = self
-                .services
-                .routing
+            let live = routing
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
@@ -949,9 +1028,7 @@ impl AttemptRunner {
             admission = Some(live);
             // A vault read can outlive its admission. Never persist a start or
             // send with an account whose admission expired during that read.
-            let live = self
-                .services
-                .routing
+            let live = routing
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
@@ -965,11 +1042,22 @@ impl AttemptRunner {
             admission = Some(live);
         }
         let started = self.services.clock.now_ms();
-        self.services
-            .usage
-            .attempt_started(&job.principal, &job.job_id, 1, started)
-            .await
-            .map_err(outcome::refusal)?;
+        if let Some(task) = &tool {
+            self.services
+                .usage
+                .attempt_started_tool(task, 1, started, admission.as_ref())
+                .map_err(outcome::refusal)?;
+        } else {
+            self.services
+                .usage
+                .attempt_started(&job.principal, &job.job_id, 1, started)
+                .await
+                .map_err(outcome::refusal)?;
+        }
+        let scoped_admission = admission
+            .as_ref()
+            .filter(|_| tool.is_some())
+            .map(|live| live.admission.id.clone());
         let mut record = UsageRecord::new(
             format!("{}/1", job.job_id),
             job.principal.clone(),
@@ -997,12 +1085,14 @@ impl AttemptRunner {
             value.record = Some(record);
             value.record_version = version;
             value.invalid_key = invalid_key;
+            value.admission_id.clone_from(&scoped_admission);
         }
         if admission.is_some() {
-            let id = format!("{}/1", job.job_id);
+            let id = scoped_admission.unwrap_or_else(|| format!("{}/1", job.job_id));
             if !self
                 .observe(
                     &job.job_id,
+                    tool.as_ref(),
                     AccountObserveRequest::new(
                         format!("{id}/started"),
                         ObserveKind::AdmissionStarted,
@@ -1017,8 +1107,7 @@ impl AttemptRunner {
             }
             // Starting can await a router response. Re-check immediately at the
             // send boundary as well as before accessing the vault.
-            self.services
-                .routing
+            routing
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
@@ -1050,6 +1139,21 @@ impl AttemptRunner {
                 outcome: ClassifiedOutcome::Unavailable, message: "vendor reply timed out".into(), provider_code: None, retry_after_ms: Some(5_000),
             }), None, None, duration)),
         };
+        if let (Some(task), Ok(report)) = (&tool, &reply) {
+            if !job.engine.local
+                && matches!(
+                    report.outcome,
+                    Ok(_)
+                        | Err(EngineFailure::Classified {
+                            outcome: ClassifiedOutcome::EmptyResult
+                                | ClassifiedOutcome::MalformedReply,
+                            ..
+                        })
+                )
+            {
+                task.mark_remote_reply();
+            }
+        }
         self.clear_timer(&job.job_id);
         {
             let mut pending = self.pending.lock().unwrap();
@@ -1069,10 +1173,24 @@ impl AttemptRunner {
         if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
             output.bias_applied = applied;
         }
-        if let Ok(output) = report.outcome {
+        if let Ok(mut output) = report.outcome {
             // Validate transcript semantics before an oversized answer becomes
             // an opaque JSON object. Media limits are checked after externalizing.
-            let checked = if matches!(output, JobOutput::Transcribe(_)) {
+            let checked = if tool.is_some() {
+                match &job.request.input {
+                    JobInput::Image(input)
+                        if normalize_tool_image(input, &mut output).is_some() =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(EngineFailure::Classified {
+                        outcome: ClassifiedOutcome::MalformedReply,
+                        message: "engine returned an invalid image".into(),
+                        provider_code: None,
+                        retry_after_ms: None,
+                    }),
+                }
+            } else if matches!(output, JobOutput::Transcribe(_)) {
                 outcome::check_output(&output)
             } else {
                 Ok(())
@@ -1119,6 +1237,22 @@ impl AttemptRunner {
         } else {
             report.measurements.unwrap_or_default()
         };
+        if let (
+            Some(task),
+            Err(EngineFailure::Classified {
+                outcome:
+                    ClassifiedOutcome::CredentialInvalid
+                    | ClassifiedOutcome::Billing
+                    | ClassifiedOutcome::RateLimited
+                    | ClassifiedOutcome::Refused
+                    | ClassifiedOutcome::Unavailable,
+                provider_code: Some(code),
+                ..
+            }),
+        ) = (&tool, &report.outcome)
+        {
+            task.record_classified_provider_code(code);
+        }
         let mut pending = self.pending.lock().unwrap();
         let value = pending.get_mut(&job.job_id).unwrap();
         let record = value.record.as_mut().unwrap();
@@ -1128,6 +1262,26 @@ impl AttemptRunner {
         }
         value.error = report.outcome.as_ref().err().cloned();
         report.outcome.map_err(|error| outcome::failure(&error))
+    }
+
+    async fn run_job(&self, job: RunJob, tool: Option<&ToolJobTask>) -> Result<JobOutput, Failure> {
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(job.job_id.clone(), Pending::new(&job, tool));
+        self.progress
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(job.job_id.clone(), Activity::default());
+        let result = Tracked {
+            future: Box::pin(self.execute(&job)),
+            progress: self.progress.clone(),
+            job: job.job_id.clone(),
+        }
+        .await;
+        self.forget_tool_task(&job.job_id);
+        result
     }
 }
 
@@ -1161,34 +1315,11 @@ fn scope_mismatch(reason: &str) -> Failure {
 #[async_trait]
 impl JobRunner for AttemptRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
-        self.pending.lock().unwrap().insert(
-            job.job_id.clone(),
-            Pending {
-                job: job.clone(),
-                record: None,
-                outcome: None,
-                error: None,
-                record_version: None,
-                invalid_key: None,
-                deadline: None,
-                timer: Arc::new(Notify::new()),
-                observation_stop: Arc::new(Notify::new()),
-                observations_interrupted: Arc::new(AtomicBool::new(false)),
-                speed: None,
-                report_attempted: false,
-            },
-        );
-        self.progress
-            .jobs
-            .lock()
-            .unwrap()
-            .insert(job.job_id.clone(), Activity::default());
-        Tracked {
-            future: Box::pin(self.execute(&job)),
-            progress: self.progress.clone(),
-            job: job.job_id.clone(),
-        }
-        .await
+        self.run_job(job, None).await
+    }
+
+    async fn run_tool(&self, job: RunJob, task: &ToolJobTask) -> Result<JobOutput, Failure> {
+        self.run_job(job, Some(task)).await
     }
 
     async fn settle(&self, dispatched: &[String]) -> Vec<String> {

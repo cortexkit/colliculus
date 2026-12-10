@@ -1,6 +1,9 @@
 use super::{sqlite::refusal, EngineBinding};
 use crate::routing::ScopedRouting;
-use cortexkit_role_media::{errors::Refusal, jobs::ImageInput};
+use cortexkit_role_media::{
+    errors::Refusal,
+    jobs::{ImageInput, StatusAnswer},
+};
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use std::{
     collections::HashMap,
@@ -37,15 +40,34 @@ impl ToolSubmission {
 
 pub struct ToolCall {
     id: String,
-    closed: Mutex<bool>,
+    state: Mutex<CallState>,
     routing: Arc<dyn ScopedRouting>,
+}
+
+#[derive(Default)]
+pub(super) struct CallState {
+    pub(super) closed: bool,
+    replies: HashMap<String, ToolJobReply>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolJobReply {
+    pub remote_reply: bool,
+    pub provider_code: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ToolJobSnapshot {
+    pub job_id: String,
+    pub status: StatusAnswer,
+    pub reply: ToolJobReply,
 }
 
 impl ToolCall {
     pub fn new(id: String, routing: Arc<dyn ScopedRouting>) -> Self {
         Self {
             id,
-            closed: Mutex::new(false),
+            state: Mutex::default(),
             routing,
         }
     }
@@ -58,8 +80,8 @@ impl ToolCall {
         self.routing.as_ref()
     }
 
-    pub(super) fn lock(&self) -> Result<MutexGuard<'_, bool>, Refusal> {
-        self.closed
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, CallState>, Refusal> {
+        self.state
             .lock()
             .map_err(|_| refusal("internal_error", false))
     }
@@ -67,21 +89,33 @@ impl ToolCall {
     /// Run a synchronous commit point while the call is open. If needed, take
     /// the lane gate before calling this and the store lock inside `commit`.
     pub fn while_open<T>(&self, commit: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
-        let closed = self.lock()?;
-        if *closed {
+        let state = self.lock()?;
+        if state.closed {
             return Err(refusal("call_closed", false));
         }
         commit()
     }
 
     /// Close once and take the outcome snapshot before allowing another commit.
-    pub fn close_with<T>(&self, snapshot: impl FnOnce() -> T) -> Result<Option<T>, Refusal> {
-        let mut closed = self.lock()?;
-        if *closed {
+    pub(super) fn close_with(
+        &self,
+        statuses: impl FnOnce() -> Result<Vec<(String, StatusAnswer)>, Refusal>,
+    ) -> Result<Option<Vec<ToolJobSnapshot>>, Refusal> {
+        let mut state = self.lock()?;
+        if state.closed {
             return Ok(None);
         }
-        *closed = true;
-        Ok(Some(snapshot()))
+        state.closed = true;
+        Ok(Some(
+            statuses()?
+                .into_iter()
+                .map(|(job_id, status)| ToolJobSnapshot {
+                    reply: state.replies.get(&job_id).cloned().unwrap_or_default(),
+                    job_id,
+                    status,
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -117,6 +151,39 @@ impl ToolJobTask {
 
     pub fn call(&self) -> &ToolCall {
         &self.call
+    }
+
+    /// Record the reply before validating or storing any output. The snapshot
+    /// can count a reply even when the image is not usable or stored.
+    pub fn mark_remote_reply(&self) {
+        self.call
+            .state
+            .lock()
+            .unwrap()
+            .replies
+            .entry(self.id.clone())
+            .or_default()
+            .remote_reply = true;
+    }
+
+    /// Call only for a classified vendor failure, not for details passed through
+    /// without classification.
+    pub fn record_classified_provider_code(&self, code: &str) {
+        if !(1..=64).contains(&code.len())
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        {
+            return;
+        }
+        self.call
+            .state
+            .lock()
+            .unwrap()
+            .replies
+            .entry(self.id.clone())
+            .or_default()
+            .provider_code = Some(code.into());
     }
 }
 

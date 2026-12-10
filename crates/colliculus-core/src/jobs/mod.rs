@@ -46,13 +46,17 @@ mod accounting;
 mod audio;
 mod sqlite;
 mod tool;
+mod tool_image;
 mod validate;
 pub use accounting::{
     accounting_snapshot_in_transaction, start_in_transaction, terminal_in_transaction,
     AccountingSnapshot,
 };
 pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
-pub use tool::{ToolCall, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL};
+pub use tool::{
+    ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
+};
+pub use tool_image::normalize_tool_image;
 
 pub(crate) fn log_failure(
     job_id: &str,

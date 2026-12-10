@@ -173,23 +173,11 @@ async fn attempt(
         account_provider: row.engine.provider.clone(),
         engine: row.engine, decoded_duration_ms: Some(1), origin: None,
     };
-    runner.pending.lock().unwrap().insert(
-        job.job_id.clone(),
-        Pending {
-            job: job.clone(),
-            record: None,
-            outcome: None,
-            error: None,
-            record_version: None,
-            invalid_key: None,
-            deadline: None,
-            timer: Arc::new(Notify::new()),
-            observation_stop: Arc::new(Notify::new()),
-            observations_interrupted: Arc::new(AtomicBool::new(false)),
-            speed: None,
-            report_attempted: false,
-        },
-    );
+    runner
+        .pending
+        .lock()
+        .unwrap()
+        .insert(job.job_id.clone(), Pending::new(&job, None));
     (runner, job, calls)
 }
 
