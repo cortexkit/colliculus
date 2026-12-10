@@ -65,7 +65,7 @@ const ASK_FRAMING: &str = "You are answering your own voice on a live call. Answ
 /// longer ends the fork, and it travels apart from the question so the runner
 /// can place it as a system message after the head session's cached
 /// conversation.
-const ASK_FRAMING_WITH_TOOLS: &str = "You are answering your own voice on a live call. You may look things up with the read-only tools available; keep it quick. Answer in one to three plain spoken sentences.";
+const ASK_FRAMING_WITH_TOOLS: &str = "You are answering your own voice on a live call. If what you already know answers it, answer at once. Otherwise look it up with the read-only tools available, keeping it quick. Answer in one to three plain spoken sentences.";
 /// Tools a quick question asks to use, by the names the head session's model
 /// sees.
 /// The list is only a request: the runner runs a listed tool only when its

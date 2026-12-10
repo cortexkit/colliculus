@@ -794,7 +794,7 @@ fn tools_request(effort: bool) -> Value {
     let mut request = json!({
         "fork_id": "fork-1",
         "question": "question",
-        "framing": "You are answering your own voice on a live call. You may look things up with the read-only tools available; keep it quick. Answer in one to three plain spoken sentences.",
+        "framing": "You are answering your own voice on a live call. If what you already know answers it, answer at once. Otherwise look it up with the read-only tools available, keeping it quick. Answer in one to three plain spoken sentences.",
         "allowed_tools": [
             "ctx_search", "ctx_expand", "read", "grep", "glob", "aft_search",
             "aft_outline", "aft_zoom", "aft_callgraph", "ast_grep_search"
