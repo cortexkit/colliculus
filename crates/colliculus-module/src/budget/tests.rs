@@ -179,6 +179,8 @@ pub(crate) fn audio_pricing() -> colliculus_core::catalog::Pricing {
 
 pub(crate) enum Answer {
     Verdict(Verdict),
+    /// Exact reply bytes, for owner answers this build's types don't produce.
+    Raw(serde_json::Value),
     Absent,
     Slow,
 }
@@ -247,6 +249,7 @@ impl PeerTransport for Fake {
                     .expect("unexpected verdict call");
                 match next {
                     Answer::Verdict(verdict) => Ok(serde_json::to_vec(&verdict).unwrap()),
+                    Answer::Raw(value) => Ok(serde_json::to_vec(&value).unwrap()),
                     Answer::Absent => Err(PeerError::Unavailable),
                     Answer::Slow => std::future::pending().await,
                 }
@@ -272,6 +275,27 @@ impl<S: tracing::Subscriber> Layer<S> for WarnCount {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_naming_an_unknown_scope_still_refuses() {
+    // A decode failure would count as no answer and let the spend through.
+    let fake = Fake::new([Answer::Raw(serde_json::json!({
+        "decision": "refuse",
+        "limit": {"scope": "team", "id": "example-team", "period": "fortnight",
+            "limit_nanos": 1000, "spent_nanos": 1000, "resets_at_ms": 2_000_000_000_000_u64},
+    }))]);
+    let refusal = fake
+        .client()
+        .check(VerdictRequest::new("test-request", Kind::Media, 10))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&refusal.limit).unwrap()["scope"],
+        "team",
+        "the unknown scope is kept for the caller's refusal detail"
+    );
+    assert_eq!(refusal.card_id, None);
 }
 
 #[tokio::test(start_paused = true)]
