@@ -1,7 +1,7 @@
 use super::{
     peers::{step, STEP},
     release::CARD_EXPIRY as EXPIRY,
-    Arguments, Cancel, Code, ImageError, Subject,
+    Arguments, Cancel, Code, ImageError,
 };
 use crate::peers::{PeerError, PeerTransport};
 use serde::Deserialize;
@@ -20,12 +20,13 @@ pub(super) struct Card {
     settled: bool,
 }
 
-fn request(subject: &Subject, args: &Arguments, presence: bool, no_answer: bool) -> Value {
-    let prompt: String = args.prompt.chars().take(300).collect();
+fn request(args: &Arguments, presence: bool, no_answer: bool) -> Value {
+    let prompt_preview: String = args.prompt.chars().take(300).collect();
+    let noun = if args.count == 1 { "image" } else { "images" };
     let mut params = json!({
         "kind": "consent",
         "title": "Approve image generation",
-        "prompt": format!("Allow Alfonso {} to make {} {}?", subject.agent, args.count, if args.count == 1 { "image" } else { "images" }),
+        "prompt": format!("Make {} {noun}?", args.count),
         "options": [
             {"id":"allow_once","label":"Allow once","effect":"grant"},
             {"id":"deny","label":"Decline","effect":"decline"}
@@ -38,7 +39,7 @@ fn request(subject: &Subject, args: &Arguments, presence: bool, no_answer: bool)
         "late_execution": "notify_only",
         "target": {"kind":"image","label":"Image generation"},
         "scope": {"operation":super::NAME},
-        "facts": [{"label":"Prompt","value":prompt}, {"label":"Cost","value":"Making images costs money."}]
+        "facts": [{"label":"Prompt","value":prompt_preview}, {"label":"Cost","value":"Making images costs money."}]
     });
     if presence {
         params["require_presence"] = true.into();
@@ -72,14 +73,13 @@ impl Card {
         route: Arc<dyn PeerTransport>,
         deadline: Instant,
         cancelled: &Cancel,
-        subject: &Subject,
         args: &Arguments,
         presence: bool,
         no_answer: bool,
     ) -> Result<Self, ImageError> {
         let filed = Instant::now();
         let until = (filed + STEP).min(deadline);
-        let params = request(subject, args, presence, no_answer);
+        let params = request(args, presence, no_answer);
         // If a caller cancels during filing, keep the short read alive. A card
         // ID arriving after that cancel still has to be withdrawn.
         let file = async move {

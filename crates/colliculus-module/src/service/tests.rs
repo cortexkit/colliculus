@@ -440,7 +440,9 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "head-session-voice-front/v1",
             "notice-record-writer/v1",
             "tool-provider/v1",
-            "tool-views/v1"
+            "tool-views/v1",
+            "image.generate/v1",
+            "worker-runs/v1",
         ]
     );
     // Calls made inside a Basal flow (an automation acting for an agent) must
@@ -522,6 +524,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         &json!({"manifest": manifest}),
     )
     .unwrap();
+    let catalog = expected_image_tool_catalog();
+    let tool = &catalog["tools"][0];
     assert_eq!(
         manifest,
         json!({
@@ -534,12 +538,15 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "provider_declarations":{"callosum":{"version":1, "phone_operations":phone}},
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},
-                {"role":"tool_provider", "tools":[], "identity_scope":[], "concurrency":"module_managed",
+                {"role":"tool_provider", "tools":[{
+                    "name":tool["name"], "description":tool["description"],
+                    "execution_mode":tool["execution_mode"], "schema":tool["input_schema"],
+                }], "identity_scope":[], "concurrency":"module_managed",
                     "emits_push":false, "sub_supervises":false}],
-            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "operator-app/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "operator-app/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1", "image.generate/v1", "worker-runs/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{
                 "media-provider/v1":crate::describe::describe().unwrap(),
-                "routing/v1":expected_consumer_slot(),
+                "routing/v1":expected_consumer_slot(true),
             },
             "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}},
             "operation_delivery":{"realtime.watch":"watch"}
@@ -547,16 +554,28 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
     );
 }
 
-/// The exact routing names colliculus declares, pinned as wire bytes so a
+fn expected_image_tool_catalog() -> Value {
+    serde_json::from_str(include_str!(
+        "../../test-vectors/image-tool-peer-contracts/tool-catalog.generated.json"
+    ))
+    .unwrap()
+}
+
+/// The exact routing names Colliculus declares, pinned so a
 /// rename or a dropped selector shows up here before it reaches routing.
-fn expected_consumer_slot() -> Value {
+fn expected_consumer_slot(image_tools_enabled: bool) -> Value {
     let consumer = |name: &str, kind: &str| json!({"name": format!("colliculus.{name}"), "kind": kind, "selectors": ["callosum"]});
+    let image_selectors = if image_tools_enabled {
+        json!(["callosum", "colliculus"])
+    } else {
+        json!(["callosum"])
+    };
     json!({"consumers": [
         // Voice messages declare a quality level, so routing's bar excludes the
         // phone's own recognizer whenever a remote engine is allowed.
         json!({"name": "colliculus.voice_message", "kind": "transcribe", "selectors": ["callosum", "operator_app:alfonso-desktop"], "iq": 75}),
         consumer("speech", "synthesize"),
-        consumer("image", "image"),
+        json!({"name": "colliculus.image", "kind": "image", "selectors": image_selectors}),
         consumer("video", "video"),
         // Each token consumer is held to its own engine, so routing can't hand
         // dictation the voice model or the reverse; both are kind `realtime`.
@@ -571,7 +590,8 @@ fn expected_consumer_slot() -> Value {
 fn image_tools_off_manifest_preserves_wire_bytes() {
     use sha2::{Digest, Sha256};
 
-    let mut manifest = crate::service::manifest().unwrap();
+    let mut manifest =
+        super::manifest::manifest_for(&crate::describe::EngineCatalog::default(), false).unwrap();
     // Build provenance depends on the checkout used to build the module.
     manifest.provenance = None;
     let bytes = serde_json::to_vec(&manifest).unwrap();
@@ -586,7 +606,7 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
     let slot = super::manifest::consumer_declarations(false);
     slot.validate_serving(&["consumer_declarations"]).unwrap();
     let decoded = cortexkit_role_routing::parse_consumer_declarations_serving(
-        &expected_consumer_slot(),
+        &expected_consumer_slot(false),
         &["consumer_declarations"],
     )
     .unwrap();
@@ -599,14 +619,7 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
 
 #[test]
 fn image_tools_enable_only_colliculus_image_as_a_selector() {
-    let mut expected = expected_consumer_slot();
-    let image = expected["consumers"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|consumer| consumer["name"] == "colliculus.image")
-        .unwrap();
-    image["selectors"] = json!(["callosum", "colliculus"]);
+    let expected = expected_consumer_slot(true);
     let slot = super::manifest::consumer_declarations(true);
     slot.validate_serving(&["consumer_declarations"]).unwrap();
     let handler = Handler::with_image_tools_for_test(recording_services(

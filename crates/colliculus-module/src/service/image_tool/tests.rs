@@ -669,8 +669,7 @@ async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
     assert_eq!(cards[0]["kind"], "consent");
     assert_eq!(cards[0]["require_presence"], true);
     assert!(cards[0]["no_answer"].is_string());
-    assert!(cards[0]["prompt"].as_str().unwrap().contains(AGENT));
-    assert!(cards[0]["prompt"].as_str().unwrap().contains("4 image"));
+    assert_eq!(cards[0]["prompt"], "Make 4 images?");
     let recorded = serde_json::to_string(&json!({"method":"consent.request","params":cards[0]}))
         .unwrap()
         + "\n";
@@ -706,6 +705,26 @@ async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
         ]
     );
     assert_eq!(wire.count("route.account_for"), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn locked_card_uses_a_singular_question_and_keeps_prompt_and_cost_as_facts() {
+    let f = Fixture::new(false, locked());
+    let preview = "é".repeat(300);
+    f.invoke(Some(&scope(false)), json!({"prompt":format!("{preview}!")}))
+        .await
+        .unwrap();
+
+    let cards = f.wire.calls("consent.request");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["prompt"], "Make 1 image?");
+    assert_eq!(
+        cards[0]["facts"],
+        json!([
+            {"label":"Prompt","value":preview},
+            {"label":"Cost","value":"Making images costs money."},
+        ]),
+    );
 }
 
 #[tokio::test(start_paused = true)]

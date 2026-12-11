@@ -12,18 +12,22 @@ const MODULE: &str = "colliculus";
 fn image_tools_off_settings_preserve_wire_bytes() {
     use sha2::{Digest, Sha256};
 
-    let schema = declaration(Path::new("config-home")).schema;
-    let bytes = serde_json::to_vec(&schema).unwrap();
+    let bytes = serde_json::to_vec(&schema::document(false)).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
         "793ddfbdbeee38f749d1d1cf035a38281e6d71038821ae4612ebbf325395d87d",
     );
-    assert!(validate_document(&json!({"image":{"approval":"card"}}), MODULE).is_err());
+    assert!(managed::validate_with_schema(
+        &json!({"image":{"approval":"card"}}),
+        MODULE,
+        schema::checked_for(false),
+    )
+    .is_err());
 }
 
 #[test]
 fn image_tools_settings_declare_unmarked_privacy_and_marked_approval() {
-    let enabled = schema::document(true);
+    let enabled = declaration(Path::new("config-home")).schema;
     let privacy = &enabled["properties"]["privacy"];
     assert_eq!(
         privacy["properties"]["image"],
@@ -73,9 +77,11 @@ fn image_tools_settings_declare_unmarked_privacy_and_marked_approval() {
             },
         }),
     );
-    let defaults = schema::checked_for(true).defaults();
+    let defaults = schema::checked().defaults();
     assert_eq!(defaults["image"]["approval"], "none");
     assert!(defaults.pointer("/privacy/image").is_none());
+    let config = validate_document(&json!({"image":{"approval":"card"}}), MODULE).unwrap();
+    assert_eq!(config.image.approval, ImageApproval::Card);
 }
 
 #[test]

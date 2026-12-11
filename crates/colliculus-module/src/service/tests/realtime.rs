@@ -365,7 +365,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
     assert_eq!(future.operation_delivery.len(), 1);
     assert_eq!(
         json!(future.role_declarations["routing/v1"]),
-        super::expected_consumer_slot()
+        super::expected_consumer_slot(true)
     );
     let declared = cortexkit_role_routing::parse_consumer_declarations_serving(
         &json!(future.role_declarations["routing/v1"]),
@@ -376,7 +376,7 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
     let current = manifest().unwrap();
     assert_eq!(
         json!(current.role_declarations["routing/v1"]),
-        expected_consumer_slot()
+        expected_consumer_slot(true)
     );
     assert_eq!(current.operation_delivery.len(), 1);
     let facts = crate::describe::describe().unwrap();

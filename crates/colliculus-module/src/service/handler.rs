@@ -188,6 +188,12 @@ impl Handler {
         handler
     }
 
+    #[cfg(test)]
+    pub(super) fn without_image_tools_for_test(mut self) -> Self {
+        Arc::get_mut(&mut self.0).unwrap().image_tools_enabled = false;
+        self
+    }
+
     pub fn with_catalog(services: Services, catalog: EngineCatalog) -> Self {
         let lane = crate::realtime::Lane::new(
             std::num::NonZeroUsize::new(crate::config::Config::default().realtime_concurrency)
@@ -1385,7 +1391,7 @@ impl ModuleHandler for Handler {
 #[tokio::test]
 async fn image_tools_off_preserves_tool_route_wire_bytes() {
     const EMPTY_DIGEST: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
-    let handler = super::tests::fake_handler();
+    let handler = super::tests::fake_handler().without_image_tools_for_test();
     let caller = Caller {
         principal: "direct".into(),
         scope: None,

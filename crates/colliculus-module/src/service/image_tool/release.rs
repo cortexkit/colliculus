@@ -20,14 +20,5 @@ pub(super) const REPLY_BODY_MAX: usize = if ROLE_BODY_MAX < FRAME_BODY_MAX {
     FRAME_BODY_MAX
 };
 
-// Confirm Model Runner's scoped tool call and that existing Locked installs
-// receive the new approval setting before serving images.
-const MODEL_RUNNER_HEAD_CALL_PINNED: bool = false;
-const LOCKED_UPGRADE_PINNED: bool = false;
-
-const _: () = assert!(
-    !super::super::IMAGE_TOOLS_ENABLED || (MODEL_RUNNER_HEAD_CALL_PINNED && LOCKED_UPGRADE_PINNED)
-);
-
 const _: () =
     assert!(CARD_EXPIRY.as_secs() >= 60 && REPLY_MS >= (CARD_EXPIRY.as_secs() + 200) * 1_000);

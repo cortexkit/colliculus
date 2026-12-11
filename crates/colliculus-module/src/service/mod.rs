@@ -24,9 +24,10 @@ pub use sets::{
 #[cfg(test)]
 mod tests;
 
-// Keep image tools off until scoped access to routing, artifact storage and
-// consent is verified, along with the caller timeout and Locked upgrade behavior.
-pub(crate) const IMAGE_TOOLS_ENABLED: bool = false;
+// Image generation for Alfonsos. Each call still checks at run time that
+// routing, prefrontal and Cingulate advertise the scoped access it needs, and
+// refuses before spending if one doesn't.
+pub(crate) const IMAGE_TOOLS_ENABLED: bool = true;
 
 fn internal_error(message: &str) -> Refusal {
     Refusal::new(

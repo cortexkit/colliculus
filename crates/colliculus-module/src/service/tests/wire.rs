@@ -147,7 +147,7 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     let expected = json!({"op":"catalog.update_role_declarations", "role_declarations":{
         "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
         // The update replaces the whole map, so it must carry the routing names too.
-        "routing/v1":super::expected_consumer_slot(),
+        "routing/v1":super::expected_consumer_slot(true),
     }});
     let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
         let update = read_frame(&mut stream).await;
@@ -834,7 +834,7 @@ async fn tool_views_serves_a_bare_hand_off_view() {
 }
 
 #[tokio::test]
-async fn tool_catalog_serves_no_model_tools_and_describes_the_view_operation() {
+async fn tool_catalog_serves_generate_image_and_describes_the_view_operation() {
     use cortexkit_role_tool_provider::{catalog::CatalogAnswer, describe::check_describe};
 
     let daemon = Daemon::new().await;
@@ -847,14 +847,15 @@ async fn tool_catalog_serves_no_model_tools_and_describes_the_view_operation() {
     assert_eq!(response.header.ty, FrameType::Response);
     let full: Value = serde_json::from_slice(&response.body).unwrap();
     let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
-    assert!(catalog.tools.is_empty());
-    assert_eq!(full["tools"], json!([]));
+    assert_eq!(catalog.tools.len(), 1);
+    assert_eq!(catalog.tools[0].name, "generate_image");
+    assert_eq!(full, expected_image_tool_catalog());
     assert!(full.get("presets").is_none());
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());
 
     // A plan composer's read carries a preset and parameters; they are
-    // ignored, never refused, and the answer stays the same empty catalog.
+    // ignored, never refused, and the answer stays the same catalog.
     let response = tool_provider_request(
         &mut stream,
         99,
@@ -870,11 +871,16 @@ async fn tool_catalog_serves_no_model_tools_and_describes_the_view_operation() {
     assert_eq!(response.header.ty, FrameType::Response);
     let describe: Value = serde_json::from_slice(&response.body).unwrap();
     let checked = check_describe(&describe).unwrap();
-    assert_eq!(checked.capabilities, ["tool-views/v1"]);
+    assert_eq!(checked.capabilities, ["tool-views/v1", "image.generate/v1"]);
     assert!(describe.get("tool_capabilities").is_none());
     assert_eq!(
         checked.major("tool-provider/v1").unwrap().ops,
-        ["role.describe", "tool.catalog", "tool.views"]
+        [
+            "role.describe",
+            "tool.catalog",
+            "tool.views",
+            "generate_image"
+        ]
     );
 
     let response = tool_provider_request(
@@ -1533,13 +1539,11 @@ async fn bind_reserved_management(stream: &mut TcpStream, module_id: &str) -> Fr
 async fn image_tools_reserve_the_colliculus_principal_on_all_management_request_forms() {
     for enabled in [false, true] {
         let recording = Arc::new(Recording::default());
+        let handler = assembly(&recording);
         let handler = if enabled {
-            Handler::with_image_tools_for_test(recording_services(
-                &recording,
-                Arc::new(SystemClock),
-            ))
+            handler
         } else {
-            assembly(&recording)
+            handler.without_image_tools_for_test()
         };
         handler.recover().await.unwrap();
         let (_handle, mut stream, serving) = serve_handler(handler, &[]).await;
