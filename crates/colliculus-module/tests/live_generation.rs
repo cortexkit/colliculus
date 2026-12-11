@@ -17,8 +17,10 @@
 //!   engine under test declares when two engines share a kind.
 //!
 //! Optional `COLLICULUS_SMOKE_MODEL` makes the test refuse to submit unless
-//! routing chose that model. Optional `COLLICULUS_SMOKE_JOB_TIMEOUT_S` defaults
-//! to 600 seconds, because video renders take minutes.
+//! routing chose that model. Optional `COLLICULUS_SMOKE_PIN`
+//! (`provider/model`) asks routing for exactly that engine. Optional
+//! `COLLICULUS_SMOKE_JOB_TIMEOUT_S` defaults to 600 seconds, because video
+//! renders take minutes.
 //!
 //! The test prints the job id, the chosen engine, the stored usage measurements
 //! and the finish time, so Astrocyte's owner (Astrocyte reads colliculus's
@@ -198,12 +200,15 @@ async fn live_generation() {
     let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default())
         .await
         .unwrap_or_else(|_| panic!("could not connect to the real daemon"));
-    let request = SelectMediaRequest::new(
+    let mut request = SelectMediaRequest::new(
         smoke_consumer,
         routing_kind,
         MediaRequirements::new(EngineRequirements::default().with_format(format.clone())),
         Privacy::RemoteAllowed,
     );
+    // Routing ranks by price, so an engine that isn't the cheapest for this
+    // format is reached only by pinning it.
+    request.pin = std::env::var("COLLICULUS_SMOKE_PIN").ok();
     let selected: SelectMediaAnswer = {
         let reply = consumer
             .call(
