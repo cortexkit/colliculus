@@ -265,10 +265,7 @@ impl PeerTransport for Fake {
 }
 
 #[derive(Clone, Default)]
-struct WarnCount(
-    Arc<std::sync::atomic::AtomicUsize>,
-    Arc<Mutex<Vec<String>>>,
-);
+struct WarnCount(Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<String>>>);
 
 struct Reason<'a>(&'a Mutex<Vec<String>>);
 
