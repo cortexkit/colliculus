@@ -113,6 +113,7 @@ fn spend_limit_sample_inventory_and_checksums() {
         "call-ended.json",
         "call-key-refused.json",
         "dictation-ended.json",
+        "phone-dictation-ended.json",
         "voice-message-card.json",
         "voice-message-refused.json",
     ];

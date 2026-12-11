@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::tests::{astro_sample, limit, Fake};
+use crate::budget::tests::{astro_sample, limit, sample, Fake};
 use cortexkit_role_budget::Verdict;
 use cortexkit_role_media::usage::{Measure, Measurement, MeasurementRole, Source, Unit};
 
@@ -14,7 +14,7 @@ fn seconds(quantity: &str) -> CallUpdate {
 }
 
 #[tokio::test(start_paused = true)]
-async fn phone_dictation_retries_pending_key_and_ends_without_speaking() {
+async fn spend_limit_sample_phone_dictation_retries_pending_key_and_ends_without_speaking() {
     let fake = Fake::new([
         Verdict::Pending {
             limit: limit(),
@@ -49,6 +49,11 @@ async fn phone_dictation_retries_pending_key_and_ends_without_speaking() {
     f.set(61_000);
     let ended = watch.events.recv().await.unwrap();
     assert_eq!(ended.event_type, WatchType::Ended);
+    // Phone dictation learns its end from this watch event, not from a terminal answer.
+    sample(
+        "phone-dictation-ended.json",
+        json!({"frame":"stream_data","event":ended.clone()}),
+    );
     let usage = f.row().usage;
     assert_eq!(usage.failure, ended.failure);
     let failure = ended.failure.unwrap();

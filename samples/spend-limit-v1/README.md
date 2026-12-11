@@ -9,7 +9,8 @@ Tracker and fake routing and vendor peers. They use the media role's
 | `voice-message-refused.json` | A paid voice-message `media.submit` refused before admission. |
 | `voice-message-card.json` | The same request refused while a Locked approval card is open. |
 | `call-key-refused.json` | A `realtime.token` request refused before Colliculus reads a vendor key. |
-| `dictation-ended.json` | A live dictation terminal answer with final text already heard and the limit in its failure. |
+| `dictation-ended.json` | Computer dictation's terminal answer with final text already heard and the limit in its failure. |
+| `phone-dictation-ended.json` | The `realtime.watch` `ended` event that ends phone dictation at a limit, with the limit in its failure. The phone keeps its text. |
 | `call-ended.json` | The ended watch event, idempotent ended answer and usage after the voice says the limit was reached and hangs up. |
 
 Request Error frames carry the shared nested `detail.limit` and optional
