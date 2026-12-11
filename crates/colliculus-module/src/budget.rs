@@ -4,7 +4,9 @@ use crate::{
     service::routing_transport::CapabilityTransport,
 };
 use async_trait::async_trait;
-use colliculus_core::budget::{Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND};
+use colliculus_core::budget::{
+    Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND, WARM_BOUND,
+};
 use colliculus_engines::rows::reservation::{
     image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
     GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
@@ -25,29 +27,47 @@ const INPUT_TEXT: &str = "rate.input";
 const OUTPUT_AUDIO: &str = "rate.output_audio";
 const OUTPUT_IMAGE: &str = "rate.output_image";
 
-struct SpendingTracker(Arc<dyn PeerTransport>);
+struct SpendingTracker {
+    transport: Arc<dyn PeerTransport>,
+    /// The production transport, which can open its route ahead of a verdict.
+    warmable: Option<Arc<CapabilityTransport>>,
+}
 
 pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Budget {
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
-    from_peer(Arc::new(CapabilityTransport::with_consumer(
+    let transport = Arc::new(CapabilityTransport::with_consumer(
         consumer,
         CONTRACT,
         BindIdentity::new("colliculus", "peers"),
         options,
-    )))
+    ));
+    Budget::new(Arc::new(SpendingTracker {
+        transport: transport.clone(),
+        warmable: Some(transport),
+    }))
 }
 
+#[cfg(all(test, feature = "test-fakes"))]
 fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
-    Budget::new(Arc::new(SpendingTracker(transport)))
+    Budget::new(Arc::new(SpendingTracker {
+        transport,
+        warmable: None,
+    }))
 }
 
 #[async_trait]
 impl Owner for SpendingTracker {
+    async fn warm(&self) {
+        if let Some(transport) = &self.warmable {
+            transport.warm(WARM_BOUND).await;
+        }
+    }
+
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let body = self
-            .0
+            .transport
             .call(VERDICT, params)
             .await
             .map_err(|error| match error {
@@ -64,7 +84,10 @@ impl Owner for SpendingTracker {
     }
 
     async fn release(&self, request: ReleaseRequest) {
-        let _ = self.0.call(RELEASE, serde_json::json!(request)).await;
+        let _ = self
+            .transport
+            .call(RELEASE, serde_json::json!(request))
+            .await;
     }
 }
 

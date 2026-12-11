@@ -290,6 +290,56 @@ impl<S: tracing::Subscriber> Layer<S> for WarnCount {
     }
 }
 
+/// Records the order of warm-ups and verdict calls.
+struct Ordered {
+    log: Mutex<Vec<&'static str>>,
+    answers: Mutex<VecDeque<Result<Verdict, Unanswered>>>,
+}
+
+#[async_trait]
+impl colliculus_core::budget::Owner for Ordered {
+    async fn warm(&self) {
+        self.log.lock().unwrap().push("warm");
+    }
+
+    async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+        self.log.lock().unwrap().push("verdict");
+        self.answers.lock().unwrap().pop_front().unwrap()
+    }
+
+    async fn release(&self, _: ReleaseRequest) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_route_is_opened_before_the_first_verdict_and_again_after_an_outage() {
+    let owner = Arc::new(Ordered {
+        log: Mutex::default(),
+        answers: Mutex::new(
+            [
+                Ok(Verdict::allow()),
+                Ok(Verdict::allow()),
+                Err(Unanswered::Unavailable),
+                Ok(Verdict::allow()),
+                Err(Unanswered::Refused("malformed".into())),
+                Ok(Verdict::allow()),
+            ]
+            .into(),
+        ),
+    });
+    let client = Budget::new(owner.clone());
+    for _ in 0..6 {
+        client
+            .check(VerdictRequest::new("test-request", Kind::Media, 10))
+            .await
+            .unwrap();
+    }
+    // A refusal is the owner's answer, not a lost route, so it opens nothing.
+    assert_eq!(
+        *owner.log.lock().unwrap(),
+        ["warm", "verdict", "verdict", "verdict", "warm", "verdict", "verdict", "verdict"]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_refusal_naming_an_unknown_scope_still_refuses() {
     // A decode failure would count as no answer and let the spend through.

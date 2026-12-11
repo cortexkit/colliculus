@@ -86,6 +86,9 @@ trait RouteAttempt: Send + Sync {
         method: &str,
         params: Value,
     ) -> Result<Vec<u8>, RouteError>;
+
+    /// Opens the route ahead of a call, so the call itself pays no open.
+    async fn open(&self, _module_id: &str, _timeout: Duration) {}
 }
 
 struct ManagementRoute {
@@ -126,6 +129,24 @@ impl RouteAttempt for ManagementRoute {
                 }
                 RouteError::Final(PeerError::from_call_error(&error))
             })
+    }
+
+    async fn open(&self, module_id: &str, timeout: Duration) {
+        // The SDK keeps the opened route and hands it to later calls with the
+        // same target, identity and options; only the timeout differs here.
+        let mut options = self.options.clone();
+        options.timeout = timeout;
+        options.route_retry_deadline = timeout;
+        let _ = self
+            .consumer
+            .open_route(
+                RouteTarget::ManagementSurface {
+                    module_id: module_id.into(),
+                },
+                self.identity.clone(),
+                options,
+            )
+            .await;
     }
 }
 
@@ -188,6 +209,30 @@ pub(crate) struct CapabilityTransport {
 }
 
 impl CapabilityTransport {
+    /// The provider's module id, from the cache or else the catalog.
+    async fn provider(&self) -> Result<String, PeerError> {
+        if let Some(module_id) = self.resolved.lock().unwrap().clone() {
+            return Ok(module_id);
+        }
+        match <[String; 1]>::try_from(self.directory.modules(self.capability).await?) {
+            Ok([module_id]) => {
+                *self.resolved.lock().unwrap() = Some(module_id.clone());
+                Ok(module_id)
+            }
+            // None registered (provider restarting) or two at once (a swap in
+            // progress): neither may be guessed at, so wait for one provider.
+            Err(_) => Err(PeerError::Unavailable),
+        }
+    }
+
+    /// Finds the provider and opens its route without the call deadline, so a
+    /// tightly bounded call later finds both ready.
+    pub(crate) async fn warm(&self, timeout: Duration) {
+        if let Ok(module_id) = self.provider().await {
+            self.route.open(&module_id, timeout).await;
+        }
+    }
+
     pub(crate) fn with_consumer(
         consumer: Arc<SubcConsumer>,
         capability: &'static str,
@@ -220,21 +265,9 @@ impl CapabilityTransport {
 
     /// One attempt: find the provider (from the cache or the catalog), then call it.
     async fn attempt(&self, method: &str, params: &Value) -> Attempt {
-        let cached = self.resolved.lock().unwrap().clone();
-        let module_id = match cached {
-            Some(module_id) => module_id,
-            None => match self.directory.modules(self.capability).await {
-                Ok(modules) => match <[String; 1]>::try_from(modules) {
-                    Ok([module_id]) => {
-                        *self.resolved.lock().unwrap() = Some(module_id.clone());
-                        module_id
-                    }
-                    // None registered (provider restarting) or two at once (a swap in
-                    // progress): neither may be guessed at, so wait for one provider.
-                    Err(_) => return Attempt::Retry(PeerError::Unavailable),
-                },
-                Err(error) => return Attempt::Retry(error),
-            },
+        let module_id = match self.provider().await {
+            Ok(module_id) => module_id,
+            Err(error) => return Attempt::Retry(error),
         };
         match self.route.call(&module_id, method, params.clone()).await {
             Ok(answer) => Attempt::Done(Ok(answer)),
@@ -353,6 +386,13 @@ mod tests {
                 .pop_front()
                 .expect("unexpected hidden retry")
         }
+
+        async fn open(&self, module_id: &str, timeout: Duration) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{module_id}:open:{}s", timeout.as_secs()));
+        }
     }
 
     fn refused(code: &str) -> Result<Vec<u8>, RouteError> {
@@ -437,6 +477,25 @@ mod tests {
                 ROUTING_CAPABILITY
             ),
             ["running", "unstated"]
+        );
+    }
+
+    #[tokio::test]
+    async fn warming_finds_the_provider_and_opens_its_route_before_any_call() {
+        let (transport, log) = transport(vec![vec!["striatum"]], vec![Ok(vec![42])]);
+        transport.0.warm(Duration::from_secs(5)).await;
+        assert_eq!(
+            transport
+                .call("route.account_for", json!({}))
+                .await
+                .unwrap(),
+            vec![42]
+        );
+        // The call reuses what warming found: no second catalog read, and the
+        // route was opened with the warm timeout rather than the call's.
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["catalog", "striatum:open:5s", "striatum:route.account_for"]
         );
     }
 

@@ -45,9 +45,16 @@ impl Unanswered {
 
 #[async_trait]
 pub trait Owner: Send + Sync {
+    /// Finds the owner and opens its route, bounded by [`WARM_BOUND`] rather
+    /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
+    async fn warm(&self) {}
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
     async fn release(&self, request: ReleaseRequest);
 }
+
+/// How long the first check after a start or an outage may spend finding the
+/// owner and opening its route before asking for the verdict.
+pub const WARM_BOUND: Duration = Duration::from_secs(2);
 
 pub trait BatchEstimator: Send + Sync {
     fn estimate(&self, engine: &Engine, request: &SubmitRequest, duration_ms: Option<u64>) -> u64;
@@ -59,6 +66,9 @@ pub struct Budget(Option<Arc<Client>>);
 struct Client {
     owner: Arc<dyn Owner>,
     unavailable: AtomicBool,
+    /// Set once the owner's route is known to be open; cleared when a verdict
+    /// goes unanswered, so the next check opens it again first.
+    warmed: AtomicBool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,6 +82,7 @@ impl Budget {
         Self(Some(Arc::new(Client {
             owner,
             unavailable: AtomicBool::new(false),
+            warmed: AtomicBool::new(false),
         })))
     }
 
@@ -83,6 +94,11 @@ impl Budget {
         let Some(client) = &self.0 else {
             return Ok(Approval::Unavailable);
         };
+        // Opening the route can take longer than a verdict may, right after a
+        // start; without this the first paid job would always go unchecked.
+        if !client.warmed.swap(true, Ordering::AcqRel) {
+            let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
+        }
         let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
             .await
             .unwrap_or(Err(Unanswered::TimedOut));
@@ -99,6 +115,11 @@ impl Budget {
                         reason = unanswered.reason(),
                         "spending tracker unavailable; paid media is proceeding without a spend-limit check"
                     );
+                }
+                // An owner that restarted, or whose route went stale, gets its
+                // route opened again before the next verdict.
+                if matches!(unanswered, Unanswered::Unavailable | Unanswered::TimedOut) {
+                    client.warmed.store(false, Ordering::Release);
                 }
                 return Ok(Approval::Unavailable);
             }
