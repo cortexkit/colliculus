@@ -248,7 +248,10 @@ impl PeerTransport for Fake {
                     .pop_front()
                     .expect("unexpected verdict call");
                 match next {
-                    Answer::Verdict(verdict) => Ok(serde_json::to_vec(&verdict).unwrap()),
+                    // The real owner wraps every answer under `result`.
+                    Answer::Verdict(verdict) => {
+                        Ok(serde_json::to_vec(&serde_json::json!({"result": verdict})).unwrap())
+                    }
                     Answer::Raw(value) => Ok(serde_json::to_vec(&value).unwrap()),
                     Answer::Absent => Err(PeerError::Unavailable),
                     Answer::Slow => std::future::pending().await,
@@ -257,7 +260,10 @@ impl PeerTransport for Fake {
             RELEASE => {
                 let request: ReleaseRequest = serde_json::from_value(params).unwrap();
                 self.releases.lock().unwrap().push(request.hold_id);
-                Ok(serde_json::to_vec(&ReleaseReply::new(true)).unwrap())
+                Ok(
+                    serde_json::to_vec(&serde_json::json!({"result": ReleaseReply::new(true)}))
+                        .unwrap(),
+                )
             }
             _ => panic!("unexpected budget method {method}"),
         }
@@ -341,13 +347,45 @@ async fn the_route_is_opened_before_the_first_verdict_and_again_after_an_outage(
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_spending_trackers_own_replies_read_as_verdicts() {
+    // Bytes as Astrocyte serves them; a reader that skipped the `result`
+    // envelope would treat every one as no answer and let spend through.
+    let reply = |name: &str| -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors/astrocyte-budget-owner-v1")
+            .join(format!("{name}.reply.json"));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let fake = Fake::new([
+        Answer::Raw(reply("allow-no-hold")),
+        Answer::Raw(reply("extend")),
+        Answer::Raw(reply("zero-estimate")),
+        Answer::Raw(reply("refuse")),
+        Answer::Raw(reply("pending")),
+    ]);
+    let client = fake.client();
+    let check = || client.check(VerdictRequest::new("test-request", Kind::Media, 10));
+    assert_eq!(check().await.unwrap(), Approval::Allowed(None));
+    assert_eq!(
+        check().await.unwrap(),
+        Approval::Allowed(Some("example-hold".into()))
+    );
+    assert!(matches!(check().await.unwrap(), Approval::Allowed(_)));
+    assert_eq!(check().await.unwrap_err().card_id, None);
+    assert_eq!(
+        check().await.unwrap_err().card_id.as_deref(),
+        Some("example-card")
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refusal_naming_an_unknown_scope_still_refuses() {
     // A decode failure would count as no answer and let the spend through.
-    let fake = Fake::new([Answer::Raw(serde_json::json!({
+    let fake = Fake::new([Answer::Raw(serde_json::json!({"result": {
         "decision": "refuse",
         "limit": {"scope": "team", "id": "example-team", "period": "fortnight",
             "limit_nanos": 1000, "spent_nanos": 1000, "resets_at_ms": 2_000_000_000_000_u64},
-    }))]);
+    }}))]);
     let refusal = fake
         .client()
         .check(VerdictRequest::new("test-request", Kind::Media, 10))
