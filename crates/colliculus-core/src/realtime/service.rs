@@ -241,6 +241,28 @@ impl RealtimeStore {
         })
     }
 
+    /// An owner that recovers during live work can first allow an extension.
+    /// Set the same match key on any existing companion record before either is published.
+    pub fn record_budget_request_id(
+        &self,
+        record_id: &str,
+        budget_id: &str,
+    ) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal || record.usage.budget_request_id.is_some() {
+                return Err(invalid());
+            }
+            record.usage.budget_request_id = Some(budget_id.into());
+            if let Some(usage) = &mut record.transcription_usage {
+                usage
+                    .budget_request_id
+                    .clone_from(&record.usage.budget_request_id);
+            }
+            save(tx, &record)
+        })
+    }
+
     /// Only billed transcription seconds belong to the companion model.
     pub fn record_transcription_usage(
         &self,
@@ -658,10 +680,11 @@ fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool
         } else {
             UsageStatus::Ended
         };
-        let answer = CallEndedAnswer::new(
+        let mut answer = CallEndedAnswer::new(
             record.usage.call_id.clone().ok_or_else(storage)?,
             CallStatus::Ended,
         );
+        answer.failure.clone_from(&record.usage.failure);
         remember_end(tx, &record.usage.principal, &answer, now_ms)?;
         *ended_answer = Some(answer);
     }

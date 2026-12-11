@@ -203,6 +203,11 @@ impl Streams {
             .with_times(now, now);
             usage.caller =
                 colliculus_core::usage::caller_attribution(run.request.agent_id.clone(), None);
+            usage.budget_request_id = run
+                .budget_hold
+                .as_ref()
+                .and_then(LiveHold::usage_id)
+                .map(str::to_owned);
             let record = self
                 .store
                 .begin_stream(usage, admission.clone(), run.base.clone())?;
@@ -469,22 +474,33 @@ impl Streams {
             }
             if !ending {
                 if let Some(hold) = run.budget_hold.as_mut().filter(|hold| hold.due(now)) {
-                    if let Err(limit) = hold.extend(now).await {
-                        let failure = budget::failure(&limit, self.inputs.clock.now_ms());
-                        // Stop accepting audio, but flush final text from audio
-                        // the vendor already received before closing the session.
-                        ending = true;
-                        run.live.audio.lock().unwrap().close();
-                        let grace = self.timeout().min(Duration::from_secs(5));
-                        let deadline = tokio::time::Instant::now() + grace;
-                        if !matches!(
-                            tokio::time::timeout_at(deadline, session.end_input()).await,
-                            Ok(Ok(()))
-                        ) {
-                            return Some(failure);
+                    match hold.extend(now).await {
+                        Ok(Some(id)) => {
+                            if let Err(error) = self
+                                .store
+                                .record_budget_request_id(&record.usage.record_id, id)
+                            {
+                                return Some(outcome::refusal(error));
+                            }
                         }
-                        spend_failure = Some(failure);
-                        end_deadline = Some(deadline);
+                        Ok(None) => {}
+                        Err(limit) => {
+                            let failure = budget::failure(&limit, self.inputs.clock.now_ms());
+                            // Stop accepting audio, but flush final text from audio
+                            // the vendor already received before closing the session.
+                            ending = true;
+                            run.live.audio.lock().unwrap().close();
+                            let grace = self.timeout().min(Duration::from_secs(5));
+                            let deadline = tokio::time::Instant::now() + grace;
+                            if !matches!(
+                                tokio::time::timeout_at(deadline, session.end_input()).await,
+                                Ok(Ok(()))
+                            ) {
+                                return Some(failure);
+                            }
+                            spend_failure = Some(failure);
+                            end_deadline = Some(deadline);
+                        }
                     }
                 }
             }

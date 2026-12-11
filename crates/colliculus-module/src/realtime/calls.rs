@@ -113,6 +113,12 @@ pub struct CallWatch {
     pub events: broadcast::Receiver<WatchEvent>,
 }
 
+fn ended_event(answer: &CallEndedAnswer, at_ms: u64) -> WatchEvent {
+    let mut event = WatchEvent::new(WatchType::Ended, answer.call_id.clone(), at_ms);
+    event.failure.clone_from(&answer.failure);
+    event
+}
+
 impl Calls {
     pub(crate) fn bus_wake(&self, wake: &crate::peers::bus::wakes::Wake) {
         use crate::peers::bus::wakes::Wake;
@@ -351,15 +357,21 @@ impl Calls {
         } else {
             WatchType::Started
         };
-        let initial = WatchEvent::new(
-            event,
-            request.call_id,
-            if record.terminal {
-                record.usage.finished_at_ms
-            } else {
-                record.usage.started_at_ms
-            },
-        );
+        let initial = match &record.work {
+            Work::Call {
+                ended_answer: Some(answer),
+                ..
+            } if record.terminal => ended_event(answer, record.usage.finished_at_ms),
+            _ => WatchEvent::new(
+                event,
+                request.call_id,
+                if record.terminal {
+                    record.usage.finished_at_ms
+                } else {
+                    record.usage.started_at_ms
+                },
+            ),
+        };
         Ok(CallWatch {
             initial,
             events: events.unwrap_or_else(|| {

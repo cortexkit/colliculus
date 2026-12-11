@@ -121,6 +121,7 @@ impl Usage {
         .with_job_id(job.to_owned())
         .with_times(started_at_ms, started_at_ms);
         record.decision_id = row.request.decision_id;
+        record.budget_request_id = row.budget_request_id;
         record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
         if !row.engine.local {
             let admission = admission.ok_or_else(|| refuse("admission_missing"))?;

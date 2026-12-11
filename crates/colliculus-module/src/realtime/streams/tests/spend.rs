@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::tests::{limit, sample, Fake};
+use crate::budget::tests::{astro_sample, limit, sample, Answer, Fake};
 use cortexkit_role_budget::Verdict;
 
 #[tokio::test(start_paused = true)]
@@ -95,11 +95,96 @@ async fn spend_limit_sample_dictation_ends_with_the_text_it_already_has() {
         .unwrap()
         .usage;
     assert_eq!(record.stream_id.as_deref(), Some("invented-stream"));
+    assert_eq!(
+        record.budget_request_id.as_deref(),
+        Some(requests[0].request_id.as_str())
+    );
     assert_eq!(record.measurements[0].quantity, "1.25");
     assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
     sample(
         "dictation-ended.json",
         json!({"frame":"response","answer":answer}),
     );
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_sample_astro_stream_uses_its_initial_match_key_after_extension() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("example-stream-hold", 500_000),
+        Verdict::allow_with_hold("example-stream-hold", 500_000),
+    ]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let mut request = f.request();
+    request.stream_id = "dictation café".into();
+    let mut call = f.open_with(request).await;
+    f.usage();
+    f.final_text();
+    let _ = call.events.recv().await.unwrap();
+    clock.0.store(61_000, Ordering::SeqCst);
+    fake.wait_for_calls(2).await;
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    let usage = f
+        .streams
+        .store
+        .stream("direct", "dictation café")
+        .unwrap()
+        .unwrap()
+        .usage;
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests[0].est_cost_nanos, 6_000_000);
+    assert_eq!(requests[1].est_cost_nanos, 6_000_000);
+    assert_eq!(
+        requests[1].request_id,
+        format!("{}:minute-1", requests[0].request_id)
+    );
+    assert_eq!(requests[1].hold_id.as_deref(), Some("example-stream-hold"));
+    assert_eq!(*fake.releases.lock().unwrap(), ["example-stream-hold"]);
+    {
+        let wire = fake.wire.lock().unwrap();
+        assert_eq!(wire.len(), 3);
+        astro_sample("stream", &wire, &requests[0].request_id, 103, Some(usage));
+    }
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_started_during_outage_links_usage_only_after_first_allowance() {
+    let fake = Fake::new([
+        Answer::Absent,
+        Verdict::allow_with_hold("recovered-hold", 500_000).into(),
+    ]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let mut call = f.open().await;
+    let record = || {
+        f.streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .unwrap()
+            .usage
+    };
+    assert!(record().budget_request_id.is_none());
+    clock.0.store(61_000, Ordering::SeqCst);
+    fake.wait_for_calls(2).await;
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests[0].request_id, requests[1].request_id);
+    assert_eq!(
+        record().budget_request_id.as_deref(),
+        Some(requests[0].request_id.as_str())
+    );
+    assert_eq!(*fake.releases.lock().unwrap(), ["recovered-hold"]);
     f.streams.shutdown().await;
 }

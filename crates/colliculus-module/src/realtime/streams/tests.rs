@@ -381,7 +381,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
-                    pricing: Default::default(),
+                    pricing: crate::budget::tests::audio_pricing(),
                     decommissioned: false,
                     wire_api: Some("http://127.0.0.1/v1".into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),

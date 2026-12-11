@@ -25,19 +25,21 @@ const INPUT_TEXT: &str = "rate.input";
 const OUTPUT_AUDIO: &str = "rate.output_audio";
 const OUTPUT_IMAGE: &str = "rate.output_image";
 
-struct SpendingTracker(CapabilityTransport);
+struct SpendingTracker(Arc<dyn PeerTransport>);
 
 pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Budget {
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
-    Budget::new(Arc::new(SpendingTracker(
-        CapabilityTransport::with_consumer(
-            consumer,
-            CONTRACT,
-            BindIdentity::new("colliculus", "peers"),
-            options,
-        ),
+    from_peer(Arc::new(CapabilityTransport::with_consumer(
+        consumer,
+        CONTRACT,
+        BindIdentity::new("colliculus", "peers"),
+        options,
     )))
+}
+
+fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
+    Budget::new(Arc::new(SpendingTracker(transport)))
 }
 
 #[async_trait]

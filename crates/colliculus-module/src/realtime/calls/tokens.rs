@@ -535,7 +535,7 @@ impl Calls {
         );
         let answer =
             CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
-        let usage = UsageRecord::new(
+        let mut usage = UsageRecord::new(
             colliculus_core::realtime::call_record_id(
                 principal,
                 &request.call_id,
@@ -553,14 +553,15 @@ impl Calls {
         .with_caller(token.caller.clone())
         .with_credential_ref(token.admission.account.credential_id.clone())
         .with_times(now, now);
-        let forks = token
-            .state
-            .lock()
-            .unwrap()
-            .fork
-            .iter()
-            .map(front::Fork::record)
-            .collect();
+        let forks = {
+            let state = token.state.lock().unwrap();
+            usage.budget_request_id = state
+                .budget_hold
+                .as_ref()
+                .and_then(LiveHold::usage_id)
+                .map(str::to_owned);
+            state.fork.iter().map(front::Fork::record).collect()
+        };
         let written = self.store.attach_call_with_forks(
             usage,
             token.admission.clone(),

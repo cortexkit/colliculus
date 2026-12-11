@@ -37,6 +37,12 @@ struct Client {
     unavailable: AtomicBool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Approval {
+    Allowed(Option<String>),
+    Unavailable,
+}
+
 impl Budget {
     pub fn new(owner: Arc<dyn Owner>) -> Self {
         Self(Some(Arc::new(Client {
@@ -49,19 +55,16 @@ impl Budget {
         self.0.is_some()
     }
 
-    pub async fn check(
-        &self,
-        request: VerdictRequest,
-    ) -> Result<Option<String>, SpendLimitReached> {
+    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, SpendLimitReached> {
         let Some(client) = &self.0 else {
-            return Ok(None);
+            return Ok(Approval::Unavailable);
         };
         let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
             .await
             .ok()
             .flatten();
         let result = match verdict {
-            Some(Verdict::Allow { hold_id, .. }) => Ok(hold_id),
+            Some(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
             Some(Verdict::Refuse { limit }) => Err(SpendLimitReached::new(limit)),
             Some(Verdict::Pending { limit, card_id }) => {
                 Err(SpendLimitReached::new(limit).with_card_id(card_id))
@@ -70,7 +73,7 @@ impl Budget {
                 if !client.unavailable.swap(true, Ordering::AcqRel) {
                     tracing::warn!("spending tracker unavailable; paid media is proceeding without a spend-limit check");
                 }
-                return Ok(None);
+                return Ok(Approval::Unavailable);
             }
         };
         client.unavailable.store(false, Ordering::Release);
@@ -170,6 +173,7 @@ pub fn failure(limit: &SpendLimitReached, now_ms: u64) -> Failure {
 pub struct LiveHold {
     request: VerdictRequest,
     reservation: Reservation,
+    approved: bool,
     minute: u64,
     next_at_ms: u64,
 }
@@ -179,17 +183,21 @@ impl LiveHold {
         budget: &Budget,
         request: VerdictRequest,
     ) -> Result<Self, SpendLimitReached> {
-        let hold_id = budget.check(request.clone()).await?;
+        let (approved, hold_id) = match budget.check(request.clone()).await? {
+            Approval::Allowed(hold) => (true, hold),
+            Approval::Unavailable => (false, None),
+        };
         Ok(Self {
             request,
             reservation: budget.reservation(hold_id),
+            approved,
             minute: 0,
             next_at_ms: u64::MAX,
         })
     }
 
-    pub fn id(&self) -> &str {
-        &self.request.request_id
+    pub fn usage_id(&self) -> Option<&str> {
+        self.approved.then_some(self.request.request_id.as_str())
     }
 
     pub fn admitted(&mut self, credential_id: &str, now_ms: u64) {
@@ -201,7 +209,8 @@ impl LiveHold {
         now_ms >= self.next_at_ms
     }
 
-    pub async fn extend(&mut self, now_ms: u64) -> Result<(), SpendLimitReached> {
+    /// Return the match key only when recovering the first explicit allowance.
+    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, SpendLimitReached> {
         self.minute += 1;
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         let mut request = self.request.clone();
@@ -211,10 +220,16 @@ impl LiveHold {
         }
         // Without a hold, retry the base id so new limits can reserve under
         // the same match key as usage. Retain any hold across owner outages.
-        if let Some(hold) = self.reservation.budget.check(request).await? {
-            self.reservation.id = Some(hold);
+        if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
+            if hold.is_some() {
+                self.reservation.id = hold;
+            }
+            if !self.approved {
+                self.approved = true;
+                return Ok(self.usage_id());
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub async fn release(self) {

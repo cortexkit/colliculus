@@ -105,9 +105,21 @@ impl Calls {
                 break true;
             }
             if let Some(hold) = budget_hold.as_mut().filter(|hold| hold.due(now)) {
-                if let Err(limit) = hold.extend(now).await {
-                    spend_failure = Some(budget::failure(&limit, self.now()));
-                    break true;
+                match hold.extend(now).await {
+                    Ok(Some(id)) => {
+                        if self
+                            .store
+                            .record_budget_request_id(&record.usage.record_id, id)
+                            .is_err()
+                        {
+                            break true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(limit) => {
+                        spend_failure = Some(budget::failure(&limit, self.now()));
+                        break true;
+                    }
                 }
             }
             if now >= renew_at {
@@ -268,7 +280,7 @@ impl Calls {
         let written = self.store.end_call_with_failure(
             &record.usage.principal,
             &call,
-            self.now(),
+            record.usage.finished_at_ms,
             served,
             record.admission_failure.clone(),
             spend_failure.clone(),
@@ -290,10 +302,10 @@ impl Calls {
             "voice usage recorded"
         );
         live.answer.send_replace(Some(written.clone()));
-        if written.is_ok() {
+        if let Ok(answer) = &written {
             let _ = live
                 .events
-                .send(WatchEvent::new(WatchType::Ended, call.clone(), self.now()));
+                .send(ended_event(answer, record.usage.finished_at_ms));
         }
         let service = self.clone();
         let cleanup = record.clone();
@@ -348,10 +360,11 @@ impl Calls {
                     self.inputs.config.renewal_retry_ms.max(1),
                 ))
                 .await;
+                let finished_at_ms = self.now();
                 if let Ok(answer) = self.store.end_call_with_failure(
                     &record.usage.principal,
                     &call,
-                    self.now(),
+                    finished_at_ms,
                     served,
                     record.admission_failure.clone(),
                     spend_failure.clone(),
@@ -368,12 +381,9 @@ impl Calls {
                         outcome = "recorded",
                         "voice usage recorded"
                     );
+                    let event = ended_event(&answer, finished_at_ms);
                     live.answer.send_replace(Some(Ok(answer)));
-                    let _ = live.events.send(WatchEvent::new(
-                        WatchType::Ended,
-                        call.clone(),
-                        self.now(),
-                    ));
+                    let _ = live.events.send(event);
                     break;
                 }
             }

@@ -1,5 +1,10 @@
 use super::*;
-use cortexkit_role_budget::{Kind, Period, Scope, SpendLimit};
+use crate::{peers::PeerError, service::routing_transport::management_request};
+use colliculus_core::budget::Approval;
+use cortexkit_role_budget::{
+    validate_verdict_request, Kind, Period, ReleaseReply, Scope, SpendLimit,
+};
+use cortexkit_role_media::usage::{check_usage_record, UsageRecord};
 use std::{collections::VecDeque, sync::Mutex};
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
@@ -8,8 +13,14 @@ fn sample_dir() -> std::path::PathBuf {
 }
 
 pub(crate) fn sample(name: &str, value: serde_json::Value) {
+    sample_bytes(
+        name,
+        &(serde_json::to_string_pretty(&value).unwrap() + "\n"),
+    );
+}
+
+fn sample_bytes(name: &str, served: &str) {
     let path = sample_dir().join(name);
-    let served = serde_json::to_string_pretty(&value).unwrap() + "\n";
     if std::env::var_os("UPDATE_SPEND_LIMIT_SAMPLES").is_some() {
         std::fs::write(path, served).unwrap();
     } else {
@@ -18,6 +29,56 @@ pub(crate) fn sample(name: &str, value: serde_json::Value) {
             served,
             "{name} drifted"
         );
+    }
+}
+
+pub(crate) fn contract_sample(name: &str) -> serde_json::Value {
+    let (_, bytes) = cortexkit_role_media::vectors::FILES
+        .iter()
+        .find(|(file, _)| *file == name)
+        .unwrap();
+    serde_json::from_str(bytes).unwrap()
+}
+
+pub(crate) fn astro_sample(
+    name: &str,
+    requests: &[Vec<u8>],
+    budget_id: &str,
+    fixture: u32,
+    usage: Option<UsageRecord>,
+) {
+    let fixture_id = format!("colliculus-00000000-0000-4000-8000-{fixture:012}");
+    let lines: String = requests
+        .iter()
+        .map(|request| {
+            // Keep the emitted management request bytes; substitute only the
+            // minted occurrence shared by the first check and its extensions.
+            String::from_utf8(request.clone())
+                .unwrap()
+                .replace(budget_id, &fixture_id)
+                + "\n"
+        })
+        .collect();
+    sample_bytes(&format!("astro/{name}.requests.jsonl"), &lines);
+    if let Some(mut usage) = usage {
+        assert_eq!(usage.budget_request_id.as_deref(), Some(budget_id));
+        if usage.job_id.is_some() {
+            usage.job_id = Some("example-job".into());
+            usage.record_id = "example-job/1".into();
+        } else if usage.stream_id.is_some() {
+            usage.record_id = "example-stream-usage".into();
+        }
+        usage.budget_request_id = Some(fixture_id);
+        check_usage_record(&usage).unwrap();
+        let value = serde_json::to_value(usage).unwrap();
+        let contract = contract_sample("budget-usage.json");
+        let published: UsageRecord = serde_json::from_value(contract.clone()).unwrap();
+        check_usage_record(&published).unwrap();
+        assert_eq!(
+            value["budget_request_id"].is_string(),
+            contract["budget_request_id"].is_string()
+        );
+        sample(&format!("astro/{name}.usage.json"), value);
     }
 }
 
@@ -41,6 +102,14 @@ fn spend_limit_sample_inventory_and_checksums() {
     }
     let names = [
         "README.md",
+        "astro/README.md",
+        "astro/call.requests.jsonl",
+        "astro/call.usage.json",
+        "astro/job.requests.jsonl",
+        "astro/job.usage.json",
+        "astro/stream.requests.jsonl",
+        "astro/stream.usage.json",
+        "astro/unsent-job.requests.jsonl",
         "call-ended.json",
         "call-key-refused.json",
         "dictation-ended.json",
@@ -48,23 +117,24 @@ fn spend_limit_sample_inventory_and_checksums() {
         "voice-message-refused.json",
     ];
     let dir = sample_dir();
-    let mut files = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|file| file.unwrap().file_name().into_string().unwrap())
-        .collect::<Vec<_>>();
-    files.sort();
-    assert_eq!(
-        files,
-        [
-            "README.md",
-            "SHA256SUMS",
-            "call-ended.json",
-            "call-key-refused.json",
-            "dictation-ended.json",
-            "voice-message-card.json",
-            "voice-message-refused.json"
-        ]
+    let inventory = |directory: &std::path::Path| {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut files = inventory(&dir);
+    files.retain(|name| name != "astro");
+    files.extend(
+        inventory(&dir.join("astro"))
+            .into_iter()
+            .map(|name| format!("astro/{name}")),
     );
+    files.sort();
+    let mut expected = names.to_vec();
+    expected.push("SHA256SUMS");
+    expected.sort();
+    assert_eq!(files, expected);
     let checksum: String = names
         .iter()
         .map(|name| {
@@ -90,6 +160,22 @@ pub(crate) fn limit() -> SpendLimit {
     )
 }
 
+pub(crate) fn audio_pricing() -> colliculus_core::catalog::Pricing {
+    use colliculus_core::catalog::{Pricing, Rate};
+    Pricing {
+        usd: [(
+            "rate.input_audio.per_second".into(),
+            Rate {
+                units: 6,
+                exponent: 3,
+                per: 60,
+            },
+        )]
+        .into(),
+        ..Default::default()
+    }
+}
+
 pub(crate) enum Answer {
     Verdict(Verdict),
     Absent,
@@ -107,6 +193,7 @@ pub(crate) struct Fake {
     responses: Mutex<VecDeque<Answer>>,
     pub requests: Mutex<Vec<VerdictRequest>>,
     pub releases: Mutex<Vec<String>>,
+    pub wire: Mutex<Vec<Vec<u8>>>,
     requested: tokio::sync::Notify,
 }
 
@@ -119,7 +206,7 @@ impl Fake {
     }
 
     pub fn client(self: &Arc<Self>) -> Budget {
-        Budget::new(self.clone())
+        from_peer(self.clone())
     }
 
     pub async fn wait_for_calls(&self, count: usize) {
@@ -138,26 +225,38 @@ impl Fake {
 }
 
 #[async_trait]
-impl Owner for Fake {
-    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict> {
-        request.validate().unwrap();
-        self.requests.lock().unwrap().push(request);
-        self.requested.notify_one();
-        let next = self
-            .responses
+impl PeerTransport for Fake {
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<Vec<u8>, PeerError> {
+        self.wire
             .lock()
             .unwrap()
-            .pop_front()
-            .expect("unexpected verdict call");
-        match next {
-            Answer::Verdict(verdict) => Some(verdict),
-            Answer::Absent => None,
-            Answer::Slow => std::future::pending().await,
+            .push(management_request(method, params.clone()).unwrap());
+        match method {
+            VERDICT => {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(validate_verdict_request(&params).unwrap());
+                self.requested.notify_one();
+                let next = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected verdict call");
+                match next {
+                    Answer::Verdict(verdict) => Ok(serde_json::to_vec(&verdict).unwrap()),
+                    Answer::Absent => Err(PeerError::Unavailable),
+                    Answer::Slow => std::future::pending().await,
+                }
+            }
+            RELEASE => {
+                let request: ReleaseRequest = serde_json::from_value(params).unwrap();
+                self.releases.lock().unwrap().push(request.hold_id);
+                Ok(serde_json::to_vec(&ReleaseReply::new(true)).unwrap())
+            }
+            _ => panic!("unexpected budget method {method}"),
         }
-    }
-
-    async fn release(&self, request: ReleaseRequest) {
-        self.releases.lock().unwrap().push(request.hold_id);
     }
 }
 
@@ -190,15 +289,33 @@ async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
     let _logs =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
     let request = || VerdictRequest::new("test-request", Kind::Media, 10);
-    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Unavailable
+    );
     let before = tokio::time::Instant::now();
-    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Unavailable
+    );
     assert_eq!(before.elapsed(), std::time::Duration::from_millis(300));
-    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Unavailable
+    );
     assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
-    assert_eq!(client.check(request()).await.unwrap(), None);
-    assert_eq!(client.check(request()).await.unwrap(), None);
-    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Allowed(None)
+    );
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Unavailable
+    );
+    assert_eq!(
+        client.check(request()).await.unwrap(),
+        Approval::Unavailable
+    );
     assert_eq!(warnings.0.load(Ordering::Relaxed), 2);
 }
 

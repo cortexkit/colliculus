@@ -1,6 +1,6 @@
 use super::*;
-use crate::budget::tests::{error_frame, limit, sample, Fake};
-use cortexkit_role_budget::Verdict;
+use crate::budget::tests::{contract_sample, error_frame, limit, sample, Fake};
+use cortexkit_role_budget::{Period, Scope, SpendLimit, Verdict};
 
 #[tokio::test(start_paused = true)]
 async fn spend_limit_sample_call_key_refuses_before_routing_vault_and_mint() {
@@ -32,7 +32,20 @@ async fn spend_limit_sample_call_key_refuses_before_routing_vault_and_mint() {
 
 #[tokio::test(start_paused = true)]
 async fn spend_limit_sample_voice_says_one_sentence_then_hangs_up_and_delivers_transcript() {
-    let fake = Fake::new([Verdict::allow(), Verdict::Refuse { limit: limit() }]);
+    let fake = Fake::new([
+        Verdict::allow(),
+        Verdict::Pending {
+            limit: SpendLimit::new(
+                Scope::Project,
+                Period::Day,
+                200_000_000,
+                199_000_000,
+                91_000,
+            )
+            .with_id("example-project"),
+            card_id: "example-card".into(),
+        },
+    ]);
     let f = FrontFixture::with_budget(None, "gpt-live-transcribe", fake.client());
     f.runner
         .script("session.send", vec![handoffs::receipt("pending")]);
@@ -100,6 +113,26 @@ async fn spend_limit_sample_voice_says_one_sentence_then_hangs_up_and_delivers_t
     assert_eq!(again, event);
     let ended_answer = f.f.calls.ended("reader", f.f.end()).await.unwrap();
     assert_eq!(ended_answer.status, CallStatus::Ended);
+    assert_eq!(ended_answer.failure, event.failure);
+    let vector = contract_sample("realtime-spend-limit.json");
+    let event_json = json!(event);
+    let answer_json = json!(ended_answer);
+    for (served, published) in [
+        (event_json, &vector["ended_event"]),
+        (answer_json, &vector["ended_answer"]),
+    ] {
+        assert_eq!(
+            served.as_object().unwrap().keys().collect::<Vec<_>>(),
+            published.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        for field in ["code", "class", "retry_after_ms"] {
+            assert_eq!(served["failure"][field], published["failure"][field]);
+        }
+        assert_eq!(served["failure"]["detail"]["resets_at_ms"], "91000");
+        let mut detail = published["failure"]["detail"].clone();
+        detail["resets_at_ms"] = json!("91000");
+        assert_eq!(served["failure"]["detail"], detail);
+    }
     until(|| {
         f.adapter.hangups.load(Ordering::SeqCst) == 1
             && f.runner
@@ -122,12 +155,17 @@ async fn spend_limit_sample_voice_says_one_sentence_then_hangs_up_and_delivers_t
         requests[0].request_id, requests[1].request_id,
         "a no-hold allow is checked fresh"
     );
-    let usage = f.f.row().usage;
+    let mut usage = f.f.row().usage;
+    assert_eq!(
+        usage.budget_request_id.as_deref(),
+        Some(requests[0].request_id.as_str())
+    );
     assert_eq!(usage.call_id.as_deref(), Some("invented-call"));
-    assert_eq!(usage.failure.as_ref().unwrap().code, "spend_limit_reached");
+    assert_eq!(usage.failure, event.failure);
+    usage.budget_request_id = Some("colliculus-00000000-0000-4000-8000-000000000001".into());
     sample(
         "call-ended.json",
-        json!({"frame":"stream_data","event":event,"usage":usage}),
+        json!({"frame":"stream_data","event":event,"ended_answer":ended_answer,"usage":usage}),
     );
     f.f.calls.shutdown().await;
 }

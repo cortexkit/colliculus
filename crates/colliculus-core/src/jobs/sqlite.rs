@@ -6,7 +6,7 @@ use super::{
     ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };
 use crate::{
-    budget::{self, Attribution, BatchEstimator, Budget},
+    budget::{self, Approval, Attribution, BatchEstimator, Budget},
     clock::Clock,
     objects::ObjectService,
     routing::{AdmissionState, AdmissionWork, RoutingService},
@@ -1000,7 +1000,7 @@ impl Jobs {
                     request.decision_id.clone(),
                 ))
                 .await;
-            if let Ok(hold) = &verdict {
+            if let Ok(Approval::Allowed(hold)) = &verdict {
                 reservation = budget.reservation(hold.clone());
             }
             let now = self.0.clock.now_ms();
@@ -1014,8 +1014,12 @@ impl Jobs {
                     key.forget(&store)?;
                 }
             }
-            verdict.map_err(|limit| budget::refusal(limit, now))?;
-            budget_id = Some(request_id);
+            if matches!(
+                verdict.map_err(|limit| budget::refusal(limit, now))?,
+                Approval::Allowed(_)
+            ) {
+                budget_id = Some(request_id);
+            }
         }
         let admit = async {
             if engine.local {

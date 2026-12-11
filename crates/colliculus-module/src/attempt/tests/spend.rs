@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::tests::{error_frame, limit, sample, Answer, Fake};
+use crate::budget::tests::{astro_sample, audio_pricing, error_frame, limit, sample, Answer, Fake};
 use cortexkit_role_budget::Verdict;
 
 async fn fixture(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>, local: bool) -> Fixture {
@@ -123,6 +123,10 @@ async fn only_matching_pending_batch_retries_reuse_the_budget_id() {
     let entries = f.entries().await;
     assert_eq!(entries["entries"][0]["record"]["job_id"], accepted.job_id);
     assert_eq!(
+        entries["entries"][0]["record"]["budget_request_id"],
+        requests[0].request_id
+    );
+    assert_eq!(
         f.store
             .lock()
             .unwrap()
@@ -209,4 +213,81 @@ async fn routing_refusal_releases_the_budget_hold_before_returning() {
     assert_eq!(*fake.releases.lock().unwrap(), ["release-on-refusal"]);
     assert!(f.key_calls().is_empty());
     assert!(engine.engine_inputs("fixture-model").is_empty());
+}
+
+#[tokio::test]
+async fn spend_limit_sample_astro_batch_pairs_sent_usage_and_releases_an_unsent_job() {
+    use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
+    let fake = Fake::new([
+        Verdict::allow_with_hold("example-job-hold", 500_000),
+        Verdict::allow_with_hold("example-unsent-hold", 500_000),
+    ]);
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine("fixture-model", Script::new(vec![ScriptStep::Output(transcript("fixture"))])
+        .with_measurements(vec![json!({"role":"input_audio","unit":"second","quantity":"1","measure":"billed","source":"vendor_reply"})]));
+    let f = fixture(engine, &fake, false).await;
+    {
+        let store = f.store.lock().unwrap();
+        let catalog = catalog::record(&store, "fixture", "fixture-model")
+            .unwrap()
+            .unwrap();
+        let CatalogValue::Entry(mut entry) = catalog.value else {
+            panic!("expected a priced entry");
+        };
+        entry.pricing = audio_pricing();
+        catalog::apply(
+            &store,
+            "fixture",
+            "fixture-model",
+            &CatalogAnswer {
+                resolved_at_ms: Some(catalog.resolved_at_ms),
+                value: CatalogValue::Entry(entry),
+            },
+        )
+        .unwrap();
+    }
+    f.submit().await;
+    f.settle().await;
+    f.services
+        .jobs
+        .set_model_available("fixture-model", false)
+        .await
+        .unwrap();
+    let mut unsent = request();
+    unsent.client_job_id = "example-cancelled-job".into();
+    let answer = f.services.jobs.submit("alice", unsent).await.unwrap();
+    f.services
+        .jobs
+        .cancel("alice", CancelRequest::new(answer.job_id))
+        .await
+        .unwrap();
+    let entries = f.entries().await;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    let usage: UsageRecord =
+        serde_json::from_value(entries["entries"][0]["record"].clone()).unwrap();
+    assert_eq!(usage.measurements[0].quantity, "1");
+    let requests = fake.requests.lock().unwrap();
+    let wire = fake.wire.lock().unwrap();
+    assert_eq!(wire.len(), 3);
+    assert_eq!(requests[0].est_cost_nanos, 100_000);
+    assert_eq!(*fake.releases.lock().unwrap(), ["example-unsent-hold"]);
+    astro_sample("job", &wire[..1], &requests[0].request_id, 101, Some(usage));
+    astro_sample("unsent-job", &wire[1..], &requests[1].request_id, 102, None);
+}
+
+#[tokio::test]
+async fn fail_open_batch_usage_does_not_claim_a_budget_allowance() {
+    let fake = Fake::new([Answer::Absent]);
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
+    );
+    let f = fixture(engine, &fake, false).await;
+    f.submit().await;
+    f.settle().await;
+    let entries = f.entries().await;
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["status"], "done");
+    assert!(record.get("budget_request_id").is_none());
 }

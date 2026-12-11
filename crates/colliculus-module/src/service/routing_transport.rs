@@ -94,6 +94,10 @@ struct ManagementRoute {
     options: CallOptions,
 }
 
+pub(crate) fn management_request(method: &str, params: Value) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({"method":method, "params":params}))
+}
+
 #[async_trait]
 impl RouteAttempt for ManagementRoute {
     async fn call(
@@ -102,7 +106,7 @@ impl RouteAttempt for ManagementRoute {
         method: &str,
         params: Value,
     ) -> Result<Vec<u8>, RouteError> {
-        let body = serde_json::to_vec(&serde_json::json!({"method":method, "params":params}))
+        let body = management_request(method, params)
             .map_err(|_| RouteError::Final(PeerError::InvalidReply))?;
         self.consumer
             .call(
