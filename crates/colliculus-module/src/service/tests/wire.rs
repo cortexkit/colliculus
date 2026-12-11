@@ -872,7 +872,7 @@ async fn tool_catalog_serves_generate_image_and_describes_the_view_operation() {
     assert_eq!(response.header.ty, FrameType::Response);
     let describe: Value = serde_json::from_slice(&response.body).unwrap();
     let checked = check_describe(&describe).unwrap();
-    assert_eq!(checked.capabilities, ["tool-views/v1", "image.generate/v1"]);
+    assert_eq!(checked.capabilities, ["tool-views/v1", "image-generate/v1"]);
     assert!(describe.get("tool_capabilities").is_none());
     assert_eq!(
         checked.major("tool-provider/v1").unwrap().ops,

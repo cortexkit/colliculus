@@ -55,7 +55,7 @@ use outcome::{Code, ImageError, PositionFailure, Spend};
 use peers::{Peers, Preflight};
 
 pub(super) const NAME: &str = "generate_image";
-pub(super) const CAPABILITY: &str = "image.generate/v1";
+pub(super) const CAPABILITY: &str = "image-generate/v1";
 use release::JOB_BUDGET;
 const POLL_TERMINAL: Duration = Duration::from_millis(100);
 

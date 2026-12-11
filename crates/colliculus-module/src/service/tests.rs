@@ -366,6 +366,38 @@ fn manifest_declares_the_stamped_commit_or_why_it_has_none() {
 }
 
 #[test]
+fn served_manifest_passes_the_daemons_hello_checks() {
+    use subc_protocol::manifest as m;
+    // The test daemons here accept any manifest; the real daemon refuses the
+    // whole registration when one check fails, and the module exits.
+    let mut manifests: Vec<_> = [false, true]
+        .into_iter()
+        .map(|enabled| {
+            super::manifest::manifest_for(&crate::describe::EngineCatalog::default(), enabled)
+                .unwrap()
+        })
+        .collect();
+    manifests.push(manifest().unwrap());
+    for manifest in manifests {
+        manifest.validate_capability_grammar().unwrap();
+        manifest.validate_operation_payload().unwrap();
+        manifest.validate_flow_operations().unwrap();
+        manifest.validate_operation_deferral().unwrap();
+        let hello = serde_json::to_value(&manifest).unwrap();
+        m::validate_hello_role_declarations(&hello).unwrap();
+        m::validate_hello_display_name(&hello).unwrap();
+        m::validate_hello_module_name(&hello).unwrap();
+        m::validate_hello_icon(&hello).unwrap();
+        m::validate_hello_operation_metadata(&hello).unwrap();
+        m::validate_hello_rich_ui_descriptor(&hello).unwrap();
+        m::validate_hello_event_declarations(&hello).unwrap();
+        m::validate_hello_self_signal_declarations(&hello).unwrap();
+        m::validate_hello_capability_grammar(&hello).unwrap();
+        m::validate_hello_flow_operations(&hello).unwrap();
+    }
+}
+
+#[test]
 fn manifest_and_describe_share_facts_and_honest_operations() {
     use subc_protocol::manifest::{Concurrency, ManagementOperationKind, ProviderRole};
     let manifest = manifest().unwrap();
@@ -441,7 +473,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "notice-record-writer/v1",
             "tool-provider/v1",
             "tool-views/v1",
-            "image.generate/v1",
+            "image-generate/v1",
             "worker-runs/v1",
         ]
     );
@@ -543,7 +575,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                     "execution_mode":tool["execution_mode"], "schema":tool["input_schema"],
                 }], "identity_scope":[], "concurrency":"module_managed",
                     "emits_push":false, "sub_supervises":false}],
-            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "operator-app/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1", "image.generate/v1", "worker-runs/v1"], "requires":[],"must_never_reach":[]},
+            "capabilities":{"provides":["media-provider/v1", "scope-federated/v1", "operator-app/v1", "head-session-voice-front/v1", "notice-record-writer/v1", "tool-provider/v1", "tool-views/v1", "image-generate/v1", "worker-runs/v1"], "requires":[],"must_never_reach":[]},
             "role_declarations":{
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(true),

@@ -385,6 +385,13 @@ impl ModuleHandler for ManagedHandler {
     }
 }
 
+/// The daemon's reason is the only clue when registration fails (for example
+/// a manifest the daemon refuses), so it is logged before the caller exits.
+fn connection_failed(error: subc_client_rs::SubcModuleError) -> Refusal {
+    tracing::error!(%error, "module connection failed");
+    internal_error("module connection failed")
+}
+
 async fn serve_managed(
     manifest: subc_protocol::manifest::ModuleManifest,
     module: ManagedHandler,
@@ -395,7 +402,7 @@ async fn serve_managed(
         .with_stop_handle(stop.clone())
         .serve_from_env_with_handle(manifest, module.clone())
         .await
-        .map_err(|_| internal_error("module connection failed"))?
+        .map_err(connection_failed)?
     else {
         return Ok(());
     };
@@ -408,7 +415,7 @@ async fn serve_managed(
     }
     let _ = module.0.handle.set(handle);
     let result = tokio::select! {
-        result = &mut serving => result.map_err(|_| internal_error("module connection failed")),
+        result = &mut serving => result.map_err(connection_failed),
         result = async {
             let running = module.0.applied.wait().await;
             let refresh = async {
@@ -457,7 +464,7 @@ pub async fn serve(handler: Handler) -> Result<(), Refusal> {
     };
     tokio::pin!(serving);
     let recovered = tokio::select! {
-        result = &mut serving => return result.map_err(|_| internal_error("module connection failed")),
+        result = &mut serving => return result.map_err(connection_failed),
         result = handler.recover() => result,
     };
     if let Err(error) = recovered {
@@ -466,7 +473,7 @@ pub async fn serve(handler: Handler) -> Result<(), Refusal> {
         return Err(error);
     }
     let result = tokio::select! {
-        result = &mut serving => result.map_err(|_| internal_error("module connection failed")),
+        result = &mut serving => result.map_err(connection_failed),
         result = async {
             // Inventory changes must not be consumed before a publisher has
             // the handle needed to acknowledge their declaration replacement.
