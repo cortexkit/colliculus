@@ -1,6 +1,7 @@
 //! Supervised media module and startup configuration.
 
 pub mod attempt;
+mod budget;
 pub mod catalog;
 pub mod config;
 pub mod context;

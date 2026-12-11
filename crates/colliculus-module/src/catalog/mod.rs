@@ -77,7 +77,8 @@ impl CatalogClient {
             .call(
                 "catalog.get",
                 json!({"provider_id": provider, "model_id": model,
-                    "fact_prefixes": ["wire.api", "rate.", "quality.decommissioned"]}),
+                    "fact_prefixes": ["wire.api", "rate.", "quality.decommissioned",
+                        "limit.output_video_tokens_per_second.resolution."]}),
             )
             .await
         {
@@ -176,15 +177,53 @@ fn decode(
                 })
                 .transpose()?;
             let mut price_states = BTreeMap::new();
+            let mut pricing = catalog::Pricing::default();
             for (key, fact) in facts {
+                if let Some(resolution) =
+                    key.strip_prefix("limit.output_video_tokens_per_second.resolution.")
+                {
+                    if let Some(quantity) = fact.as_u64().filter(|quantity| *quantity > 0) {
+                        pricing
+                            .video_tokens_per_second
+                            .insert(resolution.to_owned(), quantity);
+                    }
+                    continue;
+                }
                 if rate_keys
                     .iter()
                     .any(|rate_key| served_fact_key_matches(rate_key, key))
+                    || (key == "rate.output_video.per_second"
+                        && rate_keys.iter().any(|key| key == "rate.output_video"))
                 {
                     let rate: RateValue = serde_json::from_value(fact.clone())
                         .map_err(|_| CatalogError::InvalidReply)?;
                     let state = match rate {
-                        RateValue::Priced { .. } => "priced",
+                        RateValue::Priced {
+                            amount,
+                            per,
+                            inherited_from,
+                            ..
+                        } => {
+                            // A borrowed list price is not the price of this route.
+                            // Unit rates carry `per`; bare token rates are per million.
+                            if inherited_from.is_none() && amount.currency.as_str() == "USD" {
+                                let per =
+                                    per.or_else(|| (!key.contains(".per_")).then_some(1_000_000));
+                                if let (Ok(units), Some(per)) =
+                                    (u64::try_from(amount.units), per.filter(|per| *per > 0))
+                                {
+                                    pricing.usd.insert(
+                                        key.clone(),
+                                        catalog::Rate {
+                                            units,
+                                            exponent: amount.exponent,
+                                            per,
+                                        },
+                                    );
+                                }
+                            }
+                            "priced"
+                        }
                         RateValue::StatedZero { .. } => "stated_zero",
                         RateValue::Unpriced { .. } => "unpriced",
                         RateValue::BilledAs { .. } => "billed_as",
@@ -196,6 +235,7 @@ fn decode(
                 decommissioned,
                 wire_api,
                 price_states,
+                pricing,
             })
         }
         _ => return Err(CatalogError::InvalidReply),

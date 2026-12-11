@@ -136,6 +136,9 @@ pub enum CallUpdate {
     ResponseCreated {
         response_id: String,
     },
+    FinalSpeechCreated {
+        response_id: String,
+    },
     ResponseDone {
         response_id: String,
         usage: Option<Box<TokenUsage>>,
@@ -167,6 +170,7 @@ impl fmt::Debug for CallUpdate {
             Self::FrontSpeechStarted { .. } => "FrontSpeechStarted",
             Self::FrontSpeechStopped { .. } => "FrontSpeechStopped",
             Self::ResponseCreated { .. } => "ResponseCreated",
+            Self::FinalSpeechCreated { .. } => "FinalSpeechCreated",
             Self::ResponseDone { .. } => "ResponseDone",
             Self::SessionUpdated { .. } => "SessionUpdated",
             Self::VendorError(_) => "VendorError",
@@ -224,6 +228,10 @@ pub enum ClientEvent {
         output: String,
     },
     ResponseCreate,
+    /// Speak outside the conversation, without calling any of its tools.
+    FinalSpeech {
+        text: String,
+    },
     SessionUpdate {
         instructions: String,
     },

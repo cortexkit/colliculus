@@ -169,9 +169,18 @@ impl State {
                 )?));
             }
             "response.created" if self.voice_front => {
-                updates.push_back(CallUpdate::ResponseCreated {
-                    response_id: id(&frame["response"], "id")?.into(),
-                });
+                let response_id = id(&frame["response"], "id")?.into();
+                updates.push_back(
+                    if frame
+                        .pointer("/response/metadata/colliculus")
+                        .and_then(Value::as_str)
+                        == Some("final_speech")
+                    {
+                        CallUpdate::FinalSpeechCreated { response_id }
+                    } else {
+                        CallUpdate::ResponseCreated { response_id }
+                    },
+                );
             }
             "response.output_audio_transcript.done" if self.voice_front => {
                 updates.push_back(CallUpdate::FrontTranscript {

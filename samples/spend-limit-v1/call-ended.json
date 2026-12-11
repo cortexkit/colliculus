@@ -1,0 +1,41 @@
+{
+  "event": {
+    "at_ms": 61000,
+    "call_id": "invented-call",
+    "type": "ended"
+  },
+  "frame": "stream_data",
+  "usage": {
+    "auth_method": "api_key",
+    "call_id": "invented-call",
+    "caller": {
+      "agent_id": "invented-agent",
+      "device": null
+    },
+    "charge_basis": "vendor",
+    "credential_ref": "invented-credential",
+    "decision_id": "invented-decision",
+    "failure": {
+      "class": "transient",
+      "code": "spend_limit_reached",
+      "detail": {
+        "limit_nanos": "5000000000",
+        "period": "day",
+        "resets_at_ms": "2000000000000",
+        "scope": "overall",
+        "spent_nanos": "4999900000"
+      },
+      "message": "The spending limit was reached.",
+      "retry_after_ms": 1999999939000
+    },
+    "finished_at_ms": 61000,
+    "measurements": [],
+    "model": "gpt-realtime-2.1",
+    "principal": "reader",
+    "provider": "openai",
+    "record_id": "call:60c0f4816f92552125ad59d1f3443a69036c4cb928336dcf9936c7dd120eefd6",
+    "selectors": {},
+    "started_at_ms": 1000,
+    "status": "failed"
+  }
+}

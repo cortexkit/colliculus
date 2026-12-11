@@ -519,12 +519,13 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
     store.migrate(MIGRATIONS).unwrap();
     let (version, indexes, rows): (u32, u32, u32) = store.connection().query_row(
         "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
-                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects','tool_jobs_by_call')),
-                (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done' AND caller_device IS NULL)",
+                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry')),
+                (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done'
+                 AND caller_device IS NULL AND budget_request_id IS NULL AND budget_hold_id IS NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (5, 3, 1));
+    assert_eq!((version, indexes, rows), (6, 4, 1));
 }
 
 #[tokio::test]

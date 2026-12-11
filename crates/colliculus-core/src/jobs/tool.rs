@@ -42,6 +42,7 @@ pub struct ToolCall {
     id: String,
     state: Mutex<CallState>,
     routing: Arc<dyn ScopedRouting>,
+    budget_project: Option<String>,
 }
 
 #[derive(Default)]
@@ -69,7 +70,17 @@ impl ToolCall {
             id,
             state: Mutex::default(),
             routing,
+            budget_project: None,
         }
+    }
+
+    pub fn with_budget_project(mut self, project_id: String) -> Self {
+        self.budget_project = Some(project_id);
+        self
+    }
+
+    pub(super) fn budget_project(&self) -> Option<String> {
+        self.budget_project.clone()
     }
 
     pub fn id(&self) -> &str {

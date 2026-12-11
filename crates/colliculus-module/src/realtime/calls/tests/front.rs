@@ -138,6 +138,7 @@ async fn catalog_each_price_and_credential_precede_front_work() {
                 &CatalogAnswer {
                     resolved_at_ms: Some(0),
                     value: CatalogValue::Entry(CatalogEntry {
+                        pricing: Default::default(),
                         decommissioned: false,
                         wire_api: Some("https://127.0.0.1/v1".into()),
                         price_states: keys.into_iter().map(|key| (key, "priced".into())).collect(),
@@ -480,6 +481,13 @@ impl FrontFixture {
         Self::with_transcription_model(relocated, "gpt-live-transcribe")
     }
     fn with_transcription_model(relocated: Option<RunnerFake>, transcription_model: &str) -> Self {
+        Self::with_budget(relocated, transcription_model, Default::default())
+    }
+    fn with_budget(
+        relocated: Option<RunnerFake>,
+        transcription_model: &str,
+        budget: colliculus_core::budget::Budget,
+    ) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
@@ -504,6 +512,7 @@ impl FrontFixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some("https://127.0.0.1/v1".into()),
                     price_states: voice
@@ -543,26 +552,29 @@ impl FrontFixture {
             }),
         };
         let adapter = Arc::new(VoiceAdapter::default());
-        let services = crate::service::assemble(crate::service::AssemblyInputs {
-            voice_front: Some(front),
-            stream_engines: None,
-            realtime_engines: Some(
-                rows.iter()
-                    .map(|row| (row.key(), adapter.clone() as Arc<dyn RealtimeEngine>))
-                    .collect(),
-            ),
-            store: inputs.store.clone(),
-            clock: inputs.clock.clone(),
-            routing: inputs.routing.clone(),
-            vault: inputs.vault.clone(),
-            inventory: Default::default(),
-            context: directory.clone(),
-            engines: Default::default(),
-            catalog: inputs.catalog.clone(),
-            facts: rows.iter().map(|row| row.engine.clone()).collect(),
-            rows,
-            config: inputs.config.clone(),
-        })
+        let services = crate::service::assemble_with_budget(
+            crate::service::AssemblyInputs {
+                voice_front: Some(front),
+                stream_engines: None,
+                realtime_engines: Some(
+                    rows.iter()
+                        .map(|row| (row.key(), adapter.clone() as Arc<dyn RealtimeEngine>))
+                        .collect(),
+                ),
+                store: inputs.store.clone(),
+                clock: inputs.clock.clone(),
+                routing: inputs.routing.clone(),
+                vault: inputs.vault.clone(),
+                inventory: Default::default(),
+                context: directory.clone(),
+                engines: Default::default(),
+                catalog: inputs.catalog.clone(),
+                facts: rows.iter().map(|row| row.engine.clone()).collect(),
+                rows,
+                config: inputs.config.clone(),
+            },
+            budget,
+        )
         .unwrap();
         f.calls = services.calls.as_ref().unwrap().clone();
         let handler = crate::service::Handler::with_realtime(

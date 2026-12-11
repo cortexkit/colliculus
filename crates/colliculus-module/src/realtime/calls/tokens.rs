@@ -1,5 +1,8 @@
 use super::*;
-use colliculus_core::jobs::EngineBinding;
+use colliculus_core::{
+    budget::{self, Attribution, LiveHold},
+    jobs::{EngineBinding, PendingKey},
+};
 use cortexkit_role_media::usage::{UsageCaller, UsageDevice};
 
 pub(super) struct MintTarget {
@@ -7,6 +10,8 @@ pub(super) struct MintTarget {
     pub(super) adapter: Arc<dyn RealtimeEngine>,
     pub(super) base: String,
     pub(super) connect_url: String,
+    pub(super) budget_cost: u64,
+    pub(super) budget_attribution: Attribution,
 }
 
 impl Calls {
@@ -16,7 +21,8 @@ impl Calls {
         request: TokenRequest,
         lane: &Lane,
     ) -> Result<TokenAnswer, Refusal> {
-        self.token_from_route(principal, request, lane, None).await
+        self.token_from_route(principal, request, lane, None, Attribution::default())
+            .await
     }
 
     pub(crate) async fn token_from_route(
@@ -25,6 +31,7 @@ impl Calls {
         request: TokenRequest,
         lane: &Lane,
         device: Option<UsageDevice>,
+        budget_attribution: Attribution,
     ) -> Result<TokenAnswer, Refusal> {
         id(&request.call_id, "call_id")?;
         id(&request.agent_id, "agent_id")?;
@@ -67,7 +74,7 @@ impl Calls {
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(availability("unpriced"));
         }
-        if request.purpose == RealtimePurpose::VoiceFront {
+        let budget_cost = if request.purpose == RealtimePurpose::VoiceFront {
             let transcription = self
                 .inputs
                 .catalog
@@ -83,7 +90,10 @@ impl Calls {
             if !transcription.is_priced("rate.input_audio.per_second") {
                 return Err(availability("unpriced"));
             }
-        }
+            crate::budget::voice_minute(&entry, &transcription)
+        } else {
+            crate::budget::dictation_minute(&entry)
+        };
         let binding = declared.ok_or_else(|| availability("credential_unavailable"))?;
         let base = entry.wire_api.ok_or_else(|| availability("no_catalog"))?;
         // Clients need a usable vendor URL; fail before spending an admission or minting.
@@ -94,6 +104,8 @@ impl Calls {
             adapter,
             base,
             connect_url,
+            budget_cost,
+            budget_attribution,
         };
         let (send, receive) = oneshot::channel();
         let service = self.clone();
@@ -116,6 +128,33 @@ impl Calls {
         lane: Lane,
         device: Option<UsageDevice>,
     ) -> Result<TokenAnswer, Refusal> {
+        let budget_hold = if !target.binding.engine.local && self.budget.enabled() {
+            // Two overlapping mints must not both consume one card approval.
+            let _gate = self.token_budget_gate.lock().await;
+            let key = PendingKey::new(
+                "realtime.token",
+                &principal,
+                &request.call_id,
+                &request,
+                &target.budget_attribution,
+            )?;
+            let check = target.budget_attribution.request(
+                budget::mint_request_id(),
+                target.budget_cost,
+                Some(request.decision_id.clone()),
+            );
+            Some(
+                key.start_live(
+                    &self.inputs.store,
+                    self.inputs.clock.as_ref(),
+                    &self.budget,
+                    check,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let (fork, session) = if request.purpose == RealtimePurpose::VoiceFront {
             let (fork, session) = self
                 .prepare_front(&principal, &request, &target.binding.engine.model)
@@ -134,6 +173,7 @@ impl Calls {
                 session,
                 fork.clone(),
                 device,
+                budget_hold,
             )
             .await
         }
@@ -154,12 +194,14 @@ impl Calls {
         session: SessionConfig,
         fork: Option<front::Fork>,
         device: Option<UsageDevice>,
+        budget_hold: Option<LiveHold>,
     ) -> Result<TokenAnswer, Refusal> {
         let MintTarget {
             binding,
             adapter,
             base,
             connect_url,
+            ..
         } = target;
         let engine = binding.engine;
         let conversation = format!(
@@ -321,6 +363,7 @@ impl Calls {
                 attaches: 0,
                 spent: false,
                 fork,
+                budget_hold,
             }),
             changed: Notify::new(),
         });
@@ -344,7 +387,13 @@ impl Calls {
                 if done.is_some() { break; }
                 tokio::select! { _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(expires_at_ms.saturating_sub(service.now()).clamp(1, 1000))) => {} }
             }
-            let fork = token.state.lock().unwrap().fork.take();
+            let (fork, hold) = {
+                let mut state = token.state.lock().unwrap();
+                (state.fork.take(), state.budget_hold.take())
+            };
+            if let Some(hold) = hold {
+                hold.release().await;
+            }
             service.end_fork(fork).await;
             // Media 0.1.8 CONTRACT.md:463: unattached admissions lapse at routing
             // without renewals or terminal observations; only the lane slot is freed.
@@ -542,9 +591,22 @@ impl Calls {
         };
         match written {
             Ok(record) => {
-                let fork = token.state.lock().unwrap().fork.take();
+                let (fork, mut budget_hold) = {
+                    let mut state = token.state.lock().unwrap();
+                    (state.fork.take(), state.budget_hold.take())
+                };
+                if let Some(hold) = &mut budget_hold {
+                    hold.admitted(&token.admission.account.credential_id, now);
+                }
                 let permit = permit.into_call()?;
-                self.start_call(record, token.request.clone(), session, permit, fork);
+                self.start_call(
+                    record,
+                    token.request.clone(),
+                    session,
+                    permit,
+                    fork,
+                    budget_hold,
+                );
                 Ok(answer)
             }
             Err(error) => {

@@ -12,6 +12,46 @@ pub struct CatalogEntry {
     pub decommissioned: bool,
     pub wire_api: Option<String>,
     pub price_states: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pricing: Pricing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pricing {
+    pub usd: BTreeMap<String, Rate>,
+    pub video_tokens_per_second: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rate {
+    pub units: u64,
+    pub exponent: u8,
+    pub per: u64,
+}
+
+impl Rate {
+    /// Round fractional nanos up so small estimates do not silently become zero.
+    pub fn estimate(&self, quantity: u64, quantity_denominator: u64) -> u64 {
+        let mut numerator = u128::from(self.units) * u128::from(quantity);
+        if numerator == 0 || self.per == 0 || quantity_denominator == 0 {
+            return 0;
+        }
+        let mut denominator = u128::from(self.per) * u128::from(quantity_denominator);
+        if self.exponent <= 9 {
+            numerator = numerator.saturating_mul(10_u128.pow(u32::from(9 - self.exponent)));
+        } else {
+            let Some(scaled) = 10_u128
+                .checked_pow(u32::from(self.exponent - 9))
+                .and_then(|scale| denominator.checked_mul(scale))
+            else {
+                return 1;
+            };
+            denominator = scaled;
+        }
+        numerator
+            .div_ceil(denominator)
+            .min(u128::from(cortexkit_role_budget::MAX_NANOS)) as u64
+    }
 }
 
 impl CatalogEntry {

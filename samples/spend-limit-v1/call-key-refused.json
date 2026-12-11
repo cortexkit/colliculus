@@ -1,0 +1,28 @@
+{
+  "answer": {
+    "code": "spend_limit_reached",
+    "detail": {
+      "class": "transient",
+      "limit": {
+        "limit_nanos": 5000000000,
+        "period": "day",
+        "resets_at_ms": 2000000000000,
+        "scope": "overall",
+        "spent_nanos": 4999900000
+      },
+      "retry_after_ms": 1999999999000
+    },
+    "message": "The spending limit was reached."
+  },
+  "frame": "error",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "invented-agent",
+      "call_id": "invented-call",
+      "decision_id": "invented-decision",
+      "model": "gpt-realtime-2.1",
+      "purpose": "voice_front"
+    }
+  }
+}

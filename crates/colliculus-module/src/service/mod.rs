@@ -12,6 +12,8 @@ mod lifecycle;
 mod manifest;
 pub(crate) mod routing_transport;
 mod sets;
+#[cfg(all(test, feature = "test-fakes"))]
+pub(crate) use assembly::assemble_with_budget;
 pub use assembly::{assemble, AssemblyInputs};
 pub use handler::{Handler, Services, DESKTOP_APP_READER};
 pub use lifecycle::serve;

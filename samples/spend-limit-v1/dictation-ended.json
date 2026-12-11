@@ -1,0 +1,30 @@
+{
+  "answer": {
+    "failure": {
+      "class": "transient",
+      "code": "spend_limit_reached",
+      "detail": {
+        "limit_nanos": "5000000000",
+        "period": "day",
+        "resets_at_ms": "2000000000000",
+        "scope": "overall",
+        "spent_nanos": "4999900000"
+      },
+      "message": "The spending limit was reached.",
+      "retry_after_ms": 1999999939000
+    },
+    "segments": [
+      {
+        "segment": 0,
+        "text": "a final",
+        "words": []
+      },
+      {
+        "segment": 1,
+        "text": "last words",
+        "words": []
+      }
+    ]
+  },
+  "frame": "response"
+}

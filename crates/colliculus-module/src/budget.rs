@@ -1,0 +1,187 @@
+use crate::{
+    catalog::{CatalogEntry, CatalogService, CatalogValue},
+    peers::PeerTransport,
+    service::routing_transport::CapabilityTransport,
+};
+use async_trait::async_trait;
+use colliculus_core::budget::{Attribution, BatchEstimator, Budget, Owner, BOUND};
+use colliculus_engines::rows::reservation::{
+    image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
+    GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
+    GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE,
+};
+use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT};
+use cortexkit_role_media::{
+    describe::Engine,
+    jobs::{JobInput, SubmitRequest},
+};
+use std::sync::Arc;
+use subc_client_rs::{CallOptions, SubcConsumer};
+use subc_protocol::{scope::ScopeStamp, BindIdentity};
+
+const INPUT_AUDIO_SECONDS: &str = "rate.input_audio.per_second";
+const INPUT_AUDIO: &str = "rate.input_audio";
+const INPUT_TEXT: &str = "rate.input";
+const OUTPUT_AUDIO: &str = "rate.output_audio";
+const OUTPUT_IMAGE: &str = "rate.output_image";
+
+struct SpendingTracker(CapabilityTransport);
+
+pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Budget {
+    options.timeout = BOUND;
+    options.route_retry_deadline = BOUND;
+    Budget::new(Arc::new(SpendingTracker(
+        CapabilityTransport::with_consumer(
+            consumer,
+            CONTRACT,
+            BindIdentity::new("colliculus", "peers"),
+            options,
+        ),
+    )))
+}
+
+#[async_trait]
+impl Owner for SpendingTracker {
+    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict> {
+        let body = self
+            .0
+            .call(VERDICT, serde_json::to_value(request).ok()?)
+            .await
+            .ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    async fn release(&self, request: ReleaseRequest) {
+        let _ = self.0.call(RELEASE, serde_json::json!(request)).await;
+    }
+}
+
+pub fn attribution(scope: Option<&ScopeStamp>) -> Attribution {
+    scope.map_or_else(Attribution::default, |scope| Attribution {
+        agent_id: scope
+            .attributes
+            .on_behalf_of_agent
+            .clone()
+            .or_else(|| scope.attributes.agent_id.clone()),
+        project_id: scope.project_id.clone(),
+    })
+}
+
+fn estimate(entry: &CatalogEntry, key: &str, quantity: u64, denominator: u64) -> Option<u64> {
+    if entry
+        .price_states
+        .get(key)
+        .is_some_and(|state| state == "stated_zero")
+    {
+        return Some(0);
+    }
+    Some(entry.pricing.usd.get(key)?.estimate(quantity, denominator))
+}
+
+fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    Some(
+        left?
+            .saturating_add(right?)
+            .min(cortexkit_role_budget::MAX_NANOS),
+    )
+}
+
+fn estimate_job(
+    entry: &CatalogEntry,
+    engine: &Engine,
+    request: &SubmitRequest,
+    ms: Option<u64>,
+) -> Option<u64> {
+    match &request.input {
+        JobInput::Transcribe(_) => {
+            let ms = ms?;
+            estimate(entry, INPUT_AUDIO_SECONDS, ms, 1000).or_else(|| {
+                estimate(
+                    entry,
+                    INPUT_AUDIO,
+                    ms.saturating_mul(GEMINI_TRANSCRIBE_TOKENS_PER_SECOND),
+                    1000,
+                )
+            })
+        }
+        JobInput::Synthesize(input) => {
+            let chars = input.text.chars().count() as u64;
+            estimate(entry, "rate.input.per_character", chars, 1).or_else(|| {
+                add(
+                    estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
+                    estimate(
+                        entry,
+                        OUTPUT_AUDIO,
+                        chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
+                        GEMINI_TTS_CHARS_PER_SECOND,
+                    ),
+                )
+            })
+        }
+        JobInput::Image(input) => {
+            let tokens = image_tokens(
+                &engine.provider,
+                &engine.model,
+                &input.size,
+                input.quality.as_deref(),
+            )?;
+            estimate(entry, OUTPUT_IMAGE, tokens, 1)
+        }
+        JobInput::Video(input) => {
+            estimate(entry, "rate.output_video.per_second", input.duration_s, 1).or_else(|| {
+                let per_second = entry
+                    .pricing
+                    .video_tokens_per_second
+                    .get(input.resolution.as_deref().unwrap_or("720p"))?;
+                estimate(
+                    entry,
+                    "rate.output_video",
+                    input.duration_s.saturating_mul(*per_second),
+                    1,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+impl BatchEstimator for CatalogService {
+    fn estimate(&self, engine: &Engine, request: &SubmitRequest, ms: Option<u64>) -> u64 {
+        self.record(&engine.provider, &engine.model)
+            .ok()
+            .flatten()
+            .and_then(|record| match record.value {
+                CatalogValue::Entry(entry) => estimate_job(&entry, engine, request, ms),
+                CatalogValue::Tombstone => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+pub fn dictation_minute(entry: &CatalogEntry) -> u64 {
+    estimate(entry, INPUT_AUDIO_SECONDS, 60, 1).unwrap_or(0)
+}
+
+pub fn voice_minute(entry: &CatalogEntry, transcription: &CatalogEntry) -> u64 {
+    add(
+        estimate(transcription, INPUT_AUDIO_SECONDS, 60, 1),
+        add(
+            estimate(
+                entry,
+                INPUT_AUDIO,
+                GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE.0,
+                1,
+            ),
+            estimate(
+                entry,
+                OUTPUT_AUDIO,
+                GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE.1,
+                1,
+            ),
+        ),
+    )
+    .unwrap_or(0)
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+pub(crate) mod tests;

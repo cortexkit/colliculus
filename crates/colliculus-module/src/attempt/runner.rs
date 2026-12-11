@@ -213,6 +213,7 @@ mod identity_tests {
                 request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
                 account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+                budget_request_id: None,
             };
             runner
                 .pending
@@ -248,6 +249,7 @@ mod identity_tests {
             &crate::catalog::CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(crate::catalog::CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: row
@@ -284,7 +286,8 @@ mod identity_tests {
             job_id: "future-provider-job".into(), principal: "fixture".into(),
             request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
             account_provider: row.engine.provider.clone(),
-                engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+            engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+            budget_request_id: None,
         };
         runner
             .pending
@@ -1134,7 +1137,12 @@ impl AttemptRunner {
             .now_ms()
             .saturating_add(self.config.vendor_timeout_s.saturating_mul(1_000));
         let reply = tokio::select! {
-            result = engine.run(request) => result,
+            result = async {
+                if job.budget_request_id.is_some() {
+                    self.services.usage.mark_budget_sent(&job.job_id)?;
+                }
+                engine.run(request).await
+            } => result,
             _ = self.wait_until(&job.job_id, due) => Ok(EngineReport::new(Err(EngineFailure::Classified {
                 outcome: ClassifiedOutcome::Unavailable, message: "vendor reply timed out".into(), provider_code: None, retry_after_ms: Some(5_000),
             }), None, None, duration)),

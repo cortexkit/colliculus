@@ -21,6 +21,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 mod release;
+mod spend;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -362,6 +363,9 @@ impl Fixture {
         Self::with_clock(Arc::new(SystemClock))
     }
     fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self::with_budget(clock, Default::default())
+    }
+    fn with_budget(clock: Arc<dyn Clock>, budget: colliculus_core::budget::Budget) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
@@ -377,6 +381,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some("http://127.0.0.1/v1".into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
@@ -396,23 +401,26 @@ impl Fixture {
             hang_setup: AtomicBool::new(false),
             open_failure: Mutex::default(),
         });
-        let streams = Arc::new(Streams::new(StreamInputs {
-            store: store.clone(),
-            clock: clock.clone(),
-            routing: peers.clone(),
-            vault: peers.clone(),
-            catalog: Arc::new(CatalogService::new(
-                store,
-                Arc::new(crate::catalog::fake::RecordingCatalog::default()),
-            )),
-            declared: Arc::new(RwLock::new(vec![row.engine.clone().into()])),
-            rows: vec![row],
-            config: Config {
-                vendor_timeout_s: 1,
-                renewal_retry_ms: 100,
-                ..Config::default()
-            },
-        }));
+        let streams = Arc::new(
+            Streams::new(StreamInputs {
+                store: store.clone(),
+                clock: clock.clone(),
+                routing: peers.clone(),
+                vault: peers.clone(),
+                catalog: Arc::new(CatalogService::new(
+                    store,
+                    Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                )),
+                declared: Arc::new(RwLock::new(vec![row.engine.clone().into()])),
+                rows: vec![row],
+                config: Config {
+                    vendor_timeout_s: 1,
+                    renewal_retry_ms: 100,
+                    ..Config::default()
+                },
+            })
+            .with_budget(budget),
+        );
         *streams.adapter.lock().unwrap() = Some(adapter.clone());
         Self {
             streams,
@@ -1222,6 +1230,7 @@ async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed
         &CatalogAnswer {
             resolved_at_ms: Some(1),
             value: CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: Some("http://127.0.0.1/v1".into()),
                 price_states: [("rate.input_audio.per_second".into(), "unpriced".into())].into(),

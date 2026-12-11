@@ -1,0 +1,330 @@
+use super::*;
+use cortexkit_role_budget::{Kind, Period, Scope, SpendLimit};
+use std::{collections::VecDeque, sync::Mutex};
+use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+fn sample_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1")
+}
+
+pub(crate) fn sample(name: &str, value: serde_json::Value) {
+    let path = sample_dir().join(name);
+    let served = serde_json::to_string_pretty(&value).unwrap() + "\n";
+    if std::env::var_os("UPDATE_SPEND_LIMIT_SAMPLES").is_some() {
+        std::fs::write(path, served).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            served,
+            "{name} drifted"
+        );
+    }
+}
+
+pub(crate) fn error_frame(outcome: subc_client_rs::HandlerOutcome) -> serde_json::Value {
+    let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = outcome
+    else {
+        panic!("expected a request refusal");
+    };
+    serde_json::json!({"code":code,"message":message,"detail":detail})
+}
+
+#[test]
+fn spend_limit_sample_inventory_and_checksums() {
+    use sha2::{Digest, Sha256};
+    if std::env::var_os("UPDATE_SPEND_LIMIT_SAMPLES").is_some() {
+        return;
+    }
+    let names = [
+        "README.md",
+        "call-ended.json",
+        "call-key-refused.json",
+        "dictation-ended.json",
+        "voice-message-card.json",
+        "voice-message-refused.json",
+    ];
+    let dir = sample_dir();
+    let mut files = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "README.md",
+            "SHA256SUMS",
+            "call-ended.json",
+            "call-key-refused.json",
+            "dictation-ended.json",
+            "voice-message-card.json",
+            "voice-message-refused.json"
+        ]
+    );
+    let checksum: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                "{:x}  {name}\n",
+                Sha256::digest(std::fs::read(dir.join(name)).unwrap())
+            )
+        })
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        checksum
+    );
+}
+
+pub(crate) fn limit() -> SpendLimit {
+    SpendLimit::new(
+        Scope::Overall,
+        Period::Day,
+        5_000_000_000,
+        4_999_900_000,
+        2_000_000_000_000,
+    )
+}
+
+pub(crate) enum Answer {
+    Verdict(Verdict),
+    Absent,
+    Slow,
+}
+
+impl From<Verdict> for Answer {
+    fn from(verdict: Verdict) -> Self {
+        Self::Verdict(verdict)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Fake {
+    responses: Mutex<VecDeque<Answer>>,
+    pub requests: Mutex<Vec<VerdictRequest>>,
+    pub releases: Mutex<Vec<String>>,
+    requested: tokio::sync::Notify,
+}
+
+impl Fake {
+    pub fn new(answers: impl IntoIterator<Item = impl Into<Answer>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(answers.into_iter().map(Into::into).collect()),
+            ..Self::default()
+        })
+    }
+
+    pub fn client(self: &Arc<Self>) -> Budget {
+        Budget::new(self.clone())
+    }
+
+    pub async fn wait_for_calls(&self, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let changed = self.requested.notified();
+                if self.requests.lock().unwrap().len() >= count {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("budget check never ran");
+    }
+}
+
+#[async_trait]
+impl Owner for Fake {
+    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict> {
+        request.validate().unwrap();
+        self.requests.lock().unwrap().push(request);
+        self.requested.notify_one();
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected verdict call");
+        match next {
+            Answer::Verdict(verdict) => Some(verdict),
+            Answer::Absent => None,
+            Answer::Slow => std::future::pending().await,
+        }
+    }
+
+    async fn release(&self, request: ReleaseRequest) {
+        self.releases.lock().unwrap().push(request.hold_id);
+    }
+}
+
+#[derive(Clone, Default)]
+struct WarnCount(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> Layer<S> for WarnCount {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        if *event.metadata().level() == tracing::Level::WARN
+            && event.metadata().target() == "colliculus_core::budget"
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
+    use std::sync::atomic::Ordering;
+    let fake = Fake::new([
+        Answer::Absent,
+        Answer::Slow,
+        Answer::Absent,
+        Verdict::allow().into(),
+        Answer::Slow,
+        Answer::Absent,
+    ]);
+    let client = fake.client();
+    let warnings = WarnCount::default();
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let request = || VerdictRequest::new("test-request", Kind::Media, 10);
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    let before = tokio::time::Instant::now();
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(before.elapsed(), std::time::Duration::from_millis(300));
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(client.check(request()).await.unwrap(), None);
+    assert_eq!(warnings.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages() {
+    use colliculus_core::budget::LiveHold;
+    let fake = Fake::new([
+        Verdict::allow().into(),
+        Verdict::allow_with_hold("fixture-hold", 500_000).into(),
+        Answer::Slow,
+        Verdict::Refuse { limit: limit() }.into(),
+    ]);
+    let client = fake.client();
+    let mut hold = LiveHold::start(&client, VerdictRequest::new("base", Kind::Media, 10))
+        .await
+        .unwrap();
+    hold.admitted("fixture-credential-id", 0);
+    assert!(!hold.due(59_999));
+    assert!(hold.due(60_000));
+    hold.extend(60_000).await.unwrap();
+    hold.extend(120_000).await.unwrap();
+    assert_eq!(hold.extend(180_000).await.unwrap_err().limit, limit());
+    hold.release().await;
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect::<Vec<_>>(),
+        ["base", "base", "base:minute-2", "base:minute-3"]
+    );
+    assert_eq!(
+        requests[1].credential_id.as_deref(),
+        Some("fixture-credential-id")
+    );
+    assert!(requests[..2].iter().all(|r| r.hold_id.is_none()));
+    assert!(requests[2..]
+        .iter()
+        .all(|r| r.hold_id.as_deref() == Some("fixture-hold")));
+    assert_eq!(*fake.releases.lock().unwrap(), ["fixture-hold"]);
+}
+
+#[test]
+fn estimates_use_catalog_units_without_rounding_down_fractional_nanos() {
+    use colliculus_core::catalog::{Pricing, Rate};
+    use colliculus_engines::rows::compiled_rows;
+    use serde_json::json;
+
+    let rows = compiled_rows().unwrap();
+    let price = |units, exponent, per| Rate {
+        units,
+        exponent,
+        per,
+    };
+    let entry = CatalogEntry {
+        decommissioned: false,
+        wire_api: None,
+        price_states: Default::default(),
+        pricing: Pricing {
+            usd: [
+                ("rate.input_audio.per_second".into(), price(60, 6, 60)),
+                ("rate.input.per_character".into(), price(3, 5, 1)),
+                ("rate.output_image".into(), price(4, 0, 1_000_000)),
+                ("rate.output_video".into(), price(5, 0, 1_000_000)),
+            ]
+            .into(),
+            video_tokens_per_second: [("720p".into(), 280)].into(),
+        },
+    };
+    let estimate = |model, kind, input, ms| {
+        let engine = &rows
+            .iter()
+            .find(|row| row.engine.model == model && row.engine.kind.as_str() == kind)
+            .unwrap()
+            .engine;
+        let request: SubmitRequest = serde_json::from_value(
+            json!({"client_job_id":"fixture","kind":kind,"model":model,"input":input}),
+        )
+        .unwrap_or_else(|error| panic!("{model} estimate fixture: {error}"));
+        estimate_job(&entry, engine, &request, ms).unwrap()
+    };
+    assert_eq!(
+        estimate(
+            "gpt-transcribe",
+            "transcribe",
+            json!({"audio":{"mime":"audio/wav","bytes":1,"sha256":"0".repeat(64),"data":"AA=="}}),
+            Some(1234)
+        ),
+        1234
+    );
+    assert_eq!(
+        estimate(
+            "eleven_flash_v2_5",
+            "synthesize",
+            json!({"text":"éx","voice":"fixture","format":"audio/mpeg"}),
+            None
+        ),
+        60_000
+    );
+    assert_eq!(
+        estimate(
+            "gpt-image-2.6-flare",
+            "image",
+            json!({"prompt":"a fox","size":"1536x1024"}),
+            None
+        ),
+        9_984_000
+    );
+    assert_eq!(
+        estimate(
+            "gemini-nano-banana-3",
+            "image",
+            json!({"prompt":"a fox","size":"1:1","quality":"4K"}),
+            None
+        ),
+        17_920_000
+    );
+    assert_eq!(
+        estimate(
+            "gemini-omni-1.2-flash",
+            "video",
+            json!({"prompt":"a fox","duration_s":4}),
+            None
+        ),
+        5_600_000
+    );
+    assert_eq!(dictation_minute(&entry), 60_000);
+    assert_eq!(price(3, 10, 2).estimate(1, 1), 1);
+}

@@ -177,6 +177,7 @@ impl CatalogEngine {
         CatalogAnswer {
             resolved_at_ms: Some(10),
             value: CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: Some(self.wire_api.clone()),
                 price_states: self

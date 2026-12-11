@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
 mod served;
+mod spend;
 
 #[derive(Clone)]
 struct PeerClock(RecordingRoutingPeer);
@@ -57,6 +58,7 @@ struct FixtureOptions {
     /// Leave the runner without routing's describe, as a job admitted before
     /// the background startup describe lands would find it.
     skip_startup_describe: bool,
+    budget: colliculus_core::budget::Budget,
 }
 
 impl Fixture {
@@ -132,26 +134,29 @@ impl Fixture {
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
         let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
         let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
-        let services = assemble(AssemblyInputs {
-            voice_front: None,
-            stream_engines: None,
-            realtime_engines: None,
-            store: store.clone(),
-            clock,
-            routing: Arc::new(client(routing.clone())),
-            vault: vault_service,
-            inventory: inventory.clone(),
-            context,
-            engines: [(
-                (fact.kind.clone(), provider.into(), "fixture-model".into()),
-                engine,
-            )]
-            .into(),
-            rows,
-            catalog,
-            facts: vec![fact],
-            config,
-        })
+        let services = crate::service::assemble_with_budget(
+            AssemblyInputs {
+                voice_front: None,
+                stream_engines: None,
+                realtime_engines: None,
+                store: store.clone(),
+                clock,
+                routing: Arc::new(client(routing.clone())),
+                vault: vault_service,
+                inventory: inventory.clone(),
+                context,
+                engines: [(
+                    (fact.kind.clone(), provider.into(), "fixture-model".into()),
+                    engine,
+                )]
+                .into(),
+                rows,
+                catalog,
+                facts: vec![fact],
+                config,
+            },
+            options.budget,
+        )
         .unwrap();
         if !options.skip_startup_describe {
             services.routing.role_describe().await.unwrap();
@@ -312,6 +317,7 @@ async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
             &CatalogAnswer {
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
@@ -405,6 +411,7 @@ async fn never_invalid_key_rule_preserves_billing_but_does_not_report_openai_401
             &CatalogAnswer {
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some(server.uri()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
@@ -478,6 +485,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             true,
             true,
             Some(CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: true,
                 wire_api: Some("http://127.0.0.1".into()),
                 price_states: Default::default(),
@@ -490,6 +498,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             true,
             true,
             Some(CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: None,
                 price_states: Default::default(),
@@ -502,6 +511,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             true,
             true,
             Some(CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: Some("http://127.0.0.1".into()),
                 price_states: Default::default(),
