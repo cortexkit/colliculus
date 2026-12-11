@@ -1,6 +1,6 @@
 use super::{Code, ImageError, NAME};
 use cortexkit_role_tool_provider::{
-    catalog::{schema_digest, CapabilityGuide, CatalogTool},
+    catalog::{schema_digest, CapabilityGuide, CatalogTool, Reply},
     result::ResultFormat,
 };
 use serde::Deserialize;
@@ -39,6 +39,7 @@ pub(in crate::service) fn catalog_tool() -> CatalogTool {
         subc_protocol::call_mode::CallMode::Codemode,
     ])
     .with_result_format(ResultFormat::ToolResultV1)
+    .with_reply(Reply::new(super::release::REPLY_MS))
     .with_execution_mode(cortexkit_role_tool_provider::reply_custody::ExecutionMode::Unfenceable)
 }
 

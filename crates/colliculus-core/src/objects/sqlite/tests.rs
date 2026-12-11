@@ -496,6 +496,27 @@ async fn job_references_wait_for_all_jobs_and_extend_from_latest_end_or_read() {
 }
 
 #[tokio::test]
+async fn output_reference_belongs_to_the_job_even_after_it_ends() {
+    let f = Fixture::new();
+    f.complete().await;
+    let before = f.snapshot();
+    assert!(!f.service.referenced_by_job(ID, "first-job").unwrap());
+    assert_eq!(f.snapshot(), before);
+
+    f.service
+        .reference_for_job("alice", ID, "first-job")
+        .await
+        .unwrap();
+    f.service.job_ended("first-job", 100).await.unwrap();
+    assert!(f.service.referenced_by_job(ID, "first-job").unwrap());
+    assert!(!f.service.referenced_by_job(ID, "second-job").unwrap());
+    assert!(!f
+        .service
+        .referenced_by_job("other-object", "first-job")
+        .unwrap());
+}
+
+#[tokio::test]
 async fn failed_commit_transaction_rolls_back_the_object_and_upload_together() {
     let f = Fixture::new();
     f.append(0, BYTES).await.unwrap();

@@ -10,7 +10,7 @@ use subc_client_rs::{
 use subc_protocol::{scope::ScopeSelector, BindIdentity, RouteTarget};
 use tokio::time::{sleep_until, Instant};
 
-const PREFLIGHT: Duration = Duration::from_secs(10);
+use super::release::PREFLIGHT;
 pub(super) const STEP: Duration = Duration::from_secs(5);
 const ATTRIBUTION: &str = "scope-on-behalf-of/v1";
 const WORKER_RUNS: &str = "worker-runs/v1";
@@ -18,8 +18,7 @@ pub(super) const CARD_PRESENCE: &str = "card-presence/v1";
 pub(super) const CARD_NO_ANSWER: &str = "card-no-answer/v1";
 const CARD_REQUESTER: &str = "card-requester-colliculus/v1";
 
-// Set only after the serving Prefrontal advertises module-made artifacts.
-pub(super) const ARTIFACT_CAPABILITY: Option<&str> = None;
+pub(super) const ARTIFACT_CAPABILITY: &str = "artifact-module-maker/v1";
 
 #[async_trait]
 pub(super) trait Peers: Send + Sync {
@@ -137,7 +136,6 @@ pub(super) struct Preflight {
 impl Preflight {
     pub(super) async fn run(
         peers: &dyn Peers,
-        artifact_capability: Option<&str>,
         subject: &Subject,
         args: &super::Arguments,
         ask: bool,
@@ -152,9 +150,7 @@ impl Preflight {
             peers.catalog(),
         )
         .await?;
-        if !artifact_capability.is_some_and(|capability| {
-            live(&modules, "prefrontal").is_some_and(|entry| declares(entry, capability))
-        }) {
+        if !live(&modules, "prefrontal").is_some_and(|entry| declares(entry, ARTIFACT_CAPABILITY)) {
             return Err(Code::ArtifactUnavailable.into());
         }
         if !live(&modules, "striatum").is_some_and(|entry| {

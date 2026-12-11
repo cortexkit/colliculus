@@ -36,6 +36,7 @@ What you need:
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
 - **On the phone:** voice messages, dictation and calls, through the phone app.
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Calls and dictation use OpenAI's realtime models.
+- **Make images (`generate_image`):** on supported installations, ask an Alfonso to make up to four new images from a written prompt. Each typically costs about $0.02–0.04, depending on the engine. An Alfonso talking directly with you can show a saved image in chat, attach it to an ask, or read the artifact into a project file. A worker carrying out a delegated task gets images only in the tool reply, subject to its size limit. Editing existing images isn't supported. If an image was billed or is still pending, trying again starts a new purchase.
 - **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending the name list raised correct names from about 50% to between 91% and 100%, depending on the engine.
 
 ## Security
@@ -45,7 +46,7 @@ What you need:
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
 - **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
-- **Approvals:** Voice and Media asks for none. Spending is limited by your provider accounts and by AI Model Routing.
+- **Approvals:** At Locked, Voice and Media asks before an Alfonso makes images. It does not ask before the other media jobs. Spending is limited by your provider accounts and by AI Model Routing.
 - **Known limits:** speech providers receive what you say. Calls run on your OpenAI account's realtime model and cost the most of these features: as of December 2026, about $0.14 for a short call, against about a tenth of a cent for a 30-second voice message.
 
 ## Settings
@@ -78,7 +79,23 @@ Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
 
 Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. Default: `true`.
 
-You can also set privacy rules for speech synthesis (`/privacy/synthesize`), images (`/privacy/image`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
+### `/privacy/image`
+
+When unset, images use `media: remote_allowed` and `bias_remote: false` at every safety level, with no fallback to `/privacy/transcribe`. At Locked, the `/image/approval` card is the gate. If you set an image privacy rule, give both fields below.
+
+### `/privacy/image/media`
+
+`remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests before any card because there is no local image engine. Allowing a card never overrides `local_only`.
+
+### `/privacy/image/bias_remote`
+
+Not used: an image prompt carries no name list.
+
+### `/image/approval`
+
+`card` asks once per image request, even when it asks for several images; `none` runs without asking. Locked uses `card`; the other safety levels default to `none`.
+
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
 
 ### `/privacy/media`
 

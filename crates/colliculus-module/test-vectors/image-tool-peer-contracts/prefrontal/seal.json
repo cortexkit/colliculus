@@ -1,0 +1,17 @@
+{
+  "reply": {
+    "result": {
+      "artifact_id": "<stream-artifact>",
+      "byte_count": 117,
+      "digest": "6bb0dcedbb4d12e2d621af685600accde8915cecc24856f974e49fe9d079d477",
+      "sealed": true
+    }
+  },
+  "request": {
+    "method": "artifact.seal",
+    "params": {
+      "artifact_id": "<stream-artifact>"
+    }
+  },
+  "tag": "artifact-module-maker-v1"
+}

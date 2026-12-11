@@ -1,0 +1,19 @@
+{
+  "reply": {
+    "result": {
+      "artifact_id": "<stream-artifact>",
+      "chunk_bytes": 47613,
+      "max_bytes": 1073741824
+    }
+  },
+  "request": {
+    "method": "artifact.create",
+    "params": {
+      "kind": "file",
+      "mime": "image/png",
+      "size": 117,
+      "title": "tiles.png"
+    }
+  },
+  "tag": "artifact-module-maker-v1"
+}

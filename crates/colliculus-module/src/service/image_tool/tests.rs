@@ -1,8 +1,9 @@
 use super::*;
 use crate::peers::PeerError;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     jobs::{JobRunner, LaneOptions, RunJob, ToolJobTask},
-    objects::Objects,
+    objects::{ObjectService, Objects},
     routing::StubRouting,
     store::Store,
 };
@@ -10,6 +11,7 @@ use cortexkit_role_media::{
     describe::{Engine, LatencyClass},
     errors::{Failure, RefusalClass},
     jobs::{ImageOutput, JobOutput},
+    objects::{MediaValue, OutputObject},
 };
 use cortexkit_role_routing::{
     account::{
@@ -19,9 +21,11 @@ use cortexkit_role_routing::{
     wire::reply_body,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     future::pending,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use subc_client_rs::CatalogEntry;
 use subc_protocol::{
@@ -31,7 +35,20 @@ use subc_protocol::{
 };
 use tokio::sync::oneshot;
 
-const ARTIFACT_FIXTURE: &str = "fixture-artifacts/v1";
+mod delivery;
+
+pub(in crate::service) fn record_sample(name: &str, body: &Value) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/image-tool-peer-contracts")
+        .join(name);
+    let body = serde_json::to_string(body).unwrap() + "\n";
+    if std::env::var_os("UPDATE_IMAGE_TOOL_SAMPLES").is_some() {
+        std::fs::write(path, body).unwrap();
+    } else {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), body, "{name}");
+    }
+}
+
 const AGENT: &str = "stamped-alfonso";
 
 struct TestClock(Instant);
@@ -199,6 +216,9 @@ impl Drop for Route {
 #[async_trait]
 impl PeerTransport for Route {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        if method.starts_with("artifact.") {
+            assert_eq!(self.module, "prefrontal");
+        }
         self.wire.record(method, params.clone());
         if let Some(value) = self.wire.response(method).await? {
             return Ok(serde_json::to_vec(&value).unwrap());
@@ -210,6 +230,8 @@ impl PeerTransport for Route {
             "consent.request" => include_bytes!("../../../test-vectors/image-tool-peer-contracts/consent-file-reply.json").to_vec(),
             "consent.await" | "consent.get" => serde_json::to_vec(&record("answered", Some("allow_once"), true)).unwrap(),
             "consent.withdraw" => serde_json::to_vec(&record("withdrawn", None, false)).unwrap(),
+            "artifact.create" => serde_json::to_vec(&json!({"result":{"artifact_id":"art_0000000000000001","sealed":true}})).unwrap(),
+            "artifact.append" => serde_json::to_vec(&json!({"result":{"landed_offset":params["offset"]}})).unwrap(),
             _ => panic!("unexpected call to {method}"),
         })
     }
@@ -274,8 +296,10 @@ type JobAnswer = (
 
 struct Runner {
     store: Arc<Mutex<Store>>,
+    objects: Arc<Objects>,
     wire: Arc<Wire>,
     script: Mutex<VecDeque<JobAnswer>>,
+    wrap_next: AtomicBool,
 }
 
 #[async_trait]
@@ -315,7 +339,26 @@ impl JobRunner for Runner {
         if let Some(code) = vendor_code {
             task.record_classified_provider_code(code);
         }
-        result
+        let output = result?;
+        let prepare = |output| {
+            self.objects
+                .prepare_output(TOOL_PRINCIPAL, &job.job_id, output)
+        };
+        let output = prepare(output)
+            .await
+            .map_err(|_| failure("object_store_unavailable"))?;
+        if self.wrap_next.swap(false, Ordering::SeqCst) {
+            let mut json = serde_json::to_vec(&output).unwrap();
+            json.resize(cortexkit_role_media::MESSAGE_MAX + 1, b' ');
+            prepare(JobOutput::Object(OutputObject::new(inline_media(
+                "application/json",
+                &json,
+            ))))
+            .await
+            .map_err(|_| failure("object_store_unavailable"))
+        } else {
+            Ok(output)
+        }
     }
 
     async fn settle(&self, _: &[String]) -> Vec<String> {
@@ -324,7 +367,32 @@ impl JobRunner for Runner {
 }
 
 fn output() -> JobOutput {
-    JobOutput::Image(ImageOutput::new(vec![]))
+    image_output(&pixel())
+}
+
+fn pixel() -> Vec<u8> {
+    let vector: Value = serde_json::from_slice(include_bytes!(
+        "../../../test-vectors/image-tool-peer-contracts/prefrontal/create-inline.json"
+    ))
+    .unwrap();
+    STANDARD
+        .decode(vector["request"]["params"]["bytes_b64"].as_str().unwrap())
+        .unwrap()
+}
+
+fn inline_media(mime: &str, bytes: &[u8]) -> MediaValue {
+    MediaValue::new(
+        mime.into(),
+        bytes.len() as u64,
+        format!("{:x}", Sha256::digest(bytes)),
+    )
+    .with_data(STANDARD.encode(bytes))
+}
+
+fn image_output(bytes: &[u8]) -> JobOutput {
+    JobOutput::Image(ImageOutput::new(vec![inline_media("image/png", bytes)
+        .with_width(1)
+        .with_height(1)]))
 }
 
 fn failure(code: &str) -> Failure {
@@ -378,7 +446,7 @@ impl Fixture {
         let clock: Arc<dyn Clock> = Arc::new(TestClock(Instant::now()));
         let wire = Arc::new(Wire::default());
         *wire.catalog.lock().unwrap() = vec![
-            entry("prefrontal", &[ARTIFACT_FIXTURE]),
+            entry("prefrontal", &[peers::ARTIFACT_CAPABILITY]),
             entry("striatum", &["scope-on-behalf-of/v1", "worker-runs/v1"]),
             entry(
                 "cingulate",
@@ -389,10 +457,13 @@ impl Fixture {
                 ],
             ),
         ];
+        let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
         let runner = Arc::new(Runner {
             store: store.clone(),
+            objects: objects.clone(),
             wire: wire.clone(),
             script: Mutex::default(),
+            wrap_next: AtomicBool::new(false),
         });
         let binding = Engine::new(
             Kind::Image,
@@ -417,7 +488,7 @@ impl Fixture {
                 queue_full_retry_ms: config.queue_full_retry_ms,
                 ..Default::default()
             },
-            Arc::new(Objects::new(store, clock.clone())),
+            objects.clone(),
             Arc::new(StubRouting),
             Some(runner.clone()),
         ));
@@ -426,6 +497,7 @@ impl Fixture {
             clock,
             lane: Lane {
                 jobs,
+                objects,
                 bindings,
                 pause_after_first_submit: None,
             },
@@ -433,14 +505,23 @@ impl Fixture {
                 wire: wire.clone(),
                 local,
             }),
-            artifact_capability: Some(ARTIFACT_FIXTURE),
-            delivery: Some(Arc::new(DeliveryFake(wire.clone()))),
+            delivery: Arc::new(DeliveryFake(wire.clone())),
         };
         Self {
             image: Arc::new(image),
             wire,
             runner,
         }
+    }
+
+    pub(in crate::service) fn with_image_delivery(mut self, reply_limit: usize) -> Self {
+        let tools = Arc::get_mut(&mut self.image).unwrap();
+        tools.delivery = Arc::new(super::delivery::ImageDelivery {
+            jobs: tools.lane.jobs.clone(),
+            objects: tools.lane.objects.clone(),
+            reply_limit,
+        });
+        self
     }
 
     fn pause_after_first_submit(&mut self) -> Arc<tokio::sync::Notify> {
@@ -458,7 +539,7 @@ impl Fixture {
 
     async fn invoke(&self, stamp: Option<&ScopeStamp>, args: Value) -> Result<Value, ErrorBody> {
         self.image
-            .invoke(stamp, args, None, never())
+            .invoke(stamp, args, None, ReplyMode::Media, never())
             .await
             .map(|body| serde_json::from_slice(&body).unwrap())
     }
@@ -470,7 +551,11 @@ impl Fixture {
         cancel: Cancel,
     ) -> tokio::task::JoinHandle<Result<Vec<u8>, ErrorBody>> {
         let image = self.image.clone();
-        tokio::spawn(async move { image.invoke(Some(&stamp), args, None, cancel).await })
+        tokio::spawn(async move {
+            image
+                .invoke(Some(&stamp), args, None, ReplyMode::Media, cancel)
+                .await
+        })
     }
 }
 

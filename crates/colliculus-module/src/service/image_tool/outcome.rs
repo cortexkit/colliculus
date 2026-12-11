@@ -19,6 +19,7 @@ macro_rules! codes {
 codes! {
     InvalidInput => ("invalid_input", "Check the image arguments.", false),
     NotAdmitted => ("not_admitted", "Only an Alfonso or its worker can make images.", false),
+    MediaReplyRequired => ("not_admitted", "Worker runs need a tool route that can return images.", false),
     ApprovalDeclined => ("approval_declined", "The image request wasn't approved.", false),
     ApprovalUnavailable => ("approval_unavailable", "Image approval was unavailable.", true),
     PrivacyLocalOnly => ("privacy_local_only", "Images must stay on your devices, but no local image engine is available.", false),
@@ -32,7 +33,6 @@ codes! {
     VendorBilling => ("vendor_billing", "The image engine reported a billing problem.", false),
     EngineUnavailable => ("engine_unavailable", "The image engine couldn't sign in.", false),
     BadOutput => ("bad_output", "The engine didn't return a usable image.", false),
-    #[allow(dead_code, reason = "The artifact stage maps unreadable outputs")]
     OutputUnavailable => ("output_unavailable", "Couldn't read the finished image.", true),
     ReplyTooLarge => ("reply_too_large", "The image doesn't fit in the reply.", false),
     TimedOut => ("timed_out", "The image request ran out of time.", true),

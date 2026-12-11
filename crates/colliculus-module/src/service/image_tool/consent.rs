@@ -1,5 +1,6 @@
 use super::{
     peers::{step, STEP},
+    release::CARD_EXPIRY as EXPIRY,
     Arguments, Cancel, Code, ImageError, Subject,
 };
 use crate::peers::{PeerError, PeerTransport};
@@ -8,7 +9,6 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 
-const EXPIRY: Duration = Duration::from_secs(300);
 const AWAIT_LIMIT: Duration = Duration::from_secs(120);
 const POLL_DELAY: Duration = Duration::from_millis(250);
 

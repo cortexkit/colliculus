@@ -82,6 +82,7 @@ struct Caller {
     principal: String,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     tool_route: bool,
+    image_reply_mode: image_tool::ReplyMode,
     /// The daemon recognised this route as opened by the Alfonso desktop app.
     /// Its principal stays `direct`, so this is the only way to tell it apart
     /// from the `ck` command line and other local operator connections.
@@ -1137,6 +1138,7 @@ async fn tool_request(
                         caller.scope.as_ref(),
                         request.arguments,
                         handler.routing_groups(),
+                        caller.image_reply_mode,
                         cancelled,
                     )
                     .await
@@ -1306,6 +1308,13 @@ impl ModuleHandler for Handler {
                 principal,
                 scope: req.scope.clone(),
                 tool_route: matches!(req.target, RouteTarget::ToolProvider { .. }),
+                image_reply_mode: if cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                    req.consumer_capabilities.as_deref(),
+                ) {
+                    image_tool::ReplyMode::Media
+                } else {
+                    image_tool::ReplyMode::LegacyText
+                },
                 desktop_app: req
                     .peer
                     .operator_app
@@ -1381,6 +1390,7 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
         principal: "direct".into(),
         scope: None,
         tool_route: true,
+        image_reply_mode: image_tool::ReplyMode::Media,
         desktop_app: false,
     };
     let cancel = || image_tool::Cancel::new(std::future::pending());
@@ -1438,9 +1448,13 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attribution() {
-    use cortexkit_role_tool_provider::catalog::{check_capability_guides, CatalogAnswer};
-    use image_tool::tests::{scope, Fixture};
-    let f = Fixture::new(true, crate::config::Config::default());
+    use cortexkit_role_tool_provider::{
+        catalog::{check_capability_guides, check_reply, reply_deadline_ms, CatalogAnswer},
+        result::{self, ResultFormat, ToolResult},
+    };
+    use image_tool::tests::{record_sample, scope, Fixture};
+    let f = Fixture::new(true, crate::config::Config::default())
+        .with_image_delivery(cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 1);
     let mut handler = super::tests::fake_handler();
     Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
     let handler = handler.with_image_tools(f.image.clone());
@@ -1448,6 +1462,7 @@ async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attri
         principal: "direct".into(),
         scope: None,
         tool_route: true,
+        image_reply_mode: image_tool::ReplyMode::Media,
         desktop_app: false,
     };
     let call = async |caller: &Caller, body: Value| {
@@ -1482,6 +1497,16 @@ async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attri
     check_capability_guides(&catalog).unwrap();
     assert_eq!(catalog.tools.len(), 1);
     assert_eq!(catalog.tools[0].name, image_tool::NAME);
+    assert_eq!(
+        catalog.tools[0].result_format,
+        Some(ResultFormat::ToolResultV1)
+    );
+    check_reply(&catalog.tools[0]).unwrap();
+    assert_eq!(
+        reply_deadline_ms(catalog.tools[0].reply.as_ref(), &Value::Null, 120_000),
+        500_000
+    );
+    record_sample("tool-catalog.generated.json", &full);
     assert_eq!(cheap["generation"], full["generation"]);
     assert_eq!(cheap["catalog_digest"], full["catalog_digest"]);
     assert_ne!(
@@ -1539,13 +1564,91 @@ async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attri
     }
     caller.scope = Some(scope(true));
     let reply = response(call(&caller, invocation).await);
-    assert_eq!(reply["head"], false);
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Worker runs don't keep artifacts"));
+    assert_eq!(reply["content"][1]["type"], "image");
     let submitted = f.scoped_submissions();
     assert_eq!(submitted.len(), 1);
     assert_eq!(
         submitted[0]["agent_id"],
-        caller.scope.unwrap().attributes.on_behalf_of_agent.unwrap()
+        caller
+            .scope
+            .take()
+            .unwrap()
+            .attributes
+            .on_behalf_of_agent
+            .unwrap()
     );
+    caller.scope = Some(scope(false));
+    let reply = response(
+        call(
+            &caller,
+            json!({"name":"generate_image","arguments":{"prompt":"A pixel","title":"pixel.png"}}),
+        )
+        .await,
+    );
+    result::validate(&serde_json::from_value::<ToolResult>(reply.clone()).unwrap()).unwrap();
+    record_sample("tool-success.generated.json", &reply);
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn image_tool_reply_format_follows_the_consumer_bind() {
+    use cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY;
+    use image_tool::tests::{scope, Fixture};
+    use subc_protocol::BindIdentity;
+
+    let f = Fixture::new(true, crate::config::Config::default()).with_image_delivery(1024);
+    let mut handler = super::tests::fake_handler();
+    Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
+    handler.0.ready.store(true, Ordering::Release);
+    let handler = handler.with_image_tools(f.image.clone());
+    for (index, worker, media) in [(1, true, false), (2, false, false), (3, true, true)] {
+        let route = RouteHandle::detached(index, 1);
+        let mut bind = RouteBindRequest::new(
+            route,
+            RouteTarget::ToolProvider {
+                module_id: "colliculus".into(),
+            },
+            BindIdentity::new("example-caller", "image"),
+        )
+        .with_principal(Principal::Direct)
+        .with_scope(scope(worker));
+        if media {
+            bind = bind.with_consumer_capabilities(vec![TOOL_RESULT_V1_CAPABILITY.into()]);
+        }
+        let _ = handler.on_bind(&bind).await;
+        let caller = handler.0.principals.lock().unwrap()[&route].clone();
+        let body = br#"{"name":"generate_image","arguments":{"prompt":"A pixel","title":"pixel.png"},"consumer_capabilities":["tool-result/v1"]}"#;
+        let reply = tool_request(
+            &handler,
+            &caller,
+            body,
+            true,
+            image_tool::Cancel::new(std::future::pending()),
+        )
+        .await;
+        match reply {
+            HandlerOutcome::ErrorWithDetail { code, detail, .. } if worker && !media => {
+                assert_eq!(code, "not_admitted");
+                assert!(detail.get("failures").is_none());
+                assert!(f.scoped_submissions().is_empty());
+            }
+            HandlerOutcome::Response(bytes) if !worker => {
+                let text: String = serde_json::from_slice(&bytes).unwrap();
+                assert!(text.contains("The images are in the Alfonso's artifacts."));
+                assert!(text.contains("image/png 1×1, 69 bytes; artifact art_0000000000000001, pixel.png (artifact only)"));
+            }
+            HandlerOutcome::Response(bytes) if media => {
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(reply["content"][1]["type"], "image");
+            }
+            other => panic!("unexpected reply for worker={worker}, media={media}: {other:?}"),
+        }
+    }
+    assert_eq!(f.scoped_submissions().len(), 2);
 }
 
 #[cfg(test)]

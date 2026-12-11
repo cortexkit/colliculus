@@ -33,6 +33,19 @@ impl Objects {
         Self { store, clock }
     }
 
+    /// Jobs sharing a principal still need their own reference before reading output.
+    pub fn referenced_by_job(&self, object_id: &str, job_id: &str) -> Result<bool, Refusal> {
+        let store = self.store.lock().map_err(|_| storage_error())?;
+        store
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM object_job_references WHERE object_id=?1 AND job_id=?2)",
+                params![object_id, job_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
     fn transaction<T>(
         &self,
         action: impl FnOnce(&Connection) -> Result<T, Refusal>,

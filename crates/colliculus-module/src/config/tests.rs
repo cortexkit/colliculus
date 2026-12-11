@@ -164,7 +164,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        13
+        13 + usize::from(crate::service::IMAGE_TOOLS_ENABLED)
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
@@ -217,12 +217,19 @@ fn declaration_is_valid_and_matches_documented_settings() {
             assert_eq!(marks["locked"]["value"], tight, "{leaf}");
         }
     }
-    // The other media kinds aren't in the safety-level table.
-    let other = &schema.normalized()["properties"]["privacy"]["patternProperties"]
-        ["^(synthesize|image|video|realtime)$"]["properties"];
+    // The shared optional media rule isn't in the safety-level table.
+    let pattern = if crate::service::IMAGE_TOOLS_ENABLED {
+        "^(synthesize|video|realtime)$"
+    } else {
+        "^(synthesize|image|video|realtime)$"
+    };
+    let other =
+        &schema.normalized()["properties"]["privacy"]["patternProperties"][pattern]["properties"];
     assert!(other["media"].get("x-ck-safety").is_none());
+    // The image settings are documented for installations that serve the tool.
+    let documented = schema::checked_for(true);
     let docs = include_str!("../../../../docs/module/colliculus.md");
-    let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
+    let coverage = subc_config::settings_coverage(documented.normalized(), docs).unwrap();
     assert!(coverage.section_found, "missing Settings section");
     assert!(
         coverage.missing.is_empty(),

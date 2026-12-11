@@ -1,0 +1,17 @@
+{
+  "reply": {
+    "result": {
+      "landed_count": 1,
+      "landed_offset": 0
+    }
+  },
+  "request": {
+    "method": "artifact.append",
+    "params": {
+      "artifact_id": "<stream-artifact>",
+      "bytes_b64": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAPElEQVR4nGNgYOHgERCRkFFQ0dBhYGTl5BUUlZRVVNXUZWBi4+ITEpOSU1LT0mNgZufmFxaXlldW19YHAGbIBGmxXm18AAAAAElFTkSuQmCC",
+      "offset": 0
+    }
+  },
+  "tag": "artifact-module-maker-v1"
+}

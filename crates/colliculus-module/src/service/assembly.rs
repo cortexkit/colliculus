@@ -158,6 +158,7 @@ pub(super) fn assemble_with_image_lane(
             routing.clone(),
             Some(runner.clone()),
         )),
+        objects: objects.clone(),
         bindings: declared,
         #[cfg(test)]
         pause_after_first_submit: None,

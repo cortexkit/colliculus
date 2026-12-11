@@ -4,6 +4,7 @@ use colliculus_core::{
     jobs::{
         EngineBinding, JobService, Jobs, ToolCall, ToolJobSnapshot, ToolSubmission, TOOL_PRINCIPAL,
     },
+    objects::Objects,
     routing::AdmissionWork,
 };
 use cortexkit_role_media::{
@@ -38,10 +39,13 @@ use crate::{
 };
 
 mod arguments;
+mod artifacts;
 mod consent;
+mod delivery;
 mod jobs;
 mod outcome;
 mod peers;
+mod release;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -52,10 +56,8 @@ use peers::{Peers, Preflight};
 
 pub(super) const NAME: &str = "generate_image";
 pub(super) const CAPABILITY: &str = "image.generate/v1";
-const JOB_BUDGET: Duration = Duration::from_secs(120);
+use release::JOB_BUDGET;
 const POLL_TERMINAL: Duration = Duration::from_millis(100);
-
-const _: () = assert!(!super::IMAGE_TOOLS_ENABLED || peers::ARTIFACT_CAPABILITY.is_some());
 
 #[derive(Clone)]
 pub(super) struct Cancel(Shared<BoxFuture<'static, ()>>);
@@ -110,6 +112,7 @@ impl Subject {
 
 pub(super) struct Lane {
     pub jobs: Arc<Jobs>,
+    pub objects: Arc<Objects>,
     pub bindings: Arc<RwLock<Vec<EngineBinding>>>,
     #[cfg(test)]
     pub pause_after_first_submit: Option<Arc<tokio::sync::Notify>>,
@@ -120,8 +123,7 @@ pub(super) struct ImageTools {
     clock: Arc<dyn Clock>,
     lane: Lane,
     peers: Arc<dyn Peers>,
-    artifact_capability: Option<&'static str>,
-    delivery: Option<Arc<dyn Delivery>>,
+    delivery: Arc<dyn Delivery>,
 }
 
 #[async_trait]
@@ -135,19 +137,32 @@ pub(super) trait Delivery: Send + Sync {
     ) -> Result<Delivered, Vec<PositionFailure>>;
 }
 
-#[allow(dead_code, reason = "Inputs consumed by the artifact and reply stage")]
 pub(super) struct DeliveryInput {
     pub prompt: String,
     pub title: Option<String>,
     pub positions: Vec<Position>,
     /// None for worker runs, which must not create artifacts.
     pub artifacts: Option<Arc<dyn PeerTransport>>,
+    pub reply_mode: ReplyMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplyMode {
+    Media,
+    LegacyText,
+}
+
+impl ReplyMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Media => "tool-result/v1",
+            Self::LegacyText => "legacy_text",
+        }
+    }
 }
 
 pub(super) enum Position {
-    Done(
-        #[allow(dead_code, reason = "The artifact stage consumes the frozen job")] ToolJobSnapshot,
-    ),
+    Done(ToolJobSnapshot),
     Failed(PositionFailure),
 }
 
@@ -163,13 +178,17 @@ impl ImageTools {
         lane: Lane,
         consumer: Arc<subc_client_rs::consumer::SubcConsumer>,
     ) -> Self {
+        let delivery = Arc::new(delivery::ImageDelivery {
+            jobs: lane.jobs.clone(),
+            objects: lane.objects.clone(),
+            reply_limit: release::REPLY_BODY_MAX,
+        });
         Self {
             config,
             clock,
             lane,
             peers: Arc::new(peers::DaemonPeers(consumer)),
-            artifact_capability: peers::ARTIFACT_CAPABILITY,
-            delivery: None,
+            delivery,
         }
     }
 
@@ -178,17 +197,20 @@ impl ImageTools {
         stamp: Option<&ScopeStamp>,
         args: Value,
         groups: Option<&[String]>,
+        reply_mode: ReplyMode,
         cancelled: Cancel,
     ) -> Result<Vec<u8>, ErrorBody> {
         let mut log = CallLog::default();
         let started = Instant::now();
-        let result = self.run(stamp, args, groups, &cancelled, &mut log).await;
+        let result = self
+            .run(stamp, args, groups, reply_mode, &cancelled, &mut log)
+            .await;
         let outcome = match &result {
             Ok(_) => "delivered",
             Err(err) => err.0.code.as_str(),
         };
         tracing::info!(agent_id = log.agent, count = log.count, format = log.format, decision_id = log.decision,
-            job_ids = ?log.jobs, artifact_ids = ?log.artifacts, outcome, elapsed_ms = started.elapsed().as_millis() as u64, "image tool call ended");
+            job_ids = ?log.jobs, artifact_ids = ?log.artifacts, reply_mode = reply_mode.as_str(), outcome, elapsed_ms = started.elapsed().as_millis() as u64, "image tool call ended");
         result.map_err(|err| err.0)
     }
 
@@ -197,11 +219,15 @@ impl ImageTools {
         stamp: Option<&ScopeStamp>,
         args: Value,
         groups: Option<&[String]>,
+        reply_mode: ReplyMode,
         cancelled: &Cancel,
         log: &mut CallLog,
     ) -> Result<Vec<u8>, ImageError> {
         let subject = Subject::admit(stamp)?;
         log.agent.clone_from(&subject.agent);
+        if subject.worker && reply_mode == ReplyMode::LegacyText {
+            return Err(Code::MediaReplyRequired.into());
+        }
         let args = Arguments::read(args)?;
         let format = args.format.map(arguments::Format::mime);
         log.count = args.count;
@@ -219,20 +245,11 @@ impl ImageTools {
             .map_err(|_| Code::PrivacyLocalOnly)?;
         let local_only = privacy.media == MediaPrivacy::LocalOnly;
         let ask = self.config.image.approval == ImageApproval::Card;
-        let delivery = self.delivery.as_ref().ok_or(Code::ArtifactUnavailable)?;
         let Preflight {
             artifacts,
             routing,
             card,
-        } = Preflight::run(
-            self.peers.as_ref(),
-            self.artifact_capability,
-            &subject,
-            &args,
-            ask,
-            cancelled,
-        )
-        .await?;
+        } = Preflight::run(self.peers.as_ref(), &subject, &args, ask, cancelled).await?;
         if let Some(card) = card {
             card.approve(cancelled).await?;
         }
@@ -298,13 +315,15 @@ impl ImageTools {
         {
             return Err(ImageError::undelivered(&failures, spend));
         }
-        match delivery
+        let answer = match self
+            .delivery
             .deliver(
                 DeliveryInput {
                     prompt: args.prompt,
                     title: args.title,
                     positions,
                     artifacts,
+                    reply_mode,
                 },
                 cancelled,
             )
@@ -315,7 +334,11 @@ impl ImageTools {
                 Ok(delivered.reply)
             }
             Err(failures) => Err(ImageError::undelivered(&failures, spend)),
+        };
+        if cancelled.is_cancelled() {
+            return Err(Code::TimedOut.into());
         }
+        answer
     }
 }
 

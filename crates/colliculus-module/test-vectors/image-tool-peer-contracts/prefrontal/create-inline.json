@@ -1,0 +1,27 @@
+{
+  "reply": {
+    "result": {
+      "artifact_id": "<inline-artifact>",
+      "byte_count": 69,
+      "created_at": "<created-at-ms>",
+      "digest": "b44b889aa25d18605995d14a6ede1f6184cb1fd95136f181534ebf8feed77fc5",
+      "kind": "file",
+      "madeBy": "colliculus",
+      "mime": "image/png",
+      "owner_agent_id": "<owner-agent>",
+      "project_id": "pj-caller",
+      "sealed": true,
+      "title": "pixel.png"
+    }
+  },
+  "request": {
+    "method": "artifact.create",
+    "params": {
+      "bytes_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGQCAAAIAAQ24LCmAAAAAElFTkSuQmCC",
+      "kind": "file",
+      "mime": "image/png",
+      "title": "pixel.png"
+    }
+  },
+  "tag": "artifact-module-maker-v1"
+}
