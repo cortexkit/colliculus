@@ -328,6 +328,10 @@ fn assembly(recording: &Arc<Recording>) -> Handler {
     assembly_with_clock(recording, Arc::new(SystemClock))
 }
 
+pub(super) fn fake_handler() -> Handler {
+    assembly(&Arc::new(Recording::default()))
+}
+
 fn assembly_with_clock(recording: &Arc<Recording>, clock: Arc<dyn Clock>) -> Handler {
     Handler::new(recording_services(recording, clock))
 }

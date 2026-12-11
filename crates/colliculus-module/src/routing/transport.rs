@@ -52,6 +52,11 @@ pub(super) async fn select(
                 if let Some(code) = body["code"].as_str() {
                     let mut detail = RefusalDetail::new(routing_refusal_class(code));
                     detail.retry_after_ms = body["detail"]["retry_after_ms"].as_u64();
+                    for field in ["field", "filter"] {
+                        if let Some(value) = body["detail"][field].as_str() {
+                            detail.members.insert(field.into(), value.into());
+                        }
+                    }
                     return route_refusal(Refusal::new(
                         code.into(),
                         "routing peer refused selection".into(),

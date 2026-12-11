@@ -29,8 +29,8 @@ use subc_protocol::{
     ErrorBody, Principal, RouteTarget,
 };
 
-use super::internal_error;
 use super::routing_transport::{CapabilityDirectory, HEAD_CAPABILITY, ROUTE_OPEN_BUDGET};
+use super::{image_tool, internal_error};
 use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
 
@@ -59,6 +59,7 @@ pub struct Services {
 struct State {
     services: Services,
     image_tools_enabled: bool,
+    image_tools: OnceLock<Arc<image_tool::ImageTools>>,
     ready: AtomicBool,
     recovery_started: AtomicBool,
     /// Learned from routing's describe after startup, in the background; unset
@@ -209,6 +210,7 @@ impl Handler {
         Self(Arc::new(State {
             services,
             image_tools_enabled: super::IMAGE_TOOLS_ENABLED,
+            image_tools: OnceLock::new(),
             ready: AtomicBool::new(false),
             recovery_started: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
@@ -230,6 +232,11 @@ impl Handler {
             self.0.sets.set(sets).is_ok(),
             "engine sets already attached"
         );
+        self
+    }
+
+    pub(super) fn with_image_tools(self, tools: Arc<image_tool::ImageTools>) -> Self {
+        assert!(self.0.image_tools.set(tools).is_ok());
         self
     }
 
@@ -1054,7 +1061,13 @@ fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> 
     }
 }
 
-fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
+async fn tool_request(
+    handler: &Handler,
+    caller: &Caller,
+    body: &[u8],
+    json_frame: bool,
+    cancelled: image_tool::Cancel,
+) -> HandlerOutcome {
     use cortexkit_role_tool_provider::{
         describe::{Major, RoleDescribe},
         errors::invalid_request,
@@ -1067,37 +1080,74 @@ fn tool_request(body: &[u8], json_frame: bool) -> HandlerOutcome {
         arguments: Value,
     }
 
-    let result = (|| {
+    let result = async {
         if !json_frame {
             return Err(invalid_request("request", "expected a JSON tool request"));
         }
         let request: NamedRequest = serde_json::from_slice(body)
             .map_err(|_| invalid_request("request", "expected a named tool request"))?;
+        let enabled = handler.0.image_tools_enabled;
         match request.name.as_str() {
             ops::ROLE_DESCRIBE => {
-                let ops = REQUIRED_OPS.iter().copied().chain([ops::TOOL_VIEWS]);
+                let ops = REQUIRED_OPS
+                    .iter()
+                    .copied()
+                    .chain([ops::TOOL_VIEWS])
+                    .chain(enabled.then_some(image_tool::NAME));
                 let major = Major {
                     version: PROVIDES.into(),
                     ops: ops.map(str::to_owned).collect(),
                     stability: "alpha".into(),
                 };
+                let capabilities = [TOOL_VIEWS_CAPABILITY]
+                    .into_iter()
+                    .chain(enabled.then_some(image_tool::CAPABILITY))
+                    .map(str::to_owned)
+                    .collect();
                 tool_reply(
                     RoleDescribe::new(vec![major], env!("CARGO_PKG_VERSION"))
-                        .with_capabilities(vec![TOOL_VIEWS_CAPABILITY.into()]),
+                        .with_capabilities(capabilities),
                 )
             }
-            ops::TOOL_CATALOG => tool_catalog(request.arguments),
+            ops::TOOL_CATALOG => tool_catalog(request.arguments, enabled),
             ops::TOOL_VIEWS => {
                 let args = serde_json::from_value(request.arguments)
                     .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
                 tool_reply(crate::realtime::notice::views(args)?)
+            }
+            image_tool::NAME if enabled => {
+                use cortexkit_role_tool_provider::call::{
+                    check_call, check_fork_call, ToolCallRequest,
+                };
+                let envelope: Value = serde_json::from_slice(body)
+                    .map_err(|_| invalid_request("request", "expected a tool call"))?;
+                let call: ToolCallRequest = serde_json::from_value(envelope.clone())
+                    .map_err(|_| invalid_request("request", "expected a tool call"))?;
+                check_call(&call)?;
+                check_fork_call(&envelope, image_tool::NAME, false, false)?;
+                let tools = handler.0.image_tools.get().ok_or_else(|| {
+                    ErrorBody::new(
+                        "artifact_unavailable",
+                        "Image delivery is unavailable. Trying again may help.",
+                    )
+                    .with_detail(json!({"retryable": true}))
+                })?;
+                tools
+                    .invoke(
+                        caller.scope.as_ref(),
+                        request.arguments,
+                        handler.routing_groups(),
+                        cancelled,
+                    )
+                    .await
             }
             _ => Err(ErrorBody::new(
                 "unknown_operation",
                 "this operation is not served on the tool provider route",
             )),
         }
-    })();
+    }
+    .await;
     match result {
         Ok(bytes) => HandlerOutcome::Response(bytes),
         Err(error) => HandlerOutcome::ErrorWithDetail {
@@ -1113,7 +1163,7 @@ fn tool_reply(answer: impl Serialize) -> Result<Vec<u8>, ErrorBody> {
         .map_err(|_| ErrorBody::new("internal_error", "tool provider reply encoding failed"))
 }
 
-fn tool_catalog(args: Value) -> Result<Vec<u8>, ErrorBody> {
+fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, ErrorBody> {
     use cortexkit_role_tool_provider::{
         catalog::{composition_digest, CatalogAnswer, CatalogRequest},
         errors::invalid_request,
@@ -1122,18 +1172,22 @@ fn tool_catalog(args: Value) -> Result<Vec<u8>, ErrorBody> {
 
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
-    // Plan composers send a preset, parameters and other catalog members on
-    // every provider read. This provider has nothing to offer for any of them,
-    // so it ignores them and answers the empty catalog; a refusal here would
-    // register as a failed provider on every head's plan composition.
-    // The generation and digest stay fixed across requests, including the
-    // cheap change check.
-    let digest = format!("{:x}", Sha256::digest(b"[]"));
-    let mut answer = CatalogAnswer::new(digest.clone(), digest);
+    // Catalog reads may include a preset and parameters. They don't affect
+    // the served tools or the digest used to check for changes.
+    let tools: Vec<_> = image_tools_enabled
+        .then(image_tool::catalog_tool)
+        .into_iter()
+        .collect();
+    let digest = format!("{:x}", Sha256::digest(tool_reply(&tools)?));
+    let mut answer = CatalogAnswer::new(digest.clone(), digest).with_tools(tools);
     if request.digest_only == Some(true) {
         return tool_reply(
             json!({"generation":answer.generation, "catalog_digest":answer.catalog_digest}),
         );
+    }
+    if image_tools_enabled {
+        answer =
+            answer.with_capability_guides([(image_tool::TAG.into(), image_tool::guide())].into());
     }
     if let Some(composition) = request.composition {
         let digest = composition_digest(&Value::Object(composition))
@@ -1157,10 +1211,17 @@ impl ModuleHandler for Handler {
         let Some(caller) = caller else {
             return outcome(&log, Err(invalid("principal")));
         };
-        // The tool route serves notice views and discovery without exposing
-        // management methods or callable model tools.
+        // A tool bind doesn't grant access to the management surface.
         if caller.tool_route {
-            return tool_request(&body, matches!(ctx.request_payload(), Ok(None)));
+            let token = ctx.cancellation_token();
+            return tool_request(
+                self,
+                &caller,
+                &body,
+                matches!(ctx.request_payload(), Ok(None)),
+                image_tool::Cancel::new(async move { token.cancelled().await }),
+            )
+            .await;
         }
         let result = async {
             log.principal.clone_from(&caller.principal);
@@ -1312,18 +1373,28 @@ impl ModuleHandler for Handler {
 }
 
 #[cfg(test)]
-#[test]
-fn image_tools_off_preserves_tool_route_wire_bytes() {
+#[tokio::test]
+async fn image_tools_off_preserves_tool_route_wire_bytes() {
     const EMPTY_DIGEST: &str = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945";
-    let response = |name, arguments| {
+    let handler = super::tests::fake_handler();
+    let caller = Caller {
+        principal: "direct".into(),
+        scope: None,
+        tool_route: true,
+        desktop_app: false,
+    };
+    let cancel = || image_tool::Cancel::new(std::future::pending());
+    let response = async |name, arguments| {
         let body = serde_json::to_vec(&json!({"name": name, "arguments": arguments})).unwrap();
-        let HandlerOutcome::Response(body) = tool_request(&body, true) else {
+        let HandlerOutcome::Response(body) =
+            tool_request(&handler, &caller, &body, true, cancel()).await
+        else {
             panic!("expected a tool route response for {name}");
         };
         String::from_utf8(body).unwrap()
     };
     assert_eq!(
-        response("role.describe", json!({})),
+        response("role.describe", json!({})).await,
         concat!(
             r#"{"majors":[{"version":"tool-provider/v1","ops":["role.describe","tool.catalog","tool.views"],"stability":"alpha"}],"implementation_version":""#,
             env!("CARGO_PKG_VERSION"),
@@ -1334,13 +1405,14 @@ fn image_tools_off_preserves_tool_route_wire_bytes() {
         response(
             "tool.catalog",
             json!({"preset":"head","params":{"capabilities":["anything"]}})
-        ),
+        )
+        .await,
         format!(
             r#"{{"generation":"{EMPTY_DIGEST}","catalog_digest":"{EMPTY_DIGEST}","tools":[]}}"#
         ),
     );
     assert_eq!(
-        response("tool.catalog", json!({"digest_only": true})),
+        response("tool.catalog", json!({"digest_only": true})).await,
         format!(r#"{{"catalog_digest":"{EMPTY_DIGEST}","generation":"{EMPTY_DIGEST}"}}"#),
     );
 
@@ -1354,11 +1426,126 @@ fn image_tools_off_preserves_tool_route_wire_bytes() {
             "invalid_request",
         ),
     ] {
-        let HandlerOutcome::ErrorWithDetail { code, .. } = tool_request(body, true) else {
+        let HandlerOutcome::ErrorWithDetail { code, .. } =
+            tool_request(&handler, &caller, body, true, cancel()).await
+        else {
             panic!("expected a refusal for an unserved image invocation");
         };
         assert_eq!(code, expected);
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attribution() {
+    use cortexkit_role_tool_provider::catalog::{check_capability_guides, CatalogAnswer};
+    use image_tool::tests::{scope, Fixture};
+    let f = Fixture::new(true, crate::config::Config::default());
+    let mut handler = super::tests::fake_handler();
+    Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
+    let handler = handler.with_image_tools(f.image.clone());
+    let mut caller = Caller {
+        principal: "direct".into(),
+        scope: None,
+        tool_route: true,
+        desktop_app: false,
+    };
+    let call = async |caller: &Caller, body: Value| {
+        tool_request(
+            &handler,
+            caller,
+            &serde_json::to_vec(&body).unwrap(),
+            true,
+            image_tool::Cancel::new(std::future::pending()),
+        )
+        .await
+    };
+    let response = |outcome| match outcome {
+        HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+        other => panic!("expected a tool response, got {other:?}"),
+    };
+    let full = response(
+        call(
+            &caller,
+            json!({"name":"tool.catalog","arguments":{"preset":"head","params":{"ignored":true}}}),
+        )
+        .await,
+    );
+    let cheap = response(
+        call(
+            &caller,
+            json!({"name":"tool.catalog","arguments":{"digest_only":true}}),
+        )
+        .await,
+    );
+    let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
+    check_capability_guides(&catalog).unwrap();
+    assert_eq!(catalog.tools.len(), 1);
+    assert_eq!(catalog.tools[0].name, image_tool::NAME);
+    assert_eq!(cheap["generation"], full["generation"]);
+    assert_eq!(cheap["catalog_digest"], full["catalog_digest"]);
+    assert_ne!(
+        cheap["catalog_digest"],
+        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    );
+    let manifest = serde_json::to_value(handler.manifest().unwrap()).unwrap();
+    let role = manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["role"] == "tool_provider")
+        .unwrap();
+    assert_eq!(role["tools"][0]["schema"], catalog.tools[0].input_schema);
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(image_tool::CAPABILITY)));
+    let described = response(call(&caller, json!({"name":"role.describe","arguments":{}})).await);
+    assert!(described["majors"][0]["ops"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(image_tool::NAME)));
+    assert!(described["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(image_tool::CAPABILITY)));
+
+    let invocation = json!({"name":"generate_image","arguments":{"prompt":"A fox"},"agent_id":"untrusted-envelope-agent"});
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = call(&caller, invocation.clone()).await
+    else {
+        panic!("an unstamped caller was admitted");
+    };
+    assert_eq!(code, "not_admitted");
+    let recorded =
+        serde_json::to_string(&ErrorBody::new(code, message).with_detail(detail)).unwrap() + "\n";
+    const SAMPLE: &str = "test-vectors/image-tool-peer-contracts/tool-refusal.generated.json";
+    if std::env::var_os("UPDATE_IMAGE_TOOL_SAMPLES").is_some() {
+        std::fs::write(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLE),
+            &recorded,
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            recorded,
+            include_str!(
+                "../../test-vectors/image-tool-peer-contracts/tool-refusal.generated.json"
+            )
+        );
+    }
+    caller.scope = Some(scope(true));
+    let reply = response(call(&caller, invocation).await);
+    assert_eq!(reply["head"], false);
+    let submitted = f.scoped_submissions();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(
+        submitted[0]["agent_id"],
+        caller.scope.unwrap().attributes.on_behalf_of_agent.unwrap()
+    );
 }
 
 #[cfg(test)]

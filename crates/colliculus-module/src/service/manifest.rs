@@ -124,9 +124,11 @@ pub(super) fn manifest_for(
                     identity_scope: vec![],
                     concurrency: Concurrency::ModuleManaged,
                 },
-                // The tool provider route serves notice views, not model tools.
                 ProviderRole::ToolProvider {
-                    tools: vec![],
+                    tools: image_tools_enabled
+                        .then(super::image_tool::manifest_tool)
+                        .into_iter()
+                        .collect(),
                     identity_scope: vec![],
                     concurrency: Concurrency::ModuleManaged,
                     emits_push: false,
@@ -138,7 +140,7 @@ pub(super) fn manifest_for(
                 // an agent's behalf; declaring the capability lets the daemon route
                 // calls made inside a flow here, and the handler does not yet refuse
                 // such calls on every operation except `colliculus.unpriced_engines`.
-                provides: vec![
+                provides: [
                     "media-provider/v1".into(),
                     SCOPE_FEDERATED_CAPABILITY.into(),
                     // Asks the daemon to mark routes the Alfonso desktop app
@@ -151,7 +153,20 @@ pub(super) fn manifest_for(
                     // The management route still describes only the media role.
                     // Tool-provider discovery runs on its own route.
                     TOOL_VIEWS_CAPABILITY.into(),
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    image_tools_enabled
+                        .then(|| {
+                            [
+                                super::image_tool::CAPABILITY.into(),
+                                subc_protocol::scope::WORKER_RUNS_CAPABILITY.into(),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                )
+                .collect(),
                 requires: vec![],
                 must_never_reach: vec![],
             }))

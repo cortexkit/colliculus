@@ -70,6 +70,13 @@ pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
 ) -> Result<Services, Refusal> {
+    assemble_with_image_lane(inputs, declared).map(|(services, _)| services)
+}
+
+pub(super) fn assemble_with_image_lane(
+    inputs: AssemblyInputs,
+    declared: Arc<RwLock<Vec<EngineBinding>>>,
+) -> Result<(Services, super::image_tool::Lane), Refusal> {
     let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {
         store,
@@ -135,11 +142,11 @@ pub(super) fn assemble_with_declared(
         catalog,
         config.clone(),
     ));
-    let jobs = Arc::new(ManagedJobs {
-        jobs: Jobs::with_shared_engines(
+    let lane = super::image_tool::Lane {
+        jobs: Arc::new(Jobs::with_shared_engines(
             store,
             clock.clone(),
-            declared,
+            declared.clone(),
             LaneOptions {
                 transcribe_concurrency: config.transcribe_concurrency,
                 queue_depth: config.queue_depth,
@@ -150,27 +157,36 @@ pub(super) fn assemble_with_declared(
             objects.clone(),
             routing.clone(),
             Some(runner.clone()),
-        ),
+        )),
+        bindings: declared,
+        #[cfg(test)]
+        pause_after_first_submit: None,
+    };
+    let jobs = Arc::new(ManagedJobs {
+        jobs: (*lane.jobs).clone(),
         runner: runner.clone(),
         routing: routing.clone(),
         settle_gate: AsyncMutex::new(()),
     });
     let work: Arc<dyn AdmissionWork> = jobs.clone();
     routing.bind_work(Arc::downgrade(&work))?;
-    Ok(Services {
-        calls: Some(calls),
-        streams: Some(streams),
-        objects,
-        jobs,
-        usage,
-        context,
-        routing: Arc::new(CoordinatedPeer {
-            upstream,
-            routing,
-            runner,
-        }),
-        clock,
-    })
+    Ok((
+        Services {
+            calls: Some(calls),
+            streams: Some(streams),
+            objects,
+            jobs,
+            usage,
+            context,
+            routing: Arc::new(CoordinatedPeer {
+                upstream,
+                routing,
+                runner,
+            }),
+            clock,
+        },
+        lane,
+    ))
 }
 
 struct ManagedJobs {

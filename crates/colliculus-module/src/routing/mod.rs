@@ -59,7 +59,7 @@ impl ScopedRoutingHandle {
         )
     }
 
-    fn with_transport(
+    pub(crate) fn with_transport(
         transport: Arc<dyn PeerTransport>,
         clock: Arc<dyn Clock>,
         work: Option<Weak<dyn AdmissionWork>>,

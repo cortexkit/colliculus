@@ -7,6 +7,7 @@ mod assembly;
 #[cfg(feature = "test-fakes")]
 pub mod fake;
 mod handler;
+mod image_tool;
 mod lifecycle;
 mod manifest;
 pub(crate) mod routing_transport;

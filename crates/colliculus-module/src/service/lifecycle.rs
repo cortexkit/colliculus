@@ -1,6 +1,6 @@
 use super::{
-    assembly::assemble_with_declared, internal_error, manifest::manifest_for, migrate,
-    AssemblyInputs, EngineSets, Handler, LivePublisher,
+    internal_error, manifest::manifest_for, migrate, AssemblyInputs, EngineSets, Handler,
+    LivePublisher,
 };
 use crate::{
     catalog::{CatalogClient, CatalogService},
@@ -231,57 +231,63 @@ impl Bootstrap {
                 .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
             clock.clone(),
         );
-        let handler = Handler::with_realtime(
-            assemble_with_declared(
-                AssemblyInputs {
-                    voice_front: Some(crate::realtime::VoiceFrontInputs {
-                        directory,
-                        context: context.clone(),
-                        leases: core,
-                        notice_display: Arc::new(
-                            super::routing_transport::NoticeDisplayTransport::new(
-                                consumer.clone(),
-                                options.clone(),
-                            ),
+        let (services, image_lane) = super::assembly::assemble_with_image_lane(
+            AssemblyInputs {
+                voice_front: Some(crate::realtime::VoiceFrontInputs {
+                    directory,
+                    context: context.clone(),
+                    leases: core,
+                    notice_display: Arc::new(
+                        super::routing_transport::NoticeDisplayTransport::new(
+                            consumer.clone(),
+                            options.clone(),
                         ),
-                        runner: Arc::new({
-                            let consumer = consumer.clone();
-                            let options = options.clone();
-                            move |head| {
-                                crate::peers::runner::RunnerClient::live(
-                                    consumer.clone(),
-                                    head,
-                                    options.clone(),
-                                    timeout,
-                                )
-                            }
-                        }),
+                    ),
+                    runner: Arc::new({
+                        let consumer = consumer.clone();
+                        let options = options.clone();
+                        move |head| {
+                            crate::peers::runner::RunnerClient::live(
+                                consumer.clone(),
+                                head,
+                                options.clone(),
+                                timeout,
+                            )
+                        }
                     }),
-                    stream_engines: None,
-                    realtime_engines: None,
-                    store: store.clone(),
-                    clock,
-                    routing: routing.clone(),
-                    vault: vault.clone(),
-                    inventory: sets.inventory.clone(),
-                    context,
-                    engines,
-                    rows: rows.clone(),
-                    catalog: catalog.clone(),
-                    facts,
-                    config,
-                },
-                sets.declared(),
-            )?,
-            declared.clone(),
-            lane,
-            token_checks,
-        )
-        .with_engine_sets(sets.clone())
-        .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
-            consumer.clone(),
-        )))
-        .with_bus(bus.clone());
+                }),
+                stream_engines: None,
+                realtime_engines: None,
+                store: store.clone(),
+                clock: clock.clone(),
+                routing: routing.clone(),
+                vault: vault.clone(),
+                inventory: sets.inventory.clone(),
+                context,
+                engines,
+                rows: rows.clone(),
+                catalog: catalog.clone(),
+                facts,
+                config: config.clone(),
+            },
+            sets.declared(),
+        )?;
+        let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
+            .with_engine_sets(sets.clone())
+            .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
+                consumer.clone(),
+            )))
+            .with_bus(bus.clone());
+        let handler = if super::IMAGE_TOOLS_ENABLED {
+            handler.with_image_tools(Arc::new(super::image_tool::ImageTools::daemon(
+                config,
+                clock,
+                image_lane,
+                consumer.clone(),
+            )))
+        } else {
+            handler
+        };
         Ok(Running { handler, routing })
     }
 }
