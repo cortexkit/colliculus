@@ -79,6 +79,9 @@ impl Cancel {
 struct Subject {
     scope: ScopeSelector,
     agent: String,
+    /// The stamp's project, when the route carries one, so project spend limits
+    /// see the images an Alfonso makes for that project.
+    project: Option<String>,
     worker: bool,
 }
 
@@ -105,6 +108,7 @@ impl Subject {
                 Some(stamp.scope_epoch),
             ),
             agent: agent.clone(),
+            project: stamp.project_id.clone(),
             worker,
         })
     }
@@ -290,6 +294,7 @@ impl ImageTools {
             jobs::SubmitPlan {
                 count: args.count,
                 agent: subject.agent,
+                project: subject.project,
                 decision: decision.decision_id,
                 binding,
                 input,

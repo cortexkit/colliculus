@@ -82,6 +82,15 @@ pub(in crate::service) fn scope(worker: bool) -> ScopeStamp {
     .with_attributes(attrs)
 }
 
+#[test]
+fn subject_carries_the_stamped_project_for_spend_limits() {
+    let mut stamped = scope(false);
+    stamped.project_id = Some("stamped-project".into());
+    let subject = Subject::admit(Some(&stamped)).unwrap();
+    assert_eq!(subject.project.as_deref(), Some("stamped-project"));
+    assert_eq!(Subject::admit(Some(&scope(false))).unwrap().project, None);
+}
+
 #[derive(Clone, Debug)]
 struct Event {
     method: String,

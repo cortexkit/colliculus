@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct SubmitPlan {
     pub count: usize,
     pub agent: String,
+    pub project: Option<String>,
     pub decision: String,
     pub binding: EngineBinding,
     pub input: ImageInput,
@@ -82,7 +83,11 @@ pub(super) async fn run(
     deadline: Instant,
     cancelled: &Cancel,
 ) -> Result<Snapshot, ImageError> {
-    let call = Arc::new(ToolCall::new(uuid::Uuid::new_v4().to_string(), router));
+    let call = ToolCall::new(uuid::Uuid::new_v4().to_string(), router);
+    let call = Arc::new(match plan.project.clone() {
+        Some(project) => call.with_budget_project(project),
+        None => call,
+    });
     let guard = CallGuard {
         jobs: jobs.clone(),
         call: call.clone(),
