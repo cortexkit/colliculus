@@ -1,10 +1,10 @@
 use crate::{
     catalog::{CatalogEntry, CatalogService, CatalogValue},
-    peers::PeerTransport,
+    peers::{PeerError, PeerTransport},
     service::routing_transport::CapabilityTransport,
 };
 use async_trait::async_trait;
-use colliculus_core::budget::{Attribution, BatchEstimator, Budget, Owner, BOUND};
+use colliculus_core::budget::{Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND};
 use colliculus_engines::rows::reservation::{
     image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
     GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
@@ -44,13 +44,23 @@ fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
 
 #[async_trait]
 impl Owner for SpendingTracker {
-    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict> {
+    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+        let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let body = self
             .0
-            .call(VERDICT, serde_json::to_value(request).ok()?)
+            .call(VERDICT, params)
             .await
-            .ok()?;
-        serde_json::from_slice(&body).ok()
+            .map_err(|error| match error {
+                PeerError::Refused(body) => Unanswered::Refused(
+                    body.get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("refused")
+                        .to_owned(),
+                ),
+                PeerError::InvalidReply => Unanswered::Unreadable,
+                PeerError::Unavailable => Unanswered::Unavailable,
+            })?;
+        serde_json::from_slice(&body).map_err(|_| Unanswered::Unreadable)
     }
 
     async fn release(&self, request: ReleaseRequest) {

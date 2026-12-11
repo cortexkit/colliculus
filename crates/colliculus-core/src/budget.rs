@@ -18,10 +18,34 @@ pub const BOUND: Duration = Duration::from_millis(300);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 
+/// Why the owner gave no verdict; logged once per outage so an operator can
+/// tell a missing owner from a refusal or an unreadable answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unanswered {
+    /// No owner reachable, or the call failed in transport.
+    Unavailable,
+    /// The owner answered with an error frame; carries its `code`.
+    Refused(String),
+    /// The owner answered, but not with a verdict this build can read.
+    Unreadable,
+    /// No answer within [`BOUND`].
+    TimedOut,
+}
+
+impl Unanswered {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Refused(code) => code,
+            Self::Unreadable => "unreadable_answer",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
 #[async_trait]
 pub trait Owner: Send + Sync {
-    /// `None` includes no owner, failed transport and a refusal of this operation.
-    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict>;
+    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
     async fn release(&self, request: ReleaseRequest);
 }
 
@@ -61,22 +85,27 @@ impl Budget {
         };
         let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
             .await
-            .ok()
-            .flatten();
+            .unwrap_or(Err(Unanswered::TimedOut));
         let result = match verdict {
-            Some(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
-            Some(Verdict::Refuse { limit }) => Err(SpendLimitReached::new(limit)),
-            Some(Verdict::Pending { limit, card_id }) => {
+            Ok(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
+            Ok(Verdict::Refuse { limit }) => Err(SpendLimitReached::new(limit)),
+            Ok(Verdict::Pending { limit, card_id }) => {
                 Err(SpendLimitReached::new(limit).with_card_id(card_id))
             }
-            _ => {
+            other => {
+                let unanswered = other.err().unwrap_or(Unanswered::Unreadable);
                 if !client.unavailable.swap(true, Ordering::AcqRel) {
-                    tracing::warn!("spending tracker unavailable; paid media is proceeding without a spend-limit check");
+                    tracing::warn!(
+                        reason = unanswered.reason(),
+                        "spending tracker unavailable; paid media is proceeding without a spend-limit check"
+                    );
                 }
                 return Ok(Approval::Unavailable);
             }
         };
-        client.unavailable.store(false, Ordering::Release);
+        if client.unavailable.swap(false, Ordering::AcqRel) {
+            tracing::info!("spending tracker answering again; spend-limit checks resumed");
+        }
         result
     }
 

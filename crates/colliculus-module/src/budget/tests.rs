@@ -265,7 +265,22 @@ impl PeerTransport for Fake {
 }
 
 #[derive(Clone, Default)]
-struct WarnCount(Arc<std::sync::atomic::AtomicUsize>);
+struct WarnCount(
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+);
+
+struct Reason<'a>(&'a Mutex<Vec<String>>);
+
+impl tracing::field::Visit for Reason<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "reason" {
+            self.0.lock().unwrap().push(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
 
 impl<S: tracing::Subscriber> Layer<S> for WarnCount {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
@@ -273,6 +288,7 @@ impl<S: tracing::Subscriber> Layer<S> for WarnCount {
             && event.metadata().target() == "colliculus_core::budget"
         {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            event.record(&mut Reason(&self.1));
         }
     }
 }
@@ -342,6 +358,8 @@ async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
         Approval::Unavailable
     );
     assert_eq!(warnings.0.load(Ordering::Relaxed), 2);
+    // Each outage names why the owner gave no verdict.
+    assert_eq!(*warnings.1.lock().unwrap(), ["unavailable", "timed_out"]);
 }
 
 #[tokio::test(start_paused = true)]
