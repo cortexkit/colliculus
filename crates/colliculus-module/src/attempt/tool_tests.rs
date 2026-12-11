@@ -220,6 +220,7 @@ struct Fixture {
     call: Arc<ToolCall>,
     adapter: Arc<Adapter>,
     objects: Arc<OutputStore>,
+    vault: Arc<RecordingVault>,
 }
 
 impl Fixture {
@@ -248,7 +249,7 @@ impl Fixture {
             std::slice::from_ref(&row),
             &BTreeMap::from([(row.key(), "http://127.0.0.1".into())]),
         );
-        let vault = RecordingVault::new();
+        let vault = Arc::new(RecordingVault::new());
         let inventory = fake::synthetic_inventory(&vault, std::slice::from_ref(&row)).await;
         let clock = Arc::new(SystemClock);
         let routing = Arc::new(NoModuleRouting);
@@ -261,7 +262,7 @@ impl Fixture {
                 objects: objects.clone(),
                 routing: routing.clone(),
                 usage: usage.clone(),
-                vault: Arc::new(ScopedVault::new(Arc::new(vault))),
+                vault: Arc::new(ScopedVault::new(vault.clone())),
                 inventory,
             },
             [(row.key(), adapter.clone() as Arc<dyn Engine>)].into(),
@@ -290,6 +291,7 @@ impl Fixture {
             call,
             adapter,
             objects,
+            vault,
         }
     }
 
@@ -368,6 +370,60 @@ impl Fixture {
             joined.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn paid_image_tool_refusal_uses_scope_attribution_without_touching_routing_or_vendor() {
+    use crate::{
+        budget::tests::{limit, Fake},
+        catalog::{fake::RecordingCatalog, CatalogService},
+        peers::fake::VaultCall,
+    };
+    use cortexkit_role_budget::Verdict;
+    let fake = Fake::new([Verdict::Refuse { limit: limit() }]);
+    let mut f = Fixture::new(
+        adapter(Ok(JobOutput::Image(ImageOutput::new(vec![png()])))),
+        Scope::default(),
+        OutputStore::default(),
+    )
+    .await;
+    f.jobs = f.jobs.with_budget(
+        fake.client(),
+        Arc::new(CatalogService::new(
+            f.store.clone(),
+            Arc::new(RecordingCatalog::default()),
+        )),
+    );
+    f.call = Arc::new(
+        ToolCall::new("fixture-call".into(), f.scope.clone())
+            .with_budget_project("stamped-project".into()),
+    );
+    let error = f
+        .jobs
+        .submit_tool(
+            &f.call,
+            ToolSubmission::new(
+                "stamped-alfonso".into(),
+                Some("fixture-decision".into()),
+                f.row.engine.clone().into(),
+                ImageInput::new("a fox".into(), "1024x1024".into()),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+    assert!(f.scope.grant.lock().unwrap().is_none());
+    assert!(f
+        .vault
+        .calls()
+        .iter()
+        .all(|call| matches!(call, VaultCall::List | VaultCall::Watch)));
+    assert_eq!(f.adapter.sent.load(Ordering::SeqCst), 0);
+    assert_eq!(f.count("jobs"), 0);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests[0].agent_id.as_deref(), Some("stamped-alfonso"));
+    assert_eq!(requests[0].project_id.as_deref(), Some("stamped-project"));
+    assert_eq!(requests[0].decision_id.as_deref(), Some("fixture-decision"));
 }
 
 fn png() -> MediaValue {

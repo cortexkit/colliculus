@@ -8,6 +8,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use colliculus_core::{
+    budget::{Attribution, Budget},
     clock::Clock,
     context::ContextService,
     jobs::{EngineBinding, JobRunner, JobService, Jobs, LaneOptions},
@@ -60,22 +61,31 @@ pub struct AssemblyInputs {
 }
 
 pub fn assemble(inputs: AssemblyInputs) -> Result<Services, Refusal> {
+    assemble_with_budget(inputs, Budget::default())
+}
+
+pub(crate) fn assemble_with_budget(
+    inputs: AssemblyInputs,
+    budget: Budget,
+) -> Result<Services, Refusal> {
     let declared = Arc::new(RwLock::new(
         inputs.facts.iter().cloned().map(Into::into).collect(),
     ));
-    assemble_with_declared(inputs, declared)
+    assemble_with_image_lane(inputs, declared, budget).map(|(services, _)| services)
 }
 
+#[cfg(all(test, feature = "test-fakes"))]
 pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
 ) -> Result<Services, Refusal> {
-    assemble_with_image_lane(inputs, declared).map(|(services, _)| services)
+    assemble_with_image_lane(inputs, declared, Budget::default()).map(|(services, _)| services)
 }
 
 pub(super) fn assemble_with_image_lane(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
+    budget: Budget,
 ) -> Result<(Services, super::image_tool::Lane), Refusal> {
     let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {
@@ -106,6 +116,7 @@ pub(super) fn assemble_with_image_lane(
         rows: rows.clone(),
         config: config.clone(),
     })?
+    .with_budget(budget.clone())
     .with_adapters(realtime_engines);
     let calls = calls.with_voice_front(voice_front);
     let calls = Arc::new(calls);
@@ -120,6 +131,7 @@ pub(super) fn assemble_with_image_lane(
             rows: rows.clone(),
             config: config.clone(),
         })
+        .with_budget(budget.clone())
         .with_adapters(stream_engines),
     );
     let routing = Arc::new(Routing::new(
@@ -139,25 +151,28 @@ pub(super) fn assemble_with_image_lane(
         },
         engines,
         rows,
-        catalog,
+        catalog.clone(),
         config.clone(),
     ));
     let lane = super::image_tool::Lane {
-        jobs: Arc::new(Jobs::with_shared_engines(
-            store,
-            clock.clone(),
-            declared.clone(),
-            LaneOptions {
-                transcribe_concurrency: config.transcribe_concurrency,
-                queue_depth: config.queue_depth,
-                queue_full_retry_ms: config.queue_full_retry_ms,
-                interactive_max_s: config.interactive_max_s,
-                provider_rate_per_min: config.provider_rate_per_min,
-            },
-            objects.clone(),
-            routing.clone(),
-            Some(runner.clone()),
-        )),
+        jobs: Arc::new(
+            Jobs::with_shared_engines(
+                store,
+                clock.clone(),
+                declared.clone(),
+                LaneOptions {
+                    transcribe_concurrency: config.transcribe_concurrency,
+                    queue_depth: config.queue_depth,
+                    queue_full_retry_ms: config.queue_full_retry_ms,
+                    interactive_max_s: config.interactive_max_s,
+                    provider_rate_per_min: config.provider_rate_per_min,
+                },
+                objects.clone(),
+                routing.clone(),
+                Some(runner.clone()),
+            )
+            .with_budget(budget, catalog),
+        ),
         objects: objects.clone(),
         bindings: declared,
         #[cfg(test)]
@@ -221,6 +236,17 @@ impl JobService for ManagedJobs {
     ) -> Result<SubmitAnswer, Refusal> {
         self.jobs
             .submit_from_device(principal, request, device)
+            .await
+    }
+    async fn submit_from_route(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+        device: Option<cortexkit_role_media::usage::UsageDevice>,
+        budget: Attribution,
+    ) -> Result<SubmitAnswer, Refusal> {
+        self.jobs
+            .submit_from_route(principal, request, device, budget)
             .await
     }
     async fn status(

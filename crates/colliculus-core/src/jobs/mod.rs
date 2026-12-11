@@ -44,14 +44,16 @@ pub struct EvaluationSubmission {
 
 mod accounting;
 mod audio;
+mod pending_budget;
 mod sqlite;
 mod tool;
 mod tool_image;
 mod validate;
 pub use accounting::{
-    accounting_snapshot_in_transaction, start_in_transaction, terminal_in_transaction,
-    AccountingSnapshot,
+    accounting_snapshot_in_transaction, mark_budget_sent, start_in_transaction,
+    terminal_in_transaction, AccountingSnapshot,
 };
+pub use pending_budget::PendingKey;
 pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 pub use tool::{
     ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
@@ -119,6 +121,18 @@ pub trait JobService: Send + Sync {
         _device: UsageDevice,
     ) -> Result<SubmitAnswer, Refusal> {
         Err(not_implemented("media.submit"))
+    }
+    async fn submit_from_route(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+        device: Option<UsageDevice>,
+        _budget: crate::budget::Attribution,
+    ) -> Result<SubmitAnswer, Refusal> {
+        match device {
+            Some(device) => self.submit_from_device(principal, request, device).await,
+            None => self.submit(principal, request).await,
+        }
     }
     async fn status(
         &self,

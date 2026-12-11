@@ -1,5 +1,7 @@
 //! Compiled engine inventory. Protocol shapes stay in the family adapters.
 
+pub mod reservation;
+
 use crate::{
     elevenlabs::Elevenlabs, engine::Engine, gemini::Gemini,
     gemini_interactions::GeminiInteractions, openai::OpenAi,

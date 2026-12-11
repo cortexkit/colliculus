@@ -271,6 +271,7 @@ impl Bootstrap {
                 config: config.clone(),
             },
             sets.declared(),
+            crate::budget::with_consumer(consumer.clone(), options.clone()),
         )?;
         let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
             .with_engine_sets(sets.clone())

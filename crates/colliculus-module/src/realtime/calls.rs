@@ -49,10 +49,12 @@ pub struct Calls {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
     >,
     inputs: StreamInputs,
+    budget: colliculus_core::budget::Budget,
     front: Option<VoiceFrontInputs>,
     store: RealtimeStore,
     key: TokenReferenceKey,
     tokens: Mutex<HashMap<String, Arc<Token>>>,
+    token_budget_gate: tokio::sync::Mutex<()>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
     recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -78,6 +80,7 @@ struct TokenState {
     attaches: usize,
     spent: bool,
     fork: Option<front::Fork>,
+    budget_hold: Option<colliculus_core::budget::LiveHold>,
 }
 struct Live {
     replies: Mutex<reply::Replies>,
@@ -108,6 +111,12 @@ struct Live {
 pub struct CallWatch {
     pub initial: WatchEvent,
     pub events: broadcast::Receiver<WatchEvent>,
+}
+
+fn ended_event(answer: &CallEndedAnswer, at_ms: u64) -> WatchEvent {
+    let mut event = WatchEvent::new(WatchType::Ended, answer.call_id.clone(), at_ms);
+    event.failure.clone_from(&answer.failure);
+    event
 }
 
 impl Calls {
@@ -174,10 +183,12 @@ impl Calls {
         Ok(Self {
             injected: None,
             inputs,
+            budget: Default::default(),
             front: None,
             store,
             key,
             tokens: Mutex::default(),
+            token_budget_gate: tokio::sync::Mutex::new(()),
             live: Mutex::default(),
             recovery: Mutex::default(),
             tasks: Mutex::default(),
@@ -188,6 +199,11 @@ impl Calls {
 
     pub(crate) fn with_voice_front(mut self, front: Option<VoiceFrontInputs>) -> Self {
         self.front = front;
+        self
+    }
+
+    pub(crate) fn with_budget(mut self, budget: colliculus_core::budget::Budget) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -341,15 +357,21 @@ impl Calls {
         } else {
             WatchType::Started
         };
-        let initial = WatchEvent::new(
-            event,
-            request.call_id,
-            if record.terminal {
-                record.usage.finished_at_ms
-            } else {
-                record.usage.started_at_ms
-            },
-        );
+        let initial = match &record.work {
+            Work::Call {
+                ended_answer: Some(answer),
+                ..
+            } if record.terminal => ended_event(answer, record.usage.finished_at_ms),
+            _ => WatchEvent::new(
+                event,
+                request.call_id,
+                if record.terminal {
+                    record.usage.finished_at_ms
+                } else {
+                    record.usage.started_at_ms
+                },
+            ),
+        };
         Ok(CallWatch {
             initial,
             events: events.unwrap_or_else(|| {

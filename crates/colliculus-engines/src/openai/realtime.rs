@@ -473,6 +473,12 @@ impl CallSender for Sender {
             ClientEvent::ResponseCreate => serde_json::json!({
                 "event_id": event_id, "type": "response.create",
             }),
+            ClientEvent::FinalSpeech { text } => serde_json::json!({
+                "event_id": event_id, "type": "response.create",
+                "response": {"conversation": "none", "input": [], "output_modalities": ["audio"],
+                    "tool_choice": "none", "metadata": {"colliculus": "final_speech"},
+                    "instructions": format!("Say exactly this sentence and nothing else: {text}")},
+            }),
             ClientEvent::SessionUpdate { instructions } => serde_json::json!({
                 "event_id": event_id, "type": "session.update",
                 "session": {"type": "realtime", "instructions": instructions},

@@ -845,6 +845,7 @@ impl Handler {
                                 request,
                                 &self.0.realtime_lane,
                                 usage_device(scope),
+                                crate::budget::attribution(scope),
                             )
                             .await?,
                     )
@@ -928,18 +929,17 @@ impl Handler {
             "media.upload_commit" => call!(objects, upload_commit),
             "media.upload_status" => call!(objects, upload_status),
             "media.read" => call!(objects, read),
-            "media.submit" => {
-                if let Some(device) = usage_device(scope) {
-                    encode(
-                        services
-                            .jobs
-                            .submit_from_device(principal, decode(params)?, device)
-                            .await?,
+            "media.submit" => encode(
+                services
+                    .jobs
+                    .submit_from_route(
+                        principal,
+                        decode(params)?,
+                        usage_device(scope),
+                        crate::budget::attribution(scope),
                     )
-                } else {
-                    call!(jobs, submit)
-                }
-            }
+                    .await?,
+            ),
             "media.status" => call!(jobs, status),
             "media.result" => call!(jobs, result),
             "media.cancel" => call!(jobs, cancel),

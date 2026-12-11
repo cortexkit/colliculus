@@ -1,0 +1,293 @@
+use super::*;
+use crate::budget::tests::{astro_sample, audio_pricing, error_frame, limit, sample, Answer, Fake};
+use cortexkit_role_budget::Verdict;
+
+async fn fixture(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>, local: bool) -> Fixture {
+    Fixture::with_options(
+        engine,
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            local,
+            budget: fake.client(),
+            ..Default::default()
+        },
+        |peer| peer.client(),
+    )
+    .await
+}
+
+fn refused() -> Verdict {
+    Verdict::Refuse { limit: limit() }
+}
+
+fn pending() -> Verdict {
+    Verdict::Pending {
+        limit: limit(),
+        card_id: "card-voice-message".into(),
+    }
+}
+
+#[tokio::test]
+async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
+    let fake = Fake::new([refused(), pending()]);
+    let engine = Arc::new(ScriptedEngine::new());
+    let Fixture {
+        services,
+        peer,
+        vault,
+        directory: _directory,
+        ..
+    } = fixture(engine.clone(), &fake, false).await;
+    let handler = crate::service::Handler::new(services);
+    handler.recover().await.unwrap();
+    let audio = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
+    let bytes = STANDARD.decode(audio).unwrap();
+    let request = json!({"method":"media.submit","params":{
+        "client_job_id":"sample-voice-message", "model":"fixture-model", "kind":"transcribe",
+        "decision_id":"fixture-decision", "agent_id":"untrusted-body-agent",
+        "input":{"audio":{"mime":"audio/wav","bytes":bytes.len(),"data":audio,"sha256":format!("{:x}", Sha256::digest(&bytes))}}
+    }});
+    for (name, card) in [
+        ("voice-message-refused.json", None),
+        ("voice-message-card.json", Some("card-voice-message")),
+    ] {
+        let error = error_frame(
+            handler
+                .request_as("reserved:callosum", &serde_json::to_vec(&request).unwrap())
+                .await,
+        );
+        assert_eq!(error["code"], "spend_limit_reached");
+        assert_eq!(error["detail"]["limit"], json!(limit()));
+        assert_eq!(error["detail"].get("card_id").and_then(Value::as_str), card);
+        sample(
+            name,
+            json!({"request":request,"frame":"error","answer":error}),
+        );
+    }
+    let requests = fake.requests.lock().unwrap();
+    assert!(requests.iter().all(|request| request.agent_id.is_none()
+        && request.project_id.is_none()
+        && request.decision_id.as_deref() == Some("fixture-decision")));
+    assert!(!peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.account_for"));
+    assert!(vault
+        .calls()
+        .iter()
+        .all(|call| matches!(call, VaultCall::List | VaultCall::Watch)));
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+}
+
+#[tokio::test]
+async fn only_matching_pending_batch_retries_reuse_the_budget_id() {
+    let fake = Fake::new([
+        pending(),
+        refused(),
+        refused(),
+        Verdict::allow_with_hold("batch-hold", 500_000),
+    ]);
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
+    );
+    let f = fixture(engine.clone(), &fake, false).await;
+    let original = request();
+    let mut changed = original.clone();
+    changed.deadline_ms = Some(5_000);
+    for req in [original.clone(), changed.clone(), changed] {
+        assert_eq!(
+            f.services.jobs.submit("alice", req).await.unwrap_err().code,
+            "spend_limit_reached"
+        );
+    }
+    assert_eq!(
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let accepted = f.services.jobs.submit("alice", original).await.unwrap();
+    f.settle().await;
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    assert_ne!(requests[0].request_id, requests[1].request_id);
+    assert_ne!(requests[1].request_id, requests[2].request_id);
+    assert_eq!(requests[0].request_id, requests[3].request_id);
+    let entries = f.entries().await;
+    assert_eq!(entries["entries"][0]["record"]["job_id"], accepted.job_id);
+    assert_eq!(
+        entries["entries"][0]["record"]["budget_request_id"],
+        requests[0].request_id
+    );
+    assert_eq!(
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT budget_request_id FROM jobs WHERE id=?1",
+                [&accepted.job_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        requests[0].request_id
+    );
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    assert!(
+        fake.releases.lock().unwrap().is_empty(),
+        "sent work is settled against usage"
+    );
+}
+
+#[tokio::test]
+async fn absent_and_slow_budget_peer_proceed_but_unsent_jobs_release_any_hold() {
+    let fake = Fake::new([
+        Answer::Absent,
+        Answer::Slow,
+        Verdict::allow_with_hold("never-sent", 500_000).into(),
+    ]);
+    let engine = Arc::new(ScriptedEngine::new());
+    let f = fixture(engine.clone(), &fake, false).await;
+    f.services
+        .jobs
+        .set_model_available("fixture-model", false)
+        .await
+        .unwrap();
+    for n in 0..3 {
+        let mut req = request();
+        req.client_job_id = format!("fixture-{n}");
+        let accepted = f.services.jobs.submit("alice", req).await.unwrap();
+        f.services
+            .jobs
+            .cancel("alice", CancelRequest::new(accepted.job_id))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        f.peer
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "route.account_for")
+            .count(),
+        3
+    );
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    assert_eq!(*fake.releases.lock().unwrap(), ["never-sent"]);
+}
+
+#[tokio::test]
+async fn local_batch_job_does_not_contact_budget_owner() {
+    let fake = Arc::new(Fake::default());
+    let f = fixture(Arc::new(ScriptedEngine::new()), &fake, true).await;
+    f.services
+        .jobs
+        .set_model_available("fixture-model", false)
+        .await
+        .unwrap();
+    f.submit().await;
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!f
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.account_for"));
+}
+
+#[tokio::test]
+async fn routing_refusal_releases_the_budget_hold_before_returning() {
+    let fake = Fake::new([Verdict::allow_with_hold("release-on-refusal", 500_000)]);
+    let engine = Arc::new(ScriptedEngine::new());
+    let f = fixture(engine.clone(), &fake, false).await;
+    f.routing_fake.refuse_admissions(
+        json!({"code":"account_pool_exhausted","message":"no sign-in available","detail":{}}),
+    );
+    assert!(f.services.jobs.submit("alice", request()).await.is_err());
+    assert_eq!(*fake.releases.lock().unwrap(), ["release-on-refusal"]);
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+}
+
+#[tokio::test]
+async fn spend_limit_sample_astro_batch_pairs_sent_usage_and_releases_an_unsent_job() {
+    use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
+    let fake = Fake::new([
+        Verdict::allow_with_hold("example-job-hold", 500_000),
+        Verdict::allow_with_hold("example-unsent-hold", 500_000),
+    ]);
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine("fixture-model", Script::new(vec![ScriptStep::Output(transcript("fixture"))])
+        .with_measurements(vec![json!({"role":"input_audio","unit":"second","quantity":"1","measure":"billed","source":"vendor_reply"})]));
+    let f = fixture(engine, &fake, false).await;
+    {
+        let store = f.store.lock().unwrap();
+        let catalog = catalog::record(&store, "fixture", "fixture-model")
+            .unwrap()
+            .unwrap();
+        let CatalogValue::Entry(mut entry) = catalog.value else {
+            panic!("expected a priced entry");
+        };
+        entry.pricing = audio_pricing();
+        catalog::apply(
+            &store,
+            "fixture",
+            "fixture-model",
+            &CatalogAnswer {
+                resolved_at_ms: Some(catalog.resolved_at_ms),
+                value: CatalogValue::Entry(entry),
+            },
+        )
+        .unwrap();
+    }
+    f.submit().await;
+    f.settle().await;
+    f.services
+        .jobs
+        .set_model_available("fixture-model", false)
+        .await
+        .unwrap();
+    let mut unsent = request();
+    unsent.client_job_id = "example-cancelled-job".into();
+    let answer = f.services.jobs.submit("alice", unsent).await.unwrap();
+    f.services
+        .jobs
+        .cancel("alice", CancelRequest::new(answer.job_id))
+        .await
+        .unwrap();
+    let entries = f.entries().await;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    let usage: UsageRecord =
+        serde_json::from_value(entries["entries"][0]["record"].clone()).unwrap();
+    assert_eq!(usage.measurements[0].quantity, "1");
+    let requests = fake.requests.lock().unwrap();
+    let wire = fake.wire.lock().unwrap();
+    assert_eq!(wire.len(), 3);
+    assert_eq!(requests[0].est_cost_nanos, 100_000);
+    assert_eq!(*fake.releases.lock().unwrap(), ["example-unsent-hold"]);
+    astro_sample("job", &wire[..1], &requests[0].request_id, 101, Some(usage));
+    astro_sample("unsent-job", &wire[1..], &requests[1].request_id, 102, None);
+}
+
+#[tokio::test]
+async fn fail_open_batch_usage_does_not_claim_a_budget_allowance() {
+    let fake = Fake::new([Answer::Absent]);
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
+    );
+    let f = fixture(engine, &fake, false).await;
+    f.submit().await;
+    f.settle().await;
+    let entries = f.entries().await;
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["status"], "done");
+    assert!(record.get("budget_request_id").is_none());
+}

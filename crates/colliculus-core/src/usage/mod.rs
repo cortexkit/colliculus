@@ -66,6 +66,9 @@ pub trait UsageService: Send + Sync {
     ) -> Result<(), Refusal> {
         Err(not_implemented("usage.attempt_started_tool"))
     }
+    fn mark_budget_sent(&self, _job: &str) -> Result<(), Refusal> {
+        Err(not_implemented("usage.mark_budget_sent"))
+    }
     /// Publish terminal usage, including stream and call records with no job.
     async fn finalize(&self, _record: UsageRecord) -> Result<(), Refusal> {
         Err(not_implemented("usage.finalize"))

@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 
 mod front;
 mod release;
+mod spend;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -243,6 +244,9 @@ impl Fixture {
         Self::with_base("https://127.0.0.1/v1")
     }
     fn with_base(base: &str) -> Self {
+        Self::with_budget(base, Default::default())
+    }
+    fn with_budget(base: &str, budget: colliculus_core::budget::Budget) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
@@ -258,6 +262,7 @@ impl Fixture {
             &CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: crate::budget::tests::audio_pricing(),
                     decommissioned: false,
                     wire_api: Some(base.into()),
                     price_states: [("rate.input_audio.per_second".into(), "priced".into())].into(),
@@ -317,7 +322,8 @@ impl Fixture {
                     ..Config::default()
                 },
             })
-            .unwrap(),
+            .unwrap()
+            .with_budget(budget),
         );
         *calls.adapter.lock().unwrap() = Some(adapter.clone());
         Self {
@@ -746,6 +752,8 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         adapter: f.calls.adapter(&f.calls.inputs.rows[0]).unwrap(),
         base,
         connect_url: "https://127.0.0.1/v1/realtime/calls".into(),
+        budget_cost: 0,
+        budget_attribution: Default::default(),
     };
     let token = f
         .calls
@@ -801,6 +809,7 @@ fn replace_catalog(f: &Fixture, base: &str, priced: bool) {
         &CatalogAnswer {
             resolved_at_ms: Some(f.calls.now() as i64),
             value: CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: Some(base.into()),
                 price_states: [(

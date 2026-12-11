@@ -64,6 +64,7 @@ impl VaultService for Peers {
                 &CatalogAnswer {
                     resolved_at_ms: Some(10),
                     value: CatalogValue::Entry(CatalogEntry {
+                        pricing: Default::default(),
                         decommissioned: false,
                         wire_api: Some("http://replacement.invalid/new".into()),
                         price_states: Default::default(),
@@ -172,6 +173,7 @@ async fn attempt(
         request: serde_json::from_value(json!({"client_job_id":"fixture-job","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
         account_provider: row.engine.provider.clone(),
         engine: row.engine, decoded_duration_ms: Some(1), origin: None,
+        budget_request_id: None,
     };
     runner
         .pending
@@ -183,6 +185,7 @@ async fn attempt(
 
 fn entry(base: Option<&str>, state: Option<&str>) -> CatalogValue {
     CatalogValue::Entry(CatalogEntry {
+        pricing: Default::default(),
         decommissioned: false,
         wire_api: base.map(str::to_owned),
         price_states: state
@@ -213,6 +216,7 @@ async fn pre_admission_refusals_are_ordered_and_make_no_external_reads_or_record
         (
             Some(true),
             Some(CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: true,
                 wire_api: Some("http://127.0.0.1".into()),
                 price_states: Default::default(),

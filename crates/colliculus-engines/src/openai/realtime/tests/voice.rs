@@ -263,7 +263,7 @@ fn voice_errors_are_metadata_updates_even_without_a_client_event_id() {
         .is_err());
 }
 
-async fn voice_peer() -> (String, JoinHandle<Vec<Value>>) {
+async fn voice_peer(writes: usize, reply: &'static str) -> (String, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/catalog/v1", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -277,14 +277,13 @@ async fn voice_peer() -> (String, JoinHandle<Vec<Value>>) {
         assert!(binding["event_id"].as_str().is_some());
         socket.send(Message::text(BOUND)).await.unwrap();
         let mut events = vec![binding];
-        for _ in 0..4 {
+        for _ in 0..writes {
             events.push(
                 serde_json::from_str(&socket.next().await.unwrap().unwrap().into_text().unwrap())
                     .unwrap(),
             );
         }
-        // https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated
-        socket.send(Message::text(r#"{"type":"session.updated","session":{"id":"sess_minted","instructions":"Invented new persona"}}"#)).await.unwrap();
+        socket.send(Message::text(reply)).await.unwrap();
         events
     });
     (base, task)
@@ -292,7 +291,8 @@ async fn voice_peer() -> (String, JoinHandle<Vec<Value>>) {
 
 #[tokio::test]
 async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
-    let (base, task) = voice_peer().await;
+    // https://developers.openai.com/api/reference/resources/realtime/server-events#session.updated
+    let (base, task) = voice_peer(4, r#"{"type":"session.updated","session":{"id":"sess_minted","instructions":"Invented new persona"}}"#).await;
     let mut request = attach_request(base);
     request.purpose = RealtimePurpose::VoiceFront;
     let mut session = OpenAi::new().attach(request).await.unwrap();
@@ -347,6 +347,34 @@ async fn client_events_have_own_ids_and_preserve_tools_on_instruction_update() {
     assert_eq!(
         events[4],
         serde_json::json!({"type":"session.update","event_id":update_id,"session":{"type":"realtime","instructions":"Invented new persona"}})
+    );
+}
+
+#[tokio::test]
+async fn final_speech_uses_a_separate_audio_response_without_tools() {
+    // A tagged out-of-band response can be recognized independently of an
+    // ordinary response already making progress on the call.
+    let (base, task) = voice_peer(1, r#"{"type":"response.created","response":{"id":"resp_close","metadata":{"colliculus":"final_speech"}}}"#).await;
+    let mut request = attach_request(base);
+    request.purpose = RealtimePurpose::VoiceFront;
+    let mut session = OpenAi::new().attach(request).await.unwrap();
+    let id = session
+        .sender()
+        .send(ClientEvent::FinalSpeech {
+            text: "Fixture closing sentence.".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(session.next_update().await, Some(CallUpdate::FinalSpeechCreated { response_id }) if response_id == "resp_close")
+    );
+    assert_eq!(
+        task.await.unwrap()[1],
+        serde_json::json!({"type":"response.create","event_id":id,"response":{
+            "conversation":"none","input":[],"output_modalities":["audio"],"tool_choice":"none",
+            "metadata":{"colliculus":"final_speech"},
+            "instructions":"Say exactly this sentence and nothing else: Fixture closing sentence."
+        }})
     );
 }
 

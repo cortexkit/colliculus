@@ -1,0 +1,238 @@
+//! Spend-limit requests and hold lifecycles shared by batch and live media.
+
+use async_trait::async_trait;
+use cortexkit_role_budget::{Kind, ReleaseRequest, SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_media::errors::{
+    spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
+};
+use cortexkit_role_media::{describe::Engine, jobs::SubmitRequest};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+pub const BOUND: Duration = Duration::from_millis(300);
+pub const MINUTE_MS: u64 = 60_000;
+pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
+
+#[async_trait]
+pub trait Owner: Send + Sync {
+    /// `None` includes no owner, failed transport and a refusal of this operation.
+    async fn verdict(&self, request: VerdictRequest) -> Option<Verdict>;
+    async fn release(&self, request: ReleaseRequest);
+}
+
+pub trait BatchEstimator: Send + Sync {
+    fn estimate(&self, engine: &Engine, request: &SubmitRequest, duration_ms: Option<u64>) -> u64;
+}
+
+#[derive(Clone, Default)]
+pub struct Budget(Option<Arc<Client>>);
+
+struct Client {
+    owner: Arc<dyn Owner>,
+    unavailable: AtomicBool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Approval {
+    Allowed(Option<String>),
+    Unavailable,
+}
+
+impl Budget {
+    pub fn new(owner: Arc<dyn Owner>) -> Self {
+        Self(Some(Arc::new(Client {
+            owner,
+            unavailable: AtomicBool::new(false),
+        })))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, SpendLimitReached> {
+        let Some(client) = &self.0 else {
+            return Ok(Approval::Unavailable);
+        };
+        let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
+            .await
+            .ok()
+            .flatten();
+        let result = match verdict {
+            Some(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
+            Some(Verdict::Refuse { limit }) => Err(SpendLimitReached::new(limit)),
+            Some(Verdict::Pending { limit, card_id }) => {
+                Err(SpendLimitReached::new(limit).with_card_id(card_id))
+            }
+            _ => {
+                if !client.unavailable.swap(true, Ordering::AcqRel) {
+                    tracing::warn!("spending tracker unavailable; paid media is proceeding without a spend-limit check");
+                }
+                return Ok(Approval::Unavailable);
+            }
+        };
+        client.unavailable.store(false, Ordering::Release);
+        result
+    }
+
+    pub async fn release(&self, hold_id: Option<String>) {
+        if let (Some(client), Some(hold_id)) = (&self.0, hold_id) {
+            let _ = tokio::time::timeout(BOUND, client.owner.release(ReleaseRequest::new(hold_id)))
+                .await;
+        }
+    }
+
+    pub(crate) fn reservation(&self, id: Option<String>) -> Reservation {
+        Reservation {
+            budget: self.clone(),
+            id,
+        }
+    }
+}
+
+/// A hold stays owned by the submit future until the job row owns it.
+pub(crate) struct Reservation {
+    budget: Budget,
+    id: Option<String>,
+}
+
+impl Reservation {
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.id.take();
+    }
+
+    pub(crate) async fn release(mut self) {
+        let id = self.id.take();
+        self.budget.release(id).await;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
+            let budget = self.budget.clone();
+            runtime.spawn(async move { budget.release(Some(id)).await });
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Attribution {
+    pub agent_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+impl Attribution {
+    pub fn request(&self, id: String, estimate: u64, decision: Option<String>) -> VerdictRequest {
+        let mut request = VerdictRequest::new(id, Kind::Media, estimate);
+        request.agent_id.clone_from(&self.agent_id);
+        request.project_id.clone_from(&self.project_id);
+        request.decision_id = decision;
+        request
+    }
+}
+
+pub fn mint_request_id() -> String {
+    format!("colliculus-{}", uuid::Uuid::new_v4())
+}
+
+pub fn refusal(limit: SpendLimitReached, now_ms: u64) -> Refusal {
+    let retry = limit.limit.resets_at_ms.saturating_sub(now_ms);
+    let mut detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(retry);
+    detail
+        .members
+        .insert("limit".into(), serde_json::json!(limit.limit));
+    if let Some(card_id) = limit.card_id {
+        detail.members.insert("card_id".into(), card_id.into());
+    }
+    Refusal::new(SPEND_LIMIT_REACHED.into(), LIMIT_SENTENCE.into(), detail)
+}
+
+pub fn failure(limit: &SpendLimitReached, now_ms: u64) -> Failure {
+    Failure::new(
+        SPEND_LIMIT_REACHED.into(),
+        RefusalClass::Transient,
+        LIMIT_SENTENCE.into(),
+    )
+    .with_retry_after_ms(limit.limit.resets_at_ms.saturating_sub(now_ms))
+    .with_detail(spend_limit_failure_detail(
+        &limit.limit,
+        limit.card_id.as_deref(),
+    ))
+}
+
+pub struct LiveHold {
+    request: VerdictRequest,
+    reservation: Reservation,
+    approved: bool,
+    minute: u64,
+    next_at_ms: u64,
+}
+
+impl LiveHold {
+    pub async fn start(
+        budget: &Budget,
+        request: VerdictRequest,
+    ) -> Result<Self, SpendLimitReached> {
+        let (approved, hold_id) = match budget.check(request.clone()).await? {
+            Approval::Allowed(hold) => (true, hold),
+            Approval::Unavailable => (false, None),
+        };
+        Ok(Self {
+            request,
+            reservation: budget.reservation(hold_id),
+            approved,
+            minute: 0,
+            next_at_ms: u64::MAX,
+        })
+    }
+
+    pub fn usage_id(&self) -> Option<&str> {
+        self.approved.then_some(self.request.request_id.as_str())
+    }
+
+    pub fn admitted(&mut self, credential_id: &str, now_ms: u64) {
+        self.request.credential_id = Some(credential_id.to_owned());
+        self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
+    }
+
+    pub fn due(&self, now_ms: u64) -> bool {
+        now_ms >= self.next_at_ms
+    }
+
+    /// Return the match key only when recovering the first explicit allowance.
+    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, SpendLimitReached> {
+        self.minute += 1;
+        self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
+        let mut request = self.request.clone();
+        if let Some(hold) = &self.reservation.id {
+            request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
+            request.hold_id = Some(hold.clone());
+        }
+        // Without a hold, retry the base id so new limits can reserve under
+        // the same match key as usage. Retain any hold across owner outages.
+        if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
+            if hold.is_some() {
+                self.reservation.id = hold;
+            }
+            if !self.approved {
+                self.approved = true;
+                return Ok(self.usage_id());
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn release(self) {
+        self.reservation.release().await;
+    }
+}

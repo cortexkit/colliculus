@@ -45,6 +45,7 @@ impl RecordingCatalog {
             CatalogAnswer {
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
+                    pricing: Default::default(),
                     decommissioned: false,
                     wire_api: Some(wire_api.into()),
                     price_states: row

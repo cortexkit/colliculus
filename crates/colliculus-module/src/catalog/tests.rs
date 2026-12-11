@@ -75,6 +75,9 @@ async fn protocol_client_reads_seed_wire_api_and_every_named_rate_key() {
         let mut body = wire_answer(row, 123, priced());
         let identity = format!("{}/{}", row.engine.provider, row.engine.model);
         body["models"][&identity]["wire.api"]["value"] = seed["wire_api"].clone();
+        for key in row.rate_keys.iter().filter(|key| key.contains(".per_")) {
+            body["models"][&identity][key]["per"] = json!(60);
+        }
         body["models"][&identity]["rate.unused"] = json!({"state":"not_a_rate"});
         body["models"][&identity][format!("{}.above_context.200000", row.rate_keys[0])] =
             json!({"state":"unpriced"});
@@ -98,12 +101,19 @@ async fn protocol_client_reads_seed_wire_api_and_every_named_rate_key() {
                 .map(|key| (key.clone(), "priced".into()))
                 .collect()
         );
+        for key in &row.rate_keys {
+            let rate = &entry.pricing.usd[key];
+            assert_eq!(rate.units, 123);
+            assert_eq!(rate.exponent, 9);
+            assert_eq!(rate.per, if key.contains(".per_") { 60 } else { 1_000_000 });
+        }
         assert_eq!(
             *transport.calls.lock().unwrap(),
             vec![(
                 "catalog.get".into(),
                 json!({"provider_id":row.engine.provider,"model_id":row.engine.model,
-                    "fact_prefixes":["wire.api","rate.","quality.decommissioned"]})
+                     "fact_prefixes":["wire.api","rate.","quality.decommissioned",
+                         "limit.output_video_tokens_per_second.resolution."]})
             )]
         );
         let request: fusiform_protocol::CatalogGetRequest =
@@ -232,6 +242,7 @@ async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries(
         CatalogRecord {
             resolved_at_ms: 30,
             value: CatalogValue::Entry(CatalogEntry {
+                pricing: Default::default(),
                 decommissioned: false,
                 wire_api: None,
                 price_states: BTreeMap::new()
@@ -361,6 +372,7 @@ fn answer(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
     CatalogAnswer {
         resolved_at_ms: timestamp,
         value: CatalogValue::Entry(CatalogEntry {
+            pricing: Default::default(),
             decommissioned: false,
             wire_api: Some("https://catalog.example/v1".into()),
             price_states: BTreeMap::from([(row().rate_keys[0].clone(), state.into())]),

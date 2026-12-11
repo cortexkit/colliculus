@@ -68,6 +68,7 @@ pub struct Streams {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn StreamEngine>>,
     >,
     inputs: StreamInputs,
+    budget: colliculus_core::budget::Budget,
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
@@ -122,6 +123,11 @@ impl Drop for StreamCall {
 }
 
 impl Streams {
+    pub(crate) fn with_budget(mut self, budget: colliculus_core::budget::Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     pub(crate) fn with_adapters(
         mut self,
         adapters: Option<
@@ -138,6 +144,7 @@ impl Streams {
     pub fn new(inputs: StreamInputs) -> Self {
         Self {
             injected: None,
+            budget: Default::default(),
             objects: colliculus_core::objects::Objects::new(
                 inputs.store.clone(),
                 inputs.clock.clone(),
@@ -249,6 +256,7 @@ impl Streams {
             return Err(engine_unavailable("unpriced"));
         }
         let binding = declared.ok_or_else(|| engine_unavailable("credential_unavailable"))?;
+        let budget_cost = crate::budget::dictation_minute(&entry);
         let base = entry
             .wire_api
             .ok_or_else(|| engine_unavailable("no_catalog"))?;
@@ -277,6 +285,8 @@ impl Streams {
             let result = service
                 .run(worker::Run {
                     routing_failure: None,
+                    budget_cost,
+                    budget_hold: None,
                     segments: Vec::new(),
                     next_segment: 0,
                     accepted: Some(accepted),

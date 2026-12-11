@@ -1,4 +1,6 @@
 use super::*;
+use colliculus_core::budget::{self, LiveHold};
+use colliculus_engines::engine::realtime::ClientEvent;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 use std::collections::HashSet;
 
@@ -10,6 +12,7 @@ impl Calls {
         session: Box<dyn CallSession>,
         permit: Permit,
         fork: Option<front::Fork>,
+        budget_hold: Option<LiveHold>,
     ) {
         let (end, ended) = watch::channel(false);
         let (answer, _) = watch::channel(None);
@@ -56,11 +59,12 @@ impl Calls {
         let service = self.clone();
         self.spawn(async move {
             service
-                .run_call(record, request, session, permit, live, ended)
+                .run_call(record, request, session, permit, live, ended, budget_hold)
                 .await;
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_call(
         self: Arc<Self>,
         mut record: Record,
@@ -69,6 +73,7 @@ impl Calls {
         permit: Permit,
         live: Arc<Live>,
         mut ended: watch::Receiver<bool>,
+        mut budget_hold: Option<LiveHold>,
     ) {
         let call = record.usage.call_id.clone().unwrap();
         let start = AccountObserveRequest::new(
@@ -86,9 +91,11 @@ impl Calls {
         let mut speech = false;
         let mut activity = self.now();
         let sender = live.fork.lock().unwrap().as_ref().map(|_| session.sender());
+        let voice = sender.is_some();
         let mut runtime =
             runtime::Runtime::new(sender, live.fork.lock().unwrap().as_ref(), self.now());
         let mut renew_at = halfway(&record.admission, self.now());
+        let mut spend_failure = None;
         let connected = loop {
             let now = self.now();
             if *ended.borrow()
@@ -96,6 +103,24 @@ impl Calls {
                 || (!speech && !runtime.activity() && now >= activity.saturating_add(60000))
             {
                 break true;
+            }
+            if let Some(hold) = budget_hold.as_mut().filter(|hold| hold.due(now)) {
+                match hold.extend(now).await {
+                    Ok(Some(id)) => {
+                        if self
+                            .store
+                            .record_budget_request_id(&record.usage.record_id, id)
+                            .is_err()
+                        {
+                            break true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(limit) => {
+                        spend_failure = Some(budget::failure(&limit, self.now()));
+                        break true;
+                    }
+                }
             }
             if now >= renew_at {
                 record.renewal_sequence += 1;
@@ -189,6 +214,15 @@ impl Calls {
         };
         // No receive during the final read may dispatch tools or start a client write.
         runtime.close(&live);
+        if voice && spend_failure.is_some() {
+            self.say_limit(
+                &record,
+                session.as_mut(),
+                &mut runtime.transcript,
+                &mut pending,
+            )
+            .await;
+        }
         if connected {
             // Only input items and responses already open at closing may prolong the final read.
             let mut owed = pending;
@@ -243,12 +277,13 @@ impl Calls {
                 .clone_from(&record.admission.account.credential_id);
             log.refusal(&refusal(outcome::failure(error)));
         }
-        let written = self.store.end_call_with_observation(
+        let written = self.store.end_call_with_failure(
             &record.usage.principal,
             &call,
-            self.now(),
+            record.usage.finished_at_ms,
             served,
             record.admission_failure.clone(),
+            spend_failure.clone(),
         );
         tracing::info!(
             call_id = call,
@@ -267,10 +302,10 @@ impl Calls {
             "voice usage recorded"
         );
         live.answer.send_replace(Some(written.clone()));
-        if written.is_ok() {
+        if let Ok(answer) = &written {
             let _ = live
                 .events
-                .send(WatchEvent::new(WatchType::Ended, call.clone(), self.now()));
+                .send(ended_event(answer, record.usage.finished_at_ms));
         }
         let service = self.clone();
         let cleanup = record.clone();
@@ -279,6 +314,9 @@ impl Calls {
             service.hangup(&cleanup).await;
             let _ = hangup_done.send(());
         });
+        if let Some(hold) = budget_hold {
+            self.spawn(async move { hold.release().await });
+        }
         drop(permit);
         let fork = live.fork.lock().unwrap().take();
         let service = self.clone();
@@ -322,12 +360,14 @@ impl Calls {
                     self.inputs.config.renewal_retry_ms.max(1),
                 ))
                 .await;
-                if let Ok(answer) = self.store.end_call_with_observation(
+                let finished_at_ms = self.now();
+                if let Ok(answer) = self.store.end_call_with_failure(
                     &record.usage.principal,
                     &call,
-                    self.now(),
+                    finished_at_ms,
                     served,
                     record.admission_failure.clone(),
+                    spend_failure.clone(),
                 ) {
                     tracing::info!(
                         call_id = call,
@@ -341,12 +381,9 @@ impl Calls {
                         outcome = "recorded",
                         "voice usage recorded"
                     );
+                    let event = ended_event(&answer, finished_at_ms);
                     live.answer.send_replace(Some(Ok(answer)));
-                    let _ = live.events.send(WatchEvent::new(
-                        WatchType::Ended,
-                        call.clone(),
-                        self.now(),
-                    ));
+                    let _ = live.events.send(event);
                     break;
                 }
             }
@@ -364,6 +401,60 @@ impl Calls {
             .lock()
             .unwrap()
             .remove(&(record.usage.principal, call));
+    }
+
+    async fn say_limit(
+        &self,
+        record: &Record,
+        session: &mut dyn CallSession,
+        transcript: &mut transcript::Transcript,
+        pending: &mut HashSet<String>,
+    ) {
+        // Wait for playback as well as the response usage before the normal
+        // hangup. Neither a stalled write nor silent vendor can hold it open.
+        let notice = async {
+            let event_id = session
+                .sender()
+                .send(ClientEvent::FinalSpeech {
+                    text: budget::LIMIT_SENTENCE.into(),
+                })
+                .await
+                .ok()?;
+            let mut response = None;
+            let mut spoken = false;
+            let mut accounted = false;
+            while let Some(update) = session.next_update().await {
+                match &update {
+                    CallUpdate::FinalSpeechCreated { response_id } => {
+                        response = Some(response_id.clone())
+                    }
+                    CallUpdate::FrontSpeechStopped { response_id }
+                        if response.as_ref() == Some(response_id) =>
+                    {
+                        spoken = true
+                    }
+                    CallUpdate::ResponseDone { response_id, .. }
+                        if response.as_ref() == Some(response_id) =>
+                    {
+                        accounted = true
+                    }
+                    CallUpdate::VendorError(error)
+                        if error.event_id.as_ref() == Some(&event_id) =>
+                    {
+                        break
+                    }
+                    CallUpdate::Finished(_) => break,
+                    _ => {}
+                }
+                transcript.observe(&update);
+                self.update(record, update, pending).ok()?;
+                if spoken && accounted {
+                    break;
+                }
+            }
+            Some(())
+        };
+        let _ = tokio::time::timeout(self.timeout().min(Duration::from_secs(5)), notice).await;
     }
 
     fn update(

@@ -4,6 +4,7 @@ fn entry(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
     CatalogAnswer {
         resolved_at_ms: timestamp,
         value: CatalogValue::Entry(CatalogEntry {
+            pricing: Default::default(),
             decommissioned: false,
             wire_api: Some("https://catalog.example/v1".into()),
             price_states: BTreeMap::from([("rate.input".into(), state.into())]),

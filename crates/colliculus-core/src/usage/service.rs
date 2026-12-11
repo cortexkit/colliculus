@@ -121,6 +121,7 @@ impl Usage {
         .with_job_id(job.to_owned())
         .with_times(started_at_ms, started_at_ms);
         record.decision_id = row.request.decision_id;
+        record.budget_request_id = row.budget_request_id;
         record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
         if !row.engine.local {
             let admission = admission.ok_or_else(|| refuse("admission_missing"))?;
@@ -204,6 +205,10 @@ impl Usage {
 
 #[async_trait]
 impl UsageService for Usage {
+    fn mark_budget_sent(&self, job: &str) -> Result<(), Refusal> {
+        let store = self.store.lock().map_err(|_| storage())?;
+        crate::jobs::mark_budget_sent(store.connection(), job)
+    }
     fn feed_witness_stale(&self) -> bool {
         self.store
             .lock()
@@ -498,7 +503,13 @@ pub(crate) fn insert_record_in_transaction(
     if record.job_id.is_some() {
         return Err(field("invalid_usage_record", "job_id"));
     }
-    if (record.call_id.is_some()) != (record.status == UsageStatus::Ended) {
+    let call_terminal = record.status == UsageStatus::Ended
+        || (record.status == UsageStatus::Failed
+            && record.call_id.is_some()
+            && record.failure.as_ref().is_some_and(|failure| {
+                failure.code == cortexkit_role_media::errors::SPEND_LIMIT_REACHED
+            }));
+    if record.call_id.is_some() != call_terminal {
         return Err(field("invalid_usage_record", "status"));
     }
     let bytes: Option<Vec<u8>> = tx

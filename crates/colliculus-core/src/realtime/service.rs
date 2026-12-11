@@ -241,6 +241,28 @@ impl RealtimeStore {
         })
     }
 
+    /// An owner that recovers during live work can first allow an extension.
+    /// Set the same match key on any existing companion record before either is published.
+    pub fn record_budget_request_id(
+        &self,
+        record_id: &str,
+        budget_id: &str,
+    ) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal || record.usage.budget_request_id.is_some() {
+                return Err(invalid());
+            }
+            record.usage.budget_request_id = Some(budget_id.into());
+            if let Some(usage) = &mut record.transcription_usage {
+                usage
+                    .budget_request_id
+                    .clone_from(&record.usage.budget_request_id);
+            }
+            save(tx, &record)
+        })
+    }
+
     /// Only billed transcription seconds belong to the companion model.
     pub fn record_transcription_usage(
         &self,
@@ -453,12 +475,25 @@ impl RealtimeStore {
         served: bool,
         observation: Option<AccountObserveRequest>,
     ) -> Result<CallEndedAnswer, Refusal> {
+        self.end_call_with_failure(principal, call_id, now_ms, served, observation, None)
+    }
+
+    pub fn end_call_with_failure(
+        &self,
+        principal: &str,
+        call_id: &str,
+        now_ms: u64,
+        served: bool,
+        observation: Option<AccountObserveRequest>,
+        failure: Option<Failure>,
+    ) -> Result<CallEndedAnswer, Refusal> {
         self.usage_transaction(|tx| {
             let mut wrote_usage = false;
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
                 if !record.terminal {
                     record.admission_served = served;
                     record.admission_failure = observation;
+                    record.usage.failure = failure;
                     wrote_usage = finish(tx, &mut record, now_ms)?;
                 }
             }
@@ -640,12 +675,16 @@ fn new_record(
 fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     record.usage.finished_at_ms = now_ms;
     if let Work::Call { ended_answer, .. } = &mut record.work {
-        record.usage.status = UsageStatus::Ended;
-        record.usage.failure = None;
-        let answer = CallEndedAnswer::new(
+        record.usage.status = if record.usage.failure.is_some() {
+            UsageStatus::Failed
+        } else {
+            UsageStatus::Ended
+        };
+        let mut answer = CallEndedAnswer::new(
             record.usage.call_id.clone().ok_or_else(storage)?,
             CallStatus::Ended,
         );
+        answer.failure.clone_from(&record.usage.failure);
         remember_end(tx, &record.usage.principal, &answer, now_ms)?;
         *ended_answer = Some(answer);
     }

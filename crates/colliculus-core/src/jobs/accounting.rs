@@ -24,6 +24,7 @@ pub struct AccountingSnapshot {
     pub failure: Option<Failure>,
     pub output: Option<JobOutput>,
     pub ended_at_ms: Option<u64>,
+    pub budget_request_id: Option<String>,
 }
 
 pub fn accounting_snapshot_in_transaction(
@@ -32,11 +33,11 @@ pub fn accounting_snapshot_in_transaction(
 ) -> Result<AccountingSnapshot, Refusal> {
     let raw = tx.query_row(
         "SELECT principal,request,engine,admission,status,failure,output,ended_at_ms,caller_device,
-                EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id) FROM jobs WHERE id=?1",
+                EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id FROM jobs WHERE id=?1",
         [job_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<String>>(6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?)),
+            row.get::<_, Option<String>>(6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?, row.get(10)?)),
     ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
@@ -66,7 +67,23 @@ pub fn accounting_snapshot_in_transaction(
             .transpose()
             .map_err(|_| storage())?,
         ended_at_ms: raw.7,
+        budget_request_id: raw.10,
     })
+}
+
+/// Once a vendor request starts, let the owner settle the hold against usage.
+/// A terminal job cannot take this transition because it might have released it.
+pub fn mark_budget_sent(conn: &rusqlite::Connection, job_id: &str) -> Result<(), Refusal> {
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND status='running'",
+            [job_id],
+        )
+        .map_err(|_| storage())?;
+    if changed == 0 {
+        return Err(refusal("job_not_running", false));
+    }
+    Ok(())
 }
 
 /// Publish running in the transaction that persists the attempt start. A lane

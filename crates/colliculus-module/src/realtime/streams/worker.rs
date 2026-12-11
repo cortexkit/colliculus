@@ -1,5 +1,9 @@
 use super::*;
 use crate::attempt::outcome;
+use colliculus_core::{
+    budget::{self, Attribution, LiveHold},
+    jobs::PendingKey,
+};
 use colliculus_engines::engine::EngineFailure;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 use cortexkit_role_routing::observe::AccountObserveRequest;
@@ -19,6 +23,8 @@ pub(super) struct Run {
     pub events: mpsc::UnboundedSender<StreamEvent>,
     pub _permit: Option<Permit>,
     pub routing_failure: Option<AccountObserveRequest>,
+    pub budget_cost: u64,
+    pub budget_hold: Option<LiveHold>,
 }
 
 impl Run {
@@ -92,6 +98,43 @@ impl Streams {
         )
         .with_decision_id(run.request.decision_id.as_deref().unwrap_or_default())
         .with_hold_wait_max_s(0);
+        if !run.binding.engine.local && self.budget.enabled() {
+            let attribution = Attribution::default();
+            let check = attribution.request(
+                budget::mint_request_id(),
+                run.budget_cost,
+                run.request.decision_id.clone(),
+            );
+            let key = PendingKey::new(
+                "media.stream_transcribe",
+                &run.key.0,
+                &run.key.1,
+                &run.request,
+                &attribution,
+            )?;
+            run.budget_hold = Some(
+                match key
+                    .start_live(
+                        &self.inputs.store,
+                        self.inputs.clock.as_ref(),
+                        &self.budget,
+                        check,
+                    )
+                    .await
+                {
+                    Ok(hold) => hold,
+                    Err(error) => {
+                        if let Some(accepted) = run.accepted.take() {
+                            let _ = accepted.send(Err(error.clone()));
+                        }
+                        return Err(error);
+                    }
+                },
+            );
+            if *run.cancelled.borrow() {
+                return Err(permanent("stream_closed"));
+            }
+        }
         // Even setup cancellation must let a completed admission be released.
         let mut admission = tokio::time::timeout(
             self.timeout(),
@@ -160,6 +203,11 @@ impl Streams {
             .with_times(now, now);
             usage.caller =
                 colliculus_core::usage::caller_attribution(run.request.agent_id.clone(), None);
+            usage.budget_request_id = run
+                .budget_hold
+                .as_ref()
+                .and_then(LiveHold::usage_id)
+                .map(str::to_owned);
             let record = self
                 .store
                 .begin_stream(usage, admission.clone(), run.base.clone())?;
@@ -293,6 +341,9 @@ impl Streams {
                 }
             };
         run.live.ready.store(true, Ordering::Release);
+        if let Some(hold) = &mut run.budget_hold {
+            hold.admitted(&admission.account.credential_id, self.inputs.clock.now_ms());
+        }
         if let Some(accepted) = run.accepted.take() {
             let _ = accepted.send(Ok(()));
         }
@@ -321,13 +372,13 @@ impl Streams {
                         .store
                         .record_usage(&record.usage.record_id, &measurements)
                     {
-                        failure = Some(outcome::refusal(error));
+                        failure.get_or_insert_with(|| outcome::refusal(error));
                         break;
                     }
                 }
                 Some(Some(StreamUpdate::Event(event))) => {
                     if let Err(error) = run.emit(event) {
-                        failure = Some(error);
+                        failure.get_or_insert(error);
                         break;
                     }
                 }
@@ -336,10 +387,11 @@ impl Streams {
         }
         run.live.audio.lock().unwrap().close();
         let report = session.report();
+        drop(session);
         if run.segments.is_empty() {
             for segment in &report.segments {
                 if let Err(error) = run.emit(StreamEvent::final_segment(segment.clone())) {
-                    failure = Some(error);
+                    failure.get_or_insert(error);
                     break;
                 }
             }
@@ -375,6 +427,9 @@ impl Streams {
             run.routing_failure.clone(),
         );
         drop(run._permit.take());
+        if let Some(hold) = run.budget_hold.take() {
+            hold.release().await;
+        }
         match written {
             Ok(written) => self.release_record(written, Some(released)),
             Err(error) => {
@@ -407,13 +462,49 @@ impl Streams {
         let mut bytes = 0u64;
         let mut ending = false;
         let mut end_deadline = None;
+        let mut spend_failure = None;
         let live = run.live.clone();
         loop {
             let now = self.inputs.clock.now_ms();
             if now >= admission.pin.lease_valid_until_ms {
+                if spend_failure.is_some() {
+                    return spend_failure;
+                }
                 return Some(outcome::refusal(lapsed(lease.last_code.as_deref())));
             }
-            if now >= lease.renew_at {
+            if !ending {
+                if let Some(hold) = run.budget_hold.as_mut().filter(|hold| hold.due(now)) {
+                    match hold.extend(now).await {
+                        Ok(Some(id)) => {
+                            if let Err(error) = self
+                                .store
+                                .record_budget_request_id(&record.usage.record_id, id)
+                            {
+                                return Some(outcome::refusal(error));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(limit) => {
+                            let failure = budget::failure(&limit, self.inputs.clock.now_ms());
+                            // Stop accepting audio, but flush final text from audio
+                            // the vendor already received before closing the session.
+                            ending = true;
+                            run.live.audio.lock().unwrap().close();
+                            let grace = self.timeout().min(Duration::from_secs(5));
+                            let deadline = tokio::time::Instant::now() + grace;
+                            if !matches!(
+                                tokio::time::timeout_at(deadline, session.end_input()).await,
+                                Ok(Ok(()))
+                            ) {
+                                return Some(failure);
+                            }
+                            spend_failure = Some(failure);
+                            end_deadline = Some(deadline);
+                        }
+                    }
+                }
+            }
+            if spend_failure.is_none() && now >= lease.renew_at {
                 let mut renewal = request
                     .clone()
                     .with_mode(AccountMode::Renew)
@@ -561,22 +652,22 @@ impl Streams {
                     .renew_at
                     .min(admission.pin.lease_valid_until_ms)
                     .saturating_sub(now)
-                    .min(1000),
+                    .clamp(1, 1000),
             );
             let deadline = end_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
             tokio::select! {
-                _ = run.cancelled.changed() => return Some(Failure::new("cancelled".into(), RefusalClass::Permanent, "stream caller closed".into())),
+                _ = run.cancelled.changed() => return spend_failure.or_else(|| Some(Failure::new("cancelled".into(), RefusalClass::Permanent, "stream caller closed".into()))),
                 _ = changed, if !ending => {},
                 _ = tokio::time::sleep(wait) => {},
-                _ = tokio::time::sleep_until(deadline), if ending => return Some(outcome::refusal(unavailable())),
+                _ = tokio::time::sleep_until(deadline), if ending => return spend_failure.or_else(|| Some(outcome::refusal(unavailable()))),
                 update = session.next_update() => match update {
-                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return Some(error); } },
+                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return spend_failure.or(Some(error)); } },
                     Some(StreamUpdate::Usage(measurements)) => {
-                        if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return Some(outcome::refusal(error)); }
+                        if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return spend_failure.or_else(|| Some(outcome::refusal(error))); }
                     }
-                    Some(StreamUpdate::Finished(report)) => return report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms())),
-                    None => return Some(outcome::refusal(unavailable())),
+                    Some(StreamUpdate::Finished(report)) => return spend_failure.or_else(|| report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms()))),
+                    None => return spend_failure.or_else(|| Some(outcome::refusal(unavailable()))),
                 }
             }
         }
