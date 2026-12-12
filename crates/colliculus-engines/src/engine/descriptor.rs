@@ -5,6 +5,30 @@ use serde_json::Value;
 pub enum AuthScheme {
     Bearer,
     Raw,
+    /// `Key <key>`, as fal sends it.
+    Key,
+    /// `Token <value>`, as Deepgram sends it.
+    Token,
+    /// `Basic <value>`; the vault stores the value already encoded.
+    Basic,
+    /// A scheme this build doesn't know. No header is ever built from it, so
+    /// a key with this scheme is never sent.
+    Unsupported,
+}
+
+impl AuthScheme {
+    /// The bytes that go before the key in the header, or `None` when this
+    /// build can't send a key with this scheme.
+    pub fn prefix(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Bearer => Some(b"Bearer "),
+            Self::Raw => Some(b""),
+            Self::Key => Some(b"Key "),
+            Self::Token => Some(b"Token "),
+            Self::Basic => Some(b"Basic "),
+            Self::Unsupported => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

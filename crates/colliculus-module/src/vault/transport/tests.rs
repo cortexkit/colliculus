@@ -182,6 +182,43 @@ async fn sdk_read_bearer_scheme_and_empty_hosts_are_preserved() {
     assert_eq!(descriptor.invalid_key, None);
 }
 
+#[tokio::test]
+async fn sdk_read_maps_every_served_scheme_and_keeps_unknown_ones_unsendable() {
+    // fal's descriptor exactly as the vault serves it (claustrum
+    // `get_scoped_descriptor_golden_cases`), then the other prefixed forms.
+    let read = |auth: serde_json::Value| async move {
+        let (vault, _) = vault(vec![Ok(serde_json::to_vec(&json!({"result": {
+            "payload": [1],
+            "record_version": 1,
+            "auth": auth,
+            "hosts": ["api.fal.ai", "fal.run", "queue.fal.run"],
+            "invalid_key": null,
+        }}))
+        .unwrap())]);
+        vault
+            .get_scoped("invented-scheme-credential")
+            .await
+            .unwrap()
+            .descriptor
+            .auth
+            .unwrap()
+            .scheme
+    };
+    for (wire, scheme) in [
+        ("key", AuthScheme::Key),
+        ("token", AuthScheme::Token),
+        ("basic", AuthScheme::Basic),
+        ("digest-of-the-future", AuthScheme::Unsupported),
+    ] {
+        assert_eq!(
+            read(json!({"header": "authorization", "scheme": wire})).await,
+            scheme
+        );
+    }
+    assert_eq!(AuthScheme::Key.prefix(), Some(&b"Key "[..]));
+    assert_eq!(AuthScheme::Unsupported.prefix(), None);
+}
+
 #[test]
 fn listed_key_preserves_catalog_and_account_provider_ids_separately() {
     let row = ListedCredential {

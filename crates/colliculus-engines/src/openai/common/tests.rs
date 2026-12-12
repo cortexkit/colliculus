@@ -3,6 +3,33 @@ use cortexkit_role_media::jobs::{ImageOutput, SynthesizeOutput, VideoOutput};
 use rustls::{ClientConfig, NamedGroup, RootCertStore};
 
 #[test]
+fn the_header_carries_each_schemes_prefix_and_an_unknown_scheme_sends_nothing() {
+    use crate::engine::{AuthDescriptor, AuthScheme, InvalidKeyRule};
+    let header = |scheme| {
+        auth_header(&EngineCredential::new(
+            b"invented-key".to_vec(),
+            AuthDescriptor {
+                header: "authorization".into(),
+                scheme,
+            },
+            InvalidKeyRule::Never,
+        ))
+    };
+    for (scheme, expected) in [
+        (AuthScheme::Bearer, "Bearer invented-key"),
+        (AuthScheme::Raw, "invented-key"),
+        (AuthScheme::Key, "Key invented-key"),
+        (AuthScheme::Token, "Token invented-key"),
+        (AuthScheme::Basic, "Basic invented-key"),
+    ] {
+        let value = header(scheme).unwrap();
+        assert!(value.is_sensitive());
+        assert_eq!(value.to_str().unwrap(), expected);
+    }
+    assert!(header(AuthScheme::Unsupported).is_err());
+}
+
+#[test]
 fn vendor_tls_prefers_hybrid_key_exchange_with_x25519_fallback() {
     let _client = client();
     // The HTTPS and WebSocket clients both use the process default provider.

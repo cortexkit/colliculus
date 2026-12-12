@@ -25,7 +25,7 @@ cortexkit-role-llm-runner = "=0.10.14"
 cortexkit-role-llm-runner-conformance = "=0.19.13"
 cortexkit-role-tool-display = "=0.1.17"
 cortexkit-role-tool-provider = "=0.15.33"
-cortexkit-claustrum-client = "=0.20.2"
+cortexkit-claustrum-client = "=0.21.0"
 fusiform-protocol = "=0.59.0"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "multipart"] }

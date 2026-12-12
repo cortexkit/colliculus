@@ -51,6 +51,10 @@ impl KeySource for ClientSource {
                 scheme: match auth.scheme {
                     ClientAuthScheme::Bearer => AuthScheme::Bearer,
                     ClientAuthScheme::Raw => AuthScheme::Raw,
+                    ClientAuthScheme::Key => AuthScheme::Key,
+                    ClientAuthScheme::Token => AuthScheme::Token,
+                    ClientAuthScheme::Basic => AuthScheme::Basic,
+                    ClientAuthScheme::Other(_) => AuthScheme::Unsupported,
                 },
             }),
             hosts: credential.hosts.take(),
