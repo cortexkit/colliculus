@@ -6,4 +6,8 @@ pub mod fal;
 pub mod gemini;
 pub mod gemini_interactions;
 pub mod openai;
+pub mod revai;
 pub mod rows;
+pub mod speechmatics;
+
+mod batch_transcription;

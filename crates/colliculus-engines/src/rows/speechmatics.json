@@ -1,0 +1,21 @@
+[
+  {
+    "provider": "speechmatics",
+    "model": "enhanced",
+    "kind": "transcribe",
+    "family": "speechmatics",
+    "path": "jobs",
+    "local": false,
+    "formats": ["audio/wav", "audio/mpeg", "audio/aac", "audio/ogg", "video/mpeg", "audio/amr", "audio/mp4", "video/mp4", "audio/flac"],
+    "languages": [
+      "auto", "ar", "ar_en", "ba", "eu", "be", "bn", "bg", "yue", "ca", "hr", "cs", "da", "nl", "en", "eo", "et", "fi",
+      "fr", "gl", "de", "el", "he", "hi", "hu", "id", "ia", "ga", "it", "ja", "ko", "lv", "lt", "ms", "en_ms", "mt",
+      "cmn", "cmn_en", "cmn_en_ms_ta", "mr", "mn", "no", "fa", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sw", "sv",
+      "tl", "ta", "en_ta", "th", "tr", "uk", "ur", "ug", "vi", "cy"
+    ],
+    "latency_class": "batch",
+    "max_input_bytes": 999999999,
+    "bias_limit": {"unit": "phrase", "max": 20000},
+    "rate_keys": ["rate.input_audio.per_second"]
+  }
+]
