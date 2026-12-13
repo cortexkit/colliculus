@@ -24,5 +24,6 @@ pub mod speechmatics;
 
 mod batch_transcription;
 mod direct_image;
+mod direct_video;
 mod image_http;
 mod transcription;

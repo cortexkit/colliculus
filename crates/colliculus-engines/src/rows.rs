@@ -3,8 +3,8 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, bfl::Bfl, bria::Bria, deepgram::Deepgram, elevenlabs::Elevenlabs,
-    engine::Engine, fal::Fal, fish_audio::FishAudio, gemini::Gemini,
+    assemblyai::AssemblyAi, bfl::Bfl, bria::Bria, deepgram::Deepgram, direct_video::DirectVideo,
+    elevenlabs::Elevenlabs, engine::Engine, fal::Fal, fish_audio::FishAudio, gemini::Gemini,
     gemini_interactions::GeminiInteractions, ideogram::Ideogram, inworld::Inworld, murf::Murf,
     openai::OpenAi, recraft::Recraft, replicate::Replicate, revai::RevAi, rime::Rime,
     speechmatics::Speechmatics,
@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 18] = [
+pub const COMPILED_ROWS: [&str; 20] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -42,6 +42,8 @@ pub const COMPILED_ROWS: [&str; 18] = [
     // Ideogram's named presets and a few exact sizes, not every valid pixel pair.
     include_str!("rows/ideogram.json"),
     include_str!("rows/bria.json"),
+    include_str!("rows/runway.json"),
+    include_str!("rows/ltx.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -78,6 +80,8 @@ pub enum Family {
     Recraft,
     Ideogram,
     Bria,
+    Runway,
+    Ltx,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -143,6 +147,13 @@ pub fn price_selectors(
         // Recraft has a single per-image rate, without selectors.
         (Family::Recraft, JobInput::Image(_)) => return BTreeMap::new(),
         (Family::Bria, JobInput::Image(_)) => return BTreeMap::new(),
+        (Family::Ltx, JobInput::Video(input)) => {
+            let Ok(resolution) = crate::direct_video::ltx_resolution(input) else {
+                return BTreeMap::new();
+            };
+            ("resolution", resolution.into())
+        }
+        (Family::Runway, JobInput::Video(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -205,6 +216,8 @@ impl EngineRow {
             Family::Recraft => Arc::new(Recraft::new().with_timeout(timeout)),
             Family::Ideogram => Arc::new(Ideogram::default().with_timeout(timeout)),
             Family::Bria => Arc::new(Bria::default().with_timeout(timeout)),
+            Family::Runway => Arc::new(DirectVideo::runway(timeout)),
+            Family::Ltx => Arc::new(DirectVideo::ltx(timeout)),
         }
     }
 
@@ -271,7 +284,10 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
                 | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
-                | (Family::Replicate, Kind::Video)
+                | (
+                    Family::Replicate | Family::Runway | Family::Ltx,
+                    Kind::Video
+                )
                 | (
                     Family::Rime | Family::Murf | Family::FishAudio | Family::Inworld,
                     Kind::Synthesize

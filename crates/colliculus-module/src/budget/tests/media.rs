@@ -406,3 +406,43 @@ fn estimates_wan_by_resolution_not_duration() {
         );
     }
 }
+
+#[tokio::test]
+async fn estimates_recorded_runway_seconds_without_selectors() {
+    let row = row("runway", "gen4.5", Kind::Video);
+    let catalog = catalog(&row, reply!("runway--gen4.5.json")).await;
+    let request = job(
+        &row,
+        json!({"prompt":"a fern", "duration_s":5, "aspect_ratio":"9:16"}),
+    );
+    assert_eq!(catalog.estimate(&row.engine, &request, None), 600_000_000);
+}
+
+#[tokio::test]
+async fn estimates_recorded_ltx_seconds_at_literal_resolutions() {
+    let row = row("ltx", "ltx-2-5-pro", Kind::Video);
+    let catalog = catalog(&row, reply!("ltx--ltx-2-5-pro.json")).await;
+    for (input, nanos) in [
+        (
+            json!({"prompt":"a fern", "duration_s":6, "aspect_ratio":"9:16"}),
+            720_000_000,
+        ),
+        (
+            json!({"prompt":"a fern", "duration_s":8, "resolution":"1080x1620"}),
+            1_360_000_000,
+        ),
+        (
+            json!({"prompt":"a fern", "duration_s":6, "resolution":"2160x1440"}),
+            1_500_000_000,
+        ),
+        (
+            json!({"prompt":"a fern", "duration_s":10, "resolution":"3840x2160", "audio":true}),
+            3_900_000_000,
+        ),
+    ] {
+        assert_eq!(
+            catalog.estimate(&row.engine, &job(&row, input), None),
+            nanos
+        );
+    }
+}

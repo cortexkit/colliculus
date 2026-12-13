@@ -1,0 +1,16 @@
+[
+  {
+    "kind": "video",
+    "provider": "runway",
+    "model": "gen4.5",
+    "local": false,
+    "formats": ["video/mp4"],
+    "aspect_ratios": ["16:9", "9:16"],
+    "audio": false,
+    "max_duration_ms": 10000,
+    "latency_class": "batch",
+    "family": "runway",
+    "path": "text_to_video",
+    "rate_keys": ["rate.output_video.per_second"]
+  }
+]

@@ -1,0 +1,43 @@
+[
+  {
+    "kind": "video",
+    "provider": "ltx",
+    "model": "ltx-2-5-pro",
+    "local": false,
+    "formats": ["video/mp4"],
+    "aspect_ratios": ["16:9", "9:16", "1:1", "3:2", "2:3"],
+    "resolutions": [
+      "1280x720", "720x1280", "720x720", "1080x720", "720x1080",
+      "1920x1080", "1080x1920", "1080x1080", "1620x1080", "1080x1620",
+      "2560x1440", "1440x2560", "1440x1440", "2160x1440", "1440x2160",
+      "3840x2160", "2160x3840", "2160x2160", "3240x2160", "2160x3240"
+    ],
+    "audio": true,
+    "max_duration_ms": 10000,
+    "latency_class": "batch",
+    "family": "ltx",
+    "path": "text-to-video",
+    "rate_keys": [
+      "rate.output_video.per_second.resolution.1280x720",
+      "rate.output_video.per_second.resolution.720x1280",
+      "rate.output_video.per_second.resolution.720x720",
+      "rate.output_video.per_second.resolution.1080x720",
+      "rate.output_video.per_second.resolution.720x1080",
+      "rate.output_video.per_second.resolution.1920x1080",
+      "rate.output_video.per_second.resolution.1080x1920",
+      "rate.output_video.per_second.resolution.1080x1080",
+      "rate.output_video.per_second.resolution.1620x1080",
+      "rate.output_video.per_second.resolution.1080x1620",
+      "rate.output_video.per_second.resolution.2560x1440",
+      "rate.output_video.per_second.resolution.1440x2560",
+      "rate.output_video.per_second.resolution.1440x1440",
+      "rate.output_video.per_second.resolution.2160x1440",
+      "rate.output_video.per_second.resolution.1440x2160",
+      "rate.output_video.per_second.resolution.3840x2160",
+      "rate.output_video.per_second.resolution.2160x3840",
+      "rate.output_video.per_second.resolution.2160x2160",
+      "rate.output_video.per_second.resolution.3240x2160",
+      "rate.output_video.per_second.resolution.2160x3240"
+    ]
+  }
+]
