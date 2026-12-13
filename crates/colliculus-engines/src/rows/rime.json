@@ -1,0 +1,16 @@
+[
+  {
+    "kind": "synthesize",
+    "provider": "rime",
+    "model": "coda",
+    "local": false,
+    "formats": ["audio/wav"],
+    "languages": ["en", "es", "fr", "pt", "de", "ja", "ar", "hi", "it", "nl"],
+    "voices": ["astra"],
+    "max_input_bytes": 4000,
+    "latency_class": "interactive",
+    "family": "rime",
+    "path": "",
+    "rate_keys": ["rate.output_audio.per_second"]
+  }
+]
