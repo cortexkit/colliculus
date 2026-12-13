@@ -101,6 +101,7 @@ fn has_signature(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "audio/wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
         "audio/mpeg" => bytes.starts_with(b"ID3") || bytes.first() == Some(&0xFF),
+        "audio/flac" => bytes.starts_with(b"fLaC"),
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
