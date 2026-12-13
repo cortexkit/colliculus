@@ -1,0 +1,29 @@
+[
+  {
+    "kind": "image",
+    "provider": "bfl",
+    "model": "flux-3.1-image",
+    "local": false,
+    "formats": ["image/jpeg", "image/png"],
+    "aspect_ratios": ["21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21"],
+    "resolutions": ["1MP", "2MP", "4MP", "8MP", "12MP", "16MP"],
+    "qualities": ["quality", "fast"],
+    "latency_class": "interactive",
+    "family": "bfl",
+    "path": "flux-3.1-image",
+    "rate_keys": [
+      "rate.output_image.per_image.resolution.1k.quality.quality",
+      "rate.output_image.per_image.resolution.1k.quality.fast",
+      "rate.output_image.per_image.resolution.1_5k.quality.quality",
+      "rate.output_image.per_image.resolution.1_5k.quality.fast",
+      "rate.output_image.per_image.resolution.2k.quality.quality",
+      "rate.output_image.per_image.resolution.2k.quality.fast",
+      "rate.output_image.per_image.resolution.2_5k.quality.quality",
+      "rate.output_image.per_image.resolution.2_5k.quality.fast",
+      "rate.output_image.per_image.resolution.3_5k.quality.quality",
+      "rate.output_image.per_image.resolution.3_5k.quality.fast",
+      "rate.output_image.per_image.resolution.4k.quality.quality",
+      "rate.output_image.per_image.resolution.4k.quality.fast"
+    ]
+  }
+]

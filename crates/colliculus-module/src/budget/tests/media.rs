@@ -179,6 +179,51 @@ fn unit_prices(rates: &[(&str, u64)]) -> CatalogEntry {
     }
 }
 
+#[tokio::test]
+async fn estimates_recorded_bfl_resolution_and_quality_pairs() {
+    let row = row("bfl", "flux-3.1-image", Kind::Image);
+    let catalog = catalog(&row, reply!("bfl--flux-3.1-image.json")).await;
+    for (resolution, quality, fast) in [
+        ("1MP", 30_000_000, 15_000_000),
+        ("2MP", 42_000_000, 24_000_000),
+        ("4MP", 60_000_000, 40_000_000),
+        ("8MP", 130_000_000, 66_000_000),
+        ("12MP", 203_000_000, 89_000_000),
+        ("16MP", 280_000_000, 110_000_000),
+    ] {
+        for (mode, nanos) in [("quality", quality), ("fast", fast)] {
+            let request = job(
+                &row,
+                json!({
+                    "prompt":"A marmot", "aspect_ratio":"9:21", "resolution":resolution, "quality":mode,
+                }),
+            );
+            assert_eq!(
+                catalog.estimate(&row.engine, &request, None),
+                nanos,
+                "{resolution}/{mode}"
+            );
+        }
+    }
+    let default = job(&row, json!({"prompt":"A marmot", "aspect_ratio":"1:1"}));
+    assert_eq!(catalog.estimate(&row.engine, &default, None), 30_000_000);
+}
+
+#[tokio::test]
+async fn estimates_recorded_recraft_raster_rate_without_selectors() {
+    let row = row("recraft", "recraftv4_1", Kind::Image);
+    let catalog = catalog(&row, reply!("recraft--recraftv4_1.json")).await;
+    for input in [
+        json!({"prompt":"A marmot", "size":"1344x768", "format":"image/png"}),
+        json!({"prompt":"A marmot", "aspect_ratio":"16:9"}),
+    ] {
+        assert_eq!(
+            catalog.estimate(&row.engine, &job(&row, input), None),
+            35_000_000
+        );
+    }
+}
+
 #[test]
 fn unpriced_job_variant_does_not_use_another_variants_rate() {
     let row = row("deepgram", "nova-3", Kind::Transcribe);

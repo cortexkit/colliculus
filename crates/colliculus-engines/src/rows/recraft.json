@@ -1,0 +1,15 @@
+[
+  {
+    "kind": "image",
+    "provider": "recraft",
+    "model": "recraftv4_1",
+    "local": false,
+    "formats": ["image/webp", "image/png"],
+    "aspect_ratios": ["1:1", "2:1", "1:2", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "6:10", "14:10", "10:14", "16:9", "9:16"],
+    "sizes": ["1024x1024", "1536x768", "768x1536", "1280x832", "832x1280", "1216x896", "896x1216", "1152x896", "896x1152", "832x1344", "1280x896", "896x1280", "1344x768", "768x1344"],
+    "latency_class": "interactive",
+    "family": "recraft",
+    "path": "images/generations",
+    "rate_keys": ["rate.output_image.per_image"]
+  }
+]
