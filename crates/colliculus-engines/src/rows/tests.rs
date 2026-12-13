@@ -265,6 +265,8 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
                     | Family::Assemblyai
                     | Family::Rime
                     | Family::Murf
+                    | Family::Runway
+                    | Family::Ltx
             )
         })
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
@@ -390,7 +392,9 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 | Family::Deepgram
                 | Family::Assemblyai
                 | Family::Rime
-                | Family::Murf => {
+                | Family::Murf
+                | Family::Runway
+                | Family::Ltx => {
                     panic!("the pinned catalog fixture predates these providers")
                 }
             };

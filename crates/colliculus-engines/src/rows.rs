@@ -3,9 +3,9 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
-    gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
-    replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    assemblyai::AssemblyAi, deepgram::Deepgram, direct_video::DirectVideo, elevenlabs::Elevenlabs,
+    engine::Engine, fal::Fal, gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf,
+    openai::OpenAi, replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 12] = [
+pub const COMPILED_ROWS: [&str; 14] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -32,6 +32,8 @@ pub const COMPILED_ROWS: [&str; 12] = [
     include_str!("rows/assemblyai.json"),
     include_str!("rows/rime.json"),
     include_str!("rows/murf.json"),
+    include_str!("rows/runway.json"),
+    include_str!("rows/ltx.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -62,6 +64,8 @@ pub enum Family {
     Assemblyai,
     Rime,
     Murf,
+    Runway,
+    Ltx,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -98,6 +102,13 @@ pub fn price_selectors(
         (Family::Replicate, JobInput::Video(input)) => {
             ("resolution", crate::replicate::wan_resolution(input).into())
         }
+        (Family::Ltx, JobInput::Video(input)) => {
+            let Ok(resolution) = crate::direct_video::ltx_resolution(input) else {
+                return BTreeMap::new();
+            };
+            ("resolution", resolution.into())
+        }
+        (Family::Runway, JobInput::Video(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -154,6 +165,8 @@ impl EngineRow {
             Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
             Family::Rime => Arc::new(Rime::new().with_timeout(timeout)),
             Family::Murf => Arc::new(Murf::new().with_timeout(timeout)),
+            Family::Runway => Arc::new(DirectVideo::runway(timeout)),
+            Family::Ltx => Arc::new(DirectVideo::ltx(timeout)),
         }
     }
 
@@ -220,7 +233,10 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
                 | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
-                | (Family::Replicate, Kind::Video)
+                | (
+                    Family::Replicate | Family::Runway | Family::Ltx,
+                    Kind::Video
+                )
                 | (Family::Rime | Family::Murf, Kind::Synthesize)
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)

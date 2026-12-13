@@ -17,4 +17,5 @@ pub mod rows;
 pub mod speechmatics;
 
 mod batch_transcription;
+mod direct_video;
 mod transcription;
