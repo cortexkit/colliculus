@@ -4,8 +4,9 @@ pub mod reservation;
 
 use crate::{
     assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
-    gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
-    replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    fish_audio::FishAudio, gemini::Gemini, gemini_interactions::GeminiInteractions,
+    inworld::Inworld, murf::Murf, openai::OpenAi, replicate::Replicate, revai::RevAi, rime::Rime,
+    speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -19,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 12] = [
+pub const COMPILED_ROWS: [&str; 14] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -32,6 +33,8 @@ pub const COMPILED_ROWS: [&str; 12] = [
     include_str!("rows/assemblyai.json"),
     include_str!("rows/rime.json"),
     include_str!("rows/murf.json"),
+    include_str!("rows/fish_audio.json"),
+    include_str!("rows/inworld.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -62,6 +65,8 @@ pub enum Family {
     Assemblyai,
     Rime,
     Murf,
+    FishAudio,
+    Inworld,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -98,6 +103,8 @@ pub fn price_selectors(
         (Family::Replicate, JobInput::Video(input)) => {
             ("resolution", crate::replicate::wan_resolution(input).into())
         }
+        // These input text rates do not vary by voice or output format.
+        (Family::FishAudio | Family::Inworld, JobInput::Synthesize(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -154,6 +161,8 @@ impl EngineRow {
             Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
             Family::Rime => Arc::new(Rime::new().with_timeout(timeout)),
             Family::Murf => Arc::new(Murf::new().with_timeout(timeout)),
+            Family::FishAudio => Arc::new(FishAudio::new().with_timeout(timeout)),
+            Family::Inworld => Arc::new(Inworld::new().with_timeout(timeout)),
         }
     }
 
@@ -221,7 +230,10 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
                 | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
                 | (Family::Replicate, Kind::Video)
-                | (Family::Rime | Family::Murf, Kind::Synthesize)
+                | (
+                    Family::Rime | Family::Murf | Family::FishAudio | Family::Inworld,
+                    Kind::Synthesize
+                )
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
         ) {

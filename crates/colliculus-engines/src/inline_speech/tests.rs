@@ -4,6 +4,8 @@ use crate::{
         AuthDescriptor, AuthScheme, CancelSlot, Engine, EngineReport, EngineRequest,
         InvalidKeyEvidence, InvalidKeyRule,
     },
+    fish_audio::FishAudio,
+    inworld::Inworld,
     murf::Murf,
     rime::Rime,
     rows::{compiled_rows, request_url, EngineRow, Family},
@@ -12,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     describe::Kind,
     jobs::{check_synthesize_output, JobInput, JobOutput, SubmitRequest, SynthesizeInput},
+    usage::{check_usage_record, ChargeBasis, UsageRecord, UsageStatus},
 };
 use sha2::{Digest, Sha256};
 use wiremock::{
@@ -25,6 +28,8 @@ const TEXT: &str = " Café 🛰 ";
 enum Vendor {
     Rime,
     Murf,
+    FishAudio,
+    Inworld,
 }
 
 impl Vendor {
@@ -32,6 +37,12 @@ impl Vendor {
         match self {
             Self::Rime => ("https://coda.api.rime.ai", "coda.api.rime.ai", "/"),
             Self::Murf => ("https://api.murf.ai/v1", "api.murf.ai", "/v1/speech/stream"),
+            Self::FishAudio => ("https://api.fish.audio/v1", "api.fish.audio", "/v1/tts"),
+            Self::Inworld => (
+                "https://api.inworld.ai/tts/v1",
+                "api.inworld.ai",
+                "/tts/v1/voice",
+            ),
         }
     }
 
@@ -39,6 +50,8 @@ impl Vendor {
         let family = match self {
             Self::Rime => Family::Rime,
             Self::Murf => Family::Murf,
+            Self::FishAudio => Family::FishAudio,
+            Self::Inworld => Family::Inworld,
         };
         compiled_rows()
             .unwrap()
@@ -53,6 +66,8 @@ impl Vendor {
         match self {
             Self::Rime => ("x-fixture-rime", AuthScheme::Bearer),
             Self::Murf => ("x-fixture-murf", AuthScheme::Raw),
+            Self::FishAudio => ("x-fixture-fish", AuthScheme::Bearer),
+            Self::Inworld => ("x-fixture-inworld", AuthScheme::Basic),
         }
     }
 
@@ -98,6 +113,8 @@ impl Vendor {
         match self {
             Self::Rime => Box::new(Rime(transport)),
             Self::Murf => Box::new(Murf(transport)),
+            Self::FishAudio => Box::new(FishAudio(transport)),
+            Self::Inworld => Box::new(Inworld(transport)),
         }
     }
 
@@ -207,6 +224,16 @@ async fn murf_foreign_host_is_refused_before_any_send() {
     foreign_host(Vendor::Murf).await;
 }
 
+#[tokio::test]
+async fn fish_audio_foreign_host_is_refused_before_any_send() {
+    foreign_host(Vendor::FishAudio).await;
+}
+
+#[tokio::test]
+async fn inworld_foreign_host_is_refused_before_any_send() {
+    foreign_host(Vendor::Inworld).await;
+}
+
 async fn foreign_host(vendor: Vendor) {
     let server = MockServer::start().await;
     let mut request = vendor.request(InvalidKeyRule::Never);
@@ -222,10 +249,15 @@ async fn foreign_host(vendor: Vendor) {
 }
 
 #[tokio::test]
-async fn neither_vendor_follows_a_redirect_or_fetches_a_reply_url() {
+async fn inline_speech_never_follows_a_redirect_or_fetches_a_reply_url() {
     let foreign = MockServer::start().await;
     let destination = format!("{}/not-an-audio-host", foreign.uri());
-    for vendor in [Vendor::Rime, Vendor::Murf] {
+    for vendor in [
+        Vendor::Rime,
+        Vendor::Murf,
+        Vendor::FishAudio,
+        Vendor::Inworld,
+    ] {
         for (response, outcome, delay) in [
             (
                 ResponseTemplate::new(307).insert_header("location", destination.as_str()),
@@ -392,4 +424,309 @@ async fn unsupported_formats_and_overlong_text_send_nothing() {
         );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fish_audio_posts_each_declared_format_and_bills_utf8_input_bytes() {
+    let vendor = Vendor::FishAudio;
+    let cases = [
+        (WAV, "wav", wav()),
+        ("audio/mpeg", "mp3", vec![0xff, 0xfb, 0x90, 0x00]),
+    ];
+    assert_eq!(
+        vendor.row().engine.formats,
+        cases.each_ref().map(|case| case.0)
+    );
+    for (mime, encoding, audio) in cases {
+        let body = json!({
+            "text": TEXT, "reference_id": "ca3007f96ae7499ab87d27ea3599956a", "format": encoding,
+        });
+        // Fish Audio documents the bytes and chunked response but not the MIME.
+        let response = ResponseTemplate::new(200).set_body_bytes(audio.clone());
+        let usage = json!({
+            "role": "input", "unit": "utf8_byte", "quantity": "12",
+            "measure": "billed", "source": "request_derived",
+        });
+        metered_speech(vendor, mime, body, response, &audio, usage).await;
+    }
+}
+
+#[tokio::test]
+async fn inworld_posts_each_declared_format_and_bills_the_replys_utf16_units() {
+    let vendor = Vendor::Inworld;
+    let mut opus = b"OggS".to_vec();
+    opus.resize(26, 0);
+    opus.extend(b"\x01\x13OpusHead\x01\x01\x00\x00\x80\xbb\x00\x00\x00\x00\x00");
+    let cases = [
+        (WAV, "WAV", wav()),
+        ("audio/mpeg", "MP3", vec![0xff, 0xfb, 0x90, 0x00]),
+        ("audio/ogg", "OGG_OPUS", opus),
+        ("audio/flac", "FLAC", b"fLaC\x00\x00\x00\x22".to_vec()),
+    ];
+    assert_eq!(
+        vendor.row().engine.formats,
+        cases.each_ref().map(|case| case.0)
+    );
+    for (mime, encoding, audio) in cases {
+        let body = json!({
+            "text": TEXT, "voiceId": "Ashley", "modelId": "inworld-tts-2",
+            "audioConfig": {"audioEncoding": encoding},
+        });
+        let response = ResponseTemplate::new(200).set_body_json(inworld_reply(&audio, 13));
+        // The text is nine UTF-16 code units; the returned count is authoritative.
+        let usage = json!({
+            "role": "input", "unit": "utf16_unit", "quantity": "13",
+            "measure": "billed", "source": "vendor_reply",
+        });
+        metered_speech(vendor, mime, body, response, &audio, usage).await;
+    }
+}
+
+fn inworld_reply(audio: &[u8], units: u64) -> Value {
+    json!({
+        "audioContent": STANDARD.encode(audio),
+        "usage": {"processedCharactersCount": units, "modelId": "inworld-tts-2"},
+    })
+}
+
+async fn metered_speech(
+    vendor: Vendor,
+    mime: &str,
+    body: Value,
+    response: ResponseTemplate,
+    audio: &[u8],
+    usage: Value,
+) {
+    let server = MockServer::start().await;
+    let (name, scheme) = vendor.auth();
+    let auth = [scheme.prefix().unwrap(), &fake_bytes()].concat();
+    let expected = Mock::given(method("POST"))
+        .and(path(vendor.endpoint().2))
+        .and(header(name, std::str::from_utf8(&auth).unwrap()))
+        .and(header("content-type", "application/json"))
+        .and(body_json(body));
+    let expected = match vendor {
+        Vendor::FishAudio => expected
+            .and(header("model", "s3-pro"))
+            .and(header("accept", mime)),
+        Vendor::Inworld => expected.and(header("accept", "application/json")),
+        _ => unreachable!(),
+    };
+    expected
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut request = vendor.request(InvalidKeyRule::Never);
+    synth_input(&mut request).format = mime.into();
+    let cancel = CancelSlot::default();
+    let result = vendor
+        .adapter(&server)
+        .run_with_cancel(request, &cancel)
+        .await
+        .unwrap();
+    let JobOutput::Synthesize(output) = result.outcome.unwrap() else {
+        panic!("expected speech output");
+    };
+    check_synthesize_output(&output).unwrap();
+    assert_eq!(output.audio.mime, mime);
+    assert_eq!(STANDARD.decode(output.audio.data.unwrap()).unwrap(), audio);
+    let row = vendor.row();
+    let record = UsageRecord::new(
+        "speech-usage".into(),
+        "example-account".into(),
+        row.engine.provider,
+        row.engine.model,
+        ChargeBasis::Vendor,
+        UsageStatus::Done,
+    )
+    .with_job_id("speech-job".into())
+    .with_selectors(result.selectors)
+    .with_measurements(result.measurements.unwrap());
+    check_usage_record(&record).unwrap();
+    assert!(record.selectors.is_empty());
+    assert_eq!(json!(record.measurements), json!([usage]));
+    assert!(result.vendor_request_id.is_none());
+    assert!(cancel.take().is_none());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+fn synth_input(request: &mut EngineRequest) -> &mut SynthesizeInput {
+    let JobInput::Synthesize(input) = &mut request.request.input else {
+        panic!("expected synthesis request");
+    };
+    input
+}
+
+#[tokio::test]
+async fn fish_audio_and_inworld_classify_errors_without_preserving_vendor_text() {
+    for (vendor, auth_statuses) in [
+        (Vendor::FishAudio, &[401][..]),
+        (Vendor::Inworld, &[401, 403][..]),
+    ] {
+        let run = |status, rule| async move {
+            let server = MockServer::start().await;
+            let body = match vendor {
+                Vendor::FishAudio => json!({"status": status, "message": TEXT, "reason": null}),
+                Vendor::Inworld => json!({"code": 5, "message": TEXT, "details": []}),
+                _ => unreachable!(),
+            };
+            vendor
+                .respond(
+                    &server,
+                    ResponseTemplate::new(status)
+                        .set_body_json(body)
+                        .insert_header("retry-after", "3"),
+                )
+                .await;
+            vendor
+                .adapter(&server)
+                .run(vendor.request(rule))
+                .await
+                .unwrap()
+        };
+        for &status in auth_statuses {
+            assert_failure(
+                run(status, invalid_key(status)).await,
+                Outcome::CredentialInvalid,
+                None,
+            );
+            assert_failure(
+                run(status, InvalidKeyRule::Never).await,
+                Outcome::Refused,
+                None,
+            );
+        }
+        assert_failure(
+            run(402, InvalidKeyRule::Never).await,
+            Outcome::Billing,
+            None,
+        );
+        assert_failure(
+            run(429, InvalidKeyRule::Never).await,
+            Outcome::RateLimited,
+            Some(3_000),
+        );
+        assert_failure(
+            run(503, InvalidKeyRule::Never).await,
+            Outcome::Unavailable,
+            Some(5_000),
+        );
+    }
+}
+
+#[tokio::test]
+async fn fish_audio_and_inworld_refuse_unsupported_inputs_without_sending() {
+    for (vendor, unsupported_formats) in [
+        (
+            Vendor::FishAudio,
+            &["audio/opus", "audio/pcm", "audio/flac"][..],
+        ),
+        (
+            Vendor::Inworld,
+            &[
+                "audio/pcm",
+                "audio/alaw",
+                "audio/mulaw",
+                "audio/L16",
+                "audio/wav;encoding=linear16",
+            ][..],
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let adapter = vendor.adapter(&server);
+        let request = || vendor.request(InvalidKeyRule::Never);
+        for &format in unsupported_formats.iter().chain(&["video/mp4"]) {
+            let mut work = request();
+            synth_input(&mut work).format = format.into();
+            assert_refusal(adapter.run(work).await, "input.format");
+        }
+        for voice in [" ", "unknown-voice"] {
+            let mut work = request();
+            synth_input(&mut work).voice = voice.into();
+            assert_refusal(adapter.run(work).await, "input.voice");
+        }
+        let mut work = request();
+        synth_input(&mut work).text = " \n ".into();
+        assert_refusal(adapter.run(work).await, "input.text");
+        let mut work = request();
+        work.request.model = "unknown-speech-model".into();
+        assert_refusal(adapter.run(work).await, "model");
+        let mut work = request();
+        work.request.input =
+            serde_json::from_value(json!({"prompt": "a moth", "size": "2x2"})).unwrap();
+        assert_refusal(adapter.run(work).await, "input");
+
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+}
+
+fn assert_refusal(result: Result<EngineReport, Refusal>, field: &str) {
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.code, "invalid_request");
+    assert_eq!(json!(refusal.detail)["field"], field);
+}
+
+#[tokio::test]
+async fn inworld_refuses_2001_utf16_units_but_accepts_2000() {
+    let server = MockServer::start().await;
+    let vendor = Vendor::Inworld;
+    let adapter = vendor.adapter(&server);
+    let mut request = vendor.request(InvalidKeyRule::Never);
+    synth_input(&mut request).text = "🛰".repeat(1_000) + "x";
+    assert_refusal(adapter.run(request).await, "input.text");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let mut request = vendor.request(InvalidKeyRule::Never);
+    synth_input(&mut request).text = "🛰".repeat(1_000);
+    // Both documented voices must pass adapter validation as well as being advertised.
+    synth_input(&mut request).voice = "Dennis".into();
+    vendor
+        .respond(
+            &server,
+            ResponseTemplate::new(200).set_body_json(inworld_reply(&wav(), 2000)),
+        )
+        .await;
+    assert!(adapter.run(request).await.unwrap().outcome.is_ok());
+}
+
+#[tokio::test]
+async fn fish_audio_checks_the_audio_signature_not_the_response_mime() {
+    let server = MockServer::start().await;
+    let vendor = Vendor::FishAudio;
+    vendor
+        .respond(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"not WAV".to_vec())
+                .insert_header("content-type", WAV),
+        )
+        .await;
+    let result = vendor
+        .adapter(&server)
+        .run(vendor.request(InvalidKeyRule::Never))
+        .await
+        .unwrap();
+    assert_failure(result, Outcome::MalformedReply, None);
+}
+
+#[tokio::test]
+async fn inworld_keeps_reported_usage_when_inline_audio_is_malformed() {
+    let vendor = Vendor::Inworld;
+    for payload in [json!("bad base64"), json!(STANDARD.encode(b"not WAV"))] {
+        let server = MockServer::start().await;
+        let mut reply = inworld_reply(&[], 8);
+        reply["audioContent"] = payload;
+        vendor
+            .respond(&server, ResponseTemplate::new(200).set_body_json(reply))
+            .await;
+        let mut result = vendor
+            .adapter(&server)
+            .run(vendor.request(InvalidKeyRule::Never))
+            .await
+            .unwrap();
+        assert_eq!(json!(result.measurements.take())[0]["quantity"], "8");
+        assert_failure(result, Outcome::MalformedReply, None);
+    }
 }

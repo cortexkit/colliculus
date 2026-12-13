@@ -1,0 +1,14 @@
+[
+  {
+    "kind": "synthesize",
+    "provider": "inworld",
+    "model": "inworld-tts-2",
+    "local": false,
+    "formats": ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac"],
+    "voices": ["Ashley", "Dennis"],
+    "latency_class": "interactive",
+    "family": "inworld",
+    "path": "voice",
+    "rate_keys": ["rate.input.per_utf16_unit"]
+  }
+]

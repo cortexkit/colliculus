@@ -225,27 +225,43 @@ fn estimate_job_with_selectors(
         }
         JobInput::Synthesize(input) => {
             let chars = input.text.chars().count() as u64;
-            estimate_unit(entry, "rate.input.per_character", selectors, chars, 1)
-                .or_else(|| {
-                    estimate_unit(
+            estimate_unit(
+                entry,
+                "rate.input.per_utf8_byte",
+                selectors,
+                input.text.len() as u64,
+                1,
+            )
+            .or_else(|| {
+                estimate_unit(
+                    entry,
+                    "rate.input.per_utf16_unit",
+                    selectors,
+                    input.text.encode_utf16().count() as u64,
+                    1,
+                )
+            })
+            .or_else(|| estimate_unit(entry, "rate.input.per_character", selectors, chars, 1))
+            .or_else(|| {
+                estimate_unit(
+                    entry,
+                    "rate.output_audio.per_second",
+                    selectors,
+                    chars.div_ceil(SLOW_SPEECH_CHARS_PER_SECOND),
+                    1,
+                )
+            })
+            .or_else(|| {
+                add(
+                    estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
+                    estimate(
                         entry,
-                        "rate.output_audio.per_second",
-                        selectors,
-                        chars.div_ceil(SLOW_SPEECH_CHARS_PER_SECOND),
-                        1,
-                    )
-                })
-                .or_else(|| {
-                    add(
-                        estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
-                        estimate(
-                            entry,
-                            OUTPUT_AUDIO,
-                            chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
-                            GEMINI_TTS_CHARS_PER_SECOND,
-                        ),
-                    )
-                })
+                        OUTPUT_AUDIO,
+                        chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
+                        GEMINI_TTS_CHARS_PER_SECOND,
+                    ),
+                )
+            })
         }
         JobInput::Image(input) => {
             // The image tool submits one job per requested image, with its own hold.

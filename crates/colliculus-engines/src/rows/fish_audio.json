@@ -1,0 +1,14 @@
+[
+  {
+    "kind": "synthesize",
+    "provider": "fish-audio",
+    "model": "s3-pro",
+    "local": false,
+    "formats": ["audio/wav", "audio/mpeg"],
+    "voices": ["ca3007f96ae7499ab87d27ea3599956a", "9a9cf47702da476aa4629e2506d4a857"],
+    "latency_class": "interactive",
+    "family": "fish_audio",
+    "path": "tts",
+    "rate_keys": ["rate.input.per_utf8_byte"]
+  }
+]

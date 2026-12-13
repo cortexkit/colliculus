@@ -193,6 +193,15 @@ fn fusiforms_served_media_rows_price_every_key_their_compiled_rows_need() {
             "murf--falcon-2.1.json",
             &include_bytes!("../../test-vectors/fusiform-media-batch2/murf--falcon-2.1.json")[..],
         ),
+        (
+            "fish-audio--s3-pro.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/fish-audio--s3-pro.json")[..],
+        ),
+        (
+            "inworld--inworld-tts-2.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/inworld--inworld-tts-2.json")
+                [..],
+        ),
     ] {
         let (provider, model) = file.trim_end_matches(".json").split_once("--").unwrap();
         let row = rows

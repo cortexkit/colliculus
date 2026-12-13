@@ -127,6 +127,34 @@ async fn estimates_recorded_single_unit_rates() {
     }
 }
 
+#[tokio::test]
+async fn estimates_recorded_fish_audio_utf8_bytes() {
+    let row = row("fish-audio", "s3-pro", Kind::Synthesize);
+    let catalog = catalog(&row, reply!("fish-audio--s3-pro.json")).await;
+    let request = job(
+        &row,
+        json!({
+            "text": " Café 🛰 ", "voice": row.engine.voices.as_ref().unwrap()[0], "format": "audio/wav",
+        }),
+    );
+    // Twelve UTF-8 bytes at USD 15 per million bytes.
+    assert_eq!(catalog.estimate(&row.engine, &request, None), 180_000);
+}
+
+#[tokio::test]
+async fn estimates_recorded_inworld_utf16_units() {
+    let row = row("inworld", "inworld-tts-2", Kind::Synthesize);
+    let catalog = catalog(&row, reply!("inworld--inworld-tts-2.json")).await;
+    let request = job(
+        &row,
+        json!({
+            "text": " Café 🛰 ", "voice": "Ashley", "format": "audio/mpeg",
+        }),
+    );
+    // Nine UTF-16 code units at USD 25 per million units.
+    assert_eq!(catalog.estimate(&row.engine, &request, None), 225_000);
+}
+
 fn unit_prices(rates: &[(&str, u64)]) -> CatalogEntry {
     CatalogEntry {
         decommissioned: false,
