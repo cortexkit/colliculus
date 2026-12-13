@@ -141,6 +141,14 @@ fn url_preserves_prefix_and_ignores_only_trailing_slashes() {
                 request_url(base, row),
                 format!("http://127.0.0.1:1234{expected_prefix}/{suffix}")
             );
+            let root = EngineRow {
+                path: String::new(),
+                ..row.clone()
+            };
+            assert_eq!(
+                request_url(base, &root),
+                format!("http://127.0.0.1:1234{expected_prefix}/")
+            );
         }
     }
 }
@@ -156,6 +164,8 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         ("gemini", "synthesize"),
         ("gemini", "image"),
         ("elevenlabs", "synthesize"),
+        ("rime", "synthesize"),
+        ("murf", "synthesize"),
         ("gemini_interactions", "video"),
         ("gemini_interactions", "transcribe"),
         ("speechmatics", "transcribe"),
@@ -190,6 +200,8 @@ async fn new_families_use_relative_urls_and_adapters_pass_duration_through() {
     for (family, kind, path) in [
         ("elevenlabs", "synthesize", "text-to-speech"),
         ("gemini_interactions", "video", "interactions"),
+        ("rime", "synthesize", ""),
+        ("murf", "synthesize", "speech/stream"),
     ] {
         let mut source = source_row("openai", "gpt-transcribe");
         source["family"] = json!(family);
@@ -211,6 +223,28 @@ async fn new_families_use_relative_urls_and_adapters_pass_duration_through() {
     }
 }
 
+#[test]
+fn rime_and_murf_rows_require_their_documented_billing_units() {
+    let rows = compiled_rows().unwrap();
+    for (provider, model, family, rate) in [
+        ("rime", "coda", Family::Rime, "rate.output_audio.per_second"),
+        (
+            "murf",
+            "falcon-2.1",
+            Family::Murf,
+            "rate.input.per_character",
+        ),
+    ] {
+        let row = selected(&rows, provider, model);
+        assert_eq!(row.engine.kind, Kind::Synthesize);
+        assert_eq!(row.family, family);
+        assert_eq!(row.rate_keys, [rate]);
+        assert_eq!(row.engine.formats, ["audio/wav"]);
+        assert_eq!(row.engine.voices.as_ref().unwrap().len(), 1);
+        assert!(row.engine.languages.as_ref().unwrap().len() > 1);
+    }
+}
+
 fn same_key(row: &EngineRow, pinned: &Value) -> bool {
     row.engine.provider == pinned["provider"] && row.engine.model == pinned["model"]
 }
@@ -228,6 +262,8 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
                     | Family::Revai
                     | Family::Deepgram
                     | Family::Assemblyai
+                    | Family::Rime
+                    | Family::Murf
             )
         })
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
@@ -347,7 +383,12 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
                 Family::Fal => "fal.queue",
-                Family::Speechmatics | Family::Revai | Family::Deepgram | Family::Assemblyai => {
+                Family::Speechmatics
+                | Family::Revai
+                | Family::Deepgram
+                | Family::Assemblyai
+                | Family::Rime
+                | Family::Murf => {
                     panic!("the pinned catalog fixture predates these providers")
                 }
             };

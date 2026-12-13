@@ -4,8 +4,8 @@ pub mod reservation;
 
 use crate::{
     assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
-    gemini::Gemini, gemini_interactions::GeminiInteractions, openai::OpenAi, revai::RevAi,
-    speechmatics::Speechmatics,
+    gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
+    revai::RevAi, rime::Rime, speechmatics::Speechmatics,
 };
 use cortexkit_role_media::describe::{Engine as Fact, Kind};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 9] = [
+pub const COMPILED_ROWS: [&str; 11] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -25,6 +25,8 @@ pub const COMPILED_ROWS: [&str; 9] = [
     include_str!("rows/revai.json"),
     crate::deepgram::ROWS,
     include_str!("rows/assemblyai.json"),
+    include_str!("rows/rime.json"),
+    include_str!("rows/murf.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -52,6 +54,8 @@ pub enum Family {
     Revai,
     Deepgram,
     Assemblyai,
+    Rime,
+    Murf,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -102,6 +106,8 @@ impl EngineRow {
             Family::Revai => Arc::new(RevAi::new().with_timeout(timeout)),
             Family::Deepgram => Arc::new(Deepgram::new().with_timeout(timeout)),
             Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
+            Family::Rime => Arc::new(Rime::new().with_timeout(timeout)),
+            Family::Murf => Arc::new(Murf::new().with_timeout(timeout)),
         }
     }
 
@@ -167,7 +173,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
-                | (Family::Fal, Kind::Synthesize)
+                | (Family::Fal | Family::Rime | Family::Murf, Kind::Synthesize)
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
         ) {
@@ -179,8 +185,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
         if row.rate_keys.is_empty() {
             return Err("engine has no rate keys".into());
         }
-        if row.path.is_empty()
-            || row.path.starts_with('/')
+        if row.path.starts_with('/')
             || row.path.contains([':', '?', '#', '\\'])
             || row.path.contains("//")
             || row.path.contains("..")
@@ -197,9 +202,10 @@ pub fn compiled_rows() -> Result<Vec<EngineRow>, String> {
 }
 
 /// Preserve the catalog base's path prefix instead of URL-joining it away.
+/// An empty path addresses the base itself, with a trailing slash.
 pub fn request_url(wire_api: &str, row: &EngineRow) -> String {
     let mut url = format!("{}/{}", wire_api.trim_end_matches('/'), row.path);
-    if row.family == Family::Gemini {
+    if row.family == Family::Gemini && !row.path.is_empty() {
         url.push('/');
         url.push_str(&format!("{}:generateContent", row.engine.model));
     }

@@ -1,0 +1,22 @@
+[
+  {
+    "kind": "synthesize",
+    "provider": "murf",
+    "model": "falcon-2.1",
+    "local": false,
+    "formats": ["audio/wav"],
+    "languages": [
+      "ar-XA", "as-IN", "bg-BG", "bn-IN", "cs-CZ", "de-DE", "el-GR", "en-AU", "en-IN",
+      "en-SCOTT", "en-UK", "en-US", "es-ES", "es-MX", "fr-CA", "fr-FR", "gu-IN", "hi-IN",
+      "hi-LATN", "hr-HR", "id-ID", "it-IT", "ja-JP", "kn-IN", "ko-KR", "ml-IN", "mr-IN", "ms-MY",
+      "nl-BE", "nl-NL", "or-IN", "pa-IN", "pl-PL", "pt-BR", "ro-RO", "sk-SK", "sv-SE", "ta-IN",
+      "te-IN", "th-TH", "tl-PH", "tr-TR", "vi-VN", "zh-CN"
+    ],
+    "voices": ["Gordon"],
+    "max_input_bytes": 12000,
+    "latency_class": "interactive",
+    "family": "murf",
+    "path": "speech/stream",
+    "rate_keys": ["rate.input.per_character"]
+  }
+]
