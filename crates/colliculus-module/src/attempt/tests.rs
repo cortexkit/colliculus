@@ -2350,7 +2350,7 @@ async fn auth_reporting_parses_u64_versions_even_without_observation_groups() {
 }
 
 #[derive(Default)]
-struct BiasEngine(Mutex<Vec<Vec<cortexkit_role_media::bias::BiasTerm>>>);
+struct BiasEngine(Mutex<Vec<Vec<cortexkit_role_media::bias::BiasTerm>>>, usize);
 
 #[async_trait]
 impl Engine for BiasEngine {
@@ -2366,15 +2366,27 @@ impl Engine for BiasEngine {
             input.bias.is_none(),
             "the original bias must not bypass the forwarding gate"
         );
+        let received = request.terms.len();
         self.0.lock().unwrap().push(request.terms);
-        Ok(EngineReport::new(
-            Ok(JobOutput::Transcribe(
-                serde_json::from_value(transcript("answer")).unwrap(),
-            )),
+        let mut output: cortexkit_role_media::jobs::TranscribeOutput =
+            serde_json::from_value(transcript("answer")).unwrap();
+        if self.1 != 0 {
+            output.bias_applied = Some(cortexkit_role_media::bias::BiasApplied::new(
+                received - self.1,
+                self.1,
+                false,
+            ));
+        }
+        let mut report = EngineReport::new(
+            Ok(JobOutput::Transcribe(output)),
             None,
             None,
             request.decoded_duration_ms,
-        ))
+        );
+        report
+            .selectors
+            .insert("fixture_option".into(), "on".into());
+        Ok(report)
     }
 }
 
@@ -2453,6 +2465,67 @@ async fn bias_terms_follow_feature_privacy_for_remote_engines_and_report_drops()
             assert_eq!(applied.terms_dropped, terms.len() - expected_used);
             assert!(!applied.prompt_used);
         }
+    }
+}
+
+#[tokio::test]
+async fn adapter_bias_drops_are_added_to_runner_drops_and_pricing_selectors_are_saved() {
+    use cortexkit_role_media::bias::{
+        Bias, BiasApplied, BiasLimit, BiasTerm, BiasUnit, MediaPrivacy, PrivacyRule,
+    };
+    for (limit, expected_used, expected_dropped) in [(4, 2, 2), (3, 1, 3)] {
+        let mut config = Config::default();
+        config.privacy.insert(
+            Kind::Transcribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+        );
+        let fixture = Fixture::with_options(
+            Arc::new(BiasEngine(Mutex::default(), 2)),
+            "fixture",
+            config,
+            FixtureOptions {
+                declared: true,
+                bias_limit: Some(BiasLimit::new(BiasUnit::Phrase, limit)),
+                ..FixtureOptions::default()
+            },
+            |peer| peer.client(),
+        )
+        .await;
+        let mut request = request();
+        let JobInput::Transcribe(input) = &mut request.input else {
+            unreachable!()
+        };
+        input.bias = Some(Bias::new(
+            ["Juniper", "Maple", "Cedar", "Birch"]
+                .into_iter()
+                .map(|name| BiasTerm::new(name.into(), 1.0))
+                .collect(),
+        ));
+        let id = fixture
+            .services
+            .jobs
+            .submit("alice", request)
+            .await
+            .unwrap()
+            .job_id;
+        fixture.settle().await;
+        let result = fixture
+            .services
+            .jobs
+            .result("alice", ResultRequest::new(id))
+            .await
+            .unwrap();
+        let JobOutput::Transcribe(output) = result else {
+            panic!("expected transcript")
+        };
+        assert_eq!(
+            output.bias_applied,
+            Some(BiasApplied::new(expected_used, expected_dropped, false))
+        );
+        assert_eq!(
+            fixture.entries().await["entries"][0]["record"]["selectors"],
+            json!({"fixture_option":"on"})
+        );
     }
 }
 

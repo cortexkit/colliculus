@@ -1,0 +1,17 @@
+[
+  {
+    "provider": "assemblyai",
+    "model": "assemblyai-stt-3-7",
+    "kind": "transcribe",
+    "family": "assemblyai",
+    "path": "transcript",
+    "local": false,
+    "formats": ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac", "audio/flac", "audio/m4a"],
+    "latency_class": "batch",
+    "max_input_bytes": 2200000000,
+    "max_duration_ms": 36000000,
+    "languages": ["en", "en-AU", "en-GB", "en-US", "es", "fr", "de", "it", "pt", "af", "ar", "yue", "ca", "da", "nl", "et", "fi", "gl", "he", "hi", "ja", "ko", "zh", "mr", "no", "nn", "fa", "ro", "ru", "sv", "tr", "ur", "vi", "xh", "zu"],
+    "bias_limit": {"unit": "phrase", "max": 1000},
+    "rate_keys": ["rate.input_audio.per_second"]
+  }
+]

@@ -8,6 +8,7 @@ use cortexkit_role_media::{
     jobs::{JobOutput, SubmitRequest},
     usage::{bounded_vendor_request_id, Measurement},
 };
+use std::collections::BTreeMap;
 
 mod cancel;
 mod credential;
@@ -79,6 +80,7 @@ pub enum EngineFailure {
 pub struct EngineReport {
     pub outcome: Result<JobOutput, EngineFailure>,
     pub measurements: Option<Vec<Measurement>>,
+    pub selectors: BTreeMap<String, String>,
     pub vendor_request_id: Option<String>,
     pub decoded_duration_ms: u64,
 }
@@ -97,6 +99,7 @@ impl EngineReport {
         Self {
             outcome,
             measurements,
+            selectors: BTreeMap::new(),
             vendor_request_id: vendor_request_id.map(|id| bounded_vendor_request_id(&id)),
             decoded_duration_ms,
         }

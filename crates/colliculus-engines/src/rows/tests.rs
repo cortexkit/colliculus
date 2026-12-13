@@ -160,6 +160,8 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         ("gemini_interactions", "transcribe"),
         ("speechmatics", "transcribe"),
         ("revai", "transcribe"),
+        ("deepgram", "transcribe"),
+        ("assemblyai", "transcribe"),
     ] {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);
@@ -221,7 +223,11 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
         .filter(|row| {
             !matches!(
                 row.family,
-                Family::Fal | Family::Speechmatics | Family::Revai
+                Family::Fal
+                    | Family::Speechmatics
+                    | Family::Revai
+                    | Family::Deepgram
+                    | Family::Assemblyai
             )
         })
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
@@ -341,7 +347,7 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
                 Family::Fal => "fal.queue",
-                Family::Speechmatics | Family::Revai => {
+                Family::Speechmatics | Family::Revai | Family::Deepgram | Family::Assemblyai => {
                     panic!("the pinned catalog fixture predates these providers")
                 }
             };

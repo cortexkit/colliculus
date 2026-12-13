@@ -1,0 +1,23 @@
+[
+  {
+    "provider": "deepgram",
+    "model": "nova-3",
+    "kind": "transcribe",
+    "family": "deepgram",
+    "path": "listen",
+    "local": false,
+    "formats": ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac", "audio/flac", "audio/m4a"],
+    "latency_class": "interactive",
+    "max_input_bytes": 2000000000,
+    "languages": [
+      "ab", "ady", "af", "af-ZA", "ak", "sq", "am", "ar", "ar-AE", "ar-SA", "ar-QA", "ar-KW", "ar-SY", "ar-LB", "ar-PS", "ar-JO", "ar-EG", "ar-SD", "ar-TD", "ar-MA", "ar-DZ", "ar-TN", "ar-IQ", "ar-IR",
+      "hy", "as", "as-IN", "az", "eu", "be", "bn", "brx", "bs", "bg", "ca", "ckb", "zh-HK", "zh", "zh-CN", "zh-Hans", "zh-TW", "zh-Hant", "hr", "cs", "cs-CZ", "da", "da-DK", "dv", "nl", "mhr",
+      "en", "en-US", "en-AU", "en-GB", "en-IN", "en-NZ", "et", "fi", "nl-BE", "fr", "fr-CA", "gl", "ka", "ka-GE", "de", "de-DE", "de-AT", "de-CH", "el", "gu", "gu-IN", "ha", "he", "hi", "hu",
+      "is", "is-IS", "id", "it", "ja", "kbd", "kab", "kln", "kn", "ks", "kk", "kk-KZ", "rw", "kok", "ko", "ko-KR", "ky", "lv", "lt", "lg", "luo", "mk", "ms", "ml", "mr", "mn", "ne", "kmr", "no",
+      "or", "ps", "ps-AF", "fa", "pl", "pt", "pt-BR", "pt-PT", "pa", "pa-IN", "ro", "ru", "sat", "sr", "sd", "si", "sk", "sl", "nr", "es", "es-419", "sw", "sv", "sv-SE", "tl", "dav", "ta", "te",
+      "th", "th-TH", "tn", "tr", "tr-TR", "uk", "ur", "ug", "uz", "uz-UZ", "ve", "vi", "cy", "fy", "yo", "zu", "multi"
+    ],
+    "bias_limit": {"unit": "token", "max": 500},
+    "rate_keys": ["rate.input_audio.per_second"]
+  }
+]

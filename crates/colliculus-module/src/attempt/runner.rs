@@ -1280,7 +1280,14 @@ impl AttemptRunner {
         }
         let mut report = reply.map_err(outcome::refusal)?;
         if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
-            output.bias_applied = applied;
+            // Adapters can trim further to satisfy the vendor's vocabulary limits.
+            output.bias_applied = applied.map(|mut before| {
+                if let Some(after) = output.bias_applied.take() {
+                    before.terms_used = after.terms_used;
+                    before.terms_dropped += after.terms_dropped;
+                }
+                before
+            });
         }
         if let Ok(mut output) = report.outcome {
             // Validate transcript semantics before an oversized answer becomes
@@ -1366,6 +1373,7 @@ impl AttemptRunner {
         let value = pending.get_mut(&job.job_id).unwrap();
         let record = value.record.as_mut().unwrap();
         record.measurements = measurements;
+        record.selectors = report.selectors;
         if !job.engine.local {
             record.vendor_request_id = report.vendor_request_id;
         }
