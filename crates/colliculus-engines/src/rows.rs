@@ -3,9 +3,10 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
-    gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
-    replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    assemblyai::AssemblyAi, bria::Bria, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine,
+    fal::Fal, gemini::Gemini, gemini_interactions::GeminiInteractions, ideogram::Ideogram,
+    murf::Murf, openai::OpenAi, replicate::Replicate, revai::RevAi, rime::Rime,
+    speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -19,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 12] = [
+pub const COMPILED_ROWS: [&str; 14] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -32,6 +33,10 @@ pub const COMPILED_ROWS: [&str; 12] = [
     include_str!("rows/assemblyai.json"),
     include_str!("rows/rime.json"),
     include_str!("rows/murf.json"),
+    // The daemon limits the manifest's role declarations to 16 KiB. Advertise
+    // Ideogram's named presets and a few exact sizes, not every valid pixel pair.
+    include_str!("rows/ideogram.json"),
+    include_str!("rows/bria.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -62,6 +67,8 @@ pub enum Family {
     Assemblyai,
     Rime,
     Murf,
+    Ideogram,
+    Bria,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -98,6 +105,19 @@ pub fn price_selectors(
         (Family::Replicate, JobInput::Video(input)) => {
             ("resolution", crate::replicate::wan_resolution(input).into())
         }
+        (Family::Ideogram, JobInput::Image(input)) => {
+            return crate::ideogram::sizing(input).map_or_else(
+                |_| BTreeMap::new(),
+                |(_, quality, band)| {
+                    [
+                        ("resolution".into(), band.into()),
+                        ("quality".into(), quality.into()),
+                    ]
+                    .into()
+                },
+            );
+        }
+        (Family::Bria, JobInput::Image(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -154,6 +174,8 @@ impl EngineRow {
             Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
             Family::Rime => Arc::new(Rime::new().with_timeout(timeout)),
             Family::Murf => Arc::new(Murf::new().with_timeout(timeout)),
+            Family::Ideogram => Arc::new(Ideogram::default().with_timeout(timeout)),
+            Family::Bria => Arc::new(Bria::default().with_timeout(timeout)),
         }
     }
 
@@ -224,6 +246,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 | (Family::Rime | Family::Murf, Kind::Synthesize)
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
+                | (Family::Ideogram | Family::Bria, Kind::Image)
         ) {
             return Err("family has no request shape for kind".into());
         }
