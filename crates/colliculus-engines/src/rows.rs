@@ -3,9 +3,9 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
-    gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
-    replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    assemblyai::AssemblyAi, bfl::Bfl, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine,
+    fal::Fal, gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
+    recraft::Recraft, replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 12] = [
+pub const COMPILED_ROWS: [&str; 14] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -32,6 +32,8 @@ pub const COMPILED_ROWS: [&str; 12] = [
     include_str!("rows/assemblyai.json"),
     include_str!("rows/rime.json"),
     include_str!("rows/murf.json"),
+    include_str!("rows/bfl.json"),
+    include_str!("rows/recraft.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -62,6 +64,8 @@ pub enum Family {
     Assemblyai,
     Rime,
     Murf,
+    Bfl,
+    Recraft,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -98,6 +102,20 @@ pub fn price_selectors(
         (Family::Replicate, JobInput::Video(input)) => {
             ("resolution", crate::replicate::wan_resolution(input).into())
         }
+        (Family::Bfl, JobInput::Image(input)) => {
+            return crate::bfl::priced_variant(input).map_or_else(
+                |_| BTreeMap::new(),
+                |variant| {
+                    [
+                        ("resolution".into(), variant.band.into()),
+                        ("quality".into(), variant.mode.into()),
+                    ]
+                    .into()
+                },
+            );
+        }
+        // Recraft has a single per-image rate, without selectors.
+        (Family::Recraft, JobInput::Image(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -154,6 +172,8 @@ impl EngineRow {
             Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
             Family::Rime => Arc::new(Rime::new().with_timeout(timeout)),
             Family::Murf => Arc::new(Murf::new().with_timeout(timeout)),
+            Family::Bfl => Arc::new(Bfl::new().with_timeout(timeout)),
+            Family::Recraft => Arc::new(Recraft::new().with_timeout(timeout)),
         }
     }
 
@@ -224,6 +244,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 | (Family::Rime | Family::Murf, Kind::Synthesize)
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
+                | (Family::Bfl | Family::Recraft, Kind::Image)
         ) {
             return Err("family has no request shape for kind".into());
         }
