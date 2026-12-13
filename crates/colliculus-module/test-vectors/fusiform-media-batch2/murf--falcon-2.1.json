@@ -1,0 +1,74 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "murf/falcon-2.1",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://murf.ai/api/docs/models/falcon-2-1.md: “Falcon 2.1 costs 1 cent per 1000 characters.” https://murf.ai/api/docs/api-reference/text-to-speech/stream.md documents `model: \"falcon-2.1\"`, a 3,000-character limit, and `MP3`, `FLAC`, `WAV`, `ALAW`, `ULAW`, `OGG`, `PCM` formats. This is the streaming model, not Gen3."
+    }
+  ],
+  "models": {
+    "murf/falcon-2.1": {
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_formats": [
+        "mp3",
+        "flac",
+        "wav",
+        "alaw",
+        "ulaw",
+        "ogg",
+        "pcm"
+      ],
+      "capability.output_modalities": [
+        "audio"
+      ],
+      "existence": "present",
+      "limit.input_characters": 3000,
+      "model.name": "Falcon 2.1",
+      "model.type": "speech",
+      "rate.input.per_character": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1000,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 1
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.murf.ai/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "falcon-2.1",
+      "provider": "murf",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://murf.ai/api/docs/api-reference/text-to-speech/stream.md",
+        "repo": "https://murf.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

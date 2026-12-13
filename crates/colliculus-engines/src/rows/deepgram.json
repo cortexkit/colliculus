@@ -18,6 +18,6 @@
       "th", "th-TH", "tn", "tr", "tr-TR", "uk", "ur", "ug", "uz", "uz-UZ", "ve", "vi", "cy", "fy", "yo", "zu", "multi"
     ],
     "bias_limit": {"unit": "token", "max": 500},
-    "rate_keys": ["rate.input_audio.per_second"]
+    "rate_keys": ["rate.input_audio.per_second.multilingual.off", "rate.input_audio.per_second.multilingual.on"]
   }
 ]

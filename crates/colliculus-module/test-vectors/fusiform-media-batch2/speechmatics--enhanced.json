@@ -1,0 +1,70 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "speechmatics/enhanced",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://www.speechmatics.com/pricing, “Speech-to-text list rates (USD per hour)”: “Pre-recorded” “Enhanced” “0.75”. https://docs.speechmatics.com/administration/billing: “Speechmatics bills in credits. One credit is worth one US dollar.” This is the Batch price, not Realtime. https://docs.speechmatics.com/api-ref/batch/get-the-transcript-for-a-transcription-job.md lists `format` as `\"json-v2\" | \"txt\" | \"srt\"`."
+    }
+  ],
+  "models": {
+    "speechmatics/enhanced": {
+      "capability.input_modalities": [
+        "audio"
+      ],
+      "capability.output_formats": [
+        "json-v2",
+        "txt",
+        "srt"
+      ],
+      "capability.output_modalities": [
+        "text"
+      ],
+      "existence": "present",
+      "model.name": "Enhanced",
+      "model.type": "transcription",
+      "rate.input_audio.per_second": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 3600,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 75
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://eu1.asr.api.speechmatics.com/v2"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "enhanced",
+      "notes": "This is the EU1 (Europe) Batch endpoint, not a global router. Keep each job on its submit host. US1 and AU1 are also available.",
+      "provider": "speechmatics",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.speechmatics.com/api-ref/batch/create-a-new-job.md; https://docs.speechmatics.com/get-started/authentication.md#supported-endpoints",
+        "repo": "https://docs.speechmatics.com"
+      },
+      "withheld": false
+    }
+  ]
+}

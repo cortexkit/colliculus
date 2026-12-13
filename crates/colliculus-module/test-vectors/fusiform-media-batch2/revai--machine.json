@@ -1,0 +1,73 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "revai/machine",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://www.rev.ai/pricing, “Reverb Transcription”: “$0.20” “per hour” “Languages: English” “Rounded up to the nearest second, 15 second minimum.” https://docs.rev.ai/api/asynchronous/transcribers.md identifies `machine` as the Reverb selector. This is the English rate only; the vendor prices foreign-language Reverb separately and ignores the `transcriber` selector for non-English audio. https://docs.rev.ai/api/asynchronous/reference.md documents JSON and plaintext transcripts and SRT and WebVTT captions."
+    }
+  ],
+  "models": {
+    "revai/machine": {
+      "capability.input_modalities": [
+        "audio"
+      ],
+      "capability.output_formats": [
+        "json",
+        "txt",
+        "srt",
+        "vtt"
+      ],
+      "capability.output_modalities": [
+        "text"
+      ],
+      "existence": "present",
+      "model.name": "Reverb Transcription",
+      "model.type": "transcription",
+      "rate.input_audio.per_second": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "quantum",
+          "quantity": 1
+        },
+        "minimum_quantity": {
+          "kind": "minimum",
+          "quantity": 15
+        },
+        "per": 3600,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 20
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.rev.ai/speechtotext/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "machine",
+      "notes": "This is the US deployment; Rev AI documents a different base for non-US deployments.",
+      "provider": "revai",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.rev.ai/api/asynchronous.md#api-endpoint",
+        "repo": "https://docs.rev.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

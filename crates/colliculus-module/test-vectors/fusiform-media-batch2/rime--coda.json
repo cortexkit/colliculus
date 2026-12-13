@@ -1,0 +1,73 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "rime/coda",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://www.rime.ai/pricing, “Coda v2” Flex: “$0.050 / min”. The price is per audio minute; the price card’s “About 1K characters per minute” is not a text billing unit. https://docs.rime.ai/api-reference/coda/http.md documents up to 1,000 input characters and WebM/Opus, Ogg/Opus, MP3, WAV, PCM and G.711 μ-law via `Accept`."
+    }
+  ],
+  "models": {
+    "rime/coda": {
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_formats": [
+        "webm",
+        "ogg",
+        "mp3",
+        "wav",
+        "pcm",
+        "mulaw"
+      ],
+      "capability.output_modalities": [
+        "audio"
+      ],
+      "existence": "present",
+      "limit.input_characters": 1000,
+      "model.name": "Coda v2",
+      "model.type": "speech",
+      "rate.output_audio.per_second": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 50
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://coda.api.rime.ai"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "coda",
+      "provider": "rime",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.rime.ai/docs/quickstart-five-minute.md",
+        "repo": "https://docs.rime.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

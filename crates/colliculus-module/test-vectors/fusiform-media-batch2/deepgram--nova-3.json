@@ -1,0 +1,83 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "deepgram/nova-3",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://deepgram.com/pricing, Pay as you go, Pre-recorded: “Nova-3 Monolingual” “$0.0043 / min”; “Nova-3 Multilingual” “$0.0052 / min”. https://developers.deepgram.com/docs/pre-recorded-audio uses `?model=nova-3&smart_format=true` and returns JSON. `multilingual.off` selects a single language; `multilingual.on` corresponds to `language=multi` (https://developers.deepgram.com/docs/models-languages-overview.md). These are not the streaming or Growth rates."
+    }
+  ],
+  "models": {
+    "deepgram/nova-3": {
+      "capability.input_modalities": [
+        "audio"
+      ],
+      "capability.output_formats": [
+        "json"
+      ],
+      "capability.output_modalities": [
+        "text"
+      ],
+      "existence": "present",
+      "model.name": "Nova-3",
+      "model.type": "transcription",
+      "rate.input_audio.per_second.multilingual.off": {
+        "currency": "USD",
+        "exponent": 4,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 43
+      },
+      "rate.input_audio.per_second.multilingual.on": {
+        "currency": "USD",
+        "exponent": 4,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 52
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.deepgram.com/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "nova-3",
+      "provider": "deepgram",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://developers.deepgram.com/docs/pre-recorded-audio",
+        "repo": "https://developers.deepgram.com"
+      },
+      "withheld": false
+    }
+  ]
+}

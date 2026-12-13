@@ -158,6 +158,66 @@ fn fusiforms_served_decommission_mark_decodes() {
     assert!(entry.decommissioned);
 }
 
+#[test]
+fn fusiforms_served_media_rows_price_every_key_their_compiled_rows_need() {
+    // Replies Fusiform recorded from its real handler for the direct media
+    // engines. A compiled row is offered only when every rate key it lists is
+    // priced and the catalog serves its base address, so a key spelled one way
+    // in the row and another in the catalog leaves the engine unavailable.
+    let rows = colliculus_engines::rows::compiled_rows().unwrap();
+    for (file, bytes) in [
+        (
+            "deepgram--nova-3.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/deepgram--nova-3.json")[..],
+        ),
+        (
+            "assemblyai--assemblyai-stt-3-7.json",
+            &include_bytes!(
+                "../../test-vectors/fusiform-media-batch2/assemblyai--assemblyai-stt-3-7.json"
+            )[..],
+        ),
+        (
+            "speechmatics--enhanced.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/speechmatics--enhanced.json")
+                [..],
+        ),
+        (
+            "revai--machine.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/revai--machine.json")[..],
+        ),
+        (
+            "rime--coda.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/rime--coda.json")[..],
+        ),
+        (
+            "murf--falcon-2.1.json",
+            &include_bytes!("../../test-vectors/fusiform-media-batch2/murf--falcon-2.1.json")[..],
+        ),
+    ] {
+        let (provider, model) = file.trim_end_matches(".json").split_once("--").unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.engine.provider == provider && row.engine.model == model)
+            .unwrap_or_else(|| panic!("{file}: no compiled row"));
+        let CatalogValue::Entry(entry) = super::decode(bytes, provider, model, &row.rate_keys)
+            .unwrap()
+            .value
+        else {
+            panic!("{file}: expected entry")
+        };
+        for key in &row.rate_keys {
+            assert!(entry.is_priced(key), "{file}: {key} not priced");
+        }
+        assert!(
+            entry
+                .wire_api
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://")),
+            "{file}: no base address"
+        );
+    }
+}
+
 #[tokio::test]
 async fn decommissioned_fact_survives_restart_and_omission_restores_live_entry() {
     let directory = tempfile::tempdir().unwrap();

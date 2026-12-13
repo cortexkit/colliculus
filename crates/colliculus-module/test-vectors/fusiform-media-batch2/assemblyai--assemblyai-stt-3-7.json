@@ -1,0 +1,85 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "assemblyai/assemblyai-stt-3-7",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://www.assemblyai.com/pricing.md: “AssemblyAI-STT-3.7” (pre-recorded), `assemblyai-stt-3-7`, “$0.21/hr”; Keyterms Prompting: “AssemblyAI-STT-3.7 (async)” “+$0.05/hr” “Up to 1,000 terms”. `keyterms.on` includes that add-on when `keyterms_prompt` is supplied, not the separately billed `prompt`. The base and keyterms prices are per audio hour per channel. https://www.assemblyai.com/docs/pre-recorded-audio/api-reference/transcripts/get.md documents a JSON transcript and https://www.assemblyai.com/docs/pre-recorded-audio/api-reference/transcripts/get-subtitles.md documents `srt` and `vtt`."
+    }
+  ],
+  "models": {
+    "assemblyai/assemblyai-stt-3-7": {
+      "capability.input_modalities": [
+        "audio"
+      ],
+      "capability.output_formats": [
+        "json",
+        "srt",
+        "vtt"
+      ],
+      "capability.output_modalities": [
+        "text"
+      ],
+      "existence": "present",
+      "model.name": "AssemblyAI-STT-3.7",
+      "model.type": "transcription",
+      "rate.input_audio.per_second.keyterms.off": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 3600,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 21
+      },
+      "rate.input_audio.per_second.keyterms.on": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 3600,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 26
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.assemblyai.com/v2"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "assemblyai-stt-3-7",
+      "provider": "assemblyai",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://www.assemblyai.com/docs/pre-recorded-audio/getting-started/transcribe-an-audio-file",
+        "repo": "https://www.assemblyai.com"
+      },
+      "withheld": false
+    }
+  ]
+}

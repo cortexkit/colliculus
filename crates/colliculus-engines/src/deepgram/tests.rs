@@ -54,7 +54,13 @@ fn row_uses_catalog_base_and_declares_languages_and_token_bias() {
         crate::rows::request_url(ORIGIN, &row),
         format!("https://api.deepgram.com{LISTEN}")
     );
-    assert_eq!(row.rate_keys, ["rate.input_audio.per_second"]);
+    assert_eq!(
+        row.rate_keys,
+        [
+            "rate.input_audio.per_second.multilingual.off",
+            "rate.input_audio.per_second.multilingual.on"
+        ]
+    );
     assert_eq!(
         row.engine.bias_limit,
         Some(BiasLimit::new(BiasUnit::Token, 500))
