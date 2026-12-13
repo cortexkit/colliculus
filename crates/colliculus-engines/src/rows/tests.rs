@@ -269,6 +269,8 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
                     | Family::Inworld
                     | Family::Bfl
                     | Family::Recraft
+                    | Family::Ideogram
+                    | Family::Bria
             )
         })
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
@@ -398,7 +400,9 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 | Family::FishAudio
                 | Family::Inworld
                 | Family::Bfl
-                | Family::Recraft => {
+                | Family::Recraft
+                | Family::Ideogram
+                | Family::Bria => {
                     panic!("the pinned catalog fixture predates these providers")
                 }
             };

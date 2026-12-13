@@ -87,6 +87,46 @@ async fn estimates_recorded_assemblyai_variants() {
 }
 
 #[tokio::test]
+async fn estimates_recorded_ideogram_area_and_quality_variants() {
+    let row = row("ideogram", "ideogram-4-6", Kind::Image);
+    let catalog = catalog(&row, reply!("ideogram--ideogram-4-6.json")).await;
+    for (size, quality, nanos) in [
+        ("1024x1024", Some("very_low"), 8_000_000),
+        ("1536x1024", Some("low"), 30_000_000),
+        ("2048x2048", Some("high"), 100_000_000),
+        ("2048x2080", Some("high"), 200_000_000),
+        ("auto", None, 60_000_000),
+        ("auto_2k", Some("very_low"), 8_000_000),
+        ("auto_4k", None, 120_000_000),
+        ("auto_4k", Some("very_low"), 0),
+    ] {
+        let mut input = json!({"prompt":"a fern", "size":size});
+        if let Some(quality) = quality {
+            input["quality"] = json!(quality);
+        }
+        assert_eq!(
+            catalog.estimate(&row.engine, &job(&row, input), None),
+            nanos
+        );
+    }
+}
+
+#[tokio::test]
+async fn estimates_recorded_bria_flat_image_price() {
+    let row = row("bria", "fibo-2", Kind::Image);
+    let catalog = catalog(&row, reply!("bria--fibo-2.json")).await;
+    for input in [
+        json!({"prompt":"a fern", "aspect_ratio":"1:1"}),
+        json!({"prompt":"a fern", "aspect_ratio":"5:1", "resolution":"1MP", "format":"image/jpeg"}),
+    ] {
+        assert_eq!(
+            catalog.estimate(&row.engine, &job(&row, input), None),
+            32_000_000
+        );
+    }
+}
+
+#[tokio::test]
 async fn estimates_recorded_single_unit_rates() {
     for (provider, model, reply, nanos) in [
         (

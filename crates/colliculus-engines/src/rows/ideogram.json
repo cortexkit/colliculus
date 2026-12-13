@@ -1,0 +1,28 @@
+[
+  {
+    "kind": "image",
+    "provider": "ideogram",
+    "model": "ideogram-4-6",
+    "local": false,
+    "formats": ["image/png"],
+    "sizes": ["auto", "auto_2k", "auto_4k", "1024x1024", "2048x2048", "4096x4096", "1024x1536", "1536x1024"],
+    "qualities": ["very_low", "low", "medium", "high"],
+    "max_input_bytes": 40000,
+    "latency_class": "batch",
+    "family": "ideogram",
+    "path": "image/generate/ideogram-4-6",
+    "rate_keys": [
+      "rate.output_image.per_image.resolution.1k.quality.high",
+      "rate.output_image.per_image.resolution.1k.quality.low",
+      "rate.output_image.per_image.resolution.1k.quality.medium",
+      "rate.output_image.per_image.resolution.1k.quality.very_low",
+      "rate.output_image.per_image.resolution.2k.quality.high",
+      "rate.output_image.per_image.resolution.2k.quality.low",
+      "rate.output_image.per_image.resolution.2k.quality.medium",
+      "rate.output_image.per_image.resolution.2k.quality.very_low",
+      "rate.output_image.per_image.resolution.4k.quality.high",
+      "rate.output_image.per_image.resolution.4k.quality.low",
+      "rate.output_image.per_image.resolution.4k.quality.medium"
+    ]
+  }
+]

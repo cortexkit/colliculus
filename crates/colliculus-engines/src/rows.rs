@@ -3,10 +3,11 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, bfl::Bfl, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine,
-    fal::Fal, fish_audio::FishAudio, gemini::Gemini, gemini_interactions::GeminiInteractions,
-    inworld::Inworld, murf::Murf, openai::OpenAi, recraft::Recraft, replicate::Replicate,
-    revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    assemblyai::AssemblyAi, bfl::Bfl, bria::Bria, deepgram::Deepgram, elevenlabs::Elevenlabs,
+    engine::Engine, fal::Fal, fish_audio::FishAudio, gemini::Gemini,
+    gemini_interactions::GeminiInteractions, ideogram::Ideogram, inworld::Inworld, murf::Murf,
+    openai::OpenAi, recraft::Recraft, replicate::Replicate, revai::RevAi, rime::Rime,
+    speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -20,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 16] = [
+pub const COMPILED_ROWS: [&str; 18] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -37,6 +38,10 @@ pub const COMPILED_ROWS: [&str; 16] = [
     include_str!("rows/inworld.json"),
     include_str!("rows/bfl.json"),
     include_str!("rows/recraft.json"),
+    // The daemon limits the manifest's role declarations to 16 KiB. Advertise
+    // Ideogram's named presets and a few exact sizes, not every valid pixel pair.
+    include_str!("rows/ideogram.json"),
+    include_str!("rows/bria.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -71,6 +76,8 @@ pub enum Family {
     Inworld,
     Bfl,
     Recraft,
+    Ideogram,
+    Bria,
 }
 
 /// Select the catalog price variant for a family's request. The caller supplies
@@ -121,8 +128,21 @@ pub fn price_selectors(
                 },
             );
         }
+        (Family::Ideogram, JobInput::Image(input)) => {
+            return crate::ideogram::sizing(input).map_or_else(
+                |_| BTreeMap::new(),
+                |(_, quality, band)| {
+                    [
+                        ("resolution".into(), band.into()),
+                        ("quality".into(), quality.into()),
+                    ]
+                    .into()
+                },
+            );
+        }
         // Recraft has a single per-image rate, without selectors.
         (Family::Recraft, JobInput::Image(_)) => return BTreeMap::new(),
+        (Family::Bria, JobInput::Image(_)) => return BTreeMap::new(),
         _ => return BTreeMap::new(),
     };
     [(name.into(), value)].into()
@@ -183,6 +203,8 @@ impl EngineRow {
             Family::Inworld => Arc::new(Inworld::new().with_timeout(timeout)),
             Family::Bfl => Arc::new(Bfl::new().with_timeout(timeout)),
             Family::Recraft => Arc::new(Recraft::new().with_timeout(timeout)),
+            Family::Ideogram => Arc::new(Ideogram::default().with_timeout(timeout)),
+            Family::Bria => Arc::new(Bria::default().with_timeout(timeout)),
         }
     }
 
@@ -257,6 +279,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
                 | (Family::Bfl | Family::Recraft, Kind::Image)
+                | (Family::Ideogram | Family::Bria, Kind::Image)
         ) {
             return Err("family has no request shape for kind".into());
         }
