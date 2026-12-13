@@ -116,7 +116,7 @@ impl<'a> PendingKey<'a> {
         } else if had_pending {
             self.forget(&store)?;
         }
-        verdict.map_err(|limit| budget::refusal(limit, now))
+        verdict.map_err(|limit| budget::refusal(&limit, now))
     }
 }
 

@@ -80,7 +80,12 @@ impl Owner for SpendingTracker {
                 PeerError::InvalidReply => Unanswered::Unreadable,
                 PeerError::Unavailable => Unanswered::Unavailable,
             })?;
-        read_result(&body).ok_or(Unanswered::Unreadable)
+        cortexkit_role_budget::decode_verdict_reply(&body).map_err(|error| match error {
+            cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => {
+                Unanswered::Refused(code)
+            }
+            _ => Unanswered::Unreadable,
+        })
     }
 
     async fn release(&self, request: ReleaseRequest) {
@@ -89,18 +94,6 @@ impl Owner for SpendingTracker {
             .call(RELEASE, serde_json::json!(request))
             .await;
     }
-}
-
-/// A module's success reply carries its answer under `result`, as every
-/// management reply in the fleet does.
-fn read_result<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
-    #[derive(serde::Deserialize)]
-    struct Envelope<T> {
-        result: T,
-    }
-    serde_json::from_slice::<Envelope<T>>(body)
-        .ok()
-        .map(|envelope| envelope.result)
 }
 
 pub fn attribution(scope: Option<&ScopeStamp>) -> Attribution {

@@ -1015,7 +1015,7 @@ impl Jobs {
                 }
             }
             if matches!(
-                verdict.map_err(|limit| budget::refusal(limit, now))?,
+                verdict.map_err(|limit| budget::refusal(&limit, now))?,
                 Approval::Allowed(_)
             ) {
                 budget_id = Some(request_id);

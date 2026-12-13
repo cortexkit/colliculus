@@ -18,6 +18,10 @@ pub const BOUND: Duration = Duration::from_millis(300);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 
+/// A reached limit, boxed because the limit record is large next to the
+/// success values it travels with.
+pub type LimitReached = Box<SpendLimitReached>;
+
 /// Why the owner gave no verdict; logged once per outage so an operator can
 /// tell a missing owner from a refusal or an unreadable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +94,7 @@ impl Budget {
         self.0.is_some()
     }
 
-    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, SpendLimitReached> {
+    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, LimitReached> {
         let Some(client) = &self.0 else {
             return Ok(Approval::Unavailable);
         };
@@ -104,10 +108,10 @@ impl Budget {
             .unwrap_or(Err(Unanswered::TimedOut));
         let result = match verdict {
             Ok(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
-            Ok(Verdict::Refuse { limit }) => Err(SpendLimitReached::new(limit)),
-            Ok(Verdict::Pending { limit, card_id }) => {
-                Err(SpendLimitReached::new(limit).with_card_id(card_id))
-            }
+            Ok(Verdict::Refuse { limit }) => Err(Box::new(SpendLimitReached::new(limit))),
+            Ok(Verdict::Pending { limit, card_id }) => Err(Box::new(
+                SpendLimitReached::new(limit).with_card_id(card_id),
+            )),
             other => {
                 let unanswered = other.err().unwrap_or(Unanswered::Unreadable);
                 if !client.unavailable.swap(true, Ordering::AcqRel) {
@@ -195,14 +199,16 @@ pub fn mint_request_id() -> String {
     format!("colliculus-{}", uuid::Uuid::new_v4())
 }
 
-pub fn refusal(limit: SpendLimitReached, now_ms: u64) -> Refusal {
+pub fn refusal(limit: &SpendLimitReached, now_ms: u64) -> Refusal {
     let retry = limit.limit.resets_at_ms.saturating_sub(now_ms);
     let mut detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(retry);
     detail
         .members
         .insert("limit".into(), serde_json::json!(limit.limit));
-    if let Some(card_id) = limit.card_id {
-        detail.members.insert("card_id".into(), card_id.into());
+    if let Some(card_id) = &limit.card_id {
+        detail
+            .members
+            .insert("card_id".into(), card_id.clone().into());
     }
     Refusal::new(SPEND_LIMIT_REACHED.into(), LIMIT_SENTENCE.into(), detail)
 }
@@ -229,10 +235,7 @@ pub struct LiveHold {
 }
 
 impl LiveHold {
-    pub async fn start(
-        budget: &Budget,
-        request: VerdictRequest,
-    ) -> Result<Self, SpendLimitReached> {
+    pub async fn start(budget: &Budget, request: VerdictRequest) -> Result<Self, LimitReached> {
         let (approved, hold_id) = match budget.check(request.clone()).await? {
             Approval::Allowed(hold) => (true, hold),
             Approval::Unavailable => (false, None),
@@ -260,7 +263,7 @@ impl LiveHold {
     }
 
     /// Return the match key only when recovering the first explicit allowance.
-    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, SpendLimitReached> {
+    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, LimitReached> {
         self.minute += 1;
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         let mut request = self.request.clone();
