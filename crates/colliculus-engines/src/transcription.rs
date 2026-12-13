@@ -182,9 +182,3 @@ pub(crate) fn report(
     }
     report
 }
-
-pub(crate) fn option_selector(report: &mut EngineReport, name: &str, enabled: bool) {
-    report
-        .selectors
-        .insert(name.into(), if enabled { "on" } else { "off" }.into());
-}

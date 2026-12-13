@@ -3,6 +3,7 @@
 use crate::{
     engine::{Engine, EngineReport, EngineRequest},
     openai::common,
+    rows::{price_selectors, Family},
     transcription::{self, Api},
 };
 use async_trait::async_trait;
@@ -55,6 +56,7 @@ impl Engine for Deepgram {
         let mut url = Url::parse(&request.url).map_err(|_| common::invalid_input())?;
         let language = input.language.as_deref().map(language_code).transpose()?;
         let sent = keyterms(&request.terms);
+        let selectors = price_selectors(Family::Deepgram, &request.request.input, &request.terms);
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("model", &request.request.model);
@@ -93,12 +95,12 @@ impl Engine for Deepgram {
             }
             Err(error) => EngineReport::new(Err(error), None, None, duration),
         };
-        transcription::option_selector(&mut report, "multilingual", language == Some("multi"));
+        report.selectors = selectors;
         Ok(report)
     }
 }
 
-fn language_code(language: &str) -> Result<&'static str, Refusal> {
+pub(crate) fn language_code(language: &str) -> Result<&'static str, Refusal> {
     // Prefer a documented locale over its base language when both match.
     LANGUAGES
         .iter()

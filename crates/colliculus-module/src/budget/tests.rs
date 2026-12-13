@@ -8,6 +8,8 @@ use cortexkit_role_media::usage::{check_usage_record, UsageRecord};
 use std::{collections::VecDeque, sync::Mutex};
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
+mod media;
+
 fn sample_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1")
 }

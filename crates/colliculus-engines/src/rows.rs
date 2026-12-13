@@ -7,7 +7,11 @@ use crate::{
     gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
     revai::RevAi, rime::Rime, speechmatics::Speechmatics,
 };
-use cortexkit_role_media::describe::{Engine as Fact, Kind};
+use cortexkit_role_media::{
+    bias::BiasTerm,
+    describe::{Engine as Fact, Kind},
+    jobs::JobInput,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -56,6 +60,29 @@ pub enum Family {
     Assemblyai,
     Rime,
     Murf,
+}
+
+/// Select the catalog price variant for a family's request. The caller supplies
+/// the name-list terms separately because adapters receive them after privacy
+/// filtering, rather than in the job input.
+pub fn price_selectors(
+    family: Family,
+    input: &JobInput,
+    terms: &[BiasTerm],
+) -> BTreeMap<String, String> {
+    let (name, enabled) = match (family, input) {
+        (Family::Deepgram, JobInput::Transcribe(input)) => (
+            "multilingual",
+            input
+                .language
+                .as_deref()
+                .and_then(|hint| crate::deepgram::language_code(hint).ok())
+                == Some("multi"),
+        ),
+        (Family::Assemblyai, JobInput::Transcribe(_)) => ("keyterms", !terms.is_empty()),
+        _ => return BTreeMap::new(),
+    };
+    [(name.into(), if enabled { "on" } else { "off" }.into())].into()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

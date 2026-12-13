@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     engine::{AuthScheme, EngineFailure, InvalidKeyEvidence, InvalidKeyRule},
-    rows::Family,
     transcription::test_fixtures as fixture,
 };
 use cortexkit_role_media::{
@@ -81,16 +80,16 @@ async fn listen_sends_audio_and_ranked_keyterms_with_exact_pricing_selector() {
         let server = MockServer::start().await;
         fixture::mock_reply(&server, "POST", LISTEN, 200, completed()).await;
         let oversized = "é".repeat(250);
-        let report = adapter(&server)
-            .run(request(
-                ORIGIN,
-                InvalidKeyRule::Never,
-                input,
-                &["Juniper & Cedar", "Maple", &oversized, "Birch"],
-            ))
-            .await
-            .unwrap();
+        let request = request(
+            ORIGIN,
+            InvalidKeyRule::Never,
+            input,
+            &["Juniper & Cedar", "Maple", &oversized, "Birch"],
+        );
+        let selectors = price_selectors(row().family, &request.request.input, &request.terms);
+        let report = adapter(&server).run(request).await.unwrap();
         fixture::assert_usage(&report, "multilingual", selector);
+        assert_eq!(report.selectors, selectors);
         let JobOutput::Transcribe(output) = report.outcome.unwrap() else {
             panic!("expected transcript")
         };

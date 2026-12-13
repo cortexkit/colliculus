@@ -3,6 +3,7 @@
 use crate::{
     engine::{Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest},
     openai::common::{self, Outcome},
+    rows::{price_selectors, Family},
     transcription::{self, Api},
 };
 use async_trait::async_trait;
@@ -157,7 +158,11 @@ impl Engine for AssemblyAi {
             ),
             Err(error) => EngineReport::new(Err(error), None, id, duration),
         };
-        transcription::option_selector(&mut report, "keyterms", sent != 0);
+        report.selectors = price_selectors(
+            Family::Assemblyai,
+            &request.request.input,
+            &request.terms[..sent],
+        );
         Ok(report)
     }
 }

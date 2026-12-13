@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     engine::{AuthScheme, InvalidKeyEvidence, InvalidKeyRule},
-    rows::Family,
     transcription::test_fixtures as fixture,
 };
 use cortexkit_role_media::{
@@ -125,12 +124,12 @@ async fn upload_submit_and_poll_with_exact_vocabulary_and_pricing_selector() {
             .await;
         let adapter = adapter(&server);
         let cancel = crate::engine::CancelSlot::default();
-        let report = adapter
-            .run_with_cancel(request(base, InvalidKeyRule::Never, terms), &cancel)
-            .await
-            .unwrap();
+        let request = request(base, InvalidKeyRule::Never, terms);
+        let selectors = price_selectors(row().family, &request.request.input, &request.terms);
+        let report = adapter.run_with_cancel(request, &cancel).await.unwrap();
         assert!(cancel.take().is_none());
         fixture::assert_usage(&report, "keyterms", selector);
+        assert_eq!(report.selectors, selectors);
         let JobOutput::Transcribe(output) = report.outcome.unwrap() else {
             panic!("expected transcript")
         };

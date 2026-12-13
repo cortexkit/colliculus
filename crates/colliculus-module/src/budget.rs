@@ -7,17 +7,24 @@ use async_trait::async_trait;
 use colliculus_core::budget::{
     Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND, WARM_BOUND,
 };
-use colliculus_engines::rows::reservation::{
-    image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
-    GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
-    GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE,
+use colliculus_engines::rows::{
+    compiled_rows, price_selectors,
+    reservation::{
+        image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
+        GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
+        GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE,
+    },
+    EngineRow,
 };
 use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT};
 use cortexkit_role_media::{
     describe::Engine,
     jobs::{JobInput, SubmitRequest},
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, LazyLock},
+};
 use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 
@@ -26,6 +33,9 @@ const INPUT_AUDIO: &str = "rate.input_audio";
 const INPUT_TEXT: &str = "rate.input";
 const OUTPUT_AUDIO: &str = "rate.output_audio";
 const OUTPUT_IMAGE: &str = "rate.output_image";
+// Around 10 characters per second is slow speech; rounding up at that speed
+// gives a conservative hold for output seconds before the audio exists.
+const SLOW_SPEECH_CHARS_PER_SECOND: u64 = 10;
 
 struct SpendingTracker {
     transport: Arc<dyn PeerTransport>,
@@ -118,6 +128,49 @@ fn estimate(entry: &CatalogEntry, key: &str, quantity: u64, denominator: u64) ->
     Some(entry.pricing.usd.get(key)?.estimate(quantity, denominator))
 }
 
+fn rate_key_matches(key: &str, base: &str, selectors: &BTreeMap<String, String>) -> bool {
+    if key == base {
+        return selectors.is_empty();
+    }
+    let Some(suffix) = key
+        .strip_prefix(base)
+        .and_then(|tail| tail.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let mut parts = suffix.split('.');
+    let mut seen = BTreeSet::new();
+    while let Some(name) = parts.next() {
+        let Some(value) = parts.next() else {
+            return false;
+        };
+        if name.is_empty()
+            || value.is_empty()
+            || !seen.insert(name)
+            || selectors.get(name).is_none_or(|selected| selected != value)
+        {
+            return false;
+        }
+    }
+    seen.len() == selectors.len()
+}
+
+fn estimate_unit(
+    entry: &CatalogEntry,
+    base: &str,
+    selectors: &BTreeMap<String, String>,
+    quantity: u64,
+    denominator: u64,
+) -> Option<u64> {
+    entry
+        .pricing
+        .usd
+        .keys()
+        .chain(entry.price_states.keys())
+        .filter(|key| rate_key_matches(key, base, selectors))
+        .find_map(|key| estimate(entry, key, quantity, denominator))
+}
+
 fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     Some(
         left?
@@ -132,10 +185,36 @@ fn estimate_job(
     request: &SubmitRequest,
     ms: Option<u64>,
 ) -> Option<u64> {
+    static ROWS: LazyLock<Vec<EngineRow>> =
+        LazyLock::new(|| compiled_rows().expect("compiled engine rows must parse"));
+    let row = ROWS.iter().find(|row| {
+        row.engine.kind == engine.kind
+            && row.engine.provider == engine.provider
+            && row.engine.model == engine.model
+    });
+    // At reservation time the names may still be present. If privacy strips
+    // them before dispatch, holding the higher AssemblyAI keyterms price is safe.
+    let terms = match &request.input {
+        JobInput::Transcribe(input) => input.bias.as_ref().map(|bias| bias.terms.as_slice()),
+        _ => None,
+    };
+    let selectors = row.map_or_else(BTreeMap::new, |row| {
+        price_selectors(row.family, &request.input, terms.unwrap_or_default())
+    });
+    estimate_job_with_selectors(entry, engine, request, ms, &selectors)
+}
+
+fn estimate_job_with_selectors(
+    entry: &CatalogEntry,
+    engine: &Engine,
+    request: &SubmitRequest,
+    ms: Option<u64>,
+    selectors: &BTreeMap<String, String>,
+) -> Option<u64> {
     match &request.input {
         JobInput::Transcribe(_) => {
             let ms = ms?;
-            estimate(entry, INPUT_AUDIO_SECONDS, ms, 1000).or_else(|| {
+            estimate_unit(entry, INPUT_AUDIO_SECONDS, selectors, ms, 1000).or_else(|| {
                 estimate(
                     entry,
                     INPUT_AUDIO,
@@ -146,41 +225,60 @@ fn estimate_job(
         }
         JobInput::Synthesize(input) => {
             let chars = input.text.chars().count() as u64;
-            estimate(entry, "rate.input.per_character", chars, 1).or_else(|| {
-                add(
-                    estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
-                    estimate(
+            estimate_unit(entry, "rate.input.per_character", selectors, chars, 1)
+                .or_else(|| {
+                    estimate_unit(
                         entry,
-                        OUTPUT_AUDIO,
-                        chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
-                        GEMINI_TTS_CHARS_PER_SECOND,
-                    ),
-                )
-            })
+                        "rate.output_audio.per_second",
+                        selectors,
+                        chars.div_ceil(SLOW_SPEECH_CHARS_PER_SECOND),
+                        1,
+                    )
+                })
+                .or_else(|| {
+                    add(
+                        estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
+                        estimate(
+                            entry,
+                            OUTPUT_AUDIO,
+                            chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
+                            GEMINI_TTS_CHARS_PER_SECOND,
+                        ),
+                    )
+                })
         }
         JobInput::Image(input) => {
-            let tokens = image_tokens(
-                &engine.provider,
-                &engine.model,
-                &input.size,
-                input.quality.as_deref(),
-            )?;
-            estimate(entry, OUTPUT_IMAGE, tokens, 1)
-        }
-        JobInput::Video(input) => {
-            estimate(entry, "rate.output_video.per_second", input.duration_s, 1).or_else(|| {
-                let per_second = entry
-                    .pricing
-                    .video_tokens_per_second
-                    .get(input.resolution.as_deref().unwrap_or("720p"))?;
-                estimate(
-                    entry,
-                    "rate.output_video",
-                    input.duration_s.saturating_mul(*per_second),
-                    1,
-                )
+            // The image tool submits one job per requested image, with its own hold.
+            estimate_unit(entry, "rate.output_image.per_image", selectors, 1, 1).or_else(|| {
+                let tokens = image_tokens(
+                    &engine.provider,
+                    &engine.model,
+                    &input.size,
+                    input.quality.as_deref(),
+                )?;
+                estimate(entry, OUTPUT_IMAGE, tokens, 1)
             })
         }
+        JobInput::Video(input) => estimate_unit(
+            entry,
+            "rate.output_video.per_second",
+            selectors,
+            input.duration_s,
+            1,
+        )
+        .or_else(|| estimate_unit(entry, "rate.output_video.per_video", selectors, 1, 1))
+        .or_else(|| {
+            let per_second = entry
+                .pricing
+                .video_tokens_per_second
+                .get(input.resolution.as_deref().unwrap_or("720p"))?;
+            estimate(
+                entry,
+                "rate.output_video",
+                input.duration_s.saturating_mul(*per_second),
+                1,
+            )
+        }),
         _ => None,
     }
 }

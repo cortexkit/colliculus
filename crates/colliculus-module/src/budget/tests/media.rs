@@ -1,0 +1,210 @@
+use super::*;
+use crate::catalog::CatalogClient;
+use colliculus_core::{catalog::Rate, store::Store};
+use cortexkit_role_media::describe::Kind;
+use serde_json::{json, Value};
+
+macro_rules! reply {
+    ($file:literal) => {
+        include_bytes!(concat!(
+            "../../../test-vectors/fusiform-media-batch2/",
+            $file
+        ))
+    };
+}
+
+struct RecordedReply(&'static [u8]);
+
+#[async_trait]
+impl PeerTransport for RecordedReply {
+    async fn call(&self, method: &str, _: Value) -> Result<Vec<u8>, PeerError> {
+        assert_eq!(method, "catalog.get");
+        Ok(self.0.to_vec())
+    }
+}
+
+async fn catalog(row: &EngineRow, reply: &'static [u8]) -> CatalogService {
+    let mut store = Store::in_memory().unwrap();
+    crate::service::migrate(&mut store).unwrap();
+    let source = CatalogClient::new(Arc::new(RecordedReply(reply)));
+    let catalog = CatalogService::new(Arc::new(Mutex::new(store)), Arc::new(source));
+    catalog.refresh(row).await.unwrap();
+    catalog
+}
+
+fn row(provider: &str, model: &str, kind: Kind) -> EngineRow {
+    compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.key() == (kind.clone(), provider.into(), model.into()))
+        .unwrap()
+}
+
+fn job(row: &EngineRow, input: Value) -> SubmitRequest {
+    SubmitRequest::new(
+        "fixture-job".into(),
+        row.engine.kind.clone(),
+        serde_json::from_value(input).unwrap(),
+        row.engine.model.clone(),
+    )
+}
+
+fn transcription(row: &EngineRow, language: Option<&str>, names: bool) -> SubmitRequest {
+    let mut input = json!({
+        "audio": {"mime":"audio/wav","bytes":1,"sha256":"0".repeat(64),"data":"AA=="}
+    });
+    if let Some(language) = language {
+        input["language"] = json!(language);
+    }
+    if names {
+        input["bias"] = json!({"terms":[{"text":"Juniper","weight":1.0}]});
+    }
+    job(row, input)
+}
+
+#[tokio::test]
+async fn estimates_recorded_deepgram_variants() {
+    let row = row("deepgram", "nova-3", Kind::Transcribe);
+    let catalog = catalog(&row, reply!("deepgram--nova-3.json")).await;
+    for (language, nanos) in [
+        (Some("multi"), 7_800_000),
+        (Some("en-AU"), 6_450_000),
+        (None, 6_450_000),
+    ] {
+        let request = transcription(&row, language, false);
+        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+    }
+}
+
+#[tokio::test]
+async fn estimates_recorded_assemblyai_variants() {
+    let row = row("assemblyai", "assemblyai-stt-3-7", Kind::Transcribe);
+    let catalog = catalog(&row, reply!("assemblyai--assemblyai-stt-3-7.json")).await;
+    for (names, nanos) in [(true, 6_500_000), (false, 5_250_000)] {
+        let request = transcription(&row, None, names);
+        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+    }
+}
+
+#[tokio::test]
+async fn estimates_recorded_single_unit_rates() {
+    for (provider, model, reply, nanos) in [
+        (
+            "speechmatics",
+            "enhanced",
+            &reply!("speechmatics--enhanced.json")[..],
+            18_750_000,
+        ),
+        (
+            "revai",
+            "machine",
+            &reply!("revai--machine.json")[..],
+            5_000_000,
+        ),
+    ] {
+        let row = row(provider, model, Kind::Transcribe);
+        let catalog = catalog(&row, reply).await;
+        let request = transcription(&row, None, false);
+        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+    }
+    for (provider, model, reply, nanos) in [
+        (
+            "murf",
+            "falcon-2.1",
+            &reply!("murf--falcon-2.1.json")[..],
+            110_000,
+        ),
+        ("rime", "coda", &reply!("rime--coda.json")[..], 1_666_667),
+    ] {
+        let row = row(provider, model, Kind::Synthesize);
+        let catalog = catalog(&row, reply).await;
+        // Eleven characters (not twelve UTF-8 bytes) reserve two seconds on Rime.
+        let request = job(
+            &row,
+            json!({"text":"éabcdefghij","voice":"fixture","format":"audio/mpeg"}),
+        );
+        assert_eq!(catalog.estimate(&row.engine, &request, None), nanos);
+    }
+}
+
+fn unit_prices(rates: &[(&str, u64)]) -> CatalogEntry {
+    CatalogEntry {
+        decommissioned: false,
+        wire_api: None,
+        price_states: Default::default(),
+        pricing: colliculus_core::catalog::Pricing {
+            usd: rates
+                .iter()
+                .map(|&(key, nanos)| {
+                    (
+                        key.into(),
+                        Rate {
+                            units: nanos,
+                            exponent: 9,
+                            per: 1,
+                        },
+                    )
+                })
+                .collect(),
+            video_tokens_per_second: Default::default(),
+        },
+    }
+}
+
+#[test]
+fn unpriced_job_variant_does_not_use_another_variants_rate() {
+    let row = row("deepgram", "nova-3", Kind::Transcribe);
+    let request = transcription(&row, Some("multi"), false);
+    let entry = unit_prices(&[("rate.input_audio.per_second.multilingual.off", 1_000)]);
+    assert_eq!(
+        estimate_job(&entry, &row.engine, &request, Some(2_000)),
+        None
+    );
+}
+
+#[test]
+fn estimates_per_image_with_unordered_selectors() {
+    let row = row("openai", "gpt-image-2.6-flare", Kind::Image);
+    let request = job(&row, json!({"prompt":"a fox","size":"1536x1024"}));
+    let entry = unit_prices(&[
+        ("rate.output_image.per_image.resolution.1k", 3_000),
+        (
+            "rate.output_image.per_image.resolution.1k.quality.high",
+            5_000,
+        ),
+    ]);
+    // The catalog orders resolution before quality, unlike the selector map.
+    let selectors = [
+        ("quality".into(), "high".into()),
+        ("resolution".into(), "1k".into()),
+    ]
+    .into();
+    assert_eq!(
+        estimate_job_with_selectors(&entry, &row.engine, &request, None, &selectors),
+        Some(5_000)
+    );
+    assert_eq!(estimate_job(&entry, &row.engine, &request, None), None);
+}
+
+#[test]
+fn estimates_video_seconds_and_whole_videos_by_unit() {
+    let row = row("google", "gemini-omni-1.2-flash", Kind::Video);
+    let request = job(
+        &row,
+        json!({"prompt":"a fox","duration_s":4,"resolution":"720p"}),
+    );
+    let entry = unit_prices(&[
+        ("rate.output_video.per_second.audio.off", 3_000),
+        ("rate.output_video.per_second.audio.on", 5_000),
+        ("rate.output_video.per_video.resolution.480p", 6_000),
+        ("rate.output_video.per_video.resolution.720p", 8_000),
+    ]);
+    for (name, value, nanos) in [("audio", "on", 20_000), ("resolution", "720p", 8_000)] {
+        let selectors = [(name.into(), value.into())].into();
+        assert_eq!(
+            estimate_job_with_selectors(&entry, &row.engine, &request, None, &selectors),
+            Some(nanos)
+        );
+    }
+    assert_eq!(estimate_job(&entry, &row.engine, &request, None), None);
+}
