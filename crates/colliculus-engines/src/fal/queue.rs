@@ -178,14 +178,8 @@ impl Fal {
 impl Reply {
     fn failure(&self, credential: &EngineCredential, model_result: bool) -> EngineFailure {
         let status = self.status.as_u16();
-        let detail = model_result
-            .then(|| self.body["detail"].as_str())
-            .flatten()
-            .map(|detail| safe_text(credential, detail));
-        let message = detail
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .unwrap_or(FAILURE);
+        // fal's error `detail` is never kept: a model can echo the submitted
+        // text or prompt in it. The outcome class carries why it failed.
         let outcome = match status {
             401 if credential.invalid_key.matches(status, &self.body, false) => {
                 Outcome::CredentialInvalid
@@ -195,7 +189,7 @@ impl Reply {
                 return EngineFailure::Passthrough(Failure::new(
                     "vendor_cancelled".into(),
                     RefusalClass::Permanent,
-                    detail.unwrap_or_else(|| "fal cancelled the request".into()),
+                    "fal cancelled the request".into(),
                 ))
             }
             400..=499 => Outcome::Refused,
@@ -207,12 +201,12 @@ impl Reply {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(common::seconds_to_ms);
-        common::failure(outcome, None, hint, message)
+        common::failure(outcome, None, hint, FAILURE)
     }
 }
 
 fn safe_text(credential: &EngineCredential, text: &str) -> String {
-    // Error details are useful to the caller, but a vendor can echo the key.
+    // Request ids and header values are kept; a vendor can echo the key.
     let key = String::from_utf8_lossy(credential.expose());
     if key.is_empty() {
         text.to_owned()

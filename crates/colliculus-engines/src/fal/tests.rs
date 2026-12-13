@@ -420,15 +420,19 @@ async fn maps_documented_queue_errors_using_the_vault_rule() {
 }
 
 #[tokio::test]
-async fn completed_model_errors_keep_detail_without_echoing_the_credential() {
+async fn completed_model_errors_never_keep_the_vendor_detail() {
     let server = MockServer::start().await;
     mock_reply(&server, "POST", SUBMIT, 200, usual_ticket()).await;
     mock_reply(&server, "GET", STATUS, 200, completed()).await;
-    let detail = format!(
-        "model refused {}",
-        String::from_utf8(fake_credential()).unwrap()
-    );
-    mock_reply(&server, "GET", RESULT, 422, json!({"detail":detail})).await;
+    // A model can echo the submitted text in its error detail.
+    mock_reply(
+        &server,
+        "GET",
+        RESULT,
+        422,
+        json!({"detail": "model refused: hello"}),
+    )
+    .await;
     let fal = adapter(&server);
     let report = fal
         .run(request("hello", "audio/mpeg", InvalidKeyRule::Never))
@@ -436,7 +440,7 @@ async fn completed_model_errors_keep_detail_without_echoing_the_credential() {
         .unwrap();
     assert!(matches!(report.outcome, Err(EngineFailure::Classified {
         outcome: ClassifiedOutcome::Refused, message, ..
-    }) if message == "model refused [redacted]"));
+    }) if message == "fal did not return a usable reply"));
     assert!(report.measurements.is_none());
 
     server.reset().await;
@@ -456,7 +460,7 @@ async fn completed_model_errors_keep_detail_without_echoing_the_credential() {
         .unwrap();
     assert!(
         matches!(report.outcome, Err(EngineFailure::Passthrough(failure))
-        if failure.code == "vendor_cancelled" && failure.message == "Request canceled")
+        if failure.code == "vendor_cancelled" && failure.message == "fal cancelled the request")
     );
 }
 
