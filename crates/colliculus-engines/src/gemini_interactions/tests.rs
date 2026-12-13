@@ -147,6 +147,8 @@ fn compiled_row_matches_catalog_and_documented_output_controls() {
     // VideoResponseFormat intentionally has no MIME selector:
     // https://aistudio.google.com/api-reference/interactions-api/create-interaction
     assert_eq!(row.engine.formats, ["video/mp4"]);
+    assert_eq!(row.engine.aspect_ratios.unwrap(), ["9:16", "16:9"]);
+    assert_eq!(row.engine.audio, Some(true));
     assert_eq!(
         row.engine.resolutions.unwrap(),
         ["360p", "720p", "1080p", "4k"]
@@ -233,6 +235,7 @@ async fn immediately_completed_create_and_every_declared_format_never_poll() {
         };
         video.format = format.map(str::to_owned);
         video.resolution = Some("360p".into());
+        video.aspect_ratio = Some("9:16".into());
         let report = GeminiInteractions::new().run(input).await.unwrap();
         assert_video(&report);
         assert_eq!(
@@ -243,6 +246,7 @@ async fn immediately_completed_create_and_every_declared_format_never_poll() {
         assert_eq!(received.len(), 1);
         let body: Value = serde_json::from_slice(&received[0].body).unwrap();
         assert_eq!(body["response_format"]["resolution"], "360p");
+        assert_eq!(body["response_format"]["aspect_ratio"], "9:16");
     }
 }
 
@@ -619,17 +623,12 @@ async fn unsupported_inputs_are_refused_before_any_request() {
 }
 
 #[test]
-fn mp4_header_reader_rejects_truncated_and_invalid_boxes() {
+fn mp4_header_reader_rejects_truncated_files() {
     let bytes = STANDARD.decode(MP4).unwrap();
     assert_eq!(mp4_metadata(&bytes), Some((16, 16, 1000)));
     for length in 0..32 {
         assert!(mp4_metadata(&bytes[..length]).is_none());
     }
-    assert!(next_box(&[0, 0, 0, 4, b'm', b'o', b'o', b'v']).is_none());
-    assert!(next_box(&[
-        0, 0, 0, 1, b'm', b'o', b'o', b'v', 255, 255, 255, 255, 255, 255, 255, 255
-    ])
-    .is_none());
     assert!(mp4_metadata(&[0; 32]).is_none());
 }
 

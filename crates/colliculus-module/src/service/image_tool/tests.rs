@@ -703,7 +703,7 @@ async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
         let input: ImageInput = serde_json::from_value(request["input"].clone()).unwrap();
         assert_eq!(request["agent_id"], AGENT);
         assert!(request.get("deadline_ms").is_none());
-        assert_eq!(input.size, "1024x1536");
+        assert_eq!(input.size.as_deref(), Some("1024x1536"));
         assert_eq!(input.format.as_deref(), Some("image/webp"));
         assert!(input.quality.is_none());
     }

@@ -257,27 +257,32 @@ async fn live_generation() {
             ))
         }
         Kind::Image => {
-            let size = if selected.engine.provider == "openai" {
-                "1024x1024"
+            let image = ImageInput::new(
+                "A small red paper boat on a calm blue pond, flat illustration.".into(),
+            )
+            .with_format(format.clone());
+            JobInput::Image(if selected.engine.provider == "openai" {
+                image.with_size("1024x1024".into())
             } else {
-                "1:1"
-            };
-            JobInput::Image(
-                ImageInput::new(
-                    "A small red paper boat on a calm blue pond, flat illustration.".into(),
-                    size.into(),
-                )
-                .with_format(format.clone()),
-            )
+                image.with_aspect_ratio("1:1".into())
+            })
         }
-        _ => JobInput::Video(
-            VideoInput::new(
+        _ => {
+            let video = VideoInput::new(
                 "A small red paper boat drifting slowly on a calm blue pond.".into(),
-                4,
+                if selected.engine.provider == "replicate" {
+                    5
+                } else {
+                    4
+                },
             )
-            .with_resolution("360p".into())
-            .with_format(format.clone()),
-        ),
+            .with_format(format.clone());
+            JobInput::Video(if selected.engine.provider == "google" {
+                video.with_resolution("360p".into())
+            } else {
+                video
+            })
+        }
     };
     let submit = SubmitRequest::new(
         format!("smoke-{}", uuid::Uuid::new_v4()),
@@ -372,6 +377,7 @@ async fn live_generation() {
             measurement.quantity
         );
     }
+    println!("usage selectors {:?}", record.selectors);
     // Token-billed engines report the generated media under its own role. A
     // character-billed speech engine bills only its input text, so a character
     // measurement is its whole charge.

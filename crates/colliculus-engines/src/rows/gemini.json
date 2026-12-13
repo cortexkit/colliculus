@@ -37,6 +37,8 @@
     "formats": ["image/jpeg"],
     "sizes": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
     "qualities": ["512", "1K", "2K", "4K"],
+    "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+    "resolutions": ["512", "1K", "2K", "4K"],
     "latency_class": "interactive",
     "knobs": {"thinking_level": "minimal"},
     "rate_keys": ["rate.input", "rate.output", "rate.output_image"]
@@ -51,6 +53,8 @@
     "formats": ["image/jpeg"],
     "sizes": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
     "qualities": ["1K", "2K", "4K"],
+    "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+    "resolutions": ["1K", "2K", "4K"],
     "latency_class": "interactive",
     "knobs": {"opaque_image_background": true},
     "rate_keys": ["rate.input", "rate.output", "rate.output_image"]

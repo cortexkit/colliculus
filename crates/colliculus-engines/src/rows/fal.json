@@ -11,5 +11,38 @@
     "family": "fal",
     "path": "fal-ai/minimax/speech-02-hd",
     "rate_keys": ["rate.input.per_character"]
+  },
+  {
+    "kind": "image",
+    "provider": "fal",
+    "model": "blackforestlabs/flux-3/text-to-image",
+    "local": false,
+    "formats": ["image/jpeg", "image/png"],
+    "aspect_ratios": ["21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2"],
+    "resolutions": ["768sq", "1k", "1.5k", "2k", "4k"],
+    "latency_class": "interactive",
+    "family": "fal",
+    "path": "blackforestlabs/flux-3/text-to-image",
+    "rate_keys": [
+      "rate.output_image.per_image.resolution.768sq",
+      "rate.output_image.per_image.resolution.1k",
+      "rate.output_image.per_image.resolution.1_5k",
+      "rate.output_image.per_image.resolution.2k",
+      "rate.output_image.per_image.resolution.4k"
+    ]
+  },
+  {
+    "kind": "video",
+    "provider": "fal",
+    "model": "fal-ai/kling-video/v3/pro/text-to-video",
+    "local": false,
+    "formats": ["video/mp4"],
+    "aspect_ratios": ["16:9", "9:16", "1:1"],
+    "audio": true,
+    "max_duration_ms": 15000,
+    "latency_class": "batch",
+    "family": "fal",
+    "path": "fal-ai/kling-video/v3/pro/text-to-video",
+    "rate_keys": ["rate.output_video.per_second.audio.off", "rate.output_video.per_second.audio.on"]
   }
 ]

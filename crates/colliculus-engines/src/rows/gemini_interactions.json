@@ -23,6 +23,8 @@
     "local": false,
     "formats": ["video/mp4"],
     "resolutions": ["360p", "720p", "1080p", "4k"],
+    "aspect_ratios": ["9:16", "16:9"],
+    "audio": true,
     "latency_class": "batch",
     "max_duration_ms": 15000,
     "rate_keys": ["rate.input", "rate.output", "rate.output_video"]

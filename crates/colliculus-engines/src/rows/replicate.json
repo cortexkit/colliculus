@@ -1,0 +1,17 @@
+[
+  {
+    "kind": "video",
+    "provider": "replicate",
+    "model": "wan-video/wan-2.2-t2v-fast",
+    "local": false,
+    "formats": ["video/mp4"],
+    "aspect_ratios": ["16:9", "9:16"],
+    "resolutions": ["480p", "720p"],
+    "audio": false,
+    "max_duration_ms": 7000,
+    "latency_class": "batch",
+    "family": "replicate",
+    "path": "models/wan-video/wan-2.2-t2v-fast/predictions",
+    "rate_keys": ["rate.output_video.per_video.resolution.480p", "rate.output_video.per_video.resolution.720p"]
+  }
+]

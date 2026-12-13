@@ -40,7 +40,11 @@ pub fn normalize_tool_image(input: &ImageInput, output: &mut JobOutput) -> Optio
     if !(1..=MAX_SIDE_PX).contains(&size.width) || !(1..=MAX_SIDE_PX).contains(&size.height) {
         return None;
     }
-    let (width, height) = input.size.split_once(['x', ':'])?;
+    let (width, height) = input
+        .size
+        .as_deref()
+        .or(input.aspect_ratio.as_deref())?
+        .split_once(['x', ':'])?;
     if size.width.cmp(&size.height) != width.parse::<u32>().ok()?.cmp(&height.parse().ok()?) {
         return None;
     }
@@ -66,7 +70,9 @@ mod tests {
         .with_data(STANDARD.encode(bytes));
         let mut output = JobOutput::Image(ImageOutput::new(vec![media]));
         normalize_tool_image(
-            &ImageInput::new("a fox".into(), size.into()).with_format(format.into()),
+            &ImageInput::new("a fox".into())
+                .with_size(size.into())
+                .with_format(format.into()),
             &mut output,
         )?;
         let JobOutput::Image(output) = output else {

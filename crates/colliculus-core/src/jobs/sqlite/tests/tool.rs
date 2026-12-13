@@ -126,7 +126,7 @@ fn submission(f: &Fixture) -> ToolSubmission {
         "stamped-alfonso".into(),
         Some("fixture-decision".into()),
         binding(f),
-        ImageInput::new("a fox".into(), "small".into()),
+        ImageInput::new("a fox".into()).with_size("small".into()),
     )
 }
 

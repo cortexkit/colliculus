@@ -169,6 +169,39 @@ async fn media_requests_match_generate_content_fixture_and_scoped_auth() {
     }
 }
 
+#[tokio::test]
+async fn gemini_images_map_aspect_ratio_and_resolution_to_the_existing_wire_fields() {
+    for model in [IMAGE, NANO_BANANA_3] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response(model, Value::Null)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut request = request(&server.uri(), model, None);
+        request.request.input = serde_json::from_value(json!({
+            "prompt":"A small blue square", "aspect_ratio":"9:16", "resolution":"4K"
+        }))
+        .unwrap();
+        let row = row(model);
+        assert_eq!(row.engine.aspect_ratios, row.engine.sizes);
+        assert_eq!(row.engine.resolutions, row.engine.qualities);
+        row.adapter(Duration::from_secs(5))
+            .run(request)
+            .await
+            .unwrap()
+            .outcome
+            .unwrap();
+        let calls = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["aspectRatio"],
+            "9:16"
+        );
+        assert_eq!(body["generationConfig"]["imageConfig"]["imageSize"], "4K");
+    }
+}
+
 // Model limits are token-only, not byte or character limits:
 // https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash-tts
 // https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-image

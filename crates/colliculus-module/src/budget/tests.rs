@@ -565,6 +565,15 @@ fn estimates_use_catalog_units_without_rounding_down_fractional_nanos() {
     );
     assert_eq!(
         estimate(
+            "gemini-nano-banana-3",
+            "image",
+            json!({"prompt":"a fox","aspect_ratio":"1:1","resolution":"4K"}),
+            None
+        ),
+        17_920_000
+    );
+    assert_eq!(
+        estimate(
             "gemini-omni-1.2-flash",
             "video",
             json!({"prompt":"a fox","duration_s":4}),

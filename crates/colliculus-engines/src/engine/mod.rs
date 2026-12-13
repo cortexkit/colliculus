@@ -15,8 +15,10 @@ mod credential;
 mod descriptor;
 #[cfg(test)]
 mod descriptor_tests;
+pub(crate) mod http;
 pub mod realtime;
 pub mod stream;
+pub(crate) mod visual;
 pub use cancel::{CancelError, CancelSlot};
 pub use credential::{allows_host, EngineCredential};
 pub use descriptor::{

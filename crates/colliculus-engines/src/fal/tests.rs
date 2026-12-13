@@ -21,6 +21,8 @@ use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
 };
 
+mod generation;
+
 const MODEL: &str = "fal-ai/minimax/speech-02-hd";
 const ORIGIN: &str = "https://queue.fal.run";
 const SUBMIT: &str = "/fal-ai/minimax/speech-02-hd";
@@ -125,7 +127,7 @@ fn compiled_row_declares_minimax_speech_and_uses_the_catalog_base() {
     let rows = compiled_rows().unwrap();
     let fal: Vec<_> = rows
         .iter()
-        .filter(|row| row.family == Family::Fal)
+        .filter(|row| row.family == Family::Fal && row.engine.kind == Kind::Synthesize)
         .collect();
     assert_eq!(fal.len(), 1);
     let row = fal[0];

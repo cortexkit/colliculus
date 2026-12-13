@@ -303,7 +303,8 @@ impl Fixture {
                     "stamped-alfonso".into(),
                     Some("fixture-decision".into()),
                     self.row.engine.clone().into(),
-                    ImageInput::new("a fox".into(), "1024x1024".into())
+                    ImageInput::new("a fox".into())
+                        .with_size("1024x1024".into())
                         .with_format("image/png".into()),
                 ),
             )
@@ -406,7 +407,7 @@ async fn paid_image_tool_refusal_uses_scope_attribution_without_touching_routing
                 "stamped-alfonso".into(),
                 Some("fixture-decision".into()),
                 f.row.engine.clone().into(),
-                ImageInput::new("a fox".into(), "1024x1024".into()),
+                ImageInput::new("a fox".into()).with_size("1024x1024".into()),
             ),
         )
         .await

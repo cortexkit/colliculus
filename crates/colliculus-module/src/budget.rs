@@ -253,8 +253,8 @@ fn estimate_job_with_selectors(
                 let tokens = image_tokens(
                     &engine.provider,
                     &engine.model,
-                    &input.size,
-                    input.quality.as_deref(),
+                    input.aspect_ratio.as_deref().or(input.size.as_deref())?,
+                    input.resolution.as_deref().or(input.quality.as_deref()),
                 )?;
                 estimate(entry, OUTPUT_IMAGE, tokens, 1)
             })

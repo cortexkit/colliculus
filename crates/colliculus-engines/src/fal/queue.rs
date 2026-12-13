@@ -1,13 +1,16 @@
 use super::Fal;
 use crate::{
-    engine::{CancelError, CancelSlot, EngineCredential, EngineFailure},
+    engine::{
+        http::{bounded_bytes, https_url},
+        CancelError, CancelSlot, EngineCredential, EngineFailure,
+    },
     openai::common::{self, Outcome},
 };
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
     usage::decimal_is_valid,
 };
-use reqwest::{header::HeaderMap, Method, Response, StatusCode, Url};
+use reqwest::{header::HeaderMap, Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -76,7 +79,7 @@ impl Fal {
         let headers = response.headers().clone();
         let body = match bounded_bytes(response, MAX_REPLY_BYTES).await {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            Err(error) if status.is_success() => return Err(error),
+            Err(outcome) if status.is_success() => return Err(failure(outcome)),
             Err(_) => Value::Null,
         };
         Ok(Reply {
@@ -217,34 +220,4 @@ fn safe_text(credential: &EngineCredential, text: &str) -> String {
 
 pub(super) fn failure(outcome: Outcome) -> EngineFailure {
     common::failure(outcome, None, None, FAILURE)
-}
-
-pub(super) fn https_url(raw: &str) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
-        .then_some(url)
-}
-
-pub(super) async fn bounded_bytes(
-    mut response: Response,
-    cap: usize,
-) -> Result<Vec<u8>, EngineFailure> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > cap as u64)
-    {
-        return Err(failure(Outcome::MalformedReply));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| failure(Outcome::Unavailable))?
-    {
-        if chunk.len() > cap - bytes.len() {
-            return Err(failure(Outcome::MalformedReply));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }

@@ -97,7 +97,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
             SubmitRequest::new(
                 "queued".into(),
                 Kind::Image,
-                JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+                JobInput::Image(ImageInput::new("shape".into()).with_size("small".into())),
                 "image".into(),
             )
             .with_decision_id("fixture-decision".into()),
@@ -629,7 +629,7 @@ fn image_tools_off_manifest_preserves_wire_bytes() {
     let bytes = serde_json::to_vec(&manifest).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b10fcf7cc65217727b047e93686670cad0bde8c27807db9917b218d98f3a570a",
+        "6429450f9a06616c9ce19ec192372a41aead39b06f9e095aa9d6af22bcee539c",
     );
 }
 

@@ -1,8 +1,11 @@
-use super::{
-    queue::{bounded_bytes, failure, https_url},
-    Fal,
+use super::{queue::failure, Fal};
+use crate::{
+    engine::{
+        http::{bounded_bytes, https_url},
+        EngineFailure,
+    },
+    openai::common::Outcome,
 };
-use crate::{engine::EngineFailure, openai::common::Outcome};
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode};
 
 const RESULT_HOSTS: &[&str] = &["v3.fal.media", "v3b.fal.media", "fal.media"];
@@ -40,7 +43,7 @@ impl Fal {
         {
             return Err(failure(Outcome::MalformedReply));
         }
-        let bytes = bounded_bytes(response, cap).await?;
+        let bytes = bounded_bytes(response, cap).await.map_err(failure)?;
         if bytes.is_empty() {
             return Err(failure(Outcome::EmptyResult));
         }

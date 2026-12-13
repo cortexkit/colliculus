@@ -5,7 +5,7 @@ pub mod reservation;
 use crate::{
     assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
     gemini::Gemini, gemini_interactions::GeminiInteractions, murf::Murf, openai::OpenAi,
-    revai::RevAi, rime::Rime, speechmatics::Speechmatics,
+    replicate::Replicate, revai::RevAi, rime::Rime, speechmatics::Speechmatics,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -19,12 +19,13 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 11] = [
+pub const COMPILED_ROWS: [&str; 12] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
     include_str!("rows/gemini_interactions.json"),
     include_str!("rows/fal.json"),
+    include_str!("rows/replicate.json"),
     include_str!("rows/speechmatics.json"),
     include_str!("rows/revai.json"),
     crate::deepgram::ROWS,
@@ -54,6 +55,7 @@ pub enum Family {
     Elevenlabs,
     GeminiInteractions,
     Fal,
+    Replicate,
     Speechmatics,
     Revai,
     Deepgram,
@@ -70,19 +72,35 @@ pub fn price_selectors(
     input: &JobInput,
     terms: &[BiasTerm],
 ) -> BTreeMap<String, String> {
-    let (name, enabled) = match (family, input) {
+    let on_off = |enabled| if enabled { "on" } else { "off" };
+    let (name, value) = match (family, input) {
         (Family::Deepgram, JobInput::Transcribe(input)) => (
             "multilingual",
-            input
-                .language
-                .as_deref()
-                .and_then(|hint| crate::deepgram::language_code(hint).ok())
-                == Some("multi"),
+            on_off(
+                input
+                    .language
+                    .as_deref()
+                    .and_then(|hint| crate::deepgram::language_code(hint).ok())
+                    == Some("multi"),
+            )
+            .into(),
         ),
-        (Family::Assemblyai, JobInput::Transcribe(_)) => ("keyterms", !terms.is_empty()),
+        (Family::Assemblyai, JobInput::Transcribe(_)) => {
+            ("keyterms", on_off(!terms.is_empty()).into())
+        }
+        (Family::Fal, JobInput::Image(input)) => (
+            "resolution",
+            crate::fal::flux_resolution(input).replace('.', "_"),
+        ),
+        (Family::Fal, JobInput::Video(input)) => {
+            ("audio", on_off(input.audio.unwrap_or(false)).into())
+        }
+        (Family::Replicate, JobInput::Video(input)) => {
+            ("resolution", crate::replicate::wan_resolution(input).into())
+        }
         _ => return BTreeMap::new(),
     };
-    [(name.into(), if enabled { "on" } else { "off" }.into())].into()
+    [(name.into(), value)].into()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -129,6 +147,7 @@ impl EngineRow {
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
             Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
+            Family::Replicate => Arc::new(Replicate::new().with_timeout(timeout)),
             Family::Speechmatics => Arc::new(Speechmatics::new().with_timeout(timeout)),
             Family::Revai => Arc::new(RevAi::new().with_timeout(timeout)),
             Family::Deepgram => Arc::new(Deepgram::new().with_timeout(timeout)),
@@ -200,7 +219,9 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
-                | (Family::Fal | Family::Rime | Family::Murf, Kind::Synthesize)
+                | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
+                | (Family::Replicate, Kind::Video)
+                | (Family::Rime | Family::Murf, Kind::Synthesize)
                 | (Family::Speechmatics | Family::Revai, Kind::Transcribe)
                 | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
         ) {

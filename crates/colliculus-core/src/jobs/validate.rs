@@ -8,7 +8,7 @@ use cortexkit_role_media::{
     check_caller_id,
     describe::{language_matches, mime_matches, Engine, Kind},
     errors::{CheckError, Refusal},
-    jobs::{JobInput, JobOutput, SubmitRequest},
+    jobs::{check_input, JobInput, JobOutput, SubmitRequest},
     objects::{check_media, check_message_budget, MediaValue},
 };
 
@@ -46,6 +46,7 @@ fn references(values: Option<&[MediaValue]>) -> Vec<(String, &MediaValue)> {
 
 pub(super) fn shape(request: &SubmitRequest) -> Result<(), Refusal> {
     check_caller_id(&request.client_job_id, "client_job_id").map_err(checked)?;
+    check_input(&request.input).map_err(checked)?;
     if request
         .agent_id
         .as_deref()
@@ -121,11 +122,25 @@ pub(super) fn matching(
         }
         (Kind::Image, JobInput::Image(input)) => {
             output_format(&engine.formats, input.format.as_deref())?;
-            list_fact(&engine.sizes, Some(&input.size), "input.size")?;
+            list_fact(&engine.sizes, input.size.as_deref(), "input.size")?;
+            if !engine.matches_aspect_ratio(input.aspect_ratio.as_deref()) {
+                return Err(unsupported("input.aspect_ratio"));
+            }
+            list_fact(
+                &engine.resolutions,
+                input.resolution.as_deref(),
+                "input.resolution",
+            )?;
             list_fact(&engine.qualities, input.quality.as_deref(), "input.quality")?;
         }
         (Kind::Video, JobInput::Video(input)) => {
             output_format(&engine.formats, input.format.as_deref())?;
+            if !engine.matches_aspect_ratio(input.aspect_ratio.as_deref()) {
+                return Err(unsupported("input.aspect_ratio"));
+            }
+            if !engine.matches_audio(input.audio) {
+                return Err(unsupported("input.audio"));
+            }
             list_fact(
                 &engine.resolutions,
                 input.resolution.as_deref(),

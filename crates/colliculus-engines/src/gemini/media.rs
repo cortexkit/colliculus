@@ -20,8 +20,13 @@ impl Gemini {
                 SYNTHESIS_FAILURE,
             ),
             JobInput::Image(input) => {
-                let mut image_config = json!({"aspectRatio": input.size});
-                if let Some(size) = &input.quality {
+                let ratio = input
+                    .aspect_ratio
+                    .as_ref()
+                    .or(input.size.as_ref())
+                    .ok_or_else(common::invalid_input)?;
+                let mut image_config = json!({"aspectRatio": ratio});
+                if let Some(size) = input.resolution.as_ref().or(input.quality.as_ref()) {
                     image_config["imageSize"] = json!(size);
                 }
                 if !matches!(input.format.as_deref(), None | Some("image/jpeg")) {
@@ -178,7 +183,7 @@ fn decode_output(request: &EngineRequest, reply: &Value) -> Result<JobOutput, co
             .ok_or(common::Outcome::MalformedReply)?;
         let value = match &request.request.input {
             JobInput::Synthesize(_) => audio(mime, &bytes),
-            JobInput::Image(_) => image(mime, &bytes),
+            JobInput::Image(_) => decoded_image(mime, &bytes),
             _ => None,
         }
         .ok_or(common::Outcome::MalformedReply)?;
@@ -196,7 +201,7 @@ fn decode_output(request: &EngineRequest, reply: &Value) -> Result<JobOutput, co
     }
 }
 
-fn image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
+pub(crate) fn decoded_image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
     let (width, height) = match mime {
         "image/png" if bytes.get(..16)? == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" => (
             u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),

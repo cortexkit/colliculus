@@ -34,12 +34,13 @@ pub(super) async fn run(
     let JobInput::Image(input) = &request.request.input else {
         return Err(common::invalid_input());
     };
+    let size = input.size.as_deref().ok_or_else(common::invalid_input)?;
     let (output_format, mime) =
         format(input.format.as_deref()).ok_or_else(common::invalid_input)?;
     let mut body = json!({
         "model":request.request.model,
         "prompt":input.prompt,
-        "size":input.size,
+        "size":size,
         "output_format":output_format,
         "n":1
     });
@@ -117,7 +118,7 @@ pub(super) async fn run(
     if data.is_empty() {
         return Ok(failed(common::Outcome::EmptyResult));
     }
-    let size = reply.body["size"].as_str().unwrap_or(&input.size);
+    let size = reply.body["size"].as_str().unwrap_or(size);
     let Some((width, height)) = dimensions(size) else {
         return Ok(failed(common::Outcome::MalformedReply));
     };

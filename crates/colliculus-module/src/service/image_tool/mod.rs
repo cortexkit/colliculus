@@ -286,7 +286,7 @@ impl ImageTools {
             .aspect
             .size(binding.engine.sizes.as_deref().unwrap_or_default())
             .ok_or(Code::UnsupportedAspect)?;
-        let mut input = ImageInput::new(args.prompt.clone(), size.to_owned());
+        let mut input = ImageInput::new(args.prompt.clone()).with_size(size.to_owned());
         input.format = format.map(str::to_owned);
         let snapshot = jobs::run(
             self.lane.jobs.clone(),

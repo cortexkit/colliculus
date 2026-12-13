@@ -10,6 +10,7 @@ pub mod gemini_interactions;
 mod inline_speech;
 pub mod murf;
 pub mod openai;
+pub mod replicate;
 pub mod revai;
 pub mod rime;
 pub mod rows;

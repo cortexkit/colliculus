@@ -208,3 +208,88 @@ fn estimates_video_seconds_and_whole_videos_by_unit() {
     }
     assert_eq!(estimate_job(&entry, &row.engine, &request, None), None);
 }
+
+#[test]
+fn estimates_flux_resolution_tiers_including_the_fractional_catalog_key() {
+    let row = row("fal", "blackforestlabs/flux-3/text-to-image", Kind::Image);
+    let rates = [
+        ("rate.output_image.per_image.resolution.768sq", 41_000_000),
+        ("rate.output_image.per_image.resolution.1k", 48_000_000),
+        ("rate.output_image.per_image.resolution.1_5k", 70_000_000),
+        ("rate.output_image.per_image.resolution.2k", 100_000_000),
+        ("rate.output_image.per_image.resolution.4k", 607_000_000),
+    ];
+    assert_eq!(row.rate_keys, rates.map(|(key, _)| key));
+    let entry = unit_prices(&rates);
+    for (resolution, nanos) in [
+        (None, 48_000_000),
+        (Some("768sq"), 41_000_000),
+        (Some("1k"), 48_000_000),
+        (Some("1.5k"), 70_000_000),
+        (Some("2k"), 100_000_000),
+        (Some("4k"), 607_000_000),
+    ] {
+        let input = match resolution {
+            Some(resolution) => {
+                json!({"prompt":"a fern", "aspect_ratio":"2:1", "resolution":resolution})
+            }
+            None => json!({"prompt":"a fern", "aspect_ratio":"2:1"}),
+        };
+        assert_eq!(
+            estimate_job(&entry, &row.engine, &job(&row, input), None),
+            Some(nanos)
+        );
+    }
+}
+
+#[test]
+fn estimates_kling_by_audio_and_duration() {
+    let row = row(
+        "fal",
+        "fal-ai/kling-video/v3/pro/text-to-video",
+        Kind::Video,
+    );
+    let rates = [
+        ("rate.output_video.per_second.audio.off", 112_000_000),
+        ("rate.output_video.per_second.audio.on", 168_000_000),
+    ];
+    assert_eq!(row.rate_keys, rates.map(|(key, _)| key));
+    let entry = unit_prices(&rates);
+    for (audio, nanos) in [
+        (None, 560_000_000),
+        (Some(false), 560_000_000),
+        (Some(true), 840_000_000),
+    ] {
+        let input = match audio {
+            Some(audio) => json!({"prompt":"a fern", "duration_s":5, "audio":audio}),
+            None => json!({"prompt":"a fern", "duration_s":5}),
+        };
+        assert_eq!(
+            estimate_job(&entry, &row.engine, &job(&row, input), None),
+            Some(nanos)
+        );
+    }
+}
+
+#[test]
+fn estimates_wan_by_resolution_not_duration() {
+    let row = row("replicate", "wan-video/wan-2.2-t2v-fast", Kind::Video);
+    let rates = [
+        ("rate.output_video.per_video.resolution.480p", 50_000_000),
+        ("rate.output_video.per_video.resolution.720p", 100_000_000),
+    ];
+    assert_eq!(row.rate_keys, rates.map(|(key, _)| key));
+    let entry = unit_prices(&rates);
+    for (input, nanos) in [
+        (json!({"prompt":"a fern", "duration_s":5}), 50_000_000),
+        (
+            json!({"prompt":"a fern", "duration_s":7, "resolution":"720p"}),
+            100_000_000,
+        ),
+    ] {
+        assert_eq!(
+            estimate_job(&entry, &row.engine, &job(&row, input), None),
+            Some(nanos)
+        );
+    }
+}

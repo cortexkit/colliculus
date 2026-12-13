@@ -15,6 +15,7 @@ use std::time::Duration;
 mod error;
 mod media;
 pub(crate) use error::classify_error;
+pub(crate) use media::decoded_image;
 
 #[cfg(test)]
 mod media_tests;

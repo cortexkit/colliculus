@@ -153,7 +153,7 @@ async fn submit(jobs: &ManagedJobs, client_job_id: &str) -> String {
         SubmitRequest::new(
             client_job_id.into(),
             Kind::Image,
-            JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+            JobInput::Image(ImageInput::new("shape".into()).with_size("small".into())),
             "image".into(),
         ),
     )

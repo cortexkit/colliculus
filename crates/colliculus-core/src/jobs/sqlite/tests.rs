@@ -381,7 +381,7 @@ fn request(id: &str, kind: Kind, ms: u32) -> SubmitRequest {
             "voice".into(),
             "audio/wav".into(),
         )),
-        Kind::Image => JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+        Kind::Image => JobInput::Image(ImageInput::new("shape".into()).with_size("small".into())),
         Kind::Video => JobInput::Video(VideoInput::new("shape".into(), 1)),
         _ => unreachable!(),
     };
@@ -1455,7 +1455,9 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             "post-admission-check".into(),
             Kind::Image,
             JobInput::Image(
-                ImageInput::new("shape".into(), "small".into()).with_references(values),
+                ImageInput::new("shape".into())
+                    .with_size("small".into())
+                    .with_references(values),
             ),
             "image".into(),
         )

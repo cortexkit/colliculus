@@ -258,6 +258,7 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
             !matches!(
                 row.family,
                 Family::Fal
+                    | Family::Replicate
                     | Family::Speechmatics
                     | Family::Revai
                     | Family::Deepgram
@@ -383,7 +384,8 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
                 Family::Fal => "fal.queue",
-                Family::Speechmatics
+                Family::Replicate
+                | Family::Speechmatics
                 | Family::Revai
                 | Family::Deepgram
                 | Family::Assemblyai

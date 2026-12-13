@@ -165,7 +165,7 @@ impl Fixture {
         let mut request = SubmitRequest::new(
             uuid::Uuid::new_v4().to_string(),
             Kind::Image,
-            JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+            JobInput::Image(ImageInput::new("shape".into()).with_size("small".into())),
             if local { "local" } else { "image" }.into(),
         );
         if !local {
@@ -793,7 +793,7 @@ async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
             SubmitRequest::new(
                 id.into(),
                 Kind::Image,
-                JobInput::Image(ImageInput::new("shape".into(), "small".into())),
+                JobInput::Image(ImageInput::new("shape".into()).with_size("small".into())),
                 "image".into(),
             )
             .with_decision_id("fixture-decision".into())

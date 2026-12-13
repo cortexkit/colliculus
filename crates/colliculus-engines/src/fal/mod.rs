@@ -1,8 +1,10 @@
 //! fal's queue transport and the models that use it.
 
+mod generate;
 mod media;
 mod queue;
 mod speech;
+pub(crate) use generate::flux_resolution;
 
 use crate::{
     engine::{CancelSlot, Engine, EngineReport, EngineRequest},
@@ -77,6 +79,7 @@ impl Engine for Fal {
     ) -> Result<EngineReport, Refusal> {
         match request.request.input {
             JobInput::Synthesize(_) => self.synthesize(request, cancel).await,
+            JobInput::Image(_) | JobInput::Video(_) => self.generate(request, cancel).await,
             _ => Err(common::invalid_input()),
         }
     }

@@ -1,7 +1,7 @@
 //! Transcription and video generation through Gemini Interactions.
 
 use crate::{
-    engine::{Engine, EngineReport, EngineRequest},
+    engine::{visual::mp4_metadata, Engine, EngineReport, EngineRequest},
     gemini,
     openai::common,
 };
@@ -56,9 +56,11 @@ impl GeminiInteractions {
             return Err(invalid_input());
         };
         let resolution = input.resolution.as_deref().unwrap_or("720p");
+        let aspect_ratio = input.aspect_ratio.as_deref().unwrap_or("16:9");
         if input.format.as_deref().unwrap_or("video/mp4") != "video/mp4"
             || !(3..=15).contains(&input.duration_s)
             || !matches!(resolution, "360p" | "720p" | "1080p" | "4k")
+            || !matches!(aspect_ratio, "16:9" | "9:16")
             || input.references.as_ref().is_some_and(|r| !r.is_empty())
         {
             return Err(invalid_input());
@@ -70,7 +72,7 @@ impl GeminiInteractions {
             "input": input.prompt,
             "background": true,
             "response_format": {
-                "type": "video", "delivery": "inline", "aspect_ratio": "16:9",
+                "type": "video", "delivery": "inline", "aspect_ratio": aspect_ratio,
                 "resolution": resolution, "duration": format!("{}s", input.duration_s)
             }
         }))
@@ -397,80 +399,6 @@ fn usage(usage: &Value) -> (Vec<Measurement>, bool) {
         }
     }
     (measurements, malformed)
-}
-
-// MP4 timing and dimensions belong to the returned object, not the requested
-// settings: prompts can otherwise leave stored metadata describing a different clip.
-fn mp4_metadata(bytes: &[u8]) -> Option<(u64, u64, u64)> {
-    if mp4_box(bytes, b"ftyp")?.len() < 8 || mp4_box(bytes, b"mdat")?.is_empty() {
-        return None;
-    }
-    let moov = mp4_box(bytes, b"moov")?;
-    let header = mp4_box(moov, b"mvhd")?;
-    let (scale, duration) = match *header.first()? {
-        0 => (be32(header, 12)?, u64::from(be32(header, 16)?)),
-        1 => (be32(header, 20)?, be64(header, 24)?),
-        _ => return None,
-    };
-    let duration = duration.checked_mul(1000)?.checked_div(u64::from(scale))?;
-    let mut tracks = moov;
-    while let Some((kind, track, rest)) = next_box(tracks) {
-        tracks = rest;
-        if kind != b"trak" {
-            continue;
-        }
-        let media = mp4_box(track, b"mdia")?;
-        let handler = mp4_box(media, b"hdlr")?;
-        if handler.get(8..12)? != b"vide" {
-            continue;
-        }
-        let header = mp4_box(track, b"tkhd")?;
-        let offset = match *header.first()? {
-            0 => 76,
-            1 => 88,
-            _ => return None,
-        };
-        let width = u64::from(be32(header, offset)? >> 16);
-        let height = u64::from(be32(header, offset + 4)? >> 16);
-        return (width > 0 && height > 0 && duration > 0).then_some((width, height, duration));
-    }
-    None
-}
-
-fn be32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(
-        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
-    ))
-}
-
-fn be64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(
-        bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?,
-    ))
-}
-
-fn next_box(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let short = be32(bytes, 0)?;
-    let kind = bytes.get(4..8)?;
-    let (length, header) = match short {
-        0 => (bytes.len(), 8),
-        1 => (usize::try_from(be64(bytes, 8)?).ok()?, 16),
-        length => (usize::try_from(length).ok()?, 8),
-    };
-    if length < header {
-        return None;
-    }
-    Some((kind, bytes.get(header..length)?, bytes.get(length..)?))
-}
-
-fn mp4_box<'a>(mut bytes: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
-    while let Some((kind, contents, rest)) = next_box(bytes) {
-        if kind == wanted {
-            return Some(contents);
-        }
-        bytes = rest;
-    }
-    None
 }
 
 #[cfg(test)]
