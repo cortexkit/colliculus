@@ -311,11 +311,9 @@ async fn failure_after_job_write_rolls_back_status_record_and_sequence() {
             "failed".into(),
         )),
     ] {
-        assert!(f
-            .usage
-            .finalize_attempt(f.record("job"), outcome)
-            .await
-            .is_err());
+        let mut record = f.record("job");
+        record.measurements.push(request_characters());
+        assert!(f.usage.finalize_attempt(record, outcome).await.is_err());
         assert_eq!(f.state("job"), ("running".into(), None, None));
         assert!(f.page().await.entries.is_empty());
     }
@@ -325,11 +323,62 @@ async fn failure_after_job_write_rolls_back_status_record_and_sequence() {
         .connection()
         .execute_batch("DROP TRIGGER fail_finalize")
         .unwrap();
-    f.usage
-        .finalize_attempt(f.record("job"), Ok(output()))
+    let mut record = f.record("job");
+    record.measurements.push(request_characters());
+    let committed = f
+        .usage
+        .finalize_attempt(record, Ok(output()))
         .await
         .unwrap();
-    assert_eq!(f.page().await.entries[0].seq, 1);
+    assert_eq!(f.state("job").0, "done");
+    assert_eq!(committed.measurements[1], request_characters());
+    let page = f.page().await;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seq, 1);
+    assert_eq!(page.entries[0].record.as_ref(), Some(&committed));
+}
+
+fn request_characters() -> Measurement {
+    Measurement::new(
+        MeasurementRole::Input,
+        Unit::Character,
+        "12".into(),
+        Measure::Billed,
+        Source::RequestDerived,
+    )
+}
+
+#[tokio::test]
+async fn cancellation_winning_over_a_successful_reply_records_request_derived_usage_as_observed() {
+    let f = Fixture::new();
+    f.seed("cancel-first", false, "running");
+    f.usage
+        .attempt_started("alice", "cancel-first", 1, 12)
+        .await
+        .unwrap();
+    let mut successful_reply = f.record("cancel-first");
+    let vendor_usage = successful_reply.measurements[0].clone();
+    successful_reply.measurements.push(request_characters());
+
+    f.jobs
+        .cancel("alice", CancelRequest::new("cancel-first".into()))
+        .await
+        .unwrap();
+    assert!(f.page().await.entries.is_empty());
+    let committed = f
+        .usage
+        .finalize_attempt(successful_reply, Ok(output()))
+        .await
+        .unwrap();
+    let mut observed = request_characters();
+    observed.measure = Measure::Observed;
+    assert_eq!(committed.status, UsageStatus::Cancelled);
+    assert_eq!(committed.measurements, [vendor_usage, observed]);
+    let page = f.page().await;
+    assert_eq!(f.state("cancel-first").0, "cancelled");
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seq, 1);
+    assert_eq!(page.entries[0].record.as_ref(), Some(&committed));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

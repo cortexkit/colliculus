@@ -3,7 +3,7 @@
 pub mod reservation;
 
 use crate::{
-    elevenlabs::Elevenlabs, engine::Engine, gemini::Gemini,
+    elevenlabs::Elevenlabs, engine::Engine, fal::Fal, gemini::Gemini,
     gemini_interactions::GeminiInteractions, openai::OpenAi,
 };
 use cortexkit_role_media::describe::{Engine as Fact, Kind};
@@ -14,11 +14,12 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 4] = [
+pub const COMPILED_ROWS: [&str; 5] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
     include_str!("rows/gemini_interactions.json"),
+    include_str!("rows/fal.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -41,6 +42,7 @@ pub enum Family {
     Gemini,
     Elevenlabs,
     GeminiInteractions,
+    Fal,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -86,6 +88,7 @@ impl EngineRow {
             ),
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
+            Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
         }
     }
 
@@ -151,6 +154,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
+                | (Family::Fal, Kind::Synthesize)
         ) {
             return Err("family has no request shape for kind".into());
         }

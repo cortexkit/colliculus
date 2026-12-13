@@ -212,9 +212,11 @@ fn same_key(row: &EngineRow, pinned: &Value) -> bool {
 }
 
 fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
-    // Live inventory is pinned separately because it is not part of the batch catalog fixture.
+    // Live inventory and fal are pinned separately. The batch fixture predates
+    // fal and must not imply that Fusiform already serves a price for it.
     for row in rows
         .iter()
+        .filter(|row| row.family != Family::Fal)
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
     {
         if seed["engines"]
@@ -331,6 +333,7 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Gemini => "google.generate_content",
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
+                Family::Fal => "fal.queue",
             };
             assert_eq!(family, pinned["wire_family"]);
         }

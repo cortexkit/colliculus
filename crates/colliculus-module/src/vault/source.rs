@@ -1,6 +1,6 @@
 use super::*;
 use colliculus_engines::engine::{
-    legacy_descriptor, AuthDescriptor, InvalidKeyRule, KeyDescriptor,
+    allows_host, legacy_descriptor, AuthDescriptor, InvalidKeyRule, KeyDescriptor,
 };
 use futures_util::Stream;
 use std::pin::Pin;
@@ -53,9 +53,7 @@ impl ListedKey {
                 hosts
             }
         };
-        hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        allows_host(hosts, host)
     }
 }
 
@@ -88,9 +86,7 @@ pub struct EffectiveKey {
 
 impl EffectiveKey {
     pub fn allows_host(&self, host: &str) -> bool {
-        self.hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        allows_host(&self.hosts, host)
     }
 }
 

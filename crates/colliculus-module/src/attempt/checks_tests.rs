@@ -179,7 +179,7 @@ async fn attempt(
         .pending
         .lock()
         .unwrap()
-        .insert(job.job_id.clone(), Pending::new(&job, None));
+        .insert(job.job_id.clone(), Pending::new(&job, None, Arc::default()));
     (runner, job, calls)
 }
 

@@ -177,6 +177,17 @@ impl Usage {
         };
         copy_terminal(&mut fixed, &snapshot)?;
         fixed.measurements = record.measurements;
+        if fixed.status != UsageStatus::Done {
+            // A cancel or deadline can win after a successful vendor reply.
+            // Request-derived counts are only billable when Done wins.
+            for measurement in &mut fixed.measurements {
+                if measurement.measure == Measure::Billed
+                    && measurement.source == Source::RequestDerived
+                {
+                    measurement.measure = Measure::Observed;
+                }
+            }
+        }
         fixed.selectors = record.selectors;
         if fixed.charge_basis != ChargeBasis::Local {
             fixed.vendor_request_id = record

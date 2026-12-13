@@ -9,13 +9,15 @@ use cortexkit_role_media::{
     usage::{bounded_vendor_request_id, Measurement},
 };
 
+mod cancel;
 mod credential;
 mod descriptor;
 #[cfg(test)]
 mod descriptor_tests;
 pub mod realtime;
 pub mod stream;
-pub use credential::EngineCredential;
+pub use cancel::{CancelError, CancelSlot};
+pub use credential::{allows_host, EngineCredential};
 pub use descriptor::{
     legacy_descriptor, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule,
     KeyDescriptor,
@@ -108,6 +110,13 @@ pub trait Engine: Send + Sync {
     }
     async fn run(&self, _request: EngineRequest) -> Result<EngineReport, Refusal> {
         Err(not_implemented("engine.run"))
+    }
+    async fn run_with_cancel(
+        &self,
+        request: EngineRequest,
+        _cancel: &CancelSlot,
+    ) -> Result<EngineReport, Refusal> {
+        self.run(request).await
     }
 }
 

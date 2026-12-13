@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 /// An attempt owns its key; dropping the request erases the owned bytes.
 pub struct EngineCredential {
     bytes: Zeroizing<Vec<u8>>,
+    hosts: Vec<String>,
     pub auth: AuthDescriptor,
     pub invalid_key: InvalidKeyRule,
 }
@@ -17,15 +18,31 @@ impl EngineCredential {
     ) -> Self {
         Self {
             bytes: Zeroizing::new(bytes.into()),
+            hosts: Vec::new(),
             auth,
             invalid_key,
         }
+    }
+
+    pub fn with_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    pub fn allows_host(&self, host: &str) -> bool {
+        allows_host(&self.hosts, host)
     }
 
     /// Only the adapter constructing an authentication header should expose the key.
     pub fn expose(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+pub fn allows_host(hosts: &[String], host: &str) -> bool {
+    hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
 }
 
 impl fmt::Debug for EngineCredential {

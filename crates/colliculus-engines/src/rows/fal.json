@@ -1,0 +1,15 @@
+[
+  {
+    "kind": "synthesize",
+    "provider": "fal",
+    "model": "fal-ai/minimax/speech-02-hd",
+    "local": false,
+    "formats": ["audio/mpeg", "audio/flac"],
+    "voices": ["Wise_Woman"],
+    "max_input_bytes": 20000,
+    "latency_class": "interactive",
+    "family": "fal",
+    "path": "fal-ai/minimax/speech-02-hd",
+    "rate_keys": ["rate.input.per_character"]
+  }
+]

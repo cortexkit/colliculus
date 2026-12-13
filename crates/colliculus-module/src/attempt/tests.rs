@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 mod served;
 mod spend;
+mod vendor_cancel;
 
 #[derive(Clone)]
 struct PeerClock(RecordingRoutingPeer);

@@ -264,7 +264,12 @@ impl JobService for ManagedJobs {
         principal: &str,
         request: CancelRequest,
     ) -> Result<CancelAnswer, Refusal> {
+        let job_id = request.job_id.clone();
+        let slot = self.runner.vendor_cancel_slot(&job_id);
         let answer = self.jobs.cancel(principal, request).await?;
+        if answer.status == JobStatus::Cancelled {
+            self.runner.cancel_vendor(&job_id, &slot);
+        }
         self.runner.reap().await?;
         // Never-started cancellations have no runner to release their admission.
         // Reconcile after draining any started attempt's accounting, not on a
@@ -308,7 +313,7 @@ impl JobService for ManagedJobs {
         // Aborted shutdown work belongs to startup recovery, not cancellation.
         self.runner.stop();
         let result = self.jobs.shutdown().await;
-        self.runner.shutdown_reports().await;
+        self.runner.shutdown_work().await;
         result
     }
 }
