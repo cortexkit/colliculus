@@ -1,0 +1,70 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "fish-audio/s3-pro",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits.md: “`s3-pro` (recommended)” “$15.00 / M UTF-8 bytes”; “TTS pricing is based on the size of input text, measured in millions of UTF-8 bytes.” https://docs.fish.audio/features/text-to-speech.md: “`mp3` (default), `wav`, `pcm`, `opus`.”"
+    }
+  ],
+  "models": {
+    "fish-audio/s3-pro": {
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_formats": [
+        "mp3",
+        "wav",
+        "pcm",
+        "opus"
+      ],
+      "capability.output_modalities": [
+        "audio"
+      ],
+      "existence": "present",
+      "model.name": "S3 Pro",
+      "model.type": "speech",
+      "rate.input.per_utf8_byte": {
+        "currency": "USD",
+        "exponent": 0,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1000000,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 15
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.fish.audio/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "s3-pro",
+      "provider": "fish-audio",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech.md",
+        "repo": "https://docs.fish.audio"
+      },
+      "withheld": false
+    }
+  ]
+}

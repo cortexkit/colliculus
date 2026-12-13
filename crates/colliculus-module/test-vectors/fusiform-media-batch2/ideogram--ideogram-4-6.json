@@ -1,0 +1,226 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "ideogram/ideogram-4-6",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://ideogram.ai/api-pricing: “Billed per generated image. Generate, remix, edit, reframe and replace-background endpoints share the model rate.” Generate, `1K | 2K | 4K`: “Very Low | $0.008 | $0.008 | —”; “Low | $0.03 | $0.03 | $0.06”; “Medium | $0.06 | $0.06 | $0.12”; “High | $0.10 | $0.10 | $0.20”. https://developer.ideogram.ai/v2/api-reference/images/generate/ideogram-4-6.md documents `quality`: `very_low`, `low`, `medium`, `high`, and states: “Pricing is tiered by the resolved output pixels: up to 1024x1024 bills as 1K, up to 2048x2048 as 2K, and above that as 4K.” The `resolution` key segment is this derived billing band, not the `size` sent to the API. `auto` currently defaults to 2K; `auto_2k` and `auto_4k` select those bands; exact dimensions or `source` in editing resolve by area. The prompt character limit is documented at https://developer.ideogram.ai/v2/api-reference/images/generate.md."
+    }
+  ],
+  "models": {
+    "ideogram/ideogram-4-6": {
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_modalities": [
+        "image"
+      ],
+      "existence": "present",
+      "limit.input_characters": 10000,
+      "model.name": "Ideogram 4.6",
+      "model.type": "image",
+      "rate.output_image.per_image.resolution.1k.quality.high": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 100
+      },
+      "rate.output_image.per_image.resolution.1k.quality.low": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 30
+      },
+      "rate.output_image.per_image.resolution.1k.quality.medium": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 60
+      },
+      "rate.output_image.per_image.resolution.1k.quality.very_low": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 8
+      },
+      "rate.output_image.per_image.resolution.2k.quality.high": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 100
+      },
+      "rate.output_image.per_image.resolution.2k.quality.low": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 30
+      },
+      "rate.output_image.per_image.resolution.2k.quality.medium": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 60
+      },
+      "rate.output_image.per_image.resolution.2k.quality.very_low": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 8
+      },
+      "rate.output_image.per_image.resolution.4k.quality.high": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 200
+      },
+      "rate.output_image.per_image.resolution.4k.quality.low": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 60
+      },
+      "rate.output_image.per_image.resolution.4k.quality.medium": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 120
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.ideogram.ai/v2"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "ideogram-4-6",
+      "provider": "ideogram",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://developer.ideogram.ai/v2/api-reference/images/generate/ideogram-4-6.md",
+        "repo": "https://developer.ideogram.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

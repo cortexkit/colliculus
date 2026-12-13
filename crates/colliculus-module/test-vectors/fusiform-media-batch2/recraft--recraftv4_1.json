@@ -1,0 +1,86 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "recraft/recraftv4_1",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://www.recraft.ai/docs/api-reference/models/recraft-v4-1.md: “$0.035 per image, standard raster”; `recraftv4_1` is the default Raster, 1K model, with “Image to image” supported. The parameter table says “Up to 10,000 characters” and lists `webp` and `png` for `image_format`. https://www.recraft.ai/docs/api-reference/appendix.md#image-sizes lists aspect ratios for the 1K model."
+    }
+  ],
+  "models": {
+    "recraft/recraftv4_1": {
+      "capability.aspect_ratios": [
+        "1:1",
+        "2:1",
+        "1:2",
+        "3:2",
+        "2:3",
+        "4:3",
+        "3:4",
+        "5:4",
+        "4:5",
+        "6:10",
+        "14:10",
+        "10:14",
+        "16:9",
+        "9:16"
+      ],
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_formats": [
+        "webp",
+        "png"
+      ],
+      "capability.output_modalities": [
+        "image"
+      ],
+      "existence": "present",
+      "limit.input_characters": 10000,
+      "model.name": "Recraft V4.1",
+      "model.type": "image",
+      "rate.output_image.per_image": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 35
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://external.api.recraft.ai/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "recraftv4_1",
+      "provider": "recraft",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://www.recraft.ai/docs/api-reference/models/recraft-v4-1.md",
+        "repo": "https://www.recraft.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

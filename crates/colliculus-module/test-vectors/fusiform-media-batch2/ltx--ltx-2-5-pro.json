@@ -1,0 +1,382 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "ltx/ltx-2-5-pro",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://docs.ltx.io/pricing.md: “Video generation is billed per second of output video.” Both Text-to-Video and Image-to-Video list `ltx-2-5-pro`: “1280x720 / 720x1280 / 720x720 / 1080x720 / 720x1080” “$0.12”; “1920x1080 / 1080x1920 / 1080x1080 / 1620x1080 / 1080x1620” “$0.17”; “2560x1440 / 1440x2560 / 1440x1440 / 2160x1440 / 1440x2160” “$0.25”; “3840x2160 / 2160x3840 / 2160x2160 / 3240x2160 / 2160x3240” “$0.39”. https://docs.ltx.io/models/ltx-2-5.md shows fixed durations of 6, 8 and 10 seconds. https://docs.ltx.io/api-documentation/api-reference/async-video-generation/submit-text-to-video.md documents `generate_audio`; https://docs.ltx.io/output-formats.md lists MP4 as the default. The separate audio-to-video endpoint bills input audio and is not represented."
+    }
+  ],
+  "models": {
+    "ltx/ltx-2-5-pro": {
+      "capability.aspect_ratios": [
+        "16:9",
+        "9:16",
+        "1:1",
+        "3:2",
+        "2:3"
+      ],
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_audio": true,
+      "capability.output_formats": [
+        "mp4"
+      ],
+      "capability.output_modalities": [
+        "video"
+      ],
+      "existence": "present",
+      "limit.output_duration_min_ms": 6000,
+      "limit.output_duration_ms": 10000,
+      "model.name": "LTX-2.5 Pro",
+      "model.type": "video",
+      "rate.output_video.per_second.resolution.1080x1080": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 17
+      },
+      "rate.output_video.per_second.resolution.1080x1620": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 17
+      },
+      "rate.output_video.per_second.resolution.1080x1920": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 17
+      },
+      "rate.output_video.per_second.resolution.1080x720": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "rate.output_video.per_second.resolution.1280x720": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "rate.output_video.per_second.resolution.1440x1440": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "rate.output_video.per_second.resolution.1440x2160": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "rate.output_video.per_second.resolution.1440x2560": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "rate.output_video.per_second.resolution.1620x1080": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 17
+      },
+      "rate.output_video.per_second.resolution.1920x1080": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 17
+      },
+      "rate.output_video.per_second.resolution.2160x1440": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "rate.output_video.per_second.resolution.2160x2160": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 39
+      },
+      "rate.output_video.per_second.resolution.2160x3240": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 39
+      },
+      "rate.output_video.per_second.resolution.2160x3840": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 39
+      },
+      "rate.output_video.per_second.resolution.2560x1440": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "rate.output_video.per_second.resolution.3240x2160": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 39
+      },
+      "rate.output_video.per_second.resolution.3840x2160": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 39
+      },
+      "rate.output_video.per_second.resolution.720x1080": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "rate.output_video.per_second.resolution.720x1280": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "rate.output_video.per_second.resolution.720x720": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.ltx.io/v2"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "ltx-2-5-pro",
+      "provider": "ltx",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.ltx.io/api-documentation/api-reference/async-video-generation/submit-text-to-video.md",
+        "repo": "https://docs.ltx.io"
+      },
+      "withheld": false
+    }
+  ]
+}

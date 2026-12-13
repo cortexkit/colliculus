@@ -1,0 +1,262 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "bfl/flux-3.1-image",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://docs.bfl.ai/release-notes.md#flux-31-image: “Per image, billed at the nearest megapixel tier (`1MP`, `2MP`, `4MP`, `8MP`, `12MP`, `16MP`) by output pixel area. Text-to-image and image editing cost the same. Launch promotional discounts apply automatically (50% off December 3–17, 2026; 25% off December 17–31, 2026).” `quality` (list) / `fast` (list): “$0.030” / “$0.015”; “$0.042” / “$0.024”; “$0.060” / “$0.040”; “$0.130” / “$0.066”; “$0.203” / “$0.089”; “$0.280” / “$0.110”. https://bfl.ai/pricing#flux-31-image labels those prices “1K”, “1.5K”, “2K”, “2.5K”, “3.5K”, “4K” respectively; these are catalog billing bands, not the vendor request presets. The key’s `quality` selector is the API’s `mode` (`quality` or `fast`). List rates exclude the temporary discounts. https://docs.bfl.ai/flux_3_1/flux31_image_overview lists the aspect ratio presets and `jpeg` and `png` formats."
+    }
+  ],
+  "models": {
+    "bfl/flux-3.1-image": {
+      "capability.aspect_ratios": [
+        "21:9",
+        "2:1",
+        "16:9",
+        "3:2",
+        "7:5",
+        "4:3",
+        "5:4",
+        "1:1",
+        "4:5",
+        "3:4",
+        "5:7",
+        "2:3",
+        "9:16",
+        "1:2",
+        "9:21"
+      ],
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_formats": [
+        "jpeg",
+        "png"
+      ],
+      "capability.output_modalities": [
+        "image"
+      ],
+      "existence": "present",
+      "model.name": "FLUX 3.1 Image",
+      "model.type": "image",
+      "rate.output_image.per_image.resolution.1_5k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 24
+      },
+      "rate.output_image.per_image.resolution.1_5k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 42
+      },
+      "rate.output_image.per_image.resolution.1k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 15
+      },
+      "rate.output_image.per_image.resolution.1k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 30
+      },
+      "rate.output_image.per_image.resolution.2_5k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 66
+      },
+      "rate.output_image.per_image.resolution.2_5k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 130
+      },
+      "rate.output_image.per_image.resolution.2k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 40
+      },
+      "rate.output_image.per_image.resolution.2k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 60
+      },
+      "rate.output_image.per_image.resolution.3_5k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 89
+      },
+      "rate.output_image.per_image.resolution.3_5k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 203
+      },
+      "rate.output_image.per_image.resolution.4k.quality.fast": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 110
+      },
+      "rate.output_image.per_image.resolution.4k.quality.quality": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 280
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.bfl.ai/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "flux-3.1-image",
+      "provider": "bfl",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.bfl.ai/flux_3_1/flux31_image_overview",
+        "repo": "https://docs.bfl.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

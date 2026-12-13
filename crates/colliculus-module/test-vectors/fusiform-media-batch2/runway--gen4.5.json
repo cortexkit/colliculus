@@ -1,0 +1,79 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "runway/gen4.5",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://docs.dev.runwayml.com/guides/pricing.md: “`gen4.5` | 12 credits per second”; “Credits can be purchased for $0.01 per credit in the developer portal for a project.” The served price is for default MP4, not the professional and HDR formats that “add a per-second surcharge on top of the model’s rate.” https://docs.dev.runwayml.com/api.md documents the 2–10 second duration, prompt maximum of 1,000 UTF-16 code units, and listed `ratio` values. Text-to-video takes only `1280:720` and `720:1280`; the other values require an input image."
+    }
+  ],
+  "models": {
+    "runway/gen4.5": {
+      "capability.aspect_ratios": [
+        "1280:720",
+        "720:1280",
+        "1104:832",
+        "832:1104",
+        "960:960",
+        "1584:672"
+      ],
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_formats": [
+        "mp4"
+      ],
+      "capability.output_modalities": [
+        "video"
+      ],
+      "existence": "present",
+      "limit.input_characters": 1000,
+      "limit.output_duration_min_ms": 2000,
+      "limit.output_duration_ms": 10000,
+      "model.name": "Gen-4.5",
+      "model.type": "video",
+      "rate.output_video.per_second": {
+        "currency": "USD",
+        "exponent": 2,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 12
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.dev.runwayml.com/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "gen4.5",
+      "provider": "runway",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.dev.runwayml.com/api.md",
+        "repo": "https://docs.dev.runwayml.com"
+      },
+      "withheld": false
+    }
+  ]
+}

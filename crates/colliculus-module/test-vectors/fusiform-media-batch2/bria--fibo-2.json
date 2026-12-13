@@ -1,0 +1,92 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "bria/fibo-2",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://platform.bria.ai/image-generation/fibo-generate/sandbox: “Fibo 2 Image Generate” “$0.032 per image”. https://bria.ai/pricing#api-price-list lists “Fibo” at “$0.032 / Image”. https://docs.bria.ai/whats-new/fibo-2 documents `/v2/image/generate` and shows generation with text and a reference image. `fibo-2` identifies that engine in the catalog; do not send a model parameter. https://docs.bria.ai/image-generation/generation/image-generate.md lists the Fibo 2 aspect ratios and `png` and `jpeg`; the separately priced or routed 4MP / Fibo 2K variants are not represented."
+    }
+  ],
+  "models": {
+    "bria/fibo-2": {
+      "capability.aspect_ratios": [
+        "1:1",
+        "2:3",
+        "3:2",
+        "3:4",
+        "4:3",
+        "4:5",
+        "5:4",
+        "9:16",
+        "16:9",
+        "16:10",
+        "10:16",
+        "2:1",
+        "1:2",
+        "21:9",
+        "9:21",
+        "3:1",
+        "1:3",
+        "4:1",
+        "1:4",
+        "5:1",
+        "1:5"
+      ],
+      "capability.input_modalities": [
+        "text",
+        "image"
+      ],
+      "capability.output_formats": [
+        "png",
+        "jpeg"
+      ],
+      "capability.output_modalities": [
+        "image"
+      ],
+      "existence": "present",
+      "model.name": "Fibo 2",
+      "model.type": "image",
+      "rate.output_image.per_image": {
+        "currency": "USD",
+        "exponent": 3,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 32
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://engine.prod.bria-api.com/v2"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "fibo-2",
+      "provider": "bria",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.bria.ai/whats-new/fibo-2",
+        "repo": "https://docs.bria.ai"
+      },
+      "withheld": false
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "catalog_version": 0,
+  "curated": [
+    {
+      "auth_methods": [
+        "apikey"
+      ],
+      "model": "inworld/inworld-tts-2",
+      "review_by_ms": 1802304000000,
+      "source_ref": "Read 2026-12-13. https://inworld.ai/pricing, On-Demand: “TTS-2” “$25/1M chars”. https://docs.inworld.ai/portal/billing.md: “Most characters count as one; emoji and other characters outside the Basic Multilingual Plane count as two (UTF-16 code units).” The limit and `audioEncoding` choices describe synchronous synthesis (https://docs.inworld.ai/api-reference/ttsAPI/texttospeech/synthesize-speech.md); streaming and async have different limits."
+    }
+  ],
+  "models": {
+    "inworld/inworld-tts-2": {
+      "capability.input_modalities": [
+        "text"
+      ],
+      "capability.output_formats": [
+        "mp3",
+        "pcm",
+        "wav",
+        "linear16",
+        "ogg_opus",
+        "flac",
+        "alaw",
+        "mulaw"
+      ],
+      "capability.output_modalities": [
+        "audio"
+      ],
+      "existence": "present",
+      "limit.input_characters": 2000,
+      "model.name": "Inworld TTS-2",
+      "model.type": "speech",
+      "rate.input.per_utf16_unit": {
+        "currency": "USD",
+        "exponent": 0,
+        "increment": {
+          "kind": "unknown"
+        },
+        "minimum_quantity": {
+          "kind": "unknown"
+        },
+        "per": 1000000,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 25
+      },
+      "wire.api": {
+        "from": "curated",
+        "value": "https://api.inworld.ai/tts/v1"
+      }
+    }
+  },
+  "resolved_at_ms": -1,
+  "source": "models.dev",
+  "wire_corrections": [
+    {
+      "established_at_ms": 1797120000000,
+      "established_by": "fusiform",
+      "field": "wire.api",
+      "model": "inworld-tts-2",
+      "provider": "inworld",
+      "review_by_ms": 1802304000000,
+      "source_ref": {
+        "commit": "accessed 2026-12-13",
+        "file": "https://docs.inworld.ai/api-reference/ttsAPI/texttospeech/synthesize-speech.md",
+        "repo": "https://docs.inworld.ai"
+      },
+      "withheld": false
+    }
+  ]
+}
