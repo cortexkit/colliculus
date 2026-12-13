@@ -629,7 +629,7 @@ fn image_tools_off_manifest_preserves_wire_bytes() {
     let bytes = serde_json::to_vec(&manifest).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1e41ec9c1f0e476037a3c2b4314a21236ba0e8b1a2fe369d6b589d177d36fa4c",
+        "437c0b2ea5b8e087952f424f7a24da3671fcaa3ea7df29a065563451b89e8271",
     );
 }
 

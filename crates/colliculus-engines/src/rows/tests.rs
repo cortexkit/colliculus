@@ -158,6 +158,8 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         ("elevenlabs", "synthesize"),
         ("gemini_interactions", "video"),
         ("gemini_interactions", "transcribe"),
+        ("deepgram", "transcribe"),
+        ("assemblyai", "transcribe"),
     ] {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);
@@ -212,11 +214,16 @@ fn same_key(row: &EngineRow, pinned: &Value) -> bool {
 }
 
 fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
-    // Live inventory and fal are pinned separately. The batch fixture predates
-    // fal and must not imply that Fusiform already serves a price for it.
+    // The pinned catalog snapshot predates these adapters. Their wire tests pin
+    // their rows without implying Fusiform already serves their prices.
     for row in rows
         .iter()
-        .filter(|row| row.family != Family::Fal)
+        .filter(|row| {
+            !matches!(
+                row.family,
+                Family::Fal | Family::Deepgram | Family::Assemblyai
+            )
+        })
         .filter(|row| !matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
     {
         if seed["engines"]
@@ -334,6 +341,9 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
                 Family::Fal => "fal.queue",
+                Family::Deepgram | Family::Assemblyai => {
+                    panic!("this vendor is not in the pinned catalog snapshot")
+                }
             };
             assert_eq!(family, pinned["wire_family"]);
         }

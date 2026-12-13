@@ -3,8 +3,8 @@
 pub mod reservation;
 
 use crate::{
-    elevenlabs::Elevenlabs, engine::Engine, fal::Fal, gemini::Gemini,
-    gemini_interactions::GeminiInteractions, openai::OpenAi,
+    assemblyai::AssemblyAi, deepgram::Deepgram, elevenlabs::Elevenlabs, engine::Engine, fal::Fal,
+    gemini::Gemini, gemini_interactions::GeminiInteractions, openai::OpenAi,
 };
 use cortexkit_role_media::describe::{Engine as Fact, Kind};
 use serde::{Deserialize, Serialize};
@@ -14,12 +14,14 @@ use std::{
     time::Duration,
 };
 
-pub const COMPILED_ROWS: [&str; 5] = [
+pub const COMPILED_ROWS: [&str; 7] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
     include_str!("rows/gemini_interactions.json"),
     include_str!("rows/fal.json"),
+    crate::deepgram::ROWS,
+    include_str!("rows/assemblyai.json"),
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -43,6 +45,8 @@ pub enum Family {
     Elevenlabs,
     GeminiInteractions,
     Fal,
+    Deepgram,
+    Assemblyai,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,6 +93,8 @@ impl EngineRow {
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
             Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
+            Family::Deepgram => Arc::new(Deepgram::new().with_timeout(timeout)),
+            Family::Assemblyai => Arc::new(AssemblyAi::new().with_timeout(timeout)),
         }
     }
 
@@ -155,6 +161,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
                 | (Family::Fal, Kind::Synthesize)
+                | (Family::Deepgram | Family::Assemblyai, Kind::Transcribe)
         ) {
             return Err("family has no request shape for kind".into());
         }
