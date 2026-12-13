@@ -21,7 +21,8 @@ impl Fal {
         {
             return Err(failure(Outcome::MalformedReply));
         }
-        // The CDN serves signed or public URLs; it never receives the queue key.
+        // The CDN serves signed or public URLs, so the download never carries
+        // the fal key that the queue requests use.
         let response = self
             .request(Method::GET, url)
             .send()
