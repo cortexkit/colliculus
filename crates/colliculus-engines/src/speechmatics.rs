@@ -116,7 +116,7 @@ impl Engine for Speechmatics {
             self.0.transcript(&result, &credential).await
         }
         .await;
-        Ok(batch::report(
+        Ok(batch::report_text(
             result,
             request.decoded_duration_ms,
             vendor_id,

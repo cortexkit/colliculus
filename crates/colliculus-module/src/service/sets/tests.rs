@@ -1457,17 +1457,7 @@ async fn batch1_host_checks_use_the_fixture_request_url() {
     }
 }
 
-/// Writes the full media `role.describe` reply and the `routing/v1` declaration
-/// to `COLLICULUS_DECLARATION_DIR`, for readers that check them against their own
-/// parsers. Every batch-1 and live row is priced and keyed, so the files show
-/// everything this build can declare; production declares the subset with keys.
-#[tokio::test]
-#[ignore = "maintainer generator: writes declaration goldens to a directory"]
-async fn write_declaration_goldens() {
-    let directory = std::path::PathBuf::from(
-        std::env::var("COLLICULUS_DECLARATION_DIR").expect("set COLLICULUS_DECLARATION_DIR"),
-    );
-    let compiled = compiled_rows().unwrap();
+fn golden_catalog_entries() -> Vec<CatalogEngine> {
     let mut entries = catalog_fixture(SEED);
     entries.extend(present_batch1_rows().into_iter().map(|(_, entry)| entry));
     entries.push(CatalogEngine {
@@ -1493,7 +1483,63 @@ async fn write_declaration_goldens() {
         .into(),
         url: "https://api.openai.com/v1/realtime/client_secrets".into(),
     });
-    let rows: Vec<_> = compiled
+    entries
+}
+
+pub(in crate::service) async fn fully_declared_handler() -> (Handler, Vec<Engine>) {
+    use colliculus_engines::rows::request_url;
+
+    let rows = compiled_rows().unwrap();
+    let mut entries = golden_catalog_entries();
+    for row in &rows {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.row(std::slice::from_ref(row)).is_some())
+        {
+            // Catalog lookups are per provider/model; multiple kinds can share a model.
+            for rate in &row.rate_keys {
+                if !entry.rate_keys.contains(rate) {
+                    entry.rate_keys.push(rate.clone());
+                }
+            }
+        } else {
+            // An unpinned row only needs a scoped destination and its prices;
+            // neither the startup fixture nor the wire test calls the vendor.
+            let wire_api = "https://engines.example".to_owned();
+            entries.push(CatalogEngine {
+                provider: row.engine.provider.clone(),
+                model: row.engine.model.clone(),
+                rate_keys: row.rate_keys.clone(),
+                url: request_url(&wire_api, row),
+                wire_api,
+            });
+        }
+    }
+    let f = Fixture::from_catalog_fixture(rows, &entries);
+    f.keys(
+        entries
+            .iter()
+            .map(CatalogEngine::host_allowed_key)
+            .collect(),
+    );
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts, f.facts());
+    let engines = declared.facts.engines.clone();
+    (f.handler(declared), engines)
+}
+
+/// Writes the media `role.describe` reply and the `routing/v1` declaration
+/// to `COLLICULUS_DECLARATION_DIR`, for readers that check them against their own
+/// parsers. The fixture supplies catalog facts and keys for the golden entries.
+#[tokio::test]
+#[ignore = "maintainer generator: writes declaration goldens to a directory"]
+async fn write_declaration_goldens() {
+    let directory = std::path::PathBuf::from(
+        std::env::var("COLLICULUS_DECLARATION_DIR").expect("set COLLICULUS_DECLARATION_DIR"),
+    );
+    let entries = golden_catalog_entries();
+    let rows: Vec<_> = compiled_rows()
+        .unwrap()
         .into_iter()
         .filter(|row| {
             entries

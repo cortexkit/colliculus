@@ -105,7 +105,7 @@ pub(crate) fn assert_failure(report: EngineReport, expected: Outcome, retry: Opt
         panic!("expected a classified outcome")
     };
     assert_eq!(outcome, expected);
-    assert_eq!(message, FAILURE);
+    assert_eq!(message, "image provider did not return usable output");
     assert_eq!(provider_code, None);
     assert_eq!(retry_after_ms, retry);
     assert!(report.measurements.is_none());

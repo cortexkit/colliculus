@@ -1,14 +1,14 @@
 //! Bria Fibo 2 prompt-to-image generation at the standard per-image rate.
 
 use crate::{
-    direct_image::{self, failure, ImageHttp},
+    direct_image::{self, asset_failure as failure, ImageHttp},
     engine::{visual::invalid_request, Engine, EngineReport, EngineRequest},
     openai::common::Outcome,
     rows::Family,
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, jobs::JobInput};
-use reqwest::Method;
+use reqwest::StatusCode;
 use serde_json::json;
 use std::time::Duration;
 
@@ -82,11 +82,10 @@ impl Engine for Bria {
             let ticket = self
                 .0
                 .reply(
-                    Method::POST,
                     &request.url,
                     Some(&body),
                     credential,
-                    202,
+                    StatusCode::ACCEPTED,
                     never_billing,
                 )
                 .await?;
@@ -99,14 +98,7 @@ impl Engine for Bria {
             loop {
                 let reply = self
                     .0
-                    .reply(
-                        Method::GET,
-                        status_url,
-                        None,
-                        credential,
-                        200,
-                        never_billing,
-                    )
+                    .reply(status_url, None, credential, StatusCode::OK, never_billing)
                     .await?;
                 match reply["status"].as_str() {
                     Some("IN_PROGRESS") => tokio::time::sleep(self.0.poll_interval).await,

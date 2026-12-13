@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
+    direct_image::vendor_tests::{authenticated, reply, request, transport, PNG},
     engine::{InvalidKeyEvidence, InvalidKeyRule},
-    image_http::tests::{authenticated, reply, request, transport, PNG},
 };
 use cortexkit_role_media::objects::MediaValue;
 use wiremock::{MockServer, ResponseTemplate};

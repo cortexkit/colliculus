@@ -1,10 +1,10 @@
 //! AssemblyAI's prerecorded upload, submit and poll API.
 
 use crate::{
+    batch_transcription::{self as batch, Transport},
     engine::{Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest},
     openai::common::{self, Outcome},
     rows::{price_selectors, Family},
-    transcription::{self, Api},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{bias::BiasTerm, errors::Refusal};
@@ -19,8 +19,7 @@ const MAX_KEYTERMS: usize = 1000;
 const MAX_WORDS_PER_KEYTERM: usize = 6;
 
 pub struct AssemblyAi {
-    api: Api,
-    poll_interval: Duration,
+    api: Transport,
 }
 
 impl Default for AssemblyAi {
@@ -32,8 +31,7 @@ impl Default for AssemblyAi {
 impl AssemblyAi {
     pub fn new() -> Self {
         Self {
-            api: Api::new(),
-            poll_interval: Duration::from_secs(1),
+            api: Transport::new(),
         }
     }
 
@@ -50,7 +48,7 @@ impl AssemblyAi {
         credential: &EngineCredential,
         vendor_id: &mut Option<String>,
     ) -> Result<Value, EngineFailure> {
-        let malformed = || transcription::failure(Outcome::MalformedReply);
+        let malformed = || batch::failure(Outcome::MalformedReply);
         let mut upload = submit.clone();
         upload
             .path_segments_mut()
@@ -59,9 +57,9 @@ impl AssemblyAi {
             .push("upload");
         let uploaded = self
             .api
-            .send(
+            .json_reply(
                 Method::POST,
-                upload,
+                &upload,
                 credential,
                 |builder| {
                     builder
@@ -73,7 +71,7 @@ impl AssemblyAi {
             .await?;
         let audio_url = uploaded["upload_url"].as_str().ok_or_else(malformed)?;
         let url = Url::parse(audio_url).map_err(|_| malformed())?;
-        if !transcription::is_https(&url)
+        if !batch::is_https(&url)
             || url.port().is_some()
             || !url
                 .host_str()
@@ -85,9 +83,9 @@ impl AssemblyAi {
         body["audio_url"] = json!(url.as_str());
         let ticket = self
             .api
-            .send(
+            .json_reply(
                 Method::POST,
-                submit.clone(),
+                &submit,
                 credential,
                 |b| b.json(&body),
                 is_billing,
@@ -95,7 +93,7 @@ impl AssemblyAi {
             .await?;
         let id = ticket["id"]
             .as_str()
-            .and_then(|id| transcription::safe_id(id, credential))
+            .and_then(|id| batch::safe_id(id, credential))
             .ok_or_else(malformed)?;
         *vendor_id = Some(id.to_owned());
         let mut poll = submit;
@@ -105,14 +103,14 @@ impl AssemblyAi {
         let mut reply = ticket;
         loop {
             match reply["status"].as_str() {
-                Some("queued" | "processing") => tokio::time::sleep(self.poll_interval).await,
+                Some("queued" | "processing") => tokio::time::sleep(self.api.poll_interval).await,
                 Some("completed") => return Ok(reply),
-                Some("error") => return Err(transcription::failure(Outcome::Refused)),
+                Some("error") => return Err(batch::failure(Outcome::Refused)),
                 _ => return Err(malformed()),
             }
             reply = self
                 .api
-                .send(Method::GET, poll.clone(), credential, |b| b, is_billing)
+                .json_reply(Method::GET, &poll, credential, |b| b, is_billing)
                 .await?;
         }
     }
@@ -147,9 +145,9 @@ impl Engine for AssemblyAi {
             self.transcribe(submit, request.media, body, credential, &mut id),
         )
         .await
-        .unwrap_or_else(|_| Err(transcription::failure(Outcome::Unavailable)));
+        .unwrap_or_else(|_| Err(batch::failure(Outcome::Unavailable)));
         let mut report = match reply {
-            Ok(reply) => transcription::report(
+            Ok(reply) => batch::report_json(
                 reply["text"].as_str(),
                 id,
                 duration,

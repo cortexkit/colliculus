@@ -88,7 +88,7 @@ pub fn assert_usage(report: &EngineReport, selector: &str, value: &str) {
     assert_eq!(
         (&m.role, &m.unit, m.quantity.as_str(), m.measure, m.source),
         (
-            &Role::InputAudio,
+            &MeasurementRole::InputAudio,
             &Unit::Second,
             "12.345",
             Measure::Billed,

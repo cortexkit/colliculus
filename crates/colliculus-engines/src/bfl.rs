@@ -1,13 +1,13 @@
 //! FLUX 3.1 text-to-image jobs on Black Forest Labs' polling API.
 
 use crate::{
+    direct_image::{failure, scope_mismatch, ImageHttp},
     engine::{
-        http::{bounded_bytes, https_url},
+        http::https_url,
         visual::{billed, invalid_request},
         Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
     gemini::decoded_image,
-    image_http::{failure, scope_mismatch, ImageHttp, MAX_IMAGE_BYTES},
     openai::common::Outcome,
     rows::{price_selectors, Family},
 };
@@ -17,7 +17,6 @@ use cortexkit_role_media::{
     jobs::{ImageInput, ImageOutput, JobInput, JobOutput},
     usage::{MeasurementRole, Unit},
 };
-use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -145,26 +144,6 @@ fn delivery_host(host: &str) -> bool {
 }
 
 impl Bfl {
-    async fn download(&self, raw_url: &str) -> Result<Vec<u8>, EngineFailure> {
-        let url = https_url(raw_url).ok_or_else(|| failure(Outcome::MalformedReply))?;
-        if !url.host_str().is_some_and(delivery_host) {
-            return Err(failure(Outcome::MalformedReply));
-        }
-        // Signed delivery URLs do not need the key used for the API calls.
-        let response = self
-            .http
-            .request(Method::GET, url)
-            .send()
-            .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
-        if response.status() != StatusCode::OK {
-            return Err(failure(Outcome::Unavailable));
-        }
-        bounded_bytes(response, MAX_IMAGE_BYTES)
-            .await
-            .map_err(failure)
-    }
-
     async fn generate(
         &self,
         url: &str,
@@ -215,7 +194,10 @@ impl Bfl {
             .pointer("/result/sample")
             .and_then(Value::as_str)
             .ok_or_else(|| failure(Outcome::MalformedReply))?;
-        let bytes = self.download(url).await?;
+        let bytes = self
+            .http
+            .download_bytes(url, delivery_host, failure)
+            .await?;
         let image = decoded_image(mime, &bytes).ok_or_else(|| failure(Outcome::MalformedReply))?;
         Ok(JobOutput::Image(ImageOutput::new(vec![image])))
     }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
+    batch_transcription::test_fixtures as fixture,
     engine::{AuthScheme, EngineFailure, InvalidKeyEvidence, InvalidKeyRule},
-    transcription::test_fixtures as fixture,
 };
 use cortexkit_role_media::{
     bias::{BiasApplied, BiasLimit, BiasUnit},

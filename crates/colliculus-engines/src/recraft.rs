@@ -1,9 +1,9 @@
 //! Recraft V4.1 raster generation with inline results.
 
 use crate::{
+    direct_image::{failure, scope_mismatch, ImageHttp, MAX_IMAGE_BYTES},
     engine::{visual::invalid_request, Engine, EngineFailure, EngineReport, EngineRequest},
     gemini::decoded_image,
-    image_http::{failure, scope_mismatch, ImageHttp, MAX_IMAGE_BYTES},
     openai::common::Outcome,
     rows::{price_selectors, Family},
 };

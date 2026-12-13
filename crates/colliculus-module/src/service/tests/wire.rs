@@ -25,7 +25,7 @@ async fn live_publisher(
     } else {
         &[]
     };
-    let (handle, stream, serving) = serve_handler(handler, ops).await;
+    let (handle, stream, serving, _) = serve_handler(handler, ops).await;
     let publisher = super::super::LivePublisher::default();
     publisher.set_handle(handle);
     (publisher, stream, serving)
@@ -38,6 +38,7 @@ async fn serve_handler(
     subc_client_rs::ModuleHandle,
     TcpStream,
     tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+    Frame,
 ) {
     use subc_client_rs::ServeOptions;
     let daemon = Daemon::new().await;
@@ -59,7 +60,7 @@ async fn serve_handler(
         "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":ops, "subc_capabilities":[],
     })).await;
     let (handle, serving) = connecting.await.unwrap();
-    (handle, stream, tokio::spawn(serving))
+    (handle, stream, tokio::spawn(serving), hello)
 }
 
 #[tokio::test]
@@ -80,7 +81,7 @@ async fn federated_route_bind_keeps_opener_principal_and_captures_device() {
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
         let handler = assembly(&Arc::new(Recording::default()));
         handler.recover().await.unwrap();
-        let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+        let (_handle, mut stream, serving, _) = serve_handler(handler.clone(), &[]).await;
         write_bytes(
             &mut stream,
             FrameType::Request,
@@ -129,7 +130,7 @@ async fn operator_app_bind_marks_the_route_as_the_desktop_app() {
     ] {
         let handler = assembly(&Arc::new(Recording::default()));
         handler.recover().await.unwrap();
-        let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+        let (_handle, mut stream, serving, _) = serve_handler(handler.clone(), &[]).await;
         write_bytes(&mut stream, FrameType::Request, 0, 10, false, bind).await;
         assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
         assert_eq!(handler.bound_desktop_app(42, 7), Some(expected));
@@ -186,6 +187,62 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     drop(stream);
     serving.await.unwrap().unwrap();
     assert_eq!(publisher.publish(vec![]).await, PublishResult::Retry);
+}
+
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
+    use super::super::{EngineSetPublisher, LivePublisher, PublishResult};
+    use subc_protocol::manifest::{
+        validate_hello_role_declarations, validate_role_declarations_value,
+        MAX_ROLE_DECLARATIONS_BYTES,
+    };
+
+    fn check_budget(path: &str, declarations: &Value) {
+        let bytes = serde_json::to_vec(declarations).unwrap().len();
+        assert!(
+            bytes <= MAX_ROLE_DECLARATIONS_BYTES,
+            "{path}: {bytes} compact JSON bytes exceed the {MAX_ROLE_DECLARATIONS_BYTES}-byte role declaration cap"
+        );
+        eprintln!(
+            "{path}: {bytes} compact JSON bytes, {} bytes of headroom",
+            MAX_ROLE_DECLARATIONS_BYTES - bytes
+        );
+    }
+
+    let (handler, engines) = super::super::sets::fully_declared_handler().await;
+    let (handle, mut stream, serving, hello) =
+        serve_handler(handler, &["catalog.update_role_declarations"]).await;
+    let hello: Value = serde_json::from_slice(&hello.body).unwrap();
+    let declarations = &hello["manifest"]["role_declarations"];
+    assert_eq!(declarations["media-provider/v1"]["engines"], json!(engines));
+    check_budget("HELLO", declarations);
+    validate_hello_role_declarations(&hello).unwrap();
+
+    let publisher = LivePublisher::default();
+    publisher.set_handle(handle);
+    let (result, ()) = tokio::join!(publisher.publish(engines), async {
+        let update = read_frame(&mut stream).await;
+        assert_eq!(update.header.ty, FrameType::Request);
+        assert_eq!(update.header.channel, 0);
+        let body: Value = serde_json::from_slice(&update.body).unwrap();
+        assert_eq!(body["op"], "catalog.update_role_declarations");
+        let updated = &body["role_declarations"];
+        check_budget("catalog.update_role_declarations", updated);
+        validate_role_declarations_value(Some(updated)).unwrap();
+        assert_eq!(updated, declarations);
+        write_frame(
+            &mut stream,
+            FrameType::Response,
+            0,
+            update.header.corr,
+            json!({"op":"catalog.update_role_declarations"}),
+        )
+        .await;
+    });
+    assert_eq!(result, PublishResult::Accepted);
+    drop(stream);
+    serving.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1547,7 +1604,7 @@ async fn image_tools_reserve_the_colliculus_principal_on_all_management_request_
             handler.without_image_tools_for_test()
         };
         handler.recover().await.unwrap();
-        let (_handle, mut stream, serving) = serve_handler(handler, &[]).await;
+        let (_handle, mut stream, serving, _) = serve_handler(handler, &[]).await;
         let bound = bind_reserved_management(&mut stream, "colliculus").await;
         assert_eq!(bound.header.ty, FrameType::Response);
 
@@ -1628,7 +1685,7 @@ async fn health<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream:
 #[tokio::test]
 async fn health_check_includes_startup_summary_and_omits_it_when_ready() {
     let handler = assembly(&Arc::new(Recording::default()));
-    let (_handle, mut stream, serving) = serve_handler(handler.clone(), &[]).await;
+    let (_handle, mut stream, serving, _) = serve_handler(handler.clone(), &[]).await;
 
     let report = health(&mut stream).await;
     assert_eq!(report["status"], "degraded");

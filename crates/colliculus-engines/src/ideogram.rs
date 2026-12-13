@@ -1,7 +1,7 @@
 //! Ideogram 4.6 prompt-to-image generation and area-based pricing.
 
 use crate::{
-    direct_image::{self, failure, ImageHttp},
+    direct_image::{self, asset_failure as failure, ImageHttp},
     engine::{visual::invalid_request, Engine, EngineReport, EngineRequest},
     openai::common::Outcome,
     rows::Family,
@@ -11,7 +11,7 @@ use cortexkit_role_media::{
     errors::Refusal,
     jobs::{ImageInput, JobInput},
 };
-use reqwest::Method;
+use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -125,11 +125,10 @@ impl Engine for Ideogram {
             let ticket = self
                 .0
                 .reply(
-                    Method::POST,
                     &request.url,
                     Some(&body),
                     credential,
-                    200,
+                    StatusCode::OK,
                     billing_refusal,
                 )
                 .await?;
@@ -141,11 +140,10 @@ impl Engine for Ideogram {
                 let reply = self
                     .0
                     .reply(
-                        Method::GET,
                         &status_url,
                         None,
                         credential,
-                        200,
+                        StatusCode::OK,
                         billing_refusal,
                     )
                     .await?;

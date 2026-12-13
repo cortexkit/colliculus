@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
+    direct_image::vendor_tests::{authenticated, credential, reply, request, transport, PNG},
     engine::{CancelSlot, InvalidKeyEvidence, InvalidKeyRule},
-    image_http::tests::{authenticated, credential, reply, request, transport, PNG},
 };
 use cortexkit_role_media::{
     objects::MediaValue,

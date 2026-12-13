@@ -1,5 +1,7 @@
+//! Transport and reply helpers for direct, non-streaming transcription APIs.
+
 use crate::{
-    engine::{CancelError, EngineCredential, EngineFailure, EngineReport},
+    engine::{http::bounded_bytes, CancelError, EngineCredential, EngineFailure, EngineReport},
     openai::common::{self, Outcome},
 };
 use cortexkit_role_media::{
@@ -17,6 +19,9 @@ use std::time::Duration;
 
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+// Completed replies can contain word alignments for hours of audio, even when
+// the adapter only consumes the transcript text.
+const MAX_TRANSCRIPT_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Transport {
@@ -45,13 +50,15 @@ impl Transport {
         credential: &EngineCredential,
         prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response, CancelError> {
-        if !url
-            .host_str()
-            .is_some_and(|host| credential.allows_host(host))
+        if !is_https(url)
+            || !url
+                .host_str()
+                .is_some_and(|host| credential.allows_host(host))
         {
             return Err(CancelError::Refused);
         }
         let auth = common::auth_header(credential).map_err(|_| CancelError::Refused)?;
+        // Validate the production destination before rewriting it to the loopback fake.
         #[cfg(test)]
         let local = self.mock_origin.as_ref().map(|origin| {
             let mut local = origin.clone();
@@ -72,6 +79,47 @@ impl Transport {
             .map_err(|_| CancelError::Unavailable)
     }
 
+    pub(crate) async fn json_reply(
+        &self,
+        method: Method,
+        url: &Url,
+        credential: &EngineCredential,
+        prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
+        is_billing: impl FnOnce(u16, &Value) -> bool,
+    ) -> Result<Value, EngineFailure> {
+        let response = self
+            .send(method, url, credential, prepare)
+            .await
+            .map_err(send_failure)?;
+        let status = response.status();
+        if status.is_success() {
+            return read_json(response, MAX_TRANSCRIPT_JSON_BYTES).await;
+        }
+        let retry = retry_after_ms(&response);
+        // Match documented evidence without putting the vendor's error text in the report.
+        let body = read_json(response, MAX_JSON_BYTES)
+            .await
+            .unwrap_or(Value::Null);
+        let status = status.as_u16();
+        let outcome = if credential.invalid_key.matches(status, &body, false) {
+            Outcome::CredentialInvalid
+        } else if is_billing(status, &body) {
+            Outcome::Billing
+        } else {
+            match status {
+                429 => Outcome::RateLimited,
+                400..=499 => Outcome::Refused,
+                _ => Outcome::Unavailable,
+            }
+        };
+        Err(common::failure(
+            outcome,
+            None,
+            retry,
+            common::TRANSCRIPTION_FAILURE,
+        ))
+    }
+
     pub(crate) async fn json(
         &self,
         method: Method,
@@ -88,8 +136,7 @@ impl Transport {
             .await
             .map_err(send_failure)?;
         let response = check_status(response, expected, credential).await?;
-        serde_json::from_slice(&bounded_bytes(response, MAX_JSON_BYTES).await?)
-            .map_err(|_| failure(Outcome::MalformedReply))
+        read_json(response, MAX_JSON_BYTES).await
     }
 
     pub(crate) async fn transcript(
@@ -115,8 +162,12 @@ impl Transport {
         {
             return Err(failure(Outcome::MalformedReply));
         }
-        let text = String::from_utf8(bounded_bytes(response, MAX_TEXT_BYTES).await?)
-            .map_err(|_| failure(Outcome::MalformedReply))?;
+        let text = String::from_utf8(
+            bounded_bytes(response, MAX_TEXT_BYTES)
+                .await
+                .map_err(failure)?,
+        )
+        .map_err(|_| failure(Outcome::MalformedReply))?;
         if text.trim().is_empty() {
             return Err(failure(Outcome::EmptyResult));
         }
@@ -149,6 +200,14 @@ fn send_failure(error: CancelError) -> EngineFailure {
     }
 }
 
+fn retry_after_ms(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(common::seconds_to_ms)
+}
+
 pub(crate) fn failure(outcome: Outcome) -> EngineFailure {
     common::failure(outcome, None, None, common::TRANSCRIPTION_FAILURE)
 }
@@ -164,10 +223,8 @@ async fn check_status(
     }
     let outcome = match status.as_u16() {
         401 => {
-            let body = bounded_bytes(response, MAX_JSON_BYTES)
+            let body = read_json(response, MAX_JSON_BYTES)
                 .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or(Value::Null);
             if credential.invalid_key.matches(401, &body, false) {
                 Outcome::CredentialInvalid
@@ -176,15 +233,10 @@ async fn check_status(
             }
         }
         429 => {
-            let hint = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(common::seconds_to_ms);
             return Err(common::failure(
                 Outcome::RateLimited,
                 None,
-                hint,
+                retry_after_ms(&response),
                 common::TRANSCRIPTION_FAILURE,
             ));
         }
@@ -195,36 +247,22 @@ async fn check_status(
     Err(failure(outcome))
 }
 
-async fn bounded_bytes(mut response: Response, cap: usize) -> Result<Vec<u8>, EngineFailure> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > cap as u64)
-    {
-        return Err(failure(Outcome::MalformedReply));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| failure(Outcome::Unavailable))?
-    {
-        if chunk.len() > cap - bytes.len() {
-            return Err(failure(Outcome::MalformedReply));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+async fn read_json(response: Response, cap: usize) -> Result<Value, EngineFailure> {
+    let bytes = bounded_bytes(response, cap).await.map_err(failure)?;
+    serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply))
+}
+
+pub(crate) fn is_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
 }
 
 pub(crate) fn submit_url(raw: &str) -> Result<Url, EngineFailure> {
     Url::parse(raw)
         .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-        })
+        .filter(is_https)
         .ok_or_else(|| send_failure(CancelError::Refused))
 }
 
@@ -235,22 +273,24 @@ pub(crate) fn job_url(
 ) -> Result<Url, EngineFailure> {
     // Both APIs return a job ID, not a URL. Never let a reply choose the host
     // or insert another path segment, or let a reflected key become a job ID.
-    let key = credential.expose();
-    if id.is_empty()
-        || id.len() > 256
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || (!key.is_empty() && id.as_bytes().windows(key.len()).any(|part| part == key))
-    {
-        return Err(failure(Outcome::MalformedReply));
-    }
+    let id = safe_id(id, credential).ok_or_else(|| failure(Outcome::MalformedReply))?;
     base.set_query(None);
     base.path_segments_mut()
         .map_err(|_| failure(Outcome::MalformedReply))?
         .pop_if_empty()
         .push(id);
     Ok(base)
+}
+
+pub(crate) fn safe_id<'a>(id: &'a str, credential: &EngineCredential) -> Option<&'a str> {
+    let key = credential.expose();
+    (!id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && (key.is_empty() || !id.as_bytes().windows(key.len()).any(|part| part == key)))
+    .then_some(id)
 }
 
 pub(crate) fn transcript_url(mut job: Url) -> Url {
@@ -290,7 +330,7 @@ pub(crate) fn audio_part(mime: &str, media: Vec<u8>) -> Result<multipart::Part, 
         .map_err(|_| common::invalid_input())
 }
 
-pub(crate) fn report(
+pub(crate) fn report_text(
     result: Result<String, EngineFailure>,
     duration: u64,
     id: Option<String>,
@@ -299,20 +339,49 @@ pub(crate) fn report(
     let result = result.map(|text| {
         JobOutput::Transcribe(TranscribeOutput::new(text, vec![], false).with_bias_applied(bias))
     });
-    let measurements = result.is_ok().then(|| {
-        // Both vendors price the submitted audio's duration. Apply neither
-        // rounding nor a minimum here; those belong to the catalog rate.
-        let seconds = format!("{}.{:03}", duration / 1_000, duration % 1_000);
-        vec![Measurement::new(
-            MeasurementRole::InputAudio,
-            Unit::Second,
-            seconds.trim_end_matches('0').trim_end_matches('.').into(),
-            Measure::Billed,
-            Source::RequestDerived,
-        )]
-    });
+    let measurements = result.is_ok().then(|| vec![duration_measurement(duration)]);
     EngineReport::new(result, measurements, id, duration)
+}
+
+pub(crate) fn report_json(
+    text: Option<&str>,
+    id: Option<String>,
+    duration: u64,
+    terms_sent: usize,
+    terms_total: usize,
+) -> EngineReport {
+    let mut report = common::transcribe_report(
+        text.map(str::to_owned),
+        vec![duration_measurement(duration)],
+        id,
+        duration,
+    );
+    if terms_total != 0 {
+        if let Ok(JobOutput::Transcribe(output)) = &mut report.outcome {
+            output.bias_applied = Some(BiasApplied::new(
+                terms_sent,
+                terms_total - terms_sent,
+                false,
+            ));
+        }
+    }
+    report
+}
+
+fn duration_measurement(duration: u64) -> Measurement {
+    // Apply neither rounding nor a minimum; those belong to the catalog rate.
+    let seconds = format!("{}.{:03}", duration / 1_000, duration % 1_000);
+    Measurement::new(
+        MeasurementRole::InputAudio,
+        Unit::Second,
+        seconds.trim_end_matches('0').trim_end_matches('.').into(),
+        Measure::Billed,
+        Source::RequestDerived,
+    )
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod test_fixtures;

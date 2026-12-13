@@ -1,10 +1,10 @@
 //! Deepgram's synchronous prerecorded Listen API.
 
 use crate::{
+    batch_transcription::{self as batch, Transport},
     engine::{Engine, EngineReport, EngineRequest},
     openai::common,
     rows::{price_selectors, Family},
-    transcription::{self, Api},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{bias::BiasTerm, describe::language_matches, errors::Refusal};
@@ -21,7 +21,7 @@ static LANGUAGES: LazyLock<Vec<String>> = LazyLock::new(|| {
         .expect("Deepgram row must declare languages")
 });
 
-pub struct Deepgram(Api);
+pub struct Deepgram(Transport);
 
 impl Default for Deepgram {
     fn default() -> Self {
@@ -31,7 +31,7 @@ impl Default for Deepgram {
 
 impl Deepgram {
     pub fn new() -> Self {
-        Self(Api::new())
+        Self(Transport::new())
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -70,9 +70,9 @@ impl Engine for Deepgram {
         let duration = request.decoded_duration_ms;
         let reply = self
             .0
-            .send(
+            .json_reply(
                 Method::POST,
-                url,
+                &url,
                 credential,
                 |builder| builder.header(CONTENT_TYPE, mime).body(request.media),
                 |status, _| status == 402,
@@ -83,8 +83,8 @@ impl Engine for Deepgram {
                 let id = body
                     .pointer("/metadata/request_id")
                     .and_then(|v| v.as_str())
-                    .and_then(|id| transcription::safe_id(id, credential));
-                transcription::report(
+                    .and_then(|id| batch::safe_id(id, credential));
+                batch::report_json(
                     body.pointer("/results/channels/0/alternatives/0/transcript")
                         .and_then(|v| v.as_str()),
                     id.map(str::to_owned),

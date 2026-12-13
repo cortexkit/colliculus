@@ -366,3 +366,6 @@ impl EngineSets {
 
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
+pub(super) use tests::fully_declared_handler;

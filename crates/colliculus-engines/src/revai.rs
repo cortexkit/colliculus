@@ -142,7 +142,7 @@ impl Engine for RevAi {
                 .await
         }
         .await;
-        Ok(batch::report(
+        Ok(batch::report_text(
             result,
             request.decoded_duration_ms,
             vendor_id,

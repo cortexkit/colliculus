@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
+    batch_transcription::test_fixtures as fixture,
     engine::{AuthScheme, InvalidKeyEvidence, InvalidKeyRule},
-    transcription::test_fixtures as fixture,
 };
 use cortexkit_role_media::{
     bias::{BiasApplied, BiasLimit, BiasUnit},
@@ -39,7 +39,7 @@ fn request(base: &str, rule: InvalidKeyRule, terms: &[&str]) -> EngineRequest {
 fn adapter(server: &MockServer) -> AssemblyAi {
     let mut adapter = AssemblyAi::new().with_timeout(Duration::from_secs(2));
     adapter.api.mock_origin = Some(Url::parse(&server.uri()).unwrap());
-    adapter.poll_interval = Duration::ZERO;
+    adapter.api.poll_interval = Duration::ZERO;
     adapter
 }
 
