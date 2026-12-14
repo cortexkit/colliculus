@@ -709,8 +709,13 @@ async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_to
             Some([CallMode::Classic, CallMode::Codemode].as_slice())
         );
     }
-    assert_eq!(catalog.capability_guides.len(), 1);
+    // The image tools also carry persona-base 1.1.0's image id, with the same guide.
+    assert_eq!(catalog.capability_guides.len(), 2);
     let guide = &catalog.capability_guides["colliculus:media/v1"];
+    assert_eq!(
+        &catalog.capability_guides["colliculus:image.generate/v1"],
+        guide
+    );
     assert_eq!(guide.title.as_deref(), Some("Make media"));
     assert!(!guide.summary.as_deref().unwrap().is_empty());
     assert!(guide.guide.len() <= MAX_GUIDE_BYTES);

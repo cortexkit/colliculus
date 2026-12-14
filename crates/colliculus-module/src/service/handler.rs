@@ -1241,15 +1241,15 @@ fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, Error
 
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
-    let (tools, guide) = if image_tools_enabled {
+    let (tools, guides) = if image_tools_enabled {
         media_tools::catalog::select(&request.params)?
     } else {
-        (Vec::new(), None)
+        (Vec::new(), Default::default())
     };
-    let digest_bytes = if let Some(guide) = &guide {
-        tool_reply((&tools, guide))?
-    } else {
+    let digest_bytes = if guides.is_empty() {
         tool_reply(&tools)?
+    } else {
+        tool_reply((&tools, &guides))?
     };
     let digest = format!("{:x}", Sha256::digest(digest_bytes));
     let mut answer = CatalogAnswer::new(digest.clone(), digest).with_tools(tools);
@@ -1258,9 +1258,8 @@ fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, Error
             json!({"generation":answer.generation, "catalog_digest":answer.catalog_digest}),
         );
     }
-    if let Some(guide) = guide {
-        answer =
-            answer.with_capability_guides([(media_tools::catalog::GUIDE_TAG.into(), guide)].into());
+    if !guides.is_empty() {
+        answer = answer.with_capability_guides(guides);
     }
     if let Some(composition) = request.composition {
         let digest = composition_digest(&Value::Object(composition))

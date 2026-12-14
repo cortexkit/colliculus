@@ -10,21 +10,41 @@ use subc_protocol::{call_mode::CallMode, ErrorBody};
 use super::{codes::Code, MediaKind, NAMES, TRANSCRIPTION_ENABLED};
 
 pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
+/// Alfonsos made from persona-base 1.1.0 saved this id for image making. It
+/// stays on the image tools until persona-base 1.2.0 moves them to `GUIDE_TAG`;
+/// remove it then.
+const IMAGE_TAG: &str = "colliculus:image.generate/v1";
+const IMAGE_TOOLS: [&str; 4] = [
+    "generate_image",
+    "media_models",
+    "media_task",
+    "media_cancel",
+];
+
+pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
 pub(in crate::service) fn select(
     params: &Map<String, Value>,
-) -> Result<(Vec<CatalogTool>, Option<CapabilityGuide>), ErrorBody> {
+) -> Result<(Vec<CatalogTool>, Guides), ErrorBody> {
     let catalog: Vec<_> = NAMES.iter().map(|name| tool(name)).collect();
     let selected = select_tools(params, &catalog)?;
     let direct = select_direct(params, &selected)?;
     // The provider helper defaults to all tools, but media requires an explicit selection.
     if !params.contains_key("tools") {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), Guides::new()));
     }
     let enabled = |tool: &&CatalogTool| TRANSCRIPTION_ENABLED || tool.name != "transcribe_audio";
-    let guide = selected.iter().any(enabled).then(guide);
+    let mut guides = Guides::new();
+    for tool in &selected {
+        if !enabled(tool) {
+            continue;
+        }
+        for tag in &tool.capabilities {
+            guides.entry(tag.clone()).or_insert_with(guide);
+        }
+    }
     let tools = direct.into_iter().filter(enabled).cloned().collect();
-    Ok((tools, guide))
+    Ok((tools, guides))
 }
 
 pub(in crate::service) fn schema(name: &str) -> Value {
@@ -74,13 +94,17 @@ pub(in crate::service) fn schema(name: &str) -> Value {
 
 fn tool(name: &str) -> CatalogTool {
     let schema = schema(name);
+    let mut capabilities = vec![GUIDE_TAG.into()];
+    if IMAGE_TOOLS.contains(&name) {
+        capabilities.push(IMAGE_TAG.into());
+    }
     CatalogTool::new(
         name,
         schema_digest(&schema).expect("fixed schema"),
         1,
         schema,
     )
-    .with_capabilities(vec![GUIDE_TAG.into()])
+    .with_capabilities(capabilities)
     .with_modes(vec![CallMode::Classic, CallMode::Codemode])
     .with_execution_mode(ExecutionMode::Unfenceable)
 }

@@ -928,7 +928,8 @@ async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
             .collect::<Vec<_>>(),
         ["generate_image", "transcribe_audio"]
     );
-    assert_eq!(selected.capability_guides.len(), 1);
+    // `generate_image` also carries persona-base 1.1.0's image id.
+    assert_eq!(selected.capability_guides.len(), 2);
     assert_eq!(
         selected.tools[0].input_schema["required"],
         json!(["prompt", "provider", "model"])
