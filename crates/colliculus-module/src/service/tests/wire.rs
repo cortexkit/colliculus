@@ -892,7 +892,7 @@ async fn tool_views_serves_a_bare_hand_off_view() {
 }
 
 #[tokio::test]
-async fn tool_catalog_serves_generate_image_and_describes_the_view_operation() {
+async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
     use cortexkit_role_tool_provider::{catalog::CatalogAnswer, describe::check_describe};
 
     let daemon = Daemon::new().await;
@@ -905,31 +905,49 @@ async fn tool_catalog_serves_generate_image_and_describes_the_view_operation() {
     assert_eq!(response.header.ty, FrameType::Response);
     let full: Value = serde_json::from_slice(&response.body).unwrap();
     let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
-    assert_eq!(catalog.tools.len(), 1);
-    assert_eq!(catalog.tools[0].name, "generate_image");
-    assert_eq!(full, expected_image_tool_catalog());
+    assert!(catalog.tools.is_empty());
+    assert!(catalog.capability_guides.is_empty());
     assert!(full.get("presets").is_none());
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());
 
-    // A plan composer's read carries a preset and parameters; they are
-    // ignored, never refused, and the answer stays the same catalog.
+    // Hide transcription until the module can read artifacts on the caller's behalf.
     let response = tool_provider_request(
         &mut stream,
         99,
         "tool.catalog",
-        json!({"preset":"head","params":{"capabilities":["anything"]}}),
+        json!({"params":{"tools":["generate_image", "media_models", "transcribe_audio"],"direct":["generate_image", "transcribe_audio"]}}),
     )
     .await;
     assert_eq!(response.header.ty, FrameType::Response);
-    let with_preset: Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(with_preset, full);
+    let selected: CatalogAnswer = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        selected
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["generate_image"]
+    );
+    assert_eq!(selected.capability_guides.len(), 1);
+    assert_eq!(
+        selected.tools[0].input_schema["required"],
+        json!(["prompt", "provider", "model"])
+    );
 
     let response = tool_provider_request(&mut stream, 101, "role.describe", json!({})).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let describe: Value = serde_json::from_slice(&response.body).unwrap();
     let checked = check_describe(&describe).unwrap();
-    assert_eq!(checked.capabilities, ["tool-views/v1", "image-generate/v1"]);
+    assert_eq!(
+        checked.capabilities,
+        [
+            "tool-views/v1",
+            "image-generate/v1",
+            "tool-catalog-tools/v1",
+            "tool-catalog-direct/v1"
+        ]
+    );
     assert!(describe.get("tool_capabilities").is_none());
     assert_eq!(
         checked.major("tool-provider/v1").unwrap().ops,
@@ -937,7 +955,13 @@ async fn tool_catalog_serves_generate_image_and_describes_the_view_operation() {
             "role.describe",
             "tool.catalog",
             "tool.views",
-            "generate_image"
+            "generate_image",
+            "media_models",
+            "generate_video",
+            "generate_speech",
+            "transcribe_audio",
+            "media_task",
+            "media_cancel",
         ]
     );
 

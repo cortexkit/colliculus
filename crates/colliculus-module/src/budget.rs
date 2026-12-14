@@ -77,26 +77,21 @@ impl Owner for SpendingTracker {
 
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
-        let body = self
-            .transport
-            .call(VERDICT, params)
-            .await
-            .map_err(|error| match error {
-                PeerError::Refused(body) => Unanswered::Refused(
-                    body.get("code")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("refused")
-                        .to_owned(),
-                ),
-                PeerError::InvalidReply => Unanswered::Unreadable,
-                PeerError::Unavailable => Unanswered::Unavailable,
-            })?;
-        cortexkit_role_budget::decode_verdict_reply(&body).map_err(|error| match error {
-            cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => {
-                Unanswered::Refused(code)
-            }
-            _ => Unanswered::Unreadable,
-        })
+        decode_verdict(self.transport.call(VERDICT, params).await)
+    }
+
+    async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+        let transport = self.warmable.as_ref().ok_or(Unanswered::Unavailable)?;
+        let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
+        decode_verdict(
+            transport
+                .call_requiring(
+                    cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
+                    VERDICT,
+                    params,
+                )
+                .await,
+        )
     }
 
     async fn release(&self, request: ReleaseRequest) {
@@ -105,6 +100,23 @@ impl Owner for SpendingTracker {
             .call(RELEASE, serde_json::json!(request))
             .await;
     }
+}
+
+fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
+    let body = reply.map_err(|error| match error {
+        PeerError::Refused(body) => Unanswered::Refused(
+            body.get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("refused")
+                .to_owned(),
+        ),
+        PeerError::InvalidReply => Unanswered::Unreadable,
+        PeerError::Unavailable => Unanswered::Unavailable,
+    })?;
+    cortexkit_role_budget::decode_verdict_reply(&body).map_err(|error| match error {
+        cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => Unanswered::Refused(code),
+        _ => Unanswered::Unreadable,
+    })
 }
 
 pub fn attribution(scope: Option<&ScopeStamp>) -> Attribution {

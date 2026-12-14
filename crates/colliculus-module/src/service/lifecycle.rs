@@ -231,6 +231,7 @@ impl Bootstrap {
                 .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
             clock.clone(),
         );
+        let budget = crate::budget::with_consumer(consumer.clone(), options.clone());
         let (services, image_lane) = super::assembly::assemble_with_image_lane(
             AssemblyInputs {
                 voice_front: Some(crate::realtime::VoiceFrontInputs {
@@ -271,7 +272,7 @@ impl Bootstrap {
                 config: config.clone(),
             },
             sets.declared(),
-            crate::budget::with_consumer(consumer.clone(), options.clone()),
+            budget.clone(),
         )?;
         let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
             .with_engine_sets(sets.clone())
@@ -280,12 +281,21 @@ impl Bootstrap {
             )))
             .with_bus(bus.clone());
         let handler = if super::IMAGE_TOOLS_ENABLED {
-            handler.with_image_tools(Arc::new(super::image_tool::ImageTools::daemon(
-                config,
-                clock,
-                image_lane,
-                consumer.clone(),
-            )))
+            use super::media_tools::admission::{Inputs, MediaTools};
+            handler.with_media_tools(Arc::new(
+                MediaTools::daemon(
+                    Inputs {
+                        config,
+                        clock,
+                        store: store.clone(),
+                        budget,
+                        bindings: image_lane.bindings,
+                        catalog: catalog.clone(),
+                    },
+                    consumer.clone(),
+                )
+                .map_err(|code| internal_error(code.message()))?,
+            ))
         } else {
             handler
         };

@@ -233,6 +233,33 @@ impl CapabilityTransport {
         }
     }
 
+    /// Send only if the verified owner also advertises the required capability.
+    pub(crate) async fn call_requiring(
+        &self,
+        capability: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, PeerError> {
+        let module_id = self.provider().await?;
+        if !self
+            .directory
+            .modules(capability)
+            .await?
+            .contains(&module_id)
+        {
+            self.resolved.lock().unwrap().take_if(|id| *id == module_id);
+            return Err(PeerError::Unavailable);
+        }
+        match self.route.call(&module_id, method, params).await {
+            Ok(answer) => Ok(answer),
+            Err(RouteError::Open(body)) => {
+                self.resolved.lock().unwrap().take_if(|id| *id == module_id);
+                Err(PeerError::Refused(body))
+            }
+            Err(RouteError::Final(error)) => Err(error),
+        }
+    }
+
     pub(crate) fn with_consumer(
         consumer: Arc<SubcConsumer>,
         capability: &'static str,
@@ -449,6 +476,45 @@ mod tests {
             ),
             ["striatum"]
         );
+    }
+
+    #[tokio::test]
+    async fn extra_capability_must_belong_to_the_chosen_owner() {
+        struct DirectoryWithMedia;
+        #[async_trait]
+        impl CapabilityDirectory for DirectoryWithMedia {
+            async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
+                let module = if capability == "budget/v1" {
+                    "stack-owner"
+                } else {
+                    "media-only-peer"
+                };
+                Ok(vec![module.into()])
+            }
+        }
+        let log = Log::default();
+        let transport = CapabilityTransport {
+            capability: "budget/v1",
+            directory: Arc::new(DirectoryWithMedia),
+            route: Arc::new(Route {
+                log: log.clone(),
+                replies: Mutex::new([Ok(vec![1])].into()),
+            }),
+            resolved: Mutex::new(None),
+            deadline: Duration::from_secs(1),
+        };
+        assert!(matches!(
+            transport
+                .call_requiring("budget-media/v1", "budget.verdict", json!({}))
+                .await,
+            Err(PeerError::Unavailable)
+        ));
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(
+            transport.call("budget.verdict", json!({})).await.unwrap(),
+            [1]
+        );
+        assert_eq!(*log.lock().unwrap(), ["stack-owner:budget.verdict"]);
     }
 
     #[test]

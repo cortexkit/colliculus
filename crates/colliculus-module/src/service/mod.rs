@@ -10,8 +10,6 @@ mod handler;
 mod image_tool;
 mod lifecycle;
 mod manifest;
-// The tool dispatcher has not been wired to these helpers yet.
-#[allow(dead_code)]
 pub(crate) mod media_tools;
 pub(crate) mod routing_transport;
 mod sets;
@@ -29,9 +27,7 @@ pub use sets::{
 #[cfg(test)]
 mod tests;
 
-// Image generation for Alfonsos. Each call still checks at run time that
-// routing, prefrontal and Cingulate advertise the scoped access it needs, and
-// refuses before spending if one doesn't.
+// Every generation checks the required peers before spending.
 pub(crate) const IMAGE_TOOLS_ENABLED: bool = true;
 
 fn internal_error(message: &str) -> Refusal {

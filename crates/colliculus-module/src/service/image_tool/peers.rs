@@ -1,24 +1,15 @@
-use super::{Cancel, Code, ImageError, Subject};
 use crate::peers::{PeerError, PeerTransport};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use subc_client_rs::{
     consumer::{CallOptions, CloseRouteOptions, SubcConsumer},
     CatalogEntry, RouteHandle,
 };
 use subc_protocol::{scope::ScopeSelector, BindIdentity, RouteTarget};
-use tokio::time::{sleep_until, Instant};
-
-use super::release::PREFLIGHT;
-pub(super) const STEP: Duration = Duration::from_secs(5);
-const ATTRIBUTION: &str = "scope-on-behalf-of/v1";
-const WORKER_RUNS: &str = "worker-runs/v1";
-
-pub(super) const ARTIFACT_CAPABILITY: &str = "artifact-module-maker/v1";
 
 #[async_trait]
-pub(super) trait Peers: Send + Sync {
+pub(in crate::service) trait Peers: Send + Sync {
     async fn catalog(&self) -> Result<Vec<CatalogEntry>, PeerError>;
     async fn open(
         &self,
@@ -28,7 +19,7 @@ pub(super) trait Peers: Send + Sync {
     ) -> Result<Arc<dyn PeerTransport>, PeerError>;
 }
 
-pub(super) struct DaemonPeers(pub Arc<SubcConsumer>);
+pub(in crate::service) struct DaemonPeers(pub Arc<SubcConsumer>);
 
 #[async_trait]
 impl Peers for DaemonPeers {
@@ -54,7 +45,7 @@ impl Peers for DaemonPeers {
             let handle = consumer
                 .open_route_scoped(
                     RouteTarget::ManagementSurface { module_id },
-                    BindIdentity::new("colliculus-image", uuid::Uuid::new_v4().to_string()),
+                    BindIdentity::new("colliculus-media", uuid::Uuid::new_v4().to_string()),
                     scope,
                     CallOptions {
                         timeout: time,
@@ -98,8 +89,7 @@ impl PeerTransport for DaemonRoute {
             body,
             false,
             CallOptions {
-                // The application bounds reads; the coordinator can still receive a
-                // late admission grant and release it before closing this route.
+                // The caller shares one deadline across all of its preflight calls.
                 timeout: Duration::from_secs(u64::from(u32::MAX)),
                 ..Default::default()
             },
@@ -108,89 +98,5 @@ impl PeerTransport for DaemonRoute {
             .await
             .map(|reply| reply.into_body())
             .map_err(|error| PeerError::from_call_error(&error))
-    }
-}
-
-fn live<'a>(modules: &'a [CatalogEntry], module: &str) -> Option<&'a CatalogEntry> {
-    modules
-        .iter()
-        .find(|entry| entry.module_id == module && entry.is_running() && entry.nonce_verified)
-}
-
-fn declares(entry: &CatalogEntry, capability: &str) -> bool {
-    entry
-        .capabilities
-        .as_ref()
-        .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
-}
-
-pub(super) struct Preflight {
-    pub artifacts: Option<Arc<dyn PeerTransport>>,
-    pub routing: Arc<dyn PeerTransport>,
-}
-
-impl Preflight {
-    pub(super) async fn run(
-        peers: &dyn Peers,
-        subject: &Subject,
-        cancelled: &Cancel,
-    ) -> Result<Self, ImageError> {
-        let deadline = Instant::now() + PREFLIGHT;
-        let modules = step(
-            deadline,
-            cancelled,
-            Code::RouteUnavailable,
-            Code::RouteUnavailable,
-            peers.catalog(),
-        )
-        .await?;
-        if !live(&modules, "prefrontal").is_some_and(|entry| declares(entry, ARTIFACT_CAPABILITY)) {
-            return Err(Code::ArtifactUnavailable.into());
-        }
-        if !live(&modules, "striatum").is_some_and(|entry| {
-            declares(entry, ATTRIBUTION) && (!subject.worker || declares(entry, WORKER_RUNS))
-        }) {
-            return Err(Code::RouteUnavailable.into());
-        }
-        let open = |module, failure, timeout| async move {
-            let time = (deadline - Instant::now()).min(STEP);
-            step(
-                deadline,
-                cancelled,
-                failure,
-                timeout,
-                peers.open(module, subject.scope.clone(), time),
-            )
-            .await
-        };
-        let artifacts = if subject.worker {
-            None
-        } else {
-            Some(
-                open(
-                    "prefrontal",
-                    Code::ArtifactUnavailable,
-                    Code::RouteUnavailable,
-                )
-                .await?,
-            )
-        };
-        let routing = open("striatum", Code::RouteUnavailable, Code::RouteUnavailable).await?;
-        Ok(Self { artifacts, routing })
-    }
-}
-
-pub(super) async fn step<T>(
-    deadline: Instant,
-    cancelled: &Cancel,
-    failure: Code,
-    timeout: Code,
-    future: impl Future<Output = Result<T, PeerError>>,
-) -> Result<T, ImageError> {
-    tokio::select! {
-        biased;
-        _ = cancelled.wait() => Err(Code::TimedOut.into()),
-        _ = sleep_until(deadline.min(Instant::now() + STEP)) => Err(timeout.into()),
-        result = future => result.map_err(|_| failure.into()),
     }
 }

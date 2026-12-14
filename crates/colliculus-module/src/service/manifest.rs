@@ -39,23 +39,15 @@ pub const QUERIES: &[&str] = &[
 pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
-const AGENT_MEDIA_TOOLS: &[&str] = &[
-    "media_models",
-    "generate_video",
-    "generate_speech",
-    "transcribe_audio",
-    "media_task",
-    "media_cancel",
-];
-
 fn manifest_tools() -> Vec<Tool> {
-    std::iter::once(super::image_tool::manifest_tool())
-        .chain(AGENT_MEDIA_TOOLS.iter().map(|name| Tool {
+    super::media_tools::NAMES
+        .iter()
+        .map(|name| Tool {
             name: (*name).into(),
             description: None,
             execution_mode: subc_protocol::manifest::ExecutionMode::Unfenceable,
-            schema: serde_json::json!({"type": "object"}),
-        }))
+            schema: super::media_tools::schema(name),
+        })
         .collect()
 }
 
