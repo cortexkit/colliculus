@@ -4,18 +4,35 @@ use crate::{
     config::Config,
     peers::{PeerError, PeerTransport},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     budget::{Approval, Budget, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
-    jobs::EngineBinding,
+    jobs::{EngineBinding, Jobs, LaneOptions},
+    objects::Objects,
+    routing::StubRouting,
     store::Store,
 };
 use cortexkit_role_budget::{
     Covers, MediaRule, MediaScope, Period, ReleaseRequest, Scope, SpendLimit, Verdict,
     VerdictRequest,
 };
-use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
-use cortexkit_role_routing::media_choices::{MediaBilling, MediaChoicesAnswer, MediaEngineChoice};
+use cortexkit_role_media::{
+    describe::{Engine, Kind, LatencyClass},
+    jobs::{ImageOutput, JobOutput},
+    objects::MediaValue,
+};
+use cortexkit_role_routing::{
+    account::{
+        Account, AccountForAnswer, AccountForRequest, AccountMode, AccountPin, AccountReason,
+        AccountReasonCode, Admission,
+    },
+    media_choices::{MediaBilling, MediaChoicesAnswer, MediaEngineChoice},
+    select_engine::SelectedEngine,
+    select_media::SelectMediaAnswer,
+    wire::reply_body,
+};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::{
@@ -58,11 +75,14 @@ impl From<Verdict> for Reply {
 
 struct Fake {
     store: Arc<Mutex<Store>>,
-    local: bool,
+    engine: Engine,
     replies: Mutex<VecDeque<Reply>>,
     events: Mutex<Vec<String>>,
     requests: Mutex<Vec<VerdictRequest>>,
     progress: Mutex<Vec<Value>>,
+    opened: Mutex<Vec<Value>>,
+    finished: Mutex<Vec<Value>>,
+    artifacts: AtomicU64,
     open_failure: AtomicU8,
     without_card_tag: AtomicBool,
     block_open: AtomicBool,
@@ -92,14 +112,16 @@ impl Fake {
             assert_eq!(request.agent_id.as_deref(), Some("fixture-alfonso"));
             assert_eq!(request.project_id.as_deref(), Some("fixture-project"));
             assert_eq!(request.hold_id, None);
-            assert_eq!(request.max_cost_nanos, Some(250));
-            assert_eq!(request.est_cost_nanos, 250);
             let media = request.media.as_ref().unwrap();
-            assert_eq!(media.provider, PROVIDER);
-            assert_eq!(media.model, MODEL);
-            assert_eq!(media.output, "2 images, 512x512");
-            assert_eq!(task["input"]["prompt"], PROMPT);
-            assert_eq!(task["input"]["size"], "512x512");
+            assert_eq!(media.provider, self.engine.provider);
+            assert_eq!(media.model, self.engine.model);
+            if self.engine.kind == Kind::Image {
+                assert_eq!(request.max_cost_nanos, Some(250));
+                assert_eq!(request.est_cost_nanos, 250);
+                assert_eq!(media.output, "2 images, 512x512");
+                assert_eq!(task["input"]["prompt"], PROMPT);
+                assert_eq!(task["input"]["size"], "512x512");
+            }
         }
         self.requests.lock().unwrap().push(request);
         let reply = self
@@ -187,19 +209,42 @@ impl PeerTransport for Fake {
         self.event(method);
         let reply = match method {
             "route.media_choices" => {
-                assert_eq!(
-                    params,
-                    json!({"consumer":"colliculus.agent.image","kind":"image"})
-                );
-                let mut answer =
-                    MediaChoicesAnswer::new("fixture", "colliculus.agent.image", "image");
+                let kind = self.engine.kind.as_str();
+                let consumer = match self.engine.kind {
+                    Kind::Image => "colliculus.agent.image",
+                    Kind::Synthesize => "colliculus.agent.speech",
+                    _ => panic!("unsupported fixture engine"),
+                };
+                assert_eq!(params, json!({"consumer":consumer,"kind":kind}));
+                let mut answer = MediaChoicesAnswer::new("fixture", consumer, kind);
                 answer.engines.push(MediaEngineChoice::new(
-                    PROVIDER,
-                    MODEL,
-                    self.local,
+                    &self.engine.provider,
+                    &self.engine.model,
+                    self.engine.local,
                     MediaBilling::PerUse,
                 ));
                 json!(answer)
+            }
+            "route.select" => {
+                return Ok(reply_body(&SelectMediaAnswer::new(
+                    "fixture-decision",
+                    u64::MAX,
+                    SelectedEngine::new("colliculus", &self.engine),
+                ))
+                .unwrap());
+            }
+            "route.account_for" => {
+                return Ok(reply_body(&fixture_admission(params)).unwrap());
+            }
+            "route.account_observe" => {
+                return Ok(reply_body(&json!({"observation":{
+                    "id":"fixture-release","duplicate":false,"bound":true,"effects":[]
+                }}))
+                .unwrap());
+            }
+            "artifact.create" => {
+                let index = self.artifacts.fetch_add(1, Ordering::SeqCst) + 1;
+                json!({"result":{"artifact_id":format!("art_{index:016x}"),"sealed":true}})
             }
             "awaited_work.sync" => json!({"lost":[], "unknown":[]}),
             "awaited_work.open" => {
@@ -234,7 +279,13 @@ impl PeerTransport for Fake {
                     2 => return std::future::pending().await,
                     _ => {}
                 }
+                self.opened.lock().unwrap().push(params.clone());
                 json!({"item":{"key":id,"label":params["label"],"state":"open","opened_at_ms":0}})
+            }
+            "awaited_work.finish" => {
+                self.finished.lock().unwrap().push(params.clone());
+                json!({"item":{"key":params["key"],"label":"Make images",
+                    "state":params["outcome"],"opened_at_ms":0}})
             }
             "awaited_work.cancel" => {
                 let id = params["key"].as_str().unwrap();
@@ -253,6 +304,38 @@ impl PeerTransport for Fake {
         };
         Ok(serde_json::to_vec(&reply).unwrap())
     }
+}
+
+fn fixture_admission(params: Value) -> AccountForAnswer {
+    let request: AccountForRequest = serde_json::from_value(params).unwrap();
+    assert_eq!(request.decision_id.as_deref(), Some("fixture-decision"));
+    AccountForAnswer::new(
+        Admission {
+            id: request.admission_id,
+            state: "admitted".into(),
+        },
+        Account {
+            provider: request.provider,
+            account_id: "fixture-account".into(),
+            credential_id: "fixture-credential".into(),
+            method: "api_key".into(),
+        },
+        AccountPin::new(
+            "fixture-pin",
+            1,
+            120_000,
+            120_000,
+            120_000,
+            AccountMode::Admit,
+        ),
+        AccountReason {
+            code: AccountReasonCode::Decision,
+            decision_id: request.decision_id.unwrap(),
+            policy_version: "1".into(),
+            quota_fetched_at_ms: None,
+            quota_age_band: "fresh".into(),
+        },
+    )
 }
 
 fn record(store: &Mutex<Store>, id: &str) -> Option<Value> {
@@ -296,18 +379,48 @@ struct Fixture {
     fake: Arc<Fake>,
     clock: Arc<TestClock>,
     budget: Budget,
+    bindings: Arc<RwLock<Vec<EngineBinding>>>,
     handler: Handler,
 }
 
 impl Fixture {
     fn new(local: bool, enabled: bool, priced: bool, replies: Vec<Reply>) -> Self {
+        Self::for_engine(
+            Engine::new(
+                Kind::Image,
+                PROVIDER.into(),
+                MODEL.into(),
+                local,
+                vec!["image/png".into()],
+                LatencyClass::Interactive,
+            )
+            .with_sizes(vec!["512x512".into()]),
+            enabled,
+            priced.then_some((
+                "rate.output_image.per_image",
+                Rate {
+                    units: 125,
+                    exponent: 9,
+                    per: 1,
+                },
+            )),
+            replies,
+        )
+    }
+
+    fn for_engine(
+        engine: Engine,
+        enabled: bool,
+        rate: Option<(&str, Rate)>,
+        replies: Vec<Reply>,
+    ) -> Self {
         let store = Arc::new(Mutex::new(Store::in_memory().unwrap()));
         store
             .lock()
             .unwrap()
             .migrate(catalog::migrations())
             .unwrap();
-        if priced {
+        if let Some((key, rate)) = rate {
             let answer = CatalogAnswer {
                 resolved_at_ms: None,
                 value: CatalogValue::Entry(PriceEntry {
@@ -315,28 +428,30 @@ impl Fixture {
                     wire_api: None,
                     price_states: Default::default(),
                     pricing: Pricing {
-                        usd: [(
-                            "rate.output_image.per_image".into(),
-                            Rate {
-                                units: 125,
-                                exponent: 9,
-                                per: 1,
-                            },
-                        )]
-                        .into(),
+                        usd: [(key.into(), rate)].into(),
                         ..Pricing::default()
                     },
                 }),
             };
-            catalog::apply(&store.lock().unwrap(), PROVIDER, MODEL, &answer).unwrap();
+            catalog::apply(
+                &store.lock().unwrap(),
+                &engine.provider,
+                &engine.model,
+                &answer,
+            )
+            .unwrap();
         }
+        let bindings = Arc::new(RwLock::new(vec![EngineBinding::from(engine.clone())]));
         let fake = Arc::new(Fake {
             store,
-            local,
+            engine,
             replies: Mutex::new(replies.into()),
             events: Default::default(),
             requests: Default::default(),
             progress: Default::default(),
+            opened: Default::default(),
+            finished: Default::default(),
+            artifacts: Default::default(),
             open_failure: AtomicU8::new(0),
             without_card_tag: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
@@ -353,6 +468,7 @@ impl Fixture {
             fake,
             clock,
             budget,
+            bindings,
             handler: super::super::tests::fake_handler(),
         };
         fixture.handler = fixture.handler_for(Config::default());
@@ -360,35 +476,59 @@ impl Fixture {
     }
 
     fn handler_for(&self, config: Config) -> Handler {
+        self.handler_with_lane(config, None)
+    }
+
+    fn handler_with_lane(
+        &self,
+        config: Config,
+        lane: Option<media_tools::runner::RunLane>,
+    ) -> Handler {
         let store = self.fake.store.clone();
         let catalog = Arc::new(CatalogService::new(
             store.clone(),
             Arc::new(CatalogClient::new(self.fake.clone())),
         ));
-        let bindings = Arc::new(RwLock::new(vec![EngineBinding::from(
-            Engine::new(
-                Kind::Image,
-                PROVIDER.into(),
-                MODEL.into(),
-                self.fake.local,
-                vec!["image/png".into()],
-                LatencyClass::Interactive,
-            )
-            .with_sizes(vec!["512x512".into()]),
-        )]));
         let tools = MediaTools::new(
             media_tools::admission::Inputs {
                 config,
                 clock: self.clock.clone(),
                 store,
                 budget: self.budget.clone(),
-                bindings,
+                bindings: self.bindings.clone(),
                 catalog,
             },
             Arc::new(self.fake.clone()),
         )
         .unwrap();
+        let tools = match lane {
+            Some(lane) => tools.with_test_lane(lane),
+            None => tools,
+        };
         super::super::tests::fake_handler().with_media_tools(Arc::new(tools))
+    }
+
+    fn attach_lane(&mut self) -> Arc<Jobs> {
+        let store = &self.fake.store;
+        for migrations in [
+            colliculus_core::jobs::migrations(),
+            colliculus_core::objects::migrations(),
+        ] {
+            store.lock().unwrap().migrate(migrations).unwrap();
+        }
+        let objects = Arc::new(Objects::new(store.clone(), self.clock.clone()));
+        let jobs = Arc::new(Jobs::with_shared_engines(
+            store.clone(),
+            self.clock.clone(),
+            self.bindings.clone(),
+            LaneOptions::default(),
+            objects.clone(),
+            Arc::new(StubRouting),
+            None,
+        ));
+        let lane = media_tools::runner::RunLane::new(jobs.clone(), jobs.clone(), objects);
+        self.handler = self.handler_with_lane(Config::default(), Some(lane));
+        jobs
     }
 
     async fn call(
@@ -481,6 +621,347 @@ fn declined() -> Verdict {
 
 fn pending_without_card() -> Reply {
     Reply::Wire(json!({"result":{"decision":"pending","limit":limit()}}))
+}
+
+#[tokio::test]
+async fn pinned_catalog_lists_six_tools_and_serves_the_guide_without_direct_tools() {
+    use cortexkit_role_tool_provider::catalog::{CatalogAnswer, MAX_GUIDE_BYTES};
+    use subc_protocol::call_mode::CallMode;
+
+    let f = Fixture::new(true, false, false, vec![]);
+    let tools = json!([
+        "generate_image",
+        "media_models",
+        "generate_video",
+        "generate_speech",
+        "transcribe_audio",
+        "media_task",
+        "media_cancel"
+    ]);
+    let (error, answer) = f
+        .head("tool.catalog", json!({"params":{"tools":tools}}))
+        .await;
+    assert_eq!(error, None);
+    let catalog: CatalogAnswer = serde_json::from_value(answer).unwrap();
+    assert_eq!(
+        catalog
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "generate_image",
+            "media_models",
+            "generate_video",
+            "generate_speech",
+            "media_task",
+            "media_cancel"
+        ]
+    );
+    for tool in &catalog.tools {
+        assert_eq!(
+            tool.modes.as_deref(),
+            Some([CallMode::Classic, CallMode::Codemode].as_slice())
+        );
+    }
+    assert_eq!(catalog.capability_guides.len(), 1);
+    let guide = &catalog.capability_guides["colliculus:media/v1"];
+    assert_eq!(guide.title.as_deref(), Some("Make media"));
+    assert!(!guide.summary.as_deref().unwrap().is_empty());
+    assert!(guide.guide.len() <= MAX_GUIDE_BYTES);
+
+    let (error, answer) = f
+        .head(
+            "tool.catalog",
+            json!({"params":{"tools":tools,"direct":[]}}),
+        )
+        .await;
+    assert_eq!(error, None);
+    let pinned: CatalogAnswer = serde_json::from_value(answer).unwrap();
+    assert!(pinned.tools.is_empty());
+    assert_eq!(pinned.capability_guides, catalog.capability_guides);
+    assert_ne!(pinned.catalog_digest, catalog.catalog_digest);
+
+    for params in [json!({}), json!({"tools":["transcribe_audio"]})] {
+        let (error, answer) = f.head("tool.catalog", json!({"params":params})).await;
+        assert_eq!(error, None);
+        let omitted: CatalogAnswer = serde_json::from_value(answer).unwrap();
+        assert!(omitted.tools.is_empty());
+        assert!(omitted.capability_guides.is_empty());
+    }
+    for (params, field) in [
+        (json!({"tools":[]}), "params.tools"),
+        (json!({"tools":["unknown"]}), "params.tools[0]"),
+        (
+            json!({"tools":["media_models"], "direct":["media_task"]}),
+            "params.direct[0]",
+        ),
+        (json!({"direct":[]}), "params.direct"),
+    ] {
+        let (error, detail) = f.head("tool.catalog", json!({"params":params})).await;
+        assert_eq!(error.as_deref(), Some("invalid_request"));
+        assert_eq!(detail["field"], field);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn guide_client_replays_speech_prices_and_starts_the_listed_request() {
+    for (provider, model, key, costs) in [
+        (
+            "fish-audio",
+            "s3-pro",
+            "rate.input.per_utf8_byte",
+            [2_334, 2_334],
+        ),
+        ("rime", "coda", "rate.output_audio.per_second", [234, 468]),
+    ] {
+        let engine = &crate::budget::engine_row(&Kind::Synthesize, provider, model)
+            .unwrap()
+            .engine;
+        let f = Fixture::for_engine(
+            engine.clone(),
+            true,
+            Some((
+                key,
+                Rate {
+                    units: 7,
+                    exponent: 9,
+                    per: 3,
+                },
+            )),
+            vec![ask("speech-card").into()],
+        );
+        // A caller needs only the public fields in the listing and the recipe
+        // from the guide; it doesn't use the estimator or the internal model types.
+        let (error, listing) = f.head("media_models", json!({"kind":"speech"})).await;
+        assert_eq!(error, None);
+        let model = &listing["models"][0];
+        let length = model["typical_output"]["ascii_characters"]
+            .as_u64()
+            .unwrap() as usize;
+        let text: String = "This is a speech sample. "
+            .chars()
+            .cycle()
+            .take(length)
+            .collect();
+        let number = |value: &Value| u128::from(value.as_u64().unwrap());
+        let mut estimate = 0;
+        let mut output_priced = false;
+        for quantity in model["quantities"].as_array().unwrap() {
+            let key = quantity["key"].as_str().unwrap();
+            let rate = &model["prices"][key];
+            let numerator = number(&rate["units"]) * number(&quantity["quantity"]) * 10u128.pow(9);
+            let divisor = 10u128.pow(number(&rate["exponent"]) as u32)
+                * number(&rate["per"])
+                * number(&quantity["denominator"]);
+            estimate += numerator.div_ceil(divisor);
+            output_priced |= key.starts_with("rate.output_audio");
+        }
+        let maximum = estimate * if output_priced { 2 } else { 1 };
+        assert_eq!([estimate, maximum], costs);
+        assert_eq!(number(&model["est_cost_nanos"]), estimate);
+        assert_eq!(number(&model["max_cost_nanos"]), maximum);
+        let (error, started) = f.head("generate_speech", json!({
+            "provider":model["provider"], "model":model["model"], "voice":model["voices"][0], "text":text
+        })).await;
+        assert_eq!(error, None);
+        assert_eq!(started["status"], "waiting_approval");
+        let requests = f.fake.requests.lock().unwrap();
+        let [verdict] = requests.as_slice() else {
+            panic!("expected one verdict")
+        };
+        assert_eq!(u128::from(verdict.est_cost_nanos), estimate);
+        assert_eq!(verdict.max_cost_nanos.map(u128::from), Some(maximum));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
+    let mut approved = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            ask("example-card").into(),
+            Verdict::allow_with_hold("fixture-hold", 60_000).into(),
+        ],
+    );
+    let jobs = approved.attach_lane();
+    let (error, instant) = approved.image().await;
+    assert_eq!(error, None);
+    let id = instant["task_id"].as_str().unwrap();
+    let waiting = sample_status(&approved, id, "waiting_approval").await;
+    let opened = {
+        let opened = approved.fake.opened.lock().unwrap();
+        let [open] = opened.as_slice() else {
+            panic!("expected one awaited-work open")
+        };
+        open.clone()
+    };
+    assert_eq!(instant["status"], "waiting_approval");
+    assert_eq!(opened["key"], id);
+    assert_eq!(opened["card_id"], "example-card");
+    assert_eq!(opened["card_id"], waiting["card_id"]);
+    assert_eq!(opened["card_id"], instant["card_id"]);
+
+    // Let approval and admission run normally; only the vendor result is synthetic.
+    approved.tick(30_000).await;
+    approved.tick(30_000).await;
+    finish_sample_image(&approved, &jobs, id).await;
+    approved.tick(30_100).await;
+    finish_sample_image(&approved, &jobs, id).await;
+    approved.tick(30_200).await;
+    let succeeded = sample_status(&approved, id, "succeeded").await;
+    let success_finish = sample_finish(&approved, id, "done");
+    let artifacts: Vec<_> = succeeded["artifact_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_eq!(artifacts.len(), 2);
+    assert_eq!(
+        success_finish["summary"],
+        format!("Made 2 images: {}", artifacts.join(", "))
+    );
+
+    let mut denied = Fixture::new(
+        false,
+        true,
+        true,
+        vec![ask("example-denied-card").into(), declined().into()],
+    );
+    denied.attach_lane();
+    let (error, denied_reply) = denied.image().await;
+    assert_eq!(error, None);
+    let denied_id = denied_reply["task_id"].as_str().unwrap();
+    denied.tick(30_000).await;
+    denied.tick(30_000).await;
+    let failed = sample_status(&denied, denied_id, "failed").await;
+    let failure_finish = sample_finish(&denied, denied_id, "failed");
+    assert_eq!(failed["code"], "declined");
+    assert_eq!(failed["message"], ToolCode::Declined.message());
+    assert_eq!(
+        failure_finish["summary"],
+        format!("declined: {}", failed["message"].as_str().unwrap())
+    );
+
+    let local = Fixture::new(true, false, false, vec![]);
+    let (error, local_reply) = local.image().await;
+    assert_eq!(error, None);
+    let local_id = local_reply["task_id"].as_str().unwrap();
+    let local_status = sample_status(&local, local_id, "accepted").await;
+    assert!(local_status.get("est_cost_nanos").is_none());
+    assert!(local_status.get("max_cost_nanos").is_none());
+
+    let mut samples = json!({
+        "sample_set":"agent-media-tools-v1",
+        "consumers":["CKDESK","CKIOS"],
+        "waiting":{
+            "generate_image_reply":instant,
+            "media_task_reply":waiting,
+            "awaited_work_open":{"method":"awaited_work.open","params":opened}
+        },
+        "succeeded":{
+            "media_task_reply":succeeded,
+            "awaited_work_finish":{"method":"awaited_work.finish","params":success_finish}
+        },
+        "failed":{
+            "media_task_reply":failed,
+            "awaited_work_finish":{"method":"awaited_work.finish","params":failure_finish}
+        },
+        "local":{"media_task_reply":local_status}
+    });
+    // Replace only random IDs; keep all other wire values, including summaries.
+    let instance = opened["instance"].as_str().unwrap();
+    assert_eq!(success_finish["instance"], instance);
+    assert_eq!(failure_finish["instance"], instance);
+    normalize_sample_ids(
+        &mut samples,
+        &[
+            (id, "colliculus-00000000-0000-4000-8000-000000000001"),
+            (denied_id, "colliculus-00000000-0000-4000-8000-000000000002"),
+            (local_id, "colliculus-00000000-0000-4000-8000-000000000003"),
+            (instance, "00000000-0000-4000-8000-000000000004"),
+        ],
+    );
+    let actual = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agent-media-tools-v1/exchanges.json");
+    if std::env::var_os("COLLICULUS_REGENERATE_AGENT_MEDIA_TOOL_SAMPLES").as_deref()
+        == Some("1".as_ref())
+    {
+        std::fs::write(&path, &actual).unwrap();
+    }
+    let expected = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        actual,
+        expected,
+        "{} drifted; see the fixture README",
+        path.display()
+    );
+}
+
+async fn sample_status(f: &Fixture, id: &str, status: &str) -> Value {
+    let (error, reply) = f.head("media_task", json!({"task_id":id})).await;
+    assert_eq!(error, None);
+    assert_eq!(reply["task_id"], id);
+    assert_eq!(reply["status"], status);
+    reply
+}
+
+fn sample_finish(f: &Fixture, id: &str, outcome: &str) -> Value {
+    let requests = f.fake.finished.lock().unwrap();
+    let [finish] = requests.as_slice() else {
+        panic!("expected one awaited-work finish")
+    };
+    assert_eq!(finish["key"], id);
+    assert_eq!(finish["outcome"], outcome);
+    finish.clone()
+}
+
+async fn finish_sample_image(f: &Fixture, jobs: &Jobs, task: &str) {
+    let job: String = f
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT id FROM jobs WHERE budget_request_id = ?1 AND status = 'queued'",
+            [task],
+            |row| row.get(0),
+        )
+        .expect("approved task did not queue its next child");
+    let bytes = b"sample image data";
+    let image = MediaValue::new(
+        "image/png".into(),
+        bytes.len() as u64,
+        format!("{:x}", Sha256::digest(bytes)),
+    )
+    .with_data(STANDARD.encode(bytes))
+    .with_width(512)
+    .with_height(512);
+    jobs.finish(&job, Ok(JobOutput::Image(ImageOutput::new(vec![image]))))
+        .await
+        .unwrap();
+}
+
+fn normalize_sample_ids(value: &mut Value, ids: &[(&str, &str)]) {
+    match value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| normalize_sample_ids(value, ids)),
+        Value::Object(values) => values
+            .values_mut()
+            .for_each(|value| normalize_sample_ids(value, ids)),
+        Value::String(value) => {
+            if let Some((_, stable)) = ids.iter().find(|(actual, _)| value == actual) {
+                *value = (*stable).into();
+            }
+        }
+        _ => {}
+    }
 }
 
 #[tokio::test(start_paused = true)]
