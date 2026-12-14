@@ -12,7 +12,7 @@ mod restart;
 pub(super) mod runner;
 pub(super) mod scope;
 mod store;
-pub(super) mod transcribe;
+mod transcribe;
 mod verdict;
 
 use cortexkit_role_media::describe::Kind;

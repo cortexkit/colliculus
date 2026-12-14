@@ -187,7 +187,7 @@ impl image_tool::Peers for Arc<Fake> {
             capabilities.push("awaited-work-card/v1");
         }
         if self.audio.read_capable.load(Ordering::SeqCst) {
-            capabilities.push(media_tools::transcribe::READ_CAPABILITY);
+            capabilities.push("artifact-module-reader/v1");
         }
         Ok(vec![
             catalog_module("prefrontal", capabilities),

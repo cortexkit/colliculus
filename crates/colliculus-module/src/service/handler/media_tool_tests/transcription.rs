@@ -8,6 +8,7 @@ const OWN: &str = "art_0000000000000030";
 const FOREIGN: &str = "art_0000000000000031";
 const PROJECT: &str = "art_0000000000000032";
 const PCM: &str = "audio/L16;rate=16000;channels=1";
+const PEER_RANGE_MAX: u64 = 1_048_576;
 const STAT_CAPTURE: &str =
     include_str!("../../../../tests/fixtures/peers/artifact-reads/stat.json");
 const FOREIGN_CAPTURE: &str =
@@ -21,6 +22,7 @@ pub(super) struct AudioPeer {
     files: Mutex<BTreeMap<&'static str, File>>,
     reads: Mutex<Vec<Value>>,
     stall_range: AtomicBool,
+    refuse_range: AtomicBool,
     stat_digest: Mutex<Option<String>>,
 }
 
@@ -81,6 +83,11 @@ impl AudioPeer {
             json!({"artifactId":id,"offset":offset,"length":length})
         );
         assert!(length > 0);
+        if length as u64 > PEER_RANGE_MAX || self.refuse_range.load(Ordering::SeqCst) {
+            return Err(PeerError::Refused(json!({
+                "code":"range_too_large","detail":{"maxLength":PEER_RANGE_MAX}
+            })));
+        }
         Ok(file.bytes[offset..offset + length].to_vec())
     }
 }
@@ -167,6 +174,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
         );
         let before = f.fake.audio.reads.lock().unwrap().clone();
         assert_reads(id, size, &before);
+        assert_eq!(before[1]["params"]["length"], size.min(PEER_RANGE_MAX));
         assert_eq!(
             f.events(),
             [
@@ -264,7 +272,7 @@ fn assert_reads(id: &str, size: u64, reads: &[Value]) {
     let mut offset = 0;
     for range in &reads[1..] {
         let length = range["params"]["length"].as_u64().unwrap();
-        assert!((1..=256 * 1024).contains(&length));
+        assert!((1..=PEER_RANGE_MAX).contains(&length));
         assert_eq!(
             *range,
             json!({"method":"artifact.read_range","params":{"artifactId":id,"offset":offset,"length":length}})
@@ -373,8 +381,14 @@ async fn transcription_requires_the_runtime_read_capability() {
 }
 
 #[tokio::test]
-async fn transcription_rejects_digest_mime_and_duration_changes_before_submission() {
-    for change in ["digest", "range digest", "mime", "duration"] {
+async fn transcription_rejects_changed_or_unreadable_audio_before_submission() {
+    for change in [
+        "digest",
+        "range digest",
+        "mime",
+        "duration",
+        "range too large",
+    ] {
         let mut f = fixture(
             vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
             None,
@@ -412,6 +426,7 @@ async fn transcription_rejects_digest_mime_and_duration_changes_before_submissio
                     )
                     .unwrap();
             }
+            "range too large" => f.fake.audio.refuse_range.store(true, Ordering::SeqCst),
             _ => unreachable!(),
         }
         f.tick(0).await;

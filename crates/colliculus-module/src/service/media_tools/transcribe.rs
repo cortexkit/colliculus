@@ -25,14 +25,12 @@ use crate::{
 use super::{
     admission::{MediaTools, Subject},
     codes::Code,
-    scope::ScopeError,
+    scope::{refusal, ScopeError},
     store::Task,
 };
 
-// Confirm the catalog capability name against the published artifact provider.
-pub(in crate::service) const READ_CAPABILITY: &str = "artifact-read/v1";
-// Confirm the range ceiling against the published artifact provider.
-const READ_RANGE_MAX: u64 = 256 * 1024;
+pub(super) const READ_CAPABILITY: &str = "artifact-module-reader/v1";
+const READ_RANGE_MAX: u64 = 1_048_576;
 const TRANSCRIBE_READ_MAX: u64 = 25 * 1024 * 1024;
 const STAT: &str = "artifact.stat";
 const READ_RANGE: &str = "artifact.read_range";
@@ -273,7 +271,17 @@ async fn read_artifact(
                 READ_RANGE,
                 json!({"artifactId":id,"offset":offset,"length":length}),
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                // Reopening the artifact route cannot make an oversized range valid.
+                if refusal(error) == Some("range_too_large") {
+                    tracing::error!(
+                        artifact_id = %id,
+                        code = "range_too_large",
+                        "transcription read range exceeds the provider limit"
+                    );
+                }
+            })?;
         if chunk.len() as u64 != length {
             return Err(PeerError::InvalidReply);
         }
