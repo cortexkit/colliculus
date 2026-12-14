@@ -1,4 +1,4 @@
-use super::{consent, Cancel, Code, ImageError, Subject};
+use super::{Cancel, Code, ImageError, Subject};
 use crate::peers::{PeerError, PeerTransport};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -14,9 +14,6 @@ use super::release::PREFLIGHT;
 pub(super) const STEP: Duration = Duration::from_secs(5);
 const ATTRIBUTION: &str = "scope-on-behalf-of/v1";
 const WORKER_RUNS: &str = "worker-runs/v1";
-pub(super) const CARD_PRESENCE: &str = "card-presence/v1";
-pub(super) const CARD_NO_ANSWER: &str = "card-no-answer/v1";
-const CARD_REQUESTER: &str = "card-requester-colliculus/v1";
 
 pub(super) const ARTIFACT_CAPABILITY: &str = "artifact-module-maker/v1";
 
@@ -130,15 +127,12 @@ fn declares(entry: &CatalogEntry, capability: &str) -> bool {
 pub(super) struct Preflight {
     pub artifacts: Option<Arc<dyn PeerTransport>>,
     pub routing: Arc<dyn PeerTransport>,
-    pub card: Option<consent::Card>,
 }
 
 impl Preflight {
     pub(super) async fn run(
         peers: &dyn Peers,
         subject: &Subject,
-        args: &super::Arguments,
-        ask: bool,
         cancelled: &Cancel,
     ) -> Result<Self, ImageError> {
         let deadline = Instant::now() + PREFLIGHT;
@@ -182,35 +176,7 @@ impl Preflight {
             )
         };
         let routing = open("striatum", Code::RouteUnavailable, Code::RouteUnavailable).await?;
-        let card = if ask {
-            let cingulate = live(&modules, "cingulate")
-                .filter(|entry| declares(entry, CARD_REQUESTER))
-                .ok_or(Code::ApprovalUnavailable)?;
-            let peer = open(
-                "cingulate",
-                Code::ApprovalUnavailable,
-                Code::ApprovalUnavailable,
-            )
-            .await?;
-            Some(
-                consent::Card::file(
-                    peer,
-                    deadline,
-                    cancelled,
-                    args,
-                    declares(cingulate, CARD_PRESENCE),
-                    declares(cingulate, CARD_NO_ANSWER),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            artifacts,
-            routing,
-            card,
-        })
+        Ok(Self { artifacts, routing })
     }
 }
 

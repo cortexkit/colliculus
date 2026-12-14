@@ -1,0 +1,114 @@
+use cortexkit_role_agent_orchestrator::{
+    replies::{ItemReply, ListReply, SyncReply},
+    request::Request,
+};
+use cortexkit_role_budget::Verdict;
+use cortexkit_role_routing::media_choices::{
+    check_media_choices, parse_media_choices_request, MediaChoicesAnswer, MediaChoicesRequest,
+};
+use serde_json::Value;
+
+macro_rules! peer_sample {
+    ($path:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/peers/",
+            $path
+        ))
+    };
+}
+
+#[test]
+fn spending_tracker_samples_decode_with_the_pinned_budget_contract() {
+    // The exported samples contain the verdict payload without the result envelope.
+    let decode = |bytes: &[u8]| serde_json::from_slice::<Verdict>(bytes).unwrap();
+    for sample in [
+        peer_sample!("budget-media-v1.2/default-ask.reply.json").as_slice(),
+        peer_sample!("budget-media-v1.2/rule-ask.reply.json"),
+        peer_sample!("budget-media-v1.2/allowance-exhausted.reply.json"),
+    ] {
+        assert!(
+            matches!(decode(sample), Verdict::Ask { card_id, .. } if card_id == "example-card")
+        );
+    }
+    assert!(matches!(
+        decode(peer_sample!("budget-media-v1.2/allowance-allow.reply.json")),
+        Verdict::Allow { hold_id: Some(id), .. } if id == "example-hold"
+    ));
+    assert!(matches!(
+        decode(peer_sample!("budget-media-v1.2/ordinary-limit.reply.json")),
+        Verdict::Refuse { .. }
+    ));
+    assert!(matches!(
+        decode(peer_sample!("budget-media-v1.2/ordinary-limit-only.reply.json")),
+        Verdict::Pending { card_id, .. } if card_id == "example-card"
+    ));
+    assert!(matches!(
+        decode(peer_sample!("budget-media-v1.2/stack.reply.json")),
+        Verdict::Allow { hold_id: Some(id), .. } if id == "example-stack-hold"
+    ));
+}
+
+#[test]
+fn routing_media_choices_samples_decode_and_match_their_requests() {
+    let vectors: Value =
+        serde_json::from_slice(peer_sample!("route-media-choices/route-media-choices.json"))
+            .unwrap();
+    let requests = vectors["requests"].as_array().unwrap();
+    let answers = vectors["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 3);
+    for case in answers {
+        let request = requests
+            .iter()
+            .find(|r| r["name"] == case["request"])
+            .unwrap();
+        let request: MediaChoicesRequest = parse_media_choices_request(&request["params"]).unwrap();
+        let answer: MediaChoicesAnswer = serde_json::from_value(case["answer"].clone()).unwrap();
+        check_media_choices(&request, &answer).unwrap();
+    }
+    let refused = vectors["refused"].as_array().unwrap();
+    assert!(!refused.is_empty());
+    for case in refused {
+        let refusal = parse_media_choices_request(&case["params"]).unwrap_err();
+        assert_eq!(
+            refusal.code.as_str(),
+            case["refusal"]["code"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn awaited_work_samples_decode_all_operations_and_preserve_card_ids() {
+    let requests: Value =
+        serde_json::from_slice(peer_sample!("awaited-work/requests.json")).unwrap();
+    let decode_request = |sample: &Value| {
+        let request: Request = serde_json::from_value(sample.clone()).unwrap();
+        request.validate().unwrap();
+        request
+    };
+    let methods: Vec<_> = requests["valid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sample| decode_request(sample).method())
+        .collect();
+    assert_eq!(methods, cortexkit_role_agent_orchestrator::REQUIRED_OPS);
+    assert!(matches!(
+        decode_request(&requests["open_card_id"]),
+        Request::Open(params) if params.card_id.as_deref() == Some("card!7~")
+    ));
+    assert!(matches!(
+        decode_request(&requests["progress_card_id"]),
+        Request::Progress(params) if params.card_id.as_deref() == Some("card!7~")
+    ));
+
+    let replies: Value = serde_json::from_slice(peer_sample!("awaited-work/replies.json")).unwrap();
+    let items: Vec<ItemReply> = serde_json::from_value(replies["item"].clone()).unwrap();
+    let sync: Vec<SyncReply> = serde_json::from_value(replies["sync"].clone()).unwrap();
+    let list: Vec<ListReply> = serde_json::from_value(replies["list"].clone()).unwrap();
+    assert!(items
+        .iter()
+        .any(|entry| entry.item.card_id.as_deref() == Some("card!7~")));
+    assert_eq!(sync[0].lost, ["work!42~"]);
+    assert_eq!(list[0].items[0].key, "work!42~");
+}

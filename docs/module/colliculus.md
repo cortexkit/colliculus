@@ -46,7 +46,6 @@ What you need:
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
 - **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, and local programs on the computer. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
-- **Approvals:** At Locked, Voice and Media asks before an Alfonso makes images. It does not ask before the other media jobs. Spending is limited by your provider accounts and by AI Model Routing.
 - **Known limits:** speech providers receive what you say. Calls run on your OpenAI account's realtime model and cost the most of these features: as of December 2026, about $0.14 for a short call, against about a tenth of a cent for a 30-second voice message.
 
 ## Settings
@@ -57,11 +56,11 @@ If the new file is absent at startup, Voice and Media converts a valid `cortexki
 
 ### `/privacy/transcribe`
 
-The privacy choice for voice messages. If you set it, give both of its fields.
+The privacy choice for voice messages and audio Alfonso transcribes. If you set it, give both of its fields.
 
 ### `/privacy/transcribe/media`
 
-Where voice message audio may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps it on your devices, and the phone transcribes it itself.
+Where audio for voice messages and Alfonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices. For voice messages, the phone then transcribes the audio itself.
 
 ### `/privacy/transcribe/bias_remote`
 
@@ -81,19 +80,15 @@ Controls whether any cloud engine may receive the name list with live dictation.
 
 ### `/privacy/image`
 
-When unset, images use `media: remote_allowed` and `bias_remote: false` at every safety level, with no fallback to `/privacy/transcribe`. At Locked, the `/image/approval` card is the gate. If you set an image privacy rule, give both fields below.
+When unset, images use `media: remote_allowed` and `bias_remote: false` at every safety level, with no fallback to `/privacy/transcribe`. If you set an image privacy rule, give both fields below.
 
 ### `/privacy/image/media`
 
-`remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests before any card because there is no local image engine. Allowing a card never overrides `local_only`.
+`remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests if no local image engine is available.
 
 ### `/privacy/image/bias_remote`
 
 Not used: an image prompt carries no name list.
-
-### `/image/approval`
-
-`card` asks once per image request, even when it asks for several images; `none` runs without asking. Locked uses `card`; the other safety levels default to `none`.
 
 You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
 

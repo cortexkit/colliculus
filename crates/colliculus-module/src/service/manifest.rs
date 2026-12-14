@@ -1,7 +1,7 @@
 use subc_protocol::manifest::{
     build_provenance, BuildGitShaAbsenceReason, CapabilityDeclarations, Concurrency,
     ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
-    OperationPayload, ProviderRole,
+    OperationPayload, ProviderRole, Tool,
 };
 use subc_protocol::peer::OPERATOR_APP_CAPABILITY;
 use subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY;
@@ -38,6 +38,26 @@ pub const QUERIES: &[&str] = &[
 // Module management operations are deliberately outside the media role contract.
 pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
+
+const AGENT_MEDIA_TOOLS: &[&str] = &[
+    "media_models",
+    "generate_video",
+    "generate_speech",
+    "transcribe_audio",
+    "media_task",
+    "media_cancel",
+];
+
+fn manifest_tools() -> Vec<Tool> {
+    std::iter::once(super::image_tool::manifest_tool())
+        .chain(AGENT_MEDIA_TOOLS.iter().map(|name| Tool {
+            name: (*name).into(),
+            description: None,
+            execution_mode: subc_protocol::manifest::ExecutionMode::Unfenceable,
+            schema: serde_json::json!({"type": "object"}),
+        }))
+        .collect()
+}
 
 /// The operations a paired phone, or a desktop app paired from another
 /// computer, may call through Connected Devices:
@@ -125,10 +145,7 @@ pub(super) fn manifest_for(
                     concurrency: Concurrency::ModuleManaged,
                 },
                 ProviderRole::ToolProvider {
-                    tools: image_tools_enabled
-                        .then(super::image_tool::manifest_tool)
-                        .into_iter()
-                        .collect(),
+                    tools: image_tools_enabled.then(manifest_tools).unwrap_or_default(),
                     identity_scope: vec![],
                     concurrency: Concurrency::ModuleManaged,
                     emits_push: false,
@@ -188,12 +205,12 @@ pub(super) fn manifest_for(
 
 pub(super) fn role_declarations(
     catalog: &crate::describe::EngineCatalog,
-    image_tools_enabled: bool,
+    _image_tools_enabled: bool,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
 {
     let declaration =
         serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
-    let consumers = serde_json::to_value(consumer_declarations(image_tools_enabled))
+    let consumers = serde_json::to_value(consumer_declarations())
         .map_err(|_| internal_error("consumer encoding"))?;
     let object = |value: serde_json::Value, what| {
         value
@@ -234,26 +251,18 @@ fn realtime_ladder(purpose: cortexkit_role_media::realtime::RealtimePurpose) -> 
         .collect()
 }
 
-/// Each consumer lists Callosum, which relays phone selections under the module
-/// ID verified by the daemon. Colliculus can select for its own image tool calls
-/// when enabled; other media requests use the app's routing decision.
-pub(super) fn consumer_declarations(
-    image_tools_enabled: bool,
-) -> cortexkit_role_routing::ConsumerDeclarations {
+pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
     use cortexkit_role_media::realtime::RealtimePurpose;
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
         placement::Kind,
     };
-    let consumer = |name: &str, kind| {
-        let mut selectors = vec!["callosum".into()];
-        if image_tools_enabled && kind == Kind::Image {
-            selectors.push("colliculus".into());
-        }
-        ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
+    // Only Colliculus can select on behalf of an Alfonso for the media tools.
+    let agent = |name: &str, kind| {
+        ConsumerDeclaration::new(format!("colliculus.agent.{name}")).with_defaults(
             DemandDefaults::new()
                 .with_kind(kind)
-                .with_selectors(selectors),
+                .with_selectors(vec!["colliculus".into()]),
         )
     };
     let realtime = |name: &str, purpose: RealtimePurpose| {
@@ -282,9 +291,10 @@ pub(super) fn consumer_declarations(
                 ])
                 .with_iq(VOICE_MESSAGE_LEVEL),
         ),
-        consumer("speech", Kind::Synthesize),
-        consumer("image", Kind::Image),
-        consumer("video", Kind::Video),
+        agent("image", Kind::Image),
+        agent("video", Kind::Video),
+        agent("speech", Kind::Synthesize),
+        agent("transcription", Kind::Transcribe),
         // Computer dictation has no routing name yet. Its callers must be local,
         // and Callosum, the only selector these names list, is refused there;
         // no local app selects today. A name is added with its first selector.

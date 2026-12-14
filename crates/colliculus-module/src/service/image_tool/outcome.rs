@@ -20,8 +20,6 @@ codes! {
     InvalidInput => ("invalid_input", "Check the image arguments.", false),
     NotAdmitted => ("not_admitted", "Only an Alfonso or its worker can make images.", false),
     MediaReplyRequired => ("not_admitted", "Worker runs need a tool route that can return images.", false),
-    ApprovalDeclined => ("approval_declined", "The image request wasn't approved.", false),
-    ApprovalUnavailable => ("approval_unavailable", "Image approval was unavailable.", true),
     PrivacyLocalOnly => ("privacy_local_only", "Images must stay on your devices, but no local image engine is available.", false),
     NoEngineForFormat => ("no_engine_for_format", "No engine can make the requested format.", false),
     RouteUnavailable => ("route_unavailable", "Couldn't reach an image engine.", true),

@@ -9,26 +9,24 @@ use subc_client_rs::config::{
 const MODULE: &str = "colliculus";
 
 #[test]
-fn image_tools_off_settings_preserve_wire_bytes() {
-    use sha2::{Digest, Sha256};
-
-    let bytes = serde_json::to_vec(&schema::document(false)).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
-        "793ddfbdbeee38f749d1d1cf035a38281e6d71038821ae4612ebbf325395d87d",
-    );
-    assert!(managed::validate_with_schema(
-        &json!({"image":{"approval":"card"}}),
-        MODULE,
-        schema::checked_for(false),
-    )
-    .is_err());
+fn top_level_image_settings_are_rejected_like_other_unknown_fields() {
+    let unknown = validate_document(&json!({"unknown": {}}), MODULE).unwrap_err();
+    assert_eq!(unknown.code, "value_invalid");
+    for image in [json!({"approval":"card"}), json!({}), json!(null)] {
+        let document = json!({"image": image});
+        let refusal = validate_document(&document, MODULE).unwrap_err();
+        assert_eq!(refusal.code, unknown.code);
+        assert_eq!(refusal.paths, ["/image"]);
+        assert_eq!(refusal.reasons, unknown.reasons);
+        assert!(Config::from_document(&document).is_err());
+    }
 }
 
 #[test]
-fn image_tools_settings_declare_unmarked_privacy_and_marked_approval() {
-    let enabled = declaration(Path::new("config-home")).schema;
-    let privacy = &enabled["properties"]["privacy"];
+fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
+    let settings = declaration(Path::new("config-home")).schema;
+    assert!(settings["properties"].get("image").is_none());
+    let privacy = &settings["properties"]["privacy"];
     assert_eq!(
         privacy["properties"]["image"],
         json!({
@@ -52,48 +50,19 @@ fn image_tools_settings_declare_unmarked_privacy_and_marked_approval() {
             },
         }),
     );
-    assert_eq!(
-        privacy["patternProperties"],
-        json!({
-            "^(synthesize|video|realtime)$": schema::document(false)["properties"]["privacy"]
-                ["patternProperties"]["^(synthesize|image|video|realtime)$"],
-        }),
-    );
-    assert_eq!(
-        enabled["properties"]["image"]["properties"]["approval"],
-        json!({
-            "type": "string", "default": "none", "title": "Approve each image",
-            "description": "Ask before an Alfonso makes images, one card per request. Each image costs money.",
-            "x-ck-bound": "raise_only", "x-ck-ordering": ["none", "card"],
-            "oneOf": [
-                {"const": "none", "title": "Don't ask"},
-                {"const": "card", "title": "Ask each time"},
-            ],
-            "x-ck-safety": {
-                "open": {"value": "none", "line": "Alfonsos make images without asking."},
-                "balanced": {"value": "none", "line": "Alfonsos make images without asking."},
-                "careful": {"value": "none", "line": "Alfonsos make images without asking."},
-                "locked": {"value": "card", "line": "You approve each image request first."},
-            },
-        }),
-    );
     let defaults = schema::checked().defaults();
-    assert_eq!(defaults["image"]["approval"], "none");
+    assert!(defaults.get("image").is_none());
     assert!(defaults.pointer("/privacy/image").is_none());
-    let config = validate_document(&json!({"image":{"approval":"card"}}), MODULE).unwrap();
-    assert_eq!(config.image.approval, ImageApproval::Card);
 }
 
 #[test]
 fn image_tool_privacy_does_not_inherit_the_voice_message_rule_at_any_safety_level() {
-    let schema = schema::checked_for(true);
+    let schema = schema::checked();
     let normalized = schema.normalized();
     let voice = &normalized["properties"]["privacy"]["properties"]["transcribe"]["properties"];
-    let approval = &normalized["properties"]["image"]["properties"]["approval"];
     for level in ["open", "balanced", "careful", "locked"] {
         // The module reads written settings, not the daemon's safety level.
         let document = json!({
-            "image": {"approval": approval["x-ck-safety"][level]["value"]},
             "privacy": {"transcribe": {
                 "media": voice["media"]["x-ck-safety"][level]["value"],
                 "bias_remote": voice["bias_remote"]["x-ck-safety"][level]["value"],
@@ -111,18 +80,14 @@ fn image_tool_privacy_does_not_inherit_the_voice_message_rule_at_any_safety_leve
                 config.privacy[&Kind::Transcribe].media,
                 MediaPrivacy::LocalOnly
             );
-            assert_eq!(config.image.approval, ImageApproval::Card);
-        } else {
-            assert_eq!(config.image.approval, ImageApproval::None);
         }
     }
 }
 
 #[test]
 fn explicit_local_only_image_privacy_survives_managed_review_and_refuses_without_a_local_engine() {
-    let schema = schema::checked_for(true);
+    let schema = schema::checked();
     let document = json!({
-        "image": {"approval": "card"},
         "privacy": {"image": {"media": "local_only", "bias_remote": false}},
     });
     let review = |document: &Value| {
@@ -170,7 +135,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        13 + usize::from(crate::service::IMAGE_TOOLS_ENABLED)
+        13
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
@@ -224,18 +189,11 @@ fn declaration_is_valid_and_matches_documented_settings() {
         }
     }
     // The shared optional media rule isn't in the safety-level table.
-    let pattern = if crate::service::IMAGE_TOOLS_ENABLED {
-        "^(synthesize|video|realtime)$"
-    } else {
-        "^(synthesize|image|video|realtime)$"
-    };
-    let other =
-        &schema.normalized()["properties"]["privacy"]["patternProperties"][pattern]["properties"];
+    let other = &schema.normalized()["properties"]["privacy"]["patternProperties"]
+        ["^(synthesize|video|realtime)$"]["properties"];
     assert!(other["media"].get("x-ck-safety").is_none());
-    // The image settings are documented for installations that serve the tool.
-    let documented = schema::checked_for(true);
     let docs = include_str!("../../../../docs/module/colliculus.md");
-    let coverage = subc_config::settings_coverage(documented.normalized(), docs).unwrap();
+    let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
     assert!(coverage.section_found, "missing Settings section");
     assert!(
         coverage.missing.is_empty(),

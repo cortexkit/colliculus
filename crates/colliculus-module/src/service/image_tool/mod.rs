@@ -32,15 +32,10 @@ use subc_protocol::{
 };
 use tokio::time::{sleep, sleep_until, Instant};
 
-use crate::{
-    config::{Config, ImageApproval},
-    peers::PeerTransport,
-    routing::ScopedRoutingHandle,
-};
+use crate::{config::Config, peers::PeerTransport, routing::ScopedRoutingHandle};
 
 mod arguments;
 mod artifacts;
-mod consent;
 mod delivery;
 mod jobs;
 mod outcome;
@@ -248,15 +243,8 @@ impl ImageTools {
             .image_tool_privacy(has_local)
             .map_err(|_| Code::PrivacyLocalOnly)?;
         let local_only = privacy.media == MediaPrivacy::LocalOnly;
-        let ask = self.config.image.approval == ImageApproval::Card;
-        let Preflight {
-            artifacts,
-            routing,
-            card,
-        } = Preflight::run(self.peers.as_ref(), &subject, &args, ask, cancelled).await?;
-        if let Some(card) = card {
-            card.approve(cancelled).await?;
-        }
+        let Preflight { artifacts, routing } =
+            Preflight::run(self.peers.as_ref(), &subject, cancelled).await?;
         let deadline = Instant::now() + JOB_BUDGET;
         let work: Arc<dyn AdmissionWork> = self.lane.jobs.clone();
         let router = ScopedRoutingHandle::with_transport(
@@ -361,7 +349,7 @@ fn select_request(format: Option<&str>, local_only: bool) -> SelectMediaRequest 
     let mut requirements = EngineRequirements::new();
     requirements.format = format.map(str::to_owned);
     SelectMediaRequest::new(
-        "colliculus.image",
+        "colliculus.agent.image",
         cortexkit_role_routing::select_engine::Kind::Image,
         MediaRequirements::new(requirements),
         if local_only {
