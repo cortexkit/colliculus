@@ -84,6 +84,9 @@ impl Replicate {
                     }
                 }
                 429 => Outcome::RateLimited,
+                // A live create on an account with no prepaid credit answered 402
+                // (14 Dec 2026); Replicate's docs name no status for it.
+                402 => Outcome::Billing,
                 _ => Outcome::Refused,
             };
             return Err(common::failure(outcome, None, hint, FAILURE));

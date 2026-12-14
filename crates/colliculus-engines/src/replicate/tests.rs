@@ -304,6 +304,7 @@ async fn prediction_http_errors_are_classified_without_returning_vendor_detail()
         (401, vault, Outcome::CredentialInvalid, None),
         (401, InvalidKeyRule::Never, Outcome::Refused, None),
         (429, InvalidKeyRule::Never, Outcome::RateLimited, Some(7000)),
+        (402, InvalidKeyRule::Never, Outcome::Billing, None),
         (500, InvalidKeyRule::Never, Outcome::Refused, None),
     ] {
         let server = MockServer::start().await;
