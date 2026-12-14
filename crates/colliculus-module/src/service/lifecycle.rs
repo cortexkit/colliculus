@@ -181,7 +181,7 @@ struct Running {
 }
 
 impl Bootstrap {
-    fn assemble(&self, config: Config) -> Result<Running, Refusal> {
+    fn assemble(&self, config: Config, handle: &ModuleHandle) -> Result<Running, Refusal> {
         let Self {
             consumer,
             options,
@@ -274,6 +274,8 @@ impl Bootstrap {
             sets.declared(),
             budget.clone(),
         )?;
+        let media_jobs = services.jobs.clone();
+        let media_objects = services.objects.clone();
         let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
             .with_engine_sets(sets.clone())
             .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
@@ -293,6 +295,12 @@ impl Bootstrap {
                         catalog: catalog.clone(),
                     },
                     consumer.clone(),
+                    handle.clone(),
+                    super::media_tools::runner::RunLane::new(
+                        image_lane.jobs,
+                        media_jobs,
+                        media_objects,
+                    ),
                 )
                 .map_err(|code| internal_error(code.message()))?,
             ))
@@ -330,12 +338,12 @@ impl ModuleHandler for ManagedHandler {
         self.0
             .applied
             .apply(view, |config| async move {
+                let handle = self.0.handle.get().ok_or("missing module handle")?;
                 let running = self
                     .0
                     .boot
-                    .assemble(config)
+                    .assemble(config, handle)
                     .map_err(|error| error.message)?;
-                let handle = self.0.handle.get().ok_or("missing module handle")?;
                 running.handler.set_module_handle(handle.clone());
                 running
                     .handler

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use colliculus_core::store::{Migration, Store};
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_media::jobs::JobInput;
+use cortexkit_role_routing::select_media::SelectMediaRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
@@ -66,6 +67,40 @@ pub(super) struct Task {
     pub effect_acknowledged: bool,
     pub settled_at_ms: Option<u64>,
     pub code: Option<Code>,
+    #[serde(default, flatten)]
+    pub run: Run,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Run {
+    pub checked: Option<Checked>,
+    pub cancel_decided: bool,
+    pub gone: bool,
+    pub effect_abandoned: bool,
+    pub next_effect_at_ms: Option<u64>,
+    pub next_run_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Checked {
+    pub request: SelectMediaRequest,
+    pub positions: Vec<Position>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Position {
+    pub client_job_id: uuid::Uuid,
+    pub outcome: Option<PositionOutcome>,
+    pub created: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PositionOutcome {
+    Sealed(String),
+    Failed(Code),
+    Cancelled,
 }
 
 impl Task {
@@ -83,9 +118,41 @@ impl Task {
     }
 
     pub fn settle(&mut self, now_ms: u64) {
-        if self.effect_acknowledged && (self.hold_id.is_none() || self.release_sent) {
+        if self.effect_done() && (self.hold_id.is_none() || self.release_sent) {
             self.settled_at_ms.get_or_insert(now_ms);
         }
+    }
+
+    pub fn effect_done(&self) -> bool {
+        self.effect_acknowledged || self.run.effect_abandoned
+    }
+
+    pub fn positions(&self) -> &[Position] {
+        self.run
+            .checked
+            .as_ref()
+            .map_or(&[], |checked| &checked.positions)
+    }
+
+    pub fn artifact_ids(&self) -> Vec<&str> {
+        if self.run.gone {
+            return Vec::new();
+        }
+        self.positions()
+            .iter()
+            .filter_map(|pos| match pos.outcome.as_ref() {
+                Some(PositionOutcome::Sealed(id)) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = Code> + '_ {
+        self.positions().iter().filter_map(|pos| match pos.outcome {
+            Some(PositionOutcome::Failed(code)) => Some(code),
+            Some(PositionOutcome::Cancelled) => Some(Code::Interrupted),
+            _ => None,
+        })
     }
 
     pub fn reply(&self) -> Value {
@@ -103,6 +170,13 @@ impl Task {
         if let Some(code) = self.code {
             reply["code"] = json!(code.as_str());
             reply["message"] = json!(code.message());
+        }
+        let ids = self.artifact_ids();
+        if !ids.is_empty() {
+            reply["artifact_ids"] = json!(ids);
+        }
+        if self.status == Status::Succeeded && self.count > 1 {
+            reply["failed_count"] = json!(self.failures().count());
         }
         reply
     }

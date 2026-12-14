@@ -1,10 +1,15 @@
 //! Alfonso media tools pin an engine, then hand durable work to the job driver.
 
 pub(super) mod admission;
+mod cancel;
 pub(super) mod codes;
+mod delivery;
 mod inputs;
 pub(crate) mod models;
 pub(crate) mod pricing;
+mod restart;
+pub(super) mod runner;
+pub(super) mod scope;
 mod store;
 mod verdict;
 
@@ -110,7 +115,7 @@ pub(super) fn schema(name: &str) -> Value {
         ),
         "generate_speech" => (
             json!({"text":string(), "voice":string(), "format":string()}),
-            vec!["text"],
+            vec!["text", "voice"],
         ),
         "transcribe_audio" => (
             json!({"artifact_id":string(), "language":string()}),
@@ -149,7 +154,7 @@ pub(super) fn guide() -> CapabilityGuide {
         "Make media",
         "Generate images, video and speech with a pinned engine.",
     );
-    let rules = "Use media_models with kind image, video or speech to find a provider and model, check its limits and read its estimated and maximum prices in US nanodollars. Local engines have no estimate. Pass the exact provider and model to the generation tool. Image takes a prompt and either size or aspect_ratio (optionally with resolution), format and count (1–4). Video takes a prompt, duration_s, aspect_ratio, and optional resolution and audio. Speech takes text, a listed voice (omit it when voices is empty), and optional format. Transcription is not yet available. The tool returns a task_id and either accepted or waiting_approval. Use media_task to poll or media_cancel to stop the task. Do not start a duplicate task while waiting for the person. The estimate predicts spend; the maximum sizes the hold, not a limit on the engine's output.";
+    let rules = "Use media_models with kind image, video or speech to find a provider and model, check its limits and read its estimated and maximum prices in US nanodollars. Local engines have no estimate. Pass the exact provider and model to the generation tool. Image takes a prompt and either size or aspect_ratio (optionally with resolution), format and count (1–4). Video takes a prompt, duration_s, aspect_ratio, and optional resolution and audio. Use only declared sizes, aspect ratios, resolutions and video duration limits. Speech takes text, a required listed voice, and optional format; engines without declared voices are unavailable. Transcription is not yet available. The tool returns a task_id and either accepted or waiting_approval. Use media_task for structured status, artifact ids and failure details, or media_cancel to stop the task. Do not start a duplicate task while waiting for the person. The estimate predicts spend; the maximum sizes the hold, not a limit on the engine's output.";
     let codes = [
         Code::WorkerUnsupported,
         Code::TaskNotFound,

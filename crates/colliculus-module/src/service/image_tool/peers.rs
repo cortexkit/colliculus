@@ -1,10 +1,11 @@
 use crate::peers::{PeerError, PeerTransport};
+use crate::service::media_tools::scope::ScopeDescription;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_client_rs::{
     consumer::{CallOptions, CloseRouteOptions, SubcConsumer},
-    CatalogEntry, RouteHandle,
+    CatalogEntry, ModuleHandle, RouteHandle,
 };
 use subc_protocol::{scope::ScopeSelector, BindIdentity, RouteTarget};
 
@@ -17,9 +18,15 @@ pub(in crate::service) trait Peers: Send + Sync {
         scope: ScopeSelector,
         time: Duration,
     ) -> Result<Arc<dyn PeerTransport>, PeerError>;
+    async fn describe(&self, _scope: &ScopeSelector) -> Result<ScopeDescription, PeerError> {
+        Err(PeerError::Unavailable)
+    }
+    async fn open_sync(&self, _time: Duration) -> Result<Arc<dyn PeerTransport>, PeerError> {
+        Err(PeerError::Unavailable)
+    }
 }
 
-pub(in crate::service) struct DaemonPeers(pub Arc<SubcConsumer>);
+pub(in crate::service) struct DaemonPeers(pub Arc<SubcConsumer>, pub ModuleHandle);
 
 #[async_trait]
 impl Peers for DaemonPeers {
@@ -37,24 +44,61 @@ impl Peers for DaemonPeers {
         scope: ScopeSelector,
         time: Duration,
     ) -> Result<Arc<dyn PeerTransport>, PeerError> {
+        self.open_route(module, Some(scope), time).await
+    }
+
+    async fn describe(&self, scope: &ScopeSelector) -> Result<ScopeDescription, PeerError> {
+        let reply = self
+            .1
+            .scope_describe(scope.owner.clone(), scope.scope_ref.clone())
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(ScopeDescription {
+            status: reply.status,
+            owner_synced: reply.owner_synced,
+            epoch: reply.scope_epoch,
+            agent: reply.scope.and_then(|scope| scope.attributes.agent_id),
+        })
+    }
+
+    async fn open_sync(&self, time: Duration) -> Result<Arc<dyn PeerTransport>, PeerError> {
+        self.open_route("prefrontal", None, time).await
+    }
+}
+
+impl DaemonPeers {
+    async fn open_route(
+        &self,
+        module: &str,
+        scope: Option<ScopeSelector>,
+        time: Duration,
+    ) -> Result<Arc<dyn PeerTransport>, PeerError> {
         let consumer = self.0.clone();
         let module_id = module.to_owned();
         // Keep ownership of any handle that arrives as the caller times out.
         // A dropped JoinHandle drops the successful result when the open ends.
         tokio::spawn(async move {
-            let handle = consumer
-                .open_route_scoped(
-                    RouteTarget::ManagementSurface { module_id },
-                    BindIdentity::new("colliculus-media", uuid::Uuid::new_v4().to_string()),
-                    scope,
-                    CallOptions {
-                        timeout: time,
-                        route_retry_deadline: time,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|error| PeerError::from_call_error(&error))?;
+            // The daemon already verified the module's identity at registration.
+            // A stored selector chooses the scope, not the caller's principal.
+            let target = RouteTarget::ManagementSurface { module_id };
+            let identity = BindIdentity::new("colliculus-media", uuid::Uuid::new_v4().to_string());
+            let options = CallOptions {
+                timeout: time,
+                route_retry_deadline: time,
+                ..Default::default()
+            };
+            let handle = match scope {
+                Some(scope) => {
+                    consumer
+                        .open_route_scoped(target, identity, scope, options)
+                        .await
+                }
+                None => consumer.open_route(target, identity, options).await,
+            }
+            .map_err(|error| match error.route_open_refusal() {
+                Some(body) => PeerError::Refused(json!({"code": body.code})),
+                None => PeerError::from_call_error(&error),
+            })?;
             let route: Arc<dyn PeerTransport> = Arc::new(DaemonRoute { consumer, handle });
             Ok(route)
         })
