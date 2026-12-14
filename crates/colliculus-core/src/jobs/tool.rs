@@ -2,7 +2,7 @@ use super::{sqlite::refusal, EngineBinding};
 use crate::routing::ScopedRouting;
 use cortexkit_role_media::{
     errors::Refusal,
-    jobs::{ImageInput, StatusAnswer},
+    jobs::{ImageInput, JobInput, StatusAnswer},
 };
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use std::{
@@ -18,10 +18,12 @@ pub struct ToolSubmission {
     pub agent_id: String,
     pub decision_id: Option<String>,
     pub binding: EngineBinding,
-    pub input: ImageInput,
+    pub input: JobInput,
+    pub(super) requires_task_budget: bool,
 }
 
 impl ToolSubmission {
+    // Remove when the synchronous image handler switches to task-owned spend.
     pub fn new(
         agent_id: String,
         decision_id: Option<String>,
@@ -33,7 +35,26 @@ impl ToolSubmission {
             agent_id,
             decision_id,
             binding,
+            input: JobInput::Image(input),
+            requires_task_budget: false,
+        }
+    }
+
+    /// Prepare a job using the client id already recorded on the media task.
+    pub fn from_input(
+        client_job_id: Uuid,
+        agent_id: String,
+        decision_id: Option<String>,
+        binding: EngineBinding,
+        input: JobInput,
+    ) -> Self {
+        Self {
+            client_job_id,
+            agent_id,
+            decision_id,
+            binding,
             input,
+            requires_task_budget: true,
         }
     }
 }
@@ -43,6 +64,7 @@ pub struct ToolCall {
     state: Mutex<CallState>,
     routing: Arc<dyn ScopedRouting>,
     budget_project: Option<String>,
+    budget_request_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -71,6 +93,7 @@ impl ToolCall {
             state: Mutex::default(),
             routing,
             budget_project: None,
+            budget_request_id: None,
         }
     }
 
@@ -81,6 +104,17 @@ impl ToolCall {
 
     pub(super) fn budget_project(&self) -> Option<String> {
         self.budget_project.clone()
+    }
+
+    /// Correlate usage with the media task. Any spending hold belongs to that
+    /// task, not to the jobs submitted through this call.
+    pub fn with_budget_request_id(mut self, request_id: String) -> Self {
+        self.budget_request_id = Some(request_id);
+        self
+    }
+
+    pub(super) fn budget_request_id(&self) -> Option<&str> {
+        self.budget_request_id.as_deref()
     }
 
     pub fn id(&self) -> &str {

@@ -754,7 +754,7 @@ impl AdmissionWork for Jobs {
 }
 
 impl Jobs {
-    /// Internal image submission. Attribution and the deadline are not taken
+    /// Internal media submission. Attribution and the deadline are not taken
     /// from a wire media request.
     pub async fn submit_tool(
         &self,
@@ -766,12 +766,26 @@ impl Jobs {
         {
             return Err(field_error("invalid_params", "client_job_id"));
         }
-        submission.input.quality = None;
-        submission.input.references = None;
+        if call.budget_request_id().is_some_and(str::is_empty)
+            || (submission.requires_task_budget && call.budget_request_id().is_none())
+        {
+            return Err(field_error("invalid_params", "budget_request_id"));
+        }
+        let kind = match &mut submission.input {
+            JobInput::Image(input) => {
+                input.quality = None;
+                input.references = None;
+                Kind::Image
+            }
+            JobInput::Video(_) => Kind::Video,
+            JobInput::Synthesize(_) => Kind::Synthesize,
+            JobInput::Transcribe(_) => Kind::Transcribe,
+            _ => return Err(field_error("invalid_params", "input")),
+        };
         let mut request = SubmitRequest::new(
             submission.client_job_id.to_string(),
-            Kind::Image,
-            JobInput::Image(submission.input),
+            kind,
+            submission.input,
             submission.binding.engine.model.clone(),
         )
         .with_agent_id(submission.agent_id);
@@ -789,6 +803,35 @@ impl Jobs {
             attribution,
         )
         .await
+    }
+
+    /// Recover a job's status from its persisted client id without a live call
+    /// or admission. A done job's output is fetched separately.
+    pub fn lookup_tool_job(
+        &self,
+        client_job_id: uuid::Uuid,
+    ) -> Result<Option<(String, StatusAnswer)>, Refusal> {
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let row: Option<(String, String, Option<String>)> = store
+            .connection()
+            .query_row(
+                "SELECT id,status,failure FROM jobs WHERE principal=?1 AND client_job_id=?2
+                   AND EXISTS (SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)",
+                params![TOOL_PRINCIPAL, client_job_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        row.map(|(id, status, failure)| {
+            let mut answer = StatusAnswer::new(JobStatus::new(status));
+            answer.failure = failure
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| storage())?;
+            Ok((id, answer))
+        })
+        .transpose()
     }
 
     /// Includes terminal jobs whose attempt or routing reports have not ended.
@@ -965,9 +1008,12 @@ impl Jobs {
         }
         let budget = &self.0.budget;
         let mut id = uuid::Uuid::new_v4().to_string();
-        let mut budget_id = None;
-        let mut reservation = budget.reservation(None);
-        if !engine.local && budget.enabled() {
+        let mut budget_id = tool
+            .and_then(|(call, _)| call.budget_request_id())
+            .map(str::to_owned);
+        let mut reservation = None;
+        if budget_id.is_none() && !engine.local && budget.enabled() {
+            // Remove this tool-only check when the synchronous image handler switches to task-owned spend.
             if let Some((call, _)) = tool {
                 call.while_open(|| Ok(()))?;
             }
@@ -1000,8 +1046,8 @@ impl Jobs {
                     request.decision_id.clone(),
                 ))
                 .await;
-            if let Ok(Approval::Allowed(hold)) = &verdict {
-                reservation = budget.reservation(hold.clone());
+            if let Ok(Approval::Allowed(Some(hold))) = &verdict {
+                reservation = Some(budget.reservation(Some(hold.clone())));
             }
             let now = self.0.clock.now_ms();
             {
@@ -1046,7 +1092,9 @@ impl Jobs {
         let admission = match admit.await {
             Ok(admission) => admission,
             Err(error) => {
-                reservation.release().await;
+                if let Some(reservation) = reservation {
+                    reservation.release().await;
+                }
                 return Err(error);
             }
         };
@@ -1076,7 +1124,8 @@ impl Jobs {
             } else {
                 None
             };
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, reservation.id()]).map_err(db)?;
+            let hold_id = reservation.as_ref().and_then(budget::Reservation::id);
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id]).map_err(db)?;
             if let Some((call, _)) = tool {
                 tx.execute(
                     "INSERT INTO tool_jobs(job_id,call_id) VALUES (?1,?2)",
@@ -1103,7 +1152,9 @@ impl Jobs {
             persist()
         };
         if let Err(error) = persisted {
-            reservation.release().await;
+            if let Some(reservation) = reservation {
+                reservation.release().await;
+            }
             if let Some(admission) = admission {
                 // No job survived the refusal, but routing already allocated a
                 // pin. Routing owns delivery retries under this stable event id.
@@ -1116,7 +1167,9 @@ impl Jobs {
             }
             return Err(error);
         }
-        reservation.commit();
+        if let Some(reservation) = reservation {
+            reservation.commit();
+        }
         // Persistence is the acceptance boundary. A subsequent lifecycle failure
         // must not become a submit refusal, which promises that nothing was written.
         let _ = self.refresh();

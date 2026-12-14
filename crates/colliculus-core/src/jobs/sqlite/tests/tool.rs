@@ -7,6 +7,8 @@ use cortexkit_role_media::usage::UsageReadRequest;
 use std::{future::poll_fn, task::Poll, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
+mod media_task;
+
 type Grant = oneshot::Sender<Result<AccountForAnswer, Refusal>>;
 type Release = (AccountObserveRequest, oneshot::Sender<()>);
 
@@ -45,14 +47,22 @@ struct Call {
 
 impl Call {
     fn new(id: &str) -> Self {
+        Self::with_budget_request_id(id, None)
+    }
+
+    fn with_budget_request_id(id: &str, request_id: Option<&str>) -> Self {
         let (admit, admits) = mpsc::unbounded_channel();
         let (release, releases) = mpsc::unbounded_channel();
         let routing = Arc::new(ScopedPeer {
             admits: admit,
             releases: release,
         });
+        let call = ToolCall::new(id.into(), routing);
         Self {
-            call: Arc::new(ToolCall::new(id.into(), routing)),
+            call: Arc::new(match request_id {
+                Some(id) => call.with_budget_request_id(id.into()),
+                None => call,
+            }),
             admits,
             releases,
         }
@@ -254,7 +264,7 @@ async fn reused_client_id_refuses_identical_and_different_jobs_before_admission(
     for prompt in ["a fox", "a wolf"] {
         let mut reused = submission(&f);
         reused.client_job_id = client_job_id;
-        reused.input.prompt = prompt.into();
+        reused.input = JobInput::Image(ImageInput::new(prompt.into()).with_size("small".into()));
         let refusal = jobs.submit_tool(&another.call, reused).await.unwrap_err();
         assert_eq!(refusal.code, "client_job_id_reuse");
     }
