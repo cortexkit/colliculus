@@ -1,0 +1,1 @@
+Source: published crate `cortexkit-role-routing` 0.9.1, `test-vectors/routing-v1/route-media-choices.json` (sha256 97bbb5132bd248e38fd7890391599f9da014a9db04ed97720a3aa65ee9af9ef1). These are the contract's own vectors. Replace them with routing's real-handler samples when STRIATUM publishes them.
