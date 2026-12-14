@@ -6,12 +6,7 @@ const IDENTIFIER: &str = r"^[^\s\p{Cc}]{1,256}$";
 // Settings digests use canonical JSON, which only admits exactly representable integers.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 
-pub(super) fn document(image_tools_enabled: bool) -> Value {
-    let other_kinds = if image_tools_enabled {
-        "^(synthesize|video|realtime)$"
-    } else {
-        "^(synthesize|image|video|realtime)$"
-    };
+pub(super) fn document() -> Value {
     let mut document = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Voice and Media",
@@ -26,14 +21,14 @@ pub(super) fn document(image_tools_enabled: bool) -> Value {
                 "unevaluatedProperties": false,
                 "properties": {
                     "transcribe": with_safety_levels(privacy_rule(
-                        "Voice messages",
-                        "Controls privacy for voice messages.",
-                        "Choose whether voice message audio can go to a cloud engine or stays on your devices.",
+                        "Voice messages and Alfonso transcripts",
+                        "Controls privacy for voice messages and audio Alfonso transcribes.",
+                        "Choose whether voice message audio or audio Alfonso transcribes can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
                         true,
                     ), SafetyLines {
-                        media_loose: "Voice messages use cloud speech engines",
-                        media_tight: "Voice messages stay on your devices",
+                        media_loose: "Voice messages and Alfonso transcripts can use cloud speech engines",
+                        media_tight: "Audio for voice messages and Alfonso transcripts stays on your devices",
                         names_loose: "Agent names go with voice messages for better transcripts",
                         names_tight: "Agent names never go with voice messages",
                     }),
@@ -51,7 +46,7 @@ pub(super) fn document(image_tools_enabled: bool) -> Value {
                     }),
                 },
                 "patternProperties": {
-                    (other_kinds): privacy_rule(
+                    "^(synthesize|video|realtime)$": privacy_rule(
                         "Other media",
                         "Override privacy for this type of media.",
                         "Choose whether media can go to a cloud engine or stays on your devices.",
@@ -89,37 +84,15 @@ pub(super) fn document(image_tools_enabled: bool) -> Value {
                 "items": identifier("The ID of a module allowed to read name lists.")},
         },
     });
-    if image_tools_enabled {
-        let mut images = privacy_rule(
-            "Images",
-            "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
-            "Choose whether images can use a cloud engine or must stay on your devices.",
-            "Not used: an image prompt carries no name list.",
-            false,
-        );
-        images["properties"]["media"]["title"] = json!("Images");
-        document["properties"]["privacy"]["properties"]["image"] = images;
-        document["properties"]["image"] = json!({
-            "type": "object", "title": "Image generation", "unevaluatedProperties": false,
-            "description": "Controls how Alfonsos make images.",
-            "properties": {
-                "approval": {
-                    "type": "string", "default": "none", "title": "Approve each image",
-                    "description": "Ask before an Alfonso makes images, one card per request. Each image costs money.",
-                    "x-ck-bound": "raise_only", "x-ck-ordering": ["none", "card"],
-                    "oneOf": [
-                        {"const": "none", "title": "Don't ask"},
-                        {"const": "card", "title": "Ask each time"},
-                    ],
-                    "x-ck-safety": safety_levels(
-                        json!("none"), json!("card"),
-                        "Alfonsos make images without asking.",
-                        "You approve each image request first.",
-                    ),
-                },
-            },
-        });
-    }
+    let mut images = privacy_rule(
+        "Images",
+        "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
+        "Choose whether images can use a cloud engine or must stay on your devices.",
+        "Not used: an image prompt carries no name list.",
+        false,
+    );
+    images["properties"]["media"]["title"] = json!("Images");
+    document["properties"]["privacy"]["properties"]["image"] = images;
     document
 }
 
@@ -198,14 +171,6 @@ fn integer(default: u64, minimum: u64, title: &str, description: &str) -> Value 
 }
 
 pub(super) fn checked() -> &'static Schema {
-    checked_for(crate::service::IMAGE_TOOLS_ENABLED)
-}
-
-pub(super) fn checked_for(image_tools_enabled: bool) -> &'static Schema {
-    static OFF: OnceLock<Schema> = OnceLock::new();
-    static ON: OnceLock<Schema> = OnceLock::new();
-    let schema = if image_tools_enabled { &ON } else { &OFF };
-    schema.get_or_init(|| {
-        Schema::new(document(image_tools_enabled)).expect("Voice and Media schema must be valid")
-    })
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| Schema::new(document()).expect("Voice and Media schema must be valid"))
 }

@@ -14,7 +14,7 @@ use tokio::sync::{Notify, OnceCell};
 
 pub(crate) fn declaration(config_home: &Path) -> ConfigDeclareRequest {
     ConfigDeclareRequest::new(
-        schema::document(crate::service::IMAGE_TOOLS_ENABLED),
+        schema::document(),
         user_file(config_home).to_string_lossy(),
         vec![],
     )

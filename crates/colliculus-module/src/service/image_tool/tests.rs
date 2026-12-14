@@ -236,18 +236,11 @@ impl PeerTransport for Route {
             "route.select" => serde_json::to_vec(&decision(self.local)).unwrap(),
             "route.account_for" => grant(&params),
             "route.account_observe" => serde_json::to_vec(&json!({"result":{"observation": {"id":"seen","duplicate":false,"bound":true,"effects":[]}}})).unwrap(),
-            "consent.request" => include_bytes!("../../../test-vectors/image-tool-peer-contracts/consent-file-reply.json").to_vec(),
-            "consent.await" | "consent.get" => serde_json::to_vec(&record("answered", Some("allow_once"), true)).unwrap(),
-            "consent.withdraw" => serde_json::to_vec(&record("withdrawn", None, false)).unwrap(),
             "artifact.create" => serde_json::to_vec(&json!({"result":{"artifact_id":"art_0000000000000001","sealed":true}})).unwrap(),
             "artifact.append" => serde_json::to_vec(&json!({"result":{"landed_offset":params["offset"]}})).unwrap(),
             _ => panic!("unexpected call to {method}"),
         })
     }
-}
-
-fn record(state: &str, choice: Option<&str>, presence: bool) -> Value {
-    json!({"result":{"elicitation_id":"el_1","state":state,"answered_choice_id":choice,"presence":presence.then_some("verified")}})
 }
 
 fn decision(local: bool) -> Value {
@@ -457,14 +450,6 @@ impl Fixture {
         *wire.catalog.lock().unwrap() = vec![
             entry("prefrontal", &[peers::ARTIFACT_CAPABILITY]),
             entry("striatum", &["scope-on-behalf-of/v1", "worker-runs/v1"]),
-            entry(
-                "cingulate",
-                &[
-                    "card-requester-colliculus/v1",
-                    peers::CARD_PRESENCE,
-                    peers::CARD_NO_ANSWER,
-                ],
-            ),
         ];
         let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
         let runner = Arc::new(Runner {
@@ -568,16 +553,6 @@ impl Fixture {
     }
 }
 
-fn locked() -> Config {
-    let mut config = Config::default();
-    config.image.approval = ImageApproval::Card;
-    config.privacy.insert(
-        Kind::Transcribe,
-        cortexkit_role_media::bias::PrivacyRule::new(MediaPrivacy::LocalOnly, false),
-    );
-    config
-}
-
 fn never() -> Cancel {
     Cancel::new(pending())
 }
@@ -597,7 +572,7 @@ fn image_codes(err: &ErrorBody) -> Vec<String> {
 
 #[tokio::test(start_paused = true)]
 async fn stamp_arguments_and_privacy_refuse_before_peer_contact() {
-    let mut config = locked();
+    let mut config = Config::default();
     config.privacy.insert(
         Kind::Image,
         cortexkit_role_media::bias::PrivacyRule::new(MediaPrivacy::LocalOnly, false),
@@ -638,8 +613,8 @@ async fn stamp_arguments_and_privacy_refuse_before_peer_contact() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
-    let f = Fixture::new(false, locked());
+async fn scope_order_and_format_are_visible_on_the_wire() {
+    let f = Fixture::new(false, Config::default());
     let head = scope(false);
     let answer = f
         .invoke(
@@ -653,49 +628,21 @@ async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
     let wire = &f.wire;
     wire.wait("close/striatum", 1).await;
     assert_eq!(
-        wire.methods()[..8],
+        wire.methods()[..4],
         [
             "catalog",
             "open/prefrontal",
             "open/striatum",
-            "open/cingulate",
-            "consent.request",
-            "consent.await",
-            "close/cingulate",
             "route.select"
         ]
     );
-    for peer in ["prefrontal", "striatum", "cingulate"] {
+    for peer in ["prefrontal", "striatum"] {
         let opens = wire.calls(&format!("open/{peer}"));
         assert_eq!(
             opens,
             [json!({"owner":head.owner,"ref":head.scope_ref,"scope_epoch":head.scope_epoch})]
         );
         assert_eq!(wire.count(&format!("close/{peer}")), 1);
-    }
-    let cards = wire.calls("consent.request");
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["kind"], "consent");
-    assert_eq!(cards[0]["require_presence"], true);
-    assert!(cards[0]["no_answer"].is_string());
-    assert_eq!(cards[0]["prompt"], "Make 4 images?");
-    let recorded = serde_json::to_string(&json!({"method":"consent.request","params":cards[0]}))
-        .unwrap()
-        + "\n";
-    if std::env::var_os("UPDATE_IMAGE_TOOL_SAMPLES").is_some() {
-        std::fs::write(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("test-vectors/image-tool-peer-contracts/locked-card.generated.json"),
-            &recorded,
-        )
-        .unwrap();
-    } else {
-        assert_eq!(
-            recorded,
-            include_str!(
-                "../../../test-vectors/image-tool-peer-contracts/locked-card.generated.json"
-            )
-        );
     }
     let started = wire.calls("job.started");
     assert_eq!(started.len(), 4);
@@ -710,41 +657,20 @@ async fn scope_order_format_and_single_card_are_visible_on_the_wire() {
     assert_eq!(
         wire.calls("route.select"),
         [
-            json!({"consumer":"colliculus.image","kind":"image","privacy":"remote_allowed","requirements":{"format":"image/webp"}})
+            json!({"consumer":"colliculus.agent.image","kind":"image","privacy":"remote_allowed","requirements":{"format":"image/webp"}})
         ]
     );
     assert_eq!(wire.count("route.account_for"), 4);
 }
 
 #[tokio::test(start_paused = true)]
-async fn locked_card_uses_a_singular_question_and_keeps_prompt_and_cost_as_facts() {
-    let f = Fixture::new(false, locked());
-    let preview = "é".repeat(300);
-    f.invoke(Some(&scope(false)), json!({"prompt":format!("{preview}!")}))
-        .await
-        .unwrap();
-
-    let cards = f.wire.calls("consent.request");
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["prompt"], "Make 1 image?");
-    assert_eq!(
-        cards[0]["facts"],
-        json!([
-            {"label":"Prompt","value":preview},
-            {"label":"Cost","value":"Making images costs money."},
-        ]),
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn worker_delivery_has_no_prefrontal_route_and_local_has_no_admission() {
-    let mut config = locked();
+    let mut config = Config::default();
     config.privacy.insert(
         Kind::Image,
         cortexkit_role_media::bias::PrivacyRule::new(MediaPrivacy::LocalOnly, false),
     );
     let f = Fixture::new(true, config);
-    f.wire.catalog.lock().unwrap()[2] = entry("cingulate", &["card-requester-colliculus/v1"]);
     let answer = f.invoke(Some(&scope(true)), params()).await.unwrap();
     f.wire.wait("close/striatum", 1).await;
     assert_eq!(answer["head"], false);
@@ -756,37 +682,19 @@ async fn worker_delivery_has_no_prefrontal_route_and_local_has_no_admission() {
         .get("format")
         .is_none());
     assert_eq!(f.wire.calls("job.started")[0]["agent_id"], AGENT);
-    let card = &f.wire.calls("consent.request")[0];
-    assert!(card.get("require_presence").is_none());
-    assert!(card.get("no_answer").is_none());
 }
 
 #[tokio::test(start_paused = true)]
 async fn refused_or_missing_peer_advertisements_stop_preflight_in_order() {
-    for (peer_index, expected) in [
-        (0, "artifact_unavailable"),
-        (1, "route_unavailable"),
-        (2, "approval_unavailable"),
-    ] {
-        let f = Fixture::new(false, locked());
+    for (peer_index, expected) in [(0, "artifact_unavailable"), (1, "route_unavailable")] {
+        let f = Fixture::new(false, Config::default());
         f.wire.catalog.lock().unwrap().remove(peer_index);
         let error = f.invoke(Some(&scope(false)), params()).await.unwrap_err();
         assert_eq!(error.code, expected);
-        let methods = if peer_index == 2 {
-            vec![
-                "catalog",
-                "open/prefrontal",
-                "open/striatum",
-                "close/striatum",
-                "close/prefrontal",
-            ]
-        } else {
-            vec!["catalog"]
-        };
-        assert_eq!(f.wire.methods(), methods);
+        assert_eq!(f.wire.methods(), ["catalog"]);
         assert!(error.detail.unwrap().get("failures").is_none());
     }
-    let f = Fixture::new(false, locked());
+    let f = Fixture::new(false, Config::default());
     f.wire.catalog.lock().unwrap()[1] = entry("striatum", &["scope-on-behalf-of/v1"]);
     let error = f.invoke(Some(&scope(true)), params()).await.unwrap_err();
     assert_eq!(error.code, "route_unavailable");
@@ -799,10 +707,8 @@ async fn preflight_bounds_every_step_and_never_resets_shared_deadline() {
         ("catalog", "route_unavailable"),
         ("open/prefrontal", "route_unavailable"),
         ("open/striatum", "route_unavailable"),
-        ("open/cingulate", "approval_unavailable"),
-        ("consent.request", "approval_unavailable"),
     ] {
-        let f = Fixture::new(false, locked());
+        let f = Fixture::new(false, Config::default());
         f.wire.set(method, [Answer::Hang]);
         let start = Instant::now();
         let err = f.invoke(Some(&scope(false)), params()).await.unwrap_err();
@@ -816,7 +722,7 @@ async fn preflight_bounds_every_step_and_never_resets_shared_deadline() {
         assert_eq!(f.wire.count("job.started"), 0);
     }
 
-    let f = Fixture::new(false, locked());
+    let f = Fixture::new(false, Config::default());
     let (catalog, wait_catalog) = oneshot::channel();
     let (artifact, wait_artifact) = oneshot::channel();
     f.wire.set("catalog", [Answer::Wait(wait_catalog)]);
@@ -837,116 +743,49 @@ async fn preflight_bounds_every_step_and_never_resets_shared_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repeated_declines_close_every_route_without_selecting() {
-    let f = Fixture::new(false, locked());
-    f.wire.set(
-        "consent.await",
-        [
-            Answer::Json(record("answered", Some("deny"), false)),
-            Answer::Json(record("expired", None, false)),
-        ],
+async fn cancel_during_select_buys_nothing() {
+    let f = Fixture::new(false, Config::default());
+    let (late, rx) = oneshot::channel();
+    let (cancel, cx) = oneshot::channel();
+    f.wire.set("route.select", [Answer::Wait(rx)]);
+    let task = f.launch(
+        scope(false),
+        params(),
+        Cancel::new(async {
+            let _ = cx.await;
+        }),
     );
-    let head = scope(false);
-    for _ in 0..2 {
-        let error = f.invoke(Some(&head), params()).await.unwrap_err();
-        assert_eq!(error.code, "approval_declined");
-        assert_eq!(error.detail.unwrap(), json!({"retryable":false}));
-    }
-    for peer in ["prefrontal", "striatum", "cingulate"] {
-        assert_eq!(f.wire.count(&format!("open/{peer}")), 2);
-        assert_eq!(f.wire.count(&format!("close/{peer}")), 2);
-    }
-    assert_eq!(f.wire.count("consent.request"), 2);
-    assert_eq!(f.wire.count("consent.withdraw"), 0);
-    assert_eq!(f.wire.count("route.select"), 0);
+    f.wire.wait("route.select", 1).await;
+    cancel.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err().code, "timed_out");
+    let _ = late.send(decision(false));
+    f.wire.wait("close/striatum", 1).await;
+    assert_eq!(f.wire.count("route.select"), 1);
+    assert_eq!(f.wire.count("route.account_for"), 0);
+    assert_eq!(f.wire.count("job.started"), 0);
 }
 
 #[tokio::test(start_paused = true)]
-async fn recover_lost_await_without_filing_again_and_withdraw_if_reads_never_answer() {
-    let f = Fixture::new(false, locked());
-    f.wire.set("consent.await", [Answer::Lost]);
-    f.invoke(Some(&scope(false)), params()).await.unwrap();
-    assert_eq!(f.wire.count("consent.request"), 1);
-    assert_eq!(
-        f.wire.calls("consent.get"),
-        [json!({"elicitation_id":"el_1"})]
-    );
-    assert_eq!(f.wire.count("consent.withdraw"), 0);
-
-    let f = Fixture::new(false, locked());
-    f.wire.set("consent.await", [Answer::Lost]);
-    f.wire.set("consent.get", (0..100).map(|_| Answer::Hang));
-    let start = Instant::now();
-    let err = f.invoke(Some(&scope(false)), params()).await.unwrap_err();
-    assert_eq!(err.code, "approval_unavailable");
-    assert!((Duration::from_secs(305)..=Duration::from_millis(305001)).contains(&start.elapsed()));
-    f.wire.wait("close/cingulate", 1).await;
-    assert_eq!(
-        f.wire.calls("consent.withdraw"),
-        [json!({"elicitation_id":"el_1"})]
-    );
-    assert_eq!(f.wire.count("consent.request"), 1);
-    assert_eq!(f.wire.count("route.select"), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn cancel_during_card_or_select_buys_nothing() {
-    for (stage, card) in [("consent.await", true), ("route.select", false)] {
-        let f = Fixture::new(false, if card { locked() } else { Config::default() });
-        let (late, rx) = oneshot::channel();
-        let (cancel, cx) = oneshot::channel();
-        f.wire.set(stage, [Answer::Wait(rx)]);
-        let task = f.launch(
-            scope(false),
-            params(),
-            Cancel::new(async {
-                let _ = cx.await;
-            }),
-        );
-        f.wire.wait(stage, 1).await;
-        cancel.send(()).unwrap();
-        assert_eq!(task.await.unwrap().unwrap_err().code, "timed_out");
-        let _ = late.send(if card {
-            record("answered", Some("allow_once"), true)
-        } else {
-            decision(false)
-        });
-        f.wire.wait("close/striatum", 1).await;
-        assert_eq!(f.wire.count("consent.withdraw"), usize::from(card));
-        assert_eq!(f.wire.count("route.select"), usize::from(!card));
-        assert_eq!(f.wire.count("route.account_for"), 0);
-        assert_eq!(f.wire.count("job.started"), 0);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn late_allow_starts_a_fresh_budget_and_only_queued_jobs_are_cancelled() {
-    let f = Fixture::new(false, locked());
-    let (allow, rx) = oneshot::channel();
-    f.wire.set("consent.await", [Answer::Wait(rx)]);
+async fn job_budget_expiry_only_cancels_queued_jobs() {
+    let f = Fixture::new(false, Config::default());
     f.runner
         .script
         .lock()
         .unwrap()
         .push_back((Some(Duration::from_secs(125)), Ok(output()), None));
+    let started_at = Instant::now();
     let task = f.launch(
         scope(false),
         json!({"prompt":"A red fox", "count":4}),
         never(),
     );
-    f.wire.wait("consent.await", 1).await;
-    tokio::time::advance(Duration::from_secs(100)).await;
-    allow
-        .send(record("answered", Some("allow_once"), true))
-        .unwrap();
-    let allowed_at = Instant::now();
     f.wire.wait("route.account_for", 4).await;
     assert!(!task.is_finished());
     let err = task.await.unwrap().unwrap_err();
     assert!(
-        (Duration::from_secs(120)..=Duration::from_millis(120005)).contains(&allowed_at.elapsed()),
+        (Duration::from_secs(120)..=Duration::from_millis(120005)).contains(&started_at.elapsed()),
         "elapsed: {:?}",
-        allowed_at.elapsed()
+        started_at.elapsed()
     );
     assert_eq!(err.code, "timed_out");
     assert_eq!(image_codes(&err), ["timed_out"; 4]);
@@ -1148,7 +987,7 @@ fn pinned_select_request_uses_scalar_privacy_and_only_format_requirements() {
         json!({"method":"route.select","params":select_request(None, false)}),
         pinned
     );
-    let want = json!({"consumer":"colliculus.image","kind":"image","privacy":"local_only","requirements":{"format":"image/png"}});
+    let want = json!({"consumer":"colliculus.agent.image","kind":"image","privacy":"local_only","requirements":{"format":"image/png"}});
     assert_eq!(
         serde_json::to_value(select_request(Some("image/png"), true)).unwrap(),
         want
