@@ -283,6 +283,7 @@ impl Fixture {
                 .with_voices(vec!["voice".into()])
                 .with_sizes(vec!["small".into()])
                 .with_resolutions(vec!["720p".into()])
+                .with_aspect_ratios(vec!["1:1".into(), "16:9".into()])
                 .with_languages(vec!["en".into()])
                 .with_reference_formats(vec!["image/png".into()])
                 .with_max_input_bytes(2_097_152)
