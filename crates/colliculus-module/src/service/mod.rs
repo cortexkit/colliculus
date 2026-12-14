@@ -10,6 +10,9 @@ mod handler;
 mod image_tool;
 mod lifecycle;
 mod manifest;
+// The tool dispatcher has not been wired to these helpers yet.
+#[allow(dead_code)]
+pub(crate) mod media_tools;
 pub(crate) mod routing_transport;
 mod sets;
 #[cfg(all(test, feature = "test-fakes"))]

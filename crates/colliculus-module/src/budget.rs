@@ -18,7 +18,8 @@ use colliculus_engines::rows::{
 };
 use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT};
 use cortexkit_role_media::{
-    describe::Engine,
+    bias::BiasTerm,
+    describe::{Engine, Kind},
     jobs::{JobInput, SubmitRequest},
 };
 use std::{
@@ -155,20 +156,20 @@ fn rate_key_matches(key: &str, base: &str, selectors: &BTreeMap<String, String>)
     seen.len() == selectors.len()
 }
 
-fn estimate_unit(
-    entry: &CatalogEntry,
+fn estimate_unit<'a>(
+    entry: &'a CatalogEntry,
     base: &str,
     selectors: &BTreeMap<String, String>,
     quantity: u64,
     denominator: u64,
-) -> Option<u64> {
+) -> Option<RateEstimate<'a>> {
     entry
         .pricing
         .usd
         .keys()
         .chain(entry.price_states.keys())
         .filter(|key| rate_key_matches(key, base, selectors))
-        .find_map(|key| estimate(entry, key, quantity, denominator))
+        .find_map(|key| estimate_rate(entry, key, quantity, denominator))
 }
 
 fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> {
@@ -179,43 +180,108 @@ fn add(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     )
 }
 
+pub(crate) fn engine_row(kind: &Kind, provider: &str, model: &str) -> Option<&'static EngineRow> {
+    static ROWS: LazyLock<Vec<EngineRow>> =
+        LazyLock::new(|| compiled_rows().expect("compiled engine rows must parse"));
+    ROWS.iter().find(|row| {
+        &row.engine.kind == kind && row.engine.provider == provider && row.engine.model == model
+    })
+}
+
+pub(crate) fn job_price_selectors(
+    engine: &Engine,
+    input: &JobInput,
+    terms: &[BiasTerm],
+) -> BTreeMap<String, String> {
+    engine_row(&engine.kind, &engine.provider, &engine.model).map_or_else(BTreeMap::new, |row| {
+        price_selectors(row.family, input, terms)
+    })
+}
+
 fn estimate_job(
     entry: &CatalogEntry,
     engine: &Engine,
     request: &SubmitRequest,
     ms: Option<u64>,
 ) -> Option<u64> {
-    static ROWS: LazyLock<Vec<EngineRow>> =
-        LazyLock::new(|| compiled_rows().expect("compiled engine rows must parse"));
-    let row = ROWS.iter().find(|row| {
-        row.engine.kind == engine.kind
-            && row.engine.provider == engine.provider
-            && row.engine.model == engine.model
-    });
     // At reservation time the names may still be present. If privacy strips
     // them before dispatch, holding the higher AssemblyAI keyterms price is safe.
     let terms = match &request.input {
         JobInput::Transcribe(input) => input.bias.as_ref().map(|bias| bias.terms.as_slice()),
         _ => None,
     };
-    let selectors = row.map_or_else(BTreeMap::new, |row| {
-        price_selectors(row.family, &request.input, terms.unwrap_or_default())
-    });
+    let selectors = job_price_selectors(engine, &request.input, terms.unwrap_or_default());
     estimate_job_with_selectors(entry, engine, request, ms, &selectors)
 }
 
-fn estimate_job_with_selectors(
+pub(crate) fn estimate_job_with_selectors(
     entry: &CatalogEntry,
     engine: &Engine,
     request: &SubmitRequest,
     ms: Option<u64>,
     selectors: &BTreeMap<String, String>,
 ) -> Option<u64> {
-    match &request.input {
+    Some(job_estimate_with_selectors(entry, engine, &request.input, ms, selectors)?.cost_nanos())
+}
+
+pub(crate) struct RateEstimate<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) quantity: u64,
+    pub(crate) denominator: u64,
+    cost_nanos: u64,
+}
+
+fn estimate_rate<'a>(
+    entry: &CatalogEntry,
+    key: &'a str,
+    quantity: u64,
+    denominator: u64,
+) -> Option<RateEstimate<'a>> {
+    Some(RateEstimate {
+        key,
+        quantity,
+        denominator,
+        cost_nanos: estimate(entry, key, quantity, denominator)?,
+    })
+}
+
+pub(crate) struct JobEstimate<'a> {
+    first: RateEstimate<'a>,
+    second: Option<RateEstimate<'a>>,
+    pub(crate) output_priced: bool,
+}
+
+impl<'a> JobEstimate<'a> {
+    fn fixed(first: RateEstimate<'a>) -> Self {
+        Self {
+            first,
+            second: None,
+            output_priced: false,
+        }
+    }
+
+    pub(crate) fn cost_nanos(&self) -> u64 {
+        let second = self.second.as_ref().map_or(0, |rate| rate.cost_nanos);
+        (self.first.cost_nanos + second).min(cortexkit_role_budget::MAX_NANOS)
+    }
+
+    pub(crate) fn rates(&self) -> impl Iterator<Item = &RateEstimate<'a>> {
+        std::iter::once(&self.first).chain(self.second.iter())
+    }
+}
+
+pub(crate) fn job_estimate_with_selectors<'a>(
+    entry: &'a CatalogEntry,
+    engine: &Engine,
+    input: &JobInput,
+    ms: Option<u64>,
+    selectors: &BTreeMap<String, String>,
+) -> Option<JobEstimate<'a>> {
+    let rate = match input {
         JobInput::Transcribe(_) => {
             let ms = ms?;
             estimate_unit(entry, INPUT_AUDIO_SECONDS, selectors, ms, 1000).or_else(|| {
-                estimate(
+                estimate_rate(
                     entry,
                     INPUT_AUDIO,
                     ms.saturating_mul(GEMINI_TRANSCRIBE_TOKENS_PER_SECOND),
@@ -225,7 +291,7 @@ fn estimate_job_with_selectors(
         }
         JobInput::Synthesize(input) => {
             let chars = input.text.chars().count() as u64;
-            estimate_unit(
+            let fixed = estimate_unit(
                 entry,
                 "rate.input.per_utf8_byte",
                 selectors,
@@ -241,30 +307,36 @@ fn estimate_job_with_selectors(
                     1,
                 )
             })
-            .or_else(|| estimate_unit(entry, "rate.input.per_character", selectors, chars, 1))
-            .or_else(|| {
-                estimate_unit(
+            .or_else(|| estimate_unit(entry, "rate.input.per_character", selectors, chars, 1));
+            if let Some(rate) = fixed {
+                return Some(JobEstimate::fixed(rate));
+            }
+            if let Some(rate) = estimate_unit(
+                entry,
+                "rate.output_audio.per_second",
+                selectors,
+                chars.div_ceil(SLOW_SPEECH_CHARS_PER_SECOND),
+                1,
+            ) {
+                return Some(JobEstimate {
+                    first: rate,
+                    second: None,
+                    output_priced: true,
+                });
+            }
+            return Some(JobEstimate {
+                first: estimate_rate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN)?,
+                second: Some(estimate_rate(
                     entry,
-                    "rate.output_audio.per_second",
-                    selectors,
-                    chars.div_ceil(SLOW_SPEECH_CHARS_PER_SECOND),
-                    1,
-                )
-            })
-            .or_else(|| {
-                add(
-                    estimate(entry, INPUT_TEXT, chars, GEMINI_TTS_CHARS_PER_TOKEN),
-                    estimate(
-                        entry,
-                        OUTPUT_AUDIO,
-                        chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
-                        GEMINI_TTS_CHARS_PER_SECOND,
-                    ),
-                )
-            })
+                    OUTPUT_AUDIO,
+                    chars.saturating_mul(GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND),
+                    GEMINI_TTS_CHARS_PER_SECOND,
+                )?),
+                output_priced: true,
+            });
         }
         JobInput::Image(input) => {
-            // The image tool submits one job per requested image, with its own hold.
+            // A batch is submitted as separate jobs, charged one image at a time.
             estimate_unit(entry, "rate.output_image.per_image", selectors, 1, 1).or_else(|| {
                 let tokens = image_tokens(
                     &engine.provider,
@@ -272,7 +344,7 @@ fn estimate_job_with_selectors(
                     input.aspect_ratio.as_deref().or(input.size.as_deref())?,
                     input.resolution.as_deref().or(input.quality.as_deref()),
                 )?;
-                estimate(entry, OUTPUT_IMAGE, tokens, 1)
+                estimate_rate(entry, OUTPUT_IMAGE, tokens, 1)
             })
         }
         JobInput::Video(input) => estimate_unit(
@@ -288,7 +360,7 @@ fn estimate_job_with_selectors(
                 .pricing
                 .video_tokens_per_second
                 .get(input.resolution.as_deref().unwrap_or("720p"))?;
-            estimate(
+            estimate_rate(
                 entry,
                 "rate.output_video",
                 input.duration_s.saturating_mul(*per_second),
@@ -296,7 +368,8 @@ fn estimate_job_with_selectors(
             )
         }),
         _ => None,
-    }
+    }?;
+    Some(JobEstimate::fixed(rate))
 }
 
 impl BatchEstimator for CatalogService {
