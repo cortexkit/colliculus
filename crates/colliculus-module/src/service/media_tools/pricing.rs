@@ -9,6 +9,8 @@ use crate::{
     catalog::CatalogEntry,
 };
 
+use super::store::Input;
+
 pub(crate) const OUTPUT_PRICED_CEILING: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -29,6 +31,24 @@ pub(crate) struct RateQuantity {
     pub(crate) key: String,
     pub(crate) quantity: u64,
     pub(crate) denominator: u64,
+}
+
+pub(super) fn quote_task(
+    entry: Option<&CatalogEntry>,
+    engine: &Engine,
+    input: &Input,
+    count: u64,
+) -> Result<Option<PriceQuote>, PriceUnknown> {
+    match input {
+        Input::Job(input) => quote(entry, engine, input, None, count),
+        Input::Transcription(input) => quote(
+            entry,
+            engine,
+            &input.facts(),
+            Some(input.duration_ms()),
+            count,
+        ),
+    }
 }
 
 /// Quote validated, normalized input. `count` is the number of jobs:

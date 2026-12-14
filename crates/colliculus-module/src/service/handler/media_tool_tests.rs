@@ -48,6 +48,8 @@ use subc_protocol::{
 };
 use tokio::sync::Notify;
 
+mod transcription;
+
 const PROVIDER: &str = "fixture-provider";
 const MODEL: &str = "fixture-model";
 const PROMPT: &str = "A painted fox";
@@ -83,6 +85,7 @@ struct Fake {
     opened: Mutex<Vec<Value>>,
     finished: Mutex<Vec<Value>>,
     artifacts: AtomicU64,
+    audio: transcription::AudioPeer,
     open_failure: AtomicU8,
     without_card_tag: AtomicBool,
     block_open: AtomicBool,
@@ -183,6 +186,9 @@ impl image_tool::Peers for Arc<Fake> {
         if !self.without_card_tag.load(Ordering::SeqCst) {
             capabilities.push("awaited-work-card/v1");
         }
+        if self.audio.read_capable.load(Ordering::SeqCst) {
+            capabilities.push("artifact-module-reader/v1");
+        }
         Ok(vec![
             catalog_module("prefrontal", capabilities),
             catalog_module("striatum", vec!["scope-on-behalf-of/v1", "media_choices"]),
@@ -213,6 +219,7 @@ impl PeerTransport for Fake {
                 let consumer = match self.engine.kind {
                     Kind::Image => "colliculus.agent.image",
                     Kind::Synthesize => "colliculus.agent.speech",
+                    Kind::Transcribe => "colliculus.agent.transcription",
                     _ => panic!("unsupported fixture engine"),
                 };
                 assert_eq!(params, json!({"consumer":consumer,"kind":kind}));
@@ -226,6 +233,9 @@ impl PeerTransport for Fake {
                 json!(answer)
             }
             "route.select" => {
+                if self.engine.kind == Kind::Transcribe {
+                    self.audio.selections.lock().unwrap().push(params);
+                }
                 return Ok(reply_body(&SelectMediaAnswer::new(
                     "fixture-decision",
                     u64::MAX,
@@ -243,8 +253,14 @@ impl PeerTransport for Fake {
                 .unwrap());
             }
             "artifact.create" => {
+                if self.engine.kind == Kind::Transcribe {
+                    self.audio.outputs.lock().unwrap().push(params);
+                }
                 let index = self.artifacts.fetch_add(1, Ordering::SeqCst) + 1;
                 json!({"result":{"artifact_id":format!("art_{index:016x}"),"sealed":true}})
+            }
+            "artifact.stat" | "artifact.read_range" => {
+                return self.audio.call(method, params).await
             }
             "awaited_work.sync" => json!({"lost":[], "unknown":[]}),
             "awaited_work.open" => {
@@ -452,6 +468,7 @@ impl Fixture {
             opened: Default::default(),
             finished: Default::default(),
             artifacts: Default::default(),
+            audio: Default::default(),
             open_failure: AtomicU8::new(0),
             without_card_tag: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
@@ -624,7 +641,7 @@ fn pending_without_card() -> Reply {
 }
 
 #[tokio::test]
-async fn pinned_catalog_lists_six_tools_and_serves_the_guide_without_direct_tools() {
+async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_tools() {
     use cortexkit_role_tool_provider::catalog::{CatalogAnswer, MAX_GUIDE_BYTES};
     use subc_protocol::call_mode::CallMode;
 
@@ -654,6 +671,7 @@ async fn pinned_catalog_lists_six_tools_and_serves_the_guide_without_direct_tool
             "media_models",
             "generate_video",
             "generate_speech",
+            "transcribe_audio",
             "media_task",
             "media_cancel"
         ]
@@ -682,13 +700,11 @@ async fn pinned_catalog_lists_six_tools_and_serves_the_guide_without_direct_tool
     assert_eq!(pinned.capability_guides, catalog.capability_guides);
     assert_ne!(pinned.catalog_digest, catalog.catalog_digest);
 
-    for params in [json!({}), json!({"tools":["transcribe_audio"]})] {
-        let (error, answer) = f.head("tool.catalog", json!({"params":params})).await;
-        assert_eq!(error, None);
-        let omitted: CatalogAnswer = serde_json::from_value(answer).unwrap();
-        assert!(omitted.tools.is_empty());
-        assert!(omitted.capability_guides.is_empty());
-    }
+    let (error, answer) = f.head("tool.catalog", json!({"params":{}})).await;
+    assert_eq!(error, None);
+    let omitted: CatalogAnswer = serde_json::from_value(answer).unwrap();
+    assert!(omitted.tools.is_empty());
+    assert!(omitted.capability_guides.is_empty());
     for (params, field) in [
         (json!({"tools":[]}), "params.tools"),
         (json!({"tools":["unknown"]}), "params.tools[0]"),
@@ -1308,19 +1324,8 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
 }
 
 #[tokio::test]
-async fn closed_transcription_and_invalid_fields_never_spend() {
+async fn invalid_image_fields_never_spend() {
     let f = Fixture::new(false, true, true, vec![]);
-    assert_eq!(
-        f.head(
-            "transcribe_audio",
-            json!({"provider":PROVIDER,"model":MODEL,"artifact_id":"fixture-artifact"})
-        )
-        .await
-        .0
-        .as_deref(),
-        Some("route_unavailable")
-    );
-    assert!(f.events().is_empty());
     let mut args = image_args();
     args["size"] = json!("512x512");
     let (error, detail) = f.head("generate_image", args).await;

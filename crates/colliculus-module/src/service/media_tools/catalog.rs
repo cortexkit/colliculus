@@ -21,8 +21,6 @@ pub(in crate::service) fn select(
     if !params.contains_key("tools") {
         return Ok((Vec::new(), None));
     }
-    // Accept the manifest name in a selection, but don't offer transcription
-    // until we can read audio artifacts on the caller's behalf.
     let enabled = |tool: &&CatalogTool| TRANSCRIPTION_ENABLED || tool.name != "transcribe_audio";
     let guide = selected.iter().any(enabled).then(guide);
     let tools = direct.into_iter().filter(enabled).cloned().collect();
@@ -90,7 +88,7 @@ fn tool(name: &str) -> CatalogTool {
 fn guide() -> CapabilityGuide {
     let mut guide = CapabilityGuide::titled(
         "Make media",
-        "Generate images, video and speech with a pinned engine.",
+        "Generate images, video, speech and transcripts with a pinned engine.",
     );
     guide.guide = include_str!("guide.md").into();
     for code in Code::ALL {

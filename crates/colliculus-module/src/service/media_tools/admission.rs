@@ -36,9 +36,10 @@ use super::{
     inputs, models, pricing,
     runner::RunLane,
     scope::ScopeError,
-    store::{Status, Task, Tasks},
+    store::{Input, Status, Task, Tasks},
+    transcribe,
     verdict::{self, Answer},
-    MediaKind, TRANSCRIPTION_ENABLED,
+    MediaKind,
 };
 use crate::service::image_tool::{Cancel, DaemonPeers, Peers};
 
@@ -230,9 +231,6 @@ impl MediaTools {
         cancelled: &Cancel,
         deadline: Instant,
     ) -> Result<Value, ErrorBody> {
-        if kind == MediaKind::Transcription && !TRANSCRIPTION_ENABLED {
-            return Err(Code::RouteUnavailable.into());
-        }
         let privacy = self.privacy(kind);
         if privacy == MediaPrivacy::LocalOnly {
             let has_local = self
@@ -276,19 +274,27 @@ impl MediaTools {
             .ok_or(Code::EngineUnavailable)?;
         let provider = provider.to_owned();
         let model = model.to_owned();
-        let normalized = inputs::normalize(kind, args, &engine, &choice.facts)?;
+        let (input, count, output) = if kind == MediaKind::Transcription {
+            let input = self
+                .normalize_transcription(&owner, args, &engine, &choice.facts, deadline, cancelled)
+                .await?;
+            let output = format!("{} ms of audio", input.duration_ms());
+            (Input::Transcription(input), 1, output)
+        } else {
+            let input = inputs::normalize(kind, args, &engine, &choice.facts)?;
+            (Input::Job(input.input), input.count, input.output)
+        };
         if !engine.local && !self.budget.enabled() {
             return Err(Code::SpendCheckUnavailable.into());
         }
-        let quote = pricing::quote(
+        let quote = pricing::quote_task(
             (!engine.local)
                 .then(|| self.entry(&engine.provider, &model))
                 .flatten()
                 .as_ref(),
             &engine,
-            &normalized.input,
-            None,
-            normalized.count,
+            &input,
+            count,
         )
         .map_err(|_| Code::PriceUnknown)?;
         let id = colliculus_core::budget::mint_request_id();
@@ -305,7 +311,7 @@ impl MediaTools {
                 MediaUse::Alfonso,
                 &provider,
                 &model,
-                normalized.output,
+                output,
             ));
             request.project_id.clone_from(&owner.project);
             request
@@ -317,8 +323,8 @@ impl MediaTools {
             kind,
             provider,
             model,
-            input: Some(normalized.input),
-            count: normalized.count,
+            input: Some(input),
+            count,
             priced: verdict_request.is_some(),
             verdict_request,
             status: Status::Checking,
@@ -401,7 +407,11 @@ impl MediaTools {
                         .is_some_and(|caps| caps.provides.iter().any(|cap| cap == tag))
             })
         };
-        if handoff && !has("prefrontal", ARTIFACT_MAKER) {
+        if handoff
+            && (!has("prefrontal", ARTIFACT_MAKER)
+                || (kind == MediaKind::Transcription
+                    && !has("prefrontal", transcribe::READ_CAPABILITY)))
+        {
             return Err(Code::ArtifactUnavailable);
         }
         if (handoff && !has("prefrontal", AWAITED_WORK))
