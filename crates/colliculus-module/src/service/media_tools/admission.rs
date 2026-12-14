@@ -46,6 +46,8 @@ use crate::service::image_tool::{Cancel, DaemonPeers, Peers};
 const PREFLIGHT: Duration = Duration::from_secs(10);
 pub(super) const PEER_BOUND: Duration = Duration::from_secs(5);
 pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+const CLEANUP_RETRY_MS: u64 = 30_000;
+const RECONCILE_MAX_MS: u64 = 30 * 60 * 1000;
 const ARTIFACT_MAKER: &str = "artifact-module-maker/v1";
 
 pub(super) fn instance() -> &'static str {
@@ -106,6 +108,7 @@ pub(in crate::service) struct MediaTools {
     pub(super) reasks: tokio::sync::Mutex<()>,
     pub(super) lane: Option<RunLane>,
     pub(super) actions: tokio::sync::Mutex<()>,
+    pub(super) step_retries: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 pub(in crate::service) struct Inputs {
@@ -143,6 +146,7 @@ impl MediaTools {
             reasks: Default::default(),
             lane: None,
             actions: Default::default(),
+            step_retries: Default::default(),
         })
     }
 
@@ -340,6 +344,16 @@ impl MediaTools {
             code: None,
             run: Default::default(),
         };
+        // Keep cleanup from racing admission between the durable Checking row
+        // and the decision about whether the task can become visible.
+        let _action = tokio::select! {
+            biased;
+            _ = cancelled.wait() => return Err(Code::TaskUnavailable.into()),
+            action = timeout_at(deadline, self.actions.lock()) => action.map_err(|_| Code::TaskUnavailable)?,
+        };
+        let now = self.clock.now_ms();
+        task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
+        task.run.reconcile_until_ms = task.priced.then(|| now.saturating_add(RECONCILE_MAX_MS));
         self.tasks.insert(&task)?;
         let answer = match task.verdict_request.clone() {
             Some(request) => Answer::from(self.budget.media_verdict(request).await),
@@ -359,14 +373,24 @@ impl MediaTools {
                 return Err(code.into());
             }
             Answer::Unknown => {
-                self.tasks.delete(&task)?;
+                task.end(Status::Unresolved, None, self.clock.now_ms());
+                // The original Checking row also carries the request and retry
+                // deadline if the store cannot save this transition yet.
+                if let Err(code) = self.save_task(&mut task) {
+                    tracing::warn!(
+                        task_id = task.id,
+                        code = code.as_str(),
+                        "media task reconciliation deferred"
+                    );
+                }
                 return Err(Code::SpendCheckUnavailable.into());
             }
         };
+        task.run.reconcile_until_ms = None;
         match self.tasks.save(&mut task) {
             Ok(true) => {}
             _ => {
-                self.budget.release(task.hold_id.take()).await;
+                self.abort(task).await;
                 return Err(Code::TaskUnavailable.into());
             }
         }
@@ -491,23 +515,49 @@ impl MediaTools {
     async fn abort(&self, mut task: Task) {
         task.end(Status::Aborted, None, self.clock.now_ms());
         task.visible_at_ms = None;
-        if self.tasks.save(&mut task).unwrap_or(false) {
-            self.clean_internal(task).await;
+        task.run.next_cleanup_at_ms = None;
+        let result = match self.save_task(&mut task) {
+            Ok(()) => self.clean_internal(&mut task).await,
+            Err(code) => Err(code),
+        };
+        if let Err(code) = result {
+            tracing::warn!(
+                task_id = task.id,
+                code = code.as_str(),
+                "media task cleanup deferred"
+            );
         }
     }
 
-    pub(super) async fn clean_internal(&self, mut task: Task) {
-        let cancelled = !task.open_attempted || self.send_internal_cancel(&mut task).await;
-        if task.hold_id.is_some() && !task.release_sent {
-            self.budget.release(task.hold_id.clone()).await;
-            task.release_sent = true;
-            if !self.tasks.save(&mut task).unwrap_or(false) {
-                return;
+    pub(super) async fn clean_internal(&self, task: &mut Task) -> Result<(), Code> {
+        let now = self.clock.now_ms();
+        task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
+        if task.status == Status::Checking && task.run.reconcile_until_ms.is_none() {
+            task.end(Status::Aborted, None, now);
+        }
+        self.save_task(task)?;
+        if let Some(until) = task.run.reconcile_until_ms {
+            if now < until {
+                let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
+                match Answer::from(self.budget.media_verdict(request).await) {
+                    Answer::Unknown => return Ok(()),
+                    Answer::Allow(hold) => task.hold_id = hold,
+                    Answer::Wait(_) | Answer::Fail(_) => {}
+                }
             }
+            task.end(Status::Aborted, None, now);
+            task.run.reconcile_until_ms = None;
+            self.save_task(task)?;
         }
-        if cancelled {
-            let _ = self.tasks.delete(&task);
+        if task.open_attempted && self.send_internal_cancel(task).await {
+            task.open_attempted = false;
+            self.save_task(task)?;
         }
+        self.release_hold(task).await?;
+        if !task.open_attempted && (task.hold_id.is_none() || task.release_sent) {
+            self.tasks.delete(task)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn reask(&self, task: &mut Task) -> Result<(), Code> {
@@ -537,7 +587,7 @@ impl MediaTools {
                 _ => {}
             }
         }
-        let request = task.verdict_request.clone().ok_or(Code::TaskUnavailable)?;
+        let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
         let answer = Answer::from(self.budget.media_verdict(request).await);
         verdict::apply(self, task, answer).await
     }

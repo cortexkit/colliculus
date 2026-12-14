@@ -1292,24 +1292,17 @@ impl AttemptRunner {
         if let Ok(mut output) = report.outcome {
             // Validate transcript semantics before an oversized answer becomes
             // an opaque JSON object. Media limits are checked after externalizing.
-            let checked = if tool.is_some() {
-                match &job.request.input {
-                    JobInput::Image(input)
-                        if normalize_tool_image(input, &mut output).is_some() =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(EngineFailure::Classified {
+            let checked = match (&job.request.input, &tool) {
+                (JobInput::Image(input), Some(_)) => normalize_tool_image(input, &mut output)
+                    .ok_or_else(|| EngineFailure::Classified {
                         outcome: ClassifiedOutcome::MalformedReply,
                         message: "engine returned an invalid image".into(),
                         provider_code: None,
                         retry_after_ms: None,
-                    }),
-                }
-            } else if matches!(output, JobOutput::Transcribe(_)) {
-                outcome::check_output(&output)
-            } else {
-                Ok(())
+                    })
+                    .map(|_| ()),
+                _ if matches!(output, JobOutput::Transcribe(_)) => outcome::check_output(&output),
+                _ => Ok(()),
             };
             report.outcome = match checked {
                 Err(error) => Err(error),

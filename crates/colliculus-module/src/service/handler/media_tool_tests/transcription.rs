@@ -33,7 +33,7 @@ struct File {
 }
 
 impl AudioPeer {
-    fn set(&self, id: &'static str, mime: &'static str, bytes: Vec<u8>) {
+    pub(super) fn set(&self, id: &'static str, mime: &'static str, bytes: Vec<u8>) {
         let size = bytes.len() as u64;
         self.files
             .lock()

@@ -1,0 +1,213 @@
+use super::*;
+use crate::{
+    attempt::{AttemptRunner, RunnerServices},
+    peers::fake::RecordingVault,
+    service::fake::synthetic_inventory,
+    vault::ScopedVault,
+};
+use colliculus_core::{
+    jobs::{JobService, TOOL_PRINCIPAL},
+    usage::{Usage, UsageService},
+};
+use colliculus_engines::{
+    engine::{Engine as Adapter, EngineReport, EngineRequest},
+    rows::compiled_rows,
+};
+use cortexkit_role_media::{
+    jobs::{ResultRequest, SynthesizeOutput, TranscribeOutput, VideoOutput},
+    usage::{UsageReadRequest, UsageStatus},
+};
+
+const READER: &str = "fixture-usage-reader";
+
+struct ReplyAdapter(JobOutput);
+
+#[async_trait]
+impl Adapter for ReplyAdapter {
+    async fn decoded_duration_ms(&self, _: &EngineRequest) -> Result<u64, Refusal> {
+        Ok(1_000)
+    }
+
+    async fn run(&self, _: EngineRequest) -> Result<EngineReport, Refusal> {
+        Ok(EngineReport::new(Ok(self.0.clone()), None, None, 1_000))
+    }
+}
+
+fn media(mime: &str, data: &[u8]) -> MediaValue {
+    MediaValue::new(
+        mime.into(),
+        data.len() as u64,
+        format!("{:x}", Sha256::digest(data)),
+    )
+    .with_data(STANDARD.encode(data))
+}
+
+async fn run_paid(f: &mut Fixture, tool: &str, args: Value, output: JobOutput) {
+    let store = f.fake.store.clone();
+    crate::service::migrate(&mut store.lock().unwrap()).unwrap();
+    let usage = Arc::new(Usage::new(store.clone(), READER.into()));
+    let objects = Arc::new(Objects::new(store.clone(), f.clock.clone()));
+    let vault = Arc::new(RecordingVault::new());
+    let mut row = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.kind == f.fake.engine.kind)
+        .unwrap();
+    row.engine = f.fake.engine.clone();
+    row.rate_keys.clear();
+    let inventory = synthetic_inventory(&vault, std::slice::from_ref(&row)).await;
+    let runner = Arc::new(AttemptRunner::new(
+        RunnerServices {
+            clock: f.clock.clone(),
+            objects: objects.clone(),
+            routing: Arc::new(StubRouting),
+            usage: usage.clone(),
+            vault: Arc::new(ScopedVault::new(vault)),
+            inventory,
+        },
+        [(
+            row.key(),
+            Arc::new(ReplyAdapter(output)) as Arc<dyn Adapter>,
+        )]
+        .into(),
+        vec![row],
+        Arc::new(CatalogService::new(
+            store.clone(),
+            Arc::new(CatalogClient::new(f.fake.clone())),
+        )),
+        Config::default(),
+    ));
+    let jobs = Arc::new(Jobs::with_shared_engines(
+        store,
+        f.clock.clone(),
+        f.bindings.clone(),
+        LaneOptions::default(),
+        objects.clone(),
+        Arc::new(StubRouting),
+        Some(runner),
+    ));
+    let lane = media_tools::runner::RunLane::new(jobs.clone(), jobs.clone(), objects);
+    f.handler = f.handler_with_lane(Config::default(), Some(lane));
+    let (error, reply) = f.head(tool, args).await;
+    assert_eq!(error, None, "{reply}");
+    assert_eq!(reply["status"], "accepted");
+    let task_id = reply["task_id"].as_str().unwrap();
+    f.tick(0).await;
+    tokio::time::timeout(Duration::from_secs(2), jobs.settle())
+        .await
+        .unwrap()
+        .unwrap();
+    f.tick(100).await;
+    let (_, reply) = f.head("media_task", json!({"task_id":task_id})).await;
+    assert_eq!(reply["status"], "succeeded", "{reply}");
+    assert_eq!(reply["artifact_ids"], json!(["art_0000000000000001"]));
+    let usage = usage.read(READER, UsageReadRequest::new(10)).await.unwrap();
+    let [entry] = usage.entries.as_slice() else {
+        panic!("expected one usage record");
+    };
+    let record = entry.record.as_ref().unwrap();
+    assert_eq!(record.status, UsageStatus::Done);
+    assert_eq!(record.budget_request_id.as_deref(), Some(task_id));
+    assert!(jobs
+        .result(
+            TOOL_PRINCIPAL,
+            ResultRequest::new(record.job_id.clone().unwrap())
+        )
+        .await
+        .is_ok());
+}
+
+fn remote(kind: Kind, mime: &str, rate: &str) -> Fixture {
+    let mut engine = Engine::new(
+        kind.clone(),
+        PROVIDER.into(),
+        MODEL.into(),
+        false,
+        vec![mime.into()],
+        LatencyClass::Interactive,
+    );
+    match kind {
+        Kind::Image => engine.sizes = Some(vec!["512x512".into()]),
+        Kind::Video => {
+            engine.aspect_ratios = Some(vec!["16:9".into()]);
+            engine.max_duration_ms = Some(8_000);
+            engine.audio = Some(false);
+        }
+        Kind::Synthesize => engine.voices = Some(vec!["fixture-voice".into()]),
+        _ => {}
+    }
+    Fixture::for_engine(
+        engine,
+        true,
+        Some((
+            rate,
+            Rate {
+                units: 125,
+                exponent: 9,
+                per: 1,
+            },
+        )),
+        vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+    )
+}
+
+#[tokio::test]
+async fn paid_image_task_stores_output_usage_and_succeeds() {
+    let mut f = remote(Kind::Image, "image/png", "rate.output_image.per_image");
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1sAAAAASUVORK5CYII=").unwrap();
+    run_paid(
+        &mut f,
+        "generate_image",
+        json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"size":"512x512"}),
+        JobOutput::Image(ImageOutput::new(vec![media("image/png", &png)])),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paid_video_task_stores_output_usage_and_succeeds() {
+    let mut f = remote(Kind::Video, "video/mp4", "rate.output_video.per_second");
+    // A vendor can return more bytes than fit inline on the media wire.
+    let video = media(
+        "video/mp4",
+        &vec![7; cortexkit_role_media::CHUNK_MAX as usize + 1],
+    )
+    .with_width(1280)
+    .with_height(720)
+    .with_duration_ms(4_000);
+    run_paid(&mut f, "generate_video", json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"duration_s":4,"aspect_ratio":"16:9"}), JobOutput::Video(VideoOutput::new(video))).await;
+}
+
+#[tokio::test]
+async fn paid_speech_task_stores_output_usage_and_succeeds() {
+    let mut f = remote(Kind::Synthesize, "audio/wav", "rate.input.per_character");
+    let audio = media("audio/wav", b"fixture sound").with_duration_ms(1_000);
+    run_paid(
+        &mut f,
+        "generate_speech",
+        json!({"provider":PROVIDER,"model":MODEL,"text":"Read this","voice":"fixture-voice"}),
+        JobOutput::Synthesize(SynthesizeOutput::new(audio)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paid_transcription_task_stores_output_usage_and_succeeds() {
+    let mut f = remote(Kind::Transcribe, "audio/L16", "rate.input_audio.per_second");
+    let id = "art_0000000000000030";
+    f.fake.audio.read_capable.store(true, Ordering::SeqCst);
+    f.fake
+        .audio
+        .set(id, "audio/L16;rate=16000;channels=1", vec![0; 32_000]);
+    run_paid(
+        &mut f,
+        "transcribe_audio",
+        json!({"provider":PROVIDER,"model":MODEL,"artifact_id":id}),
+        JobOutput::Transcribe(TranscribeOutput::new(
+            "A spoken sentence".into(),
+            vec![],
+            false,
+        )),
+    )
+    .await;
+}

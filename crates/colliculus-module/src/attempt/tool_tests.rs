@@ -454,6 +454,44 @@ fn valid_image() -> Result<JobOutput, EngineFailure> {
 }
 
 #[tokio::test]
+async fn tool_status_keeps_bounded_provider_code_but_not_vendor_text() {
+    for (provider_code, expected_code) in [
+        ("not_allowed".to_owned(), Some("not_allowed")),
+        ("x".repeat(129), None),
+    ] {
+        let f = Fixture::new(
+            adapter(Err(EngineFailure::Classified {
+                outcome: ClassifiedOutcome::Refused,
+                message: "vendor echoed the submitted prompt".into(),
+                provider_code: Some(provider_code),
+                retry_after_ms: None,
+            })),
+            Scope::default(),
+            OutputStore::default(),
+        )
+        .await;
+        let id = f.submit().await;
+        f.settle().await;
+        let status = f
+            .jobs
+            .status(TOOL_PRINCIPAL, StatusRequest::new(id))
+            .await
+            .unwrap();
+        let failure = status.failure.unwrap();
+        assert_eq!(failure.code, "vendor_refused");
+        assert_eq!(failure.message, "The provider refused the request.");
+        assert_eq!(
+            failure
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("provider_code"))
+                .map(String::as_str),
+            expected_code
+        );
+    }
+}
+
+#[tokio::test]
 async fn tool_start_after_close_cancels_once_without_start_or_vendor_send() {
     for cleanup_first in [false, true] {
         let f = Fixture::new(

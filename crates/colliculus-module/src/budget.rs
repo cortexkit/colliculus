@@ -16,7 +16,9 @@ use colliculus_engines::rows::{
     },
     EngineRow,
 };
-use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT};
+use cortexkit_role_budget::{
+    ReleaseReply, ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT,
+};
 use cortexkit_role_media::{
     bias::BiasTerm,
     describe::{Engine, Kind},
@@ -94,15 +96,24 @@ impl Owner for SpendingTracker {
         )
     }
 
-    async fn release(&self, request: ReleaseRequest) {
-        let _ = self
-            .transport
-            .call(RELEASE, serde_json::json!(request))
-            .await;
+    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+        decode_reply(
+            self.transport
+                .call(RELEASE, serde_json::json!(request))
+                .await,
+            cortexkit_role_budget::decode_release_reply,
+        )
     }
 }
 
 fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
+    decode_reply(reply, cortexkit_role_budget::decode_verdict_reply)
+}
+
+fn decode_reply<T>(
+    reply: Result<Vec<u8>, PeerError>,
+    decode: impl FnOnce(&[u8]) -> Result<T, cortexkit_role_budget::ReplyDecodeError>,
+) -> Result<T, Unanswered> {
     let body = reply.map_err(|error| match error {
         PeerError::Refused(body) => Unanswered::Refused(
             body.get("code")
@@ -113,7 +124,7 @@ fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswer
         PeerError::InvalidReply => Unanswered::Unreadable,
         PeerError::Unavailable => Unanswered::Unavailable,
     })?;
-    cortexkit_role_budget::decode_verdict_reply(&body).map_err(|error| match error {
+    decode(&body).map_err(|error| match error {
         cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => Unanswered::Refused(code),
         _ => Unanswered::Unreadable,
     })
