@@ -77,6 +77,54 @@ fn routing_media_choices_samples_decode_and_match_their_requests() {
     }
 }
 
+/// Routing's real handler, recorded byte for byte. Each reply must decode,
+/// pass the contract check against its own request, and project into the
+/// tool listing without a catalog (the listing then shows no estimates).
+#[test]
+fn routing_media_choices_served_replies_project_into_the_listing() {
+    use crate::service::media_tools::models::list;
+    use cortexkit_role_media::{bias::MediaPrivacy, describe::Kind};
+
+    for (file, kind, listed) in [
+        (
+            &peer_sample!("route-media-choices-v1/image.json")[..],
+            Kind::Image,
+            true,
+        ),
+        (
+            peer_sample!("route-media-choices-v1/video.json"),
+            Kind::Video,
+            true,
+        ),
+        (
+            peer_sample!("route-media-choices-v1/speech.json"),
+            Kind::Synthesize,
+            true,
+        ),
+        (
+            peer_sample!("route-media-choices-v1/transcription.json"),
+            Kind::Transcribe,
+            true,
+        ),
+        (
+            peer_sample!("route-media-choices-v1/future-kind.json"),
+            Kind::Image,
+            false,
+        ),
+    ] {
+        let pair: Value = serde_json::from_slice(file).unwrap();
+        let request = parse_media_choices_request(&pair["request"]["params"]).unwrap();
+        let answer: MediaChoicesAnswer =
+            serde_json::from_value(pair["reply"]["result"].clone()).unwrap();
+        check_media_choices(&request, &answer).unwrap();
+        assert_eq!(!answer.engines.is_empty(), listed);
+        let models = list(&answer, &kind, MediaPrivacy::RemoteAllowed, |_, _| None);
+        if kind != Kind::Synthesize {
+            assert_eq!(models.len(), answer.engines.len());
+        }
+    }
+}
+
 #[test]
 fn awaited_work_samples_decode_all_operations_and_preserve_card_ids() {
     let requests: Value =

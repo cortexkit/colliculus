@@ -1,0 +1,1 @@
+Source: striatum tag `route-media-choices-v1` (commit 8b75da31c286840cbb0a0d53daff6fbceba03a20), `test-vectors/route-media-choices-v1/`. Captured byte for byte from the routing frame dispatcher (routing 0.9.1); checked against its SHA256SUMS.
