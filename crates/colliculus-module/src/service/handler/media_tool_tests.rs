@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    budget::{Approval, Budget, Owner, Unanswered},
+    budget::{Approval, Budget, CheckRefusal, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
     jobs::{EngineBinding, Jobs, LaneOptions},
     objects::Objects,
@@ -14,8 +14,8 @@ use colliculus_core::{
     store::Store,
 };
 use cortexkit_role_budget::{
-    Covers, MediaRule, MediaScope, Period, ReleaseRequest, Scope, SpendLimit, Verdict,
-    VerdictRequest,
+    Covers, MediaRule, MediaScope, Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit,
+    Verdict, VerdictRequest,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
@@ -48,6 +48,8 @@ use subc_protocol::{
 };
 use tokio::sync::Notify;
 
+#[cfg(feature = "test-fakes")]
+mod paid;
 mod transcription;
 
 const PROVIDER: &str = "fixture-provider";
@@ -87,6 +89,8 @@ struct Fake {
     artifacts: AtomicU64,
     audio: transcription::AudioPeer,
     open_failure: AtomicU8,
+    release_timeout: AtomicBool,
+    cancel_failure: AtomicBool,
     without_card_tag: AtomicBool,
     block_open: AtomicBool,
     entered: Notify,
@@ -110,7 +114,7 @@ impl Fake {
                 record(&self.store, &request.request_id).expect("verdict before task insert");
             assert!(matches!(
                 task["status"].as_str(),
-                Some("checking" | "waiting_approval")
+                Some("checking" | "waiting_approval" | "unresolved")
             ));
             assert_eq!(request.agent_id.as_deref(), Some("fixture-alfonso"));
             assert_eq!(request.project_id.as_deref(), Some("fixture-project"));
@@ -118,12 +122,16 @@ impl Fake {
             let media = request.media.as_ref().unwrap();
             assert_eq!(media.provider, self.engine.provider);
             assert_eq!(media.model, self.engine.model);
-            if self.engine.kind == Kind::Image {
+            if self.engine.kind == Kind::Image && task["count"] == 2 {
                 assert_eq!(request.max_cost_nanos, Some(250));
                 assert_eq!(request.est_cost_nanos, 250);
                 assert_eq!(media.output, "2 images, 512x512");
-                assert_eq!(task["input"]["prompt"], PROMPT);
-                assert_eq!(task["input"]["size"], "512x512");
+                if task["status"] == "unresolved" {
+                    assert!(task["input"].is_null());
+                } else {
+                    assert_eq!(task["input"]["prompt"], PROMPT);
+                    assert_eq!(task["input"]["size"], "512x512");
+                }
             }
         }
         self.requests.lock().unwrap().push(request);
@@ -162,8 +170,12 @@ impl Owner for Fake {
     async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
         self.verdict(request, true).await
     }
-    async fn release(&self, request: ReleaseRequest) {
+    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
         self.event(format!("release:{}", request.hold_id));
+        if self.release_timeout.swap(false, Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        Ok(ReleaseReply::new(false))
     }
 }
 
@@ -218,6 +230,7 @@ impl PeerTransport for Fake {
                 let kind = self.engine.kind.as_str();
                 let consumer = match self.engine.kind {
                     Kind::Image => "colliculus.agent.image",
+                    Kind::Video => "colliculus.agent.video",
                     Kind::Synthesize => "colliculus.agent.speech",
                     Kind::Transcribe => "colliculus.agent.transcription",
                     _ => panic!("unsupported fixture engine"),
@@ -253,11 +266,16 @@ impl PeerTransport for Fake {
                 .unwrap());
             }
             "artifact.create" => {
+                let inline = params.get("bytes_b64").is_some();
                 if self.engine.kind == Kind::Transcribe {
                     self.audio.outputs.lock().unwrap().push(params);
                 }
                 let index = self.artifacts.fetch_add(1, Ordering::SeqCst) + 1;
-                json!({"result":{"artifact_id":format!("art_{index:016x}"),"sealed":true}})
+                json!({"result":{"artifact_id":format!("art_{index:016x}"),"sealed":inline,"chunk_bytes":2_097_152}})
+            }
+            "artifact.append" => json!({"result":{"landed_offset":params["offset"]}}),
+            "artifact.seal" => {
+                json!({"result":{"artifact_id":params["artifact_id"],"sealed":true}})
             }
             "artifact.stat" | "artifact.read_range" => {
                 return self.audio.call(method, params).await
@@ -304,6 +322,9 @@ impl PeerTransport for Fake {
                     "state":params["outcome"],"opened_at_ms":0}})
             }
             "awaited_work.cancel" => {
+                if self.cancel_failure.swap(false, Ordering::SeqCst) {
+                    return Err(PeerError::Unavailable);
+                }
                 let id = params["key"].as_str().unwrap();
                 let row = record(&self.store, id).expect("cancel did not name the task");
                 assert!(matches!(
@@ -441,7 +462,7 @@ impl Fixture {
                 resolved_at_ms: None,
                 value: CatalogValue::Entry(PriceEntry {
                     decommissioned: false,
-                    wire_api: None,
+                    wire_api: Some("http://127.0.0.1".into()),
                     price_states: Default::default(),
                     pricing: Pricing {
                         usd: [(key.into(), rate)].into(),
@@ -470,6 +491,8 @@ impl Fixture {
             artifacts: Default::default(),
             audio: Default::default(),
             open_failure: AtomicU8::new(0),
+            release_timeout: AtomicBool::new(false),
+            cancel_failure: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),
@@ -526,6 +549,10 @@ impl Fixture {
     }
 
     fn attach_lane(&mut self) -> Arc<Jobs> {
+        self.attach_lane_with_config(Config::default())
+    }
+
+    fn attach_lane_with_config(&mut self, config: Config) -> Arc<Jobs> {
         let store = &self.fake.store;
         for migrations in [
             colliculus_core::jobs::migrations(),
@@ -544,7 +571,7 @@ impl Fixture {
             None,
         ));
         let lane = media_tools::runner::RunLane::new(jobs.clone(), jobs.clone(), objects);
-        self.handler = self.handler_with_lane(Config::default(), Some(lane));
+        self.handler = self.handler_with_lane(config, Some(lane));
         jobs
     }
 
@@ -963,6 +990,84 @@ async fn finish_sample_image(f: &Fixture, jobs: &Jobs, task: &str) {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn restart_delivers_the_paid_output_but_rechecks_price_and_privacy_before_the_next_send() {
+    for raise_price in [false, true] {
+        let mut f = Fixture::new(
+            false,
+            true,
+            true,
+            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+        );
+        let jobs = f.attach_lane();
+        let (_, reply) = f.image().await;
+        let id = reply["task_id"].as_str().unwrap();
+        f.tick(0).await;
+        finish_sample_image(&f, &jobs, id).await;
+        let mut config = Config::default();
+        let expected = if raise_price {
+            catalog::apply(
+                &f.fake.store.lock().unwrap(),
+                PROVIDER,
+                MODEL,
+                &CatalogAnswer {
+                    resolved_at_ms: None,
+                    value: CatalogValue::Entry(PriceEntry {
+                        decommissioned: false,
+                        wire_api: None,
+                        price_states: Default::default(),
+                        pricing: Pricing {
+                            usd: [(
+                                "rate.output_image.per_image".into(),
+                                Rate {
+                                    units: 126,
+                                    exponent: 9,
+                                    per: 1,
+                                },
+                            )]
+                            .into(),
+                            ..Pricing::default()
+                        },
+                    }),
+                },
+            )
+            .unwrap();
+            "price_changed"
+        } else {
+            use cortexkit_role_media::bias::{MediaPrivacy, PrivacyRule};
+            config.privacy.insert(
+                Kind::Image,
+                PrivacyRule::new(MediaPrivacy::LocalOnly, false),
+            );
+            "privacy_local_only"
+        };
+        f.attach_lane_with_config(config);
+        f.handler
+            .0
+            .media_tools
+            .get()
+            .unwrap()
+            .recover()
+            .await
+            .unwrap();
+        f.tick(1).await;
+        let row = sample_status(&f, id, "succeeded").await;
+        assert_eq!(row["artifact_ids"], json!(["art_0000000000000001"]));
+        assert_eq!(row["failed_count"], 1);
+        assert!(sample_finish(&f, id, "done")["summary"]
+            .as_str()
+            .unwrap()
+            .contains(expected));
+        assert_eq!(
+            f.events()
+                .iter()
+                .filter(|e| *e == "route.account_for")
+                .count(),
+            1
+        );
+    }
+}
+
 fn normalize_sample_ids(value: &mut Value, ids: &[(&str, &str)]) {
     match value {
         Value::Array(values) => values
@@ -981,7 +1086,7 @@ fn normalize_sample_ids(value: &mut Value, ids: &[(&str, &str)]) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_verdicts_choose_visible_state_or_drop_the_checking_row() {
+async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
     for (verdict, expected, card) in [
         (Verdict::allow().into(), "accepted", None),
         (
@@ -1037,11 +1142,218 @@ async fn first_verdicts_choose_visible_state_or_drop_the_checking_row() {
         } else {
             assert_eq!(error.as_deref(), Some(expected));
             assert_eq!(answer["retryable"], expected == "spend_check_unavailable");
-            assert_eq!(f.rows(), 0);
+            assert_eq!(f.rows(), i64::from(expected == "spend_check_unavailable"));
             f.tick(86_400_000).await;
+            assert_eq!(f.rows(), 0);
         }
         assert_eq!(f.events(), events);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            Reply::Withheld,
+            Verdict::allow_with_hold("replayed-hold", 60_000).into(),
+        ],
+    );
+    assert_eq!(
+        f.image().await.0.as_deref(),
+        Some("spend_check_unavailable")
+    );
+    let task_id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+    assert_eq!(
+        f.head("media_task", json!({"task_id":task_id}))
+            .await
+            .0
+            .as_deref(),
+        Some("task_not_found")
+    );
+    f.tick(29_999).await;
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+    f.tick(30_000).await;
+    assert_eq!(f.rows(), 0);
+    let requests = f.fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert!(f.events().contains(&"release:replayed-hold".to_owned()));
+    assert!(f.fake.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_first_ask_is_replayed_once_without_opening_work_or_releasing() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![pending_without_card(), ask("replayed-card").into()],
+    );
+    assert_eq!(
+        f.image().await.0.as_deref(),
+        Some("spend_check_unavailable")
+    );
+    f.tick(30_000).await;
+    f.tick(60_000).await;
+    assert_eq!(f.rows(), 0);
+    let requests = f.fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert!(!f.events().iter().any(|e| e.starts_with("release:")));
+    assert!(f.fake.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_release_retries_until_an_acknowledgement_even_after_item_cancel() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![Verdict::allow_with_hold("retry-hold", 60_000).into()],
+    );
+    let (_, reply) = f.image().await;
+    let id = reply["task_id"].as_str().unwrap();
+    f.fake.release_timeout.store(true, Ordering::SeqCst);
+    let (error, _) = f.head("media_cancel", json!({"task_id":id})).await;
+    assert_eq!(error, None);
+    let row = record(&f.fake.store, id).unwrap();
+    assert_eq!(row["effect_acknowledged"], true);
+    assert_eq!(row["release_sent"], false);
+    assert!(row["settled_at_ms"].is_null());
+    f.tick(29_999).await;
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| *e == "release:retry-hold")
+            .count(),
+        1
+    );
+    f.tick(30_000).await;
+    let row = record(&f.fake.store, id).unwrap();
+    assert_eq!(row["release_sent"], true);
+    assert_eq!(row["settled_at_ms"], 30_000);
+    f.tick(60_000).await;
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| *e == "release:retry-hold")
+            .count(),
+        2
+    );
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| *e == "awaited_work.cancel")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_open_retries_cancel_without_restart() {
+    let f = Fixture::new(false, true, true, vec![ask("handoff-card").into()]);
+    f.fake.open_failure.store(2, Ordering::SeqCst);
+    f.fake.cancel_failure.store(true, Ordering::SeqCst);
+    assert_eq!(f.image().await.0.as_deref(), Some("task_unavailable"));
+    assert_eq!(f.rows(), 1);
+    f.tick(29_999).await;
+    assert_eq!(f.rows(), 1);
+    f.tick(30_000).await;
+    assert_eq!(f.rows(), 0);
+    assert_eq!(
+        f.events()
+            .iter()
+            .filter(|e| *e == "awaited_work.cancel")
+            .count(),
+        2
+    );
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checking_row_left_by_a_failed_save_reconciles_without_restart() {
+    let allow = Verdict::allow_with_hold("saved-by-tracker", 60_000);
+    let f = Fixture::new(false, true, true, vec![allow.clone().into(), allow.into()]);
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_admission_save BEFORE UPDATE ON media_tasks
+         BEGIN SELECT RAISE(FAIL, 'fixture failed save'); END;",
+        )
+        .unwrap();
+    assert_eq!(f.image().await.0.as_deref(), Some("task_unavailable"));
+    let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+    assert_eq!(record(&f.fake.store, &id).unwrap()["status"], "checking");
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch("DROP TRIGGER fail_admission_save")
+        .unwrap();
+    f.tick(30_000).await;
+    assert_eq!(f.rows(), 0);
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 2);
+    assert!(f.events().contains(&"release:saved-by-tracker".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_permanent_step_failure_does_not_prevent_the_next_reask() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            ask("first").into(),
+            ask("second").into(),
+            ask("still-waiting").into(),
+        ],
+    );
+    f.image().await;
+    f.image().await;
+    let mut ids: Vec<_> = f
+        .fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.request_id.clone())
+        .collect();
+    ids.sort();
+    let [bad, other] = ids.as_slice() else {
+        panic!("expected two tasks");
+    };
+    f.fake.store.lock().unwrap().connection().execute(
+        "UPDATE media_tasks SET record = json_remove(record, '$.verdict_request') WHERE id = ?1", [bad],
+    ).unwrap();
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "INSERT INTO media_tasks (id, revision, record) VALUES ('unreadable-task', 0, '{')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(f.handler.next_media_timer().unwrap(), Some(30_000));
+    f.tick(30_000).await;
+    assert_eq!(record(&f.fake.store, bad).unwrap()["status"], "failed");
+    assert_eq!(
+        record(&f.fake.store, bad).unwrap()["code"],
+        "input_unavailable"
+    );
+    assert_eq!(
+        record(&f.fake.store, other).unwrap()["card_id"],
+        "still-waiting"
+    );
+    assert_eq!(f.fake.requests.lock().unwrap()[2].request_id, *other);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1151,7 +1463,8 @@ async fn a_late_allow_releases_its_hold_if_cancel_or_expiry_won() {
         tokio::join!(f.tick(30_000), racing);
         let row = record(&f.fake.store, id).unwrap();
         assert_eq!(row["status"], if cancel { "cancelled" } else { "failed" });
-        assert!(row["hold_id"].is_null());
+        assert_eq!(row["hold_id"], "late-hold");
+        assert_eq!(row["release_sent"], true);
         assert_eq!(
             f.events()
                 .iter()
@@ -1354,15 +1667,10 @@ async fn stack_pending_still_refuses_and_stack_unanswered_still_proceeds_uncheck
         ],
     );
     let stack = || VerdictRequest::new("stack-request", cortexkit_role_budget::Kind::Media, 250);
-    assert_eq!(
-        f.budget
-            .check(stack())
-            .await
-            .unwrap_err()
-            .card_id
-            .as_deref(),
-        Some("stack-card")
-    );
+    let CheckRefusal::Limit(limit) = f.budget.check(stack()).await.unwrap_err() else {
+        panic!("expected a spend limit");
+    };
+    assert_eq!(limit.card_id.as_deref(), Some("stack-card"));
     assert_eq!(f.image().await.1["status"], "waiting_approval");
     assert_eq!(
         f.budget.check(stack()).await.unwrap(),

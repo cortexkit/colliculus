@@ -34,6 +34,7 @@ codes! {
     ApprovalExpired => ("approval_expired", "The media approval expired.", false),
     PinUnavailable => ("pin_unavailable", "The requested engine pin is unavailable.", false),
     PriceChanged => ("price_changed", "The price increased after approval.", false),
+    DeadlineExceeded => ("deadline_exceeded", "The media task ran out of time.", false),
     ScopeUnavailable => ("scope_unavailable", "The Alfonso session is unavailable.", false),
     EngineFailed => ("engine_failed", "The media engine could not complete the request.", false),
     Interrupted => ("interrupted", "Media generation was interrupted.", false),

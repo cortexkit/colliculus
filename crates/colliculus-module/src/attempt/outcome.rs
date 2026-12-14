@@ -72,30 +72,64 @@ pub(crate) fn failure(error: &EngineFailure) -> Failure {
         EngineFailure::Passthrough(failure) => failure.clone(),
         EngineFailure::Classified {
             outcome,
-            message,
             provider_code,
             retry_after_ms,
+            ..
         } => {
             use ClassifiedOutcome::*;
-            let (code, class, retry) = match outcome {
-                CredentialInvalid => ("credential_invalid", RefusalClass::Permanent, None),
-                Billing => ("vendor_billing", RefusalClass::Permanent, None),
+            let (code, message, class, retry) = match outcome {
+                CredentialInvalid => (
+                    "credential_invalid",
+                    "The provider rejected the credential.",
+                    RefusalClass::Permanent,
+                    None,
+                ),
+                Billing => (
+                    "vendor_billing",
+                    "The provider rejected the request for billing reasons.",
+                    RefusalClass::Permanent,
+                    None,
+                ),
                 RateLimited => (
                     "vendor_rate_limited",
+                    "The provider rate limit was reached.",
                     RefusalClass::Transient,
                     Some(retry_after_ms.unwrap_or(20_000)),
                 ),
-                Refused => ("vendor_refused", RefusalClass::Permanent, None),
-                Unavailable => ("vendor_unavailable", RefusalClass::Transient, Some(5_000)),
-                MalformedReply => ("vendor_malformed_reply", RefusalClass::Permanent, None),
-                EmptyResult => ("engine_empty_result", RefusalClass::Transient, None),
+                Refused => (
+                    "vendor_refused",
+                    "The provider refused the request.",
+                    RefusalClass::Permanent,
+                    None,
+                ),
+                Unavailable => (
+                    "vendor_unavailable",
+                    "The provider is unavailable.",
+                    RefusalClass::Transient,
+                    Some(5_000),
+                ),
+                MalformedReply => (
+                    "vendor_malformed_reply",
+                    "The provider returned an invalid result.",
+                    RefusalClass::Permanent,
+                    None,
+                ),
+                EmptyResult => (
+                    "engine_empty_result",
+                    "The engine returned an empty result.",
+                    RefusalClass::Transient,
+                    None,
+                ),
             };
-            let mut failure = Failure::new(code.into(), class, truncate_failure_message(message));
+            let mut failure = Failure::new(code.into(), class, message.into());
             failure.retry_after_ms = retry;
             // The vendor's bounded error code (for example Gemini's ErrorInfo reason
             // or status) is the only trace of why a vendor refused; the message is
             // never kept because vendors can echo submitted data in it.
-            if let Some(code) = provider_code {
+            if let Some(code) = provider_code
+                .as_ref()
+                .filter(|code| !code.is_empty() && code.chars().count() <= 128)
+            {
                 failure.detail = Some([("provider_code".to_owned(), code.clone())].into());
             }
             failure

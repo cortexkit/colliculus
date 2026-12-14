@@ -18,6 +18,7 @@ use super::{
 use crate::peers::{PeerError, PeerTransport};
 
 const TERMINAL_RESEND_INTERVAL: u64 = 30_000;
+const RELEASE_RETRY_MS: u64 = 30_000;
 const TERMINAL_RESEND_MAX: u64 = 24 * 60 * 60 * 1000;
 const INLINE_MAX: usize = 2 * 1024 * 1024;
 
@@ -35,20 +36,20 @@ pub(super) fn due(task: &Task) -> Option<u64> {
                 .unwrap_or_default()
                 .min(deadline(task)),
         )
-    } else if task.settled_at_ms.is_none() {
+    } else if task.settled_at_ms.is_none() && release_due(task).is_none() {
         Some(0)
     } else {
         None
     }
 }
 
+pub(super) fn release_due(task: &Task) -> Option<u64> {
+    (task.hold_id.is_some() && !task.release_sent)
+        .then(|| task.run.next_release_at_ms.unwrap_or_default())
+}
+
 pub(super) fn abandon(task: &mut Task, code: &str) {
-    tracing::warn!(
-        task_id = task.id,
-        agent_id = task.owner.agent,
-        code,
-        "media terminal effect abandoned"
-    );
+    tracing::warn!(task_id = task.id, code, "media terminal effect abandoned");
     task.run.effect_abandoned = true;
 }
 
@@ -85,17 +86,19 @@ fn finish_params(task: &Task) -> FinishParams {
             summary.push_str(&format!(
                 "; {} failed ({})",
                 task.failures().count(),
-                first.as_str()
+                first.0
             ));
         }
         FinishParams::new(instance(), &task.id, Outcome::Done, summary)
     } else {
-        let code = task.code.unwrap_or(Code::EngineFailed);
+        let (code, message) = task
+            .failure_reason()
+            .unwrap_or((Code::EngineFailed.as_str(), Code::EngineFailed.message()));
         FinishParams::new(
             instance(),
             &task.id,
             Outcome::Failed,
-            format!("{}: {}", code.as_str(), code.message()),
+            format!("{code}: {message}"),
         )
     }
 }
@@ -148,12 +151,7 @@ impl MediaTools {
     // Called with the task's side effects serialized. The hold is released
     // independently of the effect acknowledgement so neither can strand the other.
     pub(super) async fn settle_terminal(&self, task: &mut Task) -> Result<(), Code> {
-        if task.hold_id.is_some() && !task.release_sent {
-            self.budget.release(task.hold_id.clone()).await;
-            task.release_sent = true;
-            task.settle(self.clock.now_ms());
-            self.save_task(task)?;
-        }
+        self.release_hold(task).await?;
         let now = self.clock.now_ms();
         let expires = deadline(task);
         if !task.effect_done() && now >= expires {
@@ -209,6 +207,19 @@ impl MediaTools {
         }
         task.settle(self.clock.now_ms());
         self.save_task(task)
+    }
+
+    pub(super) async fn release_hold(&self, task: &mut Task) -> Result<(), Code> {
+        if release_due(task).is_some_and(|due| due <= self.clock.now_ms()) {
+            let hold = task.hold_id.as_deref().ok_or(Code::TaskUnavailable)?;
+            // A successful reply for an unknown hold also ends retries: there
+            // is no reservation left for this module to release.
+            task.release_sent = self.budget.release(hold).await.is_ok();
+            task.run.next_release_at_ms =
+                (!task.release_sent).then(|| self.clock.now_ms().saturating_add(RELEASE_RETRY_MS));
+            self.save_task(task)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn deliver_output(
@@ -269,6 +280,7 @@ impl MediaTools {
         }
         let pos = self.position_mut(task, index).map_err(ScopeError::Store)?;
         pos.outcome = Some(PositionOutcome::Sealed(id));
+        pos.delivery_retry = None;
         self.save_task(task).map_err(ScopeError::Store)
     }
 

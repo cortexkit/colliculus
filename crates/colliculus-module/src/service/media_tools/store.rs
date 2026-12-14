@@ -25,6 +25,7 @@ const MIGRATIONS: &[Migration] = &[Migration {
 pub(super) enum Status {
     Checking,
     Aborted,
+    Unresolved,
     Accepted,
     WaitingApproval,
     Running,
@@ -42,7 +43,7 @@ pub(super) enum Input {
 
 impl Status {
     pub fn visible(self) -> bool {
-        !matches!(self, Self::Checking | Self::Aborted)
+        !matches!(self, Self::Checking | Self::Aborted | Self::Unresolved)
     }
 
     pub fn terminal(self) -> bool {
@@ -87,6 +88,10 @@ pub(super) struct Run {
     pub effect_abandoned: bool,
     pub next_effect_at_ms: Option<u64>,
     pub next_run_at_ms: Option<u64>,
+    pub started_at_ms: Option<u64>,
+    pub next_cleanup_at_ms: Option<u64>,
+    pub reconcile_until_ms: Option<u64>,
+    pub next_release_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,6 +105,8 @@ pub(super) struct Position {
     pub client_job_id: uuid::Uuid,
     pub outcome: Option<PositionOutcome>,
     pub created: Option<String>,
+    #[serde(default)]
+    pub delivery_retry: Option<Code>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,6 +114,7 @@ pub(super) struct Position {
 pub(super) enum PositionOutcome {
     Sealed(String),
     Failed(Code),
+    SubmitRefused(String),
     Cancelled,
 }
 
@@ -154,12 +162,29 @@ impl Task {
             .collect()
     }
 
-    pub fn failures(&self) -> impl Iterator<Item = Code> + '_ {
-        self.positions().iter().filter_map(|pos| match pos.outcome {
-            Some(PositionOutcome::Failed(code)) => Some(code),
-            Some(PositionOutcome::Cancelled) => Some(Code::Interrupted),
-            _ => None,
-        })
+    pub fn failures(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.positions()
+            .iter()
+            .filter_map(|pos| match &pos.outcome {
+                Some(PositionOutcome::Failed(code)) => Some((code.as_str(), code.message())),
+                Some(PositionOutcome::SubmitRefused(code)) => {
+                    Some((code.as_str(), Code::EngineFailed.message()))
+                }
+                Some(PositionOutcome::Cancelled) => {
+                    Some((Code::Interrupted.as_str(), Code::Interrupted.message()))
+                }
+                _ => None,
+            })
+    }
+
+    pub fn failure_reason(&self) -> Option<(&str, &str)> {
+        self.code
+            .map(|code| (code.as_str(), code.message()))
+            .or_else(|| {
+                (self.status == Status::Failed)
+                    .then(|| self.failures().next())
+                    .flatten()
+            })
     }
 
     pub fn reply(&self) -> Value {
@@ -174,9 +199,9 @@ impl Task {
         if let Some(card_id) = &self.card_id {
             reply["card_id"] = json!(card_id);
         }
-        if let Some(code) = self.code {
-            reply["code"] = json!(code.as_str());
-            reply["message"] = json!(code.message());
+        if let Some((code, message)) = self.failure_reason() {
+            reply["code"] = json!(code);
+            reply["message"] = json!(message);
         }
         let ids = self.artifact_ids();
         if !ids.is_empty() {
@@ -264,9 +289,9 @@ impl Tasks {
         let mut stmt = store
             .connection()
             .prepare(if id.is_some() {
-                "SELECT revision, record FROM media_tasks WHERE id = ?1"
+                "SELECT id, revision, record FROM media_tasks WHERE id = ?1"
             } else {
-                "SELECT revision, record FROM media_tasks ORDER BY id"
+                "SELECT id, revision, record FROM media_tasks ORDER BY id"
             })
             .map_err(error)?;
         let mut rows = match id {
@@ -276,11 +301,27 @@ impl Tasks {
         .map_err(error)?;
         let mut tasks = Vec::new();
         while let Some(row) = rows.next().map_err(error)? {
-            let record: String = row.get(1).map_err(error)?;
-            let mut task: Task =
-                serde_json::from_str(&record).map_err(|_| Code::TaskUnavailable)?;
-            task.revision = row.get(0).map_err(error)?;
-            tasks.push(task);
+            let task_id: String = row.get(0).map_err(error)?;
+            let revision = row.get(1).map_err(error);
+            let task = row.get::<_, String>(2).map_err(error).and_then(|record| {
+                serde_json::from_str::<Task>(&record).map_err(|_| Code::TaskUnavailable)
+            });
+            match task.and_then(|mut task| {
+                task.revision = revision?;
+                Ok(task)
+            }) {
+                Ok(task) => tasks.push(task),
+                Err(code) if id.is_none() => {
+                    // A scan cannot recover an unreadable record, but other
+                    // tasks can still run. Direct lookups report the error.
+                    tracing::warn!(
+                        task_id,
+                        code = code.as_str(),
+                        "media task record unreadable"
+                    );
+                }
+                Err(code) => return Err(code),
+            }
         }
         Ok(tasks)
     }

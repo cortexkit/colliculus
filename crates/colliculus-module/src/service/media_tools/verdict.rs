@@ -52,29 +52,42 @@ pub(super) fn expired(task: &Task, now: u64) -> bool {
 }
 
 pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -> Result<(), Code> {
+    if let Answer::Allow(hold) = answer {
+        let _action = tools.actions.lock().await;
+        let now = tools.clock.now_ms();
+        let Some(mut current) = tools.tasks.get(&task.id)? else {
+            return Ok(());
+        };
+        if current.status == Status::WaitingApproval && !expired(&current, now) {
+            current.status = Status::Running;
+            current.run.started_at_ms = Some(now);
+            current.hold_id = hold;
+            current.card_id = None;
+            current.next_reask_at_ms = None;
+            return tools.save_task(&mut current);
+        }
+        if current.status == Status::WaitingApproval {
+            current.end(Status::Failed, Some(Code::ApprovalExpired), now);
+        }
+        if let Some(hold) = hold {
+            // A cancellation can win while an allowance is in flight. Keep
+            // the returned hold on the terminal row until release is acknowledged.
+            current.hold_id = Some(hold);
+            current.release_sent = false;
+            current.settled_at_ms = None;
+            tools.save_task(&mut current)?;
+            tools.release_hold(&mut current).await?;
+            current.settle(now);
+        }
+        return tools.save_task(&mut current);
+    }
     let now = tools.clock.now_ms();
     if expired(task, now) {
         task.end(Status::Failed, Some(Code::ApprovalExpired), now);
-        let saved = tools.tasks.save(task);
-        if let Answer::Allow(hold) = answer {
-            tools.budget.release(hold).await;
-        }
-        saved?;
+        tools.tasks.save(task)?;
         return Ok(());
     }
     match answer {
-        Answer::Allow(hold) => {
-            // Save the hold with the running status. If cancellation already won, release the hold.
-            task.status = Status::Running;
-            task.hold_id.clone_from(&hold);
-            task.card_id = None;
-            task.next_reask_at_ms = None;
-            let saved = tools.tasks.save(task);
-            if !matches!(saved, Ok(true)) {
-                tools.budget.release(hold).await;
-            }
-            saved?;
-        }
         Answer::Wait(card) if task.card_id.as_ref() != Some(&card) => {
             task.card_id = Some(card);
             if tools.tasks.save(task)? {
@@ -85,7 +98,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             task.end(Status::Failed, Some(code), now);
             tools.tasks.save(task)?;
         }
-        Answer::Wait(_) | Answer::Unknown => {}
+        Answer::Allow(_) | Answer::Wait(_) | Answer::Unknown => {}
     }
     Ok(())
 }

@@ -1,7 +1,9 @@
 //! Spend-limit requests and hold lifecycles shared by batch and live media.
 
 use async_trait::async_trait;
-use cortexkit_role_budget::{Kind, ReleaseRequest, SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_budget::{
+    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict, VerdictRequest,
+};
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
 };
@@ -18,9 +20,15 @@ pub const BOUND: Duration = Duration::from_millis(300);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 
-/// A reached limit, boxed because the limit record is large next to the
-/// success values it travels with.
-pub type LimitReached = Box<SpendLimitReached>;
+#[derive(Debug)]
+pub enum CheckRefusal {
+    Limit(Box<SpendLimitReached>),
+    UnexpectedMediaVerdict,
+}
+
+const UNEXPECTED_VERDICT: &str = "budget_unexpected_media_verdict";
+const UNEXPECTED_VERDICT_MESSAGE: &str =
+    "The Spending Tracker returned a verdict for a different kind of request.";
 
 /// Why the owner gave no verdict; logged once per outage so an operator can
 /// tell a missing owner from a refusal or an unreadable answer.
@@ -57,7 +65,7 @@ pub trait Owner: Send + Sync {
     async fn media_verdict(&self, _request: VerdictRequest) -> Result<Verdict, Unanswered> {
         Err(Unanswered::Unavailable)
     }
-    async fn release(&self, request: ReleaseRequest);
+    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered>;
 }
 
 /// How long the first check after a start or an outage may spend finding the
@@ -98,7 +106,7 @@ impl Budget {
         self.0.is_some()
     }
 
-    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, LimitReached> {
+    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, CheckRefusal> {
         let Some(client) = &self.0 else {
             return Ok(Approval::Unavailable);
         };
@@ -107,15 +115,26 @@ impl Budget {
         if !client.warmed.swap(true, Ordering::AcqRel) {
             let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
         }
+        let request_id = request.request_id.clone();
         let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
             .await
             .unwrap_or(Err(Unanswered::TimedOut));
         let result = match verdict {
             Ok(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
-            Ok(Verdict::Refuse { limit }) => Err(Box::new(SpendLimitReached::new(limit))),
-            Ok(Verdict::Pending { limit, card_id }) => Err(Box::new(
+            Ok(Verdict::Refuse { limit }) => {
+                Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
+            }
+            Ok(Verdict::Pending { limit, card_id }) => Err(CheckRefusal::Limit(Box::new(
                 SpendLimitReached::new(limit).with_card_id(card_id),
-            )),
+            ))),
+            Ok(Verdict::Ask { .. } | Verdict::Declined { .. }) => {
+                tracing::warn!(
+                    request_id,
+                    code = UNEXPECTED_VERDICT,
+                    "stack budget check refused"
+                );
+                Err(CheckRefusal::UnexpectedMediaVerdict)
+            }
             other => {
                 let unanswered = other.err().unwrap_or(Unanswered::Unreadable);
                 if !client.unavailable.swap(true, Ordering::AcqRel) {
@@ -160,11 +179,11 @@ impl Budget {
         verdict
     }
 
-    pub async fn release(&self, hold_id: Option<String>) {
-        if let (Some(client), Some(hold_id)) = (&self.0, hold_id) {
-            let _ = tokio::time::timeout(BOUND, client.owner.release(ReleaseRequest::new(hold_id)))
-                .await;
-        }
+    pub async fn release(&self, hold_id: &str) -> Result<ReleaseReply, Unanswered> {
+        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        tokio::time::timeout(BOUND, client.owner.release(ReleaseRequest::new(hold_id)))
+            .await
+            .unwrap_or(Err(Unanswered::TimedOut))
     }
 
     pub(crate) fn reservation(&self, id: Option<String>) -> Reservation {
@@ -191,8 +210,9 @@ impl Reservation {
     }
 
     pub(crate) async fn release(mut self) {
-        let id = self.id.take();
-        self.budget.release(id).await;
+        if let Some(id) = self.id.take() {
+            let _ = self.budget.release(&id).await;
+        }
     }
 }
 
@@ -200,7 +220,9 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
             let budget = self.budget.clone();
-            runtime.spawn(async move { budget.release(Some(id)).await });
+            runtime.spawn(async move {
+                let _ = budget.release(&id).await;
+            });
         }
     }
 }
@@ -225,7 +247,14 @@ pub fn mint_request_id() -> String {
     format!("colliculus-{}", uuid::Uuid::new_v4())
 }
 
-pub fn refusal(limit: &SpendLimitReached, now_ms: u64) -> Refusal {
+pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
+    let CheckRefusal::Limit(limit) = error else {
+        return Refusal::new(
+            UNEXPECTED_VERDICT.into(),
+            UNEXPECTED_VERDICT_MESSAGE.into(),
+            RefusalDetail::new(RefusalClass::Permanent),
+        );
+    };
     let retry = limit.limit.resets_at_ms.saturating_sub(now_ms);
     let mut detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(retry);
     detail
@@ -239,7 +268,14 @@ pub fn refusal(limit: &SpendLimitReached, now_ms: u64) -> Refusal {
     Refusal::new(SPEND_LIMIT_REACHED.into(), LIMIT_SENTENCE.into(), detail)
 }
 
-pub fn failure(limit: &SpendLimitReached, now_ms: u64) -> Failure {
+pub fn failure(error: &CheckRefusal, now_ms: u64) -> Failure {
+    let CheckRefusal::Limit(limit) = error else {
+        return Failure::new(
+            UNEXPECTED_VERDICT.into(),
+            RefusalClass::Permanent,
+            UNEXPECTED_VERDICT_MESSAGE.into(),
+        );
+    };
     Failure::new(
         SPEND_LIMIT_REACHED.into(),
         RefusalClass::Transient,
@@ -261,7 +297,7 @@ pub struct LiveHold {
 }
 
 impl LiveHold {
-    pub async fn start(budget: &Budget, request: VerdictRequest) -> Result<Self, LimitReached> {
+    pub async fn start(budget: &Budget, request: VerdictRequest) -> Result<Self, CheckRefusal> {
         let (approved, hold_id) = match budget.check(request.clone()).await? {
             Approval::Allowed(hold) => (true, hold),
             Approval::Unavailable => (false, None),
@@ -289,7 +325,7 @@ impl LiveHold {
     }
 
     /// Return the match key only when recovering the first explicit allowance.
-    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, LimitReached> {
+    pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, CheckRefusal> {
         self.minute += 1;
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         let mut request = self.request.clone();

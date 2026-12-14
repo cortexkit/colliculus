@@ -1,8 +1,8 @@
 use super::*;
 use crate::{peers::PeerError, service::routing_transport::management_request};
-use colliculus_core::budget::Approval;
+use colliculus_core::budget::{Approval, CheckRefusal};
 use cortexkit_role_budget::{
-    validate_verdict_request, Kind, Period, ReleaseReply, Scope, SpendLimit,
+    validate_verdict_request, Kind, Period, ReleaseReply, Scope, SpendLimit, SpendLimitReached,
 };
 use cortexkit_role_media::usage::{check_usage_record, UsageRecord};
 use std::{collections::VecDeque, sync::Mutex};
@@ -315,7 +315,43 @@ impl colliculus_core::budget::Owner for Ordered {
         self.answers.lock().unwrap().pop_front().unwrap()
     }
 
-    async fn release(&self, _: ReleaseRequest) {}
+    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+        Ok(ReleaseReply::new(true))
+    }
+}
+
+fn reached(error: CheckRefusal) -> Box<SpendLimitReached> {
+    let CheckRefusal::Limit(limit) = error else {
+        panic!("expected a spend limit");
+    };
+    limit
+}
+
+#[tokio::test]
+async fn stack_checks_refuse_media_only_verdicts_without_a_fake_limit() {
+    use cortexkit_role_budget::{Covers, MediaRule, MediaScope};
+    let rule = MediaRule::new_ask(MediaScope::Overall, Covers::Media);
+    let fake = Fake::new([
+        Verdict::Ask {
+            rule: rule.clone(),
+            card_id: "example-ask".into(),
+        },
+        Verdict::Declined {
+            rule,
+            card_id: "example-declined".into(),
+        },
+    ]);
+    let client = fake.client();
+    for id in ["stack-ask", "stack-declined"] {
+        let error = client
+            .check(VerdictRequest::new(id, Kind::Media, 10))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CheckRefusal::UnexpectedMediaVerdict));
+        let refusal = colliculus_core::budget::refusal(&error, 0);
+        assert_eq!(refusal.code, "budget_unexpected_media_verdict");
+        assert!(refusal.detail.members.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -373,9 +409,9 @@ async fn the_spending_trackers_own_replies_read_as_verdicts() {
         Approval::Allowed(Some("example-hold".into()))
     );
     assert!(matches!(check().await.unwrap(), Approval::Allowed(_)));
-    assert_eq!(check().await.unwrap_err().card_id, None);
+    assert_eq!(reached(check().await.unwrap_err()).card_id, None);
     assert_eq!(
-        check().await.unwrap_err().card_id.as_deref(),
+        reached(check().await.unwrap_err()).card_id.as_deref(),
         Some("example-card")
     );
 }
@@ -388,11 +424,12 @@ async fn a_refusal_naming_an_unknown_scope_still_refuses() {
         "limit": {"scope": "team", "id": "example-team", "period": "fortnight",
             "limit_nanos": 1000, "spent_nanos": 1000, "resets_at_ms": 2_000_000_000_000_u64},
     }}))]);
-    let refusal = fake
-        .client()
-        .check(VerdictRequest::new("test-request", Kind::Media, 10))
-        .await
-        .unwrap_err();
+    let refusal = reached(
+        fake.client()
+            .check(VerdictRequest::new("test-request", Kind::Media, 10))
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(
         serde_json::to_value(&refusal.limit).unwrap()["scope"],
         "team",
@@ -467,7 +504,10 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
     assert!(hold.due(60_000));
     hold.extend(60_000).await.unwrap();
     hold.extend(120_000).await.unwrap();
-    assert_eq!(hold.extend(180_000).await.unwrap_err().limit, limit());
+    assert_eq!(
+        reached(hold.extend(180_000).await.unwrap_err()).limit,
+        limit()
+    );
     hold.release().await;
     let requests = fake.requests.lock().unwrap();
     assert_eq!(

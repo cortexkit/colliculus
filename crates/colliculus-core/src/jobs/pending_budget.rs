@@ -111,7 +111,7 @@ impl<'a> PendingKey<'a> {
         let verdict = LiveHold::start(budget, request).await;
         let store = store.lock().map_err(|_| storage())?;
         let now = clock.now_ms();
-        if matches!(&verdict, Err(limit) if limit.card_id.is_some()) {
+        if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {
             self.remember(&store, None, &id, now)?;
         } else if had_pending {
             self.forget(&store)?;

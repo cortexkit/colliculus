@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest};
+use cortexkit_role_budget::{ReleaseReply, ReleaseRequest, Verdict, VerdictRequest};
 use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
 use uuid::Uuid;
 
@@ -9,6 +9,7 @@ const TASK_REQUEST_ID: &str = "fixture-task-budget-request";
 struct BudgetPeer {
     verdicts: AtomicUsize,
     releases: Mutex<Vec<String>>,
+    release_timeout: AtomicBool,
 }
 
 #[async_trait]
@@ -18,8 +19,12 @@ impl budget::Owner for BudgetPeer {
         Ok(Verdict::allow_with_hold("fixture-lane-hold", 60_000))
     }
 
-    async fn release(&self, request: ReleaseRequest) {
+    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
         self.releases.lock().unwrap().push(request.hold_id);
+        if self.release_timeout.swap(false, Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        Ok(ReleaseReply::new(false))
     }
 }
 
@@ -322,6 +327,34 @@ async fn startup_releases_only_a_lane_owned_hold_and_keeps_task_job_outcomes() {
     }
     assert_eq!(*owner.releases.lock().unwrap(), ["fixture-lane-hold"]);
     assert_eq!(owner.verdicts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_owned_hold_survives_timeout_until_a_release_reply() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(BudgetPeer::default());
+    owner.release_timeout.store(true, Ordering::SeqCst);
+    let jobs = budgeted_lane(&f, &owner, None);
+    let mut legacy = Call::new("legacy-image-call");
+    let (id, _) = legacy.submit(&jobs, submission(&f)).await;
+    jobs.finish(&id, Ok(image_output())).await.unwrap();
+    assert_eq!(
+        budget_fields(&f, &id).1.as_deref(),
+        Some("fixture-lane-hold")
+    );
+    assert_eq!(
+        jobs.next_timer_ms().await.unwrap(),
+        Some(BUDGET_RELEASE_RETRY_MS)
+    );
+    f.clock
+        .0
+        .store(BUDGET_RELEASE_RETRY_MS - 1, Ordering::SeqCst);
+    jobs.fire_timer(f.clock.now_ms()).await.unwrap();
+    assert_eq!(owner.releases.lock().unwrap().len(), 1);
+    f.clock.0.store(BUDGET_RELEASE_RETRY_MS, Ordering::SeqCst);
+    jobs.fire_timer(f.clock.now_ms()).await.unwrap();
+    assert_eq!(owner.releases.lock().unwrap().len(), 2);
+    assert!(budget_fields(&f, &id).1.is_none());
 }
 
 #[tokio::test]

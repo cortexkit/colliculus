@@ -74,6 +74,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
 }];
 
 const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider'),EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id";
+const BUDGET_RELEASE_RETRY_MS: u64 = 30_000;
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
@@ -153,6 +154,7 @@ struct Inner {
     routing: Arc<dyn RoutingService>,
     runner: Option<Arc<dyn JobRunner>>,
     budget: Budget,
+    next_budget_release_ms: Mutex<Option<u64>>,
     estimator: Option<Arc<dyn BatchEstimator>>,
     gate: AsyncMutex<()>,
     lanes: [AsyncMutex<()>; 4],
@@ -275,6 +277,7 @@ impl Jobs {
             routing,
             runner,
             budget: Budget::default(),
+            next_budget_release_ms: Mutex::default(),
             estimator: None,
             gate: AsyncMutex::new(()),
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
@@ -579,10 +582,10 @@ impl Jobs {
         if !self.0.budget.enabled() {
             return Ok(());
         }
-        let hold = {
-            let mut store = self.0.store.lock().map_err(|_| storage())?;
-            let tx = store.transaction().map_err(db)?;
-            let hold: Option<String> = tx
+        let hold: Option<String> = {
+            let store = self.0.store.lock().map_err(|_| storage())?;
+            store
+                .connection()
                 .query_row(
                     "SELECT budget_hold_id FROM jobs WHERE id=?1 AND budget_hold_id IS NOT NULL
                  AND status NOT IN ('queued','running')",
@@ -590,15 +593,50 @@ impl Jobs {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(db)?;
-            if hold.is_some() {
-                tx.execute("UPDATE jobs SET budget_hold_id=NULL WHERE id=?1", [id])
-                    .map_err(db)?;
-            }
-            tx.commit().map_err(db)?;
-            hold
+                .map_err(db)?
         };
-        self.0.budget.release(hold).await;
+        if let Some(hold) = hold {
+            if self.0.budget.release(&hold).await.is_ok() {
+                self.0
+                    .store
+                    .lock()
+                    .map_err(|_| storage())?
+                    .connection()
+                    .execute(
+                        "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND budget_hold_id=?2",
+                        (id, &hold),
+                    )
+                    .map_err(db)?;
+            } else {
+                self.0
+                    .next_budget_release_ms
+                    .lock()
+                    .map_err(|_| storage())?
+                    .get_or_insert_with(|| {
+                        self.0
+                            .clock
+                            .now_ms()
+                            .saturating_add(BUDGET_RELEASE_RETRY_MS)
+                    });
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_terminal_holds(&self) -> Result<(), Refusal> {
+        let unused = {
+            let store = self.0.store.lock().map_err(|_| storage())?;
+            let mut stmt = store.connection().prepare(
+                "SELECT id FROM jobs WHERE budget_hold_id IS NOT NULL AND status NOT IN ('queued','running')",
+            ).map_err(db)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db)?
+        };
+        for id in unused {
+            self.release_unused_budget(&id).await?;
+        }
         Ok(())
     }
 
@@ -1052,7 +1090,8 @@ impl Jobs {
             let now = self.0.clock.now_ms();
             {
                 let store = self.0.store.lock().map_err(|_| storage())?;
-                if matches!(&verdict, Err(limit) if limit.card_id.is_some()) {
+                if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some())
+                {
                     key.remember(&store, Some(&id), &request_id, now)?;
                 } else if had_pending {
                     // A resolved card has been used. A later refusal must not
@@ -1298,20 +1337,11 @@ impl JobService for Jobs {
     async fn startup(&self) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
         if self.0.budget.enabled() {
-            let unused = {
+            {
                 let store = self.0.store.lock().map_err(|_| storage())?;
                 pending_budget::expire(&store, self.0.clock.now_ms())?;
-                let mut stmt = store.connection().prepare(
-                    "SELECT id FROM jobs WHERE budget_hold_id IS NOT NULL AND status NOT IN ('queued','running')",
-                ).map_err(db)?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(db)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(db)?
-            };
-            for id in unused {
-                self.release_unused_budget(&id).await?;
             }
+            self.release_terminal_holds().await?;
         }
         for row in self.select_rows(
             "WHERE status='running' OR (status='queued' AND id IN (SELECT job_id FROM tool_jobs))",
@@ -1408,6 +1438,16 @@ impl JobService for Jobs {
             }
         }
         if self.0.budget.enabled() {
+            due = due
+                .into_iter()
+                .chain(
+                    *self
+                        .0
+                        .next_budget_release_ms
+                        .lock()
+                        .map_err(|_| storage())?,
+                )
+                .min();
             let store = self.0.store.lock().map_err(|_| storage())?;
             if let Some(expiry) = pending_budget::next_expiry(&store)? {
                 due = Some(due.map_or(expiry, |due| due.min(expiry)));
@@ -1422,8 +1462,22 @@ impl JobService for Jobs {
         // wakeup that was armed before the clock advanced to that edge.
         if now_ms <= self.0.clock.now_ms() {
             if self.0.budget.enabled() {
-                let store = self.0.store.lock().map_err(|_| storage())?;
-                pending_budget::expire(&store, now_ms)?;
+                let _gate = self.0.gate.lock().await;
+                {
+                    let store = self.0.store.lock().map_err(|_| storage())?;
+                    pending_budget::expire(&store, now_ms)?;
+                }
+                let retry = {
+                    let mut due = self
+                        .0
+                        .next_budget_release_ms
+                        .lock()
+                        .map_err(|_| storage())?;
+                    due.take_if(|due| *due <= now_ms).is_some()
+                };
+                if retry {
+                    self.release_terminal_holds().await?;
+                }
             }
             self.dispatch().await?;
         }
