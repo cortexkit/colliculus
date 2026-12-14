@@ -1,0 +1,1239 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::{
+    jobs::{EngineBinding, JobService, Jobs, ToolCall, ToolSubmission, TOOL_PRINCIPAL},
+    objects::ObjectService,
+    routing::AdmissionWork,
+};
+use cortexkit_role_media::{
+    bias::MediaPrivacy,
+    jobs::{JobInput, JobOutput, ResultRequest},
+    objects::{verify_object, MediaValue, ReadRequest},
+    CHUNK_MAX,
+};
+use cortexkit_role_routing::{
+    ops::ROUTE_SELECT,
+    select_engine::Privacy,
+    select_media::{check_answer, MediaRequirements, SelectMediaAnswer, SelectMediaRequest},
+    wire::read_reply,
+};
+use uuid::Uuid;
+
+use super::{
+    admission::MediaTools,
+    codes::Code,
+    pricing,
+    restart::Child,
+    scope::ScopeError,
+    store::{Checked, Position, PositionOutcome, Status, Task},
+    MediaKind,
+};
+use crate::{peers::PeerError, routing::ScopedRoutingHandle};
+use tokio::time::timeout_at;
+
+const POLL_JOB_MS: u64 = 100;
+
+pub(in crate::service) struct RunLane {
+    pub(super) jobs: Arc<Jobs>,
+    pub(super) managed: Arc<dyn JobService>,
+    objects: Arc<dyn ObjectService>,
+    selections: Mutex<HashMap<String, Selected>>,
+}
+
+impl RunLane {
+    pub(in crate::service) fn new(
+        jobs: Arc<Jobs>,
+        managed: Arc<dyn JobService>,
+        objects: Arc<dyn ObjectService>,
+    ) -> Self {
+        Self {
+            jobs,
+            managed,
+            objects,
+            selections: Mutex::default(),
+        }
+    }
+
+    pub(super) fn forget_selection(&self, id: &str) -> Result<(), Code> {
+        self.selections
+            .lock()
+            .map_err(|_| Code::TaskUnavailable)?
+            .remove(id);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Selected {
+    decision_id: String,
+    binding: EngineBinding,
+    expires_at_ms: u64,
+}
+
+impl MediaTools {
+    pub(super) fn save_task(&self, task: &mut Task) -> Result<(), Code> {
+        if self.tasks.save(task)? {
+            Ok(())
+        } else {
+            Err(Code::TaskUnavailable)
+        }
+    }
+
+    pub(super) fn position_mut<'a>(
+        &self,
+        task: &'a mut Task,
+        index: usize,
+    ) -> Result<&'a mut Position, Code> {
+        task.run
+            .checked
+            .as_mut()
+            .and_then(|checked| checked.positions.get_mut(index))
+            .ok_or(Code::TaskUnavailable)
+    }
+
+    fn binding(&self, task: &Task) -> Result<EngineBinding, Code> {
+        self.bindings
+            .read()
+            .map_err(|_| Code::TaskUnavailable)?
+            .iter()
+            .find(|binding| {
+                binding.engine.kind == task.kind.kind()
+                    && binding.account_provider == task.provider
+                    && binding.engine.model == task.model
+                    && binding.engine.local != task.priced
+            })
+            .cloned()
+            .ok_or(Code::PinUnavailable)
+    }
+
+    fn batch_check(&self, task: &Task) -> Result<Checked, Code> {
+        let privacy = match self.privacy(task.kind) {
+            MediaPrivacy::RemoteAllowed => Privacy::RemoteAllowed,
+            _ if task.priced => return Err(Code::PrivacyLocalOnly),
+            _ => Privacy::LocalOnly,
+        };
+        let input = task.input.as_ref().ok_or(Code::InputUnavailable)?;
+        if task.priced {
+            let binding = self.binding(task)?;
+            let quote = pricing::quote(
+                self.entry(&binding.engine.provider, &task.model).as_ref(),
+                &binding.engine,
+                input,
+                None,
+                task.count,
+            )
+            .map_err(|_| Code::PriceUnknown)?
+            .ok_or(Code::PriceUnknown)?;
+            let approved = task
+                .verdict_request
+                .as_ref()
+                .and_then(|request| request.max_cost_nanos)
+                .ok_or(Code::PriceUnknown)?;
+            if quote.max_cost_nanos > approved {
+                return Err(Code::PriceChanged);
+            }
+        }
+        let mut request = SelectMediaRequest::new(
+            task.kind.consumer(),
+            task.kind.kind(),
+            requirements(input),
+            privacy,
+        );
+        request.pin = Some(format!("{}/{}", task.provider, task.model));
+        let positions = (0..task.count)
+            .map(|_| Position {
+                client_job_id: Uuid::new_v4(),
+                outcome: None,
+                created: None,
+            })
+            .collect();
+        Ok(Checked { request, positions })
+    }
+
+    pub(super) async fn advance(&self, mut task: Task) -> Result<(), Code> {
+        let Some(lane) = &self.lane else {
+            return Ok(());
+        };
+        if task.status == Status::Accepted {
+            task.status = Status::Running;
+            if !self.tasks.save(&mut task)? {
+                return Ok(());
+            }
+        }
+        if task.status != Status::Running {
+            return Ok(());
+        }
+        // A durable stop takes precedence over checks, selection and delivery,
+        // even if the lane has a completed result waiting to be stored.
+        if task.run.cancel_decided || task.run.gone {
+            return self.finish_stop(&mut task).await;
+        }
+        if task.run.checked.is_none() {
+            match self.batch_check(&task) {
+                Ok(checked) => {
+                    task.run.checked = Some(checked);
+                    self.save_task(&mut task)?;
+                }
+                Err(code) => {
+                    return self
+                        .finish_task(&mut task, Status::Failed, Some(code))
+                        .await
+                }
+            }
+        }
+
+        let mut unsubmitted = Vec::new();
+        let mut live = false;
+        for (index, child) in lane.children(&task)?.into_iter().enumerate() {
+            match child {
+                Child::Recorded => {}
+                Child::Unsubmitted => unsubmitted.push(index),
+                Child::Live(_) => live = true,
+                Child::Outcome(outcome) => self.record_outcome(&mut task, index, outcome)?,
+                Child::Done(id) => {
+                    let output = lane.output(task.kind, id).await;
+                    let (mime, bytes) = match output {
+                        Ok(data) => data,
+                        Err(code) => {
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                            continue;
+                        }
+                    };
+                    match self.deliver_output(&mut task, index, &mime, &bytes).await {
+                        Ok(()) => {}
+                        Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
+                        Err(ScopeError::Store(code)) => return Err(code),
+                        Err(error) => {
+                            let code = if matches!(error, ScopeError::Unavailable) {
+                                Code::ScopeUnavailable
+                            } else {
+                                Code::ArtifactUnavailable
+                            };
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                        }
+                    }
+                }
+            }
+        }
+        if live {
+            return self.poll_later(&mut task);
+        }
+        if !unsubmitted.is_empty() {
+            match self.select_for_batch(lane, &mut task).await {
+                Ok(selection) => {
+                    // Finish each position before starting the next one so an
+                    // ended scope discovered during delivery stops the rest.
+                    for (offset, &index) in unsubmitted.iter().enumerate() {
+                        match self
+                            .submit_position(lane, &mut task, index, &selection)
+                            .await
+                        {
+                            Ok(true) => {
+                                if offset + 1 == unsubmitted.len() {
+                                    task.input = None;
+                                }
+                                return self.poll_later(&mut task);
+                            }
+                            Ok(false) => {}
+                            Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
+                            Err(ScopeError::Store(code)) => return Err(code),
+                            Err(error) => self.record_outcome(
+                                &mut task,
+                                index,
+                                PositionOutcome::Failed(reopen_code(&error)),
+                            )?,
+                        }
+                    }
+                }
+                Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
+                Err(ScopeError::Store(code)) => return Err(code),
+                Err(error) => {
+                    for index in unsubmitted {
+                        self.record_outcome(
+                            &mut task,
+                            index,
+                            PositionOutcome::Failed(reopen_code(&error)),
+                        )?;
+                    }
+                }
+            }
+        }
+        let (status, code) = if task.artifact_ids().is_empty() {
+            (
+                Status::Failed,
+                Some(task.failures().next().unwrap_or(Code::EngineFailed)),
+            )
+        } else {
+            (Status::Succeeded, None)
+        };
+        self.finish_task(&mut task, status, code).await
+    }
+
+    fn poll_later(&self, task: &mut Task) -> Result<(), Code> {
+        task.run.next_run_at_ms = Some(self.clock.now_ms().saturating_add(POLL_JOB_MS));
+        self.save_task(task)
+    }
+
+    pub(super) fn record_outcome(
+        &self,
+        task: &mut Task,
+        index: usize,
+        outcome: PositionOutcome,
+    ) -> Result<(), Code> {
+        self.position_mut(task, index)?.outcome = Some(outcome);
+        self.save_task(task)
+    }
+
+    pub(super) async fn finish_task(
+        &self,
+        task: &mut Task,
+        status: Status,
+        code: Option<Code>,
+    ) -> Result<(), Code> {
+        task.end(status, code, self.clock.now_ms());
+        if let Some(lane) = &self.lane {
+            lane.forget_selection(&task.id)?;
+        }
+        if self.tasks.save(task)? {
+            self.settle_terminal(task).await?;
+        }
+        Ok(())
+    }
+
+    async fn select_for_batch(
+        &self,
+        lane: &RunLane,
+        task: &mut Task,
+    ) -> Result<Selected, ScopeError> {
+        if let Some(selected) = lane
+            .selections
+            .lock()
+            .map_err(|_| ScopeError::Store(Code::TaskUnavailable))?
+            .get(&task.id)
+            .filter(|selected| selected.expires_at_ms > self.clock.now_ms())
+            .cloned()
+        {
+            return Ok(selected);
+        }
+        let checked = task
+            .run
+            .checked
+            .as_ref()
+            .ok_or(ScopeError::Store(Code::TaskUnavailable))?;
+        let request = checked.request.clone();
+        let answer: SelectMediaAnswer = self
+            .scoped(task, "striatum", |peer, deadline| {
+                let request = request.clone();
+                async move {
+                    let params =
+                        serde_json::to_value(request).map_err(|_| PeerError::InvalidReply)?;
+                    let wire = timeout_at(deadline, peer.call(ROUTE_SELECT, params))
+                        .await
+                        .map_err(|_| PeerError::Unavailable)??;
+                    read_reply(&wire).map_err(|_| PeerError::InvalidReply)
+                }
+            })
+            .await?;
+        if check_answer(&request, &answer).is_err()
+            || answer.engine.local == task.priced
+            || (!answer.engine.caller_local
+                && answer.engine.module.as_deref() != Some("colliculus"))
+        {
+            return Err(ScopeError::Peer(crate::peers::PeerError::InvalidReply));
+        }
+        let selected = Selected {
+            decision_id: answer.decision_id,
+            binding: self.binding(task).map_err(ScopeError::Store)?,
+            expires_at_ms: answer.expires_at_ms,
+        };
+        lane.selections
+            .lock()
+            .map_err(|_| ScopeError::Store(Code::TaskUnavailable))?
+            .insert(task.id.clone(), selected.clone());
+        Ok(selected)
+    }
+
+    async fn submit_position(
+        &self,
+        lane: &RunLane,
+        task: &mut Task,
+        index: usize,
+        selection: &Selected,
+    ) -> Result<bool, ScopeError> {
+        let input = task
+            .input
+            .clone()
+            .ok_or(ScopeError::Store(Code::InputUnavailable))?;
+        let peer = self.reopen(task, "striatum").await?;
+        let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
+        let router = ScopedRoutingHandle::with_transport(
+            peer,
+            self.clock.clone(),
+            Some(Arc::downgrade(&work)),
+            self.config.renewal_retry_ms,
+            None,
+        );
+        let client_id = task.positions()[index].client_job_id;
+        let call = ToolCall::new(client_id.to_string(), Arc::new(router))
+            .with_budget_request_id(task.id.clone());
+        let call = Arc::new(match &task.owner.project {
+            Some(project) => call.with_budget_project(project.clone()),
+            None => call,
+        });
+        let result = lane
+            .jobs
+            .submit_tool(
+                &call,
+                ToolSubmission::from_input(
+                    client_id,
+                    task.owner.agent.clone(),
+                    Some(selection.decision_id.clone()),
+                    selection.binding.clone(),
+                    input,
+                ),
+            )
+            .await;
+        // A refused reply can race an insert. Only a position with no lane
+        // row gets a submit failure, and it keeps its original client id.
+        if result.is_ok()
+            || lane
+                .jobs
+                .lookup_tool_job(client_id)
+                .map_err(|_| ScopeError::Store(Code::TaskUnavailable))?
+                .is_some()
+        {
+            Ok(true)
+        } else {
+            self.record_outcome(task, index, PositionOutcome::Failed(Code::EngineFailed))
+                .map_err(ScopeError::Store)?;
+            Ok(false)
+        }
+    }
+}
+
+fn reopen_code(error: &ScopeError) -> Code {
+    match error {
+        ScopeError::Unavailable => Code::ScopeUnavailable,
+        ScopeError::Artifact => Code::ArtifactUnavailable,
+        _ => Code::PinUnavailable,
+    }
+}
+
+fn requirements(input: &JobInput) -> MediaRequirements {
+    let mut req = MediaRequirements::default();
+    match input {
+        JobInput::Image(image) => {
+            req.engine.size.clone_from(&image.size);
+            req.engine.resolution.clone_from(&image.resolution);
+            req.engine.format.clone_from(&image.format);
+            req.aspect_ratio.clone_from(&image.aspect_ratio);
+        }
+        JobInput::Video(video) => {
+            req.aspect_ratio.clone_from(&video.aspect_ratio);
+            req.engine.resolution.clone_from(&video.resolution);
+            req.engine.format.clone_from(&video.format);
+            req.output_duration_ms = Some(video.duration_s.saturating_mul(1000));
+            req.audio = video.audio;
+        }
+        JobInput::Synthesize(speech) => {
+            req.engine.voice = (!speech.voice.is_empty()).then(|| speech.voice.clone());
+            req.engine.format = Some(speech.format.clone());
+            req.input_characters = Some(speech.text.chars().count() as u64);
+        }
+        JobInput::Transcribe(transcription) => {
+            req.engine.language.clone_from(&transcription.language);
+            req.engine.format = Some(transcription.audio.mime.clone());
+            req.engine.input_bytes = Some(transcription.audio.bytes);
+        }
+        _ => {}
+    }
+    req
+}
+
+impl RunLane {
+    async fn output(&self, kind: MediaKind, job_id: String) -> Result<(String, Vec<u8>), Code> {
+        let result = self
+            .jobs
+            .result(TOOL_PRINCIPAL, ResultRequest::new(job_id))
+            .await
+            .map_err(|_| Code::EngineFailed)?;
+        let media = match (kind, result) {
+            (MediaKind::Image, JobOutput::Image(output)) if output.images.len() == 1 => {
+                output.images.into_iter().next()
+            }
+            (MediaKind::Video, JobOutput::Video(output)) => Some(output.video),
+            (MediaKind::Speech, JobOutput::Synthesize(output)) => Some(output.audio),
+            (MediaKind::Transcription, JobOutput::Transcribe(output)) => {
+                return Ok(("text/plain".into(), output.text.into_bytes()))
+            }
+            _ => None,
+        }
+        .ok_or(Code::EngineFailed)?;
+        self.read_media(media).await
+    }
+
+    async fn read_media(&self, media: MediaValue) -> Result<(String, Vec<u8>), Code> {
+        let mut bytes = Vec::new();
+        if let Some(inline) = media.data {
+            bytes = STANDARD.decode(inline).map_err(|_| Code::EngineFailed)?;
+        } else if let Some(id) = media.object_id {
+            let mut offset = 0;
+            while offset < media.bytes {
+                let length = CHUNK_MAX.min(media.bytes - offset);
+                let answer = self
+                    .objects
+                    .read(TOOL_PRINCIPAL, ReadRequest::new(id.clone(), offset, length))
+                    .await
+                    .map_err(|_| Code::EngineFailed)?;
+                let part = STANDARD
+                    .decode(answer.data)
+                    .map_err(|_| Code::EngineFailed)?;
+                if part.len() as u64 != length {
+                    return Err(Code::EngineFailed);
+                }
+                bytes.extend(part);
+                offset += length;
+            }
+        } else {
+            return Err(Code::EngineFailed);
+        }
+        verify_object(&bytes, media.bytes, &media.sha256).map_err(|_| Code::EngineFailed)?;
+        Ok((media.mime, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog::{CatalogClient, CatalogService},
+        config::Config,
+        peers::PeerTransport,
+        service::{
+            image_tool::Peers,
+            media_tools::{
+                admission::{Inputs, Subject},
+                scope::ScopeDescription,
+            },
+        },
+    };
+    use async_trait::async_trait;
+    use colliculus_core::{
+        budget::{Budget, Owner, Unanswered},
+        clock::Clock,
+        jobs::LaneOptions,
+        objects::Objects,
+        routing::StubRouting,
+        store::Store,
+    };
+    use cortexkit_role_budget::{ReleaseRequest, Verdict, VerdictRequest};
+    use cortexkit_role_media::{
+        describe::{Engine, Kind, LatencyClass},
+        jobs::{ImageInput, ImageOutput},
+    };
+    use cortexkit_role_routing::{select_engine::SelectedEngine, wire::reply_body};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            RwLock,
+        },
+        time::Duration,
+    };
+    use subc_client_rs::CatalogEntry;
+    use subc_protocol::{
+        scope::{ScopeSelector, ScopeStatus},
+        Principal,
+    };
+
+    #[derive(Default)]
+    struct TestClock(AtomicU64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: Vec<(String, Value)>,
+        opens: Vec<(String, Option<u64>)>,
+        descriptions: VecDeque<ScopeDescription>,
+        errors: VecDeque<(&'static str, PeerError)>,
+        open_errors: VecDeque<(&'static str, PeerError)>,
+        releases: Vec<String>,
+        artifacts: usize,
+    }
+    struct Peer {
+        script: Mutex<Script>,
+        engine: Engine,
+    }
+
+    fn refused(code: &str) -> PeerError {
+        PeerError::Refused(json!({"code":code}))
+    }
+
+    #[async_trait]
+    impl Peers for Arc<Peer> {
+        async fn catalog(&self) -> Result<Vec<CatalogEntry>, PeerError> {
+            Ok(vec![])
+        }
+        async fn open(
+            &self,
+            module: &str,
+            scope: ScopeSelector,
+            _: Duration,
+        ) -> Result<Arc<dyn PeerTransport>, PeerError> {
+            let mut script = self.script.lock().unwrap();
+            script.opens.push((module.into(), scope.scope_epoch));
+            if script
+                .open_errors
+                .front()
+                .is_some_and(|(target, _)| *target == module)
+            {
+                return Err(script.open_errors.pop_front().unwrap().1);
+            }
+            Ok(self.clone())
+        }
+        async fn describe(&self, scope: &ScopeSelector) -> Result<ScopeDescription, PeerError> {
+            assert_eq!(scope.scope_ref, "media-head");
+            self.script
+                .lock()
+                .unwrap()
+                .descriptions
+                .pop_front()
+                .ok_or(PeerError::Unavailable)
+        }
+        async fn open_sync(&self, _: Duration) -> Result<Arc<dyn PeerTransport>, PeerError> {
+            Ok(self.clone())
+        }
+    }
+
+    #[async_trait]
+    impl PeerTransport for Peer {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+            let mut script = self.script.lock().unwrap();
+            script.calls.push((method.into(), params.clone()));
+            if script.errors.front().is_some_and(|(m, _)| *m == method) {
+                return Err(script.errors.pop_front().unwrap().1);
+            }
+            let reply = match method {
+                ROUTE_SELECT => {
+                    return Ok(reply_body(&SelectMediaAnswer::new(
+                        "fake-decision",
+                        u64::MAX,
+                        SelectedEngine::new("colliculus", &self.engine),
+                    ))
+                    .unwrap())
+                }
+                "artifact.create" => {
+                    script.artifacts += 1;
+                    json!({"result":{"artifact_id":format!("art_{:016x}", script.artifacts),"sealed":true}})
+                }
+                "awaited_work.sync" => json!({"lost":[],"unknown":[]}),
+                "awaited_work.finish" | "awaited_work.cancel" => {
+                    let state = if method.ends_with("cancel") {
+                        "cancelled"
+                    } else {
+                        params["outcome"].as_str().unwrap()
+                    };
+                    json!({"item":{"key":params["key"],"label":"Media","state":state,"opened_at_ms":0}})
+                }
+                _ => panic!("unexpected call {method}"),
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl Owner for Peer {
+        async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+            panic!("unexpected lane verdict")
+        }
+        async fn release(&self, request: ReleaseRequest) {
+            self.script.lock().unwrap().releases.push(request.hold_id);
+        }
+    }
+
+    struct Fixture {
+        store: Arc<Mutex<Store>>,
+        clock: Arc<TestClock>,
+        peer: Arc<Peer>,
+        jobs: Arc<Jobs>,
+        objects: Arc<Objects>,
+        bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let store = Arc::new(Mutex::new(Store::in_memory().unwrap()));
+            for migrations in [
+                colliculus_core::jobs::migrations(),
+                colliculus_core::objects::migrations(),
+                colliculus_core::catalog::migrations(),
+            ] {
+                store.lock().unwrap().migrate(migrations).unwrap();
+            }
+            let clock = Arc::new(TestClock::default());
+            let engine = Engine::new(
+                Kind::Image,
+                "fixture".into(),
+                "example".into(),
+                true,
+                vec!["image/png".into()],
+                LatencyClass::Interactive,
+            )
+            .with_sizes(vec!["512x512".into()]);
+            let bindings = Arc::new(RwLock::new(vec![EngineBinding::from(engine.clone())]));
+            let peer = Arc::new(Peer {
+                engine,
+                script: Mutex::default(),
+            });
+            let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
+            let jobs = Arc::new(Jobs::with_shared_engines(
+                store.clone(),
+                clock.clone(),
+                bindings.clone(),
+                LaneOptions::default(),
+                objects.clone(),
+                Arc::new(StubRouting),
+                None,
+            ));
+            Self {
+                store,
+                clock,
+                peer,
+                jobs,
+                objects,
+                bindings,
+            }
+        }
+
+        fn tools(&self) -> MediaTools {
+            let mut tools = MediaTools::new(
+                Inputs {
+                    config: Config::default(),
+                    clock: self.clock.clone(),
+                    store: self.store.clone(),
+                    budget: Budget::new(self.peer.clone()),
+                    bindings: self.bindings.clone(),
+                    catalog: Arc::new(CatalogService::new(
+                        self.store.clone(),
+                        Arc::new(CatalogClient::new(self.peer.clone())),
+                    )),
+                },
+                Arc::new(self.peer.clone()),
+            )
+            .unwrap();
+            tools.lane = Some(RunLane::new(
+                self.jobs.clone(),
+                self.jobs.clone(),
+                self.objects.clone(),
+            ));
+            tools
+        }
+
+        fn seed(&self, tools: &MediaTools, count: u64) -> Task {
+            let task = Task {
+                id: Uuid::new_v4().to_string(),
+                revision: 0,
+                owner: Subject {
+                    scope: ScopeSelector::new(
+                        Principal::Reserved {
+                            module_id: "prefrontal".into(),
+                        },
+                        "media-head",
+                        Some(7),
+                    ),
+                    agent: "fixture-agent".into(),
+                    project: None,
+                },
+                kind: MediaKind::Image,
+                provider: "fixture".into(),
+                model: "example".into(),
+                input: Some(JobInput::Image(
+                    ImageInput::new("sample drawing".into()).with_size("512x512".into()),
+                )),
+                count,
+                priced: false,
+                verdict_request: None,
+                status: Status::Accepted,
+                card_id: None,
+                hold_id: None,
+                release_sent: false,
+                open_attempted: true,
+                visible_at_ms: Some(0),
+                next_reask_at_ms: None,
+                terminal_at_ms: None,
+                effect_acknowledged: false,
+                settled_at_ms: None,
+                code: None,
+                run: Default::default(),
+            };
+            tools.tasks.insert(&task).unwrap();
+            task
+        }
+
+        async fn tick(&self, tools: &MediaTools, now: u64) {
+            self.clock.0.store(now, Ordering::SeqCst);
+            tools.fire_timer(now).await.unwrap();
+        }
+
+        fn calls(&self, method: &str) -> Vec<Value> {
+            self.peer
+                .script
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|(m, _)| m == method)
+                .map(|(_, p)| p.clone())
+                .collect()
+        }
+
+        async fn done(&self, id: Uuid) {
+            let (id, status) = self.jobs.lookup_tool_job(id).unwrap().unwrap();
+            assert_eq!(status.status, cortexkit_role_media::jobs::JobStatus::Queued);
+            let data = b"media output";
+            let image = MediaValue::new(
+                "image/png".into(),
+                data.len() as u64,
+                format!("{:x}", Sha256::digest(data)),
+            )
+            .with_data(STANDARD.encode(data))
+            .with_width(512)
+            .with_height(512);
+            self.jobs
+                .finish(&id, Ok(JobOutput::Image(ImageOutput::new(vec![image]))))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_delivers_done_child_and_reuses_checked_privacy_and_ids() {
+        for refuse_pin in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 3);
+            f.tick(&tools, 0).await;
+            let first = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(first.status, Status::Running);
+            let ids: Vec<_> = first
+                .positions()
+                .iter()
+                .map(|pos| pos.client_job_id)
+                .collect();
+            f.done(ids[0]).await;
+            drop(tools);
+            let mut tools = f.tools();
+            tools.config.privacy.insert(
+                Kind::Image,
+                cortexkit_role_media::bias::PrivacyRule::new(MediaPrivacy::LocalOnly, false),
+            );
+            if refuse_pin {
+                f.peer
+                    .script
+                    .lock()
+                    .unwrap()
+                    .errors
+                    .push_back((ROUTE_SELECT, refused("pin_unavailable")));
+            }
+            tools.recover().await.unwrap();
+            f.tick(&tools, 1).await;
+            let selects = f.calls(ROUTE_SELECT);
+            assert_eq!(selects.len(), 2);
+            assert_eq!(selects[0], selects[1]);
+            assert_eq!(selects[1]["privacy"], "remote_allowed");
+            assert_eq!(selects[1]["requirements"]["size"], "512x512");
+            assert_eq!(selects[1]["pin"], "fixture/example");
+            if !refuse_pin {
+                f.done(ids[1]).await;
+                f.tick(&tools, 101).await;
+                f.done(ids[2]).await;
+                f.tick(&tools, 201).await;
+                assert_eq!(f.calls(ROUTE_SELECT).len(), 2);
+            }
+            let result = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(result.status, Status::Succeeded);
+            assert_eq!(
+                result.reply()["failed_count"],
+                if refuse_pin { 2 } else { 0 }
+            );
+            assert_eq!(result.artifact_ids().len(), if refuse_pin { 1 } else { 3 });
+            assert!(result.input.is_none());
+            assert_eq!(
+                result
+                    .positions()
+                    .iter()
+                    .map(|p| p.client_job_id)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(f.calls("artifact.create")[0]["title"], "Image 1 of 3");
+            assert_eq!(f.calls("awaited_work.finish").len(), 1);
+            assert!(result.effect_acknowledged);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_cancel_wins_before_checks_and_before_delivery_of_a_done_child() {
+        for done_child in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let mut task = f.seed(&tools, 2);
+            if done_child {
+                f.tick(&tools, 0).await;
+                task = tools.tasks.get(&task.id).unwrap().unwrap();
+                f.done(task.positions()[0].client_job_id).await;
+            } else {
+                task.status = Status::Running;
+                // Checks would fail if restart ignored the cancel marker.
+                task.input = None;
+            }
+            task.hold_id = Some("fixture-hold".into());
+            task.run.cancel_decided = true;
+            tools.save_task(&mut task).unwrap();
+            let tools = f.tools();
+            tools.recover().await.unwrap();
+            f.tick(&tools, 1).await;
+            let result = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(result.status, Status::Cancelled);
+            assert_eq!(f.calls(ROUTE_SELECT).len(), usize::from(done_child));
+            assert!(f.calls("artifact.create").is_empty());
+            assert!(f.calls("awaited_work.finish").is_empty());
+            assert_eq!(f.calls("awaited_work.cancel").len(), 1);
+            assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scope_ended_refreshes_epoch_and_a_gone_alfonso_discards_sealed_ids() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 2);
+        {
+            let mut script = f.peer.script.lock().unwrap();
+            script.open_errors.extend([
+                ("striatum", refused("scope_changed")),
+                ("striatum", refused("scope_ended")),
+                ("striatum", refused("scope_ended")),
+            ]);
+            script.descriptions.extend([
+                ScopeDescription {
+                    status: ScopeStatus::NotLive,
+                    owner_synced: false,
+                    epoch: None,
+                    agent: None,
+                },
+                ScopeDescription {
+                    status: ScopeStatus::Live,
+                    owner_synced: true,
+                    epoch: Some(8),
+                    agent: Some("fixture-agent".into()),
+                },
+            ]);
+        }
+        f.tick(&tools, 0).await;
+        let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(running.scope().scope_epoch, Some(8));
+        running.hold_id = Some("fixture-hold".into());
+        tools.save_task(&mut running).unwrap();
+        let second = running.positions()[1].client_job_id;
+        f.done(running.positions()[0].client_job_id).await;
+        f.peer
+            .script
+            .lock()
+            .unwrap()
+            .open_errors
+            .push_back(("striatum", refused("scope_not_live")));
+        f.tick(&tools, 100).await;
+        assert!(f.jobs.lookup_tool_job(second).unwrap().is_none());
+        let result = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(result.status, Status::Failed);
+        assert_eq!(result.code, Some(Code::ScopeUnavailable));
+        assert!(result.artifact_ids().is_empty());
+        assert!(result.run.effect_abandoned);
+        assert_eq!(result.settled_at_ms, Some(100));
+        assert!(f.calls("awaited_work.finish").is_empty());
+        assert_eq!(f.calls("artifact.create").len(), 1);
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        assert_eq!(
+            f.calls("awaited_work.sync").last().unwrap()["open"],
+            json!([])
+        );
+        assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+        f.tick(&tools, 86_400_100).await;
+        assert!(tools.tasks.get(&task.id).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_retry_keeps_payload_and_deadline_across_restart() {
+        for expired in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let mut task = f.seed(&tools, 1);
+            task.end(Status::Failed, Some(Code::PinUnavailable), 10);
+            tools.save_task(&mut task).unwrap();
+            f.peer
+                .script
+                .lock()
+                .unwrap()
+                .errors
+                .push_back(("awaited_work.finish", PeerError::Unavailable));
+            f.tick(&tools, 10).await;
+            let before = f.calls("awaited_work.finish");
+            assert_eq!(before.len(), 1);
+            f.tick(&tools, 30_009).await;
+            assert_eq!(f.calls("awaited_work.finish"), before);
+            let now = if expired { 86_400_010 } else { 30_010 };
+            f.clock.0.store(now, Ordering::SeqCst);
+            let tools = f.tools();
+            tools.recover().await.unwrap();
+            let sync = f.calls("awaited_work.sync");
+            assert_eq!(
+                sync.last().unwrap()["open"],
+                if expired { json!([]) } else { json!([task.id]) }
+            );
+            f.tick(&tools, now).await;
+            let calls = f.calls("awaited_work.finish");
+            assert_eq!(calls.len(), if expired { 1 } else { 2 });
+            assert!(calls.iter().all(|call| *call == before[0]));
+            let result = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(result.code, Some(Code::PinUnavailable));
+            assert_eq!(result.terminal_at_ms, Some(10));
+            assert_eq!(result.settled_at_ms, Some(now));
+            assert_eq!(result.run.effect_abandoned, expired);
+            assert_eq!(result.effect_acknowledged, !expired);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_recreates_unsealed_output_without_selecting_a_withdrawn_engine() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+        f.done(running.positions()[0].client_job_id).await;
+        tools.position_mut(&mut running, 0).unwrap().created = Some("art_000000000000abcd".into());
+        tools.save_task(&mut running).unwrap();
+        assert!(running.artifact_ids().is_empty());
+        f.bindings.write().unwrap().clear();
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        f.tick(&tools, 1).await;
+        let result = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(f.calls(ROUTE_SELECT).len(), 1);
+        assert_eq!(f.calls("artifact.create")[0]["title"], "Image");
+        assert_eq!(result.status, Status::Succeeded);
+        assert_eq!(result.artifact_ids(), ["art_0000000000000001"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_never_retries_a_recorded_insert_refusal_and_distinguishes_interruption() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 3);
+        f.tick(&tools, 0).await;
+        let first = tools.tasks.get(&task.id).unwrap().unwrap();
+        let ids: Vec<_> = first
+            .positions()
+            .iter()
+            .map(|pos| pos.client_job_id)
+            .collect();
+        f.done(ids[0]).await;
+        f.store.lock().unwrap().connection().execute_batch(&format!(
+            "CREATE TEMP TRIGGER fixture_insert_refusal BEFORE INSERT ON jobs WHEN NEW.client_job_id='{}' BEGIN SELECT RAISE(FAIL, 'fixture insert refusal'); END;", ids[1]
+        )).unwrap();
+        f.tick(&tools, 100).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert!(matches!(
+            running.positions()[1].outcome,
+            Some(PositionOutcome::Failed(Code::EngineFailed))
+        ));
+        assert!(f.jobs.lookup_tool_job(ids[1]).unwrap().is_none());
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch("DROP TRIGGER fixture_insert_refusal;")
+            .unwrap();
+        f.jobs.startup().await.unwrap();
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        f.tick(&tools, 101).await;
+        let result = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert!(matches!(
+            result.positions()[1].outcome,
+            Some(PositionOutcome::Failed(Code::EngineFailed))
+        ));
+        assert!(matches!(
+            result.positions()[2].outcome,
+            Some(PositionOutcome::Failed(Code::Interrupted))
+        ));
+        assert!(f.jobs.lookup_tool_job(ids[1]).unwrap().is_none());
+        assert_eq!(result.reply()["failed_count"], 2);
+        assert_eq!(f.calls(ROUTE_SELECT).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_finish_with_unsent_release_is_settled_after_restart() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.end(Status::Failed, Some(Code::EngineFailed), 0);
+        task.hold_id = Some("fixture-hold".into());
+        task.effect_acknowledged = true;
+        tools.save_task(&mut task).unwrap();
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        f.tick(&tools, 200).await;
+        assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+        assert!(f.calls("awaited_work.finish").is_empty());
+        assert_eq!(
+            tools.tasks.get(&task.id).unwrap().unwrap().settled_at_ms,
+            Some(200)
+        );
+        f.tick(&tools, 86_400_199).await;
+        assert!(tools.tasks.get(&task.id).unwrap().is_some());
+        f.tick(&tools, 86_400_200).await;
+        assert!(tools.tasks.get(&task.id).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_terminal_item_is_abandoned_without_changing_status_or_repeating() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.end(Status::Failed, Some(Code::PriceChanged), 0);
+        tools.save_task(&mut task).unwrap();
+        f.peer
+            .script
+            .lock()
+            .unwrap()
+            .errors
+            .push_back(("awaited_work.finish", refused("closed_item")));
+        f.tick(&tools, 0).await;
+        f.tick(&tools, 30_000).await;
+        assert_eq!(f.calls("awaited_work.finish").len(), 1);
+        let result = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(result.status, Status::Failed);
+        assert_eq!(result.code, Some(Code::PriceChanged));
+        assert!(result.run.effect_abandoned);
+        assert_eq!(result.settled_at_ms, Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_starts_an_accepted_local_row_written_before_runner_fields_existed() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        let mut wire = serde_json::to_value(&task).unwrap();
+        for field in [
+            "checked",
+            "cancel_decided",
+            "gone",
+            "effect_abandoned",
+            "next_effect_at_ms",
+            "next_run_at_ms",
+        ] {
+            wire.as_object_mut().unwrap().remove(field);
+        }
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE media_tasks SET record=?1 WHERE id=?2",
+                (wire.to_string(), &task.id),
+            )
+            .unwrap();
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        f.tick(&tools, 0).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(running.status, Status::Running);
+        assert!(running.reply().get("est_cost_nanos").is_none());
+        f.done(running.positions()[0].client_job_id).await;
+        f.tick(&tools, 100).await;
+        assert_eq!(
+            tools.tasks.get(&task.id).unwrap().unwrap().status,
+            Status::Succeeded
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchecked_running_row_rechecks_privacy_and_price_before_routing() {
+        use colliculus_core::catalog::{
+            self, CatalogAnswer, CatalogEntry, CatalogValue, Pricing, Rate,
+        };
+        for (price, local_only, expected) in [
+            (Some(125), false, Code::PriceChanged),
+            (None, false, Code::PriceUnknown),
+            (None, true, Code::PrivacyLocalOnly),
+        ] {
+            let f = Fixture::new();
+            f.bindings.write().unwrap()[0].engine.local = false;
+            if let Some(units) = price {
+                catalog::apply(
+                    &f.store.lock().unwrap(),
+                    "fixture",
+                    "example",
+                    &CatalogAnswer {
+                        resolved_at_ms: None,
+                        value: CatalogValue::Entry(CatalogEntry {
+                            decommissioned: false,
+                            wire_api: None,
+                            price_states: Default::default(),
+                            pricing: Pricing {
+                                usd: [(
+                                    "rate.output_image.per_image".into(),
+                                    Rate {
+                                        units,
+                                        exponent: 9,
+                                        per: 1,
+                                    },
+                                )]
+                                .into(),
+                                ..Pricing::default()
+                            },
+                        }),
+                    },
+                )
+                .unwrap();
+            }
+            let mut tools = f.tools();
+            let mut task = f.seed(&tools, 2);
+            task.status = Status::Running;
+            task.priced = true;
+            task.verdict_request = Some(
+                VerdictRequest::new(&task.id, cortexkit_role_budget::Kind::Media, 10)
+                    .with_max_cost_nanos(10),
+            );
+            task.hold_id = Some("fixture-hold".into());
+            tools.save_task(&mut task).unwrap();
+            if local_only {
+                tools.config.privacy.insert(
+                    Kind::Image,
+                    cortexkit_role_media::bias::PrivacyRule::new(MediaPrivacy::LocalOnly, false),
+                );
+            }
+            tools.recover().await.unwrap();
+            f.tick(&tools, 0).await;
+            let result = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(result.status, Status::Failed);
+            assert_eq!(result.code, Some(expected));
+            assert!(result.run.checked.is_none());
+            assert!(f.calls(ROUTE_SELECT).is_empty());
+            assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+        }
+    }
+}

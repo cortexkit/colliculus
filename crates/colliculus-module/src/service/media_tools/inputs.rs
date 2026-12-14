@@ -278,7 +278,7 @@ fn video(args: VideoArgs, engine: &Engine) -> Result<(JobInput, u64, String), Er
         .checked_mul(1_000)
         .filter(|ms| *ms != 0)
         .ok_or_else(|| Code::field("duration_s"))?;
-    if engine.max_duration_ms.is_some_and(|max| duration_ms > max) {
+    if engine.max_duration_ms.is_none_or(|max| duration_ms > max) {
         return Err(Code::field("duration_s"));
     }
     member(&engine.aspect_ratios, Some(&aspect_ratio), "aspect_ratio")?;
@@ -311,12 +311,14 @@ fn speech(args: SpeechArgs, engine: &Engine) -> Result<(JobInput, u64, String), 
     {
         return Err(Code::field("text"));
     }
-    let voices = engine.voices.as_deref().unwrap_or_default();
-    let voice = match (voices.is_empty(), voice) {
-        (true, None) => String::new(),
-        (false, Some(voice)) if voices.contains(&voice) => voice,
-        _ => return Err(Code::field("voice")),
-    };
+    let voices = engine
+        .voices
+        .as_ref()
+        .filter(|voices| !voices.is_empty())
+        .ok_or(Code::EngineUnavailable)?;
+    let voice = voice
+        .filter(|voice| voices.contains(voice))
+        .ok_or_else(|| Code::field("voice"))?;
     output_format(engine, format.as_deref())?;
     let format = format
         .or_else(|| engine.formats.first().cloned())
@@ -341,7 +343,7 @@ fn member(facts: &Option<Vec<String>>, value: Option<&str>, field: &str) -> Resu
         nonblank(value, field)?;
         if facts
             .as_ref()
-            .is_some_and(|facts| !facts.iter().any(|fact| fact == value))
+            .is_none_or(|facts| !facts.iter().any(|fact| fact == value))
         {
             return Err(Code::field(field));
         }
@@ -382,18 +384,26 @@ mod tests {
     }
 
     #[test]
-    fn speech_with_no_declared_voices_takes_no_voice() {
-        let synth = engine(MediaKind::Speech, &["audio/wav"]);
+    fn speech_requires_an_engine_with_voices_and_an_exact_listed_voice() {
+        let mut synth = engine(MediaKind::Speech, &["audio/wav"]);
         let mut args =
             json!({"provider":"fixture-provider", "model":"fixture-model", "text":"Speak"});
-        let normalized = normalize(MediaKind::Speech, args.clone(), &synth, &Map::new())
-            .ok()
-            .unwrap();
-        let JobInput::Synthesize(input) = normalized.input else {
-            panic!("expected speech input");
-        };
-        assert!(input.voice.is_empty());
-        assert_eq!(input.format, "audio/wav");
+        assert_eq!(
+            normalize(MediaKind::Speech, args.clone(), &synth, &Map::new())
+                .err()
+                .unwrap()
+                .code,
+            "engine_unavailable"
+        );
+        synth.voices = Some(vec!["listed".into()]);
+        assert_eq!(
+            normalize(MediaKind::Speech, args.clone(), &synth, &Map::new())
+                .err()
+                .unwrap()
+                .detail
+                .unwrap()["field"],
+            "voice"
+        );
         args["voice"] = json!("unlisted");
         let error = normalize(MediaKind::Speech, args, &synth, &Map::new())
             .err()
@@ -403,7 +413,9 @@ mod tests {
 
     #[test]
     fn video_rejects_routed_limits_before_pricing_and_defaults_to_no_audio() {
-        let video = engine(MediaKind::Video, &["video/mp4"]);
+        let mut video = engine(MediaKind::Video, &["video/mp4"]);
+        video.max_duration_ms = Some(6_000);
+        video.aspect_ratios = Some(vec!["16:9".into()]);
         let args = json!({"provider":"fixture-provider", "model":"fixture-model", "prompt":"Bird", "aspect_ratio":"16:9", "duration_s":5});
         let facts = [("limit.output_duration_ms".into(), json!(4_000))]
             .into_iter()
@@ -419,5 +431,32 @@ mod tests {
             panic!("expected video input");
         };
         assert_eq!(input.audio, Some(false));
+    }
+
+    #[test]
+    fn undeclared_shape_and_duration_are_refused_with_the_input_field() {
+        for (kind, fields, field) in [
+            (MediaKind::Image, json!({"size":"512x512"}), "size"),
+            (
+                MediaKind::Image,
+                json!({"aspect_ratio":"1:1"}),
+                "aspect_ratio",
+            ),
+            (
+                MediaKind::Video,
+                json!({"aspect_ratio":"1:1","duration_s":5}),
+                "duration_s",
+            ),
+        ] {
+            let mut args =
+                json!({"provider":"fixture-provider","model":"fixture-model","prompt":"Bird"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let error = normalize(kind, args, &engine(kind, &[]), &Map::new())
+                .err()
+                .unwrap();
+            assert_eq!(error.detail.unwrap()["field"], field);
+        }
     }
 }

@@ -5,9 +5,9 @@ use std::{
 
 use colliculus_core::{budget::Budget, clock::Clock, jobs::EngineBinding, store::Store};
 use cortexkit_role_agent_orchestrator::{
-    ops::{AWAITED_WORK_CANCEL, AWAITED_WORK_OPEN, AWAITED_WORK_PROGRESS, AWAITED_WORK_SYNC},
-    params::{CancelParams, OpenParams, ProgressParams, SyncParams},
-    replies::{ItemReply, ItemState, SyncReply},
+    ops::{AWAITED_WORK_OPEN, AWAITED_WORK_PROGRESS},
+    params::{OpenParams, ProgressParams},
+    replies::{ItemReply, ItemState},
     AWAITED_WORK, AWAITED_WORK_CARD,
 };
 use cortexkit_role_budget::{MediaSpend, MediaUse, VerdictRequest};
@@ -34,6 +34,8 @@ use crate::{
 use super::{
     codes::Code,
     inputs, models, pricing,
+    runner::RunLane,
+    scope::ScopeError,
     store::{Status, Task, Tasks},
     verdict::{self, Answer},
     MediaKind, TRANSCRIPTION_ENABLED,
@@ -41,11 +43,11 @@ use super::{
 use crate::service::image_tool::{Cancel, DaemonPeers, Peers};
 
 const PREFLIGHT: Duration = Duration::from_secs(10);
-const PEER_BOUND: Duration = Duration::from_secs(5);
-const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub(super) const PEER_BOUND: Duration = Duration::from_secs(5);
+pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const ARTIFACT_MAKER: &str = "artifact-module-maker/v1";
 
-fn instance() -> &'static str {
+pub(super) fn instance() -> &'static str {
     static INSTANCE: OnceLock<String> = OnceLock::new();
     INSTANCE.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
@@ -91,15 +93,18 @@ impl Subject {
 }
 
 pub(in crate::service) struct MediaTools {
-    config: Config,
+    pub(super) config: Config,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) tasks: Tasks,
     pub(super) budget: Budget,
-    bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    pub(super) bindings: Arc<RwLock<Vec<EngineBinding>>>,
     catalog: Arc<CatalogService>,
-    peers: Arc<dyn Peers>,
-    synced: tokio::sync::Mutex<bool>,
-    reasks: tokio::sync::Mutex<()>,
+    pub(super) peers: Arc<dyn Peers>,
+    pub(super) synced: tokio::sync::Mutex<bool>,
+    pub(super) next_sync_at_ms: Mutex<Option<u64>>,
+    pub(super) reasks: tokio::sync::Mutex<()>,
+    pub(super) lane: Option<RunLane>,
+    pub(super) actions: tokio::sync::Mutex<()>,
 }
 
 pub(in crate::service) struct Inputs {
@@ -115,8 +120,12 @@ impl MediaTools {
     pub(in crate::service) fn daemon(
         inputs: Inputs,
         consumer: Arc<subc_client_rs::SubcConsumer>,
+        handle: subc_client_rs::ModuleHandle,
+        lane: RunLane,
     ) -> Result<Self, Code> {
-        Self::new(inputs, Arc::new(DaemonPeers(consumer)))
+        let mut tools = Self::new(inputs, Arc::new(DaemonPeers(consumer, handle)))?;
+        tools.lane = Some(lane);
+        Ok(tools)
     }
 
     pub(in crate::service) fn new(inputs: Inputs, peers: Arc<dyn Peers>) -> Result<Self, Code> {
@@ -129,7 +138,10 @@ impl MediaTools {
             catalog: inputs.catalog,
             peers,
             synced: Default::default(),
+            next_sync_at_ms: Default::default(),
             reasks: Default::default(),
+            lane: None,
+            actions: Default::default(),
         })
     }
 
@@ -183,7 +195,7 @@ impl MediaTools {
         }
     }
 
-    fn owned(&self, subject: &Subject, id: &str) -> Result<Task, Code> {
+    pub(super) fn owned(&self, subject: &Subject, id: &str) -> Result<Task, Code> {
         self.tasks
             .get(id)?
             .filter(|task| {
@@ -196,14 +208,14 @@ impl MediaTools {
             .ok_or(Code::TaskNotFound)
     }
 
-    fn privacy(&self, kind: MediaKind) -> MediaPrivacy {
+    pub(super) fn privacy(&self, kind: MediaKind) -> MediaPrivacy {
         self.config
             .privacy
             .get(&kind.kind())
             .map_or(MediaPrivacy::RemoteAllowed, |rule| rule.media)
     }
 
-    fn entry(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
+    pub(super) fn entry(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
         match self.catalog.record(provider, model).ok()??.value {
             CatalogValue::Entry(entry) => Some(entry),
             CatalogValue::Tombstone => None,
@@ -320,6 +332,7 @@ impl MediaTools {
             effect_acknowledged: false,
             settled_at_ms: None,
             code: None,
+            run: Default::default(),
         };
         self.tasks.insert(&task)?;
         let answer = match task.verdict_request.clone() {
@@ -410,7 +423,7 @@ impl MediaTools {
         Ok((has("prefrontal", AWAITED_WORK_CARD), answer))
     }
 
-    async fn open_peer(
+    pub(super) async fn open_peer(
         &self,
         module: &str,
         scope: &ScopeSelector,
@@ -421,28 +434,6 @@ impl MediaTools {
         timeout_at(deadline, self.peers.open(module, scope.clone(), bound))
             .await
             .map_err(|_| PeerError::Unavailable)?
-    }
-
-    async fn sync(&self, peer: &dyn PeerTransport, deadline: Instant) -> Result<(), PeerError> {
-        let mut synced = timeout_at(deadline, self.synced.lock())
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
-        if !*synced {
-            // Internal rows never become visible, even if a lost reply left an item open.
-            let open = self
-                .tasks
-                .all()
-                .map_err(|_| PeerError::Unavailable)?
-                .into_iter()
-                .filter(|task| task.status.visible() && !task.effect_acknowledged)
-                .map(|task| task.id)
-                .collect();
-            let params = SyncParams::new(instance(), open);
-            params.validate().map_err(|_| PeerError::InvalidReply)?;
-            let _: SyncReply = peer_call(peer, AWAITED_WORK_SYNC, params, deadline).await?;
-            *synced = true;
-        }
-        Ok(())
     }
 
     async fn handoff(
@@ -495,8 +486,8 @@ impl MediaTools {
         }
     }
 
-    async fn clean_internal(&self, mut task: Task) {
-        let cancelled = !task.open_attempted || self.send_cancel(&task).await;
+    pub(super) async fn clean_internal(&self, mut task: Task) {
+        let cancelled = !task.open_attempted || self.send_internal_cancel(&mut task).await;
         if task.hold_id.is_some() && !task.release_sent {
             self.budget.release(task.hold_id.clone()).await;
             task.release_sent = true;
@@ -509,50 +500,7 @@ impl MediaTools {
         }
     }
 
-    pub(in crate::service) async fn recover(&self) -> Result<(), Code> {
-        for task in self
-            .tasks
-            .all()?
-            .into_iter()
-            .filter(|task| !task.status.visible())
-        {
-            self.clean_internal(task).await;
-        }
-        Ok(())
-    }
-
-    pub(in crate::service) fn next_timer(&self) -> Result<Option<u64>, Code> {
-        Ok(self
-            .tasks
-            .all()?
-            .into_iter()
-            .filter_map(|task| {
-                if task.status == Status::WaitingApproval {
-                    Some(verdict::due(&task))
-                } else {
-                    task.settled_at_ms
-                        .map(|settled| settled.saturating_add(RETENTION_MS))
-                }
-            })
-            .min())
-    }
-
-    pub(in crate::service) async fn fire_timer(&self, now: u64) -> Result<(), Code> {
-        let _gate = self.reasks.lock().await;
-        for mut task in self.tasks.all()? {
-            if task.status == Status::WaitingApproval && verdict::due(&task) <= now {
-                self.reask(&mut task).await?;
-            } else if task
-                .settled_at_ms
-                .is_some_and(|settled| settled.saturating_add(RETENTION_MS) <= now)
-            {
-                self.tasks.delete(&task)?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn reask(&self, task: &mut Task) -> Result<(), Code> {
+    pub(super) async fn reask(&self, task: &mut Task) -> Result<(), Code> {
         let now = self.clock.now_ms();
         if verdict::expired(task, now) {
             task.end(Status::Failed, Some(Code::ApprovalExpired), now);
@@ -564,12 +512,34 @@ impl MediaTools {
         if !self.tasks.save(task)? {
             return Ok(());
         }
+        if self.lane.is_some() {
+            let _gate = self.actions.lock().await;
+            let Some(current) = self.tasks.get(&task.id)? else {
+                return Ok(());
+            };
+            if current.status != Status::WaitingApproval {
+                return Ok(());
+            }
+            *task = current;
+            match self.reopen(task, "prefrontal").await {
+                Err(ScopeError::Gone) => return self.mark_gone(task).await,
+                Err(ScopeError::Store(code)) => return Err(code),
+                _ => {}
+            }
+        }
         let request = task.verdict_request.clone().ok_or(Code::TaskUnavailable)?;
         let answer = Answer::from(self.budget.media_verdict(request).await);
         verdict::apply(self, task, answer).await
     }
 
     pub(super) async fn progress(&self, task: &Task, text: &str) {
+        let _gate = self.actions.lock().await;
+        let Ok(Some(mut task)) = self.tasks.get(&task.id) else {
+            return;
+        };
+        if task.status != Status::WaitingApproval {
+            return;
+        }
         let deadline = Instant::now() + PEER_BOUND;
         let send = async {
             let modules = timeout_at(deadline, self.peers.catalog())
@@ -583,65 +553,21 @@ impl MediaTools {
                         caps.provides.iter().any(|cap| cap == AWAITED_WORK_CARD)
                     })
             });
-            let peer = self.open_peer("prefrontal", task.scope(), deadline).await?;
-            self.sync(&*peer, deadline).await?;
             let mut params = ProgressParams::new(instance(), &task.id, text);
             if card_capable {
                 params.card_id.clone_from(&task.card_id);
             }
             params.validate().map_err(|_| PeerError::InvalidReply)?;
-            peer_call::<ItemReply>(&*peer, AWAITED_WORK_PROGRESS, params, deadline).await
+            self.awaited_call::<ItemReply>(&mut task, AWAITED_WORK_PROGRESS, params)
+                .await
         };
-        let _ = send.await;
-    }
-
-    async fn cancel(&self, owner: &Subject, mut task: Task) -> Result<Value, ErrorBody> {
-        loop {
-            if task.status.terminal() || task.status == Status::Running {
-                // Running work is owned by the job driver, not by the approval timer.
-                return Ok(task.reply());
-            }
-            task.end(Status::Cancelled, None, self.clock.now_ms());
-            if self.tasks.save(&mut task)? {
-                if task.hold_id.is_some() && !task.release_sent {
-                    self.budget.release(task.hold_id.clone()).await;
-                    task.release_sent = true;
-                    self.tasks.save(&mut task)?;
-                }
-                if self.send_cancel(&task).await {
-                    task.effect_acknowledged = true;
-                    task.settle(self.clock.now_ms());
-                    self.tasks.save(&mut task)?;
-                }
-                return Ok(task.reply());
-            }
-            task = self.owned(owner, &task.id)?;
-        }
-    }
-
-    async fn send_cancel(&self, task: &Task) -> bool {
-        let deadline = Instant::now() + PEER_BOUND;
-        let result = async {
-            let peer = self.open_peer("prefrontal", task.scope(), deadline).await?;
-            self.sync(&*peer, deadline).await?;
-            peer_call::<ItemReply>(
-                &*peer,
-                AWAITED_WORK_CANCEL,
-                CancelParams::new(instance(), &task.id),
-                deadline,
-            )
-            .await
-        }
-        .await;
-        match result {
-            Ok(reply) => reply.item.key == task.id && reply.item.state.is_ended(),
-            Err(PeerError::Refused(body)) => body["code"] == "unknown_key",
-            Err(_) => false,
+        if matches!(send.await, Err(ScopeError::Gone)) {
+            let _ = self.mark_gone(&mut task).await;
         }
     }
 }
 
-async fn peer_call<T: DeserializeOwned>(
+pub(super) async fn peer_call<T: DeserializeOwned>(
     peer: &dyn PeerTransport,
     method: &str,
     params: impl Serialize,

@@ -44,8 +44,12 @@ pub(crate) fn list(
         .engines
         .iter()
         .filter(|choice| choice.local || privacy != MediaPrivacy::LocalOnly)
-        .map(|choice| {
+        .filter_map(|choice| {
             let row = engine_row(kind, &choice.provider, &choice.model);
+            let voices = row.and_then(|row| row.engine.voices.as_ref()).cloned();
+            if *kind == Kind::Synthesize && voices.as_ref().is_none_or(Vec::is_empty) {
+                return None;
+            }
             let entry = if choice.local {
                 None
             } else {
@@ -61,19 +65,20 @@ pub(crate) fn list(
                         .ok()
                         .flatten()
                 });
-            Model {
+            Some(Model {
                 provider: choice.provider.clone(),
                 model: choice.model.clone(),
                 local: choice.local,
                 prices: entry.map_or_else(BTreeMap::new, unit_prices),
                 limits: choice.facts.clone(),
-                voices: (*kind == Kind::Synthesize).then(|| {
-                    row.and_then(|row| row.engine.voices.clone())
-                        .unwrap_or_default()
-                }),
+                voices: if *kind == Kind::Synthesize {
+                    voices
+                } else {
+                    None
+                },
                 typical_output,
                 quote,
-            }
+            })
         })
         .collect()
 }
@@ -358,8 +363,8 @@ mod tests {
 
     #[test]
     fn local_only_hides_remote_engines_and_does_not_read_or_show_prices() {
-        let kind = Kind::Synthesize;
-        let mut choices = answer(&kind, "rime", "coda");
+        let kind = Kind::Image;
+        let mut choices = answer(&kind, "openai", "gpt-image-2.6-flare");
         choices.engines.insert(
             0,
             MediaEngineChoice::new("example-local", "speaker", true, MediaBilling::Free),
@@ -371,15 +376,27 @@ mod tests {
         assert_eq!(
             local,
             json!([{"provider":"example-local","model":"speaker","local":true,
-            "prices":{},"limits":{},"voices":[],"typical_output":{"ascii_characters":1000}}])
+            "prices":{},"limits":{},"typical_output":{"count":1,"aspect_ratio":"1:1"}}])
         );
 
         let allowed = list(&choices, &kind, MediaPrivacy::RemoteAllowed, |_, _| None);
         let allowed = serde_json::to_value(allowed).unwrap();
         assert_eq!(allowed.as_array().unwrap().len(), 2);
-        assert_eq!(allowed[1]["provider"], "rime");
+        assert_eq!(allowed[1]["provider"], "openai");
         assert_eq!(allowed[1]["prices"], json!({}));
         assert!(allowed[1].get("est_cost_nanos").is_none());
         assert!(allowed[1].get("max_cost_nanos").is_none());
+    }
+
+    #[test]
+    fn speech_engines_without_a_declared_voice_are_not_listed_or_priced() {
+        let kind = Kind::Synthesize;
+        let choices = answer(&kind, "fixture", "speaker");
+        assert!(
+            list(&choices, &kind, MediaPrivacy::RemoteAllowed, |_, _| panic!(
+                "no price read"
+            ))
+            .is_empty()
+        );
     }
 }
