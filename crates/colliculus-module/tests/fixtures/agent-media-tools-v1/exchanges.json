@@ -1,0 +1,89 @@
+{
+  "consumers": [
+    "CKDESK",
+    "CKIOS"
+  ],
+  "failed": {
+    "awaited_work_finish": {
+      "method": "awaited_work.finish",
+      "params": {
+        "instance": "00000000-0000-4000-8000-000000000004",
+        "key": "colliculus-00000000-0000-4000-8000-000000000002",
+        "outcome": "failed",
+        "summary": "declined: The media request was declined."
+      }
+    },
+    "media_task_reply": {
+      "code": "declined",
+      "est_cost_nanos": 250,
+      "kind": "image",
+      "max_cost_nanos": 250,
+      "message": "The media request was declined.",
+      "model": "fixture-model",
+      "provider": "fixture-provider",
+      "status": "failed",
+      "task_id": "colliculus-00000000-0000-4000-8000-000000000002"
+    }
+  },
+  "local": {
+    "media_task_reply": {
+      "kind": "image",
+      "model": "fixture-model",
+      "provider": "fixture-provider",
+      "status": "accepted",
+      "task_id": "colliculus-00000000-0000-4000-8000-000000000003"
+    }
+  },
+  "sample_set": "agent-media-tools-v1",
+  "succeeded": {
+    "awaited_work_finish": {
+      "method": "awaited_work.finish",
+      "params": {
+        "instance": "00000000-0000-4000-8000-000000000004",
+        "key": "colliculus-00000000-0000-4000-8000-000000000001",
+        "outcome": "done",
+        "summary": "Made 2 images: art_0000000000000001, art_0000000000000002"
+      }
+    },
+    "media_task_reply": {
+      "artifact_ids": [
+        "art_0000000000000001",
+        "art_0000000000000002"
+      ],
+      "est_cost_nanos": 250,
+      "failed_count": 0,
+      "kind": "image",
+      "max_cost_nanos": 250,
+      "model": "fixture-model",
+      "provider": "fixture-provider",
+      "status": "succeeded",
+      "task_id": "colliculus-00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "waiting": {
+    "awaited_work_open": {
+      "method": "awaited_work.open",
+      "params": {
+        "card_id": "example-card",
+        "instance": "00000000-0000-4000-8000-000000000004",
+        "key": "colliculus-00000000-0000-4000-8000-000000000001",
+        "label": "Make images"
+      }
+    },
+    "generate_image_reply": {
+      "card_id": "example-card",
+      "status": "waiting_approval",
+      "task_id": "colliculus-00000000-0000-4000-8000-000000000001"
+    },
+    "media_task_reply": {
+      "card_id": "example-card",
+      "est_cost_nanos": 250,
+      "kind": "image",
+      "max_cost_nanos": 250,
+      "model": "fixture-model",
+      "provider": "fixture-provider",
+      "status": "waiting_approval",
+      "task_id": "colliculus-00000000-0000-4000-8000-000000000001"
+    }
+  }
+}

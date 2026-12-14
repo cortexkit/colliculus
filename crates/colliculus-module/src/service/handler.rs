@@ -1234,7 +1234,7 @@ fn tool_reply(answer: impl Serialize) -> Result<Vec<u8>, ErrorBody> {
 
 fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, ErrorBody> {
     use cortexkit_role_tool_provider::{
-        catalog::{composition_digest, select_direct, select_tools, CatalogAnswer, CatalogRequest},
+        catalog::{composition_digest, CatalogAnswer, CatalogRequest},
         errors::invalid_request,
     };
     use sha2::{Digest, Sha256};
@@ -1242,24 +1242,7 @@ fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, Error
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
     let (tools, guide) = if image_tools_enabled {
-        let catalog: Vec<_> = media_tools::NAMES
-            .iter()
-            .map(|name| media_tools::catalog_tool(name))
-            .collect();
-        let selected = select_tools(&request.params, &catalog)?;
-        let direct = select_direct(&request.params, &selected)?;
-        let enabled = |tool: &&cortexkit_role_tool_provider::catalog::CatalogTool| {
-            media_tools::TRANSCRIPTION_ENABLED || tool.name != "transcribe_audio"
-        };
-        let show = request.params.contains_key("tools");
-        let guide =
-            (show && selected.into_iter().any(|tool| enabled(&tool))).then(media_tools::guide);
-        let tools = direct
-            .into_iter()
-            .filter(|tool| show && enabled(tool))
-            .cloned()
-            .collect::<Vec<_>>();
-        (tools, guide)
+        media_tools::catalog::select(&request.params)?
     } else {
         (Vec::new(), None)
     };
@@ -1276,7 +1259,8 @@ fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, Error
         );
     }
     if let Some(guide) = guide {
-        answer = answer.with_capability_guides([(media_tools::GUIDE_TAG.into(), guide)].into());
+        answer =
+            answer.with_capability_guides([(media_tools::catalog::GUIDE_TAG.into(), guide)].into());
     }
     if let Some(composition) = request.composition {
         let digest = composition_digest(&Value::Object(composition))

@@ -8,6 +8,8 @@ macro_rules! codes {
         pub(crate) enum Code { $(#[serde(rename = $code)] $name),+ }
 
         impl Code {
+            pub(super) const ALL: &'static [Self] = &[$(Self::$name),+];
+
             pub(crate) fn as_str(self) -> &'static str { match self { $(Self::$name => $code),+ } }
             pub(crate) fn message(self) -> &'static str { match self { $(Self::$name => $message),+ } }
             pub(crate) fn retryable(self) -> bool { match self { $(Self::$name => $retry),+ } }
