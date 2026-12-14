@@ -28,80 +28,24 @@ voices are not offered. For video, choose a model with a declared duration
 limit and stay within it. Supply only supported dimensions and formats. An
 image batch is one task with one job per image.
 
-## Read and reproduce the estimate
+## Cost
 
-A priced model has `typical_output`, `est_cost_nanos`, `max_cost_nanos`,
-`quantities`, and `selectors`. The amounts are US nanodollars (1 USD = 10⁹
-nanodollars), for the typical output, not necessarily for your input. The
-typical output is one image, a five-second video without audio, or 1,000 ASCII
-characters of speech. A remote model can be listed without an estimate when a
-needed price is missing; a local model has no estimate or maximum and does not
-require a spending verdict.
+A priced model lists `est_cost_nanos` and `max_cost_nanos` for a typical
+output: one image, a five-second video without audio, or 1,000 characters of
+speech. Amounts are US nanodollars (1 USD = 10⁹). Your request costs more or
+less as its count, duration or text length differs from that. `media_task`
+shows the amounts for your actual request.
 
-Each `quantities` entry names the exact rate `key` in `prices` and gives
-`quantity / denominator` in that rate's unit. `selectors` records the facts
-used to select the rates, such as video resolution or whether audio is on.
-Replay the named keys rather than choosing an unqualified rate. For a rate
-`{units, exponent, per}`, calculate its cost with integer arithmetic:
+- Most engines bill exactly what the request fixes (images, seconds of video,
+  characters of text), so the maximum equals the estimate.
+- Speech priced on the audio it produces is estimated from the text. Its
+  maximum is twice the estimate, and the provider bills what it actually made,
+  which can rarely exceed the maximum.
+- A remote model listed without an estimate can't be used yet (`price_unknown`).
+- A local model costs nothing and needs no spending decision.
 
-```text
-ceil(units × quantity × 10^9 / (10^exponent × per × denominator))
-```
-
-Round each rate up before adding. For an image batch, multiply the per-job sum
-by `count`. For fixed quantities the maximum is the estimate. For speech
-priced on predicted output (audio seconds or audio tokens), the maximum is
-twice the estimate. The maximum sizes the hold and approval card; it does not
-cut off generation or cap what a provider bills.
-
-For speech with input rates, the unit can be UTF-8 bytes, UTF-16 code units, or
-Unicode code points. They differ for non-ASCII text. For output seconds, the
-estimated quantity is the code-point count divided by 10, rounded up. For
-Gemini token-priced speech, use the code-point count divided by 4 for input
-tokens, and count × 25 divided by 15 for output audio tokens. Pass those as
-fractions to the per-rate cost calculation rather than rounding the token
-quantities first.
-
-For example, the following JavaScript program uses only the model listing and
-the inputs above. Supply a `callTool(name, arguments)` function that invokes the
-named tool from your Alfonso's program and returns its decoded reply. It starts
-a real task, so run it only when you want the output. It uses short ASCII text
-repeated to the listed typical length so its estimate and maximum match the
-amounts in the model listing.
-
-```javascript
-async function speakTypicalOutput(callTool) {
-  const { models } = await callTool("media_models", {kind: "speech"});
-  const engine = models.find(m =>
-    !m.local && m.voices?.length && m.quantities?.length &&
-    m.typical_output.ascii_characters <= (m.limits["limit.input_bytes"] ?? Infinity));
-  if (!engine) throw new Error("No priced speech engine for the typical output");
-
-  let estimate = 0n;
-  let outputPriced = false;
-  for (const {key, quantity, denominator} of engine.quantities) {
-    const {units, exponent, per} = engine.prices[key];
-    const numerator = BigInt(units) * BigInt(quantity) * 10n ** 9n;
-    const divisor = 10n ** BigInt(exponent) * BigInt(per) * BigInt(denominator);
-    estimate += (numerator + divisor - 1n) / divisor;
-    outputPriced ||= key.startsWith("rate.output_audio");
-  }
-  const maximum = estimate * (outputPriced ? 2n : 1n);
-  if (estimate !== BigInt(engine.est_cost_nanos) || maximum !== BigInt(engine.max_cost_nanos)) {
-    throw new Error("Quote did not match the model listing");
-  }
-
-  const length = engine.typical_output.ascii_characters;
-  const phrase = "This is a speech sample. ";
-  return callTool("generate_speech", {
-    provider: engine.provider,
-    model: engine.model,
-    voice: engine.voices[0],
-    text: phrase.repeat(Math.ceil(length / phrase.length)).slice(0, length),
-  });
-}
-```
-
+The person's spending rules decide whether a task starts at once or waits for
+their approval.
 ## Follow the task
 
 A successful start replies with `{task_id, status}` and sometimes `card_id`.
