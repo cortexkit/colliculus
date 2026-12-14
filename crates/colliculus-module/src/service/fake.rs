@@ -3,7 +3,7 @@
 use crate::catalog::{fake::RecordingCatalog, CatalogService};
 use colliculus_core::{
     catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue},
-    store::Store,
+    store::{Store, StoreResult},
 };
 use colliculus_engines::rows::{EngineBases, EngineRow};
 use std::sync::{Arc, Mutex};
@@ -60,12 +60,22 @@ pub fn synthetic_catalog(
     rows: &[EngineRow],
     bases: &dyn EngineBases,
 ) -> Arc<CatalogService> {
-    let source = Arc::new(RecordingCatalog::default());
+    let source = seed_catalog(&store.lock().unwrap(), rows, bases).expect("synthetic catalog seed");
+    Arc::new(CatalogService::new(store, Arc::new(source)))
+}
+
+fn seed_catalog(
+    store: &Store,
+    rows: &[EngineRow],
+    bases: &dyn EngineBases,
+) -> StoreResult<RecordingCatalog> {
+    let source = RecordingCatalog::default();
+    // One transaction keeps each harness startup from flushing the catalog once per row.
+    let transaction = store.connection().unchecked_transaction()?;
     for row in rows {
         let base = bases
             .base(&row.engine.kind, &row.engine.provider, &row.engine.model)
             .expect("synthetic engine base");
-        source.set_priced(row, &base);
         let answer = CatalogAnswer {
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
@@ -79,13 +89,58 @@ pub fn synthetic_catalog(
                     .collect(),
             }),
         };
-        apply(
-            &store.lock().unwrap(),
-            &row.engine.provider,
-            &row.engine.model,
-            &answer,
-        )
-        .expect("synthetic catalog entry");
+        apply(store, &row.engine.provider, &row.engine.model, &answer)?;
+        source.set(&row.engine.provider, &row.engine.model, answer);
     }
-    Arc::new(CatalogService::new(store, source))
+    transaction.commit()?;
+    Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colliculus_core::catalog::{migrations, record};
+    use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
+
+    #[test]
+    fn synthetic_catalog_seed_rolls_back_all_rows_on_error() {
+        let mut store = Store::in_memory().unwrap();
+        store.migrate(migrations()).unwrap();
+        let facts = ["first", "second"].map(|model| {
+            Engine::new(
+                Kind::Synthesize,
+                "fixture".into(),
+                model.into(),
+                false,
+                vec!["audio/wav".into()],
+                LatencyClass::Batch,
+            )
+        });
+        let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&facts);
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON catalog_records
+             WHEN NEW.model = 'second' BEGIN SELECT RAISE(ABORT, 'rejected fixture'); END;",
+            )
+            .unwrap();
+
+        let Err(error) = seed_catalog(&store, &rows, bases.as_ref()) else {
+            panic!("the second row should fail to seed");
+        };
+        assert!(error.to_string().contains("rejected fixture"));
+        assert!(
+            record(&store, "fixture", "first").unwrap().is_none(),
+            "the first row must not have committed on its own"
+        );
+
+        store
+            .connection()
+            .execute_batch("DROP TRIGGER reject_second")
+            .unwrap();
+        seed_catalog(&store, &rows, bases.as_ref()).unwrap();
+        for model in ["first", "second"] {
+            assert!(record(&store, "fixture", model).unwrap().is_some());
+        }
+    }
 }
