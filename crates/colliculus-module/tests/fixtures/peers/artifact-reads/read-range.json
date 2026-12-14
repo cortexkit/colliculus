@@ -1,0 +1,20 @@
+{
+  "body": {
+    "file": "read-range.bin",
+    "sha256": "332d3be1d2aa9605c023eaaa820ad7ed6ff19311636565bb61e961ec7b777836",
+    "size": 8
+  },
+  "frame": {
+    "binary": true,
+    "flags": 3,
+    "type": "response"
+  },
+  "request": {
+    "method": "artifact.read_range",
+    "params": {
+      "artifactId": "art_0000000000000030",
+      "length": 8,
+      "offset": 4
+    }
+  }
+}

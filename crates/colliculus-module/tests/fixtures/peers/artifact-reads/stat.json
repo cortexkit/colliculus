@@ -1,0 +1,23 @@
+{
+  "frame": {
+    "binary": false,
+    "flags": 2,
+    "type": "response"
+  },
+  "reply": {
+    "result": {
+      "artifactId": "art_0000000000000030",
+      "mime": "audio/wav",
+      "sealed": true,
+      "sha256": "61607e279f58ecf64ac48b25b94c2cec1c45e9344bdd03127fdd0ce0485f2c95",
+      "size": 12,
+      "title": "sample.wav"
+    }
+  },
+  "request": {
+    "method": "artifact.stat",
+    "params": {
+      "artifactId": "art_0000000000000030"
+    }
+  }
+}

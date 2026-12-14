@@ -1,0 +1,17 @@
+{
+  "frame": {
+    "binary": false,
+    "flags": 2,
+    "type": "error"
+  },
+  "reply": {
+    "code": "artifact_head_scope_required",
+    "message": "This route's head scope has ended or changed, so it can't read the Alfonso's artifacts any more. Reopen the route under the Alfonso's current scope; if the Alfonso has moved or retired, drop the read."
+  },
+  "request": {
+    "method": "artifact.stat",
+    "params": {
+      "artifactId": "art_0000000000000030"
+    }
+  }
+}

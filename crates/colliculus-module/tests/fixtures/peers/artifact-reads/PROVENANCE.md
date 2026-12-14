@@ -1,0 +1,1 @@
+Source: prefrontal commit aa880a03b8 (branch land-1213a), `test-vectors/artifact-provider-reads-v1/`. Recorded from prefrontal's real handler: scoped `artifact.stat` and `artifact.read_range` for a carrier on an Alfonso's head scope. Checked against its SHA256SUMS. Re-check against ALF's tag when the set reaches prefrontal's main.

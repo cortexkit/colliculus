@@ -1,0 +1,17 @@
+{
+  "frame": {
+    "binary": false,
+    "flags": 2,
+    "type": "error"
+  },
+  "reply": {
+    "code": "artifact_foreign_project",
+    "message": "artifact art_0000000000000031 failed the project check: artifact project pj-other does not match caller project pj-caller"
+  },
+  "request": {
+    "method": "artifact.stat",
+    "params": {
+      "artifactId": "art_0000000000000031"
+    }
+  }
+}
