@@ -911,7 +911,6 @@ async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());
 
-    // Hide transcription until the module can read artifacts on the caller's behalf.
     let response = tool_provider_request(
         &mut stream,
         99,
@@ -927,12 +926,16 @@ async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
-        ["generate_image"]
+        ["generate_image", "transcribe_audio"]
     );
     assert_eq!(selected.capability_guides.len(), 1);
     assert_eq!(
         selected.tools[0].input_schema["required"],
         json!(["prompt", "provider", "model"])
+    );
+    assert_eq!(
+        selected.tools[1].input_schema["required"],
+        json!(["artifact_id", "provider", "model"])
     );
 
     let response = tool_provider_request(&mut stream, 101, "role.describe", json!({})).await;

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
 
-use super::{admission::Subject, codes::Code, MediaKind};
+use super::{admission::Subject, codes::Code, transcribe, MediaKind};
 
 const MIGRATIONS: &[Migration] = &[Migration {
     module: "media_tasks",
@@ -33,6 +33,13 @@ pub(super) enum Status {
     Cancelled,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Input {
+    Job(JobInput),
+    Transcription(transcribe::Input),
+}
+
 impl Status {
     pub fn visible(self) -> bool {
         !matches!(self, Self::Checking | Self::Aborted)
@@ -52,7 +59,7 @@ pub(super) struct Task {
     pub kind: MediaKind,
     pub provider: String,
     pub model: String,
-    pub input: Option<JobInput>,
+    pub input: Option<Input>,
     pub count: u64,
     pub priced: bool,
     pub verdict_request: Option<VerdictRequest>,

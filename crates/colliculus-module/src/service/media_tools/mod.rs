@@ -12,6 +12,7 @@ mod restart;
 pub(super) mod runner;
 pub(super) mod scope;
 mod store;
+pub(super) mod transcribe;
 mod verdict;
 
 use cortexkit_role_media::describe::Kind;
@@ -28,7 +29,7 @@ pub(super) const NAMES: &[&str] = &[
     "media_task",
     "media_cancel",
 ];
-pub(super) const TRANSCRIPTION_ENABLED: bool = false;
+pub(super) const TRANSCRIPTION_ENABLED: bool = true;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -29,7 +29,7 @@ use super::{
     pricing,
     restart::Child,
     scope::ScopeError,
-    store::{Checked, Position, PositionOutcome, Status, Task},
+    store::{Checked, Input, Position, PositionOutcome, Status, Task},
     MediaKind,
 };
 use crate::{peers::PeerError, routing::ScopedRoutingHandle};
@@ -119,11 +119,10 @@ impl MediaTools {
         let input = task.input.as_ref().ok_or(Code::InputUnavailable)?;
         if task.priced {
             let binding = self.binding(task)?;
-            let quote = pricing::quote(
+            let quote = pricing::quote_task(
                 self.entry(&binding.engine.provider, &task.model).as_ref(),
                 &binding.engine,
                 input,
-                None,
                 task.count,
             )
             .map_err(|_| Code::PriceUnknown)?
@@ -140,7 +139,23 @@ impl MediaTools {
         let mut request = SelectMediaRequest::new(
             task.kind.consumer(),
             task.kind.kind(),
-            requirements(input),
+            match input {
+                Input::Job(input) => requirements(input),
+                Input::Transcription(input) => {
+                    let engine = self.binding(task)?.engine;
+                    let mut req = requirements(&input.facts());
+                    // Routing treats a requested bound as requiring a declared
+                    // limit. The byte cap and measured duration are checked here
+                    // even for engines that declare no such limits.
+                    if engine.max_input_bytes.is_none() {
+                        req.engine.input_bytes = None;
+                    }
+                    if engine.max_duration_ms.is_none() {
+                        req.engine.duration_ms = None;
+                    }
+                    req
+                }
+            },
             privacy,
         );
         request.pin = Some(format!("{}/{}", task.provider, task.model));
@@ -368,6 +383,20 @@ impl MediaTools {
             .input
             .clone()
             .ok_or(ScopeError::Store(Code::InputUnavailable))?;
+        let input = match input {
+            Input::Job(input) => input,
+            Input::Transcription(input) => match self
+                .reread_transcription(task, &input, &selection.binding.engine, &*lane.objects)
+                .await?
+            {
+                Ok(input) => input,
+                Err(code) => {
+                    self.record_outcome(task, index, PositionOutcome::Failed(code))
+                        .map_err(ScopeError::Store)?;
+                    return Ok(false);
+                }
+            },
+        };
         let peer = self.reopen(task, "striatum").await?;
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
         let router = ScopedRoutingHandle::with_transport(
@@ -447,6 +476,7 @@ fn requirements(input: &JobInput) -> MediaRequirements {
         JobInput::Transcribe(transcription) => {
             req.engine.language.clone_from(&transcription.language);
             req.engine.format = Some(transcription.audio.mime.clone());
+            req.engine.duration_ms = transcription.audio.duration_ms;
             req.engine.input_bytes = Some(transcription.audio.bytes);
         }
         _ => {}
@@ -757,9 +787,9 @@ mod tests {
                 kind: MediaKind::Image,
                 provider: "fixture".into(),
                 model: "example".into(),
-                input: Some(JobInput::Image(
+                input: Some(Input::Job(JobInput::Image(
                     ImageInput::new("sample drawing".into()).with_size("512x512".into()),
-                )),
+                ))),
                 count,
                 priced: false,
                 verdict_request: None,

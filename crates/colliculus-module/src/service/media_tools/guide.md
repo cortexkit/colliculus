@@ -7,11 +7,11 @@ Access, privacy rules, or prices can change after you list models.
 
 ## List and choose an engine
 
-Call `media_models` with `kind`: `image`, `video`, or `speech`. It returns
-`{kind, models}`. Each model has `provider`, `model`, `local`, `limits` and
+Call `media_models` with `kind`: `image`, `video`, `speech`, or `transcription`.
+It returns `{kind, models}`. Each model has `provider`, `model`, `local`, `limits` and
 `prices`; a speech model also has `voices`. Use the reported limits and supported
 values, not guesses about what a provider accepts. Omit optional fields when
-you want the engine's default. `transcribe_audio` is not available yet.
+you want the engine's default.
 
 ## Start a task
 
@@ -22,6 +22,7 @@ Every generation call requires `provider` and `model`, plus the inputs below:
 | `generate_image` | `prompt` and exactly one of `size` (for example `512x512`) or `aspect_ratio` (for example `1:1`) | `resolution` only with `aspect_ratio` on engines that use resolutions rather than discrete sizes; `format`; `count` from 1 through 4 (default 1) |
 | `generate_video` | `prompt`, `duration_s` (positive integer seconds), `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
 | `generate_speech` | `text`, `voice` copied from the model's `voices` list | `format` |
+| `transcribe_audio` | `artifact_id` of readable audio in your own or your project's artifacts | `language` supported by the model |
 
 Prompts and speech text must not be blank. Speech engines without declared
 voices are not offered. For video, choose a model with a declared duration
@@ -31,10 +32,10 @@ image batch is one task with one job per image.
 ## Cost
 
 A priced model lists `est_cost_nanos` and `max_cost_nanos` for a typical
-output: one image, a five-second video without audio, or 1,000 characters of
-speech. Amounts are US nanodollars (1 USD = 10⁹). Your request costs more or
-less as its count, duration or text length differs from that. `media_task`
-shows the amounts for your actual request.
+output: one image, a five-second video without audio, 1,000 characters of
+speech, or one minute of transcription. Amounts are US nanodollars (1 USD = 10⁹).
+Your request costs more or less as its count, duration or text length differs
+from that. `media_task` shows the amounts for your actual request.
 
 - Most engines bill exactly what the request fixes (images, seconds of video,
   characters of text), so the maximum equals the estimate.

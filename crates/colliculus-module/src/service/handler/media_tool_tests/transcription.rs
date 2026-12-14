@@ -1,0 +1,441 @@
+use super::*;
+
+use std::collections::BTreeMap;
+
+use cortexkit_role_media::jobs::TranscribeOutput;
+
+const OWN: &str = "art_0000000000000030";
+const FOREIGN: &str = "art_0000000000000031";
+const PROJECT: &str = "art_0000000000000032";
+const PCM: &str = "audio/L16;rate=16000;channels=1";
+const STAT_CAPTURE: &str =
+    include_str!("../../../../tests/fixtures/peers/artifact-reads/stat.json");
+const FOREIGN_CAPTURE: &str =
+    include_str!("../../../../tests/fixtures/peers/artifact-reads/refused-foreign-project.json");
+
+#[derive(Default)]
+pub(super) struct AudioPeer {
+    pub read_capable: AtomicBool,
+    pub selections: Mutex<Vec<Value>>,
+    pub outputs: Mutex<Vec<Value>>,
+    files: Mutex<BTreeMap<&'static str, File>>,
+    reads: Mutex<Vec<Value>>,
+    stall_range: AtomicBool,
+    stat_digest: Mutex<Option<String>>,
+}
+
+struct File {
+    mime: &'static str,
+    bytes: Vec<u8>,
+    size: u64,
+}
+
+impl AudioPeer {
+    fn set(&self, id: &'static str, mime: &'static str, bytes: Vec<u8>) {
+        let size = bytes.len() as u64;
+        self.files
+            .lock()
+            .unwrap()
+            .insert(id, File { mime, bytes, size });
+    }
+
+    pub(super) async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push(json!({"method":method,"params":params}));
+        let id = params["artifactId"].as_str().unwrap();
+        if id == FOREIGN {
+            let capture: Value = serde_json::from_str(FOREIGN_CAPTURE).unwrap();
+            assert_eq!(capture["request"], json!({"method":method,"params":params}));
+            return Err(PeerError::Refused(capture["reply"].clone()));
+        }
+        if method == "artifact.read_range" && self.stall_range.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        let files = self.files.lock().unwrap();
+        let file = files
+            .get(id)
+            .ok_or_else(|| PeerError::Refused(json!({"code":"artifact_not_found"})))?;
+        if method == "artifact.stat" {
+            assert_eq!(params, json!({"artifactId":id}));
+            let capture: Value = serde_json::from_str(STAT_CAPTURE).unwrap();
+            let mut reply = capture["reply"].clone();
+            reply["result"]["artifactId"] = json!(id);
+            reply["result"]["size"] = json!(file.size);
+            reply["result"]["mime"] = json!(file.mime);
+            if id == PROJECT {
+                reply["result"]["sealed"] = json!(false);
+                reply["result"].as_object_mut().unwrap().remove("sha256");
+            } else {
+                let digest = self.stat_digest.lock().unwrap();
+                reply["result"]["sha256"] =
+                    json!(digest.clone().unwrap_or_else(|| sha(&file.bytes)));
+            }
+            return Ok(serde_json::to_vec(&reply).unwrap());
+        }
+        let offset = params["offset"].as_u64().unwrap() as usize;
+        let length = params["length"].as_u64().unwrap() as usize;
+        assert_eq!(
+            params,
+            json!({"artifactId":id,"offset":offset,"length":length})
+        );
+        assert!(length > 0);
+        Ok(file.bytes[offset..offset + length].to_vec())
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn fixture(replies: Vec<Reply>, byte_limit: Option<u64>) -> Fixture {
+    let mut engine = Engine::new(
+        Kind::Transcribe,
+        PROVIDER.into(),
+        MODEL.into(),
+        false,
+        vec!["audio/wav".into(), "audio/L16".into()],
+        LatencyClass::Interactive,
+    )
+    .with_languages(vec!["en".into()]);
+    engine.max_input_bytes = byte_limit;
+    let f = Fixture::for_engine(
+        engine,
+        true,
+        Some((
+            "rate.input_audio.per_second",
+            Rate {
+                units: 1_000,
+                exponent: 9,
+                per: 1,
+            },
+        )),
+        replies,
+    );
+    f.fake.audio.read_capable.store(true, Ordering::SeqCst);
+    f
+}
+
+fn args(id: &str) -> Value {
+    json!({"provider":PROVIDER,"model":MODEL,"artifact_id":id})
+}
+
+fn wav_header(sample_bytes: u32) -> Vec<u8> {
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + sample_bytes).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(8_000_u32.to_le_bytes());
+    wav.extend(16_000_u32.to_le_bytes());
+    wav.extend(2_u16.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(sample_bytes.to_le_bytes());
+    wav
+}
+
+#[tokio::test]
+async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted() {
+    let pcm_bytes = cortexkit_role_media::CHUNK_MAX as usize + 32_000;
+    for (id, mime, bytes, duration_ms) in [
+        (OWN, "audio/wav", wav_header(16_000), 1_000),
+        (PROJECT, PCM, vec![0; pcm_bytes], pcm_bytes as u64 / 32),
+    ] {
+        let mut f = fixture(
+            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            None,
+        );
+        let jobs = f.attach_lane();
+        let size = bytes.len() as u64;
+        let digest = sha(&bytes);
+        f.fake.audio.set(id, mime, bytes);
+        let mut arguments = args(id);
+        arguments["language"] = json!("en");
+        let (error, accepted) = f.head("transcribe_audio", arguments).await;
+        assert_eq!(error, None, "{accepted}");
+        assert_eq!(accepted["status"], "accepted");
+        let task = accepted["task_id"].as_str().unwrap();
+        assert_eq!(
+            record(&f.fake.store, task).unwrap()["input"],
+            json!({
+                "artifact_id":id,"size":size,"sha256":digest,"mime":mime,"duration_ms":duration_ms,
+                "language":"en"
+            })
+        );
+        let before = f.fake.audio.reads.lock().unwrap().clone();
+        assert_reads(id, size, &before);
+        assert_eq!(
+            f.events(),
+            [
+                vec![
+                    "catalog",
+                    "bind:striatum",
+                    "route.media_choices",
+                    "bind:prefrontal",
+                    "artifact.stat"
+                ],
+                vec!["artifact.read_range"; before.len() - 1],
+                vec![
+                    "media.verdict",
+                    "bind:prefrontal",
+                    "awaited_work.sync",
+                    "awaited_work.open"
+                ],
+            ]
+            .concat()
+        );
+        {
+            let requests = f.fake.requests.lock().unwrap();
+            let [verdict] = requests.as_slice() else {
+                panic!("expected one verdict")
+            };
+            assert_eq!(verdict.est_cost_nanos, duration_ms);
+            assert_eq!(verdict.max_cost_nanos, Some(duration_ms));
+            assert_eq!(
+                verdict.media.as_ref().unwrap().output,
+                format!("{duration_ms} ms of audio")
+            );
+        }
+
+        f.tick(0).await;
+        assert_eq!(&f.fake.audio.reads.lock().unwrap()[before.len()..], before);
+        {
+            let selections = f.fake.audio.selections.lock().unwrap();
+            let [select] = selections.as_slice() else {
+                panic!("expected one pinned selection")
+            };
+            assert_eq!(select["consumer"], "colliculus.agent.transcription");
+            assert_eq!(select["pin"], format!("{PROVIDER}/{MODEL}"));
+            assert_eq!(
+                select["requirements"],
+                json!({"format":mime,"language":"en"})
+            );
+        }
+        let (job, request) = child(&f, task).expect("approved transcript did not queue");
+        assert_eq!(request["input"]["audio"]["mime"], mime);
+        assert_eq!(request["input"]["audio"]["sha256"], digest);
+        assert_eq!(request["input"]["audio"]["bytes"], size);
+        assert_eq!(request["input"]["audio"]["duration_ms"], duration_ms);
+        assert_eq!(request["input"]["language"], "en");
+        assert!(request["input"].get("bias").is_none());
+        assert_eq!(
+            request["input"]["audio"].get("object_id").is_some(),
+            id == PROJECT
+        );
+        assert!(record(&f.fake.store, task).unwrap()["input"].is_null());
+
+        let text = "Sample transcript";
+        jobs.finish(
+            &job,
+            Ok(JobOutput::Transcribe(TranscribeOutput::new(
+                text.into(),
+                vec![],
+                false,
+            ))),
+        )
+        .await
+        .unwrap();
+        f.tick(100).await;
+        let status = sample_status(&f, task, "succeeded").await;
+        assert_eq!(status["artifact_ids"], json!(["art_0000000000000001"]));
+        assert_eq!(
+            sample_finish(&f, task, "done")["summary"],
+            "Made 1 transcript: art_0000000000000001"
+        );
+        assert_eq!(
+            *f.fake.audio.outputs.lock().unwrap(),
+            vec![json!({
+                "kind":"file","mime":"text/plain","title":"Transcript","bytes_b64":STANDARD.encode(text)
+            })]
+        );
+        assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+        assert!(f.events().contains(&"release:fixture-hold".to_owned()));
+    }
+}
+
+fn assert_reads(id: &str, size: u64, reads: &[Value]) {
+    assert_eq!(
+        reads[0],
+        json!({"method":"artifact.stat","params":{"artifactId":id}})
+    );
+    let mut offset = 0;
+    for range in &reads[1..] {
+        let length = range["params"]["length"].as_u64().unwrap();
+        assert!((1..=256 * 1024).contains(&length));
+        assert_eq!(
+            *range,
+            json!({"method":"artifact.read_range","params":{"artifactId":id,"offset":offset,"length":length}})
+        );
+        offset += length;
+    }
+    assert_eq!(offset, size);
+}
+
+fn child(f: &Fixture, task: &str) -> Option<(String, Value)> {
+    let store = f.fake.store.lock().unwrap();
+    let mut statement = store
+        .connection()
+        .prepare(
+            "SELECT id, request FROM jobs WHERE budget_request_id = ?1 AND budget_hold_id IS NULL",
+        )
+        .unwrap();
+    let mut rows = statement.query([task]).unwrap();
+    rows.next().unwrap().map(|row| {
+        (
+            row.get(0).unwrap(),
+            serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap(),
+        )
+    })
+}
+
+#[tokio::test]
+async fn transcription_refuses_unavailable_input_before_spend() {
+    let f = fixture(vec![], None);
+    for (id, bytes, declared_size, expected_reads) in [
+        (FOREIGN, vec![], 0, 1),
+        ("art_0000000000000033", vec![], 0, 1),
+        (OWN, vec![], 25 * 1024 * 1024 + 1, 1),
+        (OWN, b"not audio".to_vec(), 9, 2),
+        (OWN, wav_header(0), 44, 2),
+    ] {
+        if id == OWN {
+            f.fake.audio.files.lock().unwrap().insert(
+                id,
+                File {
+                    mime: "audio/wav",
+                    bytes,
+                    size: declared_size,
+                },
+            );
+        }
+        f.fake.audio.reads.lock().unwrap().clear();
+        let (error, _) = f.head("transcribe_audio", args(id)).await;
+        assert_eq!(error.as_deref(), Some("input_unavailable"));
+        assert_eq!(f.fake.audio.reads.lock().unwrap().len(), expected_reads);
+        assert_eq!(f.rows(), 0);
+    }
+    for limit in [None, Some(43)] {
+        let f = fixture(vec![], limit);
+        f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
+        let (error, detail) = if limit.is_some() {
+            f.head("transcribe_audio", args(OWN)).await
+        } else {
+            let mut invalid = args(OWN);
+            invalid["language"] = json!("unsupported");
+            f.head("transcribe_audio", invalid).await
+        };
+        if limit.is_some() {
+            assert_eq!(error.as_deref(), Some("input_unavailable"));
+            assert_eq!(f.fake.audio.reads.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(error.as_deref(), Some("invalid_params"));
+            assert_eq!(detail["field"], "language");
+            assert!(f.fake.audio.reads.lock().unwrap().is_empty());
+        }
+        assert_eq!(f.rows(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transcription_refuses_a_read_past_preflight_before_spend() {
+    let f = fixture(vec![], None);
+    f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
+    f.fake.audio.stall_range.store(true, Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    let (error, _) = f.head("transcribe_audio", args(OWN)).await;
+    assert_eq!(error.as_deref(), Some("artifact_unavailable"));
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(
+        f.events(),
+        [
+            "catalog",
+            "bind:striatum",
+            "route.media_choices",
+            "bind:prefrontal",
+            "artifact.stat",
+            "artifact.read_range",
+        ]
+    );
+    assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn transcription_requires_the_runtime_read_capability() {
+    let f = fixture(vec![], None);
+    f.fake.audio.read_capable.store(false, Ordering::SeqCst);
+    let (error, _) = f.head("transcribe_audio", args(OWN)).await;
+    assert_eq!(error.as_deref(), Some("artifact_unavailable"));
+    assert_eq!(f.events(), ["catalog"]);
+    assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn transcription_rejects_digest_mime_and_duration_changes_before_submission() {
+    for change in ["digest", "range digest", "mime", "duration"] {
+        let mut f = fixture(
+            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            None,
+        );
+        let _jobs = f.attach_lane();
+        let approved = vec![0; 32_000];
+        let approved_digest = sha(&approved);
+        f.fake.audio.set(OWN, PCM, approved);
+        let (error, accepted) = f.head("transcribe_audio", args(OWN)).await;
+        assert_eq!(error, None, "{accepted}");
+        let task = accepted["task_id"].as_str().unwrap();
+        match change {
+            "digest" => f.fake.audio.set(OWN, PCM, vec![1; 32_000]),
+            "range digest" => {
+                *f.fake.audio.stat_digest.lock().unwrap() = Some(approved_digest);
+                f.fake.audio.set(OWN, PCM, vec![1; 32_000]);
+            }
+            // Changing both parameters preserves duration, isolating the MIME comparison.
+            "mime" => f
+                .fake
+                .audio
+                .set(OWN, "audio/L16;rate=8000;channels=2", vec![0; 32_000]),
+            "duration" => {
+                // Change only the retained measurement, without changing audio or MIME.
+                let mut row = record(&f.fake.store, task).unwrap();
+                row["input"]["duration_ms"] = json!(999);
+                f.fake
+                    .store
+                    .lock()
+                    .unwrap()
+                    .connection()
+                    .execute(
+                        "UPDATE media_tasks SET record = ?1 WHERE id = ?2",
+                        (row.to_string(), task),
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        f.tick(0).await;
+        assert_eq!(
+            sample_status(&f, task, "failed").await["code"],
+            "input_unavailable",
+            "{change}"
+        );
+        assert!(child(&f, task).is_none());
+        assert_eq!(f.fake.audio.reads.lock().unwrap().len(), 4);
+        let events = f.events();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.as_str(), "route.account_for" | "artifact.create")));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "release:fixture-hold")
+                .count(),
+            1
+        );
+        assert_eq!(
+            sample_finish(&f, task, "failed")["summary"],
+            "input_unavailable: The media input is unavailable."
+        );
+    }
+}
