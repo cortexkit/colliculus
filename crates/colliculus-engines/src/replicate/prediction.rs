@@ -61,6 +61,8 @@ impl Replicate {
                 })?;
         let status = response.status();
         if !status.is_success() {
+            // Status only: Replicate's error bodies can echo request text.
+            tracing::warn!(status = status.as_u16(), "Replicate refused the request");
             let hint = response
                 .headers()
                 .get(RETRY_AFTER)
@@ -143,7 +145,12 @@ impl Replicate {
                         .map(str::to_owned)
                         .ok_or_else(|| failure(Outcome::MalformedReply))
                 }
-                Some("failed") => return Err(failure(Outcome::Refused)),
+                Some("failed") => {
+                    // The vendor's error text stays out of the log; the status is enough to
+                    // tell a failed generation from a refused request.
+                    tracing::warn!("Replicate prediction failed");
+                    return Err(failure(Outcome::Refused));
+                }
                 Some(status @ ("canceled" | "aborted")) => {
                     let (code, message) = if status == "canceled" {
                         ("vendor_cancelled", "Replicate cancelled the prediction")
