@@ -173,10 +173,7 @@ pub(super) fn assemble_with_image_lane(
             )
             .with_budget(budget, catalog),
         ),
-        objects: objects.clone(),
         bindings: declared,
-        #[cfg(test)]
-        pause_after_first_submit: None,
     };
     let jobs = Arc::new(ManagedJobs {
         jobs: (*lane.jobs).clone(),

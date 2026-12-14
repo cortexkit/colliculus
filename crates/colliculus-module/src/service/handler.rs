@@ -30,7 +30,14 @@ use subc_protocol::{
 };
 
 use super::routing_transport::{CapabilityDirectory, HEAD_CAPABILITY, ROUTE_OPEN_BUDGET};
-use super::{image_tool, internal_error};
+use super::{
+    image_tool, internal_error,
+    media_tools::{
+        self,
+        admission::{MediaTools, Subject},
+        codes::Code as ToolCode,
+    },
+};
 use crate::describe::EngineCatalog;
 use crate::peers::RoutingPeer;
 
@@ -59,7 +66,7 @@ pub struct Services {
 struct State {
     services: Services,
     image_tools_enabled: bool,
-    image_tools: OnceLock<Arc<image_tool::ImageTools>>,
+    media_tools: OnceLock<Arc<MediaTools>>,
     ready: AtomicBool,
     recovery_started: AtomicBool,
     /// Learned from routing's describe after startup, in the background; unset
@@ -74,6 +81,7 @@ struct State {
     sets: OnceLock<Arc<super::EngineSets>>,
     bus: OnceLock<Arc<crate::peers::bus::BusSession>>,
     changed: tokio::sync::Notify,
+    media_changed: tokio::sync::Notify,
     evaluator: crate::eval::Evaluator,
 }
 
@@ -82,7 +90,6 @@ struct Caller {
     principal: String,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     tool_route: bool,
-    image_reply_mode: image_tool::ReplyMode,
     /// The daemon recognised this route as opened by the Alfonso desktop app.
     /// Its principal stays `direct`, so this is the only way to tell it apart
     /// from the `ck` command line and other local operator connections.
@@ -217,7 +224,7 @@ impl Handler {
         Self(Arc::new(State {
             services,
             image_tools_enabled: super::IMAGE_TOOLS_ENABLED,
-            image_tools: OnceLock::new(),
+            media_tools: OnceLock::new(),
             ready: AtomicBool::new(false),
             recovery_started: AtomicBool::new(false),
             routing_groups: OnceLock::new(),
@@ -230,6 +237,7 @@ impl Handler {
             sets: OnceLock::new(),
             bus: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
+            media_changed: tokio::sync::Notify::new(),
             evaluator: crate::eval::Evaluator::default(),
         }))
     }
@@ -242,9 +250,27 @@ impl Handler {
         self
     }
 
-    pub(super) fn with_image_tools(self, tools: Arc<image_tool::ImageTools>) -> Self {
-        assert!(self.0.image_tools.set(tools).is_ok());
+    pub(super) fn with_media_tools(self, tools: Arc<MediaTools>) -> Self {
+        assert!(self.0.media_tools.set(tools).is_ok());
         self
+    }
+
+    fn next_media_timer(&self) -> Result<Option<u64>, Refusal> {
+        self.0.media_tools.get().map_or(Ok(None), |tools| {
+            tools
+                .next_timer()
+                .map_err(|code| internal_error(code.message()))
+        })
+    }
+
+    async fn fire_media_timer(&self, now: u64) -> Result<(), Refusal> {
+        if let Some(tools) = self.0.media_tools.get() {
+            tools
+                .fire_timer(now)
+                .await
+                .map_err(|code| internal_error(code.message()))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_orchestrator_catalog(self, catalog: Arc<dyn CapabilityDirectory>) -> Self {
@@ -475,13 +501,37 @@ impl Handler {
     }
 
     async fn drive_fallbacks(&self) -> Result<(), Refusal> {
-        if let Some(sets) = self.0.sets.get() {
-            tokio::select! {
-                result = sets.run() => result,
-                result = self.drive_jobs() => result,
+        tokio::select! {
+            result = async {
+                if let Some(sets) = self.0.sets.get() {
+                    tokio::select! {
+                        result = sets.run() => result,
+                        result = self.drive_jobs() => result,
+                    }
+                } else {
+                    self.drive_jobs().await
+                }
+            } => result,
+            result = self.drive_media_tasks(), if self.0.media_tools.get().is_some() => result,
+        }
+    }
+
+    async fn drive_media_tasks(&self) -> Result<(), Refusal> {
+        loop {
+            let changed = self.0.media_changed.notified();
+            let Some(due) = self.next_media_timer()? else {
+                changed.await;
+                continue;
+            };
+            let now = self.0.services.clock.now_ms();
+            if due <= now {
+                self.fire_media_timer(now).await?;
+                continue;
             }
-        } else {
-            self.drive_jobs().await
+            tokio::select! {
+                _ = changed => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(due - now)) => {},
+            }
         }
     }
 
@@ -534,6 +584,7 @@ impl Handler {
                 routing.map(|t| (t, 0)),
                 jobs.map(|t| (t, 1)),
                 objects.map(|t| (t, 2)),
+                self.next_media_timer()?.map(|t| (t, 3)),
             ]
             .into_iter()
             .flatten()
@@ -547,7 +598,8 @@ impl Handler {
             match owner {
                 0 => services.routing.fire_timer(now).await?,
                 1 => services.jobs.fire_timer(now).await?,
-                _ => services.objects.fire_timer(now).await?,
+                2 => services.objects.fire_timer(now).await?,
+                _ => self.fire_media_timer(now).await?,
             }
             self.settle().await?;
         }
@@ -653,6 +705,12 @@ impl Handler {
             calls.settled();
         }
         services.objects.startup().await?;
+        if let Some(tools) = self.0.media_tools.get() {
+            tools
+                .recover()
+                .await
+                .map_err(|code| internal_error(code.message()))?;
+        }
         self.0.ready.store(true, Ordering::Release);
         tracing::info!(
             routing_described = self.routing_groups().is_some(),
@@ -1078,7 +1136,7 @@ async fn tool_request(
     use cortexkit_role_tool_provider::{
         describe::{Major, RoleDescribe},
         errors::invalid_request,
-        ops, PROVIDES, REQUIRED_OPS, TOOL_VIEWS_CAPABILITY,
+        ops, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES, REQUIRED_OPS, TOOL_VIEWS_CAPABILITY,
     };
 
     #[derive(Deserialize)]
@@ -1100,7 +1158,7 @@ async fn tool_request(
                     .iter()
                     .copied()
                     .chain([ops::TOOL_VIEWS])
-                    .chain(enabled.then_some(image_tool::NAME));
+                    .chain(media_tools::NAMES.iter().copied().filter(|_| enabled));
                 let major = Major {
                     version: PROVIDES.into(),
                     ops: ops.map(str::to_owned).collect(),
@@ -1108,7 +1166,12 @@ async fn tool_request(
                 };
                 let capabilities = [TOOL_VIEWS_CAPABILITY]
                     .into_iter()
-                    .chain(enabled.then_some(image_tool::CAPABILITY))
+                    .chain(
+                        enabled
+                            .then_some([image_tool::CAPABILITY, CATALOG_TOOLS, CATALOG_DIRECT])
+                            .into_iter()
+                            .flatten(),
+                    )
                     .map(str::to_owned)
                     .collect();
                 tool_reply(
@@ -1122,32 +1185,30 @@ async fn tool_request(
                     .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
                 tool_reply(crate::realtime::notice::views(args)?)
             }
-            image_tool::NAME if enabled => {
+            name if enabled && media_tools::NAMES.contains(&name) => {
                 use cortexkit_role_tool_provider::call::{
                     check_call, check_fork_call, ToolCallRequest,
                 };
+                let subject = Subject::admit(caller.scope.as_ref())?;
+                if name == "transcribe_audio" && !media_tools::TRANSCRIPTION_ENABLED {
+                    return Err(ToolCode::RouteUnavailable.into());
+                }
                 let envelope: Value = serde_json::from_slice(body)
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
                 let call: ToolCallRequest = serde_json::from_value(envelope.clone())
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
                 check_call(&call)?;
-                check_fork_call(&envelope, image_tool::NAME, false, false)?;
-                let tools = handler.0.image_tools.get().ok_or_else(|| {
-                    ErrorBody::new(
-                        "artifact_unavailable",
-                        "Image delivery is unavailable. Trying again may help.",
-                    )
-                    .with_detail(json!({"retryable": true}))
-                })?;
-                tools
-                    .invoke(
-                        caller.scope.as_ref(),
-                        request.arguments,
-                        handler.routing_groups(),
-                        caller.image_reply_mode,
-                        cancelled,
-                    )
-                    .await
+                check_fork_call(&envelope, name, false, false)?;
+                let tools = handler
+                    .0
+                    .media_tools
+                    .get()
+                    .ok_or(ToolCode::TaskUnavailable)?;
+                let answer = tools
+                    .invoke(subject, name, request.arguments, &cancelled)
+                    .await?;
+                handler.0.media_changed.notify_one();
+                tool_reply(answer)
             }
             _ => Err(ErrorBody::new(
                 "unknown_operation",
@@ -1173,29 +1234,49 @@ fn tool_reply(answer: impl Serialize) -> Result<Vec<u8>, ErrorBody> {
 
 fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, ErrorBody> {
     use cortexkit_role_tool_provider::{
-        catalog::{composition_digest, CatalogAnswer, CatalogRequest},
+        catalog::{composition_digest, select_direct, select_tools, CatalogAnswer, CatalogRequest},
         errors::invalid_request,
     };
     use sha2::{Digest, Sha256};
 
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
-    // Catalog reads may include a preset and parameters. They don't affect
-    // the served tools or the digest used to check for changes.
-    let tools: Vec<_> = image_tools_enabled
-        .then(image_tool::catalog_tool)
-        .into_iter()
-        .collect();
-    let digest = format!("{:x}", Sha256::digest(tool_reply(&tools)?));
+    let (tools, guide) = if image_tools_enabled {
+        let catalog: Vec<_> = media_tools::NAMES
+            .iter()
+            .map(|name| media_tools::catalog_tool(name))
+            .collect();
+        let selected = select_tools(&request.params, &catalog)?;
+        let direct = select_direct(&request.params, &selected)?;
+        let enabled = |tool: &&cortexkit_role_tool_provider::catalog::CatalogTool| {
+            media_tools::TRANSCRIPTION_ENABLED || tool.name != "transcribe_audio"
+        };
+        let show = request.params.contains_key("tools");
+        let guide =
+            (show && selected.into_iter().any(|tool| enabled(&tool))).then(media_tools::guide);
+        let tools = direct
+            .into_iter()
+            .filter(|tool| show && enabled(tool))
+            .cloned()
+            .collect::<Vec<_>>();
+        (tools, guide)
+    } else {
+        (Vec::new(), None)
+    };
+    let digest_bytes = if let Some(guide) = &guide {
+        tool_reply((&tools, guide))?
+    } else {
+        tool_reply(&tools)?
+    };
+    let digest = format!("{:x}", Sha256::digest(digest_bytes));
     let mut answer = CatalogAnswer::new(digest.clone(), digest).with_tools(tools);
     if request.digest_only == Some(true) {
         return tool_reply(
             json!({"generation":answer.generation, "catalog_digest":answer.catalog_digest}),
         );
     }
-    if image_tools_enabled {
-        answer =
-            answer.with_capability_guides([(image_tool::TAG.into(), image_tool::guide())].into());
+    if let Some(guide) = guide {
+        answer = answer.with_capability_guides([(media_tools::GUIDE_TAG.into(), guide)].into());
     }
     if let Some(composition) = request.composition {
         let digest = composition_digest(&Value::Object(composition))
@@ -1314,13 +1395,6 @@ impl ModuleHandler for Handler {
                 principal,
                 scope: req.scope.clone(),
                 tool_route: matches!(req.target, RouteTarget::ToolProvider { .. }),
-                image_reply_mode: if cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                    req.consumer_capabilities.as_deref(),
-                ) {
-                    image_tool::ReplyMode::Media
-                } else {
-                    image_tool::ReplyMode::LegacyText
-                },
                 desktop_app: req
                     .peer
                     .operator_app
@@ -1396,7 +1470,6 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
         principal: "direct".into(),
         scope: None,
         tool_route: true,
-        image_reply_mode: image_tool::ReplyMode::Media,
         desktop_app: false,
     };
     let cancel = || image_tool::Cancel::new(std::future::pending());
@@ -1452,209 +1525,905 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
 }
 
 #[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn enabled_image_tool_route_discovers_and_invokes_using_only_stamped_attribution() {
-    use cortexkit_role_tool_provider::{
-        catalog::{check_capability_guides, check_reply, reply_deadline_ms, CatalogAnswer},
-        result::{self, ResultFormat, ToolResult},
+mod media_tool_tests {
+    use super::*;
+    use crate::{
+        catalog::{CatalogClient, CatalogService},
+        config::Config,
+        peers::{PeerError, PeerTransport},
     };
-    use image_tool::tests::{record_sample, scope, Fixture};
-    let f = Fixture::new(true, crate::config::Config::default())
-        .with_image_delivery(cortexkit_role_tool_provider::result::MAX_RESULT_BYTES - 1);
-    let mut handler = super::tests::fake_handler();
-    Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
-    let handler = handler.with_image_tools(f.image.clone());
-    let mut caller = Caller {
-        principal: "direct".into(),
-        scope: None,
-        tool_route: true,
-        image_reply_mode: image_tool::ReplyMode::Media,
-        desktop_app: false,
+    use colliculus_core::{
+        budget::{Approval, Budget, Owner, Unanswered},
+        catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
+        jobs::EngineBinding,
+        store::Store,
     };
-    let call = async |caller: &Caller, body: Value| {
-        tool_request(
-            &handler,
-            caller,
-            &serde_json::to_vec(&body).unwrap(),
-            true,
-            image_tool::Cancel::new(std::future::pending()),
-        )
-        .await
+    use cortexkit_role_budget::{
+        Covers, MediaRule, MediaScope, Period, ReleaseRequest, Scope, SpendLimit, Verdict,
+        VerdictRequest,
     };
-    let response = |outcome| match outcome {
-        HandlerOutcome::Response(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap(),
-        other => panic!("expected a tool response, got {other:?}"),
+    use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
+    use cortexkit_role_routing::media_choices::{
+        MediaBilling, MediaChoicesAnswer, MediaEngineChoice,
     };
-    let full = response(
-        call(
-            &caller,
-            json!({"name":"tool.catalog","arguments":{"preset":"head","params":{"ignored":true}}}),
-        )
-        .await,
-    );
-    let cheap = response(
-        call(
-            &caller,
-            json!({"name":"tool.catalog","arguments":{"digest_only":true}}),
-        )
-        .await,
-    );
-    let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
-    check_capability_guides(&catalog).unwrap();
-    assert_eq!(catalog.tools.len(), 1);
-    assert_eq!(catalog.tools[0].name, image_tool::NAME);
-    assert_eq!(
-        catalog.tools[0].result_format,
-        Some(ResultFormat::ToolResultV1)
-    );
-    check_reply(&catalog.tools[0]).unwrap();
-    assert_eq!(
-        reply_deadline_ms(catalog.tools[0].reply.as_ref(), &Value::Null, 120_000),
-        500_000
-    );
-    record_sample("tool-catalog.generated.json", &full);
-    assert_eq!(cheap["generation"], full["generation"]);
-    assert_eq!(cheap["catalog_digest"], full["catalog_digest"]);
-    assert_ne!(
-        cheap["catalog_digest"],
-        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-    );
-    let manifest = serde_json::to_value(handler.manifest().unwrap()).unwrap();
-    let role = manifest["provides"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["role"] == "tool_provider")
-        .unwrap();
-    assert_eq!(role["tools"][0]["schema"], catalog.tools[0].input_schema);
-    assert!(manifest["capabilities"]["provides"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(image_tool::CAPABILITY)));
-    let described = response(call(&caller, json!({"name":"role.describe","arguments":{}})).await);
-    assert!(described["majors"][0]["ops"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(image_tool::NAME)));
-    assert!(described["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(image_tool::CAPABILITY)));
+    use std::{
+        collections::VecDeque,
+        sync::{
+            atomic::{AtomicU64, AtomicU8, Ordering},
+            RwLock,
+        },
+        time::Duration,
+    };
+    use subc_client_rs::CatalogEntry;
+    use subc_protocol::{
+        manifest::CapabilityDeclarations,
+        scope::{ScopeAttributes, ScopeSelector},
+    };
+    use tokio::sync::Notify;
 
-    let invocation = json!({"name":"generate_image","arguments":{"prompt":"A fox"},"agent_id":"untrusted-envelope-agent"});
-    let HandlerOutcome::ErrorWithDetail {
-        code,
-        message,
-        detail,
-    } = call(&caller, invocation.clone()).await
-    else {
-        panic!("an unstamped caller was admitted");
-    };
-    assert_eq!(code, "not_admitted");
-    let recorded =
-        serde_json::to_string(&ErrorBody::new(code, message).with_detail(detail)).unwrap() + "\n";
-    const SAMPLE: &str = "test-vectors/image-tool-peer-contracts/tool-refusal.generated.json";
-    if std::env::var_os("UPDATE_IMAGE_TOOL_SAMPLES").is_some() {
-        std::fs::write(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLE),
-            &recorded,
+    const PROVIDER: &str = "fixture-provider";
+    const MODEL: &str = "fixture-model";
+    const PROMPT: &str = "A painted fox";
+
+    #[derive(Default)]
+    struct TestClock(AtomicU64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    enum Reply {
+        Wire(Value),
+        Absent,
+        Withheld,
+        Blocked(Verdict),
+    }
+
+    impl From<Verdict> for Reply {
+        fn from(verdict: Verdict) -> Self {
+            Self::Wire(json!({"result":verdict}))
+        }
+    }
+
+    struct Fake {
+        store: Arc<Mutex<Store>>,
+        local: bool,
+        replies: Mutex<VecDeque<Reply>>,
+        events: Mutex<Vec<String>>,
+        requests: Mutex<Vec<VerdictRequest>>,
+        progress: Mutex<Vec<Value>>,
+        open_failure: AtomicU8,
+        without_card_tag: AtomicBool,
+        block_open: AtomicBool,
+        entered: Notify,
+        resume: Notify,
+    }
+
+    impl Fake {
+        fn event(&self, event: impl Into<String>) {
+            self.events.lock().unwrap().push(event.into());
+        }
+
+        async fn verdict(
+            &self,
+            request: VerdictRequest,
+            media: bool,
+        ) -> Result<Verdict, Unanswered> {
+            self.event(if media {
+                "media.verdict"
+            } else {
+                "stack.verdict"
+            });
+            if media {
+                request.validate().unwrap();
+                let task =
+                    record(&self.store, &request.request_id).expect("verdict before task insert");
+                assert!(matches!(
+                    task["status"].as_str(),
+                    Some("checking" | "waiting_approval")
+                ));
+                assert_eq!(request.agent_id.as_deref(), Some("fixture-alfonso"));
+                assert_eq!(request.project_id.as_deref(), Some("fixture-project"));
+                assert_eq!(request.hold_id, None);
+                assert_eq!(request.max_cost_nanos, Some(250));
+                assert_eq!(request.est_cost_nanos, 250);
+                let media = request.media.as_ref().unwrap();
+                assert_eq!(media.provider, PROVIDER);
+                assert_eq!(media.model, MODEL);
+                assert_eq!(media.output, "2 images, 512x512");
+                assert_eq!(task["input"]["prompt"], PROMPT);
+                assert_eq!(task["input"]["size"], "512x512");
+            }
+            self.requests.lock().unwrap().push(request);
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected verdict call");
+            match reply {
+                Reply::Wire(value) => cortexkit_role_budget::decode_verdict_reply(
+                    &serde_json::to_vec(&value).unwrap(),
+                )
+                .map_err(|error| match error {
+                    cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => {
+                        Unanswered::Refused(code)
+                    }
+                    _ => Unanswered::Unreadable,
+                }),
+                Reply::Absent => Err(Unanswered::Unavailable),
+                Reply::Withheld => std::future::pending().await,
+                Reply::Blocked(verdict) => {
+                    self.entered.notify_one();
+                    self.resume.notified().await;
+                    Ok(verdict)
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Owner for Fake {
+        async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+            self.verdict(request, false).await
+        }
+        async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+            self.verdict(request, true).await
+        }
+        async fn release(&self, request: ReleaseRequest) {
+            self.event(format!("release:{}", request.hold_id));
+        }
+    }
+
+    fn catalog_module(name: &str, capabilities: Vec<&str>) -> CatalogEntry {
+        let mut entry = CatalogEntry::new(name, vec![], vec![]).with_capabilities(Some(
+            CapabilityDeclarations {
+                provides: capabilities.into_iter().map(str::to_owned).collect(),
+                requires: vec![],
+                must_never_reach: vec![],
+            },
+        ));
+        entry.nonce_verified = true;
+        entry
+    }
+
+    #[async_trait]
+    impl image_tool::Peers for Arc<Fake> {
+        async fn catalog(&self) -> Result<Vec<CatalogEntry>, PeerError> {
+            self.event("catalog");
+            let mut capabilities = vec!["artifact-module-maker/v1", "awaited-work/v1"];
+            if !self.without_card_tag.load(Ordering::SeqCst) {
+                capabilities.push("awaited-work-card/v1");
+            }
+            Ok(vec![
+                catalog_module("prefrontal", capabilities),
+                catalog_module("striatum", vec!["scope-on-behalf-of/v1", "media_choices"]),
+            ])
+        }
+
+        async fn open(
+            &self,
+            module: &str,
+            scope: ScopeSelector,
+            _: Duration,
+        ) -> Result<Arc<dyn PeerTransport>, PeerError> {
+            assert_eq!(scope.owner, stamp("fixture-alfonso", false).owner);
+            assert_eq!(scope.scope_ref, "fixture-scope");
+            assert_eq!(scope.scope_epoch, Some(7));
+            self.event(format!("bind:{module}"));
+            Ok(self.clone())
+        }
+    }
+
+    #[async_trait]
+    impl PeerTransport for Fake {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+            self.event(method);
+            let reply = match method {
+                "route.media_choices" => {
+                    assert_eq!(
+                        params,
+                        json!({"consumer":"colliculus.agent.image","kind":"image"})
+                    );
+                    let mut answer =
+                        MediaChoicesAnswer::new("fixture", "colliculus.agent.image", "image");
+                    answer.engines.push(MediaEngineChoice::new(
+                        PROVIDER,
+                        MODEL,
+                        self.local,
+                        MediaBilling::PerUse,
+                    ));
+                    json!(answer)
+                }
+                "awaited_work.sync" => json!({"lost":[], "unknown":[]}),
+                "awaited_work.open" => {
+                    let id = params["key"].as_str().unwrap();
+                    let row = record(&self.store, id).expect("open before task insert");
+                    assert_eq!(row["status"], "checking");
+                    assert_eq!(row["open_attempted"], true);
+                    if self.open_failure.load(Ordering::SeqCst) != 0 {
+                        if row["card_id"] == "handoff-card" {
+                            assert!(row["hold_id"].is_null());
+                        } else {
+                            assert_eq!(row["hold_id"], "handoff-hold");
+                        }
+                    }
+                    assert_eq!(
+                        row["card_id"],
+                        if self.without_card_tag.load(Ordering::SeqCst) {
+                            row["card_id"].clone()
+                        } else {
+                            params["card_id"].clone()
+                        }
+                    );
+                    if self.without_card_tag.load(Ordering::SeqCst) {
+                        assert!(params.get("card_id").is_none());
+                    }
+                    if self.block_open.load(Ordering::SeqCst) {
+                        self.entered.notify_one();
+                        self.resume.notified().await;
+                    }
+                    match self.open_failure.load(Ordering::SeqCst) {
+                        1 => return Err(PeerError::Refused(json!({"code":"too_many_open"}))),
+                        2 => return std::future::pending().await,
+                        _ => {}
+                    }
+                    json!({"item":{"key":id,"label":params["label"],"state":"open","opened_at_ms":0}})
+                }
+                "awaited_work.cancel" => {
+                    let id = params["key"].as_str().unwrap();
+                    let row = record(&self.store, id).expect("cancel did not name the task");
+                    assert!(matches!(
+                        row["status"].as_str(),
+                        Some("aborted" | "cancelled")
+                    ));
+                    json!({"item":{"key":id,"label":"fixture","state":"cancelled","opened_at_ms":0}})
+                }
+                "awaited_work.progress" => {
+                    self.progress.lock().unwrap().push(params.clone());
+                    json!({"item":{"key":params["key"],"label":"fixture","state":"open","opened_at_ms":0}})
+                }
+                _ => panic!("unexpected peer operation {method}"),
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        }
+    }
+
+    fn record(store: &Mutex<Store>, id: &str) -> Option<Value> {
+        let store = store.lock().unwrap();
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT record FROM media_tasks WHERE id = ?1")
+            .unwrap();
+        let mut rows = stmt.query([id]).unwrap();
+        rows.next()
+            .unwrap()
+            .map(|row| serde_json::from_str(&row.get::<_, String>(0).unwrap()).unwrap())
+    }
+
+    fn stamp(agent: &str, worker: bool) -> ScopeStamp {
+        let mut attributes = ScopeAttributes::new();
+        if worker {
+            attributes.on_behalf_of_agent = Some(agent.into());
+            attributes.run_id = Some("fixture-run".into());
+        } else {
+            attributes.agent_id = Some(agent.into());
+        }
+        let mut stamp = ScopeStamp::new(
+            Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            "fixture-scope",
+            7,
+            if worker {
+                ScopeKind::Ephemeral
+            } else {
+                ScopeKind::Head
+            },
         )
-        .unwrap();
-    } else {
-        assert_eq!(
-            recorded,
-            include_str!(
-                "../../test-vectors/image-tool-peer-contracts/tool-refusal.generated.json"
+        .with_attributes(attributes);
+        stamp.project_id = Some("fixture-project".into());
+        stamp
+    }
+
+    struct Fixture {
+        fake: Arc<Fake>,
+        clock: Arc<TestClock>,
+        budget: Budget,
+        handler: Handler,
+    }
+
+    impl Fixture {
+        fn new(local: bool, enabled: bool, priced: bool, replies: Vec<Reply>) -> Self {
+            let store = Arc::new(Mutex::new(Store::in_memory().unwrap()));
+            store
+                .lock()
+                .unwrap()
+                .migrate(catalog::migrations())
+                .unwrap();
+            if priced {
+                let answer = CatalogAnswer {
+                    resolved_at_ms: None,
+                    value: CatalogValue::Entry(PriceEntry {
+                        decommissioned: false,
+                        wire_api: None,
+                        price_states: Default::default(),
+                        pricing: Pricing {
+                            usd: [(
+                                "rate.output_image.per_image".into(),
+                                Rate {
+                                    units: 125,
+                                    exponent: 9,
+                                    per: 1,
+                                },
+                            )]
+                            .into(),
+                            ..Pricing::default()
+                        },
+                    }),
+                };
+                catalog::apply(&store.lock().unwrap(), PROVIDER, MODEL, &answer).unwrap();
+            }
+            let fake = Arc::new(Fake {
+                store,
+                local,
+                replies: Mutex::new(replies.into()),
+                events: Default::default(),
+                requests: Default::default(),
+                progress: Default::default(),
+                open_failure: AtomicU8::new(0),
+                without_card_tag: AtomicBool::new(false),
+                block_open: AtomicBool::new(false),
+                entered: Notify::new(),
+                resume: Notify::new(),
+            });
+            let clock = Arc::new(TestClock::default());
+            let budget = if enabled {
+                Budget::new(fake.clone())
+            } else {
+                Budget::default()
+            };
+            let mut fixture = Self {
+                fake,
+                clock,
+                budget,
+                handler: super::super::tests::fake_handler(),
+            };
+            fixture.handler = fixture.handler_for(Config::default());
+            fixture
+        }
+
+        fn handler_for(&self, config: Config) -> Handler {
+            let store = self.fake.store.clone();
+            let catalog = Arc::new(CatalogService::new(
+                store.clone(),
+                Arc::new(CatalogClient::new(self.fake.clone())),
+            ));
+            let bindings = Arc::new(RwLock::new(vec![EngineBinding::from(
+                Engine::new(
+                    Kind::Image,
+                    PROVIDER.into(),
+                    MODEL.into(),
+                    self.fake.local,
+                    vec!["image/png".into()],
+                    LatencyClass::Interactive,
+                )
+                .with_sizes(vec!["512x512".into()]),
+            )]));
+            let tools = MediaTools::new(
+                media_tools::admission::Inputs {
+                    config,
+                    clock: self.clock.clone(),
+                    store,
+                    budget: self.budget.clone(),
+                    bindings,
+                    catalog,
+                },
+                Arc::new(self.fake.clone()),
             )
+            .unwrap();
+            super::super::tests::fake_handler().with_media_tools(Arc::new(tools))
+        }
+
+        async fn call(
+            &self,
+            scope: Option<ScopeStamp>,
+            name: &str,
+            arguments: Value,
+        ) -> (Option<String>, Value) {
+            let caller = Caller {
+                principal: "direct".into(),
+                scope,
+                tool_route: true,
+                desktop_app: false,
+            };
+            let body = serde_json::to_vec(
+                &json!({"name":name,"arguments":arguments, "agent_id":"untrusted"}),
+            )
+            .unwrap();
+            match tool_request(
+                &self.handler,
+                &caller,
+                &body,
+                true,
+                image_tool::Cancel::new(std::future::pending()),
+            )
+            .await
+            {
+                HandlerOutcome::Response(body) => (None, serde_json::from_slice(&body).unwrap()),
+                HandlerOutcome::ErrorWithDetail { code, detail, .. } => (Some(code), detail),
+                other => panic!("unexpected handler outcome {other:?}"),
+            }
+        }
+
+        async fn head(&self, name: &str, args: Value) -> (Option<String>, Value) {
+            self.call(Some(stamp("fixture-alfonso", false)), name, args)
+                .await
+        }
+
+        async fn image(&self) -> (Option<String>, Value) {
+            self.head("generate_image", image_args()).await
+        }
+
+        async fn tick(&self, now: u64) {
+            self.clock.0.store(now, Ordering::SeqCst);
+            self.handler.fire_media_timer(now).await.unwrap();
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.fake.events.lock().unwrap().clone()
+        }
+
+        fn rows(&self) -> i64 {
+            self.fake
+                .store
+                .lock()
+                .unwrap()
+                .connection()
+                .query_row("SELECT count(*) FROM media_tasks", [], |row| row.get(0))
+                .unwrap()
+        }
+    }
+
+    fn image_args() -> Value {
+        json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"aspect_ratio":"1:1","count":2})
+    }
+
+    fn limit() -> SpendLimit {
+        SpendLimit::new(Scope::Overall, Period::Day, 500, 300, 8_000)
+    }
+
+    fn ask(card: &str) -> Verdict {
+        Verdict::Ask {
+            rule: MediaRule::new_ask(MediaScope::Overall, Covers::Media),
+            card_id: card.into(),
+        }
+    }
+
+    fn pending(card: &str) -> Verdict {
+        Verdict::Pending {
+            limit: limit(),
+            card_id: card.into(),
+        }
+    }
+
+    fn declined() -> Verdict {
+        Verdict::Declined {
+            rule: MediaRule::new_ask(MediaScope::Overall, Covers::Media),
+            card_id: "declined-card".into(),
+        }
+    }
+
+    fn pending_without_card() -> Reply {
+        Reply::Wire(json!({"result":{"decision":"pending","limit":limit()}}))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_verdicts_choose_visible_state_or_drop_the_checking_row() {
+        for (verdict, expected, card) in [
+            (Verdict::allow().into(), "accepted", None),
+            (
+                Verdict::allow_with_hold("first-hold", 60_000).into(),
+                "accepted",
+                None,
+            ),
+            (ask("ask-card").into(), "waiting_approval", Some("ask-card")),
+            (
+                pending("limit-card").into(),
+                "waiting_approval",
+                Some("limit-card"),
+            ),
+            (
+                Verdict::Refuse { limit: limit() }.into(),
+                "spend_limit_reached",
+                None,
+            ),
+            (declined().into(), "declined", None),
+            (Reply::Absent, "spend_check_unavailable", None),
+            (Reply::Withheld, "spend_check_unavailable", None),
+            (pending_without_card(), "spend_check_unavailable", None),
+            (
+                Reply::Wire(json!({"code":"unavailable","message":"owner lost"})),
+                "spend_check_unavailable",
+                None,
+            ),
+        ] {
+            let f = Fixture::new(false, true, true, vec![verdict]);
+            let (error, answer) = f.image().await;
+            let mut events = vec![
+                "catalog",
+                "bind:striatum",
+                "route.media_choices",
+                "media.verdict",
+            ];
+            if matches!(expected, "accepted" | "waiting_approval") {
+                assert_eq!(error, None);
+                assert_eq!(answer["status"], expected);
+                assert_eq!(answer.get("card_id").and_then(Value::as_str), card);
+                assert_eq!(
+                    answer.as_object().unwrap().len(),
+                    if card.is_some() { 3 } else { 2 }
+                );
+                let id = answer["task_id"].as_str().unwrap();
+                let (_, status) = f.head("media_task", json!({"task_id":id})).await;
+                assert_eq!(status["status"], expected);
+                assert_eq!(status["est_cost_nanos"], 250);
+                assert_eq!(status["max_cost_nanos"], 250);
+                assert_eq!(f.rows(), 1);
+                assert_eq!(f.fake.requests.lock().unwrap()[0].request_id, id);
+                events.extend(["bind:prefrontal", "awaited_work.sync", "awaited_work.open"]);
+            } else {
+                assert_eq!(error.as_deref(), Some(expected));
+                assert_eq!(answer["retryable"], expected == "spend_check_unavailable");
+                assert_eq!(f.rows(), 0);
+                f.tick(86_400_000).await;
+            }
+            assert_eq!(f.events(), events);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answers() {
+        let f = Fixture::new(
+            false,
+            true,
+            true,
+            vec![
+                ask("initial").into(),
+                ask("second").into(),
+                pending("third").into(),
+                pending("third").into(),
+                Reply::Absent,
+                pending_without_card(),
+                Reply::Withheld,
+                Verdict::allow_with_hold("approved-hold", 240_000).into(),
+            ],
+        );
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None);
+        let id = reply["task_id"].as_str().unwrap();
+        f.tick(29_999).await;
+        assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+        for (now, card) in [
+            (30_000, "second"),
+            (60_000, "third"),
+            (90_000, "third"),
+            (120_000, "third"),
+            (150_000, "third"),
+            (180_000, "third"),
+        ] {
+            f.tick(now).await;
+            let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+            assert_eq!(row["status"], "waiting_approval");
+            assert_eq!(row["card_id"], card);
+        }
+        f.tick(210_000).await;
+        let row = record(&f.fake.store, id).unwrap();
+        assert_eq!(row["status"], "running");
+        assert_eq!(row["hold_id"], "approved-hold");
+        assert!(row["card_id"].is_null());
+        let requests = f.fake.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        assert!(requests.iter().all(|request| request == &requests[0]));
+        let progress = f.fake.progress.lock().unwrap();
+        assert_eq!(
+            progress.iter().map(|p| &p["card_id"]).collect::<Vec<_>>(),
+            [&json!("second"), &json!("third")]
         );
     }
-    caller.scope = Some(scope(true));
-    let reply = response(call(&caller, invocation).await);
-    assert!(reply["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Worker runs don't keep artifacts"));
-    assert_eq!(reply["content"][1]["type"], "image");
-    let submitted = f.scoped_submissions();
-    assert_eq!(submitted.len(), 1);
-    assert_eq!(
-        submitted[0]["agent_id"],
-        caller
-            .scope
-            .take()
-            .unwrap()
-            .attributes
-            .on_behalf_of_agent
-            .unwrap()
-    );
-    caller.scope = Some(scope(false));
-    let reply = response(
-        call(
-            &caller,
-            json!({"name":"generate_image","arguments":{"prompt":"A pixel","title":"pixel.png"}}),
-        )
-        .await,
-    );
-    result::validate(&serde_json::from_value::<ToolResult>(reply.clone()).unwrap()).unwrap();
-    record_sample("tool-success.generated.json", &reply);
-}
 
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn image_tool_reply_format_follows_the_consumer_bind() {
-    use cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY;
-    use image_tool::tests::{scope, Fixture};
-    use subc_protocol::BindIdentity;
-
-    let f = Fixture::new(true, crate::config::Config::default()).with_image_delivery(1024);
-    let mut handler = super::tests::fake_handler();
-    Arc::get_mut(&mut handler.0).unwrap().image_tools_enabled = true;
-    handler.0.ready.store(true, Ordering::Release);
-    let handler = handler.with_image_tools(f.image.clone());
-    for (index, worker, media) in [(1, true, false), (2, false, false), (3, true, true)] {
-        let route = RouteHandle::detached(index, 1);
-        let mut bind = RouteBindRequest::new(
-            route,
-            RouteTarget::ToolProvider {
-                module_id: "colliculus".into(),
-            },
-            BindIdentity::new("example-caller", "image"),
-        )
-        .with_principal(Principal::Direct)
-        .with_scope(scope(worker));
-        if media {
-            bind = bind.with_consumer_capabilities(vec![TOOL_RESULT_V1_CAPABILITY.into()]);
-        }
-        let _ = handler.on_bind(&bind).await;
-        let caller = handler.0.principals.lock().unwrap()[&route].clone();
-        let body = br#"{"name":"generate_image","arguments":{"prompt":"A pixel","title":"pixel.png"},"consumer_capabilities":["tool-result/v1"]}"#;
-        let reply = tool_request(
-            &handler,
-            &caller,
-            body,
-            true,
-            image_tool::Cancel::new(std::future::pending()),
-        )
-        .await;
-        match reply {
-            HandlerOutcome::ErrorWithDetail { code, detail, .. } if worker && !media => {
-                assert_eq!(code, "not_admitted");
-                assert!(detail.get("failures").is_none());
-                assert!(f.scoped_submissions().is_empty());
-            }
-            HandlerOutcome::Response(bytes) if !worker => {
-                let text: String = serde_json::from_slice(&bytes).unwrap();
-                assert!(text.contains("The images are in the Alfonso's artifacts."));
-                assert!(text.contains("image/png 1×1, 69 bytes; artifact art_0000000000000001, pixel.png (artifact only)"));
-            }
-            HandlerOutcome::Response(bytes) if media => {
-                let reply: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(reply["content"][1]["type"], "image");
-            }
-            other => panic!("unexpected reply for worker={worker}, media={media}: {other:?}"),
+    #[tokio::test(start_paused = true)]
+    async fn waiting_expiry_and_negative_verdicts_are_terminal_and_erase_input() {
+        for (reply, now, code) in [
+            (
+                Some(Verdict::Refuse { limit: limit() }),
+                30_000,
+                "spend_limit_reached",
+            ),
+            (Some(declined()), 30_000, "declined"),
+            (None, 86_400_000, "approval_expired"),
+        ] {
+            let mut replies = vec![ask("first").into()];
+            replies.extend(reply.map(Into::<Reply>::into));
+            let f = Fixture::new(false, true, true, replies);
+            let (_, answer) = f.image().await;
+            let id = answer["task_id"].as_str().unwrap();
+            f.tick(now).await;
+            let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+            assert_eq!(row["status"], "failed");
+            assert_eq!(row["code"], code);
+            assert!(record(&f.fake.store, id).unwrap()["input"].is_null());
+            f.tick(now + 30_000).await;
+            assert_eq!(
+                f.fake.requests.lock().unwrap().len(),
+                if code == "approval_expired" { 1 } else { 2 }
+            );
         }
     }
-    assert_eq!(f.scoped_submissions().len(), 2);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_allow_releases_its_hold_if_cancel_or_expiry_won() {
+        for cancel in [true, false] {
+            let f = Fixture::new(
+                false,
+                true,
+                true,
+                vec![
+                    ask("first").into(),
+                    Reply::Blocked(Verdict::allow_with_hold("late-hold", 99_999_999)),
+                ],
+            );
+            let (_, answer) = f.image().await;
+            let id = answer["task_id"].as_str().unwrap();
+            let racing = async {
+                f.fake.entered.notified().await;
+                if cancel {
+                    let (code, answer) = f.head("media_cancel", json!({"task_id":id})).await;
+                    assert_eq!(code, None);
+                    assert_eq!(answer["status"], "cancelled");
+                } else {
+                    f.clock.0.store(86_400_000, Ordering::SeqCst);
+                }
+                f.fake.resume.notify_one();
+            };
+            tokio::join!(f.tick(30_000), racing);
+            let row = record(&f.fake.store, id).unwrap();
+            assert_eq!(row["status"], if cancel { "cancelled" } else { "failed" });
+            assert!(row["hold_id"].is_null());
+            assert_eq!(
+                f.events()
+                    .iter()
+                    .filter(|e| e.starts_with("release:"))
+                    .collect::<Vec<_>>(),
+                ["release:late-hold"]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold() {
+        for failure in [1, 2] {
+            for allow in [true, false] {
+                let verdict = if allow {
+                    Verdict::allow_with_hold("handoff-hold", 60_000)
+                } else {
+                    ask("handoff-card")
+                };
+                let f = Fixture::new(false, true, true, vec![verdict.into()]);
+                f.fake.open_failure.store(failure, Ordering::SeqCst);
+                let (code, detail) = f.image().await;
+                assert_eq!(code.as_deref(), Some("task_unavailable"));
+                assert_eq!(detail["retryable"], true);
+                let mut expected = vec![
+                    "catalog",
+                    "bind:striatum",
+                    "route.media_choices",
+                    "media.verdict",
+                    "bind:prefrontal",
+                    "awaited_work.sync",
+                    "awaited_work.open",
+                    "bind:prefrontal",
+                    "awaited_work.cancel",
+                ];
+                if allow {
+                    expected.push("release:handoff-hold");
+                }
+                assert_eq!(f.events(), expected);
+                let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+                let (code, _) = f.head("media_task", json!({"task_id":id})).await;
+                assert_eq!(code.as_deref(), Some("task_not_found"));
+                assert_eq!(f.rows(), 0);
+                f.handler_for(Config::default())
+                    .0
+                    .media_tools
+                    .get()
+                    .unwrap()
+                    .recover()
+                    .await
+                    .unwrap();
+                f.tick(86_400_000).await;
+                assert_eq!(f.events(), expected);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_optional() {
+        let f = Fixture::new(false, true, true, vec![ask("display-card").into()]);
+        f.fake.without_card_tag.store(true, Ordering::SeqCst);
+        f.fake.block_open.store(true, Ordering::SeqCst);
+        let observe = async {
+            f.fake.entered.notified().await;
+            let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+            assert_eq!(
+                f.head("media_task", json!({"task_id":id}))
+                    .await
+                    .0
+                    .as_deref(),
+                Some("task_not_found")
+            );
+            f.fake.resume.notify_one();
+        };
+        let ((code, reply), ()) = tokio::join!(f.image(), observe);
+        assert_eq!(code, None);
+        assert_eq!(reply["status"], "waiting_approval");
+        assert_eq!(reply["card_id"], "display-card");
+    }
+
+    #[tokio::test]
+    async fn workers_cannot_call_any_media_tool_and_other_owners_cannot_read_or_cancel() {
+        let f = Fixture::new(false, true, true, vec![Verdict::allow().into()]);
+        for &name in media_tools::NAMES {
+            let (code, _) = f
+                .call(Some(stamp("fixture-alfonso", true)), name, json!({}))
+                .await;
+            assert_eq!(code.as_deref(), Some("worker_unsupported"), "{name}");
+        }
+        assert!(f.events().is_empty());
+        let (_, reply) = f.image().await;
+        let id = reply["task_id"].as_str().unwrap();
+        for name in ["media_task", "media_cancel"] {
+            let (other, _) = f
+                .call(
+                    Some(stamp("other-alfonso", false)),
+                    name,
+                    json!({"task_id":id}),
+                )
+                .await;
+            let (unknown, _) = f.head(name, json!({"task_id":"unknown"})).await;
+            assert_eq!(other.as_deref(), Some("task_not_found"));
+            assert_eq!(other, unknown);
+        }
+        let restarted = f.handler_for(Config::default());
+        let f = Fixture {
+            handler: restarted,
+            ..f
+        };
+        assert_eq!(
+            f.head("media_cancel", json!({"task_id":id})).await.1["status"],
+            "cancelled"
+        );
+        assert_eq!(
+            f.call(
+                Some(stamp("other-alfonso", false)),
+                "media_task",
+                json!({"task_id":id})
+            )
+            .await
+            .0
+            .as_deref(),
+            Some("task_not_found")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_task() {
+        let mut f = Fixture::new(true, false, false, vec![]);
+        let mut config = Config::default();
+        config.privacy.insert(
+            Kind::Image,
+            cortexkit_role_media::bias::PrivacyRule::new(
+                cortexkit_role_media::bias::MediaPrivacy::LocalOnly,
+                false,
+            ),
+        );
+        f.handler = f.handler_for(config);
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None);
+        assert_eq!(reply["status"], "accepted");
+        let id = reply["task_id"].as_str().unwrap();
+        let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+        assert!(!row.as_object().unwrap().contains_key("est_cost_nanos"));
+        assert!(!row.as_object().unwrap().contains_key("max_cost_nanos"));
+        assert_eq!(record(&f.fake.store, id).unwrap()["priced"], false);
+        assert_eq!(
+            f.events(),
+            [
+                "catalog",
+                "bind:striatum",
+                "route.media_choices",
+                "bind:prefrontal",
+                "awaited_work.sync",
+                "awaited_work.open"
+            ]
+        );
+        for (enabled, priced, code) in [
+            (true, false, "price_unknown"),
+            (false, true, "spend_check_unavailable"),
+        ] {
+            let f = Fixture::new(false, enabled, priced, vec![]);
+            assert_eq!(f.image().await.0.as_deref(), Some(code));
+            assert_eq!(f.rows(), 0);
+            assert_eq!(
+                f.events(),
+                ["catalog", "bind:striatum", "route.media_choices"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_transcription_and_invalid_fields_never_spend() {
+        let f = Fixture::new(false, true, true, vec![]);
+        assert_eq!(
+            f.head(
+                "transcribe_audio",
+                json!({"provider":PROVIDER,"model":MODEL,"artifact_id":"fixture-artifact"})
+            )
+            .await
+            .0
+            .as_deref(),
+            Some("route_unavailable")
+        );
+        assert!(f.events().is_empty());
+        let mut args = image_args();
+        args["size"] = json!("512x512");
+        let (error, detail) = f.head("generate_image", args).await;
+        assert_eq!(error.as_deref(), Some("invalid_params"));
+        assert_eq!(detail["field"], "size");
+        let mut args = image_args();
+        args["provider"] = json!("different");
+        assert_eq!(
+            f.head("generate_image", args).await.0.as_deref(),
+            Some("engine_unavailable")
+        );
+        assert_eq!(f.rows(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stack_pending_still_refuses_and_stack_unanswered_still_proceeds_unchecked() {
+        let f = Fixture::new(
+            false,
+            true,
+            true,
+            vec![
+                pending("stack-card").into(),
+                pending("tool-card").into(),
+                Reply::Withheld,
+                Reply::Withheld,
+            ],
+        );
+        let stack =
+            || VerdictRequest::new("stack-request", cortexkit_role_budget::Kind::Media, 250);
+        assert_eq!(
+            f.budget
+                .check(stack())
+                .await
+                .unwrap_err()
+                .card_id
+                .as_deref(),
+            Some("stack-card")
+        );
+        assert_eq!(f.image().await.1["status"], "waiting_approval");
+        assert_eq!(
+            f.budget.check(stack()).await.unwrap(),
+            Approval::Unavailable
+        );
+        assert_eq!(
+            f.image().await.0.as_deref(),
+            Some("spend_check_unavailable")
+        );
+    }
 }
 
 #[cfg(test)]

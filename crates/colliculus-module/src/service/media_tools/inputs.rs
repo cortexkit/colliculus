@@ -1,0 +1,423 @@
+use cortexkit_role_media::{
+    describe::Engine,
+    jobs::{check_input, ImageInput, JobInput, SynthesizeInput, VideoInput},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use subc_protocol::ErrorBody;
+
+use super::{codes::Code, MediaKind};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageArgs {
+    #[serde(rename = "provider")]
+    _provider: String,
+    #[serde(rename = "model")]
+    _model: String,
+    prompt: String,
+    size: Option<String>,
+    aspect_ratio: Option<String>,
+    resolution: Option<String>,
+    format: Option<String>,
+    #[serde(default = "one")]
+    count: u64,
+}
+
+fn one() -> u64 {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoArgs {
+    #[serde(rename = "provider")]
+    _provider: String,
+    #[serde(rename = "model")]
+    _model: String,
+    prompt: String,
+    duration_s: u64,
+    aspect_ratio: String,
+    resolution: Option<String>,
+    #[serde(default)]
+    audio: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechArgs {
+    #[serde(rename = "provider")]
+    _provider: String,
+    #[serde(rename = "model")]
+    _model: String,
+    text: String,
+    voice: Option<String>,
+    format: Option<String>,
+}
+
+pub(super) fn pin(args: &Value) -> Result<(&str, &str), ErrorBody> {
+    let field = |key| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Code::field(key))
+    };
+    Ok((field("provider")?, field("model")?))
+}
+
+fn read<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ErrorBody> {
+    serde_path_to_error::deserialize(args).map_err(|error| {
+        let path = error.path().to_string();
+        // The decoder includes values in some errors. Recover only known field names.
+        let missing = || {
+            let message = error.inner().to_string();
+            let name = message.strip_prefix("missing field `")?.split('`').next()?;
+            ["prompt", "text", "duration_s", "aspect_ratio"]
+                .contains(&name)
+                .then_some(name.to_owned())
+        };
+        let field = if [
+            "provider",
+            "model",
+            "prompt",
+            "text",
+            "size",
+            "aspect_ratio",
+            "resolution",
+            "format",
+            "count",
+            "duration_s",
+            "audio",
+            "voice",
+            "title",
+        ]
+        .contains(&path.as_str())
+        {
+            path
+        } else {
+            missing().unwrap_or_else(|| "arguments".to_owned())
+        };
+        Code::field(&field)
+    })
+}
+
+pub(super) struct Normalized {
+    pub input: JobInput,
+    pub count: u64,
+    pub output: String,
+}
+
+pub(super) fn normalize(
+    kind: MediaKind,
+    args: Value,
+    engine: &Engine,
+    routed_facts: &Map<String, Value>,
+) -> Result<Normalized, ErrorBody> {
+    // Routing can advertise a narrower catalog limit than the compiled adapter supports.
+    if let Some(ratio) = args.get("aspect_ratio").and_then(Value::as_str) {
+        if let Some(ratios) = routed_facts
+            .get("capability.aspect_ratios")
+            .and_then(Value::as_array)
+        {
+            if !ratios.iter().any(|entry| entry.as_str() == Some(ratio)) {
+                return Err(Code::field("aspect_ratio"));
+            }
+        }
+    }
+    if kind == MediaKind::Video {
+        if let Some((duration, max)) = args.get("duration_s").and_then(Value::as_u64).zip(
+            routed_facts
+                .get("limit.output_duration_ms")
+                .and_then(Value::as_u64),
+        ) {
+            if duration.saturating_mul(1_000) > max {
+                return Err(Code::field("duration_s"));
+            }
+        }
+    }
+    if kind == MediaKind::Speech {
+        if let Some((text, max)) = args.get("text").and_then(Value::as_str).zip(
+            routed_facts
+                .get("limit.input_bytes")
+                .and_then(Value::as_u64),
+        ) {
+            if text.len() as u64 > max {
+                return Err(Code::field("text"));
+            }
+        }
+    }
+    let (input, count, output) = match kind {
+        MediaKind::Image => image(read(args)?, engine)?,
+        MediaKind::Video => video(read(args)?, engine)?,
+        MediaKind::Speech => speech(read(args)?, engine)?,
+        MediaKind::Transcription => return Err(Code::RouteUnavailable.into()),
+    };
+    check_input(&input).map_err(|error| {
+        Code::field(
+            error
+                .field
+                .as_deref()
+                .unwrap_or("arguments")
+                .trim_start_matches("input."),
+        )
+    })?;
+    Ok(Normalized {
+        input,
+        count,
+        output,
+    })
+}
+
+fn image(args: ImageArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+    let ImageArgs {
+        prompt,
+        mut size,
+        mut aspect_ratio,
+        resolution,
+        format,
+        count,
+        ..
+    } = args;
+    nonblank(&prompt, "prompt")?;
+    if !(1..=4).contains(&count) {
+        return Err(Code::field("count"));
+    }
+    if size.is_some() == aspect_ratio.is_some() {
+        return Err(Code::field("size"));
+    }
+    if size.is_some() && resolution.is_some() {
+        return Err(Code::field("resolution"));
+    }
+    if let Some(ratio) = &aspect_ratio {
+        if check_input(&JobInput::Image(
+            ImageInput::new(String::new()).with_aspect_ratio(ratio.clone()),
+        ))
+        .is_err()
+        {
+            return Err(Code::field("aspect_ratio"));
+        }
+        if let Some(sizes) = engine.sizes.as_deref().filter(|sizes| !sizes.is_empty()) {
+            if resolution.is_some() {
+                return Err(Code::field("resolution"));
+            }
+            size = Some(
+                aspect_size(ratio, sizes)
+                    .ok_or_else(|| Code::field("aspect_ratio"))?
+                    .into(),
+            );
+            aspect_ratio = None;
+        }
+    }
+    member(&engine.sizes, size.as_deref(), "size")?;
+    member(
+        &engine.aspect_ratios,
+        aspect_ratio.as_deref(),
+        "aspect_ratio",
+    )?;
+    member(&engine.resolutions, resolution.as_deref(), "resolution")?;
+    let mut input = ImageInput::new(prompt);
+    input.size = size;
+    input.aspect_ratio = aspect_ratio;
+    input.resolution = resolution;
+    input.format = format.map(|format| match format.as_str() {
+        "png" => "image/png".into(),
+        "jpeg" => "image/jpeg".into(),
+        "webp" => "image/webp".into(),
+        _ => format,
+    });
+    output_format(engine, input.format.as_deref())?;
+    let mut output = format!("{count} image{}", if count == 1 { "" } else { "s" });
+    if let Some(size) = input.size.as_deref().and_then(dimensions) {
+        output.push_str(&format!(", {}x{}", size.0, size.1));
+    }
+    if let Some(format) = input
+        .format
+        .as_ref()
+        .filter(|format| engine.formats.contains(format))
+    {
+        output.push_str(&format!(", {format}"));
+    }
+    Ok((JobInput::Image(input), count, output))
+}
+
+fn dimensions(text: &str) -> Option<(u32, u32)> {
+    let (width, height) = text.split_once(['x', ':'])?;
+    let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn aspect_size<'a>(ratio: &str, sizes: &'a [String]) -> Option<&'a str> {
+    let (w, h) = dimensions(ratio)?;
+    let target = f64::from(w) / f64::from(h);
+    sizes
+        .iter()
+        .filter_map(|size| {
+            let (width, height) = dimensions(size)?;
+            (width.cmp(&height) == w.cmp(&h)).then(|| {
+                (
+                    size.as_str(),
+                    (f64::from(width) / f64::from(height) / target).ln().abs(),
+                )
+            })
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(size, _)| size)
+}
+
+fn video(args: VideoArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+    let VideoArgs {
+        prompt,
+        duration_s,
+        aspect_ratio,
+        resolution,
+        audio,
+        ..
+    } = args;
+    nonblank(&prompt, "prompt")?;
+    let duration_ms = duration_s
+        .checked_mul(1_000)
+        .filter(|ms| *ms != 0)
+        .ok_or_else(|| Code::field("duration_s"))?;
+    if engine.max_duration_ms.is_some_and(|max| duration_ms > max) {
+        return Err(Code::field("duration_s"));
+    }
+    member(&engine.aspect_ratios, Some(&aspect_ratio), "aspect_ratio")?;
+    member(&engine.resolutions, resolution.as_deref(), "resolution")?;
+    if audio && engine.audio == Some(false) {
+        return Err(Code::field("audio"));
+    }
+    let mut input = VideoInput::new(prompt, duration_s)
+        .with_aspect_ratio(aspect_ratio)
+        .with_audio(audio);
+    input.resolution = resolution;
+    Ok((
+        JobInput::Video(input),
+        1,
+        format!("1 video, {duration_s} s"),
+    ))
+}
+
+fn speech(args: SpeechArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+    let SpeechArgs {
+        text,
+        voice,
+        format,
+        ..
+    } = args;
+    nonblank(&text, "text")?;
+    if engine
+        .max_input_bytes
+        .is_some_and(|max| text.len() as u64 > max)
+    {
+        return Err(Code::field("text"));
+    }
+    let voices = engine.voices.as_deref().unwrap_or_default();
+    let voice = match (voices.is_empty(), voice) {
+        (true, None) => String::new(),
+        (false, Some(voice)) if voices.contains(&voice) => voice,
+        _ => return Err(Code::field("voice")),
+    };
+    output_format(engine, format.as_deref())?;
+    let format = format
+        .or_else(|| engine.formats.first().cloned())
+        .unwrap_or_default();
+    let output = format!("1 speech clip, {} characters", text.chars().count());
+    Ok((
+        JobInput::Synthesize(SynthesizeInput::new(text, voice, format)),
+        1,
+        output,
+    ))
+}
+
+fn nonblank(text: &str, field: &str) -> Result<(), ErrorBody> {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !c.is_control())
+        .then_some(())
+        .ok_or_else(|| Code::field(field))
+}
+
+fn member(facts: &Option<Vec<String>>, value: Option<&str>, field: &str) -> Result<(), ErrorBody> {
+    if let Some(value) = value {
+        nonblank(value, field)?;
+        if facts
+            .as_ref()
+            .is_some_and(|facts| !facts.iter().any(|fact| fact == value))
+        {
+            return Err(Code::field(field));
+        }
+    }
+    Ok(())
+}
+
+fn output_format(engine: &Engine, format: Option<&str>) -> Result<(), ErrorBody> {
+    if let Some(format) = format {
+        nonblank(format, "format")?;
+        if !engine.formats.is_empty()
+            && !engine
+                .formats
+                .iter()
+                .any(|fact| fact.eq_ignore_ascii_case(format))
+        {
+            return Err(Code::field("format"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_role_media::describe::LatencyClass;
+    use serde_json::json;
+
+    fn engine(kind: MediaKind, formats: &[&str]) -> Engine {
+        Engine::new(
+            kind.kind(),
+            "fixture-provider".into(),
+            "fixture-model".into(),
+            false,
+            formats.iter().map(|format| (*format).into()).collect(),
+            LatencyClass::Interactive,
+        )
+    }
+
+    #[test]
+    fn speech_with_no_declared_voices_takes_no_voice() {
+        let synth = engine(MediaKind::Speech, &["audio/wav"]);
+        let mut args =
+            json!({"provider":"fixture-provider", "model":"fixture-model", "text":"Speak"});
+        let normalized = normalize(MediaKind::Speech, args.clone(), &synth, &Map::new())
+            .ok()
+            .unwrap();
+        let JobInput::Synthesize(input) = normalized.input else {
+            panic!("expected speech input");
+        };
+        assert!(input.voice.is_empty());
+        assert_eq!(input.format, "audio/wav");
+        args["voice"] = json!("unlisted");
+        let error = normalize(MediaKind::Speech, args, &synth, &Map::new())
+            .err()
+            .unwrap();
+        assert_eq!(error.detail.unwrap()["field"], "voice");
+    }
+
+    #[test]
+    fn video_rejects_routed_limits_before_pricing_and_defaults_to_no_audio() {
+        let video = engine(MediaKind::Video, &["video/mp4"]);
+        let args = json!({"provider":"fixture-provider", "model":"fixture-model", "prompt":"Bird", "aspect_ratio":"16:9", "duration_s":5});
+        let facts = [("limit.output_duration_ms".into(), json!(4_000))]
+            .into_iter()
+            .collect();
+        let error = normalize(MediaKind::Video, args.clone(), &video, &facts)
+            .err()
+            .unwrap();
+        assert_eq!(error.detail.unwrap()["field"], "duration_s");
+        let normalized = normalize(MediaKind::Video, args, &video, &Map::new())
+            .ok()
+            .unwrap();
+        let JobInput::Video(input) = normalized.input else {
+            panic!("expected video input");
+        };
+        assert_eq!(input.audio, Some(false));
+    }
+}

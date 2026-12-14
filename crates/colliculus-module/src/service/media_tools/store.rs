@@ -1,0 +1,206 @@
+use std::sync::{Arc, Mutex};
+
+use colliculus_core::store::{Migration, Store};
+use cortexkit_role_budget::VerdictRequest;
+use cortexkit_role_media::jobs::JobInput;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use subc_protocol::scope::ScopeSelector;
+
+use super::{admission::Subject, codes::Code, MediaKind};
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    module: "media_tasks",
+    version: 1,
+    sql: "CREATE TABLE media_tasks (
+        id TEXT PRIMARY KEY NOT NULL,
+        revision INTEGER NOT NULL,
+        record TEXT NOT NULL
+    );",
+}];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Status {
+    Checking,
+    Aborted,
+    Accepted,
+    WaitingApproval,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl Status {
+    pub fn visible(self) -> bool {
+        !matches!(self, Self::Checking | Self::Aborted)
+    }
+
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Task {
+    pub id: String,
+    #[serde(skip)]
+    pub revision: i64,
+    pub owner: Subject,
+    pub kind: MediaKind,
+    pub provider: String,
+    pub model: String,
+    pub input: Option<JobInput>,
+    pub count: u64,
+    pub priced: bool,
+    pub verdict_request: Option<VerdictRequest>,
+    pub status: Status,
+    pub card_id: Option<String>,
+    pub hold_id: Option<String>,
+    pub release_sent: bool,
+    pub open_attempted: bool,
+    pub visible_at_ms: Option<u64>,
+    pub next_reask_at_ms: Option<u64>,
+    pub terminal_at_ms: Option<u64>,
+    pub effect_acknowledged: bool,
+    pub settled_at_ms: Option<u64>,
+    pub code: Option<Code>,
+}
+
+impl Task {
+    pub fn scope(&self) -> &ScopeSelector {
+        &self.owner.scope
+    }
+
+    pub fn end(&mut self, status: Status, code: Option<Code>, now_ms: u64) {
+        self.status = status;
+        self.card_id = None;
+        self.next_reask_at_ms = None;
+        self.input = None;
+        self.terminal_at_ms = Some(now_ms);
+        self.code = code;
+    }
+
+    pub fn settle(&mut self, now_ms: u64) {
+        if self.effect_acknowledged && (self.hold_id.is_none() || self.release_sent) {
+            self.settled_at_ms.get_or_insert(now_ms);
+        }
+    }
+
+    pub fn reply(&self) -> Value {
+        let mut reply = json!({
+            "task_id": self.id, "kind": self.kind, "provider": self.provider, "model": self.model,
+            "status": self.status,
+        });
+        if let Some(request) = &self.verdict_request {
+            reply["est_cost_nanos"] = json!(request.est_cost_nanos);
+            reply["max_cost_nanos"] = json!(request.max_cost_nanos);
+        }
+        if let Some(card_id) = &self.card_id {
+            reply["card_id"] = json!(card_id);
+        }
+        if let Some(code) = self.code {
+            reply["code"] = json!(code.as_str());
+            reply["message"] = json!(code.message());
+        }
+        reply
+    }
+
+    pub fn instant_reply(&self) -> Value {
+        let mut reply = json!({"task_id": self.id, "status": self.status});
+        if let Some(card_id) = &self.card_id {
+            reply["card_id"] = json!(card_id);
+        }
+        reply
+    }
+}
+
+pub(super) struct Tasks(Arc<Mutex<Store>>);
+
+impl Tasks {
+    pub fn new(store: Arc<Mutex<Store>>) -> Result<Self, Code> {
+        store
+            .lock()
+            .map_err(|_| Code::TaskUnavailable)?
+            .migrate(MIGRATIONS)
+            .map_err(|_| Code::TaskUnavailable)?;
+        Ok(Self(store))
+    }
+
+    pub fn insert(&self, task: &Task) -> Result<(), Code> {
+        let record = serde_json::to_string(task).map_err(|_| Code::TaskUnavailable)?;
+        self.0
+            .lock()
+            .map_err(|_| Code::TaskUnavailable)?
+            .connection()
+            .execute(
+                "INSERT INTO media_tasks (id, revision, record) VALUES (?1, 0, ?2)",
+                (&task.id, record),
+            )
+            .map_err(|_| Code::TaskUnavailable)?;
+        Ok(())
+    }
+
+    /// State and its hold/approval fields must change together, even across a restart.
+    pub fn save(&self, task: &mut Task) -> Result<bool, Code> {
+        let record = serde_json::to_string(task).map_err(|_| Code::TaskUnavailable)?;
+        let changed = self.0.lock().map_err(|_| Code::TaskUnavailable)?.connection().execute(
+            "UPDATE media_tasks SET revision = revision + 1, record = ?1 WHERE id = ?2 AND revision = ?3",
+            (record, &task.id, task.revision),
+        ).map_err(|_| Code::TaskUnavailable)?;
+        if changed == 1 {
+            task.revision += 1;
+        }
+        Ok(changed == 1)
+    }
+
+    pub fn delete(&self, task: &Task) -> Result<bool, Code> {
+        let count = self
+            .0
+            .lock()
+            .map_err(|_| Code::TaskUnavailable)?
+            .connection()
+            .execute(
+                "DELETE FROM media_tasks WHERE id = ?1 AND revision = ?2",
+                (&task.id, task.revision),
+            )
+            .map_err(|_| Code::TaskUnavailable)?;
+        Ok(count == 1)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Task>, Code> {
+        Ok(self.read(Some(id))?.pop())
+    }
+
+    pub fn all(&self) -> Result<Vec<Task>, Code> {
+        self.read(None)
+    }
+
+    fn read(&self, id: Option<&str>) -> Result<Vec<Task>, Code> {
+        let error = |_| Code::TaskUnavailable;
+        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        let mut stmt = store
+            .connection()
+            .prepare(if id.is_some() {
+                "SELECT revision, record FROM media_tasks WHERE id = ?1"
+            } else {
+                "SELECT revision, record FROM media_tasks ORDER BY id"
+            })
+            .map_err(error)?;
+        let mut rows = match id {
+            Some(id) => stmt.query([id]),
+            None => stmt.query([]),
+        }
+        .map_err(error)?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next().map_err(error)? {
+            let record: String = row.get(1).map_err(error)?;
+            let mut task: Task =
+                serde_json::from_str(&record).map_err(|_| Code::TaskUnavailable)?;
+            task.revision = row.get(0).map_err(error)?;
+            tasks.push(task);
+        }
+        Ok(tasks)
+    }
+}

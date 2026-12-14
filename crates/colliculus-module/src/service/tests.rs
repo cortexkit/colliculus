@@ -557,14 +557,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         &json!({"manifest": manifest}),
     )
     .unwrap();
-    let catalog = expected_image_tool_catalog();
-    let tool = &catalog["tools"][0];
-    let mut tools = vec![json!({
-        "name":tool["name"], "description":tool["description"],
-        "execution_mode":tool["execution_mode"], "schema":tool["input_schema"],
-    })];
-    tools.extend(
-        [
+    let tools = [
+            "generate_image",
             "media_models",
             "generate_video",
             "generate_speech",
@@ -572,10 +566,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "media_task",
             "media_cancel",
         ]
-        .map(
-            |name| json!({"name":name, "execution_mode":"unfenceable", "schema":{"type":"object"}}),
-        ),
-    );
+        .map(|name| json!({"name":name, "execution_mode":"unfenceable", "schema":super::media_tools::schema(name)}));
     assert_eq!(
         manifest,
         json!({
@@ -599,13 +590,6 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "operation_delivery":{"realtime.watch":"watch"}
         })
     );
-}
-
-fn expected_image_tool_catalog() -> Value {
-    serde_json::from_str(include_str!(
-        "../../test-vectors/image-tool-peer-contracts/tool-catalog.generated.json"
-    ))
-    .unwrap()
 }
 
 /// The exact routing names Colliculus declares, pinned so a

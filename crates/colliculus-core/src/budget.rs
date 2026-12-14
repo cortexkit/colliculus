@@ -53,6 +53,10 @@ pub trait Owner: Send + Sync {
     /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
     async fn warm(&self) {}
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
+    /// Do not send an Alfonso media request to an owner that only serves stack verdicts.
+    async fn media_verdict(&self, _request: VerdictRequest) -> Result<Verdict, Unanswered> {
+        Err(Unanswered::Unavailable)
+    }
     async fn release(&self, request: ReleaseRequest);
 }
 
@@ -132,6 +136,28 @@ impl Budget {
             tracing::info!("spending tracker answering again; spend-limit checks resumed");
         }
         result
+    }
+
+    pub async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        if request.validate().is_err()
+            || !request
+                .media
+                .as_ref()
+                .is_some_and(|media| media.media_use == cortexkit_role_budget::MediaUse::Alfonso)
+        {
+            return Err(Unanswered::Unreadable);
+        }
+        if !client.warmed.swap(true, Ordering::AcqRel) {
+            let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
+        }
+        let verdict = tokio::time::timeout(BOUND, client.owner.media_verdict(request))
+            .await
+            .unwrap_or(Err(Unanswered::TimedOut));
+        if matches!(verdict, Err(Unanswered::Unavailable | Unanswered::TimedOut)) {
+            client.warmed.store(false, Ordering::Release);
+        }
+        verdict
     }
 
     pub async fn release(&self, hold_id: Option<String>) {
