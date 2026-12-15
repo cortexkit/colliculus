@@ -1,0 +1,205 @@
+[
+  {
+    "reply": {
+      "lost": [],
+      "unknown": []
+    },
+    "request": {
+      "method": "awaited_work.sync",
+      "params": {
+        "instance": "one",
+        "open": []
+      }
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "item": {
+        "card_id": "direct-approval",
+        "key": "direct-job",
+        "label": "Direct job",
+        "opened_at_ms": 10000,
+        "state": "open"
+      }
+    },
+    "request": {
+      "method": "awaited_work.open",
+      "params": {
+        "card_id": "direct-approval",
+        "instance": "one",
+        "key": "direct-job",
+        "label": "Direct job"
+      }
+    },
+    "scope_kind": "head"
+  },
+  {
+    "reply": {
+      "item": {
+        "key": "program-job",
+        "label": "Program job",
+        "opened_at_ms": 10000,
+        "state": "open"
+      }
+    },
+    "request": {
+      "method": "awaited_work.open",
+      "params": {
+        "instance": "one",
+        "key": "program-job",
+        "label": "Program job"
+      }
+    },
+    "scope_kind": "ephemeral"
+  },
+  {
+    "reply": {
+      "item": {
+        "card_id": "program-approval",
+        "key": "program-job",
+        "label": "Program job",
+        "opened_at_ms": 10000,
+        "state": "open"
+      }
+    },
+    "request": {
+      "method": "awaited_work.progress",
+      "params": {
+        "card_id": "program-approval",
+        "instance": "one",
+        "key": "program-job",
+        "text": "update"
+      }
+    },
+    "scope_kind": "ephemeral"
+  },
+  {
+    "reply": {
+      "items": [
+        {
+          "card_id": "direct-approval",
+          "key": "direct-job",
+          "label": "Direct job",
+          "opened_at_ms": 10000,
+          "state": "open"
+        },
+        {
+          "card_id": "program-approval",
+          "key": "program-job",
+          "label": "Program job",
+          "opened_at_ms": 10000,
+          "state": "open"
+        }
+      ]
+    },
+    "request": {
+      "method": "awaited_work.list",
+      "params": {}
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "item": {
+        "key": "direct-job",
+        "label": "Direct job",
+        "opened_at_ms": 10000,
+        "state": "open"
+      }
+    },
+    "request": {
+      "method": "awaited_work.progress",
+      "params": {
+        "instance": "one",
+        "key": "direct-job",
+        "text": "update"
+      }
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "items": [
+        {
+          "key": "direct-job",
+          "label": "Direct job",
+          "opened_at_ms": 10000,
+          "state": "open"
+        },
+        {
+          "card_id": "program-approval",
+          "key": "program-job",
+          "label": "Program job",
+          "opened_at_ms": 10000,
+          "state": "open"
+        }
+      ]
+    },
+    "request": {
+      "method": "awaited_work.list",
+      "params": {}
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "lost": [],
+      "unknown": [
+        "unknown-job"
+      ]
+    },
+    "request": {
+      "method": "awaited_work.sync",
+      "params": {
+        "instance": "two",
+        "open": [
+          "direct-job",
+          "program-job",
+          "unknown-job"
+        ]
+      }
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "item": {
+        "ended_at_ms": 10000,
+        "key": "program-job",
+        "label": "Program job",
+        "opened_at_ms": 10000,
+        "state": "done"
+      }
+    },
+    "request": {
+      "method": "awaited_work.finish",
+      "params": {
+        "instance": "two",
+        "key": "program-job",
+        "outcome": "done",
+        "summary": "result"
+      }
+    },
+    "scope_kind": null
+  },
+  {
+    "reply": {
+      "item": {
+        "ended_at_ms": 10000,
+        "key": "direct-job",
+        "label": "Direct job",
+        "opened_at_ms": 10000,
+        "state": "cancelled"
+      }
+    },
+    "request": {
+      "method": "awaited_work.cancel",
+      "params": {
+        "instance": "two",
+        "key": "direct-job"
+      }
+    },
+    "scope_kind": null
+  }
+]

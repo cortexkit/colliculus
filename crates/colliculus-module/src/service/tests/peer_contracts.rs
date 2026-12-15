@@ -160,3 +160,44 @@ fn awaited_work_samples_decode_all_operations_and_preserve_card_ids() {
     assert_eq!(sync[0].lost, ["work!42~"]);
     assert_eq!(list[0].items[0].key, "work!42~");
 }
+
+/// Prefrontal's real handler (tag `awaited-work-v1.0`), recorded byte for byte:
+/// every request decodes and validates, and every reply decodes as the type
+/// Voice and Media reads for that operation, keeping `card_id` where served.
+#[test]
+fn awaited_work_served_samples_decode_with_the_pinned_contract() {
+    let cases: Vec<Value> =
+        serde_json::from_slice(peer_sample!("awaited-work-v1/requests-and-replies.json")).unwrap();
+    assert_eq!(cases.len(), 10);
+    let mut cards = Vec::new();
+    for case in &cases {
+        let request: Request = serde_json::from_value(case["request"].clone()).unwrap();
+        request.validate().unwrap();
+        let reply = case["reply"].clone();
+        match case["request"]["method"].as_str().unwrap() {
+            "awaited_work.sync" => {
+                serde_json::from_value::<SyncReply>(reply).unwrap();
+            }
+            "awaited_work.list" => {
+                serde_json::from_value::<ListReply>(reply).unwrap();
+            }
+            _ => {
+                let item: ItemReply = serde_json::from_value(reply).unwrap();
+                cards.push(item.item.card_id);
+            }
+        }
+    }
+    // open with a card, open without, progress setting one, progress
+    // clearing one, then finish and cancel (both clear).
+    assert_eq!(
+        cards,
+        [
+            Some("direct-approval".into()),
+            None,
+            Some("program-approval".into()),
+            None,
+            None,
+            None
+        ]
+    );
+}
