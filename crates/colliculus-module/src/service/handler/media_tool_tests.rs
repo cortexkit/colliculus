@@ -14,8 +14,8 @@ use colliculus_core::{
     store::Store,
 };
 use cortexkit_role_budget::{
-    Covers, MediaRule, MediaScope, Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit,
-    Verdict, VerdictRequest,
+    ApprovalCard, Covers, MediaRule, MediaScope, Period, ReleaseReply, ReleaseRequest, Scope,
+    SpendLimit, Verdict, VerdictReply, VerdictRequest,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
@@ -77,6 +77,11 @@ impl From<Verdict> for Reply {
     }
 }
 
+fn filed(verdict: Verdict, elicitation_id: &str) -> Reply {
+    Reply::Wire(json!({"result": VerdictReply::new(verdict)
+        .with_approval(ApprovalCard::new(elicitation_id))}))
+}
+
 struct Fake {
     store: Arc<Mutex<Store>>,
     engine: Engine,
@@ -102,7 +107,11 @@ impl Fake {
         self.events.lock().unwrap().push(event.into());
     }
 
-    async fn verdict(&self, request: VerdictRequest, media: bool) -> Result<Verdict, Unanswered> {
+    async fn verdict(
+        &self,
+        request: VerdictRequest,
+        media: bool,
+    ) -> Result<VerdictReply, Unanswered> {
         self.event(if media {
             "media.verdict"
         } else {
@@ -142,8 +151,12 @@ impl Fake {
             .pop_front()
             .expect("unexpected verdict call");
         match reply {
+            Reply::Wire(value) if media => {
+                crate::budget::decode_media_verdict(Ok(serde_json::to_vec(&value).unwrap()))
+            }
             Reply::Wire(value) => {
                 cortexkit_role_budget::decode_verdict_reply(&serde_json::to_vec(&value).unwrap())
+                    .map(VerdictReply::new)
                     .map_err(|error| match error {
                         cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => {
                             Unanswered::Refused(code)
@@ -156,7 +169,7 @@ impl Fake {
             Reply::Blocked(verdict) => {
                 self.entered.notify_one();
                 self.resume.notified().await;
-                Ok(verdict)
+                Ok(VerdictReply::new(verdict))
             }
         }
     }
@@ -165,9 +178,11 @@ impl Fake {
 #[async_trait]
 impl Owner for Fake {
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
-        self.verdict(request, false).await
+        self.verdict(request, false)
+            .await
+            .map(|reply| reply.verdict)
     }
-    async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         self.verdict(request, true).await
     }
     async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
@@ -287,7 +302,7 @@ impl PeerTransport for Fake {
                 assert_eq!(row["status"], "checking");
                 assert_eq!(row["open_attempted"], true);
                 if self.open_failure.load(Ordering::SeqCst) != 0 {
-                    if row["card_id"] == "handoff-card" {
+                    if row["card_id"] == "el_handoff" {
                         assert!(row["hold_id"].is_null());
                     } else {
                         assert_eq!(row["hold_id"], "handoff-hold");
@@ -854,7 +869,7 @@ async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
         true,
         true,
         vec![
-            ask("example-card").into(),
+            filed(ask("budget-example"), "example-card"),
             Verdict::allow_with_hold("fixture-hold", 60_000).into(),
         ],
     );
@@ -901,7 +916,10 @@ async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
         false,
         true,
         true,
-        vec![ask("example-denied-card").into(), declined().into()],
+        vec![
+            filed(ask("declined-card"), "el_denied"),
+            filed(declined(), "el_denied"),
+        ],
     );
     denied.attach_lane();
     let (error, denied_reply) = denied.image().await;
@@ -1123,18 +1141,23 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
             "accepted",
             None,
         ),
-        (ask("ask-card").into(), "waiting_approval", Some("ask-card")),
+        (ask("budget-ask").into(), "waiting_approval", None),
         (
-            pending("limit-card").into(),
+            filed(ask("budget-ask"), "el_ask"),
             "waiting_approval",
-            Some("limit-card"),
+            Some("el_ask"),
+        ),
+        (
+            filed(pending("budget-limit"), "el_limit"),
+            "waiting_approval",
+            Some("el_limit"),
         ),
         (
             Verdict::Refuse { limit: limit() }.into(),
             "spend_limit_reached",
             None,
         ),
-        (declined().into(), "declined", None),
+        (filed(declined(), "el_denied"), "declined", None),
         (Reply::Absent, "spend_check_unavailable", None),
         (Reply::Withheld, "spend_check_unavailable", None),
         (pending_without_card(), "spend_check_unavailable", None),
@@ -1163,6 +1186,7 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
             let id = answer["task_id"].as_str().unwrap();
             let (_, status) = f.head("media_task", json!({"task_id":id})).await;
             assert_eq!(status["status"], expected);
+            assert_eq!(status.get("card_id").and_then(Value::as_str), card);
             assert_eq!(status["est_cost_nanos"], 250);
             assert_eq!(status["max_cost_nanos"], 250);
             assert_eq!(f.rows(), 1);
@@ -1283,7 +1307,12 @@ async fn timed_out_release_retries_until_an_acknowledgement_even_after_item_canc
 
 #[tokio::test(start_paused = true)]
 async fn aborted_open_retries_cancel_without_restart() {
-    let f = Fixture::new(false, true, true, vec![ask("handoff-card").into()]);
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![filed(ask("budget-handoff"), "el_handoff")],
+    );
     f.fake.open_failure.store(2, Ordering::SeqCst);
     f.fake.cancel_failure.store(true, Ordering::SeqCst);
     assert_eq!(f.image().await.0.as_deref(), Some("task_unavailable"));
@@ -1341,7 +1370,7 @@ async fn one_permanent_step_failure_does_not_prevent_the_next_reask() {
         vec![
             ask("first").into(),
             ask("second").into(),
-            ask("still-waiting").into(),
+            filed(ask("still-waiting"), "el_still_waiting"),
         ],
     );
     f.image().await;
@@ -1371,8 +1400,8 @@ async fn one_permanent_step_failure_does_not_prevent_the_next_reask() {
             [],
         )
         .unwrap();
-    assert_eq!(f.handler.next_media_timer().unwrap(), Some(30_000));
-    f.tick(30_000).await;
+    assert_eq!(f.handler.next_media_timer().unwrap(), Some(5_000));
+    f.tick(5_000).await;
     assert_eq!(record(&f.fake.store, bad).unwrap()["status"], "failed");
     assert_eq!(
         record(&f.fake.store, bad).unwrap()["code"],
@@ -1380,7 +1409,7 @@ async fn one_permanent_step_failure_does_not_prevent_the_next_reask() {
     );
     assert_eq!(
         record(&f.fake.store, other).unwrap()["card_id"],
-        "still-waiting"
+        "el_still_waiting"
     );
     assert_eq!(f.fake.requests.lock().unwrap()[2].request_id, *other);
 }
@@ -1392,10 +1421,12 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
         true,
         true,
         vec![
-            ask("initial").into(),
-            ask("second").into(),
-            pending("third").into(),
-            pending("third").into(),
+            ask("budget-initial").into(),
+            filed(ask("budget-initial"), "el_first"),
+            filed(pending("budget-second"), "el_second"),
+            filed(pending("budget-second"), "el_second"),
+            pending("budget-third").into(),
+            filed(pending("budget-third"), "el_third"),
             Reply::Absent,
             pending_without_card(),
             Reply::Withheld,
@@ -1405,34 +1436,61 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
     let (error, reply) = f.image().await;
     assert_eq!(error, None);
     let id = reply["task_id"].as_str().unwrap();
-    f.tick(29_999).await;
-    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
-    for (now, card) in [
-        (30_000, "second"),
-        (60_000, "third"),
-        (90_000, "third"),
-        (120_000, "third"),
-        (150_000, "third"),
-        (180_000, "third"),
-    ] {
+    assert!(reply.get("card_id").is_none());
+    {
+        let opened = f.fake.opened.lock().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].get("card_id").is_none());
+    }
+    for (index, (now, card, progress_count)) in [
+        (5_000, Some("el_first"), 1),
+        (35_000, Some("el_second"), 2),
+        (65_000, Some("el_second"), 2),
+        (95_000, None, 3),
+        (125_000, Some("el_third"), 4),
+        (155_000, Some("el_third"), 4),
+        (185_000, Some("el_third"), 4),
+        (215_000, Some("el_third"), 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.tick(now - 1).await;
+        assert_eq!(f.fake.requests.lock().unwrap().len(), index + 1);
         f.tick(now).await;
+        assert_eq!(f.fake.requests.lock().unwrap().len(), index + 2);
         let (_, row) = f.head("media_task", json!({"task_id":id})).await;
         assert_eq!(row["status"], "waiting_approval");
-        assert_eq!(row["card_id"], card);
+        assert_eq!(row.get("card_id"), card.map(|id| json!(id)).as_ref());
+        assert_eq!(f.fake.progress.lock().unwrap().len(), progress_count);
     }
-    f.tick(210_000).await;
+    f.tick(244_999).await;
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 9);
+    f.tick(245_000).await;
     let row = record(&f.fake.store, id).unwrap();
     assert_eq!(row["status"], "running");
     assert_eq!(row["hold_id"], "approved-hold");
     assert!(row["card_id"].is_null());
     let requests = f.fake.requests.lock().unwrap();
-    assert_eq!(requests.len(), 8);
-    assert!(requests.iter().all(|request| request == &requests[0]));
+    assert_eq!(requests.len(), 10);
+    let first = serde_json::to_vec(&requests[0]).unwrap();
+    assert!(requests
+        .iter()
+        .all(|request| serde_json::to_vec(request).unwrap() == first));
     let progress = f.fake.progress.lock().unwrap();
-    // The approval's progress carries no card, which clears the item's link to it.
+    // Both an unfiled replacement and an approval remove the item's link.
     assert_eq!(
-        progress.iter().map(|p| &p["card_id"]).collect::<Vec<_>>(),
-        [&json!("second"), &json!("third"), &Value::Null]
+        progress
+            .iter()
+            .map(|p| p.get("card_id"))
+            .collect::<Vec<_>>(),
+        [
+            Some(&json!("el_first")),
+            Some(&json!("el_second")),
+            None,
+            Some(&json!("el_third")),
+            None
+        ]
     );
 }
 
@@ -1510,11 +1568,11 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
     for failure in [1, 2] {
         for allow in [true, false] {
             let verdict = if allow {
-                Verdict::allow_with_hold("handoff-hold", 60_000)
+                Verdict::allow_with_hold("handoff-hold", 60_000).into()
             } else {
-                ask("handoff-card")
+                filed(ask("budget-handoff"), "el_handoff")
             };
-            let f = Fixture::new(false, true, true, vec![verdict.into()]);
+            let f = Fixture::new(false, true, true, vec![verdict]);
             f.fake.open_failure.store(failure, Ordering::SeqCst);
             let (code, detail) = f.image().await;
             assert_eq!(code.as_deref(), Some("task_unavailable"));
@@ -1554,7 +1612,15 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
 
 #[tokio::test(start_paused = true)]
 async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_optional() {
-    let f = Fixture::new(false, true, true, vec![ask("display-card").into()]);
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            filed(ask("budget-display"), "el_display"),
+            filed(ask("budget-next"), "el_next"),
+        ],
+    );
     f.fake.without_card_tag.store(true, Ordering::SeqCst);
     f.fake.block_open.store(true, Ordering::SeqCst);
     let observe = async {
@@ -1572,7 +1638,14 @@ async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_opti
     let ((code, reply), ()) = tokio::join!(f.image(), observe);
     assert_eq!(code, None);
     assert_eq!(reply["status"], "waiting_approval");
-    assert_eq!(reply["card_id"], "display-card");
+    assert_eq!(reply["card_id"], "el_display");
+    f.tick(5_000).await;
+    let id = reply["task_id"].as_str().unwrap();
+    let waiting = sample_status(&f, id, "waiting_approval").await;
+    assert_eq!(waiting["card_id"], "el_next");
+    let progress = f.fake.progress.lock().unwrap();
+    assert_eq!(progress.len(), 1);
+    assert!(progress[0].get("card_id").is_none());
 }
 
 #[tokio::test]

@@ -365,7 +365,7 @@ impl MediaTools {
                 Status::Accepted
             }
             Answer::Wait(card) => {
-                task.card_id = Some(card);
+                task.card_id = card;
                 Status::WaitingApproval
             }
             Answer::Fail(code) => {
@@ -505,7 +505,7 @@ impl MediaTools {
         task.status = visibility;
         task.visible_at_ms = Some(now);
         task.next_reask_at_ms =
-            (visibility == Status::WaitingApproval).then(|| verdict::next_reask(now));
+            (visibility == Status::WaitingApproval).then(|| verdict::first_reask(now));
         if !self.tasks.save(task)? {
             return Err(Code::TaskUnavailable);
         }

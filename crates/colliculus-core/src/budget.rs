@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use cortexkit_role_budget::{
-    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict, VerdictRequest,
+    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
 };
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
@@ -62,7 +62,7 @@ pub trait Owner: Send + Sync {
     async fn warm(&self) {}
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
     /// Do not send an Alfonso media request to an owner that only serves stack verdicts.
-    async fn media_verdict(&self, _request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn media_verdict(&self, _request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         Err(Unanswered::Unavailable)
     }
     async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered>;
@@ -157,7 +157,7 @@ impl Budget {
         result
     }
 
-    pub async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
             || !request

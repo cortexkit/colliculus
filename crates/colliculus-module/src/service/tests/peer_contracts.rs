@@ -50,6 +50,31 @@ fn spending_tracker_samples_decode_with_the_pinned_budget_contract() {
 }
 
 #[test]
+fn spending_tracker_media_decoder_preserves_filed_approval_ids() {
+    let decode = |bytes: &[u8]| {
+        let exchange: Value = serde_json::from_slice(bytes).unwrap();
+        crate::budget::decode_media_verdict(Ok(serde_json::to_vec(&exchange["reply"]).unwrap()))
+            .unwrap()
+    };
+
+    let before_filing = decode(peer_sample!(
+        "budget-approval-v1/limit-pending-before-filing.json"
+    ));
+    let filed = decode(peer_sample!("budget-approval-v1/limit-pending-filed.json"));
+    assert!(matches!(before_filing.verdict, Verdict::Pending { .. }));
+    assert_eq!(before_filing.verdict, filed.verdict);
+    assert_eq!(before_filing.approval, None);
+    assert_eq!(filed.approval.unwrap().elicitation_id, "el_1");
+
+    let ask = decode(peer_sample!("budget-approval-v1/media-ask-filed.json"));
+    let declined = decode(peer_sample!("budget-approval-v1/media-declined-filed.json"));
+    assert!(matches!(ask.verdict, Verdict::Ask { .. }));
+    assert!(matches!(declined.verdict, Verdict::Declined { .. }));
+    assert_eq!(ask.approval, declined.approval);
+    assert_eq!(ask.approval.unwrap().elicitation_id, "el_2");
+}
+
+#[test]
 fn routing_media_choices_samples_decode_and_match_their_requests() {
     let vectors: Value =
         serde_json::from_slice(peer_sample!("route-media-choices/route-media-choices.json"))

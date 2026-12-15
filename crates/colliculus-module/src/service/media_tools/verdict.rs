@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use colliculus_core::budget::Unanswered;
-use cortexkit_role_budget::Verdict;
+use cortexkit_role_budget::{Verdict, VerdictReply};
 
 use super::{
     admission::MediaTools,
@@ -10,27 +10,35 @@ use super::{
 };
 
 pub(super) const REASK_INTERVAL: Duration = Duration::from_secs(30);
+const FIRST_REASK_DELAY: Duration = Duration::from_secs(5);
 pub(super) const APPROVAL_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) enum Answer {
     Allow(Option<String>),
-    Wait(String),
+    Wait(Option<String>),
     Fail(Code),
     Unknown,
 }
 
-impl From<Result<Verdict, Unanswered>> for Answer {
-    fn from(result: Result<Verdict, Unanswered>) -> Self {
-        match result {
-            Ok(Verdict::Allow { hold_id, .. }) => Self::Allow(hold_id),
-            Ok(Verdict::Ask { card_id, .. } | Verdict::Pending { card_id, .. }) => {
-                Self::Wait(card_id)
+impl From<Result<VerdictReply, Unanswered>> for Answer {
+    fn from(result: Result<VerdictReply, Unanswered>) -> Self {
+        let Ok(reply) = result else {
+            return Self::Unknown;
+        };
+        match reply.verdict {
+            Verdict::Allow { hold_id, .. } => Self::Allow(hold_id),
+            Verdict::Ask { .. } | Verdict::Pending { .. } => {
+                Self::Wait(reply.approval.map(|card| card.elicitation_id))
             }
-            Ok(Verdict::Refuse { .. }) => Self::Fail(Code::SpendLimitReached),
-            Ok(Verdict::Declined { .. }) => Self::Fail(Code::Declined),
+            Verdict::Refuse { .. } => Self::Fail(Code::SpendLimitReached),
+            Verdict::Declined { .. } => Self::Fail(Code::Declined),
             _ => Self::Unknown,
         }
     }
+}
+
+pub(super) fn first_reask(now: u64) -> u64 {
+    now.saturating_add(FIRST_REASK_DELAY.as_millis() as u64)
 }
 
 pub(super) fn next_reask(now: u64) -> u64 {
@@ -95,8 +103,8 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
         return Ok(());
     }
     match answer {
-        Answer::Wait(card) if task.card_id.as_ref() != Some(&card) => {
-            task.card_id = Some(card);
+        Answer::Wait(card) if task.card_id != card => {
+            task.card_id = card;
             if tools.tasks.save(task)? {
                 tools.progress(task, "Waiting for media approval.").await;
             }

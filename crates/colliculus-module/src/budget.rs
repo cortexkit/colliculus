@@ -17,7 +17,7 @@ use colliculus_engines::rows::{
     EngineRow,
 };
 use cortexkit_role_budget::{
-    ReleaseReply, ReleaseRequest, Verdict, VerdictRequest, CONTRACT, RELEASE, VERDICT,
+    ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest, CONTRACT, RELEASE, VERDICT,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -82,10 +82,10 @@ impl Owner for SpendingTracker {
         decode_verdict(self.transport.call(VERDICT, params).await)
     }
 
-    async fn media_verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         let transport = self.warmable.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
-        decode_verdict(
+        decode_media_verdict(
             transport
                 .call_requiring(
                     cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
@@ -108,6 +108,15 @@ impl Owner for SpendingTracker {
 
 fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
     decode_reply(reply, cortexkit_role_budget::decode_verdict_reply)
+}
+
+pub(crate) fn decode_media_verdict(
+    reply: Result<Vec<u8>, PeerError>,
+) -> Result<VerdictReply, Unanswered> {
+    decode_reply(
+        reply,
+        cortexkit_role_budget::decode_verdict_reply_with_approval,
+    )
 }
 
 fn decode_reply<T>(
