@@ -859,11 +859,11 @@ async fn tool_views_serves_a_bare_hand_off_view() {
             "required":["said"], "additionalProperties":false
         })
     );
-    assert_eq!(view.template_revision, 4);
+    assert_eq!(view.template_revision, 3);
     for template in [&view.template.row, &view.template.page] {
         assert_eq!(
             template["catalog"],
-            json!({"version":"1.1", "digest":"sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"})
+            json!({"version":"1.1", "digest":"sha256:fca1248f9ad2f6247c80fcb24fb139bd78605390c41e4b4c1de8df96a1e72ecb"})
         );
     }
     assert_eq!(
