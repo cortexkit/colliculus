@@ -47,6 +47,7 @@ from that. `media_task` shows the amounts for your actual request.
 
 The person's spending rules decide whether a task starts at once or waits for
 their approval.
+
 ## Follow the task
 
 A successful start replies with `{task_id, status}` and sometimes `card_id`.
