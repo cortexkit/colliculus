@@ -732,11 +732,35 @@ async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_to
     assert_eq!(pinned.capability_guides, catalog.capability_guides);
     assert_ne!(pinned.catalog_digest, catalog.catalog_digest);
 
-    let (error, answer) = f.head("tool.catalog", json!({"params":{}})).await;
+    // Without `params.tools` the head catalog is the full set, as the contract requires:
+    // `params.tools` only narrows it.
+    for request in [json!({"params":{}}), json!({"params":{},"preset":"head"})] {
+        let (error, answer) = f.head("tool.catalog", request).await;
+        assert_eq!(error, None);
+        let full: CatalogAnswer = serde_json::from_value(answer).unwrap();
+        assert_eq!(full.tools, catalog.tools);
+        assert_eq!(full.capability_guides, catalog.capability_guides);
+        assert_eq!(full.catalog_digest, catalog.catalog_digest);
+    }
+    // A worker can't own a media task, so its plan gets no media tools.
+    let (error, answer) = f
+        .head("tool.catalog", json!({"params":{},"preset":"worker"}))
+        .await;
     assert_eq!(error, None);
-    let omitted: CatalogAnswer = serde_json::from_value(answer).unwrap();
-    assert!(omitted.tools.is_empty());
-    assert!(omitted.capability_guides.is_empty());
+    let worker: CatalogAnswer = serde_json::from_value(answer).unwrap();
+    assert!(worker.tools.is_empty());
+    assert!(worker.capability_guides.is_empty());
+    for (request, field) in [
+        (
+            json!({"params":{"tools":["generate_image"]},"preset":"worker"}),
+            "params.tools[0]",
+        ),
+        (json!({"params":{},"preset":"session"}), "preset"),
+    ] {
+        let (error, detail) = f.head("tool.catalog", request).await;
+        assert_eq!(error.as_deref(), Some("invalid_request"));
+        assert_eq!(detail["field"], field);
+    }
     for (params, field) in [
         (json!({"tools":[]}), "params.tools"),
         (json!({"tools":["unknown"]}), "params.tools[0]"),

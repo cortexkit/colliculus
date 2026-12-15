@@ -892,7 +892,7 @@ async fn tool_views_serves_a_bare_hand_off_view() {
 }
 
 #[tokio::test]
-async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
+async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation() {
     use cortexkit_role_tool_provider::{catalog::CatalogAnswer, describe::check_describe};
 
     let daemon = Daemon::new().await;
@@ -905,8 +905,8 @@ async fn tool_catalog_requires_tool_names_and_describes_the_view_operation() {
     assert_eq!(response.header.ty, FrameType::Response);
     let full: Value = serde_json::from_slice(&response.body).unwrap();
     let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
-    assert!(catalog.tools.is_empty());
-    assert!(catalog.capability_guides.is_empty());
+    assert_eq!(catalog.tools.len(), 7);
+    assert_eq!(catalog.capability_guides.len(), 2);
     assert!(full.get("presets").is_none());
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());

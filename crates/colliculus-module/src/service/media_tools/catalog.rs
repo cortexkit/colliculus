@@ -2,6 +2,7 @@ use std::fmt::Write;
 
 use cortexkit_role_tool_provider::{
     catalog::{schema_digest, select_direct, select_tools, CapabilityGuide, CatalogTool},
+    errors::invalid_request,
     reply_custody::ExecutionMode,
 };
 use serde_json::{json, Map, Value};
@@ -24,26 +25,29 @@ const IMAGE_TOOLS: [&str; 4] = [
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
 pub(in crate::service) fn select(
+    preset: Option<&str>,
     params: &Map<String, Value>,
 ) -> Result<(Vec<CatalogTool>, Guides), ErrorBody> {
-    let catalog: Vec<_> = NAMES.iter().map(|name| tool(name)).collect();
+    let enabled = |name: &&&str| TRANSCRIPTION_ENABLED || **name != "transcribe_audio";
+    let catalog: Vec<_> = match preset {
+        None | Some("head") => NAMES
+            .iter()
+            .filter(enabled)
+            .map(|name| tool(name))
+            .collect(),
+        // A media task belongs to an Alfonso's head, so a worker's plan gets no media tools.
+        Some("worker") => Vec::new(),
+        Some(_) => return Err(invalid_request("preset", "unknown preset")),
+    };
     let selected = select_tools(params, &catalog)?;
     let direct = select_direct(params, &selected)?;
-    // The provider helper defaults to all tools, but media requires an explicit selection.
-    if !params.contains_key("tools") {
-        return Ok((Vec::new(), Guides::new()));
-    }
-    let enabled = |tool: &&CatalogTool| TRANSCRIPTION_ENABLED || tool.name != "transcribe_audio";
     let mut guides = Guides::new();
     for tool in &selected {
-        if !enabled(tool) {
-            continue;
-        }
         for tag in &tool.capabilities {
             guides.entry(tag.clone()).or_insert_with(guide);
         }
     }
-    let tools = direct.into_iter().filter(enabled).cloned().collect();
+    let tools = direct.into_iter().cloned().collect();
     Ok((tools, guides))
 }
 

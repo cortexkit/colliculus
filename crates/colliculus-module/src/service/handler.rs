@@ -1242,7 +1242,7 @@ fn tool_catalog(args: Value, image_tools_enabled: bool) -> Result<Vec<u8>, Error
     let request: CatalogRequest = serde_json::from_value(args)
         .map_err(|_| invalid_request("arguments", "expected catalog arguments"))?;
     let (tools, guides) = if image_tools_enabled {
-        media_tools::catalog::select(&request.params)?
+        media_tools::catalog::select(request.preset.as_deref(), &request.params)?
     } else {
         (Vec::new(), Default::default())
     };
