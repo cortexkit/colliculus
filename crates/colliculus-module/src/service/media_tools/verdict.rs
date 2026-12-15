@@ -53,7 +53,7 @@ pub(super) fn expired(task: &Task, now: u64) -> bool {
 
 pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -> Result<(), Code> {
     if let Answer::Allow(hold) = answer {
-        let _action = tools.actions.lock().await;
+        let action = tools.actions.lock().await;
         let now = tools.clock.now_ms();
         let Some(mut current) = tools.tasks.get(&task.id)? else {
             return Ok(());
@@ -62,9 +62,16 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             current.status = Status::Running;
             current.run.started_at_ms = Some(now);
             current.hold_id = hold;
-            current.card_id = None;
+            let had_card = current.card_id.take().is_some();
             current.next_reask_at_ms = None;
-            return tools.save_task(&mut current);
+            tools.save_task(&mut current)?;
+            drop(action);
+            if had_card {
+                // The awaited-work item keeps its card until a progress without one, and
+                // the apps link the item to the card until then.
+                tools.progress(&current, "Approved. Making it now.").await;
+            }
+            return Ok(());
         }
         if current.status == Status::WaitingApproval {
             current.end(Status::Failed, Some(Code::ApprovalExpired), now);

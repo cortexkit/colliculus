@@ -1429,9 +1429,10 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
     assert_eq!(requests.len(), 8);
     assert!(requests.iter().all(|request| request == &requests[0]));
     let progress = f.fake.progress.lock().unwrap();
+    // The approval's progress carries no card, which clears the item's link to it.
     assert_eq!(
         progress.iter().map(|p| &p["card_id"]).collect::<Vec<_>>(),
-        [&json!("second"), &json!("third")]
+        [&json!("second"), &json!("third"), &Value::Null]
     );
 }
 

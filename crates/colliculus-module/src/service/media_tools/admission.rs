@@ -592,12 +592,14 @@ impl MediaTools {
         verdict::apply(self, task, answer).await
     }
 
+    /// Sends progress on a waiting or just-approved task. The item's card follows the
+    /// task: a running task has none, so its progress clears the card.
     pub(super) async fn progress(&self, task: &Task, text: &str) {
         let _gate = self.actions.lock().await;
         let Ok(Some(mut task)) = self.tasks.get(&task.id) else {
             return;
         };
-        if task.status != Status::WaitingApproval {
+        if !matches!(task.status, Status::WaitingApproval | Status::Running) {
             return;
         }
         let deadline = Instant::now() + PEER_BOUND;
