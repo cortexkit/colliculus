@@ -124,6 +124,8 @@ pub(super) fn manifest_for(
             .map_err(|error| internal_error(&error.to_string()))?
             .module_name(Some("Colliculus".into()))
             .map_err(|error| internal_error(&error.to_string()))?
+            .icon("mic")
+            .map_err(|error| internal_error(&error.to_string()))?
             .registration_channel(true)
             // Colliculus loads no plugins or other third-party code in its process.
             .hosts_third_party_code(false)

@@ -405,6 +405,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     // The name the apps show for this module, from the fleet's naming list.
     assert_eq!(manifest.display_name.as_deref(), Some("Voice and Media"));
     assert_eq!(manifest.module_name.as_deref(), Some("Colliculus"));
+    // The Lucide icon the apps show beside that name.
+    assert_eq!(manifest.icon.as_deref(), Some("mic"));
     assert_eq!(manifest.registration_channel, Some(true));
     let declaration = &manifest.role_declarations["media-provider/v1"];
     let describe = serde_json::to_value(crate::describe::describe().unwrap()).unwrap();
@@ -570,7 +572,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
     assert_eq!(
         manifest,
         json!({
-            "module_id":"colliculus", "display_name":"Voice and Media", "module_name":"Colliculus", "module_version":env!("CARGO_PKG_VERSION"),
+            "module_id":"colliculus", "display_name":"Voice and Media", "module_name":"Colliculus", "icon":"mic", "module_version":env!("CARGO_PKG_VERSION"),
             "protocol_ver":subc_protocol::PROTOCOL_VERSION,
             "registration_channel":true,
             "hosts_third_party_code":false,
