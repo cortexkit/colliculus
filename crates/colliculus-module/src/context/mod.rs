@@ -52,7 +52,6 @@ pub fn with_directory(
         inputs,
         clock,
         ContextConfig {
-            context_readers: config.context_readers.clone(),
             privacy: config.privacy.clone(),
             pack_max_bytes: config.pack_max_bytes,
         },

@@ -19,6 +19,9 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+// Spending Tracker is the only module that reads and acknowledges the usage feed.
+const USAGE_READER: &str = "reserved:astrocyte";
+
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
         module: "usage",
@@ -51,6 +54,10 @@ enum AttemptAdmission<'a> {
 }
 
 impl Usage {
+    pub fn for_spending_tracker(store: Arc<Mutex<Store>>) -> Self {
+        Self::new(store, USAGE_READER.into())
+    }
+
     pub fn new(store: Arc<Mutex<Store>>, usage_reader: String) -> Self {
         Self {
             store,

@@ -1,7 +1,7 @@
 use super::*;
 use colliculus_engines::engine::Engine as EngineAdapter;
 use colliculus_module::{
-    service::{assemble, AssemblyInputs},
+    service::{assemble, assemble_with_usage_reader, AssemblyInputs},
     vault::ScopedVault,
 };
 
@@ -66,7 +66,7 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         &config,
     ));
     let runner = fixtures.runner.clone();
-    assemble(AssemblyInputs {
+    let inputs = AssemblyInputs {
         voice_front: Some(colliculus_module::realtime::VoiceFrontInputs {
             directory: Arc::new(colliculus_module::context::DirectoryInputs::new(
                 fixtures.inputs.clone(),
@@ -138,6 +138,10 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         catalog,
         facts,
         config,
-    })
+    };
+    match fixtures.usage_reader.read().unwrap().clone() {
+        Some(reader) => assemble_with_usage_reader(inputs, reader),
+        None => assemble(inputs),
+    }
     .expect("real service assembly")
 }

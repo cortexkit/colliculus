@@ -76,10 +76,7 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
             LatencyClass::Batch,
         )
         .with_sizes(vec!["small".into()])],
-        config: Config {
-            usage_reader: "reader".into(),
-            ..Config::default()
-        },
+        config: Config::default(),
     })
     .unwrap();
     services.routing.role_describe().await.unwrap();
@@ -126,9 +123,18 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
     services.routing.settle().await.unwrap();
     assert_eq!(peer.calls(), calls);
     assert_eq!(vault.calls(), [crate::peers::fake::VaultCall::List]);
+    assert_eq!(
+        services
+            .usage
+            .read("reader", UsageReadRequest::new(100))
+            .await
+            .unwrap_err()
+            .code,
+        "feed_not_admitted"
+    );
     assert!(services
         .usage
-        .read("reader", UsageReadRequest::new(100))
+        .read("reserved:astrocyte", UsageReadRequest::new(100))
         .await
         .unwrap()
         .entries
@@ -830,12 +836,6 @@ async fn only_the_desktop_app_reads_name_lists_under_its_own_entry() {
         principals,
         ["operator_app:alfonso-desktop", "direct", "direct", "direct"]
     );
-    // The default reader list admits the app's entry, never bare `direct`.
-    let readers = crate::config::Config::default().context_readers;
-    assert!(readers
-        .iter()
-        .any(|reader| reader == super::DESKTOP_APP_READER));
-    assert!(!readers.iter().any(|reader| reader == "direct"));
 }
 
 #[tokio::test]

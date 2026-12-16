@@ -1,3 +1,4 @@
+use colliculus_engines::openai::realtime::CALL_VOICES;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use subc_client_rs::config::Schema;
@@ -7,6 +8,10 @@ const IDENTIFIER: &str = r"^[^\s\p{Cc}]{1,256}$";
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 
 pub(super) fn document() -> Value {
+    let voices: Vec<_> = CALL_VOICES
+        .iter()
+        .map(|(voice, title)| json!({"const": voice, "title": title}))
+        .collect();
     let mut document = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Voice and Media",
@@ -18,26 +23,25 @@ pub(super) fn document() -> Value {
             "privacy": {
                 "type": "object",
                 "title": "Privacy",
+                "x-ck-level": "simple",
                 "unevaluatedProperties": false,
                 "properties": {
-                    "transcribe": with_safety_levels(privacy_rule(
+                    "transcribe": with_safety_levels(speech_privacy_rule(
                         "Voice messages and Alfonso transcripts",
                         "Controls privacy for voice messages and audio Alfonso transcribes.",
                         "Choose whether voice message audio or audio Alfonso transcribes can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
-                        true,
                     ), SafetyLines {
                         media_loose: "Voice messages and Alfonso transcripts can use cloud speech engines",
                         media_tight: "Audio for voice messages and Alfonso transcripts stays on your devices",
                         names_loose: "Agent names go with voice messages for better transcripts",
                         names_tight: "Agent names never go with voice messages",
                     }),
-                    "stream_transcribe": with_safety_levels(privacy_rule(
+                    "stream_transcribe": with_safety_levels(speech_privacy_rule(
                         "Live dictation",
                         "Controls privacy for live dictation.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with live dictation.",
-                        true,
                     ), SafetyLines {
                         media_loose: "Live dictation uses cloud speech engines",
                         media_tight: "Live dictation stays on your devices",
@@ -46,20 +50,20 @@ pub(super) fn document() -> Value {
                     }),
                 },
                 "patternProperties": {
-                    "^(synthesize|video|realtime)$": privacy_rule(
+                    "^(synthesize|video|realtime)$": optional_media_privacy_rule(
                         "Other media",
                         "Override privacy for this type of media.",
                         "Choose whether media can go to a cloud engine or stays on your devices.",
-                        "Allow the name list to go to a cloud engine with this media.",
-                        false,
                     ),
                 },
             },
             "voice_front_voice": {"type": "string", "default": "marin", "title": "Call voice",
-                "description": "Choose the voice you hear on calls."},
+                "description": "The voice you hear on calls with OpenAI's voice model.",
+                "x-ck-level": "simple", "oneOf": voices},
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
                 "title": "Provider request caps",
+                "x-ck-level": "expert",
                 "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
                 "patternProperties": {(IDENTIFIER): {
                     "type": "integer", "minimum": 0, "maximum": MAX_INTEGER, "x-ck-required": false,
@@ -75,31 +79,22 @@ pub(super) fn document() -> Value {
             "vendor_timeout_s": integer(300, 0, "Provider timeout", "Set how long a provider request may take, in seconds."),
             "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
             "pack_max_bytes": integer(65536, 0, "Name list size limit", "Set the largest name list sent with a job, in bytes."),
-            "usage_reader": {"type": "string", "pattern": IDENTIFIER, "default": "reserved:astrocyte",
-                "title": "Usage reader",
-                "description": "Choose the module allowed to read usage records. The default is Spending Tracker."},
-            "context_readers": {"type": "array", "default": ["reserved:callosum", "operator_app:alfonso-desktop"],
-                "title": "Name list readers",
-                "description": "Choose who may read name lists. The default is Connected Devices and the Alfonso desktop app on this computer.",
-                "items": identifier("The ID of a module allowed to read name lists.")},
         },
     });
-    let mut images = privacy_rule(
+    let mut images = optional_media_privacy_rule(
         "Images",
         "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
         "Choose whether images can use a cloud engine or must stay on your devices.",
-        "Not used: an image prompt carries no name list.",
-        false,
     );
     images["properties"]["media"]["title"] = json!("Images");
     document["properties"]["privacy"]["properties"]["image"] = images;
     document
 }
 
-fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, defaulted: bool) -> Value {
-    let mut rule = json!({
+fn media_privacy_rule(title: &str, description: &str, media: &str) -> Value {
+    json!({
         "type": "object", "unevaluatedProperties": false, "title": title, "description": description,
-        "required": ["media", "bias_remote"],
+        "required": ["media"],
         "properties": {
             // Bounds name the safer direction, so a change that only keeps media
             // or names local is recognised as tightening and needs no approval
@@ -108,19 +103,26 @@ fn privacy_rule(title: &str, description: &str, media: &str, bias: &str, default
                 {"const": "remote_allowed", "title": "Cloud engines allowed"},
                 {"const": "local_only", "title": "Keep on my devices"},
             ], "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"]},
-            "bias_remote": {"type": "boolean", "title": "Share name list", "description": bias,
-                "x-ck-bound": "lower_only", "x-ck-ordering": [false, true]},
         },
+    })
+}
+
+fn optional_media_privacy_rule(title: &str, description: &str, media: &str) -> Value {
+    let mut rule = media_privacy_rule(title, description, media);
+    // A static default would mask the runtime rule for an unset policy.
+    rule["x-ck-required"] = json!(false);
+    rule["properties"]["media"]["x-ck-required"] = json!(true);
+    rule
+}
+
+fn speech_privacy_rule(title: &str, description: &str, media: &str, bias: &str) -> Value {
+    let mut rule = media_privacy_rule(title, description, media);
+    rule["required"] = json!(["media", "bias_remote"]);
+    rule["properties"]["media"]["default"] = json!("remote_allowed");
+    rule["properties"]["bias_remote"] = json!({
+        "type": "boolean", "title": "Share name list", "description": bias,
+        "default": true, "x-ck-bound": "lower_only", "x-ck-ordering": [false, true],
     });
-    if defaulted {
-        rule["properties"]["media"]["default"] = json!("remote_allowed");
-        rule["properties"]["bias_remote"]["default"] = json!(true);
-    } else {
-        // A static default would mask the runtime rule for an unset policy.
-        rule["x-ck-required"] = json!(false);
-        rule["properties"]["media"]["x-ck-required"] = json!(true);
-        rule["properties"]["bias_remote"]["x-ck-required"] = json!(true);
-    }
     rule
 }
 
@@ -161,13 +163,9 @@ fn safety_levels(open: Value, locked: Value, loose: &str, tight: &str) -> Value 
     })
 }
 
-fn identifier(description: &str) -> Value {
-    json!({"type": "string", "pattern": IDENTIFIER, "description": description, "x-ck-required": true})
-}
-
 fn integer(default: u64, minimum: u64, title: &str, description: &str) -> Value {
     json!({"type": "integer", "minimum": minimum, "maximum": MAX_INTEGER,
-        "default": default, "title": title, "description": description})
+        "default": default, "title": title, "description": description, "x-ck-level": "expert"})
 }
 
 pub(super) fn checked() -> &'static Schema {

@@ -25,8 +25,6 @@ fn user_file(config_home: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub usage_reader: String,
-    pub context_readers: Vec<String>,
     #[serde(deserialize_with = "read_privacy")]
     pub privacy: Privacy,
     pub transcribe_concurrency: usize,
@@ -39,6 +37,10 @@ pub struct Config {
     pub pack_max_bytes: usize,
     pub vendor_timeout_s: u64,
     pub renewal_retry_ms: u64,
+}
+
+fn carries_name_list(kind: &Kind) -> bool {
+    matches!(kind, Kind::Transcribe | Kind::StreamTranscribe)
 }
 
 fn default_privacy() -> Privacy {
@@ -56,10 +58,15 @@ fn default_privacy() -> Privacy {
 
 fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D::Error> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Rule {
-        media: MediaPrivacy,
-        bias_remote: bool,
+    #[serde(untagged, deny_unknown_fields)]
+    enum Rule {
+        WithNames {
+            media: MediaPrivacy,
+            bias_remote: bool,
+        },
+        MediaOnly {
+            media: MediaPrivacy,
+        },
     }
     let rules = BTreeMap::<Kind, Rule>::deserialize(deserializer)?;
     let mut privacy = default_privacy();
@@ -70,7 +77,13 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
                 kind.as_str()
             )));
         }
-        privacy.insert(kind, PrivacyRule::new(rule.media, rule.bias_remote));
+        let rule = match (carries_name_list(&kind), rule) {
+            (true, Rule::WithNames { media, bias_remote }) => PrivacyRule::new(media, bias_remote),
+            // The context wire contract still carries the flag for every media kind.
+            (false, Rule::MediaOnly { media }) => PrivacyRule::new(media, false),
+            _ => return Err(serde::de::Error::custom("invalid privacy rule fields")),
+        };
+        privacy.insert(kind, rule);
     }
     Ok(privacy)
 }
@@ -78,11 +91,6 @@ fn read_privacy<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Privacy, D
 impl Default for Config {
     fn default() -> Self {
         Self {
-            usage_reader: "reserved:astrocyte".into(),
-            context_readers: vec![
-                "reserved:callosum".into(),
-                crate::service::DESKTOP_APP_READER.into(),
-            ],
             privacy: default_privacy(),
             transcribe_concurrency: 2,
             realtime_concurrency: 4,
@@ -148,10 +156,6 @@ impl Config {
                 return Err(ConfigError(format!("{key}: expected a nonempty identifier of at most 256 characters without whitespace")));
             }
             Ok(())
-        }
-        identifier("usage_reader", &self.usage_reader)?;
-        for (index, reader) in self.context_readers.iter().enumerate() {
-            identifier(&format!("context_readers[{index}]"), reader)?;
         }
         for provider in self.provider_rate_per_min.keys() {
             identifier("provider_rate_per_min", provider)?;

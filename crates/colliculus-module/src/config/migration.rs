@@ -17,7 +17,7 @@ pub(crate) fn migrate_legacy_settings(config_home: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let Some(document) = convert(&bytes) else {
+    let Some((document, dropped_name_lists)) = convert(&bytes) else {
         tracing::warn!(path = %legacy.display(), "Invalid legacy settings left in place");
         return Ok(());
     };
@@ -29,7 +29,13 @@ pub(crate) fn migrate_legacy_settings(config_home: &Path) -> io::Result<()> {
     staged.write_all(b"\n")?;
     staged.as_file().sync_all()?;
     match staged.persist_noclobber(&user_file) {
-        Ok(_) => fs::rename(&legacy, &backup),
+        Ok(_) => {
+            fs::rename(&legacy, &backup)?;
+            if !dropped_name_lists.is_empty() {
+                tracing::info!(kinds = %dropped_name_lists.join(", "), "Dropped legacy name-list settings for media that never sends names");
+            }
+            Ok(())
+        }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.error),
     }
@@ -43,9 +49,13 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn convert(bytes: &[u8]) -> Option<serde_json::Value> {
+fn convert(bytes: &[u8]) -> Option<(serde_json::Value, Vec<&'static str>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut value = toml::from_str::<toml::Value>(text).ok()?;
+    let settings = value.as_table_mut()?;
+    settings.remove("usage_reader");
+    settings.remove("context_readers");
+    let mut dropped_name_lists = Vec::new();
     // Legacy settings let live dictation follow the voice-message privacy rule
     // when it had none of its own. The managed settings have no such follow,
     // so write the rule out explicitly rather than loosen live dictation.
@@ -55,10 +65,20 @@ fn convert(bytes: &[u8]) -> Option<serde_json::Value> {
                 privacy.insert("stream_transcribe".into(), rule);
             }
         }
+        for kind in ["image", "realtime", "synthesize", "video"] {
+            if let Some(rule) = privacy.get_mut(kind).and_then(toml::Value::as_table_mut) {
+                if let Some(bias_remote) = rule.remove("bias_remote") {
+                    if bias_remote.as_bool()? {
+                        dropped_name_lists.push(kind);
+                    }
+                }
+            }
+        }
     }
     let old: Config = value.clone().try_into().ok()?;
     let document = serde_json::to_value(value).ok()?;
     // Do not materialize defaults in the destination: omitted settings should
     // keep inheriting defaults.
-    (validate_document(&document, "colliculus").ok()? == old).then_some(document)
+    (validate_document(&document, "colliculus").ok()? == old)
+        .then_some((document, dropped_name_lists))
 }

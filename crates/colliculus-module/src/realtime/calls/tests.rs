@@ -1224,20 +1224,17 @@ async fn token_and_context_admit_identical_readers_and_registered_agents() {
     let context = PackContextService::new(
         directory.clone(),
         f.peers.now.clone(),
-        ContextConfig {
-            context_readers: vec!["reader".into()],
-            ..ContextConfig::default()
-        },
+        ContextConfig::default(),
     );
-    let checks = super::super::DirectoryTokenChecks {
-        readers: vec!["reader".into()],
-        directory: directory.clone(),
-        store: RealtimeStore::new(f.calls.inputs.store.clone()),
-    };
+    let checks = super::super::DirectoryTokenChecks::new(
+        directory.clone(),
+        RealtimeStore::new(f.calls.inputs.store.clone()),
+    );
     for (principal, agent, accepted) in [
-        ("reader", "invented-agent", true),
-        ("stranger", "invented-agent", false),
-        ("reader", "unknown-agent", false),
+        ("reserved:callosum", "invented-agent", true),
+        ("operator_app:alfonso-desktop", "invented-agent", true),
+        ("direct", "invented-agent", false),
+        ("reserved:callosum", "unknown-agent", false),
     ] {
         let before = directory.0.load(Ordering::SeqCst);
         let pack = context
@@ -1254,7 +1251,7 @@ async fn token_and_context_admit_identical_readers_and_registered_agents() {
         if !accepted {
             assert_eq!(pack.unwrap_err().code, token.unwrap_err().code);
         }
-        if principal == "stranger" {
+        if principal == "direct" {
             assert_eq!(directory.0.load(Ordering::SeqCst), before);
         }
     }

@@ -1,20 +1,49 @@
 use super::{permanent, TokenChecks};
 use async_trait::async_trait;
-use colliculus_core::{context::ContextInputs, realtime::RealtimeStore};
+use colliculus_core::{
+    context::{ContextInputs, CONTEXT_READERS},
+    realtime::RealtimeStore,
+};
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 use std::sync::Arc;
 
-/// Like `context.for_agent`, tokens admit configured readers before directory access.
+/// Like `context.for_agent`, tokens check the caller before directory access.
 pub struct DirectoryTokenChecks {
-    pub readers: Vec<String>,
-    pub directory: Arc<dyn ContextInputs>,
-    pub store: RealtimeStore,
+    directory: Arc<dyn ContextInputs>,
+    store: RealtimeStore,
+    #[cfg(feature = "test-fakes")]
+    test_readers: Option<Vec<String>>,
+}
+
+impl DirectoryTokenChecks {
+    pub fn new(directory: Arc<dyn ContextInputs>, store: RealtimeStore) -> Self {
+        Self {
+            directory,
+            store,
+            #[cfg(feature = "test-fakes")]
+            test_readers: None,
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn with_test_readers(mut self, readers: Vec<String>) -> Self {
+        self.test_readers = Some(readers);
+        self
+    }
+
+    fn admits(&self, principal: &str) -> bool {
+        #[cfg(feature = "test-fakes")]
+        if let Some(readers) = &self.test_readers {
+            return readers.iter().any(|reader| reader == principal);
+        }
+        CONTEXT_READERS.contains(&principal)
+    }
 }
 
 #[async_trait]
 impl TokenChecks for DirectoryTokenChecks {
     async fn authorize(&self, principal: &str, agent: &str) -> Result<(), Refusal> {
-        if self.readers.iter().any(|reader| reader == principal) {
+        if self.admits(principal) {
             self.members(agent).await
         } else {
             Err(permanent("unknown_agent"))

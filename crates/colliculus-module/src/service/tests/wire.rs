@@ -1469,8 +1469,6 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         "not_ready"
     );
     let mut effective = schema.defaults();
-    effective["usage_reader"] = json!("reserved:callosum");
-    effective["context_readers"] = json!([]);
     effective["realtime_concurrency"] = json!(9);
     let view = ConfigView::new(
         1,
@@ -1528,7 +1526,8 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     .await
     .unwrap();
     assert!(report["detail"].as_str().unwrap().contains("limit 9"));
-    bind(&mut module).await;
+    let bound = bind_reserved_management(&mut module, "astrocyte").await;
+    assert_eq!(bound.header.ty, FrameType::Response);
     let requests = [
         ("role.describe", json!({}), None),
         (

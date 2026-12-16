@@ -1,4 +1,5 @@
-use super::{schema, user_file, Config};
+use super::{carries_name_list, schema, user_file, Config};
+use cortexkit_role_media::describe::Kind;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -116,18 +117,21 @@ pub(super) fn validate_with_schema(
             ConfigReviewRefusal::new("value_invalid", vec![path], vec![reason])
         })?;
     Config::from_document(value).map_err(|_| {
-        // A supplied privacy rule must have both fields, even when the schema could fill defaults.
+        // A supplied transcription rule must have both fields, even when the schema could fill defaults.
         let paths = value["privacy"]
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(_, rule)| rule.get("media").is_none() || rule.get("bias_remote").is_none())
+            .filter(|(kind, rule)| {
+                carries_name_list(&Kind::new(kind.as_str()))
+                    && (rule.get("media").is_none() || rule.get("bias_remote").is_none())
+            })
             .map(|(kind, _)| format!("/privacy/{kind}"))
             .collect::<Vec<_>>();
         let reason = if paths.is_empty() {
             "Invalid Voice and Media settings"
         } else {
-            "A privacy rule must set both media and bias_remote"
+            "A transcription privacy rule must set both media and bias_remote"
         };
         ConfigReviewRefusal::new("value_invalid", paths, vec![reason.into()])
     })

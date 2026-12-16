@@ -53,7 +53,7 @@ What you need:
 
 You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit daemon manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the daemon supplies the defaults. It refuses unknown keys and invalid values. Every setting has `x-ck-apply: module_restart`: an approved change takes effect when the daemon restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade the daemon.
 
-If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place.
+If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place. Migration drops the old reader settings and the name-list settings for media that never sends names.
 
 ### `/privacy/transcribe`
 
@@ -81,29 +81,23 @@ Controls whether any cloud engine may receive the name list with live dictation.
 
 ### `/privacy/image`
 
-When unset, images use `media: remote_allowed` and `bias_remote: false` at every safety level, with no fallback to `/privacy/transcribe`. If you set an image privacy rule, give both fields below.
+When unset, images can use a cloud engine at every safety level, regardless of `/privacy/transcribe`. An image prompt carries no name list.
 
 ### `/privacy/image/media`
 
 `remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests if no local image engine is available.
 
-### `/privacy/image/bias_remote`
-
-Not used: an image prompt carries no name list.
-
-You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give both fields below under that media kind.
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send name lists.
 
 ### `/privacy/media`
 
 Whether a cloud engine may handle the media: `remote_allowed` or `local_only`.
 
-### `/privacy/bias_remote`
-
-Whether a cloud engine may receive the names of your agents, projects, and modules. Only engines that accept names use this list.
-
 ### `/voice_front_voice`
 
-The voice you hear on calls. Default: `marin`.
+Call voice is a picker for the voice you hear on calls with OpenAI's voice model. Default: Marin (`marin`).
+
+The tuning settings below show at the expert level.
 
 ### `/provider_rate_per_min`
 
@@ -140,14 +134,6 @@ A long job keeps its permission from AI Model Routing by renewing it. If a renew
 ### `/pack_max_bytes`
 
 The largest name list sent with a job, in bytes. Default: 65536.
-
-### `/usage_reader`
-
-The module allowed to read usage records. Default: Spending Tracker. Leave it unchanged.
-
-### `/context_readers`
-
-Who may read name lists. Default: Connected Devices (`reserved:callosum`) and the Alfonso desktop app on this computer (`operator_app:alfonso-desktop`, which admits only the routes the daemon recognises as that app's, not the `ck` command line or other local programs). Leave it unchanged.
 
 ## Commands
 

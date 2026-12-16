@@ -75,7 +75,7 @@ async fn fixture(steps: Vec<ScriptStep>) -> Fixture {
     let clock: Arc<dyn Clock> = Arc::new(PeerClock(peer.clone()));
     let config = Config::default();
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
-    let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
+    let usage = Arc::new(Usage::for_spending_tracker(store.clone()));
     let routing = Arc::new(Routing::new(
         store.clone(),
         clock.clone(),

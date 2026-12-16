@@ -213,8 +213,8 @@ async fn principal_and_pack_hooks_replace_and_replay_configuration() {
         .await
         .unwrap();
     assert_eq!(
-        subject.fixtures.config.read().unwrap().usage_reader,
-        "usage-reader"
+        subject.fixtures.usage_reader.read().unwrap().as_deref(),
+        Some("usage-reader")
     );
     assert_eq!(
         *subject.fixtures.access.read().unwrap(),
@@ -459,7 +459,8 @@ async fn service_factory_receives_configuration_before_startup() {
         let snapshots = snapshots.clone();
         move |fixtures| {
             snapshots.lock().unwrap().push((
-                fixtures.config.read().unwrap().clone(),
+                fixtures.usage_reader.read().unwrap().clone(),
+                fixtures.access.read().unwrap().1.clone(),
                 fixtures.catalog.read().unwrap().facts.clone(),
             ));
             empty::services(fixtures)
@@ -488,9 +489,9 @@ async fn service_factory_receives_configuration_before_startup() {
         .unwrap();
     {
         let snapshots = snapshots.lock().unwrap();
-        let (config, facts) = snapshots.last().unwrap();
-        assert_eq!(config.usage_reader, "configured-reader");
-        assert_eq!(config.context_readers, ["bob"]);
+        let (usage_reader, context_readers, facts) = snapshots.last().unwrap();
+        assert_eq!(usage_reader.as_deref(), Some("configured-reader"));
+        assert_eq!(context_readers["configured-agent"], ["bob"]);
         assert_eq!(facts.engines, [engine]);
         assert_eq!(snapshots.len(), 3);
     }

@@ -68,10 +68,28 @@ pub(crate) fn assemble_with_budget(
     inputs: AssemblyInputs,
     budget: Budget,
 ) -> Result<Services, Refusal> {
+    let usage = Usage::for_spending_tracker(inputs.store.clone());
+    assemble_with_usage(inputs, budget, usage)
+}
+
+#[cfg(feature = "test-fakes")]
+pub fn assemble_with_usage_reader(
+    inputs: AssemblyInputs,
+    reader: String,
+) -> Result<Services, Refusal> {
+    let usage = Usage::new(inputs.store.clone(), reader);
+    assemble_with_usage(inputs, Budget::default(), usage)
+}
+
+fn assemble_with_usage(
+    inputs: AssemblyInputs,
+    budget: Budget,
+    usage: Usage,
+) -> Result<Services, Refusal> {
     let declared = Arc::new(RwLock::new(
         inputs.facts.iter().cloned().map(Into::into).collect(),
     ));
-    assemble_with_image_lane(inputs, declared, budget).map(|(services, _)| services)
+    assemble_services(inputs, declared, budget, usage).map(|(services, _)| services)
 }
 
 #[cfg(all(test, feature = "test-fakes"))]
@@ -86,6 +104,16 @@ pub(super) fn assemble_with_image_lane(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
     budget: Budget,
+) -> Result<(Services, super::image_tool::Lane), Refusal> {
+    let usage = Usage::for_spending_tracker(inputs.store.clone());
+    assemble_services(inputs, declared, budget, usage)
+}
+
+fn assemble_services(
+    inputs: AssemblyInputs,
+    declared: Arc<RwLock<Vec<EngineBinding>>>,
+    budget: Budget,
+    usage: Usage,
 ) -> Result<(Services, super::image_tool::Lane), Refusal> {
     let voice_front = inputs.voice_front.clone();
     let AssemblyInputs {
@@ -105,7 +133,7 @@ pub(super) fn assemble_with_image_lane(
         ..
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
-    let usage = Arc::new(Usage::new(store.clone(), config.usage_reader.clone()));
+    let usage = Arc::new(usage);
     let calls = crate::realtime::Calls::new(crate::realtime::StreamInputs {
         store: store.clone(),
         clock: clock.clone(),

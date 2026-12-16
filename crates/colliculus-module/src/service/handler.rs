@@ -96,8 +96,7 @@ struct Caller {
     desktop_app: bool,
 }
 
-/// The context reader entry that admits the Alfonso desktop app's own routes.
-pub const DESKTOP_APP_READER: &str = "operator_app:alfonso-desktop";
+pub use colliculus_core::context::DESKTOP_APP_READER;
 const DESKTOP_APP: &str = "alfonso-desktop";
 
 fn usage_device(scope: Option<&ScopeStamp>) -> Option<UsageDevice> {

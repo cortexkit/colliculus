@@ -15,7 +15,7 @@ pub use inputs::{
     ContextInputError, ContextInputs, HeadSession, MagicContext, OwnedRepository, RegisteredAgent,
     RegisteredNames, RegisteredProject, Summary,
 };
-pub use service::PackContextService;
+pub use service::{PackContextService, CONTEXT_READERS, DESKTOP_APP_READER};
 
 #[cfg(test)]
 mod tests;

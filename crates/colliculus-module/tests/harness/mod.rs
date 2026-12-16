@@ -67,6 +67,7 @@ pub struct Fixtures {
     pub directory: Arc<tempfile::TempDir>,
     pub store: Arc<Mutex<Store>>,
     pub config: Arc<RwLock<Config>>,
+    usage_reader: Arc<RwLock<Option<String>>>,
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
     pub live: Arc<live::Vendor>,
@@ -129,6 +130,7 @@ impl Harness {
             directory,
             store: Arc::new(Mutex::new(store)),
             config: Arc::new(RwLock::new(Config::default())),
+            usage_reader: Arc::default(),
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
             live: Arc::default(),
@@ -181,13 +183,15 @@ impl Harness {
                     .unwrap(),
                 Arc::new(fixtures.clock.clone()),
             ),
-            Arc::new(colliculus_module::realtime::DirectoryTokenChecks {
-                readers: authorized,
-                directory: Arc::new(colliculus_module::context::DirectoryInputs::new(
-                    fixtures.inputs.clone(),
-                )),
-                store: colliculus_core::realtime::RealtimeStore::new(fixtures.store.clone()),
-            }),
+            Arc::new(
+                colliculus_module::realtime::DirectoryTokenChecks::new(
+                    Arc::new(colliculus_module::context::DirectoryInputs::new(
+                        fixtures.inputs.clone(),
+                    )),
+                    colliculus_core::realtime::RealtimeStore::new(fixtures.store.clone()),
+                )
+                .with_test_readers(authorized),
+            ),
         )
         .with_bus(fixtures.bus.clone());
         let held = fixtures.held.read().unwrap().clone();
@@ -470,17 +474,7 @@ impl MediaSubject for Harness {
             .iter()
             .map(|agent| (agent.agent_id.clone(), agent.context_readers.clone()))
             .collect();
-        {
-            let mut config = self.fixtures.config.write().unwrap();
-            config.usage_reader = principals.usage_reader.clone();
-            config.context_readers = principals
-                .agents
-                .iter()
-                .flat_map(|agent| agent.context_readers.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-        }
+        *self.fixtures.usage_reader.write().unwrap() = Some(principals.usage_reader);
         self.fixtures.inputs.configure_agents(&principals.agents);
         front::configure(&self.fixtures, None);
         for agent in &principals.agents {

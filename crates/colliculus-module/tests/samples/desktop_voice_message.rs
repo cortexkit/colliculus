@@ -6,7 +6,6 @@ use super::{
 };
 use crate::harness::Harness;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use colliculus_module::config::Config;
 use cortexkit_role_media_conformance::subject::{Agent, MediaSubject, Script, ScriptStep};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,12 +16,11 @@ const DESKTOP: Route<'_> = Route::DesktopApp;
 async fn subject() -> Harness {
     let subject = Harness::new().await.unwrap();
     // The local operator does not own the agents. The context call must enter
-    // through the configured desktop reader, not the agent-owner exception.
-    let readers = Config::default().context_readers;
+    // through the desktop app identity, not the agent-owner exception.
     configure_subject(
         &subject,
         vec![
-            Agent::new(AGENT, "reserved:example-owner").with_context_readers(readers),
+            Agent::new(AGENT, "reserved:example-owner"),
             Agent::new("example-colleague", "reserved:example-owner"),
         ],
     )

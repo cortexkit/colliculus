@@ -220,11 +220,10 @@ impl Bootstrap {
             clock.clone(),
             &config,
         ));
-        let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks {
-            readers: config.context_readers.clone(),
-            directory: directory.clone(),
-            store: colliculus_core::realtime::RealtimeStore::new(store.clone()),
-        });
+        let token_checks = Arc::new(crate::realtime::DirectoryTokenChecks::new(
+            directory.clone(),
+            colliculus_core::realtime::RealtimeStore::new(store.clone()),
+        ));
         let facts = declared.facts.engines.clone();
         let lane = crate::realtime::Lane::new(
             std::num::NonZeroUsize::new(config.realtime_concurrency)

@@ -51,6 +51,20 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const DICTATION_SESSION: &str = r#"{"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}"#;
 pub const BINDING_UPDATE: &str = r#"{"type":"session.update","session":{"type":"realtime"}}"#;
 
+// Realtime session output voices: https://platform.openai.com/docs/guides/realtime-conversations#voice-options
+pub const CALL_VOICES: &[(&str, &str)] = &[
+    ("alloy", "Alloy"),
+    ("ash", "Ash"),
+    ("ballad", "Ballad"),
+    ("coral", "Coral"),
+    ("echo", "Echo"),
+    ("sage", "Sage"),
+    ("shimmer", "Shimmer"),
+    ("verse", "Verse"),
+    ("marin", "Marin"),
+    ("cedar", "Cedar"),
+];
+
 fn failure(outcome: Outcome, code: Option<String>) -> EngineFailure {
     common::failure(outcome, code, None, "realtime provider exchange failed")
 }

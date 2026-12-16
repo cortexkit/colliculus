@@ -15,7 +15,6 @@ pub const FRONT_PACK_MAX_BYTES: usize = MESSAGE_MAX;
 
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
-    pub context_readers: Vec<String>,
     pub privacy: Privacy,
     pub pack_max_bytes: usize,
 }
@@ -23,10 +22,6 @@ pub struct ContextConfig {
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
-            context_readers: vec![
-                "reserved:callosum".into(),
-                "operator_app:alfonso-desktop".into(),
-            ],
             privacy: BTreeMap::from([
                 (
                     Kind::Transcribe,

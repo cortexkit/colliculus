@@ -195,6 +195,12 @@ impl ContextService for PackContextService {
     }
 }
 
+// Connected Devices asks for packs on behalf of paired devices.
+const CONNECTED_DEVICES_READER: &str = "reserved:callosum";
+// Alfonso desktop requests use the app identity, not the general local operator identity.
+pub const DESKTOP_APP_READER: &str = "operator_app:alfonso-desktop";
+pub const CONTEXT_READERS: [&str; 2] = [CONNECTED_DEVICES_READER, DESKTOP_APP_READER];
+
 impl PackContextService {
     async fn answer(
         &self,
@@ -207,12 +213,7 @@ impl PackContextService {
             return Err(unavailable("context_unavailable"));
         }
         let fixtures = self.fixtures.read().await;
-        let allowed = self
-            .builder
-            .config
-            .context_readers
-            .iter()
-            .any(|reader| reader == principal)
+        let allowed = CONTEXT_READERS.contains(&principal)
             || fixtures
                 .owners
                 .get(&request.agent_id)

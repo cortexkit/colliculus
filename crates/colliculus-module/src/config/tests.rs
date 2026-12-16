@@ -9,14 +9,20 @@ use subc_client_rs::config::{
 const MODULE: &str = "colliculus";
 
 #[test]
-fn top_level_image_settings_are_rejected_like_other_unknown_fields() {
+fn removed_settings_are_rejected_like_other_unknown_fields() {
     let unknown = validate_document(&json!({"unknown": {}}), MODULE).unwrap_err();
     assert_eq!(unknown.code, "value_invalid");
-    for image in [json!({"approval":"card"}), json!({}), json!(null)] {
-        let document = json!({"image": image});
+    for (key, value) in [
+        ("image", json!({"approval":"card"})),
+        ("image", json!({})),
+        ("image", json!(null)),
+        ("usage_reader", json!("reserved:invented-reader")),
+        ("context_readers", json!(["reserved:invented-reader"])),
+    ] {
+        let document = json!({(key): value});
         let refusal = validate_document(&document, MODULE).unwrap_err();
         assert_eq!(refusal.code, unknown.code);
-        assert_eq!(refusal.paths, ["/image"]);
+        assert_eq!(refusal.paths, [format!("/{key}")]);
         assert_eq!(refusal.reasons, unknown.reasons);
         assert!(Config::from_document(&document).is_err());
     }
@@ -32,7 +38,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
         json!({
             "type": "object", "unevaluatedProperties": false, "title": "Images",
             "description": "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
-            "required": ["media", "bias_remote"], "x-ck-required": false,
+            "required": ["media"], "x-ck-required": false,
             "properties": {
                 "media": {
                     "type": "string", "title": "Images",
@@ -42,10 +48,6 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
                         {"const": "local_only", "title": "Keep on my devices"},
                     ],
                     "x-ck-required": true, "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"],
-                },
-                "bias_remote": {
-                    "type": "boolean", "title": "Share name list", "description": "Not used: an image prompt carries no name list.",
-                    "x-ck-required": true, "x-ck-bound": "lower_only", "x-ck-ordering": [false, true],
                 },
             },
         }),
@@ -88,7 +90,7 @@ fn image_tool_privacy_does_not_inherit_the_voice_message_rule_at_any_safety_leve
 fn explicit_local_only_image_privacy_survives_managed_review_and_refuses_without_a_local_engine() {
     let schema = schema::checked();
     let document = json!({
-        "privacy": {"image": {"media": "local_only", "bias_remote": false}},
+        "privacy": {"image": {"media": "local_only"}},
     });
     let review = |document: &Value| {
         let snapshot = ConfigLayerSnapshot::file(
@@ -119,8 +121,75 @@ fn explicit_local_only_image_privacy_survives_managed_review_and_refuses_without
         PrivacyRule::new(MediaPrivacy::LocalOnly, false)
     );
 
-    let incomplete = json!({"privacy": {"image": {"media": "local_only"}}});
+    let incomplete = json!({"privacy": {"image": {}}});
     assert_eq!(review(&incomplete).refusals[0].code, "value_invalid");
+}
+
+#[test]
+fn non_transcription_rules_only_accept_media_but_keep_the_false_wire_flag() {
+    for kind in [Kind::Image, Kind::Synthesize, Kind::Video, Kind::Realtime] {
+        let name = kind.as_str();
+        let mut document = json!({"privacy": {(name): {"media": "local_only"}}});
+        let config = validate_document(&document, MODULE).unwrap();
+        assert_eq!(
+            serde_json::to_string(&config.privacy[&kind]).unwrap(),
+            r#"{"media":"local_only","bias_remote":false}"#,
+            "{name}"
+        );
+        for value in [false, true] {
+            document["privacy"][name]["bias_remote"] = json!(value);
+            let refusal = validate_document(&document, MODULE).unwrap_err();
+            assert_eq!(refusal.code, "value_invalid", "{name}");
+            assert_eq!(refusal.paths, [format!("/privacy/{name}/bias_remote")]);
+            assert!(Config::from_document(&document).is_err(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn call_voice_picker_refuses_unknown_voice() {
+    let document = json!({"voice_front_voice": "invented-voice"});
+    let refusal = validate_document(&document, MODULE).expect_err("voice outside the picker");
+    assert_eq!(refusal.code, "value_invalid");
+    assert_eq!(refusal.paths, ["/voice_front_voice"]);
+}
+
+#[test]
+fn call_voice_picker_accepts_each_documented_voice() {
+    use colliculus_engines::openai::realtime::CALL_VOICES;
+
+    let schema = schema::checked().normalized();
+    let picker = &schema["properties"]["voice_front_voice"];
+    assert_eq!(picker["title"], "Call voice");
+    assert_eq!(picker["default"], "marin");
+    let choices = picker["oneOf"].as_array().unwrap();
+    assert_eq!(choices.len(), CALL_VOICES.len());
+    for (choice, &(voice, title)) in choices.iter().zip(CALL_VOICES) {
+        assert_eq!(*choice, json!({"const": voice, "title": title}));
+        let config = validate_document(&json!({"voice_front_voice": voice}), MODULE).unwrap();
+        assert_eq!(config.voice_front_voice, voice);
+    }
+}
+
+#[test]
+fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
+    let normalized = schema::checked().normalized();
+    let properties = normalized["properties"].as_object().unwrap();
+    for (key, level) in [
+        ("privacy", "simple"),
+        ("voice_front_voice", "simple"),
+        ("provider_rate_per_min", "expert"),
+        ("transcribe_concurrency", "expert"),
+        ("realtime_concurrency", "expert"),
+        ("queue_depth", "expert"),
+        ("queue_full_retry_ms", "expert"),
+        ("interactive_max_s", "expert"),
+        ("vendor_timeout_s", "expert"),
+        ("renewal_retry_ms", "expert"),
+        ("pack_max_bytes", "expert"),
+    ] {
+        assert_eq!(properties[key]["x-ck-level"], level, "{key}");
+    }
 }
 
 #[test]
@@ -135,7 +204,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        13
+        11
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
@@ -331,8 +400,6 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
         (r#"{"realtime_concurrency":-1}"#, "/realtime_concurrency"),
         (r#"{"queue_depth":0}"#, "/queue_depth"),
         (r#"{"queue_full_retry_ms":1.5}"#, "/queue_full_retry_ms"),
-        (r#"{"usage_reader":""}"#, "/usage_reader"),
-        (r#"{"context_readers":[""]}"#, "/context_readers"),
         (
             r#"{"provider_rate_per_min":{"openai":-1}}"#,
             "/provider_rate_per_min/openai",
@@ -433,7 +500,8 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let legacy = legacy_file(home);
-    let text = "# Old settings\nqueue_depth = 12\n[provider_rate_per_min]\nopenai = 31\n\
+    let text = "# Old settings\nqueue_depth = 12\nusage_reader = 'reserved:invented-reader'\n\
+                context_readers = ['reserved:invented-reader']\n[provider_rate_per_min]\nopenai = 31\n\
                 [privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
                 [privacy.image]\nmedia = 'local_only'\nbias_remote = false\n";
     fs::write(&legacy, text).unwrap();
@@ -449,7 +517,7 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
             "privacy":{
                 "transcribe":{"media":"local_only","bias_remote":false},
                 "stream_transcribe":{"media":"local_only","bias_remote":false},
-                "image":{"media":"local_only","bias_remote":false},
+                "image":{"media":"local_only"},
             },
         })
     );
@@ -458,7 +526,10 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
         config.privacy[&Kind::StreamTranscribe],
         config.privacy[&Kind::Transcribe]
     );
-    assert_eq!(config.privacy[&Kind::Image].media, MediaPrivacy::LocalOnly);
+    assert_eq!(
+        config.privacy[&Kind::Image],
+        PrivacyRule::new(MediaPrivacy::LocalOnly, false)
+    );
 
     let backup = legacy.with_file_name("config.toml.migrated");
     assert!(!legacy.exists());
@@ -471,6 +542,46 @@ fn migration_preserves_values_and_original_toml_and_never_runs_again() {
     migrate_legacy_settings(home).unwrap();
     assert!(!destination.exists());
     assert_eq!(fs::read_to_string(backup).unwrap(), text);
+}
+
+#[test]
+fn migration_logs_once_for_the_kinds_that_had_name_lists_enabled() {
+    use crate::logging::tests::{in_fresh_process, Capture};
+    use tracing_subscriber::prelude::*;
+
+    if !in_fresh_process(
+        "config::tests::migration_logs_once_for_the_kinds_that_had_name_lists_enabled",
+    ) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(
+        legacy_file(home),
+        "[privacy.image]\nmedia = 'local_only'\nbias_remote = true\n\
+         [privacy.realtime]\nmedia = 'local_only'\nbias_remote = false\n\
+         [privacy.synthesize]\nmedia = 'remote_allowed'\nbias_remote = true\n\
+         [privacy.video]\nmedia = 'local_only'\nbias_remote = true\n",
+    )
+    .unwrap();
+    migrate_legacy_settings(home).unwrap();
+    migrate_legacy_settings(home).unwrap();
+
+    let document: Value = serde_json::from_slice(&fs::read(user_file(home)).unwrap()).unwrap();
+    let config = validate_document(&document, MODULE).unwrap();
+    for kind in [Kind::Image, Kind::Realtime, Kind::Synthesize, Kind::Video] {
+        assert!(document["privacy"][kind.as_str()]
+            .get("bias_remote")
+            .is_none());
+        assert!(!config.privacy[&kind].bias_remote);
+    }
+    let events = capture.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kinds"], "image, synthesize, video");
+    assert_eq!(events[0]["level"], "INFO");
 }
 
 #[test]
