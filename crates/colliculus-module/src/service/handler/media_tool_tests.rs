@@ -626,7 +626,7 @@ impl Fixture {
     }
 
     async fn image(&self) -> (Option<String>, Value) {
-        self.head("generate_image", image_args()).await
+        self.head("media", image_args()).await
     }
 
     async fn tick(&self, now: u64) {
@@ -650,7 +650,8 @@ impl Fixture {
 }
 
 fn image_args() -> Value {
-    json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"aspect_ratio":"1:1","count":2})
+    json!({"action":"generate","kind":"image","provider":PROVIDER,"model":MODEL,
+        "prompt":PROMPT,"aspect_ratio":"1:1","count":2})
 }
 
 fn limit() -> SpendLimit {
@@ -683,48 +684,43 @@ fn pending_without_card() -> Reply {
 }
 
 #[tokio::test]
-async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_tools() {
-    use cortexkit_role_tool_provider::catalog::{CatalogAnswer, MAX_GUIDE_BYTES};
+async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct_tools() {
+    use cortexkit_role_tool_provider::{
+        catalog::{check_flat_schema, CatalogAnswer, MAX_GUIDE_BYTES},
+        reply_custody::ExecutionMode,
+    };
     use subc_protocol::call_mode::CallMode;
 
     let f = Fixture::new(true, false, false, vec![]);
-    let tools = json!([
-        "generate_image",
-        "media_models",
-        "generate_video",
-        "generate_speech",
-        "transcribe_audio",
-        "media_task",
-        "media_cancel"
-    ]);
+    let tools = json!(["media"]);
     let (error, answer) = f
         .head("tool.catalog", json!({"params":{"tools":tools}}))
         .await;
     assert_eq!(error, None);
     let catalog: CatalogAnswer = serde_json::from_value(answer).unwrap();
+    let [tool] = catalog.tools.as_slice() else {
+        panic!("expected one media tool");
+    };
+    assert_eq!(tool.name, "media");
     assert_eq!(
-        catalog
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "generate_image",
-            "media_models",
-            "generate_video",
-            "generate_speech",
-            "transcribe_audio",
-            "media_task",
-            "media_cancel"
-        ]
+        tool.capabilities,
+        ["colliculus:media/v1", "colliculus:image.generate/v1"]
     );
-    for tool in &catalog.tools {
-        assert_eq!(
-            tool.modes.as_deref(),
-            Some([CallMode::Classic, CallMode::Codemode].as_slice())
-        );
-    }
-    // The image tools also carry persona-base 1.1.0's image id, with the same guide.
+    assert_eq!(tool.semantics, 1);
+    assert_eq!(tool.execution_mode, Some(ExecutionMode::Unfenceable));
+    assert_eq!(
+        tool.modes.as_deref(),
+        Some([CallMode::Classic, CallMode::Codemode].as_slice())
+    );
+    check_flat_schema(&tool.input_schema).unwrap();
+    assert_eq!(
+        tool.schema_digest,
+        "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5"
+    );
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Make images, video, speech and transcripts. Read knowhow(id=\"tool-colliculus-media-v1\") before the first call.")
+    );
     assert_eq!(catalog.capability_guides.len(), 2);
     let guide = &catalog.capability_guides["colliculus:media/v1"];
     assert_eq!(
@@ -767,7 +763,7 @@ async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_to
     assert!(worker.capability_guides.is_empty());
     for (request, field) in [
         (
-            json!({"params":{"tools":["generate_image"]},"preset":"worker"}),
+            json!({"params":{"tools":["media"]},"preset":"worker"}),
             "params.tools[0]",
         ),
         (json!({"params":{},"preset":"session"}), "preset"),
@@ -780,7 +776,7 @@ async fn pinned_catalog_lists_seven_tools_and_serves_the_guide_without_direct_to
         (json!({"tools":[]}), "params.tools"),
         (json!({"tools":["unknown"]}), "params.tools[0]"),
         (
-            json!({"tools":["media_models"], "direct":["media_task"]}),
+            json!({"tools":["media"], "direct":["unknown"]}),
             "params.direct[0]",
         ),
         (json!({"direct":[]}), "params.direct"),
@@ -820,7 +816,9 @@ async fn guide_client_replays_speech_prices_and_starts_the_listed_request() {
         );
         // A caller needs only the public fields in the listing and the recipe
         // from the guide; it doesn't use the estimator or the internal model types.
-        let (error, listing) = f.head("media_models", json!({"kind":"speech"})).await;
+        let (error, listing) = f
+            .head("media", json!({"action":"models","kind":"speech"}))
+            .await;
         assert_eq!(error, None);
         let model = &listing["models"][0];
         let length = model["typical_output"]["ascii_characters"]
@@ -848,7 +846,8 @@ async fn guide_client_replays_speech_prices_and_starts_the_listed_request() {
         assert_eq!([estimate, maximum], costs);
         assert_eq!(number(&model["est_cost_nanos"]), estimate);
         assert_eq!(number(&model["max_cost_nanos"]), maximum);
-        let (error, started) = f.head("generate_speech", json!({
+        let (error, started) = f.head("media", json!({
+            "action":"generate", "kind":"speech",
             "provider":model["provider"], "model":model["model"], "voice":model["voices"][0], "text":text
         })).await;
         assert_eq!(error, None);
@@ -863,7 +862,7 @@ async fn guide_client_replays_speech_prices_and_starts_the_listed_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
+async fn agent_media_tools_v2_samples_replay_handler_and_peer_requests() {
     let mut approved = Fixture::new(
         false,
         true,
@@ -945,22 +944,23 @@ async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
     assert!(local_status.get("max_cost_nanos").is_none());
 
     let mut samples = json!({
-        "sample_set":"agent-media-tools-v1",
+        "sample_set":"agent-media-tools-v2",
         "consumers":["CKDESK","CKIOS"],
+        "tool":"media",
         "waiting":{
-            "generate_image_reply":instant,
-            "media_task_reply":waiting,
+            "media_generate_reply":instant,
+            "media_status_reply":waiting,
             "awaited_work_open":{"method":"awaited_work.open","params":opened}
         },
         "succeeded":{
-            "media_task_reply":succeeded,
+            "media_status_reply":succeeded,
             "awaited_work_finish":{"method":"awaited_work.finish","params":success_finish}
         },
         "failed":{
-            "media_task_reply":failed,
+            "media_status_reply":failed,
             "awaited_work_finish":{"method":"awaited_work.finish","params":failure_finish}
         },
-        "local":{"media_task_reply":local_status}
+        "local":{"media_status_reply":local_status}
     });
     // Replace only random IDs; keep all other wire values, including summaries.
     let instance = opened["instance"].as_str().unwrap();
@@ -977,7 +977,7 @@ async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
     );
     let actual = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/agent-media-tools-v1/exchanges.json");
+        .join("tests/fixtures/agent-media-tools-v2/exchanges.json");
     if std::env::var_os("COLLICULUS_REGENERATE_AGENT_MEDIA_TOOL_SAMPLES").as_deref()
         == Some("1".as_ref())
     {
@@ -993,7 +993,9 @@ async fn agent_media_tools_v1_samples_replay_handler_and_peer_requests() {
 }
 
 async fn sample_status(f: &Fixture, id: &str, status: &str) -> Value {
-    let (error, reply) = f.head("media_task", json!({"task_id":id})).await;
+    let (error, reply) = f
+        .head("media", json!({"action":"status","task_id":id}))
+        .await;
     assert_eq!(error, None);
     assert_eq!(reply["task_id"], id);
     assert_eq!(reply["status"], status);
@@ -1184,7 +1186,9 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
                 if card.is_some() { 3 } else { 2 }
             );
             let id = answer["task_id"].as_str().unwrap();
-            let (_, status) = f.head("media_task", json!({"task_id":id})).await;
+            let (_, status) = f
+                .head("media", json!({"action":"status","task_id":id}))
+                .await;
             assert_eq!(status["status"], expected);
             assert_eq!(status.get("card_id").and_then(Value::as_str), card);
             assert_eq!(status["est_cost_nanos"], 250);
@@ -1220,7 +1224,7 @@ async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
     );
     let task_id = f.fake.requests.lock().unwrap()[0].request_id.clone();
     assert_eq!(
-        f.head("media_task", json!({"task_id":task_id}))
+        f.head("media", json!({"action":"status","task_id":task_id}))
             .await
             .0
             .as_deref(),
@@ -1270,7 +1274,9 @@ async fn timed_out_release_retries_until_an_acknowledgement_even_after_item_canc
     let (_, reply) = f.image().await;
     let id = reply["task_id"].as_str().unwrap();
     f.fake.release_timeout.store(true, Ordering::SeqCst);
-    let (error, _) = f.head("media_cancel", json!({"task_id":id})).await;
+    let (error, _) = f
+        .head("media", json!({"action":"cancel","task_id":id}))
+        .await;
     assert_eq!(error, None);
     let row = record(&f.fake.store, id).unwrap();
     assert_eq!(row["effect_acknowledged"], true);
@@ -1459,7 +1465,9 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
         assert_eq!(f.fake.requests.lock().unwrap().len(), index + 1);
         f.tick(now).await;
         assert_eq!(f.fake.requests.lock().unwrap().len(), index + 2);
-        let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+        let (_, row) = f
+            .head("media", json!({"action":"status","task_id":id}))
+            .await;
         assert_eq!(row["status"], "waiting_approval");
         assert_eq!(row.get("card_id"), card.map(|id| json!(id)).as_ref());
         assert_eq!(f.fake.progress.lock().unwrap().len(), progress_count);
@@ -1511,7 +1519,9 @@ async fn waiting_expiry_and_negative_verdicts_are_terminal_and_erase_input() {
         let (_, answer) = f.image().await;
         let id = answer["task_id"].as_str().unwrap();
         f.tick(now).await;
-        let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+        let (_, row) = f
+            .head("media", json!({"action":"status","task_id":id}))
+            .await;
         assert_eq!(row["status"], "failed");
         assert_eq!(row["code"], code);
         assert!(record(&f.fake.store, id).unwrap()["input"].is_null());
@@ -1540,7 +1550,9 @@ async fn a_late_allow_releases_its_hold_if_cancel_or_expiry_won() {
         let racing = async {
             f.fake.entered.notified().await;
             if cancel {
-                let (code, answer) = f.head("media_cancel", json!({"task_id":id})).await;
+                let (code, answer) = f
+                    .head("media", json!({"action":"cancel","task_id":id}))
+                    .await;
                 assert_eq!(code, None);
                 assert_eq!(answer["status"], "cancelled");
             } else {
@@ -1593,7 +1605,9 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
             }
             assert_eq!(f.events(), expected);
             let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
-            let (code, _) = f.head("media_task", json!({"task_id":id})).await;
+            let (code, _) = f
+                .head("media", json!({"action":"status","task_id":id}))
+                .await;
             assert_eq!(code.as_deref(), Some("task_not_found"));
             assert_eq!(f.rows(), 0);
             f.handler_for(Config::default())
@@ -1627,7 +1641,7 @@ async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_opti
         f.fake.entered.notified().await;
         let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
         assert_eq!(
-            f.head("media_task", json!({"task_id":id}))
+            f.head("media", json!({"action":"status","task_id":id}))
                 .await
                 .0
                 .as_deref(),
@@ -1649,26 +1663,32 @@ async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_opti
 }
 
 #[tokio::test]
-async fn workers_cannot_call_any_media_tool_and_other_owners_cannot_read_or_cancel() {
+async fn workers_cannot_use_media_and_other_owners_cannot_read_or_cancel() {
     let f = Fixture::new(false, true, true, vec![Verdict::allow().into()]);
-    for &name in media_tools::NAMES {
+    for action in ["models", "generate", "status", "cancel"] {
         let (code, _) = f
-            .call(Some(stamp("fixture-alfonso", true)), name, json!({}))
+            .call(
+                Some(stamp("fixture-alfonso", true)),
+                "media",
+                json!({"action":action}),
+            )
             .await;
-        assert_eq!(code.as_deref(), Some("worker_unsupported"), "{name}");
+        assert_eq!(code.as_deref(), Some("worker_unsupported"), "{action}");
     }
     assert!(f.events().is_empty());
     let (_, reply) = f.image().await;
     let id = reply["task_id"].as_str().unwrap();
-    for name in ["media_task", "media_cancel"] {
+    for action in ["status", "cancel"] {
         let (other, _) = f
             .call(
                 Some(stamp("other-alfonso", false)),
-                name,
-                json!({"task_id":id}),
+                "media",
+                json!({"action":action,"task_id":id}),
             )
             .await;
-        let (unknown, _) = f.head(name, json!({"task_id":"unknown"})).await;
+        let (unknown, _) = f
+            .head("media", json!({"action":action,"task_id":"unknown"}))
+            .await;
         assert_eq!(other.as_deref(), Some("task_not_found"));
         assert_eq!(other, unknown);
     }
@@ -1678,14 +1698,16 @@ async fn workers_cannot_call_any_media_tool_and_other_owners_cannot_read_or_canc
         ..f
     };
     assert_eq!(
-        f.head("media_cancel", json!({"task_id":id})).await.1["status"],
+        f.head("media", json!({"action":"cancel","task_id":id}))
+            .await
+            .1["status"],
         "cancelled"
     );
     assert_eq!(
         f.call(
             Some(stamp("other-alfonso", false)),
-            "media_task",
-            json!({"task_id":id})
+            "media",
+            json!({"action":"status","task_id":id})
         )
         .await
         .0
@@ -1710,7 +1732,9 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
     assert_eq!(error, None);
     assert_eq!(reply["status"], "accepted");
     let id = reply["task_id"].as_str().unwrap();
-    let (_, row) = f.head("media_task", json!({"task_id":id})).await;
+    let (_, row) = f
+        .head("media", json!({"action":"status","task_id":id}))
+        .await;
     assert!(!row.as_object().unwrap().contains_key("est_cost_nanos"));
     assert!(!row.as_object().unwrap().contains_key("max_cost_nanos"));
     assert_eq!(record(&f.fake.store, id).unwrap()["priced"], false);
@@ -1740,17 +1764,115 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
 }
 
 #[tokio::test]
+async fn media_requires_action_specific_fields_before_requesting_routing() {
+    let f = Fixture::new(false, true, true, vec![]);
+    let cases: [(Value, &[&str]); 7] = [
+        (
+            json!({"action":"models","kind":"image"}),
+            &["action", "kind"],
+        ),
+        (
+            image_args(),
+            &["kind", "provider", "model", "prompt", "aspect_ratio"],
+        ),
+        (
+            json!({"action":"generate","kind":"video","provider":PROVIDER,"model":MODEL,
+            "prompt":PROMPT,"duration_s":4,"aspect_ratio":"16:9"}),
+            &["prompt", "duration_s", "aspect_ratio"],
+        ),
+        (
+            json!({"action":"generate","kind":"speech","provider":PROVIDER,"model":MODEL,
+            "text":"Read this","voice":"fixture-voice"}),
+            &["text", "voice"],
+        ),
+        (
+            json!({"action":"generate","kind":"transcription","provider":PROVIDER,"model":MODEL,
+            "artifact_id":"art_0000000000000030"}),
+            &["artifact_id"],
+        ),
+        (json!({"action":"status","task_id":"unknown"}), &["task_id"]),
+        (json!({"action":"cancel","task_id":"unknown"}), &["task_id"]),
+    ];
+    for (args, required) in cases {
+        for &field in required {
+            let mut missing = args.clone();
+            missing.as_object_mut().unwrap().remove(field).unwrap();
+            let (error, detail) = f.head("media", missing).await;
+            let expected_field = if args["kind"] == "image" && field == "aspect_ratio" {
+                "size"
+            } else {
+                field
+            };
+            assert_eq!(error.as_deref(), Some("invalid_params"), "{args}: {field}");
+            assert_eq!(
+                detail,
+                json!({"field":expected_field,"retryable":false}),
+                "{args}: {field}"
+            );
+        }
+    }
+    assert!(f.events().is_empty());
+    assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn media_rejects_an_argument_from_another_kind() {
+    let f = Fixture::new(false, true, true, vec![]);
+    let mut args = image_args();
+    args["artifact_id"] = json!("art_0000000000000030");
+    let (error, detail) = f.head("media", args).await;
+    assert_eq!(error.as_deref(), Some("invalid_params"));
+    assert_eq!(detail, json!({"field":"artifact_id","retryable":false}));
+    assert!(f.events().is_empty());
+    assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn media_rejects_arguments_from_other_actions() {
+    let f = Fixture::new(false, true, true, vec![]);
+    let mut generate = image_args();
+    generate["task_id"] = json!("unknown");
+    for (args, field) in [
+        (
+            json!({"action":"models","kind":"image","prompt":PROMPT}),
+            "prompt",
+        ),
+        (generate, "task_id"),
+        (
+            json!({"action":"status","task_id":"unknown","kind":"image"}),
+            "kind",
+        ),
+        (
+            json!({"action":"cancel","task_id":"unknown","provider":PROVIDER}),
+            "provider",
+        ),
+    ] {
+        let (error, detail) = f.head("media", args).await;
+        assert_eq!(error.as_deref(), Some("invalid_params"));
+        assert_eq!(detail, json!({"field":field,"retryable":false}));
+    }
+    assert!(f.events().is_empty());
+}
+
+#[tokio::test]
 async fn invalid_image_fields_never_spend() {
     let f = Fixture::new(false, true, true, vec![]);
     let mut args = image_args();
     args["size"] = json!("512x512");
-    let (error, detail) = f.head("generate_image", args).await;
+    let (error, detail) = f.head("media", args).await;
     assert_eq!(error.as_deref(), Some("invalid_params"));
     assert_eq!(detail["field"], "size");
     let mut args = image_args();
+    args.as_object_mut().unwrap().remove("aspect_ratio");
+    args["size"] = json!("512x512");
+    args["resolution"] = json!("1K");
+    let (error, detail) = f.head("media", args).await;
+    assert_eq!(error.as_deref(), Some("invalid_params"));
+    assert_eq!(detail["field"], "resolution");
+    let mut args = image_args();
     args["provider"] = json!("different");
     assert_eq!(
-        f.head("generate_image", args).await.0.as_deref(),
+        f.head("media", args).await.0.as_deref(),
         Some("engine_unavailable")
     );
     assert_eq!(f.rows(), 0);

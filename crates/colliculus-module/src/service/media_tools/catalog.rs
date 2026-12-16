@@ -8,19 +8,16 @@ use cortexkit_role_tool_provider::{
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, ErrorBody};
 
-use super::{codes::Code, MediaKind, NAMES, TRANSCRIPTION_ENABLED};
+use super::{codes::Code, NAME, TRANSCRIPTION_ENABLED};
 
 pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
+// Prefrontal publishes the colliculus:media/v1 guide to Alfonso head sessions
+// as a knowhow entry with this id.
+const GUIDE_ID: &str = "tool-colliculus-media-v1";
 /// Alfonsos made from persona-base 1.1.0 saved this id for image making. It
-/// stays on the image tools until persona-base 1.2.0 moves them to `GUIDE_TAG`;
+/// stays on `media` until persona-base 1.2.0 moves them to `GUIDE_TAG`;
 /// remove it then.
 const IMAGE_TAG: &str = "colliculus:image.generate/v1";
-const IMAGE_TOOLS: [&str; 4] = [
-    "generate_image",
-    "media_models",
-    "media_task",
-    "media_cancel",
-];
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
@@ -28,13 +25,8 @@ pub(in crate::service) fn select(
     preset: Option<&str>,
     params: &Map<String, Value>,
 ) -> Result<(Vec<CatalogTool>, Guides), ErrorBody> {
-    let enabled = |name: &&&str| TRANSCRIPTION_ENABLED || **name != "transcribe_audio";
-    let catalog: Vec<_> = match preset {
-        None | Some("head") => NAMES
-            .iter()
-            .filter(enabled)
-            .map(|name| tool(name))
-            .collect(),
+    let catalog = match preset {
+        None | Some("head") => vec![tool()],
         // A media task belongs to an Alfonso's head, so a worker's plan gets no media tools.
         Some("worker") => Vec::new(),
         Some(_) => return Err(invalid_request("preset", "unknown preset")),
@@ -51,64 +43,50 @@ pub(in crate::service) fn select(
     Ok((tools, guides))
 }
 
-pub(in crate::service) fn schema(name: &str) -> Value {
-    let string = || json!({"type":"string","minLength":1});
-    let (mut properties, mut required) = match name {
-        "media_models" => (
-            json!({"kind":{"enum":["image", "video", "speech", "transcription"]}}),
-            vec!["kind"],
-        ),
-        "media_task" | "media_cancel" => (json!({"task_id":string()}), vec!["task_id"]),
-        "generate_image" => (
-            json!({
-                "prompt":string(), "size":string(), "aspect_ratio":string(), "resolution":string(),
-                "format":string(), "count":{"type":"integer","minimum":1,"maximum":4,"default":1},
-            }),
-            vec!["prompt"],
-        ),
-        "generate_video" => (
-            json!({
-                "prompt":string(), "duration_s":{"type":"integer","minimum":1},
-                "aspect_ratio":string(), "resolution":string(), "audio":{"type":"boolean","default":false},
-            }),
-            vec!["prompt", "duration_s", "aspect_ratio"],
-        ),
-        "generate_speech" => (
-            json!({"text":string(), "voice":string(), "format":string()}),
-            vec!["text", "voice"],
-        ),
-        "transcribe_audio" => (
-            json!({"artifact_id":string(), "language":string()}),
-            vec!["artifact_id"],
-        ),
-        _ => unreachable!("unknown media tool"),
-    };
-    if MediaKind::from_tool(name).is_some() {
-        properties["provider"] = string();
-        properties["model"] = string();
-        required.extend(["provider", "model"]);
-    }
-    let mut schema = json!({"type":"object", "additionalProperties":false,
-        "properties":properties, "required":required});
-    if name == "generate_image" {
-        schema["oneOf"] = json!([{"required":["size"]},{"required":["aspect_ratio"]}]);
-    }
-    schema
+pub(in crate::service) fn schema() -> Value {
+    schema_for(TRANSCRIPTION_ENABLED)
 }
 
-fn tool(name: &str) -> CatalogTool {
-    let schema = schema(name);
-    let mut capabilities = vec![GUIDE_TAG.into()];
-    if IMAGE_TOOLS.contains(&name) {
-        capabilities.push(IMAGE_TAG.into());
+fn schema_for(transcription_enabled: bool) -> Value {
+    let string = || json!({"type":"string","minLength":1});
+    let mut kinds = vec!["image", "video", "speech"];
+    if transcription_enabled {
+        kinds.push("transcription");
     }
+    json!({
+        "type":"object",
+        "additionalProperties":false,
+        "required":["action"],
+        "properties":{
+            "action":{"enum":["models", "generate", "status", "cancel"]},
+            "kind":{"enum":kinds},
+            "provider":string(), "model":string(), "prompt":string(),
+            "size":string(), "aspect_ratio":string(), "resolution":string(), "format":string(),
+            "count":{"type":"integer","minimum":1,"maximum":4,"default":1},
+            "duration_s":{"type":"integer","minimum":1},
+            "audio":{"type":"boolean","default":false},
+            "text":string(), "voice":string(),
+            "artifact_id":string(), "language":string(), "task_id":string(),
+        },
+    })
+}
+
+pub(in crate::service) fn description() -> String {
+    format!(
+        "Make images, video, speech and transcripts. Read knowhow(id=\"{GUIDE_ID}\") before the first call."
+    )
+}
+
+fn tool() -> CatalogTool {
+    let schema = schema();
     CatalogTool::new(
-        name,
+        NAME,
         schema_digest(&schema).expect("fixed schema"),
         1,
         schema,
     )
-    .with_capabilities(capabilities)
+    .with_description(description())
+    .with_capabilities(vec![GUIDE_TAG.into(), IMAGE_TAG.into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode])
     .with_execution_mode(ExecutionMode::Unfenceable)
 }
@@ -135,6 +113,14 @@ fn guide() -> CapabilityGuide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_omits_transcription_kind_when_disabled() {
+        assert_eq!(
+            schema_for(false)["properties"]["kind"]["enum"],
+            json!(["image", "video", "speech"])
+        );
+    }
 
     #[test]
     fn guide_failure_messages_match_every_wire_code() {

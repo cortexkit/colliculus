@@ -1158,7 +1158,7 @@ async fn tool_request(
                     .iter()
                     .copied()
                     .chain([ops::TOOL_VIEWS])
-                    .chain(media_tools::NAMES.iter().copied().filter(|_| enabled));
+                    .chain(enabled.then_some(media_tools::NAME));
                 let major = Major {
                     version: PROVIDES.into(),
                     ops: ops.map(str::to_owned).collect(),
@@ -1185,14 +1185,11 @@ async fn tool_request(
                     .map_err(|_| invalid_request("pins", "expected an array of pins"))?;
                 tool_reply(crate::realtime::notice::views(args)?)
             }
-            name if enabled && media_tools::NAMES.contains(&name) => {
+            name @ media_tools::NAME if enabled => {
                 use cortexkit_role_tool_provider::call::{
                     check_call, check_fork_call, ToolCallRequest,
                 };
                 let subject = Subject::admit(caller.scope.as_ref())?;
-                if name == "transcribe_audio" && !media_tools::TRANSCRIPTION_ENABLED {
-                    return Err(ToolCode::RouteUnavailable.into());
-                }
                 let envelope: Value = serde_json::from_slice(body)
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
                 let call: ToolCallRequest = serde_json::from_value(envelope.clone())
@@ -1204,9 +1201,7 @@ async fn tool_request(
                     .media_tools
                     .get()
                     .ok_or(ToolCode::TaskUnavailable)?;
-                let answer = tools
-                    .invoke(subject, name, request.arguments, &cancelled)
-                    .await?;
+                let answer = tools.invoke(subject, request.arguments, &cancelled).await?;
                 handler.0.media_changed.notify_one();
                 tool_reply(answer)
             }
@@ -1490,11 +1485,11 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
 
     for (body, expected) in [
         (
-            br#"{"name":"generate_image","arguments":{"prompt":"A fox"}}"#.as_slice(),
+            br#"{"name":"media","arguments":{"action":"generate","kind":"image","prompt":"A fox"}}"#.as_slice(),
             "unknown_operation",
         ),
         (
-            br#"{"name":"generate_image"}"#.as_slice(),
+            br#"{"name":"media"}"#.as_slice(),
             "invalid_request",
         ),
     ] {

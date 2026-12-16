@@ -559,16 +559,10 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         &json!({"manifest": manifest}),
     )
     .unwrap();
-    let tools = [
-            "generate_image",
-            "media_models",
-            "generate_video",
-            "generate_speech",
-            "transcribe_audio",
-            "media_task",
-            "media_cancel",
-        ]
-        .map(|name| json!({"name":name, "execution_mode":"unfenceable", "schema":super::media_tools::schema(name)}));
+    let tools = [json!({
+        "name":"media", "execution_mode":"unfenceable", "schema":super::media_tools::schema(),
+        "description":super::media_tools::catalog::description(),
+    })];
     assert_eq!(
         manifest,
         json!({

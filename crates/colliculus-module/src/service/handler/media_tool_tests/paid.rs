@@ -42,7 +42,7 @@ fn media(mime: &str, data: &[u8]) -> MediaValue {
     .with_data(STANDARD.encode(data))
 }
 
-async fn run_paid(f: &mut Fixture, tool: &str, args: Value, output: JobOutput) {
+async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
     let store = f.fake.store.clone();
     crate::service::migrate(&mut store.lock().unwrap()).unwrap();
     let usage = Arc::new(Usage::new(store.clone(), READER.into()));
@@ -88,7 +88,7 @@ async fn run_paid(f: &mut Fixture, tool: &str, args: Value, output: JobOutput) {
     ));
     let lane = media_tools::runner::RunLane::new(jobs.clone(), jobs.clone(), objects);
     f.handler = f.handler_with_lane(Config::default(), Some(lane));
-    let (error, reply) = f.head(tool, args).await;
+    let (error, reply) = f.head("media", args).await;
     assert_eq!(error, None, "{reply}");
     assert_eq!(reply["status"], "accepted");
     let task_id = reply["task_id"].as_str().unwrap();
@@ -98,7 +98,9 @@ async fn run_paid(f: &mut Fixture, tool: &str, args: Value, output: JobOutput) {
         .unwrap()
         .unwrap();
     f.tick(100).await;
-    let (_, reply) = f.head("media_task", json!({"task_id":task_id})).await;
+    let (_, reply) = f
+        .head("media", json!({"action":"status","task_id":task_id}))
+        .await;
     assert_eq!(reply["status"], "succeeded", "{reply}");
     assert_eq!(reply["artifact_ids"], json!(["art_0000000000000001"]));
     let usage = usage.read(READER, UsageReadRequest::new(10)).await.unwrap();
@@ -157,8 +159,8 @@ async fn paid_image_task_stores_output_usage_and_succeeds() {
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1sAAAAASUVORK5CYII=").unwrap();
     run_paid(
         &mut f,
-        "generate_image",
-        json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"size":"512x512"}),
+        json!({"action":"generate","kind":"image","provider":PROVIDER,"model":MODEL,
+            "prompt":PROMPT,"size":"512x512"}),
         JobOutput::Image(ImageOutput::new(vec![media("image/png", &png)])),
     )
     .await;
@@ -175,7 +177,13 @@ async fn paid_video_task_stores_output_usage_and_succeeds() {
     .with_width(1280)
     .with_height(720)
     .with_duration_ms(4_000);
-    run_paid(&mut f, "generate_video", json!({"provider":PROVIDER,"model":MODEL,"prompt":PROMPT,"duration_s":4,"aspect_ratio":"16:9"}), JobOutput::Video(VideoOutput::new(video))).await;
+    run_paid(
+        &mut f,
+        json!({"action":"generate","kind":"video","provider":PROVIDER,"model":MODEL,
+            "prompt":PROMPT,"duration_s":4,"aspect_ratio":"16:9"}),
+        JobOutput::Video(VideoOutput::new(video)),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -184,8 +192,8 @@ async fn paid_speech_task_stores_output_usage_and_succeeds() {
     let audio = media("audio/wav", b"fixture sound").with_duration_ms(1_000);
     run_paid(
         &mut f,
-        "generate_speech",
-        json!({"provider":PROVIDER,"model":MODEL,"text":"Read this","voice":"fixture-voice"}),
+        json!({"action":"generate","kind":"speech","provider":PROVIDER,"model":MODEL,
+            "text":"Read this","voice":"fixture-voice"}),
         JobOutput::Synthesize(SynthesizeOutput::new(audio)),
     )
     .await;
@@ -201,8 +209,7 @@ async fn paid_transcription_task_stores_output_usage_and_succeeds() {
         .set(id, "audio/L16;rate=16000;channels=1", vec![0; 32_000]);
     run_paid(
         &mut f,
-        "transcribe_audio",
-        json!({"provider":PROVIDER,"model":MODEL,"artifact_id":id}),
+        json!({"action":"generate","kind":"transcription","provider":PROVIDER,"model":MODEL,"artifact_id":id}),
         JobOutput::Transcribe(TranscribeOutput::new(
             "A spoken sentence".into(),
             vec![],

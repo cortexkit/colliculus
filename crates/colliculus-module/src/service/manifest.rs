@@ -40,15 +40,12 @@ pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.re
 pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
 
 fn manifest_tools() -> Vec<Tool> {
-    super::media_tools::NAMES
-        .iter()
-        .map(|name| Tool {
-            name: (*name).into(),
-            description: None,
-            execution_mode: subc_protocol::manifest::ExecutionMode::Unfenceable,
-            schema: super::media_tools::schema(name),
-        })
-        .collect()
+    vec![Tool {
+        name: super::media_tools::NAME.into(),
+        description: Some(super::media_tools::catalog::description()),
+        execution_mode: subc_protocol::manifest::ExecutionMode::Unfenceable,
+        schema: super::media_tools::schema(),
+    }]
 }
 
 /// The operations a paired phone, or a desktop app paired from another

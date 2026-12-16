@@ -905,7 +905,12 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
     assert_eq!(response.header.ty, FrameType::Response);
     let full: Value = serde_json::from_slice(&response.body).unwrap();
     let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
-    assert_eq!(catalog.tools.len(), 7);
+    assert_eq!(catalog.tools.len(), 1);
+    assert_eq!(catalog.tools[0].name, "media");
+    assert_eq!(
+        catalog.tools[0].capabilities,
+        ["colliculus:media/v1", "colliculus:image.generate/v1"]
+    );
     assert_eq!(catalog.capability_guides.len(), 2);
     assert!(full.get("presets").is_none());
     assert!(!catalog.generation.is_empty());
@@ -915,28 +920,16 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
         &mut stream,
         99,
         "tool.catalog",
-        json!({"params":{"tools":["generate_image", "media_models", "transcribe_audio"],"direct":["generate_image", "transcribe_audio"]}}),
+        json!({"params":{"tools":["media"],"direct":["media"]}}),
     )
     .await;
     assert_eq!(response.header.ty, FrameType::Response);
     let selected: CatalogAnswer = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(
-        selected
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        ["generate_image", "transcribe_audio"]
-    );
-    // `generate_image` also carries persona-base 1.1.0's image id.
+    assert_eq!(selected.tools, catalog.tools);
     assert_eq!(selected.capability_guides.len(), 2);
     assert_eq!(
         selected.tools[0].input_schema["required"],
-        json!(["prompt", "provider", "model"])
-    );
-    assert_eq!(
-        selected.tools[1].input_schema["required"],
-        json!(["artifact_id", "provider", "model"])
+        json!(["action"])
     );
 
     let response = tool_provider_request(&mut stream, 101, "role.describe", json!({})).await;
@@ -955,18 +948,7 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
     assert!(describe.get("tool_capabilities").is_none());
     assert_eq!(
         checked.major("tool-provider/v1").unwrap().ops,
-        [
-            "role.describe",
-            "tool.catalog",
-            "tool.views",
-            "generate_image",
-            "media_models",
-            "generate_video",
-            "generate_speech",
-            "transcribe_audio",
-            "media_task",
-            "media_cancel",
-        ]
+        ["role.describe", "tool.catalog", "tool.views", "media"]
     );
 
     let response = tool_provider_request(

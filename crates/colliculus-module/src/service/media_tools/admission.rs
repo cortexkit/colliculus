@@ -18,7 +18,7 @@ use cortexkit_role_routing::{
     ops::ROUTE_MEDIA_CHOICES,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use subc_protocol::{
     scope::{ScopeKind, ScopeSelector, ScopeStamp, SCOPE_ON_BEHALF_OF_CAPABILITY},
     ErrorBody,
@@ -39,7 +39,7 @@ use super::{
     store::{Input, Status, Task, Tasks},
     transcribe,
     verdict::{self, Answer},
-    MediaKind,
+    MediaKind, TRANSCRIPTION_ENABLED,
 };
 use crate::service::image_tool::{Cancel, DaemonPeers, Peers};
 
@@ -120,6 +120,93 @@ pub(in crate::service) struct Inputs {
     pub catalog: Arc<CatalogService>,
 }
 
+enum Action {
+    Models(MediaKind),
+    Generate(MediaKind, Value),
+    Task { id: String, cancel: bool },
+}
+
+impl Action {
+    // Validate the action's shape before routing. Engine-specific rules are
+    // checked later, once the model and its limits are known.
+    fn parse(args: Value, transcription_enabled: bool) -> Result<Self, ErrorBody> {
+        let Value::Object(mut args) = args else {
+            return Err(Code::field("arguments"));
+        };
+        let action = args.remove("action");
+        let action = action.as_ref().and_then(Value::as_str);
+        match action {
+            Some("models" | "generate") => {
+                let kind = args.remove("kind").ok_or_else(|| Code::field("kind"))?;
+                let kind = serde_json::from_value(kind).map_err(|_| Code::field("kind"))?;
+                if kind == MediaKind::Transcription && !transcription_enabled {
+                    return Err(Code::field("kind"));
+                }
+                if action == Some("models") {
+                    reject_extra(&args, &[], &[])?;
+                    return Ok(Self::Models(kind));
+                }
+                let (required, optional): (&[&str], &[&str]) = match kind {
+                    MediaKind::Image => (
+                        &["provider", "model", "prompt"],
+                        &["size", "aspect_ratio", "resolution", "format", "count"],
+                    ),
+                    MediaKind::Video => (
+                        &["provider", "model", "prompt", "duration_s", "aspect_ratio"],
+                        &["resolution", "audio"],
+                    ),
+                    MediaKind::Speech => (&["provider", "model", "text", "voice"], &["format"]),
+                    MediaKind::Transcription => {
+                        (&["provider", "model", "artifact_id"], &["language"])
+                    }
+                };
+                reject_extra(&args, required, optional)?;
+                let supplied = |field| args.get(field).is_some_and(|value| !value.is_null());
+                for &field in required {
+                    if !supplied(field) {
+                        return Err(Code::field(field));
+                    }
+                }
+                if kind == MediaKind::Image {
+                    if supplied("size") == supplied("aspect_ratio") {
+                        return Err(Code::field("size"));
+                    }
+                    if supplied("size") && supplied("resolution") {
+                        return Err(Code::field("resolution"));
+                    }
+                }
+                Ok(Self::Generate(kind, Value::Object(args)))
+            }
+            Some("status" | "cancel") => {
+                let id = args.remove("task_id");
+                reject_extra(&args, &[], &[])?;
+                let id = match id {
+                    Some(Value::String(id)) if !id.is_empty() => id,
+                    _ => return Err(Code::field("task_id")),
+                };
+                Ok(Self::Task {
+                    id,
+                    cancel: action == Some("cancel"),
+                })
+            }
+            _ => Err(Code::field("action")),
+        }
+    }
+}
+
+fn reject_extra(
+    args: &Map<String, Value>,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), ErrorBody> {
+    for field in args.keys().map(String::as_str) {
+        if !required.contains(&field) && !optional.contains(&field) {
+            return Err(Code::field(field));
+        }
+    }
+    Ok(())
+}
+
 impl MediaTools {
     pub(in crate::service) fn daemon(
         inputs: Inputs,
@@ -153,20 +240,12 @@ impl MediaTools {
     pub(in crate::service) async fn invoke(
         &self,
         subject: Subject,
-        name: &str,
         args: Value,
         cancelled: &Cancel,
     ) -> Result<Value, ErrorBody> {
         let deadline = Instant::now() + PREFLIGHT;
-        match name {
-            "media_models" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    kind: MediaKind,
-                }
-                let Args { kind } =
-                    serde_json::from_value(args).map_err(|_| Code::field("kind"))?;
+        match Action::parse(args, TRANSCRIPTION_ENABLED)? {
+            Action::Models(kind) => {
                 let (_, choices) = self
                     .choices(&subject, kind, deadline, cancelled, false)
                     .await?;
@@ -178,22 +257,14 @@ impl MediaTools {
                 );
                 Ok(json!({"kind":kind,"models":models}))
             }
-            "media_task" | "media_cancel" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Args {
-                    task_id: String,
-                }
-                let Args { task_id } =
-                    serde_json::from_value(args).map_err(|_| Code::field("task_id"))?;
-                let task = self.owned(&subject, &task_id)?;
-                if name == "media_task" || task.status.terminal() {
+            Action::Task { id, cancel } => {
+                let task = self.owned(&subject, &id)?;
+                if !cancel || task.status.terminal() {
                     return Ok(task.reply());
                 }
                 self.cancel(&subject, task).await
             }
-            _ => {
-                let kind = MediaKind::from_tool(name).ok_or(Code::RouteUnavailable)?;
+            Action::Generate(kind, args) => {
                 self.generate(subject, kind, args, cancelled, deadline)
                     .await
             }
@@ -643,4 +714,25 @@ pub(super) async fn peer_call<T: DeserializeOwned>(
     .await
     .map_err(|_| PeerError::Unavailable)??;
     serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidReply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcription_actions_refuse_the_kind_when_disabled() {
+        let generate = json!({"action":"generate","kind":"transcription","provider":"fixture",
+            "model":"fixture","artifact_id":"art_0000000000000030"});
+        let models = json!({"action":"models","kind":"transcription"});
+        for args in [generate, models] {
+            assert!(Action::parse(args.clone(), true).is_ok());
+            let refusal = Action::parse(args, false).err().unwrap();
+            assert_eq!(refusal.code, "invalid_params");
+            assert_eq!(
+                refusal.detail,
+                Some(json!({"field":"kind","retryable":false}))
+            );
+        }
+    }
 }

@@ -20,15 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) use catalog::schema;
 
-pub(super) const NAMES: &[&str] = &[
-    "generate_image",
-    "media_models",
-    "generate_video",
-    "generate_speech",
-    "transcribe_audio",
-    "media_task",
-    "media_cancel",
-];
+pub(super) const NAME: &str = "media";
 pub(super) const TRANSCRIPTION_ENABLED: bool = true;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -41,16 +33,6 @@ pub(super) enum MediaKind {
 }
 
 impl MediaKind {
-    pub fn from_tool(name: &str) -> Option<Self> {
-        match name {
-            "generate_image" => Some(Self::Image),
-            "generate_video" => Some(Self::Video),
-            "generate_speech" => Some(Self::Speech),
-            "transcribe_audio" => Some(Self::Transcription),
-            _ => None,
-        }
-    }
-
     pub fn consumer(self) -> &'static str {
         match self {
             Self::Image => "colliculus.agent.image",

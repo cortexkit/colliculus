@@ -1,13 +1,14 @@
 # Make media
 
-These tools are for Alfonso sessions, including their code programs, not
+The `media` tool is for Alfonso sessions, including their code programs, not
 workers. List engines first, choose one, then pass its exact `provider` and
-`model` to the generation tool. Routing does not substitute another engine.
+`model` to `media` to generate. Routing does not substitute another engine.
 Access, privacy rules, or prices can change after you list models.
 
 ## List and choose an engine
 
-Call `media_models` with `kind`: `image`, `video`, `speech`, or `transcription`.
+Call `media` with `action: "models"` and a `kind`: `image`, `video`, `speech`,
+or `transcription` when enabled.
 It returns `{kind, models}`. Each model has `provider`, `model`, `local`, `limits` and
 `prices`; a speech model also has `voices`. Use the reported limits and supported
 values, not guesses about what a provider accepts. Omit optional fields when
@@ -15,19 +16,21 @@ you want the engine's default.
 
 ## Start a task
 
-Every generation call requires `provider` and `model`, plus the inputs below:
+Call `media` with `action: "generate"`, `kind`, `provider`, and `model`, plus
+the inputs for that kind:
 
-| Tool | Required inputs | Optional inputs |
+| Kind | Required inputs | Optional inputs |
 | --- | --- | --- |
-| `generate_image` | `prompt` and exactly one of `size` (for example `512x512`) or `aspect_ratio` (for example `1:1`) | `resolution` only with `aspect_ratio` on engines that use resolutions rather than discrete sizes; `format`; `count` from 1 through 4 (default 1) |
-| `generate_video` | `prompt`, `duration_s` (positive integer seconds), `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
-| `generate_speech` | `text`, `voice` copied from the model's `voices` list | `format` |
-| `transcribe_audio` | `artifact_id` of readable audio in your own or your project's artifacts | `language` supported by the model |
+| `image` | `prompt` and exactly one of `size` (for example `512x512`) or `aspect_ratio` (for example `1:1`) | `resolution` only with `aspect_ratio` on engines that use resolutions rather than discrete sizes; `format`; `count` from 1 through 4 (default 1) |
+| `video` | `prompt`, `duration_s` (positive integer seconds), `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
+| `speech` | `text`, `voice` copied from the model's `voices` list | `format` |
+| `transcription` | `artifact_id` of readable audio in your own or your project's artifacts | `language` supported by the model |
 
 Prompts and speech text must not be blank. Speech engines without declared
 voices are not offered. For video, choose a model with a declared duration
 limit and stay within it. Supply only supported dimensions and formats. An
-image batch is one task with one job per image.
+image batch is one task with one job per image. Do not send arguments from
+another action or kind.
 
 ## Cost
 
@@ -35,7 +38,7 @@ A priced model lists `est_cost_nanos` and `max_cost_nanos` for a typical
 output: one image, a five-second video without audio, 1,000 characters of
 speech, or one minute of transcription. Amounts are US nanodollars (1 USD = 10⁹).
 Your request costs more or less as its count, duration or text length differs
-from that. `media_task` shows the amounts for your actual request.
+from that. Use `action: "status"` to see the amounts for your actual request.
 
 - Most engines bill exactly what the request fixes (images, seconds of video,
   characters of text), so the maximum equals the estimate.
@@ -56,7 +59,8 @@ for a spending decision. Neither means the output is ready. Show or refer to
 the approval card if its `card_id` is present; don't submit another task while
 waiting for the person.
 
-Use `media_task {task_id}` to read `kind`, `provider`, `model`, and `status`.
+Call `media` with `action: "status"` and `task_id` to read `kind`, `provider`,
+`model`, and `status`.
 Status is `accepted`, `waiting_approval`, `running`, `succeeded`, `failed`, or
 `cancelled`. Priced tasks include `est_cost_nanos` and `max_cost_nanos`; local
 tasks omit both. A waiting task may carry `card_id`. A completed task may list
@@ -65,8 +69,9 @@ check `failed_count`. A failed task includes `code` and `message`.
 
 Look for the completion wake instead of polling in a loop. The wake summary
 names the artifacts on success or the code and message on failure. Use
-`media_task` for structured details. `media_cancel {task_id}` stops outstanding
-work and returns the same status shape; it does not change a terminal task.
+`action: "status"` for structured details. Call `media` with `action: "cancel"`
+and `task_id` to stop outstanding work. Cancel returns the same status shape
+and does not change a terminal task.
 Only the Alfonso that started the task can read or cancel it. A terminal task
 is retained for 24 hours after delivery and hold settlement.
 

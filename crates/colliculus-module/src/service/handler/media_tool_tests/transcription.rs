@@ -125,7 +125,7 @@ fn fixture(replies: Vec<Reply>, byte_limit: Option<u64>) -> Fixture {
 }
 
 fn args(id: &str) -> Value {
-    json!({"provider":PROVIDER,"model":MODEL,"artifact_id":id})
+    json!({"action":"generate","kind":"transcription","provider":PROVIDER,"model":MODEL,"artifact_id":id})
 }
 
 fn wav_header(sample_bytes: u32) -> Vec<u8> {
@@ -161,7 +161,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
         f.fake.audio.set(id, mime, bytes);
         let mut arguments = args(id);
         arguments["language"] = json!("en");
-        let (error, accepted) = f.head("transcribe_audio", arguments).await;
+        let (error, accepted) = f.head("media", arguments).await;
         assert_eq!(error, None, "{accepted}");
         assert_eq!(accepted["status"], "accepted");
         let task = accepted["task_id"].as_str().unwrap();
@@ -320,7 +320,7 @@ async fn transcription_refuses_unavailable_input_before_spend() {
             );
         }
         f.fake.audio.reads.lock().unwrap().clear();
-        let (error, _) = f.head("transcribe_audio", args(id)).await;
+        let (error, _) = f.head("media", args(id)).await;
         assert_eq!(error.as_deref(), Some("input_unavailable"));
         assert_eq!(f.fake.audio.reads.lock().unwrap().len(), expected_reads);
         assert_eq!(f.rows(), 0);
@@ -329,11 +329,11 @@ async fn transcription_refuses_unavailable_input_before_spend() {
         let f = fixture(vec![], limit);
         f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
         let (error, detail) = if limit.is_some() {
-            f.head("transcribe_audio", args(OWN)).await
+            f.head("media", args(OWN)).await
         } else {
             let mut invalid = args(OWN);
             invalid["language"] = json!("unsupported");
-            f.head("transcribe_audio", invalid).await
+            f.head("media", invalid).await
         };
         if limit.is_some() {
             assert_eq!(error.as_deref(), Some("input_unavailable"));
@@ -353,7 +353,7 @@ async fn transcription_refuses_a_read_past_preflight_before_spend() {
     f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
     f.fake.audio.stall_range.store(true, Ordering::SeqCst);
     let start = tokio::time::Instant::now();
-    let (error, _) = f.head("transcribe_audio", args(OWN)).await;
+    let (error, _) = f.head("media", args(OWN)).await;
     assert_eq!(error.as_deref(), Some("artifact_unavailable"));
     assert_eq!(start.elapsed(), Duration::from_secs(10));
     assert_eq!(
@@ -374,7 +374,7 @@ async fn transcription_refuses_a_read_past_preflight_before_spend() {
 async fn transcription_requires_the_runtime_read_capability() {
     let f = fixture(vec![], None);
     f.fake.audio.read_capable.store(false, Ordering::SeqCst);
-    let (error, _) = f.head("transcribe_audio", args(OWN)).await;
+    let (error, _) = f.head("media", args(OWN)).await;
     assert_eq!(error.as_deref(), Some("artifact_unavailable"));
     assert_eq!(f.events(), ["catalog"]);
     assert_eq!(f.rows(), 0);
@@ -397,7 +397,7 @@ async fn transcription_rejects_changed_or_unreadable_audio_before_submission() {
         let approved = vec![0; 32_000];
         let approved_digest = sha(&approved);
         f.fake.audio.set(OWN, PCM, approved);
-        let (error, accepted) = f.head("transcribe_audio", args(OWN)).await;
+        let (error, accepted) = f.head("media", args(OWN)).await;
         assert_eq!(error, None, "{accepted}");
         let task = accepted["task_id"].as_str().unwrap();
         match change {
