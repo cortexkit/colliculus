@@ -15,7 +15,7 @@ use colliculus_core::{
     objects::Objects,
     routing::{AdmissionState, AdmissionWork, Routing, RoutingService},
     store::Store,
-    usage::Usage,
+    usage::{Usage, UsageReaderPresence},
 };
 use colliculus_engines::engine::Engine as EngineAdapter;
 use colliculus_engines::rows::{EngineKey, EngineRow};
@@ -97,15 +97,18 @@ pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
 ) -> Result<Services, Refusal> {
-    assemble_with_image_lane(inputs, declared, Budget::default()).map(|(services, _)| services)
+    let usage = Usage::for_spending_tracker(inputs.store.clone());
+    assemble_services(inputs, declared, Budget::default(), usage).map(|(services, _)| services)
 }
 
 pub(super) fn assemble_with_image_lane(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
     budget: Budget,
+    reader_presence: Arc<dyn UsageReaderPresence>,
 ) -> Result<(Services, super::image_tool::Lane), Refusal> {
-    let usage = Usage::for_spending_tracker(inputs.store.clone());
+    let usage =
+        Usage::for_spending_tracker(inputs.store.clone()).with_reader_presence(reader_presence);
     assemble_services(inputs, declared, budget, usage)
 }
 

@@ -236,7 +236,7 @@ impl Bootstrap {
                 voice_front: Some(crate::realtime::VoiceFrontInputs {
                     directory,
                     context: context.clone(),
-                    leases: core,
+                    leases: core.clone(),
                     notice_display: Arc::new(
                         super::routing_transport::NoticeDisplayTransport::new(
                             consumer.clone(),
@@ -272,6 +272,7 @@ impl Bootstrap {
             },
             sets.declared(),
             budget.clone(),
+            Arc::new(crate::context::UsageReaderCatalog(core)),
         )?;
         let media_jobs = services.jobs.clone();
         let media_objects = services.objects.clone();

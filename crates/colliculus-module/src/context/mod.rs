@@ -11,8 +11,10 @@ use subc_client_rs::consumer::{CallOptions, SubcConsumer};
 
 mod clients;
 mod inputs;
+mod usage_reader;
 pub use clients::SubcContextInputs;
 pub use inputs::DirectoryInputs;
+pub(crate) use usage_reader::UsageReaderCatalog;
 
 /// Build live context clients on the module's existing consumer. The caller passes
 /// `service::lifecycle::launch_call_options()` unchanged so peer calls retain the

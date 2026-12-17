@@ -82,6 +82,13 @@ impl ContextInputs for RecordingContextInputs {
     }
 }
 
+#[async_trait]
+impl crate::peers::UsageCatalogInputs for RecordingContextInputs {
+    async fn supervisor_list(&self) -> Result<Value, PeerError> {
+        self.read("supervisor_list", json!({}))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

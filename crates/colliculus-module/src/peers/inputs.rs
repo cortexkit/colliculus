@@ -17,3 +17,8 @@ pub trait ContextInputs: Send + Sync {
     async fn head_reader_board(&self, params: Value) -> Result<Value, PeerError>;
     async fn catalog_list(&self) -> Result<Value, PeerError>;
 }
+
+#[async_trait]
+pub(crate) trait UsageCatalogInputs: ContextInputs {
+    async fn supervisor_list(&self) -> Result<Value, PeerError>;
+}

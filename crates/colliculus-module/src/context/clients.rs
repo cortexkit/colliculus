@@ -159,6 +159,22 @@ impl ContextInputs for SubcContextInputs {
     }
 }
 
+#[async_trait]
+impl crate::peers::UsageCatalogInputs for SubcContextInputs {
+    async fn supervisor_list(&self) -> Result<Value, PeerError> {
+        let supervisor = self
+            .consumer
+            .supervisor_list()
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(
+            json!({"modules": supervisor.modules.into_iter().map(|module| json!({
+            "module_id": module.module_id,
+        })).collect::<Vec<_>>() }),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

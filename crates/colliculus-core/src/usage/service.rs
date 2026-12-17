@@ -1,4 +1,4 @@
-use super::{feed, UsageService, RETENTION_MS};
+use super::{feed, UsageReaderPresence, UsageService, RETENTION_MS};
 use crate::{
     clock::{Clock, SystemClock},
     jobs::{
@@ -53,6 +53,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 pub struct Usage {
     store: Arc<Mutex<Store>>,
     reader: String,
+    reader_presence: Option<Arc<dyn UsageReaderPresence>>,
     clock: Arc<dyn Clock>,
     stopped: Mutex<bool>,
 }
@@ -71,6 +72,7 @@ impl Usage {
         Self {
             store,
             reader: usage_reader,
+            reader_presence: None,
             clock: Arc::new(SystemClock),
             stopped: Mutex::new(false),
         }
@@ -78,6 +80,11 @@ impl Usage {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_reader_presence(mut self, presence: Arc<dyn UsageReaderPresence>) -> Self {
+        self.reader_presence = Some(presence);
         self
     }
 
@@ -235,7 +242,7 @@ impl Usage {
         Ok(fixed)
     }
 
-    fn prune_batch(&self, now_ms: u64) -> Result<bool, Refusal> {
+    fn prune_batch(&self, now_ms: u64, reader_absent: bool) -> Result<bool, Refusal> {
         let _lease = self.lease()?;
         let mut store = self.store.lock().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
@@ -250,13 +257,13 @@ impl Usage {
                 .prepare(
                     "DELETE FROM usage_entries WHERE seq IN (
                     SELECT seq FROM usage_entries WHERE written_at_ms < ?1
-                    AND seq <= (SELECT through_seq FROM usage_watermark WHERE id=1)
+                    AND (?3 OR seq <= (SELECT through_seq FROM usage_watermark WHERE id=1))
                     ORDER BY written_at_ms,seq LIMIT ?2
                 ) RETURNING record_id",
                 )
                 .map_err(|_| storage())?;
             let ids = statement
-                .query_map(params![cutoff, PRUNE_BATCH as i64], |row| {
+                .query_map(params![cutoff, PRUNE_BATCH as i64, reader_absent], |row| {
                     row.get::<_, Option<String>>(0)
                 })
                 .map_err(|_| storage())?
@@ -309,7 +316,17 @@ impl UsageService for Usage {
 
     async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
         if self.next_timer_ms().await?.is_some_and(|due| now_ms >= due) {
-            while self.prune_batch(now_ms)? {
+            // The media contract's retention rule (media.feed.retention) allows
+            // pruning unacknowledged entries only when the reader is confirmed
+            // absent. Check anew for each sweep.
+            let reader_absent = match (&self.reader_presence, self.reader.strip_prefix("reserved:"))
+            {
+                (Some(presence), Some(module_id)) if !module_id.is_empty() => {
+                    presence.is_installed(module_id).await == Some(false)
+                }
+                _ => false,
+            };
+            while self.prune_batch(now_ms, reader_absent)? {
                 tokio::task::yield_now().await;
             }
         }

@@ -19,6 +19,12 @@ pub fn migrations() -> &'static [Migration] {
 }
 
 #[async_trait]
+pub trait UsageReaderPresence: Send + Sync {
+    /// Returns `Some(false)` only for confirmed absence; `None` means unknown.
+    async fn is_installed(&self, module_id: &str) -> Option<bool>;
+}
+
+#[async_trait]
 pub trait UsageService: Send + Sync {
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
         Ok(None)

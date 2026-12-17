@@ -1,0 +1,45 @@
+use crate::peers::UsageCatalogInputs;
+use async_trait::async_trait;
+use colliculus_core::usage::UsageReaderPresence;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{collections::HashSet, sync::Arc};
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests;
+
+pub(crate) struct UsageReaderCatalog(pub(crate) Arc<dyn UsageCatalogInputs>);
+
+#[async_trait]
+impl UsageReaderPresence for UsageReaderCatalog {
+    async fn is_installed(&self, module_id: &str) -> Option<bool> {
+        if lists_module(self.0.catalog_list().await.ok()?, module_id)? {
+            return Some(true);
+        }
+        // The catalog doesn't list stopped modules. The supervisor still lists
+        // them, including disabled modules, so only a miss in both proves absence.
+        lists_module(self.0.supervisor_list().await.ok()?, module_id)
+    }
+}
+
+fn lists_module(reply: Value, module_id: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct ModuleList {
+        modules: Vec<Module>,
+    }
+
+    #[derive(Deserialize)]
+    struct Module {
+        module_id: String,
+    }
+
+    let reply: ModuleList = serde_json::from_value(reply).ok()?;
+    let mut ids = HashSet::new();
+    for module in &reply.modules {
+        let id = module.module_id.as_str();
+        if id.is_empty() || id.trim() != id || !ids.insert(id) {
+            return None;
+        }
+    }
+    Some(ids.contains(module_id))
+}

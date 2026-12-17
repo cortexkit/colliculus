@@ -263,6 +263,10 @@ async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
     let read = read_peer_frame(socket).await;
     let body: Value = serde_json::from_slice(&read.body).unwrap();
     assert_eq!(body["op"], "catalog.list");
+    write_catalog(socket, read.header.corr, providers).await;
+}
+
+async fn write_catalog(socket: &mut TcpStream, corr: u64, providers: &[&str]) {
     let modules: Vec<Value> = providers
         .iter()
         .map(|id| {
@@ -274,7 +278,7 @@ async fn answer_catalog(socket: &mut TcpStream, providers: &[&str]) {
         socket,
         FrameType::Response,
         0,
-        read.header.corr,
+        corr,
         json!({"op":"catalog.list", "generation": 1, "modules": modules, "subc_ops": []}),
     )
     .await;
@@ -1067,6 +1071,32 @@ async fn read_peer_frame(stream: &mut TcpStream) -> Frame {
     }
 }
 
+/// Usage retention checks whether the feed reader is installed, while routing
+/// looks up its provider. Answer both startup lookups in either order.
+async fn read_startup_routing_frame(stream: &mut TcpStream) -> Frame {
+    loop {
+        let frame = read_peer_frame(stream).await;
+        if frame.header.ty != FrameType::Request || frame.header.channel != 0 {
+            return frame;
+        }
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        match body["op"].as_str() {
+            Some("catalog.list") => write_catalog(stream, frame.header.corr, &["striatum"]).await,
+            Some("supervisor.list") => {
+                write_frame(
+                    stream,
+                    FrameType::Response,
+                    0,
+                    frame.header.corr,
+                    json!({"op":"supervisor.list", "generation":1, "modules":[]}),
+                )
+                .await;
+            }
+            _ => return frame,
+        }
+    }
+}
+
 async fn write_frame<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     ty: FrameType,
@@ -1485,8 +1515,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         json!(ConfigGetReply::new(Some(view), None)),
     )
     .await;
-    answer_catalog(&mut consumer, &["striatum"]).await;
-    let open = read_peer_frame(&mut consumer).await;
+    let open = read_startup_routing_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
     assert_eq!(body["target"]["module_id"], "striatum");
     // This daemon fake does not bind consumers through a registration channel,
@@ -1501,7 +1530,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         json!({"op":"route.open", "route_channel":30, "route_epoch":1}),
     )
     .await;
-    let request = read_peer_frame(&mut consumer).await;
+    let request = read_startup_routing_frame(&mut consumer).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap()["method"],
         "role.describe"
