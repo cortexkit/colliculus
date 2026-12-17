@@ -361,7 +361,7 @@ fn usage(f: &Fixture) -> Arc<Usage> {
         .unwrap()
         .migrate(crate::usage::migrations())
         .unwrap();
-    Arc::new(Usage::new(f.store.clone(), "reader".into()))
+    Arc::new(Usage::new(f.store.clone(), "reader".into()).with_clock(f.clock.clone()))
 }
 
 #[tokio::test]

@@ -96,6 +96,7 @@ struct Fake {
     open_failure: AtomicU8,
     release_timeout: AtomicBool,
     cancel_failure: AtomicBool,
+    tracker_absent: AtomicBool,
     without_card_tag: AtomicBool,
     block_open: AtomicBool,
     entered: Notify,
@@ -177,6 +178,10 @@ impl Fake {
 
 #[async_trait]
 impl Owner for Fake {
+    async fn installed(&self) -> Result<bool, Unanswered> {
+        Ok(!self.tracker_absent.load(Ordering::SeqCst))
+    }
+
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
         self.verdict(request, false)
             .await
@@ -508,6 +513,7 @@ impl Fixture {
             open_failure: AtomicU8::new(0),
             release_timeout: AtomicBool::new(false),
             cancel_failure: AtomicBool::new(false),
+            tracker_absent: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),

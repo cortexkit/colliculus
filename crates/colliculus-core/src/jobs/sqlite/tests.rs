@@ -600,7 +600,7 @@ async fn reserved_work_stays_queued_and_cancel_or_restart_writes_no_attempt_reco
             f.router.clone(),
             Some(f.runner.clone()),
         );
-        let usage = Usage::new(f.store.clone(), "reader".into());
+        let usage = Usage::new(f.store.clone(), "reader".into()).with_clock(f.clock.clone());
         let id = f.submit("before-start", Kind::Transcribe, 10).await;
         assert_eq!(f.status(&id).await.status, JobStatus::Queued);
         if cancel {
@@ -672,7 +672,7 @@ async fn running_is_published_with_durable_start_and_cancel_or_restart_recovers_
             f.router.clone(),
             Some(f.runner.clone()),
         );
-        let usage = Usage::new(f.store.clone(), "reader".into());
+        let usage = Usage::new(f.store.clone(), "reader".into()).with_clock(f.clock.clone());
         let id = f.submit("after-start", Kind::Transcribe, 10).await;
         f.store.lock().unwrap().connection().execute_batch(
             "CREATE TRIGGER refuse_start BEFORE INSERT ON usage_attempts BEGIN SELECT RAISE(ABORT, 'fixture start failure'); END;"

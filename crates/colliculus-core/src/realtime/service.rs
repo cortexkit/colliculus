@@ -1,7 +1,10 @@
 use super::{
     CallBinding, ForkRecord, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
 };
-use crate::{store::Store, usage::insert_record_in_transaction};
+use crate::{
+    store::Store,
+    usage::{insert_record_in_transaction, RETENTION_MS},
+};
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::{CallEndedAnswer, CallStatus},
@@ -509,6 +512,7 @@ impl RealtimeStore {
     /// in the background. Calls also require hangups after routing startup settles.
     /// Keep their marks until both actions finish, even when hangup fails.
     pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
+        let cutoff = now_ms.saturating_sub(RETENTION_MS);
         self.usage_transaction(|tx| {
             let records = {
                 let mut statement = tx
@@ -554,7 +558,11 @@ impl RealtimeStore {
                         ));
                     }
                     wrote_usage |= finish(tx, &mut record, now_ms)?;
-                } else if has_usage(&record) && publish(tx, &mut record)? {
+                // Older missing entries may have expired rather than failed to publish.
+                } else if record.usage.finished_at_ms >= cutoff
+                    && has_usage(&record)
+                    && publish(tx, &mut record, now_ms)?
+                {
                     wrote_usage = true;
                     record.cleanup_pending = true;
                     save(tx, &record)?;
@@ -698,7 +706,7 @@ fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool
     // Save first so a failing feed insertion proves the entire transition rolls back.
     save(tx, record)?;
     if has_usage(record) {
-        let wrote_usage = publish(tx, record)?;
+        let wrote_usage = publish(tx, record, now_ms)?;
         save(tx, record)?;
         return Ok(wrote_usage);
     }
@@ -757,7 +765,7 @@ fn update_side(
     Ok(())
 }
 
-fn publish(tx: &Transaction<'_>, record: &mut Record) -> Result<bool, Refusal> {
+fn publish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     let mut records = vec![record.usage.clone()];
     records.extend(record.transcription_usage.clone());
     if matches!(record.work, Work::Call { .. }) {
@@ -773,7 +781,7 @@ fn publish(tx: &Transaction<'_>, record: &mut Record) -> Result<bool, Refusal> {
             )
             .map_err(|_| storage())?;
         if !exists {
-            *usage = insert_record_in_transaction(tx, usage)?;
+            *usage = insert_record_in_transaction(tx, usage, now_ms)?;
             repaired = true;
         }
     }

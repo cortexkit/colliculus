@@ -34,6 +34,8 @@ const UNEXPECTED_VERDICT_MESSAGE: &str =
 /// tell a missing owner from a refusal or an unreadable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unanswered {
+    /// The catalog confirmed there is no installed owner.
+    NotInstalled,
     /// No owner reachable, or the call failed in transport.
     Unavailable,
     /// The owner answered with an error frame; carries its `code`.
@@ -47,6 +49,7 @@ pub enum Unanswered {
 impl Unanswered {
     fn reason(&self) -> &str {
         match self {
+            Self::NotInstalled => "not_installed",
             Self::Unavailable => "unavailable",
             Self::Refused(code) => code,
             Self::Unreadable => "unreadable_answer",
@@ -57,6 +60,10 @@ impl Unanswered {
 
 #[async_trait]
 pub trait Owner: Send + Sync {
+    async fn installed(&self) -> Result<bool, Unanswered> {
+        Ok(true)
+    }
+
     /// Finds the owner and opens its route, bounded by [`WARM_BOUND`] rather
     /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
     async fn warm(&self) {}
@@ -82,6 +89,7 @@ pub struct Budget(Option<Arc<Client>>);
 struct Client {
     owner: Arc<dyn Owner>,
     unavailable: AtomicBool,
+    absent: AtomicBool,
     /// Set once the owner's route is known to be open; cleared when a verdict
     /// goes unanswered, so the next check opens it again first.
     warmed: AtomicBool,
@@ -98,6 +106,7 @@ impl Budget {
         Self(Some(Arc::new(Client {
             owner,
             unavailable: AtomicBool::new(false),
+            absent: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
         })))
     }
@@ -166,6 +175,24 @@ impl Budget {
                 .is_some_and(|media| media.media_use == cortexkit_role_budget::MediaUse::Alfonso)
         {
             return Err(Unanswered::Unreadable);
+        }
+        let installed = tokio::time::timeout(BOUND, client.owner.installed())
+            .await
+            .unwrap_or(Err(Unanswered::TimedOut))?;
+        let was_absent = client.absent.swap(!installed, Ordering::AcqRel);
+        if !installed {
+            if !was_absent {
+                tracing::info!(
+                    "spending tracker not installed; media tools have no spending limit"
+                );
+            }
+            client.warmed.store(false, Ordering::Release);
+            return Err(Unanswered::NotInstalled);
+        }
+        if was_absent {
+            tracing::info!(
+                "spending tracker is installed; media tools require a spending decision"
+            );
         }
         if !client.warmed.swap(true, Ordering::AcqRel) {
             let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;

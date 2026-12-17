@@ -10,7 +10,7 @@ use std::{
 
 pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
     conn.query_row(
-        "SELECT feed_id, (SELECT COALESCE(MAX(seq),0) FROM usage_entries) \
+        "SELECT feed_id, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='usage_entries'),0) \
          FROM usage_feed_identity WHERE singleton=1",
         [],
         |row| Ok(UsageFeed::new(row.get(0)?, read_u64(row, 1)?)),

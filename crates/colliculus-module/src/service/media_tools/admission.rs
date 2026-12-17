@@ -3,7 +3,12 @@ use std::{
     time::Duration,
 };
 
-use colliculus_core::{budget::Budget, clock::Clock, jobs::EngineBinding, store::Store};
+use colliculus_core::{
+    budget::{Budget, Unanswered},
+    clock::Clock,
+    jobs::EngineBinding,
+    store::Store,
+};
 use cortexkit_role_agent_orchestrator::{
     ops::{AWAITED_WORK_OPEN, AWAITED_WORK_PROGRESS},
     params::{OpenParams, ProgressParams},
@@ -427,7 +432,10 @@ impl MediaTools {
         task.run.reconcile_until_ms = task.priced.then(|| now.saturating_add(RECONCILE_MAX_MS));
         self.tasks.insert(&task)?;
         let answer = match task.verdict_request.clone() {
-            Some(request) => Answer::from(self.budget.media_verdict(request).await),
+            Some(request) => match self.budget.media_verdict(request).await {
+                Err(Unanswered::NotInstalled) => Answer::Allow(None),
+                answer => Answer::from(answer),
+            },
             None => Answer::Allow(None),
         };
         let visibility = match answer {

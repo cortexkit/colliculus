@@ -97,7 +97,8 @@ impl Fixture {
         store.migrate(crate::routing::migrations()).unwrap();
         store.migrate(super::migrations()).unwrap();
         let store = Arc::new(Mutex::new(store));
-        let usage = Arc::new(Usage::new(store.clone(), "reader".into()));
+        let usage =
+            Arc::new(Usage::new(store.clone(), "reader".into()).with_clock(Arc::new(TestClock)));
         let jobs = Jobs::new(
             store.clone(),
             Arc::new(TestClock),

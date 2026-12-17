@@ -133,7 +133,7 @@ fn assemble_services(
         ..
     } = inputs;
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
-    let usage = Arc::new(usage);
+    let usage = Arc::new(usage.with_clock(clock.clone()));
     let calls = crate::realtime::Calls::new(crate::realtime::StreamInputs {
         store: store.clone(),
         clock: clock.clone(),

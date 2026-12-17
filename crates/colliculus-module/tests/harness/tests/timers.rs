@@ -169,3 +169,47 @@ async fn advances_in_due_order_including_new_timers_and_fixed_order_ties() {
     assert_eq!(subject.fixtures.clock.now_ms(), 80);
     subject.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_clock_drives_the_daily_usage_prune() {
+    use colliculus_core::usage::{Usage, UsageService};
+    use cortexkit_role_media::usage::UsageAckRequest;
+
+    let subject = Harness::with_factory(Arc::new(|fixtures| {
+        let mut services = empty::services(fixtures);
+        services.usage = Arc::new(
+            Usage::new(fixtures.store.clone(), "fixture-reader".into())
+                .with_clock(Arc::new(fixtures.clock.clone())),
+        );
+        services
+    }))
+    .await
+    .unwrap();
+    let store = &subject.fixtures.store;
+    let usage = Usage::new(store.clone(), "fixture-reader".into())
+        .with_clock(Arc::new(subject.fixtures.clock.clone()));
+    usage.seed_usage_entry(vec![0xff]).await.unwrap();
+    usage
+        .ack("fixture-reader", UsageAckRequest::new(1))
+        .await
+        .unwrap();
+
+    let count = || {
+        store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM usage_entries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    subject.advance_clock(30 * DAY_MS).await.unwrap();
+    assert_eq!(count(), 1);
+    subject.advance_clock(DAY_MS - 1).await.unwrap();
+    assert_eq!(count(), 1);
+    subject.advance_clock(1).await.unwrap();
+    assert_eq!(count(), 0);
+    subject.shutdown().await.unwrap();
+}

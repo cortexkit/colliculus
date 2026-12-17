@@ -48,8 +48,10 @@ from that. Use `action: "status"` to see the amounts for your actual request.
 - A remote model listed without an estimate can't be used yet (`price_unknown`).
 - A local model costs nothing and needs no spending decision.
 
-The person's spending rules decide whether a task starts at once or waits for
-their approval.
+When Spending Tracker is installed, the person's spending rules decide whether
+a task starts at once or waits for approval. If the Tracker is installed but
+doesn't answer, the tool refuses the request (`spend_check_unavailable`). If
+the Tracker isn't installed, the task can start without a spending limit.
 
 ## Follow the task
 

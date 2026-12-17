@@ -9,6 +9,7 @@ pub(crate) mod feed;
 mod service;
 pub(crate) use service::insert_record_in_transaction;
 pub use service::Usage;
+pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,13 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait UsageService: Send + Sync {
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        Ok(None)
+    }
+    async fn fire_timer(&self, _now_ms: u64) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     fn feed_witness_stale(&self) -> bool {
         false
     }

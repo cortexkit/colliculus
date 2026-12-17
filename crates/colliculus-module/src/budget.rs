@@ -71,6 +71,16 @@ fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
 
 #[async_trait]
 impl Owner for SpendingTracker {
+    async fn installed(&self) -> Result<bool, Unanswered> {
+        match &self.warmable {
+            Some(transport) => transport
+                .installed()
+                .await
+                .map_err(|_| Unanswered::Unavailable),
+            None => Ok(true),
+        }
+    }
+
     async fn warm(&self) {
         if let Some(transport) = &self.warmable {
             transport.warm(WARM_BOUND).await;

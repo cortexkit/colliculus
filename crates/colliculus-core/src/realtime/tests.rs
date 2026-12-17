@@ -301,6 +301,30 @@ fn restart_publishes_both_models_and_repairs_missing_companion_without_changing_
     assert_eq!(f.entries(), repaired);
 }
 
+#[tokio::test]
+async fn restart_does_not_republish_pruned_calls_or_streams() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let f = Fixture::open(Store::open(&path).unwrap());
+    f.call("old-call");
+    f.stream("old-stream", true);
+    f.live.end_call("alice", "old-call", 20).unwrap();
+    f.live
+        .finish_stream("alice", "old-stream", UsageStatus::Done, None, 21)
+        .unwrap();
+    let usage = Usage::new(f.db.clone(), "reader".into());
+    usage.ack("reader", UsageAckRequest::new(2)).await.unwrap();
+    let now = crate::usage::RETENTION_MS + 22;
+    usage.fire_timer(now).await.unwrap();
+    assert!(f.entries().is_empty());
+    drop(usage);
+    drop(f);
+
+    let f = Fixture::open(Store::open(&path).unwrap());
+    f.live.recover(now).unwrap();
+    assert!(f.entries().is_empty());
+}
+
 #[test]
 fn transcription_record_needs_positive_billed_seconds_and_invalid_deltas_are_atomic() {
     let f = Fixture::new();

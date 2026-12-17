@@ -56,20 +56,38 @@ fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<Str
 #[async_trait]
 pub(crate) trait CapabilityDirectory: Send + Sync {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError>;
+
+    /// An installed provider may not yet be a candidate for opening a route.
+    async fn installed(&self, _capability: &str) -> Result<bool, PeerError> {
+        Err(PeerError::Unavailable)
+    }
 }
 
 pub(super) struct DaemonCatalog(pub(super) Arc<SubcConsumer>);
 
+impl DaemonCatalog {
+    async fn entries(&self) -> Result<Vec<CatalogEntry>, PeerError> {
+        self.0
+            .catalog_list()
+            .await
+            .map(|list| list.modules)
+            .map_err(|_| PeerError::Unavailable)
+    }
+}
+
 #[async_trait]
 impl CapabilityDirectory for DaemonCatalog {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
-        let list = self
-            .0
-            .catalog_list()
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
-        Ok(capability_providers(list.modules, capability))
+        Ok(capability_providers(self.entries().await?, capability))
     }
+
+    async fn installed(&self, capability: &str) -> Result<bool, PeerError> {
+        Ok(capability_installed(&self.entries().await?, capability))
+    }
+}
+
+fn capability_installed(entries: &[CatalogEntry], capability: &str) -> bool {
+    entries.iter().any(|entry| declares(entry, capability))
 }
 
 #[derive(Debug)]
@@ -209,6 +227,15 @@ pub(crate) struct CapabilityTransport {
 }
 
 impl CapabilityTransport {
+    pub(crate) async fn installed(&self) -> Result<bool, PeerError> {
+        let installed = self.directory.installed(self.capability).await?;
+        if !installed {
+            // A reinstalled provider need not have the same module id.
+            self.resolved.lock().unwrap().take();
+        }
+        Ok(installed)
+    }
+
     /// The provider's module id, from the cache or else the catalog.
     async fn provider(&self) -> Result<String, PeerError> {
         if let Some(module_id) = self.resolved.lock().unwrap().clone() {
@@ -389,6 +416,10 @@ mod tests {
                 .map(str::to_owned)
                 .collect())
         }
+
+        async fn installed(&self, capability: &str) -> Result<bool, PeerError> {
+            Ok(!self.modules(capability).await?.is_empty())
+        }
     }
 
     struct Route {
@@ -546,6 +577,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_starting_or_unverified_budget_provider_is_installed_but_cannot_be_routed_to() {
+        use cortexkit_role_budget::CONTRACT;
+        let mut entry = CatalogEntry::new("warming", vec![], vec![])
+            .with_ready(false)
+            .with_capabilities(Some(CapabilityDeclarations {
+                provides: vec![CONTRACT.into()],
+                requires: vec![],
+                must_never_reach: vec![],
+            }));
+        entry.state = Some(subc_client_rs::CatalogState::Starting);
+        assert!(capability_installed(std::slice::from_ref(&entry), CONTRACT));
+        assert!(capability_providers(vec![entry], CONTRACT).is_empty());
+        assert!(!capability_installed(
+            &[CatalogEntry::new("other", vec![], vec![])],
+            CONTRACT
+        ));
+    }
+
     #[tokio::test]
     async fn warming_finds_the_provider_and_opens_its_route_before_any_call() {
         let (transport, log) = transport(vec![vec!["striatum"]], vec![Ok(vec![42])]);
@@ -562,6 +612,34 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             ["catalog", "striatum:open:5s", "striatum:route.account_for"]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_absence_evicts_the_old_provider_before_a_reinstall() {
+        let (transport, log) = transport(
+            vec![
+                vec!["old-owner"],
+                vec![],
+                vec!["new-owner"],
+                vec!["new-owner"],
+            ],
+            vec![Ok(vec![42])],
+        );
+        transport.0.warm(Duration::from_secs(5)).await;
+        assert!(!transport.0.installed().await.unwrap());
+        assert!(transport.0.installed().await.unwrap());
+        assert_eq!(transport.call("method", json!({})).await.unwrap(), [42]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "catalog",
+                "old-owner:open:5s",
+                "catalog",
+                "catalog",
+                "catalog",
+                "new-owner:method"
+            ]
         );
     }
 

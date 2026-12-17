@@ -167,6 +167,34 @@ async fn paid_image_task_stores_output_usage_and_succeeds() {
 }
 
 #[tokio::test]
+async fn paid_task_runs_without_a_tracker_and_checks_again_when_it_appears() {
+    let mut f = remote(Kind::Image, "image/png", "rate.output_image.per_image");
+    f.fake.tracker_absent.store(true, Ordering::SeqCst);
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1sAAAAASUVORK5CYII=").unwrap();
+    run_paid(
+        &mut f,
+        json!({"action":"generate","kind":"image","provider":PROVIDER,"model":MODEL,
+            "prompt":PROMPT,"size":"512x512"}),
+        JobOutput::Image(ImageOutput::new(vec![media("image/png", &png)])),
+    )
+    .await;
+    assert!(f.fake.requests.lock().unwrap().is_empty());
+    assert!(!f.events().iter().any(|event| event.starts_with("release:")));
+    let opened = f.fake.opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].get("card_id").is_none());
+    assert_eq!(f.fake.finished.lock().unwrap().len(), 1);
+
+    f.fake.tracker_absent.store(false, Ordering::SeqCst);
+    let (error, answer) = f.image().await;
+    assert_eq!(error, None, "{answer}");
+    assert_eq!(answer["status"], "accepted");
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+    let row = record(&f.fake.store, answer["task_id"].as_str().unwrap()).unwrap();
+    assert_eq!(row["hold_id"], "fixture-hold");
+}
+
+#[tokio::test]
 async fn paid_video_task_stores_output_usage_and_succeeds() {
     let mut f = remote(Kind::Video, "video/mp4", "rate.output_video.per_second");
     // A vendor can return more bytes than fit inline on the media wire.

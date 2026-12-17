@@ -543,6 +543,7 @@ impl Handler {
                 services.routing.next_timer_ms().await?.map(|due| (due, 0)),
                 services.jobs.next_timer_ms().await?.map(|due| (due, 1)),
                 services.objects.next_timer_ms().await?.map(|due| (due, 2)),
+                services.usage.next_timer_ms().await?.map(|due| (due, 3)),
             ]
             .into_iter()
             .flatten()
@@ -552,7 +553,8 @@ impl Handler {
                 match owner {
                     0 => services.routing.fire_timer(now).await?,
                     1 => services.jobs.fire_timer(now).await?,
-                    _ => services.objects.fire_timer(now).await?,
+                    2 => services.objects.fire_timer(now).await?,
+                    _ => services.usage.fire_timer(now).await?,
                 }
                 continue;
             }
@@ -584,6 +586,7 @@ impl Handler {
                 jobs.map(|t| (t, 1)),
                 objects.map(|t| (t, 2)),
                 self.next_media_timer()?.map(|t| (t, 3)),
+                services.usage.next_timer_ms().await?.map(|t| (t, 4)),
             ]
             .into_iter()
             .flatten()
@@ -598,7 +601,8 @@ impl Handler {
                 0 => services.routing.fire_timer(now).await?,
                 1 => services.jobs.fire_timer(now).await?,
                 2 => services.objects.fire_timer(now).await?,
-                _ => self.fire_media_timer(now).await?,
+                3 => self.fire_media_timer(now).await?,
+                _ => services.usage.fire_timer(now).await?,
             }
             self.settle().await?;
         }

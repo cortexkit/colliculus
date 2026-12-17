@@ -1,7 +1,45 @@
 use super::*;
-use std::{fs, path::Path};
+use crate::{store::read_u64, usage::RETENTION_MS};
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const WITNESS: &str = "media.sqlite.usage-high-water";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+struct RetentionClock(AtomicU64);
+
+impl Clock for RetentionClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl RetentionClock {
+    fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+}
+
+fn with_clock(mut f: Fixture, clock: Arc<RetentionClock>) -> Fixture {
+    f.usage = Arc::new(Usage::new(f.store.clone(), "reader".into()).with_clock(clock));
+    f
+}
+
+fn entries(f: &Fixture) -> Vec<u64> {
+    let store = f.store.lock().unwrap();
+    let mut statement = store
+        .connection()
+        .prepare("SELECT seq FROM usage_entries ORDER BY seq")
+        .unwrap();
+    statement
+        .query_map([], |row| read_u64(row, 0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
 
 fn open(path: &Path) -> Fixture {
     Fixture::from_store(Store::open(path).unwrap())
@@ -79,6 +117,180 @@ async fn upgraded_store_mints_feed_id_without_resetting_sequences() {
     let current = read(&upgraded, 1, 1).await;
     assert_eq!(current.last_seq, Some(2));
     assert_eq!(current.feed.unwrap().id, feed.id);
+}
+
+#[test]
+fn retention_migration_backfills_record_times_and_keeps_rows_immutable() {
+    use crate::clock::SystemClock;
+
+    let mut store = Store::in_memory().unwrap();
+    let migrations = crate::usage::migrations();
+    store.migrate(&migrations[..3]).unwrap();
+    for bytes in [
+        br#"{"started_at_ms":12,"finished_at_ms":34}"#.as_slice(),
+        br#"{"started_at_ms":56}"#,
+        br#"{"finished_at_ms":null}"#,
+        &[0xff],
+    ] {
+        store
+            .connection()
+            .execute("INSERT INTO usage_entries(bytes) VALUES (?1)", [bytes])
+            .unwrap();
+    }
+    let before = SystemClock.now_ms();
+    store.migrate(migrations).unwrap();
+    let after = SystemClock.now_ms();
+    let conn = store.connection();
+    let times: Vec<u64> = conn
+        .prepare("SELECT written_at_ms FROM usage_entries ORDER BY seq")
+        .unwrap()
+        .query_map([], |row| read_u64(row, 0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(&times[..2], &[34, 56]);
+    assert_eq!(times[2], times[3]);
+    assert!((before..=after).contains(&times[2]));
+    for sql in [
+        "DELETE FROM usage_entries WHERE seq=1",
+        "UPDATE usage_entries SET written_at_ms=0",
+    ] {
+        assert!(conn
+            .execute(sql, [])
+            .unwrap_err()
+            .to_string()
+            .contains("usage entries are immutable"));
+    }
+}
+
+#[tokio::test]
+async fn daily_prune_keeps_unacknowledged_and_fresh_entries_and_bus_cursor_advances() {
+    let clock = Arc::new(RetentionClock(AtomicU64::new(1)));
+    let f = with_clock(Fixture::new(), clock.clone());
+    f.usage.fire_timer(1).await.unwrap();
+
+    // At the next successful sweep the first entry is 30 days plus one ms old.
+    let sweep = RETENTION_MS + 2;
+    commit_job(&f, "expired-acked").await;
+    clock.set(2);
+    f.usage.seed_usage_entry(vec![0xff]).await.unwrap();
+    clock.set(1);
+    commit_job(&f, "expired-unacked").await;
+    f.usage
+        .ack("reader", UsageAckRequest::new(2))
+        .await
+        .unwrap();
+    assert_eq!(f.usage.bus_next().await.unwrap().unwrap().seq, 1);
+    f.usage.bus_advance(1).await.unwrap();
+
+    clock.set(sweep);
+    f.usage.fire_timer(clock.now_ms()).await.unwrap();
+    assert_eq!(entries(&f), [2, 3]);
+    assert_eq!(read(&f, 0, 10).await.last_seq, Some(3));
+    let next = f.usage.bus_next().await.unwrap().unwrap();
+    assert_eq!(next.seq, 2);
+    f.usage.bus_advance(next.seq).await.unwrap();
+    assert_eq!(f.usage.bus_next().await.unwrap().unwrap().seq, 3);
+
+    f.usage.fire_timer(sweep + 1).await.unwrap();
+    assert_eq!(entries(&f), [2, 3], "a second sweep must wait a day");
+    assert_eq!(f.usage.next_timer_ms().await.unwrap(), Some(sweep + DAY_MS));
+    f.usage.fire_timer(sweep + DAY_MS).await.unwrap();
+    assert_eq!(entries(&f), [3]);
+    assert_eq!(f.usage.bus_next().await.unwrap().unwrap().seq, 3);
+}
+
+#[tokio::test]
+async fn pruning_all_batches_preserves_the_head_witness_and_next_sequence() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let f = open(&path);
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1002)
+         INSERT INTO usage_entries(bytes,written_at_ms) SELECT x'ff',90 FROM n",
+        )
+        .unwrap();
+    f.usage.startup().await.unwrap();
+    f.usage
+        .ack("reader", UsageAckRequest::new(1_002))
+        .await
+        .unwrap();
+    let before = read(&f, 0, 10).await.feed.unwrap();
+    let witness = fs::read(directory.path().join(WITNESS)).unwrap();
+    f.usage.fire_timer(RETENTION_MS + 91).await.unwrap();
+    assert!(entries(&f).is_empty());
+    assert_eq!(read(&f, 0, 10).await.feed, Some(before.clone()));
+    assert_eq!(fs::read(directory.path().join(WITNESS)).unwrap(), witness);
+    drop(f);
+
+    let f = open(&path);
+    f.usage.startup().await.unwrap();
+    assert_eq!(read(&f, 0, 10).await.feed, Some(before.clone()));
+    assert_eq!(fs::read(directory.path().join(WITNESS)).unwrap(), witness);
+    commit_job(&f, "next").await;
+    let reply = read(&f, 1, 10).await;
+    assert_eq!(reply.last_seq, Some(1_003));
+    assert_eq!(reply.feed, Some(UsageFeed::new(before.id, 1_003)));
+}
+
+#[tokio::test]
+async fn restart_repairs_recent_missing_job_usage_but_never_republishes_expired_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let clock = Arc::new(RetentionClock(AtomicU64::new(90)));
+    let f = with_clock(open(&path), clock.clone());
+    commit_job(&f, "expired-pruned").await;
+    for (job, ended) in [("expired-missing", 90), ("recent-missing", 100)] {
+        f.seed(job, true, "running");
+        f.usage.attempt_started("alice", job, 1, 12).await.unwrap();
+        f.jobs
+            .cancel("alice", CancelRequest::new(job.into()))
+            .await
+            .unwrap();
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE jobs SET ended_at_ms=?2 WHERE id=?1",
+                params![job, ended],
+            )
+            .unwrap();
+    }
+    f.usage
+        .ack("reader", UsageAckRequest::new(1))
+        .await
+        .unwrap();
+    clock.set(RETENTION_MS + 100);
+    f.usage.fire_timer(clock.now_ms()).await.unwrap();
+    assert!(entries(&f).is_empty());
+    let attempts: i64 = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM usage_attempts WHERE job_id='expired-pruned'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 0);
+    drop(f);
+
+    let f = with_clock(open(&path), clock);
+    f.usage.startup().await.unwrap();
+    let page = read(&f, 0, 10).await;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].seq, 2);
+    assert_eq!(
+        page.entries[0].record.as_ref().unwrap().job_id.as_deref(),
+        Some("recent-missing")
+    );
 }
 
 #[tokio::test]

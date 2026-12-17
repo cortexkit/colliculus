@@ -1,5 +1,6 @@
-use super::{feed, UsageService};
+use super::{feed, UsageService, RETENTION_MS};
 use crate::{
+    clock::{Clock, SystemClock},
     jobs::{
         accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot,
         ToolJobTask, TOOL_PRINCIPAL,
@@ -21,6 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 // Spending Tracker is the only module that reads and acknowledges the usage feed.
 const USAGE_READER: &str = "reserved:astrocyte";
+const PRUNE_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+const PRUNE_BATCH: usize = 1_000;
 
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -38,6 +41,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: include_str!("feed_identity.sql"),
     },
+    Migration {
+        module: "usage",
+        version: 4,
+        sql: include_str!("retention.sql"),
+    },
 ];
 
 /// Accounting owns no detached tasks. The lifecycle lock drains each operation
@@ -45,6 +53,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 pub struct Usage {
     store: Arc<Mutex<Store>>,
     reader: String,
+    clock: Arc<dyn Clock>,
     stopped: Mutex<bool>,
 }
 
@@ -62,8 +71,14 @@ impl Usage {
         Self {
             store,
             reader: usage_reader,
+            clock: Arc::new(SystemClock),
             stopped: Mutex::new(false),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     fn lease(&self) -> Result<MutexGuard<'_, bool>, Refusal> {
@@ -202,7 +217,7 @@ impl Usage {
                 .as_deref()
                 .map(bounded_vendor_request_id);
         }
-        insert(&tx, &fixed)?;
+        insert(&tx, &fixed, self.clock.now_ms())?;
         tx.commit().map_err(|_| storage())?;
         store.checkpoint_usage_feed();
         if was_running {
@@ -219,10 +234,88 @@ impl Usage {
         store.notify_usage_committed();
         Ok(fixed)
     }
+
+    fn prune_batch(&self, now_ms: u64) -> Result<bool, Refusal> {
+        let _lease = self.lease()?;
+        let mut store = self.store.lock().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(|_| storage())?;
+        let cutoff = sql_time(now_ms.saturating_sub(RETENTION_MS));
+        tx.execute(
+            "UPDATE usage_retention SET cutoff_ms=?1 WHERE id=1",
+            [cutoff],
+        )
+        .map_err(|_| storage())?;
+        let deleted = {
+            let mut statement = tx
+                .prepare(
+                    "DELETE FROM usage_entries WHERE seq IN (
+                    SELECT seq FROM usage_entries WHERE written_at_ms < ?1
+                    AND seq <= (SELECT through_seq FROM usage_watermark WHERE id=1)
+                    ORDER BY written_at_ms,seq LIMIT ?2
+                ) RETURNING record_id",
+                )
+                .map_err(|_| storage())?;
+            let ids = statement
+                .query_map(params![cutoff, PRUNE_BATCH as i64], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .map_err(|_| storage())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| storage())?;
+            ids
+        };
+        if deleted.iter().any(Option::is_some) {
+            // A replay can still need its template while the immutable entry is retained.
+            let mut delete_attempt = tx
+                .prepare(
+                    "DELETE FROM usage_attempts WHERE record_id=?1 AND EXISTS (
+                    SELECT 1 FROM jobs WHERE id=usage_attempts.job_id AND ended_at_ms < ?2
+                )",
+                )
+                .map_err(|_| storage())?;
+            for record_id in deleted.iter().flatten() {
+                delete_attempt
+                    .execute(params![record_id, cutoff])
+                    .map_err(|_| storage())?;
+            }
+        }
+        let more = deleted.len() == PRUNE_BATCH;
+        tx.execute(
+            "UPDATE usage_retention SET cutoff_ms=NULL,
+             last_pruned_at_ms=COALESCE(?1,last_pruned_at_ms) WHERE id=1",
+            [(!more).then(|| sql_time(now_ms))],
+        )
+        .map_err(|_| storage())?;
+        tx.commit().map_err(|_| storage())?;
+        Ok(more)
+    }
 }
 
 #[async_trait]
 impl UsageService for Usage {
+    async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        store
+            .connection()
+            .query_row(
+                "SELECT last_pruned_at_ms FROM usage_retention WHERE id=1",
+                [],
+                |row| crate::store::read_optional_u64(row, 0),
+            )
+            .map(|last| Some(last.map_or(0, |ms| ms.saturating_add(PRUNE_INTERVAL_MS))))
+            .map_err(|_| storage())
+    }
+
+    async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
+        if self.next_timer_ms().await?.is_some_and(|due| now_ms >= due) {
+            while self.prune_batch(now_ms)? {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
     fn mark_budget_sent(&self, job: &str) -> Result<(), Refusal> {
         let store = self.store.lock().map_err(|_| storage())?;
         crate::jobs::mark_budget_sent(store.connection(), job)
@@ -325,13 +418,7 @@ impl UsageService for Usage {
                 |row| read_u64(row, 0),
             )
             .map_err(|_| storage())?;
-        let highest = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq),0) FROM usage_entries",
-                [],
-                |row| read_u64(row, 0),
-            )
-            .map_err(|_| storage())?;
+        let highest = feed::head(&tx).map_err(|_| storage())?.head_seq;
         let answer = usage_ack(request.through_seq, watermark, highest).map_err(check_error)?;
         tx.execute(
             "UPDATE usage_watermark SET through_seq=?1 WHERE id=1",
@@ -382,7 +469,7 @@ impl UsageService for Usage {
             let mut store = self.store.lock().map_err(|_| storage())?;
             store.prepare_usage_feed().map_err(|_| storage())?;
             let tx = store.transaction().map_err(|_| storage())?;
-            insert_record_in_transaction(&tx, &record)?;
+            insert_record_in_transaction(&tx, &record, self.clock.now_ms())?;
             tx.commit().map_err(|_| storage())?;
             store.checkpoint_usage_feed();
             store.notify_usage_committed();
@@ -409,6 +496,8 @@ impl UsageService for Usage {
 
     async fn startup(&self) -> Result<(), Refusal> {
         let _lease = self.lease()?;
+        let now = self.clock.now_ms();
+        let cutoff = now.saturating_sub(RETENTION_MS);
         let mut store = self.store.lock().map_err(|_| storage())?;
         store.prepare_usage_feed().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
@@ -427,9 +516,13 @@ impl UsageService for Usage {
             if matches!(row.status.as_str(), "queued" | "running") {
                 continue;
             }
+            // Retention can remove the published entry before its job is removed.
+            if row.ended_at_ms.is_some_and(|ended| ended < cutoff) {
+                continue;
+            }
             let mut record = template(&tx, &job)?.ok_or_else(storage)?;
             copy_terminal(&mut record, &row)?;
-            insert(&tx, &record)?;
+            insert(&tx, &record, now)?;
             inserted = true;
         }
         tx.commit().map_err(|_| storage())?;
@@ -451,7 +544,10 @@ impl UsageService for Usage {
         store.prepare_usage_feed().map_err(|_| storage())?;
         store
             .connection()
-            .execute("INSERT INTO usage_entries(bytes) VALUES (?1)", [bytes])
+            .execute(
+                "INSERT INTO usage_entries(bytes,written_at_ms) VALUES (?1,?2)",
+                params![bytes, sql_time(self.clock.now_ms())],
+            )
             .map_err(|_| storage())?;
         store.checkpoint_usage_feed();
         store.notify_usage_committed();
@@ -498,13 +594,18 @@ fn copy_terminal(record: &mut UsageRecord, row: &AccountingSnapshot) -> Result<(
     Ok(())
 }
 
-fn insert(tx: &Transaction<'_>, record: &UsageRecord) -> Result<(), Refusal> {
+fn sql_time(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn insert(tx: &Transaction<'_>, record: &UsageRecord, written_at_ms: u64) -> Result<(), Refusal> {
     check_usage_record(record).map_err(check_error)?;
     tx.execute(
-        "INSERT INTO usage_entries(record_id,bytes) VALUES (?1,?2)",
+        "INSERT INTO usage_entries(record_id,bytes,written_at_ms) VALUES (?1,?2,?3)",
         params![
             record.record_id,
-            serde_json::to_vec(record).map_err(|_| storage())?
+            serde_json::to_vec(record).map_err(|_| storage())?,
+            sql_time(written_at_ms)
         ],
     )
     .map_err(|_| storage())?;
@@ -516,6 +617,7 @@ fn insert(tx: &Transaction<'_>, record: &UsageRecord) -> Result<(), Refusal> {
 pub(crate) fn insert_record_in_transaction(
     tx: &Transaction<'_>,
     record: &UsageRecord,
+    written_at_ms: u64,
 ) -> Result<UsageRecord, Refusal> {
     check_usage_record(record).map_err(check_error)?;
     if record.job_id.is_some() {
@@ -549,7 +651,7 @@ pub(crate) fn insert_record_in_transaction(
         }
         return Ok(fixed);
     }
-    insert(tx, record)?;
+    insert(tx, record, written_at_ms)?;
     Ok(record.clone())
 }
 
