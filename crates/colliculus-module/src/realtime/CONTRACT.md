@@ -14,13 +14,30 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Source: `cortexkit-role-media-conformance-0.2.8/src/checks/stream_realtime.rs`
-and `src/checks.rs` (`CASES` and `STREAM_REALTIME_CASES`). Streams, dictation
-and voice front run through the production assembly, with only vendor, core
-and runner boundaries scripted. Kit 0.2.8 mints its `realtime_watch` case as a
-voice-front call and checks that a dictation call pushes no `tool_call`, so no
-case is expected to fail. The list below is empty on purpose; the kit test
-keeps it equal to the code's list:
+Sources: `cortexkit-role-media-conformance-0.2.17/src/checks.rs` (`CASES` and
+`STREAM_REALTIME_CASES`) and `src/checks/gemini_live.rs`. All cases run through
+the production assembly with vendor, core and runner boundaries scripted.
+Only the Gemini cases below may fail. The kit test checks this list against
+the code's list and fails if a listed case passes. Each entry names the
+implementation slice expected to complete the case's path and what it needs.
+
+- `gemini_live_protocol_before_admission`: S7 — requires Gemini protocol refusal
+  before admission and a successful mint and attach on retry.
+- `gemini_live_token_repeat`: S8 — requires a shared interaction before and
+  after attach, and refusal after the terminal commit.
+- `gemini_live_tool_idempotency`: S10 — requires the relay tool result, conflict
+  rule and watch event to agree on replay.
+- `gemini_live_tool_deadline`: S10 — requires the relay to honor the first tool
+  call's remaining time.
+- `gemini_live_report_once`: S10 — requires out-of-order report application,
+  deduplication and usage from applied reports.
+- `gemini_live_final_reports`: S10 — requires the end to apply the final reports
+  and prefer completed usage.
+- `gemini_live_ended_unchanged`: S10 — requires lapse at the lease bound and no
+  change to the terminal answer, records or watch after late operations.
+- `gemini_live_no_say_on_dictation`: S12 — kit assumes `gemini_live` dictation;
+  kit change requested from the media owner. Keep this entry while the kit
+  still requires unsupported Gemini dictation.
 
 `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
@@ -520,6 +537,93 @@ Owner replacement, superseding a fixed attach grace:
 - Replacement tests confirm before validity (attaches), after validity
   (refused, one hangup/release), and immediately under the kit's 1,000 ms
   admission (attaches). They do not require an admission to outlive its pin.
+
+## 13. Gemini Live voice front
+
+Sources: `cortexkit-role-media-0.2.1/CONTRACT.md` (Realtime) and
+`cortexkit-role-routing-0.9.1/CONTRACT.md` (admission validity and renewal).
+The following protocol-specific rules are for `gemini_live` only; the OpenAI
+and dictation rules above are unchanged.
+
+**One durable binding.** The phone must offer `gemini_live` on token requests,
+including matching repeats. A refused protocol writes nothing and holds no
+admission. After the budget hold, fork check and prepare, lane slot and routing
+admission succeed, Colliculus persists one pending binding in `realtime_records`
+before trying to create the interaction. The binding is keyed by transport
+principal and `call_id` and records agent, model, purpose, first `decision_id`,
+admission and hold ids, fork id and target, credential id and admission bound.
+It records `interaction_id` once known and each pass's revoke suffix and vendor
+expiry before returning that pass. The pass and `connect_url` are never stored
+or logged. Revoke suffixes are secret, kept only to finish cleanup, and dropped
+when revoked or when expired at the next write or end commit.
+
+A matching repeat mints a fresh pass for the same interaction and reuses the
+original admission, budget hold, quick-question fork and lane slot. Changing
+agent, model or purpose is refused. The first `decision_id` still owns the hold
+and usage. If a reply was lost to the caller but Colliculus knows the interaction
+id, the repeat reuses it. If Colliculus itself lost the create reply and cannot
+know the id, it ends the binding and refuses later requests with `call_id_reuse`
+rather than risking a second paid interaction. A mint failure after a known
+create does not require another create.
+
+**Attach and pass bounds.** Before attach, matching repeats do not renew;
+the bound is `admission_valid_until_ms`. `call_started` takes an authentic,
+unexpired reference for the binding and requires `vendor_session_id` equal to
+`interaction_id`. It turns the binding into the call record, sends started on
+the original admission and renews once. After attach, the bound is
+`lease_valid_until_ms`; matching repeats renew that admission once before mint
+and persist the new pin. A failed renewal leaves the old bound in force; it
+does not end the call on its own. Reports and tool calls never renew.
+
+The answer's `expires_at_ms` is the exact millisecond minimum of issue time
+plus `token_max_ttl_ms` and the current bound. Only Google's `expire_time`
+rounds up to the next whole second; keep that vendor expiry for cleanup, so a
+pass still usable during the fractional-second gap can be revoked. Do not start
+minting at or after the exact bound (`admission_lapsed`). Pass expiry limits
+connects, not an already open call. The kit's `gemini_live_ended_unchanged`
+fixture gives the attach renewal a 500 ms lease and advances 501 ms to cross it.
+
+**Live 1 pricing.** The budget hold and its extensions are priced from the
+`google/gemini-live-1` row alone. Neither the voice-front pack nor usage needs
+a companion transcription model or price row.
+
+**Relay.** `realtime.tool_call` and `realtime.call_report` are changes; token
+remains a query and watch remains watch-delivered. The new relay operations
+admit only the recorded principal of a `gemini_live` voice-front call; they
+return `unknown_call` for a pending binding. `realtime.tool_call` replays by
+`tool_call_id` and the original name and arguments, without extending the
+first request's deadline. `realtime.call_report` (262,144 encoded bytes)
+acknowledges `seq` and applies an unseen sequence once, even out of order.
+Conflicting applied bodies are refused. Transcript lines deduplicate by
+`line_id`, retaining the first applied text and speaker. Watch replays
+unacknowledged `say` events until a report lists their ids in `said` or the
+call ends. `realtime.call_ended` (1,048,576 encoded bytes) applies reports in
+`final` by their original sequence before committing; the applied body stands
+if a carried sequence conflicts. After the commit, late reports acknowledge
+without applying, late tool calls answer `is_error: true` without running
+anything, and a repeated end returns the stored answer without reapplying `final`.
+
+The usage reader follows the engine's reporting rule. The kit's fake vendor
+uses `kit_turn` for per-turn amounts and `kit_totals` for end-of-call totals;
+its fake Gemini engine must supply that rule through the test engine seam, not a
+kit-specific module code path. Live 1 uses the Google envelopes in production
+and in its wire fixtures: use the highest-sequence `interaction.completed`
+usage if present, otherwise the last usage-bearing `interaction.status_update`
+by sequence and position, otherwise sum `usage_update` deltas. Only applied
+reports count, and without completed totals usage is incomplete.
+
+**End and recovery.** An end while pending commits its reason and cleanup
+duties, answers `ended` and writes no usage. An expiry-driven pending end keeps
+refusing token repeats with `admission_lapsed`; other ends give `call_id_reuse`.
+For attached calls, usage, the terminal answer and cleanup duties commit
+together before the `ended` watch event. The pending and attached paths revoke
+unexpired passes and release routing before ending the fork. A known interaction
+has a separate cancel duty with a persisted retry-window anchor. Attached
+teardown sends the transcript, ends the voice-front lease and purges stored
+text when the transcript step finishes, regardless of its outcome. Restart
+ends nonterminal bindings and calls in the module; for committed ends, it
+resumes only outstanding duties without changing the answer or recording
+usage again.
 
 ## WebSocket dependency preparation
 

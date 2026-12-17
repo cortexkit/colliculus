@@ -428,6 +428,7 @@ impl MediaSubject for Harness {
             .with_jobs_survive_restart(true)
             .with_retries_transient(false)
             .with_has_speech_check(false)
+            .with_gemini_live_model("gemini-live-1")
     }
 
     async fn configure_engines(&self, engines: Vec<Engine>) -> SubjectResult<()> {
