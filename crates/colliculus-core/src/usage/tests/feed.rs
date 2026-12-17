@@ -150,7 +150,9 @@ fn retention_migration_backfills_record_times_and_keeps_rows_immutable() {
         .unwrap();
     assert_eq!(&times[..2], &[34, 56]);
     assert_eq!(times[2], times[3]);
-    assert!((before..=after).contains(&times[2]));
+    // SQLite reads the system clock itself, at a coarser resolution than Rust
+    // on some systems (about 16 ms on Windows), so allow a second either side.
+    assert!((before.saturating_sub(1_000)..=after + 1_000).contains(&times[2]));
     for sql in [
         "DELETE FROM usage_entries WHERE seq=1",
         "UPDATE usage_entries SET written_at_ms=0",
