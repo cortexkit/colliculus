@@ -1,12 +1,12 @@
 # Voice and Media
 
-Voice and Media turns speech into text, and text into speech, images and video, using the AI providers you already have keys for. It transcribes your voice messages, writes down live dictation as you speak, and lets you call an agent from your phone and talk with it. It runs on each of your computers, spends only on your own provider keys, and records what each job cost.
+Voice and Media turns speech into text, and text into speech, images and video, using the AI providers you already have keys for. It transcribes your voice messages, writes down live dictation as you speak, and lets you call a Fonso from your phone and talk with it. It runs on each of your computers, spends only on your own provider keys, and records what each job cost.
 
 ## What it does
 
-- **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your agents, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
+- **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your Fonsos, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
 - **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider.
-- **Calls with an agent.** From the phone you can call an agent and talk with it. A fast voice model answers you, using the agent's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the agent's conversation, which answers from everything the agent knows but can't change anything. When you ask for something to be done, it passes your words to the agent's chat and reads you the agent's answer when it comes. When you hang up, the agent gets a transcript of the call.
+- **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes. When you hang up, the Fonso gets a transcript of the call.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
 
 The phone and desktop apps use Voice and Media through Connected Devices. To do its work it uses:
@@ -23,30 +23,30 @@ There is nothing to start or configure for the common tasks:
 
 - **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
 - **Dictate on the phone:** dictate into the phone app's message field.
-- **Call an agent:** start a call from the agent's chat in the phone app. Speak naturally; you can interrupt. Ask the agent to do something and it is passed on; stay on the line to hear the answer.
+- **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer.
 
 What you need:
 
 - A provider key in Credential Vault for at least one speech provider: OpenAI, Google or ElevenLabs. An engine is offered only when a key, a price and an allowed address exist for it.
 - Your phone paired with your computer through Connected Devices.
-- For calls, an agent whose host program can answer such side questions. If it can't, the phone says the agent can't take calls right now.
+- For calls, a Fonso whose host program can answer such side questions. If it can't, the phone says the Fonso can't take calls right now.
 
 ## Features
 
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
 - **On the phone:** voice messages, dictation and calls, through the phone app.
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Calls and dictation use OpenAI's realtime models.
-- **Media for your Alfonsos:** an Alfonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Alfonso is notified when the task finishes or fails. Results are saved as the Alfonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Alfonsos, not for workers they delegate to.
-- **Your approval for media spending:** Spending Tracker decides whether each Alfonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Alfonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
+- **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
+- **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
 - **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending the name list raised correct names from about 50% to between 91% and 100%, depending on the engine.
 
 ## Security
 
 - **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
-- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your agents, projects and modules go to a cloud engine that accepts names. Choose "keep on my devices" to send no audio at all.
+- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your Fonsos, projects and modules go to a cloud engine that accepts names. Choose "keep on my devices" to send no audio at all.
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Uploaded audio and results are deleted at least one hour after the job ends and they were last read. Logs record codes and ids, never keys, audio or transcript text.
-- **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, local programs on the computer, and your Alfonsos through their media tools. An Alfonso can read and cancel only its own media tasks, and can transcribe only its own or its project's files. Live dictation streams are refused from the phone and from other computers. A call key is issued only for an agent that exists, and by default only through Connected Devices.
-- **During a call:** the phone grants a short, renewable permission to read the agent's chat and to send into it, for that call only. It ends when the call ends.
+- **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, local programs on the computer, and your Fonsos through their media tools. A Fonso can read and cancel only its own media tasks, and can transcribe only its own or its project's files. Live dictation streams are refused from the phone and from other computers. A call key is issued only for a Fonso that exists, and by default only through Connected Devices.
+- **During a call:** the phone grants a short, renewable permission to read the Fonso's chat and to send into it, for that call only. It ends when the call ends.
 - **Known limits:** speech providers receive what you say. Calls run on your OpenAI account's realtime model and cost the most of these features: as of December 2026, about $0.14 for a short call, against about a tenth of a cent for a 30-second voice message.
 
 ## Settings
@@ -57,11 +57,11 @@ If the new file is absent at startup, Voice and Media converts a valid `cortexki
 
 ### `/privacy/transcribe`
 
-The privacy choice for voice messages and audio Alfonso transcribes. If you set it, give both of its fields.
+The privacy choice for voice messages and audio a Fonso transcribes. If you set it, give both of its fields.
 
 ### `/privacy/transcribe/media`
 
-Where audio for voice messages and Alfonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices. For voice messages, the phone then transcribes the audio itself.
+Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices. For voice messages, the phone then transcribes the audio itself.
 
 ### `/privacy/transcribe/bias_remote`
 
@@ -146,9 +146,9 @@ Voice and Media has no `ck` commands of its own. To check on it:
 ## Troubleshooting
 
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe/media` isn't `local_only`.
-- **"Can't take calls right now":** the agent's host program can't answer side questions yet, or the agent hasn't replied since it restarted. Try again after it has replied once.
+- **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
 - **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
-- **An Alfonso's media request is waiting:** it is waiting for your answer on its approval card. Answer the card, or give that Alfonso an allowance in Spending Tracker so later requests start at once.
-- **An Alfonso's media request fails with `price_unknown`:** Model Catalog has no price for that model yet, so the spend can't be checked. The Alfonso can pick another model.
+- **A Fonso's media request is waiting:** it is waiting for your answer on its approval card. Answer the card, or give that Fonso an allowance in Spending Tracker so later requests start at once.
+- **A Fonso's media request fails with `price_unknown`:** Model Catalog has no price for that model yet, so the spend can't be checked. The Fonso can pick another model.
 - **A job fails with a rate limit:** the provider is limiting your account. AI Model Routing holds that key for a while and uses another key for the same provider if you have one; otherwise wait and try again.

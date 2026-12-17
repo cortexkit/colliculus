@@ -1,6 +1,6 @@
 # Make media
 
-The `media` tool is for Alfonso sessions, including their code programs, not
+The `media` tool is for Fonso sessions, including their code programs, not
 workers. List engines first, choose one, then pass its exact `provider` and
 `model` to `media` to generate. Routing does not substitute another engine.
 Access, privacy rules, or prices can change after you list models.
@@ -74,7 +74,7 @@ names the artifacts on success or the code and message on failure. Use
 `action: "status"` for structured details. Call `media` with `action: "cancel"`
 and `task_id` to stop outstanding work. Cancel returns the same status shape
 and does not change a terminal task.
-Only the Alfonso that started the task can read or cancel it. A terminal task
+Only the Fonso that started the task can read or cancel it. A terminal task
 is retained for 24 hours after delivery and hold settlement.
 
 ## Failure messages

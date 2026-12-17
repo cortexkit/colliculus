@@ -27,15 +27,15 @@ pub(super) fn document() -> Value {
                 "unevaluatedProperties": false,
                 "properties": {
                     "transcribe": with_safety_levels(speech_privacy_rule(
-                        "Voice messages and Alfonso transcripts",
-                        "Controls privacy for voice messages and audio Alfonso transcribes.",
-                        "Choose whether voice message audio or audio Alfonso transcribes can go to a cloud engine or stays on your devices.",
+                        "Voice messages and Fonso transcripts",
+                        "Controls privacy for voice messages and audio a Fonso transcribes.",
+                        "Choose whether voice message audio or audio a Fonso transcribes can go to a cloud engine or stays on your devices.",
                         "Allow the name list to go to a cloud engine with a voice message.",
                     ), SafetyLines {
-                        media_loose: "Voice messages and Alfonso transcripts can use cloud speech engines",
-                        media_tight: "Audio for voice messages and Alfonso transcripts stays on your devices",
-                        names_loose: "Agent names go with voice messages for better transcripts",
-                        names_tight: "Agent names never go with voice messages",
+                        media_loose: "Voice messages and Fonso transcripts can use cloud speech engines",
+                        media_tight: "Audio for voice messages and Fonso transcripts stays on your devices",
+                        names_loose: "Fonso names go with voice messages for better transcripts",
+                        names_tight: "Fonso names never go with voice messages",
                     }),
                     "stream_transcribe": with_safety_levels(speech_privacy_rule(
                         "Live dictation",
@@ -45,8 +45,8 @@ pub(super) fn document() -> Value {
                     ), SafetyLines {
                         media_loose: "Live dictation uses cloud speech engines",
                         media_tight: "Live dictation stays on your devices",
-                        names_loose: "Agent names go with live dictation for better transcripts",
-                        names_tight: "Agent names never go with live dictation",
+                        names_loose: "Fonso names go with live dictation for better transcripts",
+                        names_tight: "Fonso names never go with live dictation",
                     }),
                 },
                 "patternProperties": {

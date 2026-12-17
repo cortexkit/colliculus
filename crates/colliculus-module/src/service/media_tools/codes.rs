@@ -18,7 +18,7 @@ macro_rules! codes {
 }
 
 codes! {
-    WorkerUnsupported => ("worker_unsupported", "Media tools are only available to Alfonso sessions.", false),
+    WorkerUnsupported => ("worker_unsupported", "Media tools are only available to Fonso sessions.", false),
     TaskNotFound => ("task_not_found", "The media task was not found.", false),
     RouteUnavailable => ("route_unavailable", "The media route is unavailable.", false),
     ArtifactUnavailable => ("artifact_unavailable", "Media artifact storage is unavailable.", true),
@@ -35,7 +35,7 @@ codes! {
     PinUnavailable => ("pin_unavailable", "The requested engine pin is unavailable.", false),
     PriceChanged => ("price_changed", "The price increased after approval.", false),
     DeadlineExceeded => ("deadline_exceeded", "The media task ran out of time.", false),
-    ScopeUnavailable => ("scope_unavailable", "The Alfonso session is unavailable.", false),
+    ScopeUnavailable => ("scope_unavailable", "The Fonso session is unavailable.", false),
     EngineFailed => ("engine_failed", "The media engine could not complete the request.", false),
     Interrupted => ("interrupted", "Media generation was interrupted.", false),
 }
