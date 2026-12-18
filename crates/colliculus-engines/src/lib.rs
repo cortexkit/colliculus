@@ -10,6 +10,7 @@ pub mod fal;
 pub mod fish_audio;
 pub mod gemini;
 pub mod gemini_interactions;
+pub mod gemini_live;
 mod ideogram;
 mod inline_speech;
 pub mod inworld;

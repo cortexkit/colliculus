@@ -13,6 +13,7 @@ use cortexkit_role_media::{
     bias::BiasTerm,
     describe::{Engine as Fact, Kind},
     jobs::JobInput,
+    realtime::RealtimePurpose,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +21,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+// Add this row to the compiled inventory together with the model-aware call
+// ladder, so the default ladder keeps advertising only OpenAI models.
+// Require text and audio input and output prices for eligibility. Camera and
+// cache prices are optional, and the 17 December Fusiform read bills reasoning as output.
+pub const GEMINI_LIVE_ROWS: &str = include_str!("rows/gemini_live.json");
 
 pub const COMPILED_ROWS: [&str; 20] = [
     include_str!("rows/openai.json"),
@@ -66,6 +73,7 @@ pub enum Family {
     Gemini,
     Elevenlabs,
     GeminiInteractions,
+    GeminiLive,
     Fal,
     Replicate,
     Speechmatics,
@@ -202,6 +210,7 @@ impl EngineRow {
             ),
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
+            Family::GeminiLive => Arc::new(crate::engine::StubEngine),
             Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
             Family::Replicate => Arc::new(Replicate::new().with_timeout(timeout)),
             Family::Speechmatics => Arc::new(Speechmatics::new().with_timeout(timeout)),
@@ -244,6 +253,15 @@ impl EngineRow {
             None
         }
     }
+
+    /// The phone opens the media connection; this adapter manages the interaction and its passes.
+    pub fn gemini_live_adapter(
+        &self,
+        timeout: Duration,
+    ) -> Option<Arc<dyn crate::gemini_live::GeminiLiveEngine>> {
+        (self.family == Family::GeminiLive && self.engine.kind == Kind::Realtime)
+            .then(|| Arc::new(crate::gemini_live::GeminiLive::new(timeout)) as Arc<_>)
+    }
 }
 
 pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
@@ -259,11 +277,19 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
         if row.engine.kind == Kind::Realtime && row.purposes.is_empty() {
             return Err("realtime engine has no purposes".into());
         }
-        let voice_front = row.engine.kind == Kind::Realtime
-            && row
-                .purposes
-                .contains(&cortexkit_role_media::realtime::RealtimePurpose::VoiceFront);
-        if voice_front != row.transcription_model.is_some()
+        if row.family == Family::GeminiLive
+            && (row.purposes != [RealtimePurpose::VoiceFront]
+                || row.engine.provider != "google"
+                || row.engine.model != crate::gemini_live::MODEL
+                || row.engine.local
+                || row.path != "interactions")
+        {
+            return Err("Gemini Live is a remote Google Live 1 voice-front engine".into());
+        }
+        let needs_transcription = row.family != Family::GeminiLive
+            && row.engine.kind == Kind::Realtime
+            && row.purposes.contains(&RealtimePurpose::VoiceFront);
+        if needs_transcription != row.transcription_model.is_some()
             || row
                 .transcription_model
                 .as_ref()
@@ -283,6 +309,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
+                | (Family::GeminiLive, Kind::Realtime)
                 | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
                 | (
                     Family::Replicate | Family::Runway | Family::Ltx,
@@ -352,7 +379,6 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
             path: "fake".into(),
             rate_keys: vec!["rate.input_audio.per_second".into()],
             purposes: if fact.kind == Kind::Realtime {
-                use cortexkit_role_media::realtime::RealtimePurpose;
                 vec![RealtimePurpose::Dictation, RealtimePurpose::VoiceFront]
             } else {
                 vec![]

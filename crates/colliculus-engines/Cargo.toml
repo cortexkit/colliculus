@@ -12,6 +12,7 @@ test-fakes = ["dep:cortexkit-role-media-conformance"]
 colliculus-core = { path = "../colliculus-core" }
 async-trait.workspace = true
 base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 cortexkit-role-media.workspace = true
 cortexkit-role-media-conformance = { workspace = true, optional = true }
 futures-util.workspace = true

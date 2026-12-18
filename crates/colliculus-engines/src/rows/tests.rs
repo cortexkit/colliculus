@@ -391,6 +391,7 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Gemini => "google.generate_content",
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
+                Family::GeminiLive => "google.interactions",
                 Family::Fal => "fal.queue",
                 Family::Replicate
                 | Family::Speechmatics
@@ -509,6 +510,48 @@ fn production_voice_front_row_pins_purpose_transcription_and_six_rates() {
         ]
     );
     assert_eq!(row.path, "realtime/client_secrets");
+}
+
+#[test]
+fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
+    let rows = parse_rows(&[GEMINI_LIVE_ROWS]).unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected one Live 1 row")
+    };
+    assert_eq!(
+        row.key(),
+        (Kind::Realtime, "google".into(), "gemini-live-1".into())
+    );
+    assert_eq!(row.family, Family::GeminiLive);
+    assert_eq!(row.purposes, [RealtimePurpose::VoiceFront]);
+    assert!(!row.engine.local);
+    assert_eq!(row.transcription_model, None);
+    assert_eq!(
+        row.rate_keys,
+        [
+            "rate.input",
+            "rate.input_audio",
+            "rate.output",
+            "rate.output_audio"
+        ]
+    );
+    assert_eq!(
+        request_url(seed_wire_api("google").unwrap(), row),
+        "https://generativelanguage.googleapis.com/v1beta/interactions"
+    );
+    assert!(row.realtime_adapter(Duration::from_secs(1)).is_none());
+    assert!(row.gemini_live_adapter(Duration::from_secs(1)).is_some());
+
+    for (field, invalid) in [
+        ("purposes", json!(["dictation"])),
+        ("transcription_model", json!("invented-transcription-model")),
+        ("provider", json!("openai")),
+        ("local", json!(true)),
+    ] {
+        let mut row = serde_json::to_value(row).unwrap();
+        row[field] = invalid;
+        assert!(parse_rows(&[&json!([row]).to_string()]).is_err());
+    }
 }
 
 #[test]

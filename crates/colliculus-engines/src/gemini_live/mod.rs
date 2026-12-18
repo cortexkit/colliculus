@@ -1,0 +1,206 @@
+//! Live Interactions API. Routing, vault reads and durable call state belong to the caller.
+
+use std::{fmt, time::Duration};
+
+use async_trait::async_trait;
+use reqwest::Client;
+
+use crate::engine::{realtime::VoiceTool, EngineCredential, EngineFailure};
+
+mod cancel;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub const MODEL: &str = "gemini-live-1";
+pub const DEFAULT_VOICE: &str = "Fola";
+pub const CALL_VOICES: &[(&str, &str)] = &[
+    (DEFAULT_VOICE, DEFAULT_VOICE),
+    ("Zephyr", "Zephyr (Bright)"),
+    ("Puck", "Puck (Upbeat)"),
+    ("Charon", "Charon (Informative)"),
+    ("Kore", "Kore (Firm)"),
+    ("Fenrir", "Fenrir (Excitable)"),
+    ("Leda", "Leda (Youthful)"),
+    ("Orus", "Orus (Firm)"),
+    ("Aoede", "Aoede (Breezy)"),
+    ("Callirrhoe", "Callirrhoe (Easy-going)"),
+    ("Autonoe", "Autonoe (Bright)"),
+    ("Enceladus", "Enceladus (Breathy)"),
+    ("Iapetus", "Iapetus (Clear)"),
+    ("Umbriel", "Umbriel (Easy-going)"),
+    ("Algieba", "Algieba (Smooth)"),
+    ("Despina", "Despina (Smooth)"),
+    ("Erinome", "Erinome (Clear)"),
+    ("Algenib", "Algenib (Gravelly)"),
+    ("Rasalgethi", "Rasalgethi (Informative)"),
+    ("Laomedeia", "Laomedeia (Upbeat)"),
+    ("Achernar", "Achernar (Soft)"),
+    ("Alnilam", "Alnilam (Firm)"),
+    ("Schedar", "Schedar (Even)"),
+    ("Gacrux", "Gacrux (Mature)"),
+    ("Pulcherrima", "Pulcherrima (Forward)"),
+    ("Achird", "Achird (Friendly)"),
+    ("Zubenelgenubi", "Zubenelgenubi (Casual)"),
+    ("Vindemiatrix", "Vindemiatrix (Gentle)"),
+    ("Sadachbia", "Sadachbia (Lively)"),
+    ("Sadaltager", "Sadaltager (Knowledgeable)"),
+    ("Sulafat", "Sulafat (Warm)"),
+];
+
+pub mod live_minute {
+    //! Estimated quantities for reservations, not provider usage.
+
+    // Three turns per minute can each reread up to 15,000 tokens of starting context.
+    pub const INPUT: u64 = 45_000;
+    // One minute of input audio at 25 tokens per second.
+    pub const INPUT_AUDIO: u64 = 1_500;
+    // About 264 image tokens per turn in connected calls, at three turns per minute.
+    pub const INPUT_VIDEO: u64 = 800;
+    // The model can speak for half the minute at 25 tokens per second.
+    pub const OUTPUT_AUDIO: u64 = 750;
+    // Budget about 16 output text tokens per turn at three turns per minute.
+    pub const OUTPUT: u64 = 50;
+    // Budget about 170 thought tokens per turn at three turns per minute, billed as output.
+    pub const REASONING: u64 = 500;
+}
+
+/// A pass or its authenticated WebRTC address. Neither is serializable.
+pub struct PhoneSecret(crate::engine::realtime::ClientSecret);
+
+impl PhoneSecret {
+    pub fn new(value: String) -> Self {
+        Self(crate::engine::realtime::ClientSecret::new(value))
+    }
+
+    /// Read only to construct the phone answer or hash the pass into the signed token reference.
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+impl fmt::Debug for PhoneSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl fmt::Display for PhoneSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+/// The only secret from a mint the caller can persist, for cleanup after a restart.
+#[derive(Debug)]
+pub struct RevokeId(PhoneSecret);
+
+impl RevokeId {
+    pub fn from_suffix(suffix: &str) -> Option<Self> {
+        (suffix.len() == 64 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| Self(PhoneSecret::new(suffix.to_owned())))
+    }
+
+    /// Use only for persistence and revocation. Never use as a diagnostic id.
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+impl fmt::Display for RevokeId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+pub struct CreateRequest<'a> {
+    /// The catalog's wire.api prefix, not its full request URL.
+    pub base_url: &'a str,
+    pub credential: &'a EngineCredential,
+    pub voice: &'a str,
+    pub system_instruction: &'a str,
+    pub silent_seed: &'a str,
+    pub tools: &'a [VoiceTool],
+}
+
+pub struct InteractionRequest<'a> {
+    /// The catalog's wire.api prefix captured when the interaction was created.
+    pub base_url: &'a str,
+    pub credential: &'a EngineCredential,
+    pub interaction_id: &'a str,
+}
+
+pub struct PassLifetime {
+    pub issued_at_ms: u64,
+    pub token_max_ttl_ms: u64,
+    pub bound_ms: u64,
+}
+
+#[derive(Debug)]
+pub struct MintedPass {
+    pub pass: PhoneSecret,
+    pub connect_url: PhoneSecret,
+    pub revoke_id: RevokeId,
+    /// The exact deadline for the phone and its token reference.
+    pub expires_at_ms: u64,
+    /// The deadline on Google's clock, used to retain the revoke duty.
+    pub vendor_expires_at_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum CreateError {
+    /// No interaction was created; the request was refused.
+    Refused(EngineFailure),
+    /// Creation may have happened but no usable interaction id was received.
+    Unknown(EngineFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    Busy,
+}
+
+#[async_trait]
+pub trait GeminiLiveEngine: Send + Sync {
+    /// The caller validates routing before reading the credential for create or mint.
+    async fn create(&self, request: CreateRequest<'_>) -> Result<String, CreateError>;
+    async fn mint(
+        &self,
+        request: InteractionRequest<'_>,
+        lifetime: PassLifetime,
+    ) -> Result<MintedPass, EngineFailure>;
+    async fn revoke(
+        &self,
+        request: InteractionRequest<'_>,
+        revoke_id: &RevokeId,
+    ) -> Result<(), EngineFailure>;
+    /// A single attempt. Only `Busy` permits a later retry; any error ends the duty.
+    async fn cancel(&self, request: InteractionRequest<'_>)
+        -> Result<CancelOutcome, EngineFailure>;
+}
+
+pub struct GeminiLive {
+    client: Client,
+    timeout: Duration,
+}
+
+impl GeminiLive {
+    pub fn new(timeout: Duration) -> Self {
+        #[cfg(test)]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        Self {
+            // A create must not be replayed, and a redirect must not forward the key.
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                // HTTP/2 frame tracing can include the revoke path as a pseudo-header.
+                .http1_only()
+                .build()
+                .expect("HTTP client initialization"),
+            timeout,
+        }
+    }
+}
