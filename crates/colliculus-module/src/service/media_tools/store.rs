@@ -10,7 +10,7 @@ use subc_protocol::scope::ScopeSelector;
 
 use super::{admission::Subject, codes::Code, transcribe, MediaKind};
 
-const MIGRATIONS: &[Migration] = &[Migration {
+pub(in crate::service) const MIGRATIONS: &[Migration] = &[Migration {
     module: "media_tasks",
     version: 1,
     sql: "CREATE TABLE media_tasks (

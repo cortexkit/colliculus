@@ -978,3 +978,19 @@ fn store_folder_and_files_are_owner_only_even_when_created_open() {
     assert_eq!(mode(fresh.parent().unwrap()), 0o700);
     assert_eq!(mode(&fresh), 0o600);
 }
+
+#[test]
+fn doctor_knows_the_migrations_owners_apply_at_start() {
+    // The doctor compares a store against store_migrations(); a migration an
+    // owner applies on its own but that is missing here reads as a store from
+    // a newer version.
+    for migration in super::media_tools::migrations {
+        assert!(
+            super::store_migrations()
+                .any(|known| known.module == migration.module && known.version == migration.version),
+            "{} {}",
+            migration.module,
+            migration.version
+        );
+    }
+}

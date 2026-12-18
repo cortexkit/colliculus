@@ -19,6 +19,7 @@ use cortexkit_role_media::describe::Kind;
 use serde::{Deserialize, Serialize};
 
 pub(super) use catalog::schema;
+pub(super) use store::MIGRATIONS as migrations;
 
 pub(super) const NAME: &str = "media";
 pub(super) const TRANSCRIPTION_ENABLED: bool = true;

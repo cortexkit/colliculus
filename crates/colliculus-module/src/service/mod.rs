@@ -55,6 +55,8 @@ pub fn migrate(store: &mut Store) -> colliculus_core::store::StoreResult<()> {
     store.migrate(&store_migrations().collect::<Vec<_>>())
 }
 
+/// Every migration the running service applies, including those an owner also
+/// applies when it starts, so the doctor knows the newest version of each part.
 pub(crate) fn store_migrations() -> impl Iterator<Item = Migration> {
     [
         colliculus_core::catalog::migrations(),
@@ -72,6 +74,7 @@ pub(crate) fn store_migrations() -> impl Iterator<Item = Migration> {
         crate::vault::migrations(),
         crate::context::migrations(),
         crate::attempt::migrations(),
+        media_tools::migrations,
         migrations(),
     ]
     .into_iter()
