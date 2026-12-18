@@ -31,6 +31,7 @@ use std::{
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod front;
+mod gemini;
 mod handoffs;
 mod reference;
 pub(crate) mod reply;

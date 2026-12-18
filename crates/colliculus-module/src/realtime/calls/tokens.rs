@@ -128,33 +128,15 @@ impl Calls {
         lane: Lane,
         device: Option<UsageDevice>,
     ) -> Result<TokenAnswer, Refusal> {
-        let budget_hold = if !target.binding.engine.local && self.budget.enabled() {
-            // Two overlapping mints must not both consume one card approval.
-            let _gate = self.token_budget_gate.lock().await;
-            let key = PendingKey::new(
-                "realtime.token",
+        let budget_hold = self
+            .reserve_token_budget(
                 &principal,
-                &request.call_id,
                 &request,
+                target.binding.engine.local,
                 &target.budget_attribution,
-            )?;
-            let check = target.budget_attribution.request(
-                budget::mint_request_id(),
                 target.budget_cost,
-                Some(request.decision_id.clone()),
-            );
-            Some(
-                key.start_live(
-                    &self.inputs.store,
-                    self.inputs.clock.as_ref(),
-                    &self.budget,
-                    check,
-                )
-                .await?,
             )
-        } else {
-            None
-        };
+            .await?;
         let (fork, session) = if request.purpose == RealtimePurpose::VoiceFront {
             let (fork, session) = self
                 .prepare_front(&principal, &request, &target.binding.engine.model)
@@ -182,6 +164,63 @@ impl Calls {
             self.end_fork(fork).await;
         }
         result
+    }
+
+    // Reserve only after catalog eligibility has been checked and before any fork or admission.
+    // The Gemini binding will call this once, for the first token only.
+    #[allow(dead_code)]
+    pub(super) async fn reserve_gemini_budget(
+        &self,
+        principal: &str,
+        request: &TokenRequest,
+        attribution: &Attribution,
+        entry: &crate::catalog::CatalogEntry,
+    ) -> Result<Option<LiveHold>, Refusal> {
+        self.reserve_token_budget(
+            principal,
+            request,
+            false,
+            attribution,
+            crate::budget::live_minute(entry),
+        )
+        .await
+    }
+
+    async fn reserve_token_budget(
+        &self,
+        principal: &str,
+        request: &TokenRequest,
+        local: bool,
+        attribution: &Attribution,
+        cost: u64,
+    ) -> Result<Option<LiveHold>, Refusal> {
+        Ok(if !local && self.budget.enabled() {
+            // Two overlapping mints must not both consume one card approval.
+            let _gate = self.token_budget_gate.lock().await;
+            let key = PendingKey::new(
+                "realtime.token",
+                principal,
+                &request.call_id,
+                request,
+                attribution,
+            )?;
+            let check = attribution.request(
+                budget::mint_request_id(),
+                cost,
+                Some(request.decision_id.clone()),
+            );
+            Some(
+                key.start_live(
+                    &self.inputs.store,
+                    self.inputs.clock.as_ref(),
+                    &self.budget,
+                    check,
+                )
+                .await?,
+            )
+        } else {
+            None
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

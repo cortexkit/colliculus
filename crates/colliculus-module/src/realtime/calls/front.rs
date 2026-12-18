@@ -197,6 +197,28 @@ impl Calls {
         call_id: &str,
         model: &str,
     ) -> Result<(FrontPack, VoiceSessionConfig), Refusal> {
+        let (pack, agent) = self.front_context(principal, agent_id, call_id).await?;
+        let session = voice_session(
+            model,
+            self.inputs
+                .rows
+                .iter()
+                .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
+                .and_then(|row| row.transcription_model.as_deref())
+                .ok_or_else(storage)?,
+            &self.inputs.config.voice_front_voice,
+            &agent,
+            &pack,
+        );
+        Ok((pack, session))
+    }
+
+    pub(super) async fn front_context(
+        &self,
+        principal: &str,
+        agent_id: &str,
+        call_id: &str,
+    ) -> Result<(FrontPack, String), Refusal> {
         let inputs = self.front.as_ref().ok_or_else(unavailable)?;
         let pack = inputs
             .context
@@ -213,23 +235,10 @@ impl Calls {
             .map_err(|_| unavailable())?;
         let agent = names
             .agents
-            .iter()
+            .into_iter()
             .find(|agent| agent.agent_id == agent_id && !agent.display_name.is_empty())
-            .map(|agent| agent.display_name.as_str())
-            .unwrap_or(agent_id);
-        let session = voice_session(
-            model,
-            self.inputs
-                .rows
-                .iter()
-                .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
-                .and_then(|row| row.transcription_model.as_deref())
-                .ok_or_else(storage)?,
-            &self.inputs.config.voice_front_voice,
-            agent,
-            &pack,
-        );
-        Ok((pack, session))
+            .map_or_else(|| agent_id.to_owned(), |agent| agent.display_name);
+        Ok((pack, agent))
     }
 
     pub(super) async fn end_fork(&self, fork: Option<Fork>) {
