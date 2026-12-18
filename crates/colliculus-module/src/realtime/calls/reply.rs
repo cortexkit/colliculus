@@ -6,17 +6,17 @@ use std::{
 
 #[derive(serde::Deserialize)]
 pub(crate) struct VoiceReply {
-    agent_id: String,
-    session: String,
-    send_id: String,
+    pub(super) agent_id: String,
+    pub(super) session: String,
+    pub(super) send_id: String,
     #[serde(rename = "mid")]
     _mid: String,
-    call_key: String,
+    pub(super) call_key: String,
     #[serde(default)]
     key: Option<String>,
     #[serde(default)]
     done: Option<bool>,
-    text: String,
+    pub(super) text: String,
     has_media: bool,
     #[serde(rename = "level")]
     _level: String,
@@ -157,6 +157,9 @@ impl Calls {
             }
             let outcome = received("accepted", Some(&live.log.call_id), None);
             live.context_wake.notify_one();
+            return outcome;
+        }
+        if let Some(outcome) = self.gemini_voice_reply(&reply, received) {
             return outcome;
         }
         let reason = if closing {

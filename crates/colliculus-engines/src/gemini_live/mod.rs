@@ -3,6 +3,7 @@
 use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
+use cortexkit_role_media::{realtime::CallReportBody, usage::Measurement};
 use reqwest::Client;
 
 use crate::engine::{realtime::VoiceTool, EngineCredential, EngineFailure};
@@ -164,6 +165,11 @@ pub enum CancelOutcome {
 
 #[async_trait]
 pub trait GeminiLiveEngine: Send + Sync {
+    /// Select how the engine's usage events enter the call's usage record.
+    fn usage_reader(&self, google: UsageReader) -> UsageReader {
+        google
+    }
+
     /// The caller validates routing before reading the credential for create or mint.
     async fn create(&self, request: CreateRequest<'_>) -> Result<String, CreateError>;
     async fn mint(
@@ -180,6 +186,8 @@ pub trait GeminiLiveEngine: Send + Sync {
     async fn cancel(&self, request: InteractionRequest<'_>)
         -> Result<CancelOutcome, EngineFailure>;
 }
+
+pub type UsageReader = fn(&[CallReportBody]) -> (Vec<Measurement>, bool);
 
 pub struct GeminiLive {
     client: Client,

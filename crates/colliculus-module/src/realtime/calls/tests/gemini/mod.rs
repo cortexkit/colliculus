@@ -4,6 +4,8 @@ mod cancel;
 mod front;
 mod pending;
 mod repeats;
+mod reports;
 mod supervisor;
 mod token;
+mod tools;
 mod usage;

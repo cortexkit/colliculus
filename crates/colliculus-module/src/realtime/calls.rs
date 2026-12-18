@@ -46,6 +46,11 @@ mod worker;
 use reference::Reference;
 
 pub struct Calls {
+    #[cfg(feature = "test-fakes")]
+    gemini_injected: std::collections::BTreeMap<
+        colliculus_engines::rows::EngineKey,
+        Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>,
+    >,
     injected: Option<
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
     >,
@@ -116,6 +121,7 @@ struct Live {
 
 pub struct CallWatch {
     pub initial: WatchEvent,
+    pub replay: Vec<WatchEvent>,
     pub events: broadcast::Receiver<WatchEvent>,
 }
 
@@ -187,6 +193,8 @@ impl Calls {
                 .into();
         let key = store.token_reference_key(&candidate)?;
         Ok(Self {
+            #[cfg(feature = "test-fakes")]
+            gemini_injected: Default::default(),
             injected: None,
             inputs,
             budget: Default::default(),
@@ -206,6 +214,17 @@ impl Calls {
             #[cfg(all(test, feature = "test-fakes"))]
             gemini_adapter: Mutex::default(),
         })
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_gemini_adapters(
+        &mut self,
+        adapters: std::collections::BTreeMap<
+            colliculus_engines::rows::EngineKey,
+            Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>,
+        >,
+    ) {
+        self.gemini_injected = adapters;
     }
 
     pub(crate) fn with_voice_front(mut self, front: Option<VoiceFrontInputs>) -> Self {
@@ -394,6 +413,7 @@ impl Calls {
         };
         Ok(CallWatch {
             initial,
+            replay: Vec::new(),
             events: events.unwrap_or_else(|| {
                 let (_, receive) = broadcast::channel(1);
                 receive

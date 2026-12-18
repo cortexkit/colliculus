@@ -1,4 +1,4 @@
-use super::{super::*, token::Claim};
+use super::{super::*, reports::RelayReports, token::Claim, tools::ToolCalls};
 use crate::realtime::observations::Observations;
 use colliculus_core::{
     budget::{self, LiveHold, MINUTE_MS},
@@ -7,7 +7,11 @@ use colliculus_core::{
 
 pub(in crate::realtime::calls) struct GeminiLive {
     permit: Mutex<Option<Permit>>,
+    pub(super) call_id: String,
     pub(in crate::realtime::calls) events: broadcast::Sender<WatchEvent>,
+    pub(super) fork: front::Fork,
+    pub(super) tools: Mutex<ToolCalls>,
+    pub(in crate::realtime::calls) reports: Mutex<RelayReports>,
     stopped: watch::Sender<bool>,
     pub(super) renewed: Notify,
     pub(super) renewing: tokio::sync::Mutex<()>,
@@ -15,10 +19,14 @@ pub(in crate::realtime::calls) struct GeminiLive {
 }
 
 impl GeminiLive {
-    pub(super) fn new(permit: Option<Permit>) -> Self {
+    pub(super) fn new(permit: Option<Permit>, call_id: String, fork: front::Fork) -> Self {
         Self {
             permit: Mutex::new(permit),
+            call_id,
             events: broadcast::channel(16).0,
+            fork,
+            tools: Mutex::default(),
+            reports: Mutex::default(),
             stopped: watch::channel(false).0,
             renewed: Notify::new(),
             renewing: tokio::sync::Mutex::new(()),
@@ -29,10 +37,12 @@ impl GeminiLive {
     pub(super) fn finish(&self, answer: &CallEndedAnswer, at_ms: u64) {
         drop(self.permit.lock().unwrap().take());
         self.stopped.send_replace(true);
+        self.reports.lock().unwrap().clear();
+        self.tools.lock().unwrap().clear();
         let _ = self.events.send(ended_event(answer, at_ms));
     }
 
-    async fn stopped(&self) {
+    pub(super) async fn stopped(&self) {
         let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
     }
 }

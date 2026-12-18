@@ -681,6 +681,33 @@ pub(super) fn error_kind(error: &RunnerError) -> &str {
     })
 }
 
+pub(super) fn quick_question(
+    fork: &front::Fork,
+    id: &str,
+    question: &str,
+) -> (ForkAskRequest, bool) {
+    // Runners without the tools group refuse these members, so put the
+    // framing inside the question when the runner cannot accept it separately.
+    let tools = fork
+        .description
+        .declares(cortexkit_role_llm_runner::capabilities::FORK_TOOLS);
+    let mut request = if tools {
+        let mut request = ForkAskRequest::new(&fork.id, id, question);
+        request.framing = Some(ASK_FRAMING_WITH_TOOLS.into());
+        request.allowed_tools = Some(ASK_TOOLS.iter().map(|&name| name.into()).collect());
+        request
+    } else {
+        ForkAskRequest::new(&fork.id, id, format!("{ASK_FRAMING}\n{question}"))
+    };
+    if fork
+        .description
+        .declares(cortexkit_role_llm_runner::capabilities::FORK_EFFORT)
+    {
+        request.effort = Some(ForkEffort::Low);
+    }
+    (request, tools)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     service: Arc<Calls>,
@@ -743,25 +770,7 @@ async fn ask(
         };
         let id = format!("{call_id}/{next_id}");
         next_id += 1;
-        // A runner without the tools group refuses both new members as unknown,
-        // so it keeps getting the framing inside the question, as before.
-        let tools = fork
-            .description
-            .declares(cortexkit_role_llm_runner::capabilities::FORK_TOOLS);
-        let mut request = if tools {
-            let mut request = ForkAskRequest::new(&fork.id, &id, &question);
-            request.framing = Some(ASK_FRAMING_WITH_TOOLS.into());
-            request.allowed_tools = Some(ASK_TOOLS.iter().map(|&name| name.into()).collect());
-            request
-        } else {
-            ForkAskRequest::new(&fork.id, &id, format!("{ASK_FRAMING}\n{question}"))
-        };
-        if fork
-            .description
-            .declares(cortexkit_role_llm_runner::capabilities::FORK_EFFORT)
-        {
-            request.effort = Some(ForkEffort::Low);
-        }
+        let (request, tools) = quick_question(&fork, &id, &question);
         tracing::info!(
             call_id,
             agent_id = agent,

@@ -29,6 +29,7 @@ use subc_client_rs::HandlerOutcome;
 
 mod empty;
 mod front;
+mod gemini;
 mod inputs;
 mod live;
 mod real;
@@ -239,9 +240,11 @@ impl Harness {
             HandlerOutcome::Response(bytes) => {
                 let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
                 if request.method == "realtime.token" {
-                    self.fixtures.live.token(
-                        &serde_json::from_value(reply["result"].clone()).map_err(setup_error)?,
-                    );
+                    let token: cortexkit_role_media::realtime::TokenAnswer =
+                        serde_json::from_value(reply["result"].clone()).map_err(setup_error)?;
+                    if token.interaction_id.is_none() {
+                        self.fixtures.live.token(&token);
+                    }
                 }
                 Ok(reply)
             }
@@ -418,6 +421,9 @@ impl MediaSubject for Harness {
             .get_mut(&(principal.into(), call_id.into()))
             .ok_or_else(|| SubjectError::new("watch not opened"))?;
         let mut events = Vec::new();
+        for event in std::mem::take(&mut watch.replay) {
+            events.push(serde_json::to_value(event).map_err(setup_error)?);
+        }
         while let Ok(event) = watch.events.try_recv() {
             events.push(serde_json::to_value(event).map_err(setup_error)?);
         }

@@ -34,7 +34,9 @@ pub struct Vendor {
 
 impl Vendor {
     pub async fn has_work(&self) -> bool {
-        !self.streams.lock().await.is_empty() || !self.minted.lock().unwrap().is_empty()
+        !self.streams.lock().await.is_empty()
+            || !self.minted.lock().unwrap().is_empty()
+            || !self.watches.lock().unwrap().is_empty()
     }
     pub fn script(&self, model: &str, script: Script) {
         self.scripts

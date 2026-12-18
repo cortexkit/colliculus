@@ -59,7 +59,19 @@ pub fn configure(fixtures: &Fixtures, reason: Option<&str>) {
             })
             .collect(),
     );
-    fixtures.runner.script("session.fork_ask", (0..256).map(|_| RunnerReply::Answer(json!({"answer":"Invented answer", "finish":"end_turn", "usage":{"steps":0,"unreported_steps":0}}))).collect());
+    let slow = fixtures
+        .catalog
+        .read()
+        .unwrap()
+        .facts
+        .engines
+        .iter()
+        .any(super::gemini::is_live);
+    fixtures.runner.script("session.fork_ask", (0..256).map(|_| {
+        let answer = RunnerReply::Answer(json!({"answer":"Invented answer", "finish":"end_turn", "usage":{"steps":0,"unreported_steps":0}}));
+        // Keep the runner working past the relay's deadline for the phone request.
+        if slow { RunnerReply::Delayed(std::time::Duration::from_secs(30), Box::new(answer)) } else { answer }
+    }).collect());
     fixtures.runner.script(
         "session.fork_end",
         (0..256).map(|_| RunnerReply::Answer(json!({}))).collect(),

@@ -28,7 +28,11 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         .collect();
     let (mut rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
     for row in &mut rows {
-        if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
+        if super::gemini::is_live(&row.engine) {
+            row.family = colliculus_engines::rows::Family::GeminiLive;
+            row.transcription_model = None;
+            row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
+        } else if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
             && row.engine.provider == "fixture"
         {
             row.transcription_model = Some("companion-transcribe".into());
@@ -39,10 +43,12 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         .iter()
         .filter(|row| row.engine.kind == cortexkit_role_media::describe::Kind::Realtime)
     {
-        let mut transcription = row.clone();
-        transcription.engine.model = row.transcription_model.clone().unwrap();
-        transcription.rate_keys = vec!["rate.input_audio.per_second".into()];
-        priced_rows.push(transcription);
+        if let Some(model) = &row.transcription_model {
+            let mut transcription = row.clone();
+            transcription.engine.model = model.clone();
+            transcription.rate_keys = vec!["rate.input_audio.per_second".into()];
+            priced_rows.push(transcription);
+        }
     }
     let bases: BTreeMap<_, _> = priced_rows
         .iter()
@@ -139,9 +145,29 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
         facts,
         config,
     };
-    match fixtures.usage_reader.read().unwrap().clone() {
+    let adapters = inject.then(|| {
+        inputs
+            .rows
+            .iter()
+            .filter(|row| super::gemini::is_live(&row.engine))
+            .map(|row| {
+                (
+                    row.key(),
+                    Arc::new(super::gemini::Adapter)
+                        as Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>,
+                )
+            })
+            .collect()
+    });
+    let mut services = match fixtures.usage_reader.read().unwrap().clone() {
         Some(reader) => assemble_with_usage_reader(inputs, reader),
         None => assemble(inputs),
     }
-    .expect("real service assembly")
+    .expect("real service assembly");
+    if let Some(adapters) = adapters {
+        Arc::get_mut(services.calls.as_mut().expect("assembled calls"))
+            .expect("calls not shared before handler startup")
+            .set_gemini_adapters(adapters);
+    }
+    services
 }

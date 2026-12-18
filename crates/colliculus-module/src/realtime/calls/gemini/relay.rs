@@ -25,29 +25,15 @@ impl Calls {
         Ok(record)
     }
 
-    fn attached_gemini_relay(&self, principal: &str, call_id: &str) -> Result<Record, Refusal> {
+    pub(super) fn attached_gemini_relay(
+        &self,
+        principal: &str,
+        call_id: &str,
+    ) -> Result<Record, Refusal> {
         let record = self.gemini_relay_record(principal, call_id)?;
         if voice_front_binding(&record)?.attached.is_none() {
             return Err(permanent("unknown_call"));
         }
         Ok(record)
-    }
-
-    pub(crate) async fn gemini_tool_call(
-        self: &Arc<Self>,
-        principal: &str,
-        request: ToolCallRequest,
-    ) -> Result<ToolCallAnswer, Refusal> {
-        self.attached_gemini_relay(principal, &request.call_id)?;
-        Err(unavailable())
-    }
-
-    pub(crate) fn gemini_call_report(
-        &self,
-        principal: &str,
-        request: CallReportRequest,
-    ) -> Result<CallReportAnswer, Refusal> {
-        self.attached_gemini_relay(principal, &request.call_id)?;
-        Err(unavailable())
     }
 }

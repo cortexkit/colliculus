@@ -1391,6 +1391,9 @@ impl ModuleHandler for Handler {
                         let mut watch = self.0.services.calls.as_ref().ok_or_else(crate::realtime::unsupported)?.watch(&caller.principal, decode(request.params)?)?;
                         ctx.emit(serde_json::to_vec(&watch.initial).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
                         if watch.initial.event_type == cortexkit_role_media::realtime::WatchType::Ended { return Ok(json!({})); }
+                        for event in watch.replay {
+                            ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
+                        }
                         return loop {
                             tokio::select! {
                                 event = watch.events.recv() => {

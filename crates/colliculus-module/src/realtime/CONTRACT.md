@@ -21,20 +21,6 @@ Only the Gemini cases below may fail. The kit test checks this list against
 the code's list and fails if a listed case passes. Each entry names the
 implementation slice expected to complete the case's path and what it needs.
 
-- `gemini_live_protocol_before_admission`: S7 — requires Gemini protocol refusal
-  before admission and a successful mint and attach on retry.
-- `gemini_live_token_repeat`: S8 — requires a shared interaction before and
-  after attach, and refusal after the terminal commit.
-- `gemini_live_tool_idempotency`: S10 — requires the relay tool result, conflict
-  rule and watch event to agree on replay.
-- `gemini_live_tool_deadline`: S10 — requires the relay to honor the first tool
-  call's remaining time.
-- `gemini_live_report_once`: S10 — requires out-of-order report application,
-  deduplication and usage from applied reports.
-- `gemini_live_final_reports`: S10 — requires the end to apply the final reports
-  and prefer completed usage.
-- `gemini_live_ended_unchanged`: S10 — requires lapse at the lease bound and no
-  change to the terminal answer, records or watch after late operations.
 - `gemini_live_no_say_on_dictation`: S12 — kit assumes `gemini_live` dictation;
   kit change requested from the media owner. Keep this entry while the kit
   still requires unsupported Gemini dictation.

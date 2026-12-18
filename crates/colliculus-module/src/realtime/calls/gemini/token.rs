@@ -125,7 +125,7 @@ impl Calls {
         let request = &input.request;
         let offers_gemini = request.offers_protocol(&CallProtocol::GeminiLive);
         if request.model == MODEL && !offers_gemini {
-            return Err(permanent("protocol_unsupported"));
+            return Err(protocol_unsupported(&request.model));
         }
         let known = self.store.gemini_binding(principal, &request.call_id)?;
         if known.is_none() && request.model != MODEL {
@@ -142,7 +142,7 @@ impl Calls {
                 .await;
         }
         if !offers_gemini {
-            return Err(permanent("protocol_unsupported"));
+            return Err(protocol_unsupported(&request.model));
         }
         let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
         let (record, engine) = if let Some(record) = known {
@@ -193,7 +193,13 @@ impl Calls {
             .rows
             .iter()
             .find(|row| row.family == Family::GeminiLive && row.engine.model == MODEL)
-            .and_then(|row| row.gemini_live_adapter(self.timeout()))
+            .and_then(|row| {
+                #[cfg(feature = "test-fakes")]
+                if let Some(engine) = self.gemini_injected.get(&row.key()) {
+                    return Some(engine.clone());
+                }
+                row.gemini_live_adapter(self.timeout())
+            })
             .ok_or_else(|| unsupported("model"))
     }
 
@@ -630,6 +636,16 @@ impl Calls {
             }
         });
     }
+}
+
+fn protocol_unsupported(model: &str) -> Refusal {
+    let mut error = permanent("protocol_unsupported");
+    error
+        .detail
+        .members
+        .insert("protocol".into(), "gemini_live".into());
+    error.detail.members.insert("model".into(), model.into());
+    error
 }
 
 pub(super) fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {
