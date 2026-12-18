@@ -391,6 +391,7 @@ impl Calls {
             fingerprint: format!("{:x}", Sha256::digest(minted.secret.expose().as_bytes())),
             admission: admission.clone(),
             fork_id: fork.as_ref().map(|fork| fork.id.clone()),
+            interaction_id: None,
         };
         let token_ref = match reference.encode(&self.key) {
             Ok(reference) => reference,
@@ -480,6 +481,9 @@ impl Calls {
     ) -> Result<CallStartedAnswer, Refusal> {
         id(&request.call_id, "call_id")?;
         id(&request.vendor_session_id, "vendor_session_id")?;
+        if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
+            return self.gemini_started(record, request).await;
+        }
         if let Some(answer) = self.replay(principal, &request)? {
             return Ok(answer);
         }

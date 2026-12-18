@@ -54,9 +54,19 @@ pub struct GeminiBinding {
     pub interaction_id: Option<String>,
     pub hold_id: Option<String>,
     pub passes: Vec<GeminiPass>,
+    /// Keep the recorded `call_started` request and answer for idempotent replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<Box<CallBinding>>,
+    /// Attempt ids cannot be retried even when routing's reply was lost.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub renewal_attempt: u64,
     pub end_reason: Option<GeminiPendingEnd>,
     pub slot_pending: bool,
     pub cancel: Option<GeminiCancel>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

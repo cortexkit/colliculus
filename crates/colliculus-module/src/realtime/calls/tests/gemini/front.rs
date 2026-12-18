@@ -27,6 +27,10 @@ pub(super) struct LiveFixture {
 
 impl LiveFixture {
     pub fn new(camera_rate: Option<u64>, budget: Budget) -> Self {
+        Self::with_store(camera_rate, budget, Store::in_memory().unwrap())
+    }
+
+    pub fn with_store(camera_rate: Option<u64>, budget: Budget, mut store: Store) -> Self {
         let row = colliculus_engines::rows::compiled_rows()
             .unwrap()
             .into_iter()
@@ -34,7 +38,6 @@ impl LiveFixture {
             .unwrap();
         assert!(row.transcription_model.is_none());
 
-        let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let rates = [
             ("rate.input", 3),

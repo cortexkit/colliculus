@@ -18,16 +18,24 @@ type Turn = Arc<tokio::sync::Mutex<()>>;
 #[derive(Default)]
 pub(in crate::realtime::calls) struct Claims(Mutex<HashMap<CallKey, Turn>>);
 
-struct Claim {
+pub(super) struct Claim {
     service: Arc<Calls>,
     key: CallKey,
     turn: Turn,
-    immediate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Claim {
+    pub(super) async fn wait(&mut self) {
+        if self.guard.is_none() {
+            self.guard = Some(self.turn.clone().lock_owned().await);
+        }
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        drop(self.immediate.take());
+        drop(self.guard.take());
         let mut claims = self.service.gemini_claims.0.lock().unwrap();
         // The map and this claim are the only owners once the last waiter leaves.
         if Arc::strong_count(&self.turn) == 2 {
@@ -37,9 +45,10 @@ impl Drop for Claim {
 }
 
 pub(in crate::realtime::calls) struct PendingResources {
-    permit: Option<Permit>,
+    pub(super) permit: Option<Permit>,
     // Extension still needs the live hold's request, but release belongs to the record.
-    _hold: Option<LiveHold>,
+    pub(super) hold: Option<LiveHold>,
+    pub(super) fork: front::Fork,
 }
 
 struct TokenInput {
@@ -51,6 +60,19 @@ struct TokenInput {
 }
 
 impl Calls {
+    pub(super) fn gemini_claim(self: &Arc<Self>, principal: &str, call_id: &str) -> Claim {
+        let key = (principal.to_owned(), call_id.to_owned());
+        let mut claims = self.gemini_claims.0.lock().unwrap();
+        let turn = claims.entry(key.clone()).or_default().clone();
+        let guard = turn.clone().try_lock_owned().ok();
+        Claim {
+            service: self.clone(),
+            key,
+            turn,
+            guard,
+        }
+    }
+
     pub(crate) fn uses_gemini(
         &self,
         principal: &str,
@@ -78,19 +100,7 @@ impl Calls {
         attribution: Attribution,
         ttl_ms: Option<u64>,
     ) -> Result<TokenAnswer, Refusal> {
-        let key = (principal.to_owned(), request.call_id.clone());
-        let (turn, immediate) = {
-            let mut claims = self.gemini_claims.0.lock().unwrap();
-            let turn = claims.entry(key.clone()).or_default().clone();
-            let immediate = turn.clone().try_lock_owned().ok();
-            (turn, immediate)
-        };
-        let mut claim = Claim {
-            service: self.clone(),
-            key,
-            turn,
-            immediate,
-        };
+        let mut claim = self.gemini_claim(principal, &request.call_id);
         let input = TokenInput {
             request,
             lane: lane.clone(),
@@ -101,10 +111,7 @@ impl Calls {
         let (send, receive) = oneshot::channel();
         // A dropped request must not abandon an admission or an in-flight create.
         self.spawn(async move {
-            let _turn = match claim.immediate.take() {
-                Some(guard) => guard,
-                None => claim.turn.clone().lock_owned().await,
-            };
+            claim.wait().await;
             let _ = send.send(claim.service.issue_gemini(&claim.key.0, input).await);
         });
         receive.await.map_err(|_| unavailable())?
@@ -116,6 +123,10 @@ impl Calls {
         input: TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         let request = &input.request;
+        let offers_gemini = request.offers_protocol(&CallProtocol::GeminiLive);
+        if request.model == MODEL && !offers_gemini {
+            return Err(permanent("protocol_unsupported"));
+        }
         let known = self.store.gemini_binding(principal, &request.call_id)?;
         if known.is_none() && request.model != MODEL {
             // A claimant can refuse before reserving a binding. Only then may a
@@ -130,7 +141,7 @@ impl Calls {
                 )
                 .await;
         }
-        if !request.offers_protocol(&CallProtocol::GeminiLive) {
+        if !offers_gemini {
             return Err(permanent("protocol_unsupported"));
         }
         let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
@@ -145,9 +156,14 @@ impl Calls {
                     return Err(super::super::super::audio::invalid(field));
                 }
             }
-            pending_bound(&record)?;
+            gemini_bound(&record)?;
             let engine = self.gemini_engine()?;
-            self.check_gemini_pending(&record, &engine)?;
+            let record = if binding.attached.is_some() {
+                self.renew_gemini_admission(&record).await?
+            } else {
+                self.check_gemini_pending(&record, &engine)?;
+                record
+            };
             (record, engine)
         } else {
             self.available(principal, &request.call_id)?;
@@ -287,7 +303,8 @@ impl Calls {
                             record.usage.record_id.clone(),
                             PendingResources {
                                 permit: Some(permit),
-                                _hold: hold.take(),
+                                hold: hold.take(),
+                                fork: fork.clone(),
                             },
                         );
                         (record, front)
@@ -379,9 +396,8 @@ impl Calls {
             .ok_or_else(storage)?;
         let credential = self.gemini_spend_credential(record, engine).await?;
         let issued_at_ms = self.now();
-        let bound_ms = pending_bound(record)?;
-        if issued_at_ms >= bound_ms || ttl_ms == 0 {
-            self.check_gemini_pending(record, engine)?;
+        let bound_ms = self.check_gemini_spend_bound(record, engine)?;
+        if ttl_ms == 0 {
             return Err(permanent("admission_lapsed"));
         }
         let minted = match engine
@@ -402,23 +418,35 @@ impl Calls {
             Ok(minted) => minted,
             Err(error) => {
                 let mapped = refusal(outcome::failure(&error));
-                if let Some(evidence) =
-                    outcome::account_failure(&error, &record.admission.admission.id, self.now())
-                        .filter(|evidence| evidence.kind == ObserveKind::CredentialRefused)
-                {
-                    return self.fail_gemini_setup(
-                        record,
-                        engine,
-                        GeminiPendingEnd::MintRefused,
-                        Some(evidence),
-                        mapped,
-                    );
+                let evidence =
+                    outcome::account_failure(&error, &record.admission.admission.id, self.now());
+                if binding(record)?.attached.is_some() {
+                    self.check_gemini_spend_bound(record, engine)?;
+                    if let Some(evidence) = evidence {
+                        self.store.record_gemini_mint_failure(
+                            &record.usage.record_id,
+                            evidence,
+                            self.now(),
+                        )?;
+                    }
+                } else {
+                    if let Some(evidence) =
+                        evidence.filter(|evidence| evidence.kind == ObserveKind::CredentialRefused)
+                    {
+                        return self.fail_gemini_setup(
+                            record,
+                            engine,
+                            GeminiPendingEnd::MintRefused,
+                            Some(evidence),
+                            mapped,
+                        );
+                    }
+                    self.check_gemini_pending(record, engine)?;
                 }
-                self.check_gemini_pending(record, engine)?;
                 return Err(mapped);
             }
         };
-        // A pass minted after the pending binding ends must not reach the phone.
+        // A pass minted after the binding ends must not reach the phone.
         // If it is still connectable, record its revoke duty before attempting the revoke.
         let written = self.persist_gemini_pass(&record.usage.record_id, &minted);
         if written.as_ref().map_or(true, |r| r.terminal) {
@@ -427,7 +455,7 @@ impl Calls {
             self.revoke_gemini_pass(record, interaction_id, engine.as_ref(), &pass)
                 .await;
         }
-        self.check_gemini_pending(&written?, engine)?;
+        self.check_gemini_spend_bound(&written?, engine)?;
         let expires_at_ms = minted.expires_at_ms;
         if self.now() >= expires_at_ms {
             return Err(unavailable());
@@ -443,6 +471,7 @@ impl Calls {
             fingerprint: format!("{:x}", Sha256::digest(minted.pass.expose().as_bytes())),
             admission: record.admission.clone(),
             fork_id: record.forks.first().map(|fork| fork.fork_id.clone()),
+            interaction_id: Some(interaction_id.into()),
         };
         let token_ref = reference.encode(&self.key)?;
         Ok(TokenAnswer::new(
@@ -462,7 +491,7 @@ impl Calls {
         record: &Record,
         engine: &Arc<dyn GeminiLiveEngine>,
     ) -> Result<EngineCredential, Refusal> {
-        let bound = self.check_gemini_pending(record, engine)?;
+        let bound = self.check_gemini_spend_bound(record, engine)?;
         let credential = tokio::time::timeout(
             self.timeout(),
             self.credential(
@@ -474,8 +503,23 @@ impl Calls {
         )
         .await
         .unwrap_or_else(|_| Err(unavailable()));
-        self.check_gemini_pending(record, engine)?;
+        self.check_gemini_spend_bound(record, engine)?;
         credential
+    }
+
+    fn check_gemini_spend_bound(
+        self: &Arc<Self>,
+        record: &Record,
+        engine: &Arc<dyn GeminiLiveEngine>,
+    ) -> Result<u64, Refusal> {
+        if binding(record)?.attached.is_none() {
+            return self.check_gemini_pending(record, engine);
+        }
+        let bound = gemini_bound(&self.current_gemini(record)?)?;
+        if self.now() >= bound {
+            return Err(unavailable());
+        }
+        Ok(bound)
     }
 
     fn check_gemini_pending(
@@ -525,7 +569,7 @@ impl Calls {
         }
     }
 
-    fn current_gemini(&self, record: &Record) -> Result<Record, Refusal> {
+    pub(super) fn current_gemini(&self, record: &Record) -> Result<Record, Refusal> {
         self.store
             .gemini_binding(
                 &record.usage.principal,
@@ -588,7 +632,7 @@ impl Calls {
     }
 }
 
-fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {
+pub(super) fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {
     match &record.work {
         Work::Gemini(binding) => Ok(binding),
         _ => Err(storage()),
@@ -596,16 +640,29 @@ fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {
 }
 
 fn pending_bound(record: &Record) -> Result<u64, Refusal> {
+    let bound = gemini_bound(record)?;
+    if binding(record)?.attached.is_some() {
+        return Err(permanent("call_id_reuse"));
+    }
+    Ok(bound)
+}
+
+pub(super) fn gemini_bound(record: &Record) -> Result<u64, Refusal> {
+    let binding = binding(record)?;
     if record.terminal {
         return Err(permanent(
-            if binding(record)?.end_reason == Some(GeminiPendingEnd::AdmissionLapsed) {
+            if binding.end_reason == Some(GeminiPendingEnd::AdmissionLapsed) {
                 "admission_lapsed"
             } else {
                 "call_id_reuse"
             },
         ));
     }
-    Ok(record.admission.pin.admission_valid_until_ms)
+    Ok(if binding.attached.is_some() {
+        record.admission.pin.lease_valid_until_ms
+    } else {
+        record.admission.pin.admission_valid_until_ms
+    })
 }
 
 async fn release_hold(hold: Option<LiveHold>) {

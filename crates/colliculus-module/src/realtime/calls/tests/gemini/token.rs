@@ -23,31 +23,31 @@ use cortexkit_role_llm_runner::{
 };
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 
-const HOLD: &str = "fixture-hold";
-const INTERACTION: &str = "fixture-interaction";
-const EXTENDED_TTL: u64 = 120_000;
-const NOW: u64 = 1_003;
+pub(super) const HOLD: &str = "fixture-hold";
+pub(super) const INTERACTION: &str = "fixture-interaction";
+pub(super) const EXTENDED_TTL: u64 = 120_000;
+pub(super) const NOW: u64 = 1_003;
 
-struct Vendor {
+pub(super) struct Vendor {
     store: RealtimeStore,
     lane: Lane,
     routing: RecordingRoutingPeer,
-    creates: AtomicUsize,
+    pub(super) creates: AtomicUsize,
     create_reply: Mutex<Option<CreateError>>,
     mint_reply: Mutex<Option<EngineFailure>>,
-    mint_lifetimes: Mutex<Vec<[u64; 3]>>,
+    pub(super) mint_lifetimes: Mutex<Vec<[u64; 3]>>,
     hold_create: AtomicBool,
     create_entered: Notify,
     create_release: Notify,
-    hold_mint: AtomicBool,
-    mint_entered: Notify,
-    mint_release: Notify,
+    pub(super) hold_mint: AtomicBool,
+    pub(super) mint_entered: Notify,
+    pub(super) mint_release: Notify,
     revokes: AtomicUsize,
     cancels: AtomicUsize,
 }
 
 impl Vendor {
-    fn row(&self) -> Record {
+    pub(super) fn row(&self) -> Record {
         self.store.gemini_binding(PRINCIPAL, CALL).unwrap().unwrap()
     }
 
@@ -160,17 +160,21 @@ impl GeminiLiveEngine for Vendor {
     }
 }
 
-struct TokenFixture {
-    f: LiveFixture,
-    lane: Lane,
-    budget: Arc<BudgetFake>,
-    vendor: Arc<Vendor>,
+pub(super) struct TokenFixture {
+    pub(super) f: LiveFixture,
+    pub(super) lane: Lane,
+    pub(super) budget: Arc<BudgetFake>,
+    pub(super) vendor: Arc<Vendor>,
     runner: RunnerFake,
 }
 
 impl TokenFixture {
-    fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
-        let mut f = LiveFixture::new(Some(13), budget.client());
+    pub(super) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
+        let f = LiveFixture::new(Some(13), budget.client());
+        Self::from_live(capacity, budget, f)
+    }
+
+    pub(super) fn from_live(capacity: usize, budget: Arc<BudgetFake>, mut f: LiveFixture) -> Self {
         let lane = Lane::new(capacity.try_into().unwrap(), f.clock.clone());
         f.clock.0.store(NOW, Ordering::SeqCst);
         f.routing.advance_clock(NOW);
@@ -263,11 +267,11 @@ impl TokenFixture {
         }
     }
 
-    async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+    pub(super) async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
         self.f.calls.token(PRINCIPAL, request, &self.lane).await
     }
 
-    async fn handler(&self, ttl_ms: u64) -> Handler {
+    pub(super) async fn handler(&self, ttl_ms: u64) -> Handler {
         let i = &self.f.calls.inputs;
         let front = self.f.calls.front.as_ref().unwrap();
         let context = front.context.clone();
@@ -308,7 +312,7 @@ impl TokenFixture {
         handler
     }
 
-    fn forks(&self, method: &str) -> usize {
+    pub(super) fn forks(&self, method: &str) -> usize {
         self.runner
             .calls()
             .iter()
@@ -316,7 +320,7 @@ impl TokenFixture {
             .count()
     }
 
-    fn usage_count(&self) -> i64 {
+    pub(super) fn usage_count(&self) -> i64 {
         self.f
             .calls
             .inputs
@@ -329,7 +333,10 @@ impl TokenFixture {
     }
 }
 
-async fn routed_token(handler: &Handler, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+pub(super) async fn routed_token(
+    handler: &Handler,
+    request: TokenRequest,
+) -> Result<TokenAnswer, Refusal> {
     let bytes = serde_json::to_vec(&json!({"method":"realtime.token", "params":request})).unwrap();
     match handler.request_as(PRINCIPAL, &bytes).await {
         subc_client_rs::HandlerOutcome::Response(bytes) => {
@@ -346,7 +353,7 @@ async fn routed_token(handler: &Handler, request: TokenRequest) -> Result<TokenA
     }
 }
 
-fn count_route(routing: &RecordingRoutingPeer, method_or_kind: &str) -> usize {
+pub(super) fn count_route(routing: &RecordingRoutingPeer, method_or_kind: &str) -> usize {
     routing
         .calls()
         .iter()
@@ -363,7 +370,7 @@ fn vendor_error(outcome: Outcome, provider_code: Option<&str>) -> EngineFailure 
     }
 }
 
-fn allow() -> Verdict {
+pub(super) fn allow() -> Verdict {
     Verdict::allow_with_hold(HOLD, 200_000)
 }
 

@@ -189,6 +189,8 @@ impl RealtimeStore {
                 hold_id: setup.hold_id,
                 interaction_id: None,
                 passes: Vec::new(),
+                attached: None,
+                renewal_attempt: 0,
                 end_reason: None,
                 slot_pending: false,
                 cancel: None,
@@ -214,6 +216,66 @@ impl RealtimeStore {
         self.transaction(|tx| {
             Ok(lookup(tx, "call", principal, call_id)?
                 .filter(|record| matches!(record.work, Work::Gemini(_))))
+        })
+    }
+
+    pub fn attach_gemini(
+        &self,
+        record_id: &str,
+        attach: CallBinding,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            if now_ms >= record.admission.pin.admission_valid_until_ms {
+                return Err(refuse("token_call_mismatch"));
+            }
+            let binding = gemini(record)?;
+            if binding.attached.is_some() {
+                return Err(refuse("call_id_reuse"));
+            }
+            if binding.interaction_id.as_deref() != Some(attach.vendor_session_id.as_str()) {
+                return Err(refuse("vendor_call_mismatch"));
+            }
+            binding.attached = Some(Box::new(attach));
+            record.admission_served = true;
+            record.usage.started_at_ms = now_ms;
+            record.usage.finished_at_ms = now_ms;
+            Ok(())
+        })
+    }
+
+    pub fn reserve_gemini_renewal(&self, record_id: &str, now_ms: u64) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            let binding = gemini(record)?;
+            if binding.attached.is_none() {
+                return Err(invalid());
+            }
+            binding.renewal_attempt = binding.renewal_attempt.checked_add(1).ok_or_else(storage)?;
+            Ok(())
+        })
+    }
+
+    pub fn record_gemini_mint_failure(
+        &self,
+        record_id: &str,
+        observation: AccountObserveRequest,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            if gemini(record)?.attached.is_none() {
+                return Err(invalid());
+            }
+            record.admission_failure = Some(observation);
+            Ok(())
         })
     }
 
@@ -281,6 +343,9 @@ impl RealtimeStore {
                 return Ok(None);
             }
             let binding = gemini(&mut record)?;
+            if binding.attached.is_some() {
+                return Err(invalid());
+            }
             binding.end_reason = Some(reason);
             binding.slot_pending = true;
             binding.cancel = binding.interaction_id.as_ref().map(|_| cancel_from(now_ms));
@@ -580,6 +645,27 @@ impl RealtimeStore {
         admission: AccountForAnswer,
         renewal_sequence: u64,
     ) -> Result<(), Refusal> {
+        self.store_admission(record_id, admission, renewal_sequence, None)
+            .map(|_| ())
+    }
+
+    pub fn update_gemini_admission(
+        &self,
+        record_id: &str,
+        admission: AccountForAnswer,
+        renewal_sequence: u64,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.store_admission(record_id, admission, renewal_sequence, Some(now_ms))
+    }
+
+    fn store_admission(
+        &self,
+        record_id: &str,
+        admission: AccountForAnswer,
+        renewal_sequence: u64,
+        gemini_now_ms: Option<u64>,
+    ) -> Result<Record, Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             if record.terminal
@@ -591,7 +677,16 @@ impl RealtimeStore {
             }
             record.admission = admission;
             record.renewal_sequence = renewal_sequence;
-            save(tx, &record)
+            if let Some(now_ms) = gemini_now_ms {
+                let binding = gemini(&mut record)?;
+                if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+                    return Err(invalid());
+                }
+                save_gemini(tx, &mut record, now_ms)?;
+            } else {
+                save(tx, &record)?;
+            }
+            Ok(record)
         })
     }
 
