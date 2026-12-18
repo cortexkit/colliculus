@@ -389,6 +389,33 @@ impl RealtimeStore {
                 GeminiDuty::Hold => binding.hold_id = None,
                 GeminiDuty::Slot => binding.slot_pending = false,
                 GeminiDuty::Cancel => binding.cancel = None,
+                GeminiDuty::Transcript | GeminiDuty::LeaseEnd | GeminiDuty::Purge => {
+                    let Some(cleanup) = &mut binding.voice_cleanup else {
+                        return Ok(());
+                    };
+                    match duty {
+                        GeminiDuty::Transcript => {
+                            cleanup.transcript_pending = false;
+                            cleanup.transcript_target = None;
+                        }
+                        GeminiDuty::LeaseEnd => cleanup.lease_end_pending = false,
+                        GeminiDuty::Purge if !cleanup.transcript_pending => {
+                            for report in &mut binding.reports {
+                                for line in &mut report.transcript {
+                                    line.text.clear();
+                                }
+                            }
+                            cleanup.purge_pending = false;
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    if !cleanup.transcript_pending
+                        && !cleanup.lease_end_pending
+                        && !cleanup.purge_pending
+                    {
+                        binding.voice_cleanup = None;
+                    }
+                }
             }
             Ok(())
         })
@@ -538,6 +565,48 @@ impl RealtimeStore {
         .map(drop)
     }
 
+    /// Save the transcript marks before any transcript send. Recovery must use
+    /// these same marks if the process stops after the transcript reaches the head.
+    pub fn freeze_gemini_handoffs(
+        &self,
+        record_id: &str,
+        mut handoffs: Vec<GeminiHandOff>,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let cleanup = gemini(record)?.voice_cleanup.as_mut().ok_or_else(invalid)?;
+            if !cleanup.transcript_pending {
+                return Err(invalid());
+            }
+            if !cleanup.handoffs_frozen {
+                for send in &mut handoffs {
+                    send.state = send.frozen_state();
+                }
+                cleanup.handoffs_frozen = true;
+                gemini(record)?.handoffs = handoffs;
+            }
+            Ok(())
+        })
+    }
+
+    /// Pin the destination before sending so a restart reuses the same queue
+    /// and send identity even if the agent has moved on to another head.
+    pub fn pin_gemini_transcript_target(
+        &self,
+        record_id: &str,
+        target: crate::context::HeadSession,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let cleanup = gemini(record)?.voice_cleanup.as_mut().ok_or_else(invalid)?;
+            if !cleanup.transcript_pending || !cleanup.handoffs_frozen {
+                return Err(invalid());
+            }
+            cleanup.transcript_target.get_or_insert(target);
+            Ok(())
+        })
+    }
+
     /// The caller that commits owns teardown. A lapse may lose to a renewal;
     /// a phone end never reapplies final reports after the first commit.
     pub fn end_attached_gemini(
@@ -606,6 +675,8 @@ impl RealtimeStore {
                 transcript_pending: true,
                 lease_end_pending: true,
                 purge_pending: true,
+                handoffs_frozen: false,
+                transcript_target: None,
             });
             record.terminal = true;
             record.usage.finished_at_ms = now_ms;
@@ -1406,7 +1477,17 @@ fn gemini(record: &mut Record) -> Result<&mut GeminiBinding, Refusal> {
 }
 
 fn handoff<'a>(record: &'a mut Record, send_id: &str) -> Result<&'a mut GeminiHandOff, Refusal> {
-    gemini(record)?
+    let terminal = record.terminal;
+    let binding = gemini(record)?;
+    if terminal
+        && !binding
+            .voice_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.transcript_pending && !cleanup.handoffs_frozen)
+    {
+        return Err(invalid());
+    }
+    binding
         .handoffs
         .iter_mut()
         .find(|send| send.send_id == send_id)

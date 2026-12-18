@@ -11,6 +11,7 @@ mod supervisor;
 mod terminal;
 mod token;
 mod tools;
+mod transcript;
 pub(super) mod usage;
 
 #[cfg(all(test, feature = "test-fakes"))]

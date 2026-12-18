@@ -33,6 +33,12 @@ impl Calls {
         if let Some(engine) = &engine {
             self.spawn_gemini_cancel(&record, engine.clone());
         }
+        if binding.voice_cleanup.is_some() {
+            let service = self.clone();
+            let cleanup = record.clone();
+            let live = live.clone();
+            self.spawn(async move { service.finish_gemini_voice(&cleanup, live.as_deref()).await });
+        }
         let service = self.clone();
         self.spawn(async move {
             let Work::Gemini(binding) = &record.work else {
@@ -79,6 +85,37 @@ impl Calls {
             };
             tokio::join!(release, hold, revokes);
         });
+    }
+
+    async fn finish_gemini_voice(&self, record: &Record, live: Option<&GeminiLive>) {
+        let Work::Gemini(binding) = &record.work else {
+            return;
+        };
+        let Some(cleanup) = &binding.voice_cleanup else {
+            return;
+        };
+        if cleanup.transcript_pending {
+            if self.send_gemini_transcript(record, live).await.is_err() {
+                tracing::warn!(
+                    code = "storage_unavailable",
+                    "Gemini transcript checkpoint not saved"
+                );
+                return;
+            }
+            self.complete_gemini_duty(record, GeminiDuty::Transcript);
+        }
+        if cleanup.purge_pending {
+            self.complete_gemini_duty(record, GeminiDuty::Purge);
+        }
+        if let Some(call_id) = record
+            .usage
+            .call_id
+            .as_deref()
+            .filter(|_| cleanup.lease_end_pending)
+        {
+            self.end_lease(&binding.agent_id, call_id).await;
+            self.complete_gemini_duty(record, GeminiDuty::LeaseEnd);
+        }
     }
 
     async fn release_gemini_and_end_forks(&self, record: &Record) {

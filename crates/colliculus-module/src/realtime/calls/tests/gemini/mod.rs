@@ -9,4 +9,5 @@ mod reports;
 mod supervisor;
 mod token;
 mod tools;
+mod transcript;
 mod usage;

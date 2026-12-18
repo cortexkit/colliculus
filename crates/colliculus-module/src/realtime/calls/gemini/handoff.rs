@@ -2,8 +2,15 @@ use super::{super::*, tools, GeminiLive};
 use crate::peers::PeerTransport;
 use colliculus_core::realtime::{GeminiHandOffAttempt, GeminiHandOffState};
 use handoffs::Outcome;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use tokio::{sync::RwLock, time::Instant};
+use std::{
+    future::{poll_fn, Future},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    task::Poll,
+};
+use tokio::{
+    sync::{Notify, RwLock},
+    time::Instant,
+};
 
 const PASSED: &str = "Passed on. The answer will be read out on this call when it comes.";
 const FAILED: &str = "Delivery failed.";
@@ -11,8 +18,10 @@ const FAILED: &str = "Delivery failed.";
 pub(super) struct HandOffs {
     yield_refused: AtomicBool,
     frozen: watch::Sender<bool>,
-    ended_at: watch::Sender<Option<Instant>>,
+    ended_at: Mutex<Option<Instant>>,
     active: RwLock<()>,
+    polling: Mutex<()>,
+    changed: Notify,
 }
 
 impl Default for HandOffs {
@@ -20,35 +29,59 @@ impl Default for HandOffs {
         Self {
             yield_refused: AtomicBool::new(false),
             frozen: watch::channel(false).0,
-            ended_at: watch::channel(None).0,
+            ended_at: Mutex::default(),
             active: RwLock::new(()),
+            polling: Mutex::default(),
+            changed: Notify::new(),
         }
     }
 }
 
 impl HandOffs {
     pub(super) fn ended(&self) {
-        self.ended_at.send_replace(Some(Instant::now()));
+        *self.ended_at.lock().unwrap() = Some(Instant::now());
     }
 
-    /// Dropping the deliver futures before returning prevents a later poll or resend.
-    pub(super) async fn freeze(&self) {
-        self.frozen.send_replace(true);
+    pub(super) async fn freeze(
+        &self,
+        service: &Calls,
+        committed: &Record,
+    ) -> Result<Record, Refusal> {
+        let deadline = self
+            .ended_at
+            .lock()
+            .unwrap()
+            .expect("terminal commit precedes freeze")
+            + service.timeout();
+        let record = loop {
+            let changed = self.changed.notified();
+            {
+                // Take the snapshot and close the gate between polls, so a
+                // runner request cannot start after the snapshot is taken.
+                let _polling = self.polling.lock().unwrap();
+                let record = service.current_gemini(committed);
+                let ready = record.as_ref().is_ok_and(|record| {
+                    super::token::binding(record).is_ok_and(|binding| {
+                        binding.handoffs.iter().all(|send| {
+                            send.state != GeminiHandOffState::Sending
+                                || send.frozen_state() != GeminiHandOffState::Unconfirmed
+                        })
+                    })
+                });
+                if ready || Instant::now() >= deadline {
+                    self.frozen.send_replace(true);
+                    break record;
+                }
+            }
+            let _ = tokio::time::timeout_at(deadline, changed).await;
+        };
+        // Drop the deliver futures (and their text) before building the transcript.
         let _drained = self.active.write().await;
+        record
     }
 
     async fn frozen(&self) {
         let _ = self.frozen.subscribe().wait_for(|frozen| *frozen).await;
-    }
-
-    async fn end_grace(&self, timeout: Duration) {
-        let ended = *self
-            .ended_at
-            .subscribe()
-            .wait_for(Option::is_some)
-            .await
-            .expect("handoffs still owns the sender");
-        tokio::time::sleep_until(ended.expect("waited for the end") + timeout).await;
     }
 }
 
@@ -61,7 +94,7 @@ pub(super) async fn run(
     deadline: Instant,
     result: ResultSender,
 ) {
-    let active = live.handoffs.active.read().await;
+    let _active = live.handoffs.active.read().await;
     let (send_id, words) = {
         // The commit lock prevents a queued worker from claiming lines after the end.
         let attached = service.gemini_live.lock().unwrap();
@@ -104,30 +137,33 @@ pub(super) async fn run(
         accepted: AtomicBool::new(false),
         saved_acceptance: AtomicBool::new(false),
     };
-    let end_grace = live.handoffs.end_grace(delivery.service.timeout());
-    let grace_elapsed = {
-        let deliver = handoffs::deliver_gemini(&delivery, delivery.send_id.clone(), &words);
-        tokio::pin!(deliver, end_grace);
-        let mut deadline_elapsed = false;
-        let (outcome, grace_elapsed) = loop {
-            tokio::select! {
-                biased;
-                _ = live.handoffs.frozen() => break (Outcome::Unknown, false),
-                _ = &mut end_grace => break (Outcome::Unknown, true),
-                _ = tokio::time::sleep_until(deadline), if !deadline_elapsed => {
-                    delivery.answer(HAND_OFF_TIMEOUT_RESULT, true);
-                    deadline_elapsed = true;
-                }
-                outcome = &mut deliver => break (outcome, false),
+    let deliver = handoffs::deliver_gemini(&delivery, delivery.send_id.clone(), &words);
+    tokio::pin!(deliver);
+    let guarded = poll_fn(|cx| {
+        let _polling = live.handoffs.polling.lock().unwrap();
+        if *live.handoffs.frozen.borrow() {
+            return Poll::Pending;
+        }
+        deliver
+            .as_mut()
+            .poll(cx)
+            .map(|outcome| delivery.finish(outcome))
+    });
+    tokio::pin!(guarded);
+    let mut deadline_elapsed = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = live.handoffs.frozen() => {
+                delivery.answer(HAND_OFF_TIMEOUT_RESULT, true);
+                return;
             }
-        };
-        delivery.finish(outcome);
-        grace_elapsed
-    };
-    drop(active);
-    if grace_elapsed {
-        // Bound in-flight work even when no transcript consumer is waiting for it.
-        live.handoffs.freeze().await;
+            _ = tokio::time::sleep_until(deadline), if !deadline_elapsed => {
+                delivery.answer(HAND_OFF_TIMEOUT_RESULT, true);
+                deadline_elapsed = true;
+            }
+            _ = &mut guarded => return,
+        }
     }
 }
 
@@ -216,7 +252,8 @@ impl Delivery {
     }
 
     fn observe(&self, id: &str, failure: Option<&str>) -> bool {
-        self.service
+        let saved = self
+            .service
             .store
             .observe_gemini_handoff_attempt(
                 &self.record_id,
@@ -225,7 +262,9 @@ impl Delivery {
                 failure,
                 self.service.now(),
             )
-            .is_ok()
+            .is_ok();
+        self.live.handoffs.changed.notify_one();
+        saved
     }
 
     fn finish(&self, outcome: Outcome) {
@@ -249,6 +288,7 @@ impl Delivery {
                 "Gemini handoff outcome not saved"
             );
         }
+        self.live.handoffs.changed.notify_one();
         match state {
             Passed => self.answer(PASSED, false),
             Failed => self.answer(FAILED, true),

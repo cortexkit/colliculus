@@ -436,14 +436,25 @@ async fn gemini_handoff_commit_allows_the_pending_receipt_but_prevents_a_new_att
     release.notify_one();
     fact(task.await.unwrap(), PASSED, false);
     assert!(f.vendor.row().terminal);
-    until(|| handoffs(&f)[0].state == State::Failed).await;
+    until(|| sends(&runner).len() == 3).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
     let row = handoffs(&f);
     assert_eq!(row[0].line_ids, ["line"]);
+    assert_eq!(row[0].state, State::Passed);
     assert_eq!(row[0].attempts.len(), 2);
-    assert_eq!(row[0].attempts[1].failure.as_deref(), Some("withdrawn"));
+    assert_eq!(row[0].attempts[1].failure, None);
+    assert!(!runner
+        .calls()
+        .iter()
+        .any(|call| call.method == "session.send_status"));
     let sent = sends(&runner);
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 3);
     assert_eq!(sent[0]["yield"], true);
     assert!(sent[1].get("yield").is_none());
+    assert_eq!(sent[2]["delivery"], "queue");
+    assert!(sent[2]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("> the person [passed]: Please do the work."));
     calls.shutdown().await;
 }

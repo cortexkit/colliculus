@@ -107,6 +107,27 @@ pub struct GeminiHandOff {
     pub state: GeminiHandOffState,
 }
 
+impl GeminiHandOff {
+    pub fn frozen_state(&self) -> GeminiHandOffState {
+        use GeminiHandOffState::*;
+        if self
+            .attempts
+            .iter()
+            .any(|a| a.accepted && a.failure.is_none())
+        {
+            Passed
+        } else if self.state == Failed
+            || (!self.attempts.is_empty() && self.attempts.iter().all(|a| a.failure.is_some()))
+        {
+            Failed
+        } else if self.state == Passed && !self.attempts.iter().any(|a| a.accepted) {
+            Passed
+        } else {
+            Unconfirmed
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeminiHandOffAttempt {
     pub send_id: String,
@@ -130,6 +151,10 @@ pub struct GeminiVoiceCleanup {
     pub transcript_pending: bool,
     pub lease_end_pending: bool,
     pub purge_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoffs_frozen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_target: Option<crate::context::HeadSession>,
 }
 
 pub enum GeminiEnd<'a> {
@@ -197,6 +222,9 @@ pub enum GeminiDuty<'a> {
     Hold,
     Slot,
     Cancel,
+    Transcript,
+    LeaseEnd,
+    Purge,
 }
 
 pub struct GeminiSetup {
