@@ -153,6 +153,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 
 ## Troubleshooting
 
+- `ck doctor` checks the Voice and Media store. An unreadable store can't be opened, a newer store requires a newer Voice and Media, and an integrity error means the database is damaged. For an unreadable or damaged store, restore it from Alfonso Desktop's Backup & Restore.
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.

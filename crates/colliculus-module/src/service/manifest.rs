@@ -157,6 +157,7 @@ pub(super) fn manifest_for(
                 // such calls on every operation except `colliculus.unpriced_engines`.
                 provides: [
                     "media-provider/v1".into(),
+                    "doctor/v1".into(),
                     SCOPE_FEDERATED_CAPABILITY.into(),
                     // Asks the daemon to mark routes the Alfonso desktop app
                     // opened, so it can read name lists without opening them

@@ -27,6 +27,22 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+/// Read migration high-water marks without initializing or migrating the store.
+pub fn migration_versions(connection: &Connection) -> StoreResult<Vec<(String, i64)>> {
+    let has_migrations = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='colliculus_migrations' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_migrations {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection
+        .prepare("SELECT module, MAX(version) FROM colliculus_migrations GROUP BY module")?;
+    let versions = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    versions.collect()
+}
+
 pub struct Store {
     connection: Connection,
     usage_changed: std::sync::Arc<tokio::sync::Notify>,

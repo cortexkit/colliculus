@@ -1,6 +1,12 @@
 use colliculus_core::clock::{Clock, SystemClock};
+use colliculus_module::doctor;
+use std::{ffi::OsString, process::ExitCode};
 
-fn main() -> std::process::ExitCode {
+pub(crate) fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "doctor") {
+        return run_doctor(&args.collect::<Vec<_>>());
+    }
     // Both vendor clients use this provider even though the bus also links ring.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // On Windows, other programs running as the same user could otherwise
@@ -23,6 +29,36 @@ fn main() -> std::process::ExitCode {
         }
     };
     runtime.block_on(run())
+}
+
+fn run_doctor(args: &[OsString]) -> ExitCode {
+    use cortexkit_doctor::module;
+
+    #[cfg(test)]
+    if std::env::var_os("CORTEXKIT_DOCTOR_CONFORMANCE").is_some_and(|value| value == "1")
+        && std::env::var_os("CORTEXKIT_DOCTOR_TEST_PRESENCE")
+            .is_some_and(|value| value == "no_presence")
+    {
+        return module::run_with(
+            args,
+            doctor::check,
+            doctor::preflight,
+            doctor::apply,
+            doctor::MANIFEST,
+            module::Hooks {
+                presence: std::sync::Arc::new(|_, _| module::Outcome::NoPresence),
+                ..module::Hooks::default()
+            },
+        );
+    }
+
+    module::run(
+        args,
+        doctor::check,
+        doctor::preflight,
+        doctor::apply,
+        doctor::MANIFEST,
+    )
 }
 
 async fn run() -> std::process::ExitCode {

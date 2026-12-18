@@ -6,6 +6,8 @@ pub mod catalog;
 pub mod config;
 pub mod context;
 pub mod describe;
+#[doc(hidden)]
+pub mod doctor;
 pub mod eval;
 mod logging;
 pub mod peers;
