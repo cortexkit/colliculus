@@ -126,7 +126,7 @@ fn doctor_manifest_matches_log_calls() {
 fn doctor_conformance_rules() {
     let results = cortexkit_doctor_conformance::run(&mut Colliculus {
         program: std::env::current_exe().unwrap(),
-        permissions: FindingId::new("store.permissions").unwrap(),
+        permissions: FindingId::new("permissions.not_owner_only").unwrap(),
     });
     for result in &results {
         println!("{}: {:?}", result.name, result.outcome);

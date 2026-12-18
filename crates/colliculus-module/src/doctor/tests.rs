@@ -40,7 +40,9 @@ fn only(location: &Location, mode: Mode, id: &str, severity: Severity) -> Findin
 fn missing_store_is_normal_and_creates_nothing() {
     let (_dir, location) = scratch();
     let finding = only(&location, Mode::Quick, "store.missing", Severity::Info);
-    assert!(finding.summary().contains("normal before its first start"));
+    assert!(finding
+        .summary()
+        .contains("hasn't started on this computer yet"));
     assert!(fs::read_dir(location.home).unwrap().next().is_none());
 }
 
@@ -112,7 +114,19 @@ fn store_newer_uses_each_owners_recorded_migrations() {
         .unwrap();
     store.migrate(FUTURE).unwrap();
     drop(store);
-    only(&location, Mode::Quick, "store.newer", Severity::Error);
+    let finding = only(
+        &location,
+        Mode::Quick,
+        "store.newer_than_program",
+        Severity::Error,
+    );
+    let evidence: Vec<_> = finding
+        .evidence()
+        .iter()
+        .map(|entry| (entry.name(), entry.value().clone()))
+        .collect();
+    assert!(evidence.contains(&("store_part", EvidenceValue::Code("jobs".into()))));
+    assert!(evidence.contains(&("stored_version", EvidenceValue::Count(1234))));
 }
 
 #[test]
@@ -152,7 +166,7 @@ fn integrity_check_is_full_only_and_reports_count_not_details() {
     index[start..start + 7].copy_from_slice(b"damaged");
     fs::write(&path, bytes).unwrap();
     assert!(check_at(&location, Mode::Quick).unwrap().is_empty());
-    let finding = only(&location, Mode::Full, "store.integrity", Severity::Error);
+    let finding = only(&location, Mode::Full, "store.corrupt", Severity::Error);
     let evidence = finding
         .evidence()
         .iter()

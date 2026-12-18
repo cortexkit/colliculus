@@ -27,7 +27,7 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-/// Read migration high-water marks without initializing or migrating the store.
+/// Read each module's latest recorded migration version without initializing or migrating the store.
 pub fn migration_versions(connection: &Connection) -> StoreResult<Vec<(String, i64)>> {
     let has_migrations = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='colliculus_migrations' AND type='table')",

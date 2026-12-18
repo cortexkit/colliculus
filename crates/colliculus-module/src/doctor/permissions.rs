@@ -26,14 +26,14 @@ pub(super) fn finding(
     let fix = Fix::safe(
         &id,
         false,
-        vec!["Remove group and other access to the data folder and the store file.".into()],
+        vec!["Make Voice and Media's data folder and store readable only by you.".into()],
         5_000,
     )
     .map_err(|_| CheckError)?;
     Finding::new(
         id,
         Severity::Warning,
-        "Protect the Voice and Media store from being readable by other users.",
+        "Voice and Media's data folder or store can be read by other accounts on this computer.",
         evidence,
         fix,
     )

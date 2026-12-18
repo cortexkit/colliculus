@@ -18,7 +18,7 @@ mod tests;
 
 pub const MANIFEST: &str = include_str!("../doctor-manifest.json");
 #[cfg(any(unix, test))]
-const PERMISSIONS: &str = "store.permissions";
+const PERMISSIONS: &str = "permissions.not_owner_only";
 const STORE: &str = "media.sqlite";
 const SIDECARS: &[&str] = &[
     "media.sqlite-journal",
@@ -149,14 +149,16 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     };
 
     let mut findings = Vec::new();
-    if state.newer {
+    if let Some(ahead) = &state.newer {
         findings.push(finding(
-            "store.newer",
+            "store.newer_than_program",
             Severity::Error,
-            "Update Voice and Media to open a store written by a newer version.",
+            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it. Install that newer version again.",
             vec![
                 path_evidence("store_path", &path)?,
-                count("user_version", state.user_version.into())?,
+                code("store_part", &ahead.module)?,
+                count("stored_version", ahead.stored)?,
+                count("known_version", ahead.known)?,
             ],
         )?);
     }
@@ -168,9 +170,9 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     let _ = (folder_metadata, store_metadata);
     if state.problems > 0 {
         findings.push(finding(
-            "store.integrity",
+            "store.corrupt",
             Severity::Error,
-            "Restore the damaged Voice and Media store from Alfonso Desktop's Backup & Restore.",
+            "Voice and Media's store failed its integrity check. Restore Voice and Media from Backup & Restore in Alfonso Desktop.",
             vec![
                 path_evidence("store_path", &path)?,
                 count("problem_count", state.problems)?,
@@ -181,30 +183,41 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
 }
 
 struct StoreState {
-    user_version: u32,
-    newer: bool,
+    newer: Option<Ahead>,
     problems: u64,
 }
 
+/// The first part of the store whose recorded schema is ahead of this build.
+struct Ahead {
+    module: String,
+    stored: u64,
+    known: u64,
+}
+
 fn inspect(path: &Path, mode: Mode) -> rusqlite::Result<StoreState> {
-    let header = header(&mut open_header(path).map_err(|_| rusqlite::Error::InvalidQuery)?)
+    // Refuse anything that isn't a SQLite file before SQLite opens it.
+    header(&mut open_header(path).map_err(|_| rusqlite::Error::InvalidQuery)?)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let user_version = u32::from_be_bytes(header[60..64].try_into().unwrap());
     let connection = Connection::open_with_flags(
         immutable_uri(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
 
-    // Colliculus records schema migrations per module, independently of
-    // SQLite's header user_version field.
+    // Colliculus records schema migrations per module in its own table; the
+    // SQLite header's user_version is unused. Start-up doesn't refuse a newer
+    // store, but this build can fail to read rows a newer one wrote.
     let recorded = colliculus_core::store::migration_versions(&connection)?;
-    let newer = recorded.iter().any(|(module, version)| {
-        let supported = crate::service::store_migrations()
+    let newer = recorded.into_iter().find_map(|(module, version)| {
+        let known = crate::service::store_migrations()
             .filter(|migration| migration.module == module)
             .map(|migration| migration.version)
             .max()
             .unwrap_or(0);
-        *version > i64::from(supported)
+        (version > i64::from(known)).then(|| Ahead {
+            module,
+            stored: u64::try_from(version).unwrap_or(0),
+            known: u64::from(known),
+        })
     });
     let problems = if mode == Mode::Full {
         let mut statement = connection.prepare("PRAGMA integrity_check")?;
@@ -222,11 +235,7 @@ fn inspect(path: &Path, mode: Mode) -> rusqlite::Result<StoreState> {
     } else {
         0
     };
-    Ok(StoreState {
-        user_version,
-        newer,
-        problems,
-    })
+    Ok(StoreState { newer, problems })
 }
 
 fn open_header(path: &Path) -> io::Result<File> {
@@ -304,7 +313,7 @@ fn missing(path: &Path) -> Result<Vec<Finding>, CheckError> {
     single(
         "store.missing",
         Severity::Info,
-        "Voice and Media has no store yet, which is normal before its first start.",
+        "Voice and Media hasn't started on this computer yet, so there's nothing to check.",
         path,
     )
 }
@@ -313,7 +322,7 @@ fn in_use(path: &Path) -> Result<Vec<Finding>, CheckError> {
     single(
         "store.in_use",
         Severity::Info,
-        "Voice and Media's store is in use, so try `ck doctor` again when it is idle.",
+        "Voice and Media's store is in use, so this check skipped it. Run `ck doctor` again in a moment.",
         path,
     )
 }
@@ -322,7 +331,7 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
     single(
         "store.unreadable",
         Severity::Error,
-        "Restore the unreadable Voice and Media store from Alfonso Desktop's Backup & Restore.",
+        "Voice and Media can't read its store, so it won't start. Restore Voice and Media from Backup & Restore in Alfonso Desktop.",
         path,
     )
 }
@@ -353,6 +362,10 @@ fn finding(
 
 fn count(name: &str, count: u64) -> Result<Evidence, CheckError> {
     Evidence::new(name, EvidenceValue::Count(count)).map_err(|_| CheckError)
+}
+
+fn code(name: &str, value: &str) -> Result<Evidence, CheckError> {
+    Evidence::new(name, EvidenceValue::Code(value.into())).map_err(|_| CheckError)
 }
 
 fn path_evidence(name: &str, path: &Path) -> Result<Evidence, CheckError> {
