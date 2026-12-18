@@ -1537,6 +1537,51 @@ async fn write_declaration_goldens() {
     let directory = std::path::PathBuf::from(
         std::env::var("COLLICULUS_DECLARATION_DIR").expect("set COLLICULUS_DECLARATION_DIR"),
     );
+    let handler = golden_handler().await;
+    let describe = handler
+        .dispatch("direct", "role.describe", json!({}), None)
+        .await
+        .unwrap();
+    let manifest = handler.manifest().unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, value) in [
+        ("media-role-describe.json", describe),
+        (
+            "routing-v1-declaration.json",
+            serde_json::to_value(&manifest.role_declarations["routing/v1"]).unwrap(),
+        ),
+    ] {
+        std::fs::write(directory.join(name), pretty(&value)).unwrap();
+    }
+}
+
+/// The `media-provider/v1` declaration an app reads from the daemon catalog,
+/// committed under `samples/` so app readers can test their parsers. Set
+/// `COLLICULUS_REGENERATE_DECLARATION_SAMPLE=1` to rewrite it after a change.
+#[tokio::test]
+async fn media_provider_declaration_sample_matches_the_manifest() {
+    let manifest = golden_handler().await.manifest().unwrap();
+    let bytes =
+        pretty(&serde_json::to_value(&manifest.role_declarations["media-provider/v1"]).unwrap());
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../samples/desktop-media-provider-v1");
+    let path = directory.join("media-provider-v1-declaration.json");
+    if std::env::var_os("COLLICULUS_REGENERATE_DECLARATION_SAMPLE").is_some() {
+        std::fs::write(&path, &bytes).unwrap();
+        let sums = format!(
+            "{}  media-provider-v1-declaration.json\n",
+            cortexkit_role_media_conformance::fixtures::sha256(&bytes)
+        );
+        std::fs::write(directory.join("SHA256SUMS"), sums).unwrap();
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "regenerate with COLLICULUS_REGENERATE_DECLARATION_SAMPLE=1"
+    );
+}
+
+async fn golden_handler() -> Handler {
     let entries = golden_catalog_entries();
     let rows: Vec<_> = compiled_rows()
         .unwrap()
@@ -1557,22 +1602,11 @@ async fn write_declaration_goldens() {
         },
     ]);
     let declared = f.sets.initialize().await.unwrap();
-    let handler = f.handler(declared);
-    let describe = handler
-        .dispatch("direct", "role.describe", json!({}), None)
-        .await
-        .unwrap();
-    let manifest = handler.manifest().unwrap();
-    std::fs::create_dir_all(&directory).unwrap();
-    for (name, value) in [
-        ("media-role-describe.json", describe),
-        (
-            "routing-v1-declaration.json",
-            serde_json::to_value(&manifest.role_declarations["routing/v1"]).unwrap(),
-        ),
-    ] {
-        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
-        bytes.push(b'\n');
-        std::fs::write(directory.join(name), bytes).unwrap();
-    }
+    f.handler(declared)
+}
+
+fn pretty(value: &serde_json::Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec_pretty(value).unwrap();
+    bytes.push(b'\n');
+    bytes
 }
