@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use cortexkit_role_media_conformance::checks::{Outcome, CASES, STREAM_REALTIME_CASES};
 
-const EXPECTED_FAILURES: &[&str] = &["gemini_live_no_say_on_dictation"];
+const EXPECTED_FAILURES: &[&str] = &[];
 
 fn expected_failure(name: &str) -> bool {
     EXPECTED_FAILURES.contains(&name)

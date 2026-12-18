@@ -20,7 +20,7 @@ async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-agent-orchestrator = "=0.3.0"
 cortexkit-role-budget = "=0.1.7"
 cortexkit-role-media = "=0.2.1"
-cortexkit-role-media-conformance = "=0.2.17"
+cortexkit-role-media-conformance = "=0.2.18"
 cortexkit-role-routing = "=0.9.1"
 cortexkit-role-llm-runner = "=0.10.14"
 cortexkit-role-llm-runner-conformance = "=0.19.13"

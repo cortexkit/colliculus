@@ -14,16 +14,13 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Sources: `cortexkit-role-media-conformance-0.2.17/src/checks.rs` (`CASES` and
+Sources: `cortexkit-role-media-conformance-0.2.18/src/checks.rs` (`CASES` and
 `STREAM_REALTIME_CASES`) and `src/checks/gemini_live.rs`. All cases run through
 the production assembly with vendor, core and runner boundaries scripted.
-Only the Gemini cases below may fail. The kit test checks this list against
-the code's list and fails if a listed case passes. Each entry names the
-implementation slice expected to complete the case's path and what it needs.
-
-- `gemini_live_no_say_on_dictation`: S12 — kit assumes `gemini_live` dictation;
-  kit change requested from the media owner. Keep this entry while the kit
-  still requires unsupported Gemini dictation.
+Kit 0.2.18 accepts the unsupported-model refusal for a dictation token on a
+voice-only Gemini engine, so no case is expected to fail. The list below is
+empty on purpose; the kit test keeps it equal to the code's list and fails if
+a listed case passes.
 
 `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
