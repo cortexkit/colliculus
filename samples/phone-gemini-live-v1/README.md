@@ -13,7 +13,9 @@ invented interaction id. Only the volatile signed token reference is replaced
 with `example-gemini-token-reference`. No real pass, revoke suffix or
 connection address appears in these files.
 
-The set covers token success, `protocol_unsupported` and `admission_lapsed`;
+The set covers token success, `protocol_unsupported` (an explicit OpenAI-only
+list, and an older phone's request with `protocols` omitted) and
+`admission_lapsed`;
 attach; report acknowledgement; answered, timed-out, failed, accepted, empty
 and unknown tool results; `say` and ordinary or spend-limit `ended` watch
 events; and final versus incomplete call endings. The incomplete ending is

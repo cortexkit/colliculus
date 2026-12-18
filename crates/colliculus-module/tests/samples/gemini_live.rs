@@ -385,6 +385,20 @@ async fn token_refusals() -> Vec<Exchange> {
     .await;
     assert_eq!(protocol.frame, "error");
     assert_eq!(protocol.answer["code"], "protocol_unsupported");
+    // An older phone omits `protocols`; that offers only the default OpenAI
+    // protocol, so a Gemini selection is refused before anything is created.
+    let mut omitted = request();
+    omitted.protocols = None;
+    let omitted = exchange(
+        &unsupported,
+        "token_protocols_omitted",
+        "realtime.token",
+        serde_json::to_value(omitted).unwrap(),
+    )
+    .await;
+    assert_eq!(omitted.frame, "error");
+    assert_eq!(omitted.answer["code"], "protocol_unsupported");
+    assert!(omitted.request["params"].get("protocols").is_none());
     unsupported.shutdown().await.unwrap();
 
     let lapsed = subject(None, 1_000).await;
@@ -400,7 +414,7 @@ async fn token_refusals() -> Vec<Exchange> {
     assert_eq!(admission.frame, "error");
     assert_eq!(admission.answer["code"], "admission_lapsed");
     lapsed.shutdown().await.unwrap();
-    vec![protocol, admission]
+    vec![protocol, omitted, admission]
 }
 
 async fn answered_tool() -> Exchange {
@@ -789,6 +803,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         "token_admission_lapsed.json",
         "token_ok.json",
         "token_protocol_unsupported.json",
+        "token_protocols_omitted.json",
         "tool_call_ask_answered.json",
         "tool_call_ask_timeout.json",
         "tool_call_hand_off_delivery_failed.json",
