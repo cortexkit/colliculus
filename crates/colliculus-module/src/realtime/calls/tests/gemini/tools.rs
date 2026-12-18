@@ -16,7 +16,7 @@ use cortexkit_role_llm_runner::{
 };
 use serde_json::{json, Value};
 
-fn runner(f: &mut TokenFixture, asks: Vec<RunnerReply>) -> RunnerFake {
+pub(super) fn runner(f: &mut TokenFixture, asks: Vec<RunnerReply>, send: bool) -> RunnerFake {
     let runner = RunnerFake::new();
     let transport = runner.clone();
     Arc::get_mut(&mut f.f.calls)
@@ -25,7 +25,25 @@ fn runner(f: &mut TokenFixture, asks: Vec<RunnerReply>) -> RunnerFake {
         .as_mut()
         .unwrap()
         .runner = Arc::new(move |_| transport.client(Duration::from_secs(30)));
-    let groups = ["fork_answer", "fork_effort", "fork_tools"];
+    let mut groups = vec!["fork_answer", "fork_effort", "fork_tools"];
+    if send {
+        groups.extend([
+            capabilities::STEER,
+            capabilities::QUEUE,
+            capabilities::DELIVERY_ORDER,
+            capabilities::RUN_OPS,
+            capabilities::RUN_STATUS,
+            capabilities::SEND_STATUS,
+            capabilities::NOTICE_YIELD,
+            capabilities::CALL_YIELD,
+            capabilities::PLANS,
+            capabilities::NOTICES,
+            capabilities::MESSAGE_MARKS,
+            capabilities::READ_DISPLAY_FACTS,
+            capabilities::HISTORY_DISPLAY,
+            capabilities::LIVE_EVENTS,
+        ]);
+    }
     let ops = REQUIRED_OPS
         .iter()
         .copied()
@@ -37,12 +55,16 @@ fn runner(f: &mut TokenFixture, asks: Vec<RunnerReply>) -> RunnerFake {
         )
         .map(str::to_owned)
         .collect();
-    let description =
+    let mut description =
         RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "fixture-runner")
-            .with_capabilities(groups.map(str::to_owned).into())
+            .with_capabilities(groups.into_iter().map(str::to_owned).collect())
             .with_session_capabilities_from("admission")
             .with_fork_tools([("anthropic-messages".into(), FramingPlacement::System)].into())
             .with_fork_idle_s(120);
+    if send {
+        description =
+            description.with_delivery_order_modes(vec!["steer".into(), "idle_start".into()]);
+    }
     runner.script(
         "role.describe",
         vec![RunnerReply::Answer(json!(description))],
@@ -86,6 +108,7 @@ async fn gemini_ask_replay_waits_for_the_first_deadline_even_if_the_caller_disco
             release: Arc::new(Notify::new()),
             reply: Box::new(answer("Too late")),
         }],
+        false,
     );
     attach(&f).await;
     let mut watch =
@@ -163,9 +186,10 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
         &mut f,
         vec![
             answer("The check passed."),
-            RunnerReply::Refused(json!({"code":"fork_busy"})),
+            RunnerReply::Refused(json!({"code":"fork_ended"})),
             answer(""),
         ],
+        false,
     );
     attach(&f).await;
     let mut watch =
@@ -262,5 +286,42 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
             .count(),
         3
     );
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_ask_repolls_busy_with_the_same_request_until_its_deadline() {
+    let busy = || RunnerReply::Refused(json!({"code":"fork_busy"}));
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let runner = runner(
+        &mut f,
+        vec![busy(), answer("Now available."), busy(), busy(), busy()],
+        false,
+    );
+    attach(&f).await;
+    let began = tokio::time::Instant::now();
+    let run = |request| f.f.calls.gemini_tool_call(PRINCIPAL, request);
+    assert_eq!(
+        run(ask("busy-then-answer", 0)).await.unwrap(),
+        ToolCallAnswer::new("Now available.".into(), false)
+    );
+    assert_eq!(began.elapsed(), Duration::from_secs(1));
+    let began = tokio::time::Instant::now();
+    assert_eq!(
+        run(ask("busy-until-deadline", 12_500)).await.unwrap(),
+        ToolCallAnswer::new(
+            "Lookup timed out. Offer to look into it properly instead.".into(),
+            true
+        )
+    );
+    assert_eq!(began.elapsed(), Duration::from_millis(2500));
+    let calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "session.fork_ask")
+        .collect();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[..2].iter().all(|call| call == &calls[0]));
+    assert!(calls[2..].iter().all(|call| call == &calls[2]));
     f.f.calls.shutdown().await;
 }

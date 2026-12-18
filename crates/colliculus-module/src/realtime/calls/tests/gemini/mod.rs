@@ -2,6 +2,7 @@ mod attach;
 mod binding;
 mod cancel;
 mod front;
+mod handoff;
 mod pending;
 mod repeats;
 mod reports;

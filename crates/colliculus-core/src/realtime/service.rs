@@ -1,5 +1,6 @@
 use super::{
-    CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty, GeminiEnd, GeminiPass,
+    gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
+    GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
     GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, Record, ResponseReport, ResponseSide,
     TokenReferenceKey, Work,
 };
@@ -9,7 +10,8 @@ use crate::{
 };
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
-    realtime::{CallEndedAnswer, CallReportBody, CallStatus, RealtimePurpose},
+    handoff::hand_off_send_id,
+    realtime::{CallEndedAnswer, CallReportBody, CallStatus, RealtimePurpose, TranscriptSpeaker},
     usage::{
         check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
         Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
@@ -17,6 +19,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
 use rusqlite::{params, OptionalExtension, Transaction};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// This store owns no background work and stores no phone tokens.
@@ -196,6 +199,7 @@ impl RealtimeStore {
                 slot_pending: false,
                 cancel: None,
                 reports: Vec::new(),
+                handoffs: Vec::new(),
                 ended_answer: None,
                 voice_cleanup: None,
             })),
@@ -420,6 +424,118 @@ impl RealtimeStore {
             save_gemini(tx, &mut record, now_ms)?;
             Ok(true)
         })
+    }
+
+    /// Reserve the whole set of unclaimed person lines in a single transaction.
+    pub fn claim_gemini_handoff(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<(String, Vec<String>)>, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(invalid());
+            }
+            let call_id = record.usage.call_id.clone().ok_or_else(invalid)?;
+            let principal = record.usage.principal.clone();
+            let binding = gemini(&mut record)?;
+            if binding.attached.is_none() {
+                return Err(invalid());
+            }
+            let claimed: HashSet<_> = binding
+                .handoffs
+                .iter()
+                .filter(|send| send.state != GeminiHandOffState::Failed)
+                .flat_map(|send| send.line_ids.iter().map(String::as_str))
+                .collect();
+            let (line_ids, words): (Vec<_>, Vec<_>) = gemini_applied_lines(&binding.reports)
+                .filter(|line| {
+                    line.speaker == TranscriptSpeaker::Person
+                        && !claimed.contains(line.line_id.as_str())
+                })
+                .map(|line| (line.line_id.clone(), line.text.clone()))
+                .unzip();
+            if line_ids.is_empty() {
+                return Ok(None);
+            }
+            let send_id = hand_off_send_id(&call_id, &principal, binding.handoffs.len() as u64 + 1);
+            binding.handoffs.push(GeminiHandOff {
+                send_id: send_id.clone(),
+                line_ids,
+                attempts: Vec::new(),
+                state: GeminiHandOffState::Sending,
+            });
+            save_gemini(tx, &mut record, now_ms)?;
+            Ok(Some((send_id, words)))
+        })
+    }
+
+    pub fn register_gemini_handoff_attempt(
+        &self,
+        record_id: &str,
+        send_id: &str,
+        attempt: GeminiHandOffAttempt,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(invalid());
+            }
+            let send = handoff(record, send_id)?;
+            if send.state != GeminiHandOffState::Sending
+                || send
+                    .attempts
+                    .iter()
+                    .any(|entry| entry.send_id == attempt.send_id)
+            {
+                return Err(invalid());
+            }
+            send.attempts.push(attempt);
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    pub fn observe_gemini_handoff_attempt(
+        &self,
+        record_id: &str,
+        send_id: &str,
+        attempt_id: &str,
+        failure: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let send = handoff(record, send_id)?;
+            let attempt = send
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.send_id == attempt_id)
+                .ok_or_else(invalid)?;
+            if let Some(code) = failure {
+                attempt.failure = Some(code.to_owned());
+                send.state = GeminiHandOffState::Sending;
+            } else if attempt.failure.is_none() {
+                attempt.accepted = true;
+                send.state = GeminiHandOffState::Passed;
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    pub fn finish_gemini_handoff(
+        &self,
+        record_id: &str,
+        send_id: &str,
+        state: GeminiHandOffState,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            handoff(record, send_id)?.state = state;
+            Ok(())
+        })
+        .map(drop)
     }
 
     /// The caller that commits owns teardown. A lapse may lose to a renewal;
@@ -1287,6 +1403,14 @@ fn gemini(record: &mut Record) -> Result<&mut GeminiBinding, Refusal> {
         Work::Gemini(binding) => Ok(binding),
         _ => Err(invalid()),
     }
+}
+
+fn handoff<'a>(record: &'a mut Record, send_id: &str) -> Result<&'a mut GeminiHandOff, Refusal> {
+    gemini(record)?
+        .handoffs
+        .iter_mut()
+        .find(|send| send.send_id == send_id)
+        .ok_or_else(invalid)
 }
 
 fn cancel_from(window_start_ms: u64) -> GeminiCancel {

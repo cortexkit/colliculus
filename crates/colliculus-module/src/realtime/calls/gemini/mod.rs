@@ -3,6 +3,7 @@ pub(super) mod binding;
 mod cancel;
 mod duties;
 pub(super) mod front;
+pub(super) mod handoff;
 mod relay;
 mod renewal;
 mod reports;
@@ -12,8 +13,8 @@ mod token;
 mod tools;
 pub(super) mod usage;
 
-pub(super) use relay::voice_front_binding;
 #[cfg(all(test, feature = "test-fakes"))]
-pub(super) use reports::applied_lines;
+pub(super) use colliculus_core::realtime::gemini_applied_lines as applied_lines;
+pub(super) use relay::voice_front_binding;
 pub(super) use supervisor::GeminiLive;
 pub(super) use token::{Claims, PendingResources};

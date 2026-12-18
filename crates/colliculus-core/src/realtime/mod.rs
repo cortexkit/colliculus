@@ -71,10 +71,58 @@ pub struct GeminiBinding {
     /// line ID keeps its first text even when report sequences arrive out of order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<CallReportBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<GeminiHandOff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_answer: Option<CallEndedAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_cleanup: Option<GeminiVoiceCleanup>,
+}
+
+/// Keep each line's first applied body, then display those lines by sequence and position.
+pub fn gemini_applied_lines(
+    reports: &[CallReportBody],
+) -> impl Iterator<Item = &cortexkit_role_media::realtime::TranscriptLine> {
+    let mut seen = std::collections::HashSet::new();
+    let mut lines: Vec<_> = reports
+        .iter()
+        .flat_map(|report| {
+            report
+                .transcript
+                .iter()
+                .enumerate()
+                .map(move |(position, line)| (report.seq, position, line))
+        })
+        .filter(|(_, _, line)| seen.insert(line.line_id.as_str()))
+        .collect();
+    lines.sort_unstable_by_key(|(seq, position, _)| (*seq, *position));
+    lines.into_iter().map(|(_, _, line)| line)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeminiHandOff {
+    pub send_id: String,
+    pub line_ids: Vec<String>,
+    pub attempts: Vec<GeminiHandOffAttempt>,
+    pub state: GeminiHandOffState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeminiHandOffAttempt {
+    pub send_id: String,
+    pub agent: String,
+    pub head: crate::context::HeadSession,
+    pub accepted: bool,
+    pub failure: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiHandOffState {
+    Sending,
+    Passed,
+    Failed,
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use super::{super::*, relay::voice_front_binding};
+use super::super::*;
 use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
@@ -89,29 +89,5 @@ impl Calls {
             return Some(received("accepted", Some(&live.call_id), None));
         }
         None
-    }
-}
-
-pub(in crate::realtime::calls) fn applied_lines(
-    reports: &[CallReportBody],
-) -> impl Iterator<Item = &TranscriptLine> {
-    // Keep the accepted bodies intact for equality on retries; deduplicate the
-    // transcript view in application order, not by the numeric sequence.
-    let mut seen = HashSet::new();
-    reports
-        .iter()
-        .flat_map(|report| &report.transcript)
-        .filter(move |line| seen.insert(line.line_id.as_str()))
-}
-
-pub(super) fn hand_off(record: &Record) -> ToolCallAnswer {
-    let Ok(binding) = voice_front_binding(record) else {
-        return ToolCallAnswer::new("Delivery failed.".into(), true);
-    };
-    if applied_lines(&binding.reports).any(|line| line.speaker == TranscriptSpeaker::Person) {
-        // Delivery must register and persist a claim before forwarding any text.
-        ToolCallAnswer::new(HAND_OFF_TIMEOUT_RESULT.into(), true)
-    } else {
-        ToolCallAnswer::new(HAND_OFF_EMPTY_RESULT.into(), false)
     }
 }

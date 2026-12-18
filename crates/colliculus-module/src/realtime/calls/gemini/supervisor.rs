@@ -11,6 +11,7 @@ pub(in crate::realtime::calls) struct GeminiLive {
     pub(in crate::realtime::calls) events: broadcast::Sender<WatchEvent>,
     pub(super) fork: front::Fork,
     pub(super) tools: Mutex<ToolCalls>,
+    pub(super) handoffs: super::handoff::HandOffs,
     pub(in crate::realtime::calls) reports: Mutex<RelayReports>,
     stopped: watch::Sender<bool>,
     pub(super) renewed: Notify,
@@ -26,6 +27,7 @@ impl GeminiLive {
             events: broadcast::channel(16).0,
             fork,
             tools: Mutex::default(),
+            handoffs: super::handoff::HandOffs::default(),
             reports: Mutex::default(),
             stopped: watch::channel(false).0,
             renewed: Notify::new(),
@@ -35,6 +37,7 @@ impl GeminiLive {
     }
 
     pub(super) fn finish(&self, answer: &CallEndedAnswer, at_ms: u64) {
+        self.handoffs.ended();
         drop(self.permit.lock().unwrap().take());
         self.stopped.send_replace(true);
         self.reports.lock().unwrap().clear();

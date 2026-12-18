@@ -1,4 +1,4 @@
-use super::{super::*, GeminiLive};
+use super::{super::*, handoff, GeminiLive};
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
 use serde::Deserialize;
 use serde_json::Value;
@@ -90,7 +90,7 @@ impl Calls {
                 return Ok(ended());
             }
             let live = attached.get(&record.usage.record_id).ok_or_else(storage)?;
-            self.gemini_reserve_tool(live, record, request, received)?
+            self.gemini_reserve_tool(live, record.usage.record_id, request, received)?
         };
         let mut result = result;
         let answer = result
@@ -103,7 +103,7 @@ impl Calls {
     fn gemini_reserve_tool(
         self: &Arc<Self>,
         live: &Arc<GeminiLive>,
-        record: Record,
+        record_id: String,
         request: ToolCallRequest,
         received: Instant,
     ) -> Result<ResultReceiver, Refusal> {
@@ -137,13 +137,14 @@ impl Calls {
             );
         }
         let live = live.clone();
+        let service = self.clone();
         // The worker, not the first RPC, owns the result and its deadline.
         self.spawn(async move {
             let answer = match tool {
                 Tool::Wait => ToolCallAnswer::new(String::new(), false),
                 Tool::Invalid => ToolCallAnswer::new("could not do that".into(), true),
                 Tool::Ask(question) => {
-                    let id = format!("{}/{}", record.usage.record_id, number);
+                    let id = format!("{record_id}/{number}");
                     run(
                         &live,
                         deadline,
@@ -153,10 +154,7 @@ impl Calls {
                     .await
                 }
                 Tool::HandOff => {
-                    run(&live, deadline, HAND_OFF_TIMEOUT_RESULT, async {
-                        super::reports::hand_off(&record)
-                    })
-                    .await
+                    return handoff::run(service, live, record_id, deadline, result).await
                 }
             };
             result.send_replace(Some(answer));
@@ -165,7 +163,7 @@ impl Calls {
     }
 }
 
-fn ended() -> ToolCallAnswer {
+pub(super) fn ended() -> ToolCallAnswer {
     ToolCallAnswer::new("Call ended.".into(), true)
 }
 
@@ -189,7 +187,16 @@ async fn run(
 
 async fn ask(fork: &front::Fork, id: &str, question: &str) -> ToolCallAnswer {
     let (request, _) = runtime::quick_question(fork, id, question);
-    if let Ok(mut reply) = fork.runner.fork_ask(request).await {
+    let reply = loop {
+        match fork.runner.fork_ask(request.clone()).await {
+            Err(error) if runtime::refusal_code(&error) == Some("fork_busy") => {
+                // The outer deadline also bounds the sleep and every re-poll.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            reply => break reply,
+        }
+    };
+    if let Ok(mut reply) = reply {
         if matches!(
             reply.finish,
             ForkFinish::EndTurn
