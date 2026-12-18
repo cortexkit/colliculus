@@ -360,6 +360,11 @@ impl LiveHold {
         now_ms >= self.next_at_ms
     }
 
+    /// When the next minute is due, so a waiter can sleep until then.
+    pub fn next_at_ms(&self) -> u64 {
+        self.next_at_ms
+    }
+
     /// Return the match key only when recovering the first explicit allowance.
     pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, CheckRefusal> {
         self.minute += 1;

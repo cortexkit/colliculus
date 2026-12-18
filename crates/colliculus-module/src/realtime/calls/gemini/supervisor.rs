@@ -114,6 +114,9 @@ impl Calls {
             }
             let now = self.now();
             if !hold.due(now) {
+                // Attach restarts the minute after setup started; wait for it
+                // instead of polling.
+                next = hold.next_at_ms();
                 continue;
             }
             next = now.saturating_add(MINUTE_MS);
