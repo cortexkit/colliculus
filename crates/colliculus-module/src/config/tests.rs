@@ -172,12 +172,59 @@ fn call_voice_picker_accepts_each_documented_voice() {
 }
 
 #[test]
+fn call_model_and_gemini_voice_are_titled_pickers() {
+    use colliculus_engines::gemini_live::CALL_VOICES;
+
+    let properties = &schema::checked().normalized()["properties"];
+    let call_model = &properties["call_model"];
+    assert_eq!(call_model["default"], "openai/gpt-realtime-2.1");
+    assert_eq!(
+        call_model["oneOf"],
+        json!([
+            {"const":"openai/gpt-realtime-2.1","title":"OpenAI GPT-Realtime 2.1"},
+            {"const":"google/gemini-live-1","title":"Google Gemini Live 1"},
+        ])
+    );
+    let voice = &properties["gemini_call_voice"];
+    assert_eq!(voice["default"], "Fola");
+    let choices = voice["oneOf"].as_array().unwrap();
+    assert_eq!(choices.len(), 31);
+    for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
+        assert_eq!(*choice, json!({"const":name,"title":title}));
+        let config = validate_document(
+            &json!({"call_model":"google/gemini-live-1", "gemini_call_voice":name}),
+            MODULE,
+        )
+        .unwrap();
+        assert_eq!(config.call_model, "google/gemini-live-1");
+        assert_eq!(config.gemini_call_voice, name);
+    }
+    assert_eq!(
+        properties["voice_front_voice"]["x-ck-shown-when"],
+        json!({"setting":"/call_model", "equals":"openai/gpt-realtime-2.1"})
+    );
+    assert_eq!(
+        voice["x-ck-shown-when"],
+        json!({"setting":"/call_model", "equals":"google/gemini-live-1"})
+    );
+    for (key, value) in [
+        ("call_model", "google/gemini-live-duplex-1"),
+        ("gemini_call_voice", "marin"),
+    ] {
+        let refusal = validate_document(&json!({key:value}), MODULE).unwrap_err();
+        assert_eq!(refusal.paths, [format!("/{key}")]);
+    }
+}
+
+#[test]
 fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
     let normalized = schema::checked().normalized();
     let properties = normalized["properties"].as_object().unwrap();
     for (key, level) in [
         ("privacy", "simple"),
+        ("call_model", "simple"),
         ("voice_front_voice", "simple"),
+        ("gemini_call_voice", "simple"),
         ("provider_rate_per_min", "expert"),
         ("transcribe_concurrency", "expert"),
         ("realtime_concurrency", "expert"),
@@ -204,7 +251,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        11
+        13
     );
 
     fn check_metadata(schema: &Value, parent: &str) {

@@ -3,6 +3,7 @@
 use super::internal_error;
 use crate::{
     catalog::{CatalogService, CatalogValue},
+    config::DEFAULT_CALL_MODEL,
     describe::EngineCatalog,
     vault::{InventorySnapshot, VaultInventory, VaultService},
 };
@@ -37,22 +38,37 @@ pub trait EngineSetPublisher: Send + Sync {
 }
 
 #[derive(Default)]
-pub struct LivePublisher(OnceLock<ModuleHandle>);
+pub struct LivePublisher {
+    handle: OnceLock<ModuleHandle>,
+    call_model: OnceLock<String>,
+}
 
-#[async_trait]
-impl EngineSetPublisher for LivePublisher {
-    fn set_handle(&self, handle: ModuleHandle) {
-        let _ = self.0.set(handle);
+impl LivePublisher {
+    /// Managed settings arrive after HELLO. Keep the bootstrap ladder unless the
+    /// daemon acknowledges the replacement, and then retain it on every refresh.
+    pub(super) async fn activate_call_model(
+        &self,
+        call_model: &str,
+        catalog: &EngineCatalog,
+    ) -> Result<(), &'static str> {
+        if call_model == DEFAULT_CALL_MODEL {
+            return Ok(());
+        }
+        match self.publish_for(catalog, call_model).await {
+            PublishResult::Accepted => {
+                let _ = self.call_model.set(call_model.to_owned());
+                Ok(())
+            }
+            PublishResult::NotSupported => Err("call_model_update_unsupported"),
+            PublishResult::Retry => Err("call_model_update_unconfirmed"),
+        }
     }
 
-    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
-        let Some(handle) = self.0.get() else {
+    async fn publish_for(&self, catalog: &EngineCatalog, call_model: &str) -> PublishResult {
+        let Some(handle) = self.handle.get() else {
             return PublishResult::Retry;
         };
-        let Ok(declarations) = super::manifest::role_declarations(
-            &EngineCatalog::from_engines(engines),
-            super::IMAGE_TOOLS_ENABLED,
-        ) else {
+        let Ok(declarations) = super::manifest::role_declarations(catalog, call_model) else {
             return PublishResult::Retry;
         };
         match handle.update_role_declarations(declarations).await {
@@ -60,6 +76,23 @@ impl EngineSetPublisher for LivePublisher {
             Err(CatalogUpdateError::NotSupported) => PublishResult::NotSupported,
             Err(_) => PublishResult::Retry,
         }
+    }
+}
+
+#[async_trait]
+impl EngineSetPublisher for LivePublisher {
+    fn set_handle(&self, handle: ModuleHandle) {
+        let _ = self.handle.set(handle);
+    }
+
+    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
+        self.publish_for(
+            &EngineCatalog::from_engines(engines),
+            self.call_model
+                .get()
+                .map_or(DEFAULT_CALL_MODEL, String::as_str),
+        )
+        .await
     }
 }
 

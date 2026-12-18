@@ -127,15 +127,22 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
             options.clone(),
         )),
     ));
+    let publisher = Arc::new(LivePublisher::default());
     let sets = Arc::new(EngineSets::new(
         rows.clone(),
         vault.clone(),
         catalog.clone(),
-        Arc::new(LivePublisher::default()),
+        publisher.clone(),
     ));
     // Engine declarations depend on inventory and pricing, not on settings.
     let declared = sets.initialize().await?;
-    let manifest = manifest_for(&declared, super::IMAGE_TOOLS_ENABLED)?;
+    // The daemon supplies its validated settings view after HELLO, so the
+    // bootstrap registration uses the default call model.
+    let manifest = manifest_for(
+        &declared,
+        super::IMAGE_TOOLS_ENABLED,
+        config::DEFAULT_CALL_MODEL,
+    )?;
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
     let module = ManagedHandler(Arc::new(Registration {
@@ -151,6 +158,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
             catalog,
             sets,
             declared,
+            publisher,
         },
         handle: OnceLock::new(),
         applied: Applied::default(),
@@ -173,6 +181,7 @@ struct Bootstrap {
     catalog: Arc<CatalogService>,
     sets: Arc<EngineSets>,
     declared: EngineCatalog,
+    publisher: Arc<LivePublisher>,
 }
 
 struct Running {
@@ -192,6 +201,7 @@ impl Bootstrap {
             catalog,
             sets,
             declared,
+            publisher: _,
         } = self;
         let routing = Arc::new(
             RoutingClient::new(Arc::new(
@@ -277,6 +287,7 @@ impl Bootstrap {
         let media_jobs = services.jobs.clone();
         let media_objects = services.objects.clone();
         let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
+            .with_call_model(config.call_model.clone())
             .with_engine_sets(sets.clone())
             .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
                 consumer.clone(),
@@ -344,10 +355,13 @@ impl ModuleHandler for ManagedHandler {
                     .boot
                     .assemble(config, handle)
                     .map_err(|error| error.message)?;
-                running.handler.set_module_handle(handle.clone());
                 running
                     .handler
-                    .recover()
+                    .recover_managed(
+                        handle.clone(),
+                        &self.0.boot.publisher,
+                        &self.0.boot.declared,
+                    )
                     .await
                     .map_err(|error| error.message)?;
                 Ok(running)

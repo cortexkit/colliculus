@@ -7,6 +7,7 @@ use subc_protocol::peer::OPERATOR_APP_CAPABILITY;
 use subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY;
 
 use super::internal_error;
+use crate::config::DEFAULT_CALL_MODEL;
 use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY;
 use cortexkit_role_tool_provider::{PROVIDES as TOOL_PROVIDER_CAPABILITY, TOOL_VIEWS_CAPABILITY};
@@ -16,6 +17,8 @@ pub const MUTATIONS: &[&str] = &[
     "media.stream_audio",
     "realtime.call_started",
     "realtime.call_ended",
+    "realtime.tool_call",
+    "realtime.call_report",
     "media.upload_begin",
     "media.upload_append",
     "media.upload_commit",
@@ -65,8 +68,10 @@ pub const PHONE_OPERATIONS: &[&str] = &[
     "media.upload_commit",
     "media.upload_status",
     "realtime.call_ended",
+    "realtime.call_report",
     "realtime.call_started",
     "realtime.token",
+    "realtime.tool_call",
     "realtime.watch",
     "role.describe",
 ];
@@ -92,12 +97,14 @@ pub fn manifest() -> Result<ModuleManifest, Refusal> {
     manifest_for(
         &crate::describe::EngineCatalog::default(),
         super::IMAGE_TOOLS_ENABLED,
+        DEFAULT_CALL_MODEL,
     )
 }
 
 pub(super) fn manifest_for(
     catalog: &crate::describe::EngineCatalog,
     image_tools_enabled: bool,
+    call_model: &str,
 ) -> Result<ModuleManifest, Refusal> {
     let operations = MUTATIONS
         .iter()
@@ -178,9 +185,23 @@ pub(super) fn manifest_for(
                 requires: vec![],
                 must_never_reach: vec![],
             }))
-            .role_declarations(role_declarations(catalog, image_tools_enabled)?)
+            .role_declarations(role_declarations(catalog, call_model)?)
             .operation_payload(
-                [("media.upload_append".into(), OperationPayload::new(2097152))].into(),
+                [
+                    (
+                        "media.upload_append".into(),
+                        OperationPayload::new(2_097_152),
+                    ),
+                    (
+                        "realtime.call_report".into(),
+                        OperationPayload::new(262_144),
+                    ),
+                    (
+                        "realtime.call_ended".into(),
+                        OperationPayload::new(1_048_576),
+                    ),
+                ]
+                .into(),
             )
             .operation_delivery(
                 [(
@@ -196,12 +217,12 @@ pub(super) fn manifest_for(
 
 pub(super) fn role_declarations(
     catalog: &crate::describe::EngineCatalog,
-    _image_tools_enabled: bool,
+    call_model: &str,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
 {
     let declaration =
         serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
-    let consumers = serde_json::to_value(consumer_declarations())
+    let consumers = serde_json::to_value(consumer_declarations(call_model))
         .map_err(|_| internal_error("consumer encoding"))?;
     let object = |value: serde_json::Value, what| {
         value
@@ -222,19 +243,29 @@ pub(super) fn role_declarations(
 /// Routing demand level for voice messages; see `consumer_declarations`.
 const VOICE_MESSAGE_LEVEL: u8 = 75;
 
-/// Routing matches kinds, not purposes. Restrict each token consumer to the
-/// engines that serve its purpose; an empty ladder refuses rather than widening.
-fn realtime_ladder(purpose: cortexkit_role_media::realtime::RealtimePurpose) -> Vec<String> {
-    use cortexkit_role_media::describe::Kind;
+/// Keep the voice-front choice separate from dictation even when both providers
+/// are available: routing matches realtime kinds, not call purposes.
+fn realtime_ladder(
+    purpose: cortexkit_role_media::realtime::RealtimePurpose,
+    call_model: &str,
+) -> Vec<String> {
+    use cortexkit_role_media::{describe::Kind, realtime::RealtimePurpose};
 
     colliculus_engines::rows::compiled_rows()
         .unwrap_or_default()
         .into_iter()
         .filter(|row| row.engine.kind == Kind::Realtime && row.purposes.contains(&purpose))
-        .flat_map(|row| {
+        .filter_map(|row| {
             let model = row.engine.model;
             let catalog = format!("{}/{model}", row.engine.provider);
-            (row.engine.provider == "openai")
+            (purpose != RealtimePurpose::VoiceFront || catalog == call_model).then_some((
+                row.engine.provider,
+                model,
+                catalog,
+            ))
+        })
+        .flat_map(|(provider, model, catalog)| {
+            (provider == "openai")
                 .then(|| format!("openai-platform/{model}"))
                 .into_iter()
                 .chain(std::iter::once(catalog))
@@ -242,7 +273,9 @@ fn realtime_ladder(purpose: cortexkit_role_media::realtime::RealtimePurpose) -> 
         .collect()
 }
 
-pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclarations {
+pub(super) fn consumer_declarations(
+    call_model: &str,
+) -> cortexkit_role_routing::ConsumerDeclarations {
     use cortexkit_role_media::realtime::RealtimePurpose;
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
@@ -261,7 +294,7 @@ pub(super) fn consumer_declarations() -> cortexkit_role_routing::ConsumerDeclara
             DemandDefaults::new()
                 .with_kind(Kind::Realtime)
                 .with_selectors(vec!["callosum".into()])
-                .with_ladder(realtime_ladder(purpose)),
+                .with_ladder(realtime_ladder(purpose, call_model)),
         )
     };
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![

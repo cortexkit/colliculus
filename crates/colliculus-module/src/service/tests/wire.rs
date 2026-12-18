@@ -245,6 +245,167 @@ async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
     serving.await.unwrap().unwrap();
 }
 
+enum CallModelUpdate {
+    Default,
+    Accepted,
+    Unsupported,
+    Refused,
+}
+
+async fn managed_call_model_start(scenario: CallModelUpdate) {
+    use crate::config::Applied;
+    use subc_client_rs::config::{ConfigStatus, ConfigView};
+
+    let advertised = !matches!(scenario, CallModelUpdate::Unsupported);
+    let update_expected = matches!(
+        scenario,
+        CallModelUpdate::Accepted | CallModelUpdate::Refused
+    );
+    let catalog = crate::describe::EngineCatalog::default();
+    let recording = Arc::new(Recording::default());
+    let ops: &[_] = if advertised {
+        &["catalog.update_role_declarations"]
+    } else {
+        &[]
+    };
+    let (handle, mut stream, serving, hello) = serve_handler(assembly(&recording), ops).await;
+    let hello: Value = serde_json::from_slice(&hello.body).unwrap();
+    assert_eq!(
+        hello["manifest"]["role_declarations"]["routing/v1"],
+        expected_consumer_slot()
+    );
+
+    let publisher = LivePublisher::default();
+    publisher.set_handle(handle.clone());
+    let applied = Applied::default();
+    let view = |effective| {
+        ConfigView::new(
+            1,
+            effective,
+            Default::default(),
+            vec![],
+            ConfigStatus::Active,
+        )
+    };
+    let gemini = || view(json!({"call_model":"google/gemini-live-1"}));
+    let startup = applied.apply(
+        if matches!(scenario, CallModelUpdate::Default) {
+            view(json!({}))
+        } else {
+            gemini()
+        },
+        |config| async {
+            let handler = assembly(&recording).with_call_model(config.call_model);
+            handler
+                .recover_managed(handle, &publisher, &catalog)
+                .await
+                .map_err(|error| error.message)?;
+            Ok(handler)
+        },
+    );
+    tokio::pin!(startup);
+    tokio::select! {
+        result = &mut startup => {
+            assert!(!update_expected, "reported ready without a routing update");
+            result.unwrap();
+        }
+        frame = read_frame(&mut stream) => {
+            assert!(update_expected, "sent a routing update without a changed ladder and support");
+            assert!(applied.get().is_none(), "reported ready before the catalog reply");
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body, json!({"op":"catalog.update_role_declarations", "role_declarations":{
+                "media-provider/v1":catalog.facts,
+                "routing/v1":expected_gemini_consumer_slot(),
+            }}));
+            let (ty, reply) = if matches!(scenario, CallModelUpdate::Accepted) {
+                (FrameType::Response, json!({"op":"catalog.update_role_declarations"}))
+            } else {
+                (FrameType::Error, json!({"code":"invalid_role_declarations", "message":"invented rejection"}))
+            };
+            write_frame(&mut stream, ty, 0, frame.header.corr, reply).await;
+            startup.await.unwrap();
+        }
+    }
+
+    let running = applied.get().expect("module still serves after startup");
+    let health = running.health().await;
+    let expected_health_code = match scenario {
+        CallModelUpdate::Unsupported => Some("call_model_update_unsupported"),
+        CallModelUpdate::Refused => Some("call_model_update_unconfirmed"),
+        _ => None,
+    };
+    if let Some(code) = expected_health_code {
+        assert_eq!(health.status, HealthStatus::Degraded);
+        let detail = health.detail.unwrap();
+        assert!(detail.contains(code));
+        assert!(!detail.contains("invented rejection"));
+    } else {
+        assert_eq!(health.status, HealthStatus::Ok);
+    }
+
+    let expected = if matches!(scenario, CallModelUpdate::Accepted) {
+        expected_gemini_consumer_slot()
+    } else {
+        expected_consumer_slot()
+    };
+    let live = serde_json::to_value(running.manifest().unwrap()).unwrap();
+    assert_eq!(live["role_declarations"]["routing/v1"], expected);
+
+    if matches!(scenario, CallModelUpdate::Default) {
+        let changed = applied.apply(gemini(), |_| async {
+            panic!("a running module must restart")
+        });
+        assert!(changed.await.unwrap_err()[0].contains("restart"));
+    }
+    if advertised {
+        let engines = vec![crate::describe::engines()[0].clone()];
+        let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
+            let frame = read_frame(&mut stream).await;
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(
+                body,
+                json!({"op":"catalog.update_role_declarations", "role_declarations":{
+                    "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
+                    "routing/v1":expected,
+                }})
+            );
+            write_frame(
+                &mut stream,
+                FrameType::Response,
+                0,
+                frame.header.corr,
+                json!({"op":"catalog.update_role_declarations"}),
+            )
+            .await;
+        });
+        assert_eq!(result, PublishResult::Accepted);
+    } else {
+        assert_eq!(publisher.publish(vec![]).await, PublishResult::NotSupported);
+    }
+    drop(stream);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn managed_default_call_model_does_not_update_routing() {
+    managed_call_model_start(CallModelUpdate::Default).await;
+}
+
+#[tokio::test]
+async fn managed_gemini_call_model_updates_before_ready_and_survives_refresh() {
+    managed_call_model_start(CallModelUpdate::Accepted).await;
+}
+
+#[tokio::test]
+async fn managed_call_model_stays_on_default_when_catalog_updates_are_unsupported() {
+    managed_call_model_start(CallModelUpdate::Unsupported).await;
+}
+
+#[tokio::test]
+async fn managed_call_model_stays_on_default_when_catalog_update_is_refused() {
+    managed_call_model_start(CallModelUpdate::Refused).await;
+}
+
 #[tokio::test]
 async fn live_sdk_publisher_sends_nothing_without_hello_ack_operation() {
     use super::super::{EngineSetPublisher, PublishResult};

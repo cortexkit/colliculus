@@ -380,8 +380,12 @@ fn served_manifest_passes_the_daemons_hello_checks() {
     let mut manifests: Vec<_> = [false, true]
         .into_iter()
         .map(|enabled| {
-            super::manifest::manifest_for(&crate::describe::EngineCatalog::default(), enabled)
-                .unwrap()
+            super::manifest::manifest_for(
+                &crate::describe::EngineCatalog::default(),
+                enabled,
+                crate::config::DEFAULT_CALL_MODEL,
+            )
+            .unwrap()
         })
         .collect();
     manifests.push(manifest().unwrap());
@@ -417,7 +421,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     let declaration = &manifest.role_declarations["media-provider/v1"];
     let describe = serde_json::to_value(crate::describe::describe().unwrap()).unwrap();
     assert_eq!(declaration, describe.as_object().unwrap());
-    assert_eq!(manifest.operation_payload.len(), 1);
+    assert_eq!(manifest.operation_payload.len(), 3);
     assert_eq!(
         manifest.operation_payload["media.upload_append"].max_bytes(),
         2_097_152
@@ -446,6 +450,8 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "media.stream_audio",
             "realtime.call_started",
             "realtime.call_ended",
+            "realtime.tool_call",
+            "realtime.call_report",
             "media.upload_begin",
             "media.upload_append",
             "media.upload_commit",
@@ -508,6 +514,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "media.stream_audio",
                 "realtime.call_started",
                 "realtime.call_ended",
+                "realtime.tool_call",
+                "realtime.call_report",
                 "media.upload_begin",
                 "media.upload_append",
                 "media.upload_commit",
@@ -553,8 +561,10 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         "media.upload_commit",
         "media.upload_status",
         "realtime.call_ended",
+        "realtime.call_report",
         "realtime.call_started",
         "realtime.token",
+        "realtime.tool_call",
         "realtime.watch",
         "role.describe",
     ]
@@ -588,7 +598,11 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "media-provider/v1":crate::describe::describe().unwrap(),
                 "routing/v1":expected_consumer_slot(),
             },
-            "operation_payload":{"media.upload_append":{"max_bytes":2_097_152}},
+            "operation_payload":{
+                "media.upload_append":{"max_bytes":2_097_152},
+                "realtime.call_report":{"max_bytes":262_144},
+                "realtime.call_ended":{"max_bytes":1_048_576}
+            },
             "operation_delivery":{"realtime.watch":"watch"}
         })
     );
@@ -616,8 +630,12 @@ fn expected_consumer_slot() -> Value {
 
 #[test]
 fn tools_off_manifest_keeps_routing_declarations_but_advertises_no_tools() {
-    let manifest =
-        super::manifest::manifest_for(&crate::describe::EngineCatalog::default(), false).unwrap();
+    let manifest = super::manifest::manifest_for(
+        &crate::describe::EngineCatalog::default(),
+        false,
+        crate::config::DEFAULT_CALL_MODEL,
+    )
+    .unwrap();
     let manifest = serde_json::to_value(manifest).unwrap();
     assert_eq!(manifest["provides"][1]["role"], "tool_provider");
     assert_eq!(manifest["provides"][1]["tools"], json!([]));
@@ -629,7 +647,7 @@ fn tools_off_manifest_keeps_routing_declarations_but_advertises_no_tools() {
 
 #[test]
 fn consumer_slot_passes_a_declaring_routers_validation() {
-    let slot = super::manifest::consumer_declarations();
+    let slot = super::manifest::consumer_declarations(crate::config::DEFAULT_CALL_MODEL);
     slot.validate_serving(&["consumer_declarations"]).unwrap();
     let decoded = cortexkit_role_routing::parse_consumer_declarations_serving(
         &expected_consumer_slot(),
@@ -641,6 +659,44 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         .consumers
         .iter()
         .all(|consumer| consumer.name.starts_with("colliculus.")));
+}
+
+#[test]
+fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() {
+    use colliculus_engines::rows::compiled_rows;
+
+    let row = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.provider == "google" && row.engine.model == "gemini-live-1")
+        .expect("Live 1 is in the startup inventory");
+    let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
+    for (model, expected) in [
+        ("openai/gpt-realtime-2.1", expected_consumer_slot()),
+        ("google/gemini-live-1", expected_gemini_consumer_slot()),
+    ] {
+        let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
+        let handler =
+            Handler::with_catalog(services, catalog.clone()).with_call_model(model.into());
+        let live = serde_json::to_value(handler.manifest().unwrap()).unwrap();
+        assert_eq!(live["role_declarations"]["routing/v1"], expected);
+        assert_eq!(
+            live["role_declarations"]["media-provider/v1"]["engines"][0]["model"],
+            "gemini-live-1"
+        );
+    }
+}
+
+fn expected_gemini_consumer_slot() -> Value {
+    let mut slot = expected_consumer_slot();
+    let voice = slot["consumers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|consumer| consumer["name"] == "colliculus.voice_front_token")
+        .unwrap();
+    voice["ladder"] = json!(["google/gemini-live-1"]);
+    slot
 }
 
 #[test]

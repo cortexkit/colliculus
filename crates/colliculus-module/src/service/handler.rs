@@ -65,6 +65,8 @@ pub struct Services {
 
 struct State {
     services: Services,
+    call_model: String,
+    call_model_update_failure: OnceLock<&'static str>,
     image_tools_enabled: bool,
     media_tools: OnceLock<Arc<MediaTools>>,
     ready: AtomicBool,
@@ -222,6 +224,8 @@ impl Handler {
     ) -> Self {
         Self(Arc::new(State {
             services,
+            call_model: crate::config::DEFAULT_CALL_MODEL.into(),
+            call_model_update_failure: OnceLock::new(),
             image_tools_enabled: super::IMAGE_TOOLS_ENABLED,
             media_tools: OnceLock::new(),
             ready: AtomicBool::new(false),
@@ -239,6 +243,11 @@ impl Handler {
             media_changed: tokio::sync::Notify::new(),
             evaluator: crate::eval::Evaluator::default(),
         }))
+    }
+
+    pub(super) fn with_call_model(mut self, call_model: String) -> Self {
+        Arc::get_mut(&mut self.0).expect("new handler").call_model = call_model;
+        self
     }
 
     pub fn with_engine_sets(self, sets: Arc<super::EngineSets>) -> Self {
@@ -309,6 +318,25 @@ impl Handler {
         }
     }
 
+    pub(super) async fn recover_managed(
+        &self,
+        handle: subc_client_rs::ModuleHandle,
+        publisher: &super::LivePublisher,
+        bootstrap_catalog: &EngineCatalog,
+    ) -> Result<(), Refusal> {
+        self.set_module_handle(handle);
+        self.recover().await?;
+        if let Err(code) = publisher
+            .activate_call_model(&self.0.call_model, bootstrap_catalog)
+            .await
+        {
+            if self.0.call_model_update_failure.set(code).is_ok() {
+                tracing::warn!(code, "call model ladder update not applied");
+            }
+        }
+        Ok(())
+    }
+
     pub fn routing_groups(&self) -> Option<&[String]> {
         self.0.routing_groups.get().map(Vec::as_slice)
     }
@@ -323,7 +351,12 @@ impl Handler {
     }
 
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
-        super::manifest::manifest_for(&self.catalog()?, self.0.image_tools_enabled)
+        let call_model = if self.0.call_model_update_failure.get().is_some() {
+            crate::config::DEFAULT_CALL_MODEL
+        } else {
+            &self.0.call_model
+        };
+        super::manifest::manifest_for(&self.catalog()?, self.0.image_tools_enabled, call_model)
     }
 
     fn catalog(&self) -> Result<EngineCatalog, Refusal> {
@@ -1407,6 +1440,10 @@ impl ModuleHandler for Handler {
         if bus_unreachable {
             detail.push_str("; bus_unreachable");
         }
+        let call_model_update_failure = self.0.call_model_update_failure.get();
+        if let Some(code) = call_model_update_failure {
+            detail.push_str(&format!("; {code}: using the default OpenAI call model"));
+        }
         detail.push_str(&format!(
             "; realtime lane in-use {} limit {}",
             self.0.realtime_lane.in_use(),
@@ -1427,6 +1464,11 @@ impl ModuleHandler for Handler {
             (HealthStatus::Degraded, Some("Starting up"))
         } else if bus_unreachable {
             (HealthStatus::Degraded, Some("Can't reach the message bus"))
+        } else if call_model_update_failure.is_some() {
+            (
+                HealthStatus::Degraded,
+                Some("Call model setting not applied"),
+            )
         } else {
             (HealthStatus::Ok, None)
         };

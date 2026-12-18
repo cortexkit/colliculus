@@ -18,6 +18,9 @@ mod schema;
 pub(crate) use managed::{declaration, review, Applied};
 pub(crate) use migration::migrate_legacy_settings;
 
+pub(crate) const DEFAULT_CALL_MODEL: &str = "openai/gpt-realtime-2.1";
+pub(crate) const GEMINI_CALL_MODEL: &str = "google/gemini-live-1";
+
 fn user_file(config_home: &Path) -> PathBuf {
     config_home.join("cortexkit").join("colliculus.jsonc")
 }
@@ -29,7 +32,9 @@ pub struct Config {
     pub privacy: Privacy,
     pub transcribe_concurrency: usize,
     pub realtime_concurrency: usize,
+    pub call_model: String,
     pub voice_front_voice: String,
+    pub gemini_call_voice: String,
     pub queue_depth: usize,
     pub queue_full_retry_ms: u64,
     pub provider_rate_per_min: BTreeMap<String, u64>,
@@ -94,7 +99,9 @@ impl Default for Config {
             privacy: default_privacy(),
             transcribe_concurrency: 2,
             realtime_concurrency: 4,
+            call_model: DEFAULT_CALL_MODEL.into(),
             voice_front_voice: "marin".into(),
+            gemini_call_voice: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             queue_depth: 32,
             queue_full_retry_ms: 5000,
             provider_rate_per_min: BTreeMap::new(),

@@ -22,13 +22,11 @@ use std::{
     time::Duration,
 };
 
-// Add this row to the compiled inventory together with the model-aware call
-// ladder, so the default ladder keeps advertising only OpenAI models.
 // Require text and audio input and output prices for eligibility. Camera and
 // cache prices are optional, and the 17 December Fusiform read bills reasoning as output.
 pub const GEMINI_LIVE_ROWS: &str = include_str!("rows/gemini_live.json");
 
-pub const COMPILED_ROWS: [&str; 20] = [
+pub const COMPILED_ROWS: [&str; 21] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -51,6 +49,7 @@ pub const COMPILED_ROWS: [&str; 20] = [
     include_str!("rows/bria.json"),
     include_str!("rows/runway.json"),
     include_str!("rows/ltx.json"),
+    GEMINI_LIVE_ROWS,
 ];
 pub type EngineKey = (Kind, String, String);
 

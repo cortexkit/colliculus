@@ -319,7 +319,7 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
 }
 
 #[test]
-fn served_manifest_pins_six_operations_and_realtime_limits() {
+fn served_manifest_pins_eight_operations_and_realtime_limits() {
     use subc_protocol::manifest::{Concurrency, ProviderRole};
     let future = manifest().unwrap();
     let ProviderRole::ManagementSurface {
@@ -355,7 +355,14 @@ fn served_manifest_pins_six_operations_and_realtime_limits() {
             ("media.stream_transcribe", json!("mutate"), None, None),
             ("media.stream_audio", json!("mutate"), None, None),
             ("realtime.call_started", json!("mutate"), None, None),
-            ("realtime.call_ended", json!("mutate"), None, None),
+            (
+                "realtime.call_ended",
+                json!("mutate"),
+                None,
+                Some(1_048_576)
+            ),
+            ("realtime.tool_call", json!("mutate"), None, None),
+            ("realtime.call_report", json!("mutate"), None, Some(262_144)),
             ("realtime.token", json!("query"), None, None),
             ("realtime.watch", json!("query"), Some("watch"), None),
         ]

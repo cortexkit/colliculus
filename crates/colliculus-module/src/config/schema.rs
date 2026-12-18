@@ -1,4 +1,5 @@
-use colliculus_engines::openai::realtime::CALL_VOICES;
+use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL};
+use colliculus_engines::{gemini_live, openai::realtime::CALL_VOICES};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use subc_client_rs::config::Schema;
@@ -8,10 +9,6 @@ const IDENTIFIER: &str = r"^[^\s\p{Cc}]{1,256}$";
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 
 pub(super) fn document() -> Value {
-    let voices: Vec<_> = CALL_VOICES
-        .iter()
-        .map(|(voice, title)| json!({"const": voice, "title": title}))
-        .collect();
     let mut document = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Voice and Media",
@@ -57,9 +54,18 @@ pub(super) fn document() -> Value {
                     ),
                 },
             },
-            "voice_front_voice": {"type": "string", "default": "marin", "title": "Call voice",
-                "description": "The voice you hear on calls with OpenAI's voice model.",
-                "x-ck-level": "simple", "oneOf": voices},
+            "call_model": picker("Call model", "The model you talk with on calls with a Fonso.", DEFAULT_CALL_MODEL, &[
+                (DEFAULT_CALL_MODEL, "OpenAI GPT-Realtime 2.1"),
+                (GEMINI_CALL_MODEL, "Google Gemini Live 1"),
+            ]),
+            "voice_front_voice": voice_picker(
+                "Call voice", "The voice you hear on calls with OpenAI's voice model.",
+                "marin", CALL_VOICES, DEFAULT_CALL_MODEL,
+            ),
+            "gemini_call_voice": voice_picker(
+                "Gemini call voice", "The voice you hear on calls with a Fonso using Google Gemini Live 1.",
+                gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_CALL_MODEL,
+            ),
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
                 "title": "Provider request caps",
@@ -89,6 +95,27 @@ pub(super) fn document() -> Value {
     images["properties"]["media"]["title"] = json!("Images");
     document["properties"]["privacy"]["properties"]["image"] = images;
     document
+}
+
+fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Value {
+    let choices: Vec<_> = choices
+        .iter()
+        .map(|(value, title)| json!({"const": value, "title": title}))
+        .collect();
+    json!({"type": "string", "title": title, "description": description,
+        "default": default, "x-ck-level": "simple", "oneOf": choices})
+}
+
+fn voice_picker(
+    title: &str,
+    description: &str,
+    default: &str,
+    choices: &[(&str, &str)],
+    model: &str,
+) -> Value {
+    let mut voice = picker(title, description, default, choices);
+    voice["x-ck-shown-when"] = json!({"setting": "/call_model", "equals": model});
+    voice
 }
 
 fn media_privacy_rule(title: &str, description: &str, media: &str) -> Value {
