@@ -1,0 +1,52 @@
+{
+  "tag": "call_ended_final",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-gemini-call",
+      "final": {
+        "reports": [
+          {
+            "said": [],
+            "seq": 2,
+            "transcript": [],
+            "usage": [
+              {
+                "event_type": "interaction.completed",
+                "interaction_id": "example-gemini-interaction",
+                "usage": {
+                  "input_tokens_by_modality": [
+                    {
+                      "modality": "text",
+                      "tokens": 7
+                    },
+                    {
+                      "modality": "audio",
+                      "tokens": 8
+                    }
+                  ],
+                  "output_tokens_by_modality": [
+                    {
+                      "modality": "audio",
+                      "tokens": 3
+                    }
+                  ],
+                  "total_input_tokens": 15,
+                  "total_output_tokens": 3,
+                  "total_thought_tokens": 2
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-gemini-call",
+      "status": "ended"
+    }
+  }
+}

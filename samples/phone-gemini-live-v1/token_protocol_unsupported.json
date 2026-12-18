@@ -1,0 +1,26 @@
+{
+  "tag": "token_protocol_unsupported",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-gemini-call",
+      "decision_id": "example-routing-decision",
+      "model": "gemini-live-1",
+      "protocols": [
+        "openai_realtime"
+      ],
+      "purpose": "voice_front"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "protocol_unsupported",
+    "detail": {
+      "class": "permanent",
+      "model": "gemini-live-1",
+      "protocol": "gemini_live"
+    },
+    "message": "protocol unsupported"
+  }
+}

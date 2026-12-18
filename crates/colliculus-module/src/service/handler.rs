@@ -286,6 +286,25 @@ impl Handler {
         self
     }
 
+    /// Test fakes admit one named orchestrator through the production capability check.
+    #[cfg(feature = "test-fakes")]
+    pub fn with_test_orchestrator(self, module_id: &'static str) -> Self {
+        struct Catalog(&'static str);
+
+        #[async_trait]
+        impl CapabilityDirectory for Catalog {
+            async fn modules(
+                &self,
+                capability: &str,
+            ) -> Result<Vec<String>, crate::peers::PeerError> {
+                assert_eq!(capability, HEAD_CAPABILITY);
+                Ok(vec![self.0.to_owned()])
+            }
+        }
+
+        self.with_orchestrator_catalog(Arc::new(Catalog(module_id)))
+    }
+
     async fn admit_voice_reply(
         &self,
         principal: &str,

@@ -1,0 +1,20 @@
+{
+  "tag": "tool_call_unknown",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {},
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 0,
+      "name": "invented_tool",
+      "tool_call_id": "unknown-tool"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": true,
+      "result": "could not do that"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "tag": "call_ended_incomplete",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-gemini-call",
+      "final": {
+        "reports": [
+          {
+            "said": [],
+            "seq": 1,
+            "transcript": [],
+            "usage": [
+              {
+                "event_type": "usage_update",
+                "usage": {
+                  "input_tokens_by_modality": [
+                    {
+                      "modality": "text",
+                      "tokens": 7
+                    }
+                  ],
+                  "total_input_tokens": 7
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-gemini-call",
+      "status": "ended"
+    }
+  }
+}

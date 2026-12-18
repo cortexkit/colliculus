@@ -1,0 +1,22 @@
+{
+  "tag": "tool_call_ask_timeout",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {
+        "question": "What changed?"
+      },
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 15000,
+      "name": "ask",
+      "tool_call_id": "ask-timeout"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": true,
+      "result": "Lookup timed out. Offer to look into it properly instead."
+    }
+  }
+}

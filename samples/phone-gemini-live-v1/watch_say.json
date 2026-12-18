@@ -1,0 +1,17 @@
+{
+  "tag": "watch_say",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-gemini-call"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 0,
+    "call_id": "example-gemini-call",
+    "say_id": "say-1",
+    "text": "The release is ready.",
+    "type": "say"
+  }
+}

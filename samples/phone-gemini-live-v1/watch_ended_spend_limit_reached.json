@@ -1,0 +1,29 @@
+{
+  "tag": "watch_ended_spend_limit_reached",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-gemini-call"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 60000,
+    "call_id": "example-gemini-call",
+    "failure": {
+      "class": "transient",
+      "code": "spend_limit_reached",
+      "detail": {
+        "card_id": "example-card",
+        "limit_nanos": "5000000000",
+        "period": "day",
+        "resets_at_ms": "2000000000000",
+        "scope": "overall",
+        "spent_nanos": "4999900000"
+      },
+      "message": "The spending limit was reached.",
+      "retry_after_ms": 1999999940000
+    },
+    "type": "ended"
+  }
+}

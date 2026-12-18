@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use colliculus_core::{clock::Clock, store::Store};
+use colliculus_core::{budget::Budget, clock::Clock, store::Store};
 use colliculus_engines::engine::fake::ScriptedEngine;
 use colliculus_module::{
     config::Config,
@@ -29,7 +29,7 @@ use subc_client_rs::HandlerOutcome;
 
 mod empty;
 mod front;
-mod gemini;
+pub mod gemini;
 mod inputs;
 mod live;
 mod real;
@@ -99,6 +99,14 @@ fn setup_error(error: impl std::fmt::Debug) -> SubjectError {
 impl Harness {
     pub async fn new() -> SubjectResult<Self> {
         Self::with_factory(Arc::new(real::services)).await
+    }
+
+    /// Fixed invented Gemini answers keep generated phone exchanges stable.
+    pub async fn gemini_samples(budget: Option<Budget>) -> SubjectResult<Self> {
+        Self::with_factory(Arc::new(move |fixtures| {
+            real::sample_services(fixtures, budget.clone())
+        }))
+        .await
     }
 
     pub async fn with_factory(factory: ServiceFactory) -> SubjectResult<Self> {

@@ -1,0 +1,22 @@
+{
+  "tag": "tool_call_ask_answered",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {
+        "question": "Is the release ready?"
+      },
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 0,
+      "name": "ask",
+      "tool_call_id": "ask-answered"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": false,
+      "result": "The release is ready."
+    }
+  }
+}

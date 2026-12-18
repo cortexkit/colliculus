@@ -12,16 +12,39 @@ pub fn is_live(engine: &Engine) -> bool {
     engine.kind == Kind::Realtime && engine.model == MODEL
 }
 
-pub struct Adapter;
+pub const SAMPLE_CONNECT_URL: &str = "https://example.invalid/gemini-live/connect";
+pub const SAMPLE_INTERACTION: &str = "example-gemini-interaction";
+pub const SAMPLE_PASS: &str = "invented-fixed-gemini-pass";
+const SAMPLE_REVOKE_SUFFIX: &str =
+    "1111111111111111111111111111111111111111111111111111111111111111";
+
+#[derive(Default)]
+pub struct Adapter {
+    sample: bool,
+}
+
+impl Adapter {
+    pub fn sample() -> Self {
+        Self { sample: true }
+    }
+}
 
 #[async_trait]
 impl GeminiLiveEngine for Adapter {
-    fn usage_reader(&self, _: UsageReader) -> UsageReader {
-        read_usage
+    fn usage_reader(&self, reader: UsageReader) -> UsageReader {
+        if self.sample {
+            reader
+        } else {
+            read_usage
+        }
     }
 
     async fn create(&self, _: CreateRequest<'_>) -> Result<String, CreateError> {
-        Ok(format!("invented-interaction-{}", uuid::Uuid::new_v4()))
+        Ok(if self.sample {
+            SAMPLE_INTERACTION.into()
+        } else {
+            format!("invented-interaction-{}", uuid::Uuid::new_v4())
+        })
     }
 
     async fn mint(
@@ -29,19 +52,31 @@ impl GeminiLiveEngine for Adapter {
         _: InteractionRequest<'_>,
         lifetime: PassLifetime,
     ) -> Result<MintedPass, EngineFailure> {
-        let suffix = format!(
-            "{:032x}{:032x}",
-            uuid::Uuid::new_v4().as_u128(),
-            uuid::Uuid::new_v4().as_u128()
-        );
+        let suffix = if self.sample {
+            SAMPLE_REVOKE_SUFFIX.into()
+        } else {
+            format!(
+                "{:032x}{:032x}",
+                uuid::Uuid::new_v4().as_u128(),
+                uuid::Uuid::new_v4().as_u128()
+            )
+        };
         let expires_at_ms = lifetime.bound_ms.min(
             lifetime
                 .issued_at_ms
                 .saturating_add(lifetime.token_max_ttl_ms),
         );
         Ok(MintedPass {
-            pass: PhoneSecret::new(format!("invented-pass/{suffix}")),
-            connect_url: PhoneSecret::new("https://127.0.0.1/invented-connect".into()),
+            pass: PhoneSecret::new(if self.sample {
+                SAMPLE_PASS.into()
+            } else {
+                format!("invented-pass/{suffix}")
+            }),
+            connect_url: PhoneSecret::new(if self.sample {
+                SAMPLE_CONNECT_URL.into()
+            } else {
+                "https://127.0.0.1/invented-connect".into()
+            }),
             revoke_id: RevokeId::from_suffix(&suffix).unwrap(),
             expires_at_ms,
             vendor_expires_at_ms: expires_at_ms.div_ceil(1000) * 1000,

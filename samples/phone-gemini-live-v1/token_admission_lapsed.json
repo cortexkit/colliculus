@@ -1,0 +1,24 @@
+{
+  "tag": "token_admission_lapsed",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-gemini-call",
+      "decision_id": "example-routing-decision",
+      "model": "gemini-live-1",
+      "protocols": [
+        "gemini_live"
+      ],
+      "purpose": "voice_front"
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "admission_lapsed",
+    "detail": {
+      "class": "permanent"
+    },
+    "message": "admission lapsed"
+  }
+}

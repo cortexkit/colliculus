@@ -1,0 +1,18 @@
+{
+  "tag": "call_started_ok",
+  "request": {
+    "method": "realtime.call_started",
+    "params": {
+      "call_id": "example-gemini-call",
+      "token_ref": "example-gemini-token-reference",
+      "vendor_session_id": "example-gemini-interaction"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-gemini-call",
+      "vendor_session_id": "example-gemini-interaction"
+    }
+  }
+}

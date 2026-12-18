@@ -1,0 +1,15 @@
+{
+  "tag": "watch_ended",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-gemini-call"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 0,
+    "call_id": "example-gemini-call",
+    "type": "ended"
+  }
+}

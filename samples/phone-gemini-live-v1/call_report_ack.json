@@ -1,0 +1,25 @@
+{
+  "tag": "call_report_ack",
+  "request": {
+    "method": "realtime.call_report",
+    "params": {
+      "call_id": "example-gemini-call",
+      "said": [],
+      "seq": 1,
+      "transcript": [
+        {
+          "line_id": "line-1",
+          "speaker": "person",
+          "text": "Please prepare the release."
+        }
+      ],
+      "usage": []
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "acked_seq": 1
+    }
+  }
+}

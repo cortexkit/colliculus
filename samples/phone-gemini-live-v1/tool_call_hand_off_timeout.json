@@ -1,0 +1,20 @@
+{
+  "tag": "tool_call_hand_off_timeout",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {},
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 15000,
+      "name": "hand_off",
+      "tool_call_id": "hand-off-timeout"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": true,
+      "result": "Delivery not confirmed."
+    }
+  }
+}

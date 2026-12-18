@@ -1,4 +1,5 @@
 use super::*;
+use colliculus_core::budget::Budget;
 use colliculus_engines::engine::Engine as EngineAdapter;
 use colliculus_module::{
     service::{assemble, assemble_with_usage_reader, AssemblyInputs},
@@ -6,10 +7,23 @@ use colliculus_module::{
 };
 
 pub(super) fn services(fixtures: &Fixtures) -> Services {
-    services_with_injection(fixtures, true)
+    services_with_options(fixtures, true, None, false)
+}
+
+pub(super) fn sample_services(fixtures: &Fixtures, budget: Option<Budget>) -> Services {
+    services_with_options(fixtures, true, budget, true)
 }
 
 pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Services {
+    services_with_options(fixtures, inject, None, false)
+}
+
+fn services_with_options(
+    fixtures: &Fixtures,
+    inject: bool,
+    budget: Option<Budget>,
+    samples: bool,
+) -> Services {
     if !inject {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
@@ -153,15 +167,22 @@ pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Serv
             .map(|row| {
                 (
                     row.key(),
-                    Arc::new(super::gemini::Adapter)
+                    Arc::new(if samples {
+                        super::gemini::Adapter::sample()
+                    } else {
+                        super::gemini::Adapter::default()
+                    })
                         as Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>,
                 )
             })
             .collect()
     });
-    let mut services = match fixtures.usage_reader.read().unwrap().clone() {
-        Some(reader) => assemble_with_usage_reader(inputs, reader),
-        None => assemble(inputs),
+    let mut services = match (fixtures.usage_reader.read().unwrap().clone(), budget) {
+        (Some(reader), None) => assemble_with_usage_reader(inputs, reader),
+        (None, None) => assemble(inputs),
+        // Scripted-budget samples do not read the usage feed; keep its configured
+        // principal separate from the spending owner used by the real supervisor.
+        (_, Some(budget)) => colliculus_module::service::assemble_with_budget(inputs, budget),
     }
     .expect("real service assembly");
     if let Some(adapters) = adapters {

@@ -1,0 +1,20 @@
+{
+  "tag": "tool_call_hand_off_delivery_failed",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {},
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 0,
+      "name": "hand_off",
+      "tool_call_id": "hand-off-failed"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": true,
+      "result": "Delivery failed."
+    }
+  }
+}

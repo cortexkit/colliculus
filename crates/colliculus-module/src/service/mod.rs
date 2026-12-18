@@ -13,8 +13,14 @@ mod manifest;
 pub(crate) mod media_tools;
 pub(crate) mod routing_transport;
 mod sets;
-#[cfg(all(test, feature = "test-fakes"))]
-pub(crate) use assembly::assemble_with_budget;
+#[cfg(feature = "test-fakes")]
+/// Build the real assembly with a scripted spending owner at its existing budget boundary.
+pub fn assemble_with_budget(
+    inputs: AssemblyInputs,
+    budget: colliculus_core::budget::Budget,
+) -> Result<Services, Refusal> {
+    assembly::assemble_with_budget(inputs, budget)
+}
 #[cfg(feature = "test-fakes")]
 pub use assembly::assemble_with_usage_reader;
 pub use assembly::{assemble, AssemblyInputs};
