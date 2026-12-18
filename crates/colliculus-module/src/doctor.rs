@@ -153,7 +153,7 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         findings.push(finding(
             "store.newer_than_program",
             Severity::Error,
-            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it. Install that newer version again.",
+            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it. Run `ck upgrade` to install the newest release.",
             vec![
                 path_evidence("store_path", &path)?,
                 code("store_part", &ahead.module)?,
