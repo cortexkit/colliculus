@@ -329,6 +329,12 @@ impl Calls {
         principal: &str,
         request: CallEndedRequest,
     ) -> Result<CallEndedAnswer, Refusal> {
+        if request.final_report.is_some() {
+            // Only a Gemini relay can carry reports. Plain ends still allow
+            // the legacy tombstone for a call that never attached.
+            let record = self.gemini_relay_record(principal, &request.call_id)?;
+            return self.gemini_ended(record, request);
+        }
         id(&request.call_id, "call_id")?;
         let live = self
             .live
@@ -347,6 +353,7 @@ impl Calls {
             }
         }
         if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
+            gemini::voice_front_binding(&record)?;
             return self.gemini_ended(record, request);
         }
         self.store.end_call(principal, &request.call_id, self.now())

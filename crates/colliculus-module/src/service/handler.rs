@@ -900,6 +900,21 @@ impl Handler {
                     .ended(principal, decode(params)?)
                     .await?,
             ),
+            "realtime.tool_call" => encode(
+                services
+                    .calls
+                    .as_ref()
+                    .ok_or_else(|| crate::realtime::permanent("unknown_call"))?
+                    .gemini_tool_call(principal, decode(params)?)
+                    .await?,
+            ),
+            "realtime.call_report" => encode(
+                services
+                    .calls
+                    .as_ref()
+                    .ok_or_else(|| crate::realtime::permanent("unknown_call"))?
+                    .gemini_call_report(principal, decode(params)?)?,
+            ),
             "realtime.watch" => encode(
                 services
                     .calls
