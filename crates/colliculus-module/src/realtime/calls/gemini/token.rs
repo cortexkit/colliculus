@@ -404,7 +404,7 @@ impl Calls {
         let issued_at_ms = self.now();
         let bound_ms = self.check_gemini_spend_bound(record, engine)?;
         if ttl_ms == 0 {
-            return Err(permanent("admission_lapsed"));
+            return Err(crate::realtime::admission_lapsed());
         }
         let minted = match engine
             .mint(
@@ -544,7 +544,7 @@ impl Calls {
                 GeminiPendingEnd::AdmissionLapsed,
                 None,
             )?;
-            return Err(permanent("admission_lapsed"));
+            return Err(crate::realtime::admission_lapsed());
         }
         Ok(bound)
     }
@@ -568,7 +568,7 @@ impl Calls {
                 GeminiPendingEnd::AdmissionLapsed,
                 evidence,
             )?;
-            Err(permanent("admission_lapsed"))
+            Err(crate::realtime::admission_lapsed())
         } else {
             self.finish_gemini_setup(&current, &mut pending, engine, reason, evidence)?;
             Err(error)
@@ -666,13 +666,13 @@ fn pending_bound(record: &Record) -> Result<u64, Refusal> {
 pub(super) fn gemini_bound(record: &Record) -> Result<u64, Refusal> {
     let binding = binding(record)?;
     if record.terminal {
-        return Err(permanent(
+        return Err(
             if binding.end_reason == Some(GeminiPendingEnd::AdmissionLapsed) {
-                "admission_lapsed"
+                crate::realtime::admission_lapsed()
             } else {
-                "call_id_reuse"
+                permanent("call_id_reuse")
             },
-        ));
+        );
     }
     Ok(if binding.attached.is_some() {
         record.admission.pin.lease_valid_until_ms

@@ -327,7 +327,7 @@ impl Calls {
             // No await separates the final validity check from starting the vendor request.
             let now = self.now();
             if now >= admission.pin.admission_valid_until_ms {
-                return Err(permanent("admission_lapsed"));
+                return Err(crate::realtime::admission_lapsed());
             }
             // Keep an irrevocable vendor secret as close to the admission as possible,
             // with OpenAI's 10 s minimum. The reference expiry below still caps attach
@@ -380,7 +380,7 @@ impl Calls {
         if self.now() >= expires_at_ms {
             drop(permit);
             self.release(&admission).await;
-            return Err(permanent("admission_lapsed"));
+            return Err(crate::realtime::admission_lapsed());
         }
         let reference = Reference {
             nonce: uuid::Uuid::new_v4().to_string(),

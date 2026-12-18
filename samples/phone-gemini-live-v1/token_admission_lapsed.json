@@ -17,7 +17,7 @@
   "answer": {
     "code": "admission_lapsed",
     "detail": {
-      "class": "permanent"
+      "class": "transient"
     },
     "message": "admission lapsed"
   }

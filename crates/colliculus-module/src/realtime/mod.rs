@@ -88,5 +88,15 @@ pub(crate) fn permanent(code: &str) -> Refusal {
     )
 }
 
+/// The media contract lists `admission_lapsed` as transient: the call is over,
+/// but a new call under a new routing decision may succeed.
+pub(crate) fn admission_lapsed() -> Refusal {
+    Refusal::new(
+        "admission_lapsed".into(),
+        "admission lapsed".into(),
+        RefusalDetail::new(RefusalClass::Transient),
+    )
+}
+
 #[cfg(test)]
 mod tests;

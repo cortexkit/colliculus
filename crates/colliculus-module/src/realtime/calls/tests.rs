@@ -542,13 +542,16 @@ async fn secret_lifetime_follows_admission_with_a_ten_second_floor() {
 async fn lapsed_admission_reads_no_vault_and_sends_no_mint() {
     let f = Fixture::new();
     f.peers.valid.store(0, Ordering::SeqCst);
+    let error = f
+        .calls
+        .token("reader", f.request(), &f.lane)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "admission_lapsed");
+    // The media contract lists this code as transient.
     assert_eq!(
-        f.calls
-            .token("reader", f.request(), &f.lane)
-            .await
-            .unwrap_err()
-            .code,
-        "admission_lapsed"
+        error.detail.class,
+        cortexkit_role_media::errors::RefusalClass::Transient
     );
     assert_eq!(f.peers.reads.load(Ordering::SeqCst), 0);
     assert!(f.adapter.headers.lock().unwrap().is_empty());

@@ -430,7 +430,7 @@ impl Calls {
     ) -> Result<EngineCredential, Refusal> {
         let valid = || {
             if valid_until.is_some_and(|until| self.now() >= until) {
-                Err(permanent("admission_lapsed"))
+                Err(crate::realtime::admission_lapsed())
             } else {
                 Ok(())
             }

@@ -470,6 +470,11 @@ async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone
     for _ in 0..2 {
         let error = routed_token(&handler, request()).await.unwrap_err();
         assert_eq!(error.code, "admission_lapsed");
+        // The media contract lists this code as transient.
+        assert_eq!(
+            error.detail.class,
+            cortexkit_role_media::errors::RefusalClass::Transient
+        );
         assert_eq!(
             binding(&f.vendor.row()).end_reason,
             Some(GeminiPendingEnd::AdmissionLapsed)
