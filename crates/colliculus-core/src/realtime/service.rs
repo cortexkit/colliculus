@@ -1,5 +1,6 @@
 use super::{
-    CallBinding, ForkRecord, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
+    CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty, GeminiPass, GeminiPendingEnd,
+    GeminiSetup, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
 };
 use crate::{
     store::Store,
@@ -7,7 +8,7 @@ use crate::{
 };
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
-    realtime::{CallEndedAnswer, CallStatus},
+    realtime::{CallEndedAnswer, CallStatus, RealtimePurpose},
     usage::{
         check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
         Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
@@ -17,7 +18,7 @@ use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveR
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::sync::{Arc, Mutex};
 
-/// This store owns no background work and has no API for an unattached token.
+/// This store owns no background work and stores no phone tokens.
 /// Callers migrate both realtime and usage before creating live work.
 pub struct RealtimeStore {
     store: Arc<Mutex<Store>>,
@@ -157,7 +158,195 @@ impl RealtimeStore {
     }
 
     pub fn call(&self, principal: &str, call_id: &str) -> Result<Option<Record>, Refusal> {
-        self.transaction(|tx| lookup(tx, "call", principal, call_id))
+        self.transaction(|tx| {
+            Ok(lookup(tx, "call", principal, call_id)?
+                .filter(|record| matches!(record.work, Work::Call { .. })))
+        })
+    }
+
+    /// Reserve the same principal/call key as an OpenAI call before creating the interaction.
+    pub fn begin_gemini(
+        &self,
+        usage: UsageRecord,
+        admission: AccountForAnswer,
+        base_url: String,
+        setup: GeminiSetup,
+    ) -> Result<Record, Refusal> {
+        if usage.call_id.is_none()
+            || usage.stream_id.is_some()
+            || usage.decision_id.is_none()
+            || setup.purpose != RealtimePurpose::VoiceFront
+        {
+            return Err(invalid());
+        }
+        let mut record = new_record(
+            usage,
+            admission,
+            base_url,
+            Work::Gemini(Box::new(GeminiBinding {
+                agent_id: setup.agent_id,
+                purpose: setup.purpose,
+                hold_id: setup.hold_id,
+                interaction_id: None,
+                passes: Vec::new(),
+                end_reason: None,
+                slot_pending: false,
+                cancel: None,
+            })),
+        )?;
+        record.forks.push(setup.fork);
+        self.transaction(|tx| {
+            if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
+                || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
+            {
+                return Err(refuse("call_id_reuse"));
+            }
+            insert(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    pub fn gemini_binding(
+        &self,
+        principal: &str,
+        call_id: &str,
+    ) -> Result<Option<Record>, Refusal> {
+        self.transaction(|tx| {
+            Ok(lookup(tx, "call", principal, call_id)?
+                .filter(|record| matches!(record.work, Work::Gemini(_))))
+        })
+    }
+
+    /// A delayed create reply may add a cancel duty, but cannot move the end.
+    pub fn record_gemini_interaction(
+        &self,
+        record_id: &str,
+        interaction_id: String,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let ended_at = record.terminal.then_some(record.usage.finished_at_ms);
+            let binding = gemini(record)?;
+            if let Some(known) = &binding.interaction_id {
+                return if *known == interaction_id {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                };
+            }
+            if interaction_id.is_empty() {
+                return Err(invalid());
+            }
+            binding.interaction_id = Some(interaction_id);
+            binding.cancel = ended_at.map(cancel_from);
+            Ok(())
+        })
+    }
+
+    /// Record even a late mint's revoke duty. The returned terminal flag tells
+    /// the caller not to return a pass to the phone in that case.
+    pub fn record_gemini_pass(
+        &self,
+        record_id: &str,
+        pass: GeminiPass,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let binding = gemini(record)?;
+            if binding.interaction_id.is_none() {
+                return Err(invalid());
+            }
+            if !binding.passes.contains(&pass) {
+                binding.passes.push(pass);
+            }
+            Ok(())
+        })
+    }
+
+    /// The first end saves both the tombstone and the obligations. It never writes usage.
+    /// Only that caller starts cleanup; recovery reads an already committed end as-is.
+    pub fn end_pending_gemini(
+        &self,
+        record_id: &str,
+        reason: GeminiPendingEnd,
+        observation: Option<AccountObserveRequest>,
+        now_ms: u64,
+    ) -> Result<Option<Record>, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if !matches!(record.work, Work::Gemini(_)) {
+                return Err(invalid());
+            }
+            if record.terminal {
+                return Ok(None);
+            }
+            let binding = gemini(&mut record)?;
+            binding.end_reason = Some(reason);
+            binding.slot_pending = true;
+            binding.cancel = binding.interaction_id.as_ref().map(|_| cancel_from(now_ms));
+            record.terminal = true;
+            record.usage.finished_at_ms = now_ms;
+            record.admission_failure = observation;
+            let answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            remember_end(tx, &record.usage.principal, &answer, now_ms)?;
+            save_gemini(tx, &mut record, now_ms)?;
+            Ok(Some(record))
+        })
+    }
+
+    pub fn complete_gemini_duty(
+        &self,
+        record_id: &str,
+        duty: GeminiDuty<'_>,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if !record.terminal {
+                return Err(invalid());
+            }
+            let binding = gemini(record)?;
+            match duty {
+                GeminiDuty::Revoke(pass) => binding.passes.retain(|entry| entry != pass),
+                GeminiDuty::Fork(fork) => {
+                    if !record.admission_released {
+                        return Err(invalid());
+                    }
+                    record.forks.retain(|entry| entry != fork);
+                }
+                GeminiDuty::Hold => binding.hold_id = None,
+                GeminiDuty::Slot => binding.slot_pending = false,
+                GeminiDuty::Cancel => binding.cancel = None,
+            }
+            Ok(())
+        })
+    }
+
+    pub fn defer_gemini_cancel(
+        &self,
+        record_id: &str,
+        next_attempt_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if let Some(cancel) = &mut gemini(record)?.cancel {
+                cancel.next_attempt_at_ms = cancel.next_attempt_at_ms.max(next_attempt_at_ms);
+            }
+            Ok(())
+        })
+    }
+
+    fn change_gemini(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+        change: impl FnOnce(&mut Record) -> Result<(), Refusal>,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            change(&mut record)?;
+            save_gemini(tx, &mut record, now_ms)?;
+            Ok(record)
+        })
     }
 
     pub fn call_ended_answer(
@@ -493,6 +682,9 @@ impl RealtimeStore {
         self.usage_transaction(|tx| {
             let mut wrote_usage = false;
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
+                if matches!(record.work, Work::Gemini(_)) {
+                    return Err(invalid());
+                }
                 if !record.terminal {
                     record.admission_served = served;
                     record.admission_failure = observation;
@@ -538,6 +730,13 @@ impl RealtimeStore {
             let mut pending = Vec::new();
             let mut wrote_usage = false;
             for mut record in records {
+                if matches!(record.work, Work::Gemini(_)) {
+                    // The module owns Gemini's end transaction and usage reader.
+                    if !record.terminal || record.cleanup_pending {
+                        pending.push(record);
+                    }
+                    continue;
+                }
                 // Older stream writers cleared cleanup even when release was not acknowledged.
                 if record.terminal
                     && matches!(record.work, Work::Stream { .. })
@@ -600,19 +799,43 @@ impl RealtimeStore {
 
     /// Persist after a finish attempt; a crash before this write may resend its run_finished event id.
     pub fn mark_admission_release_attempted(&self, record_id: &str) -> Result<(), Refusal> {
-        self.transaction(|tx| {
-            let mut record = by_id(tx, record_id)?;
-            record.admission_release_attempted = true;
-            save(tx, &record)
-        })
+        self.mark_release(record_id, None, false)
+    }
+
+    pub fn mark_admission_release_attempted_at(
+        &self,
+        record_id: &str,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.mark_release(record_id, Some(now_ms), false)
     }
 
     /// Persist after routing acknowledged the stable run_finished event or retries expired.
     /// A failed write leaves recovery free to resend that same event id.
     pub fn mark_admission_released(&self, record_id: &str) -> Result<(), Refusal> {
+        self.mark_release(record_id, None, true)
+    }
+
+    pub fn mark_admission_released_at(&self, record_id: &str, now_ms: u64) -> Result<(), Refusal> {
+        self.mark_release(record_id, Some(now_ms), true)
+    }
+
+    fn mark_release(
+        &self,
+        record_id: &str,
+        now_ms: Option<u64>,
+        released: bool,
+    ) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
-            record.admission_released = true;
+            if released {
+                record.admission_released = true;
+            } else {
+                record.admission_release_attempted = true;
+            }
+            if matches!(record.work, Work::Gemini(_)) {
+                return save_gemini(tx, &mut record, now_ms.ok_or_else(invalid)?);
+            }
             save(tx, &record)
         })
     }
@@ -795,7 +1018,7 @@ fn has_usage(record: &Record) -> bool {
 fn kind(record: &Record) -> &'static str {
     match record.work {
         Work::Stream { .. } => "stream",
-        Work::Call { .. } => "call",
+        Work::Call { .. } | Work::Gemini(_) => "call",
     }
 }
 
@@ -817,7 +1040,43 @@ fn insert(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn gemini(record: &mut Record) -> Result<&mut GeminiBinding, Refusal> {
+    match &mut record.work {
+        Work::Gemini(binding) => Ok(binding),
+        _ => Err(invalid()),
+    }
+}
+
+fn cancel_from(window_start_ms: u64) -> GeminiCancel {
+    GeminiCancel {
+        window_start_ms,
+        next_attempt_at_ms: window_start_ms,
+    }
+}
+
+fn save_gemini(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+    let binding = gemini(record)?;
+    binding
+        .passes
+        .retain(|pass| pass.vendor_expires_at_ms > now_ms);
+    let duties = !binding.passes.is_empty()
+        || binding.hold_id.is_some()
+        || binding.cancel.is_some()
+        || binding.slot_pending;
+    record.cleanup_pending =
+        record.terminal && (duties || !record.admission_released || !record.forks.is_empty());
+    write(tx, record)
+}
+
 fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
+    // Gemini writes must carry a clock value so they cannot retain expired secrets.
+    if matches!(record.work, Work::Gemini(_)) {
+        return Err(invalid());
+    }
+    write(tx, record)
+}
+
+fn write(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
     tx.execute(
         "UPDATE realtime_records SET body=?1 WHERE record_id=?2",
         params![

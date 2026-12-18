@@ -121,12 +121,12 @@ impl Observations {
         }
         release.complete = self
             .store
-            .mark_admission_release_attempted(&release.record_id)
+            .mark_admission_release_attempted_at(&release.record_id, self.inputs.clock.now_ms())
             .is_ok()
             && (release.acknowledged || self.inputs.clock.now_ms() >= release.valid_until)
             && self
                 .store
-                .mark_admission_released(&release.record_id)
+                .mark_admission_released_at(&release.record_id, self.inputs.clock.now_ms())
                 .is_ok();
     }
 

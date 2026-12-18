@@ -3,7 +3,7 @@
 
 use crate::store::Migration;
 use cortexkit_role_media::{
-    realtime::{CallEndedAnswer, CallStartedAnswer, CallStartedRequest},
+    realtime::{CallEndedAnswer, CallStartedAnswer, CallStartedRequest, RealtimePurpose},
     usage::UsageRecord,
 };
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
@@ -42,6 +42,83 @@ pub enum Work {
         binding: Box<CallBinding>,
         ended_answer: Option<CallEndedAnswer>,
     },
+    Gemini(Box<GeminiBinding>),
+}
+
+/// Identity, first decision and credential are in the usage template; the
+/// original routing admission, its bound and the fork target are on the record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeminiBinding {
+    pub agent_id: String,
+    pub purpose: RealtimePurpose,
+    pub interaction_id: Option<String>,
+    pub hold_id: Option<String>,
+    pub passes: Vec<GeminiPass>,
+    pub end_reason: Option<GeminiPendingEnd>,
+    pub slot_pending: bool,
+    pub cancel: Option<GeminiCancel>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiPass {
+    revoke_suffix: String,
+    /// The vendor's actual deadline, not the phone's earlier token expiry.
+    pub vendor_expires_at_ms: u64,
+}
+
+impl GeminiPass {
+    pub fn new(revoke_suffix: &str, vendor_expires_at_ms: u64) -> Option<Self> {
+        (revoke_suffix.len() == 64 && revoke_suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| Self {
+                revoke_suffix: revoke_suffix.to_owned(),
+                vendor_expires_at_ms,
+            })
+    }
+
+    /// For issuing a revoke only; this suffix is a secret.
+    pub fn revoke_suffix(&self) -> &str {
+        &self.revoke_suffix
+    }
+}
+
+impl std::fmt::Debug for GeminiPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiPass")
+            .field("vendor_expires_at_ms", &self.vendor_expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiPendingEnd {
+    AdmissionLapsed,
+    CallEnded,
+    CreateRefused,
+    CreateUnknown,
+    ModuleRestarted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiCancel {
+    pub window_start_ms: u64,
+    pub next_attempt_at_ms: u64,
+}
+
+/// Duties are removed individually so recovery can resume a partial cleanup.
+pub enum GeminiDuty<'a> {
+    Revoke(&'a GeminiPass),
+    Fork(&'a ForkRecord),
+    Hold,
+    Slot,
+    Cancel,
+}
+
+pub struct GeminiSetup {
+    pub agent_id: String,
+    pub purpose: RealtimePurpose,
+    pub fork: ForkRecord,
+    pub hold_id: Option<String>,
 }
 
 /// A usage template is kept from setup, but enters the immutable feed only once

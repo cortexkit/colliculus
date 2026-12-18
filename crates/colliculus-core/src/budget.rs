@@ -342,6 +342,15 @@ impl LiveHold {
         self.approved.then_some(self.request.request_id.as_str())
     }
 
+    /// Hand off release to a durable duty. The recipient must release the hold
+    /// itself if writing that duty fails; dropping this guard no longer does it.
+    pub fn take_hold_id(&mut self) -> Option<String> {
+        let hold_id = self.reservation.id.take()?;
+        // Extensions still name the same hold, even when release belongs to the store.
+        self.request.hold_id = Some(hold_id.clone());
+        Some(hold_id)
+    }
+
     pub fn admitted(&mut self, credential_id: &str, now_ms: u64) {
         self.request.credential_id = Some(credential_id.to_owned());
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
@@ -356,14 +365,19 @@ impl LiveHold {
         self.minute += 1;
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         let mut request = self.request.clone();
-        if let Some(hold) = &self.reservation.id {
+        if let Some(hold) = self
+            .reservation
+            .id
+            .as_ref()
+            .or(self.request.hold_id.as_ref())
+        {
             request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
             request.hold_id = Some(hold.clone());
         }
         // Without a hold, retry the base id so new limits can reserve under
         // the same match key as usage. Retain any hold across owner outages.
         if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
-            if hold.is_some() {
+            if hold.is_some() && self.request.hold_id.is_none() {
                 self.reservation.id = hold;
             }
             if !self.approved {

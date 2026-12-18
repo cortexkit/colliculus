@@ -1,0 +1,148 @@
+use super::super::{runtime, Calls};
+use crate::realtime::observations::Observations;
+use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
+use colliculus_engines::gemini_live::{GeminiLiveEngine, InteractionRequest, RevokeId};
+use std::sync::Arc;
+
+impl Calls {
+    pub(super) fn resume_gemini_duties(
+        self: &Arc<Self>,
+        record: Record,
+        engine: Option<Arc<dyn GeminiLiveEngine>>,
+    ) {
+        let Work::Gemini(binding) = &record.work else {
+            return;
+        };
+        if !record.terminal || !record.cleanup_pending {
+            return;
+        }
+        if binding.slot_pending {
+            // The live caller already dropped its permit; on restart there is no permit.
+            self.complete_gemini_duty(&record, GeminiDuty::Slot);
+        }
+        if let Some(engine) = &engine {
+            self.spawn_gemini_cancel(&record, engine.clone());
+        }
+        let service = self.clone();
+        self.spawn(async move {
+            let Work::Gemini(binding) = &record.work else {
+                return;
+            };
+            let release = service.release_gemini_and_end_forks(&record);
+            let hold = async {
+                if let Some(hold_id) = &binding.hold_id {
+                    if service.budget.release(hold_id).await.is_ok() {
+                        service.complete_gemini_duty(&record, GeminiDuty::Hold);
+                    }
+                }
+            };
+            let revokes = async {
+                if let (Some(engine), Some(interaction_id)) = (&engine, &binding.interaction_id) {
+                    for pass in &binding.passes {
+                        service
+                            .revoke_gemini_pass(&record, interaction_id, engine.as_ref(), pass)
+                            .await;
+                    }
+                }
+            };
+            tokio::join!(release, hold, revokes);
+        });
+    }
+
+    async fn release_gemini_and_end_forks(&self, record: &Record) {
+        if !record.admission_released {
+            // Retry under the original admission id. This returns after the
+            // acknowledgement (or lease lapse) is durable, not just sent.
+            Observations::new(&self.inputs)
+                .release_record(record, None)
+                .await;
+        }
+        if let Some(front) = &self.front {
+            for fork in &record.forks {
+                let runner = (front.runner)(&fork.target);
+                let ended = match tokio::time::timeout(
+                    self.timeout(),
+                    runner.fork_end(&fork.fork_id),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => true,
+                    // The runner may have accepted the end before a crash.
+                    Ok(Err(error)) => {
+                        matches!(runtime::error_kind(&error), "fork_ended" | "unknown_fork")
+                    }
+                    Err(_) => false,
+                };
+                if ended {
+                    self.complete_gemini_duty(record, GeminiDuty::Fork(fork));
+                }
+            }
+        }
+    }
+
+    /// Also used for a pass minted while the end was committing.
+    pub(in crate::realtime::calls) async fn revoke_gemini_pass(
+        &self,
+        record: &Record,
+        interaction_id: &str,
+        engine: &dyn GeminiLiveEngine,
+        pass: &GeminiPass,
+    ) {
+        let attempt = async {
+            let Some(revoke_id) = RevokeId::from_suffix(pass.revoke_suffix()) else {
+                return "invalid_revoke_id";
+            };
+            if self.now() >= pass.vendor_expires_at_ms {
+                return "expired";
+            }
+            let Ok(credential) = self
+                .credential(
+                    &record.usage.provider,
+                    &record.admission.account.credential_id,
+                    &record.base_url,
+                    None,
+                )
+                .await
+            else {
+                return "credential_unavailable";
+            };
+            if self.now() >= pass.vendor_expires_at_ms {
+                return "expired";
+            }
+            match engine
+                .revoke(
+                    InteractionRequest {
+                        base_url: &record.base_url,
+                        credential: &credential,
+                        interaction_id,
+                    },
+                    &revoke_id,
+                )
+                .await
+            {
+                Ok(()) => "revoked",
+                Err(_) => "revoke_failed",
+            }
+        };
+        let code = tokio::time::timeout(self.timeout(), attempt)
+            .await
+            .unwrap_or("timeout");
+        tracing::info!(code, "Gemini pass revoke");
+        if matches!(code, "revoked" | "expired") {
+            self.complete_gemini_duty(record, GeminiDuty::Revoke(pass));
+        }
+    }
+
+    pub(super) fn complete_gemini_duty(&self, record: &Record, duty: GeminiDuty<'_>) {
+        if self
+            .store
+            .complete_gemini_duty(&record.usage.record_id, duty, self.now())
+            .is_err()
+        {
+            tracing::warn!(
+                code = "storage_unavailable",
+                "Gemini cleanup marker not saved"
+            );
+        }
+    }
+}
