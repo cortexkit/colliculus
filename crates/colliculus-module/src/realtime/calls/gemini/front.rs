@@ -4,8 +4,6 @@ use colliculus_engines::engine::realtime::VoiceTool;
 use cortexkit_role_media::bias::FrontPack;
 use serde_json::json;
 
-// Used when the Gemini binding owns interaction creation; never sent to OpenAI.
-#[allow(dead_code)]
 pub(in crate::realtime::calls) struct LiveFront {
     pub voice: String,
     pub system_instruction: String,
@@ -14,8 +12,6 @@ pub(in crate::realtime::calls) struct LiveFront {
 }
 
 impl Calls {
-    // Until Gemini token dispatch is enabled, only tests build this front.
-    #[allow(dead_code)]
     pub(in crate::realtime::calls) async fn gemini_front_pack(
         &self,
         principal: &str,

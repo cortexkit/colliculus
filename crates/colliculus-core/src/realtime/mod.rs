@@ -96,6 +96,7 @@ pub enum GeminiPendingEnd {
     CallEnded,
     CreateRefused,
     CreateUnknown,
+    MintRefused,
     ModuleRestarted,
 }
 

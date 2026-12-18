@@ -931,7 +931,9 @@ impl Handler {
                     return Err(invalid("decision_id"));
                 }
                 if let Some(calls) = &services.calls {
-                    calls.check_purpose_model(&request)?;
+                    if !calls.uses_gemini(principal, &request)? {
+                        calls.check_purpose_model(&request)?;
+                    }
                     encode(
                         calls
                             .token_from_route(
@@ -940,6 +942,7 @@ impl Handler {
                                 &self.0.realtime_lane,
                                 usage_device(scope),
                                 crate::budget::attribution(scope),
+                                self.0.catalog.facts.token_max_ttl_ms,
                             )
                             .await?,
                     )

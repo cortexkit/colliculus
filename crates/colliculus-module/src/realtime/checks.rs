@@ -50,8 +50,10 @@ impl TokenChecks for DirectoryTokenChecks {
         }
     }
     async fn call_available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
-        if self.store.call(principal, call)?.is_some()
-            || self.store.call_ended_answer(principal, call)?.is_some()
+        // Gemini token dispatch interprets the binding's original end reason.
+        if (self.store.call(principal, call)?.is_some()
+            || self.store.call_ended_answer(principal, call)?.is_some())
+            && self.store.gemini_binding(principal, call)?.is_none()
         {
             Err(permanent("call_id_reuse"))
         } else {

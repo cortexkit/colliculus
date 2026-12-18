@@ -1,0 +1,724 @@
+use super::super::*;
+use super::{binding::binding, front::*};
+use crate::{
+    budget::tests::{limit, Fake as BudgetFake},
+    describe::EngineCatalog,
+    peers::fake::{RoutingPeerFake, RunnerFake, RunnerReply},
+    realtime::DirectoryTokenChecks,
+    service::{assemble, AssemblyInputs, Handler},
+};
+use colliculus_core::realtime::GeminiPendingEnd;
+use colliculus_engines::{
+    engine::ClassifiedOutcome as Outcome,
+    gemini_live::{
+        CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest,
+        MintedPass, PassLifetime, PhoneSecret, RevokeId,
+    },
+};
+use cortexkit_role_budget::Verdict;
+use cortexkit_role_llm_runner::{
+    capabilities,
+    describe::{Major, RoleDescribe},
+    PROVIDES, REQUIRED_OPS,
+};
+use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
+
+const HOLD: &str = "fixture-hold";
+const INTERACTION: &str = "fixture-interaction";
+const EXTENDED_TTL: u64 = 120_000;
+const NOW: u64 = 1_003;
+
+struct Vendor {
+    store: RealtimeStore,
+    lane: Lane,
+    routing: RecordingRoutingPeer,
+    creates: AtomicUsize,
+    create_reply: Mutex<Option<CreateError>>,
+    mint_reply: Mutex<Option<EngineFailure>>,
+    mint_lifetimes: Mutex<Vec<[u64; 3]>>,
+    hold_create: AtomicBool,
+    create_entered: Notify,
+    create_release: Notify,
+    hold_mint: AtomicBool,
+    mint_entered: Notify,
+    mint_release: Notify,
+    revokes: AtomicUsize,
+    cancels: AtomicUsize,
+}
+
+impl Vendor {
+    fn row(&self) -> Record {
+        self.store.gemini_binding(PRINCIPAL, CALL).unwrap().unwrap()
+    }
+
+    fn check_interaction(&self, request: &InteractionRequest<'_>) {
+        assert_eq!(request.interaction_id, INTERACTION);
+        assert_eq!(request.base_url, self.row().base_url);
+        assert_eq!(request.credential.auth.header, "X-Fixture-Live");
+    }
+}
+
+#[async_trait]
+impl GeminiLiveEngine for Vendor {
+    async fn create(&self, request: CreateRequest<'_>) -> Result<String, CreateError> {
+        assert_eq!(self.creates.fetch_add(1, Ordering::SeqCst), 0);
+        let row = self.row();
+        assert_eq!(self.lane.in_use(), 1);
+        assert_eq!(self.routing.calls().last().unwrap().0, "route.account_for");
+        assert_eq!(row.admission.account.credential_id, "fixture-credential");
+        assert_eq!(row.usage.decision_id.as_deref(), Some("invented-decision"));
+        assert!(row.usage.budget_request_id.is_some());
+        assert_eq!(row.usage.model, "gemini-live-1");
+        assert!(row.transcription_model.is_none());
+        assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
+        assert_eq!(row.forks[0].target.session, "invented-head");
+        assert_eq!(binding(&row).hold_id.as_deref(), Some(HOLD));
+        assert!(binding(&row).interaction_id.is_none());
+        assert!(binding(&row).passes.is_empty());
+        assert_eq!(request.base_url, row.base_url);
+        assert_eq!(request.credential.auth.header, "X-Fixture-Live");
+        assert_eq!(request.voice, "Zephyr");
+        assert_eq!(request.system_instruction, SYSTEM_INSTRUCTION);
+        assert_eq!(request.silent_seed, SILENT_SEED);
+        assert_eq!(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ask", "hand_off", "wait_for_user"]
+        );
+        if self.hold_create.load(Ordering::SeqCst) {
+            self.create_entered.notify_one();
+            self.create_release.notified().await;
+        }
+        match self.create_reply.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok(INTERACTION.into()),
+        }
+    }
+
+    async fn mint(
+        &self,
+        request: InteractionRequest<'_>,
+        lifetime: PassLifetime,
+    ) -> Result<MintedPass, EngineFailure> {
+        self.check_interaction(&request);
+        assert_eq!(
+            binding(&self.row()).interaction_id.as_deref(),
+            Some(INTERACTION)
+        );
+        let attempt = {
+            let mut lifetimes = self.mint_lifetimes.lock().unwrap();
+            lifetimes.push([
+                lifetime.issued_at_ms,
+                lifetime.token_max_ttl_ms,
+                lifetime.bound_ms,
+            ]);
+            lifetimes.len()
+        };
+        if let Some(error) = self.mint_reply.lock().unwrap().take() {
+            return Err(error);
+        }
+        if self.hold_mint.load(Ordering::SeqCst) {
+            self.mint_entered.notify_one();
+            self.mint_release.notified().await;
+        }
+        let suffix = format!("{attempt:064x}");
+        let pass = format!("auth_tokens/{suffix}");
+        let expires_at_ms =
+            (lifetime.issued_at_ms + lifetime.token_max_ttl_ms).min(lifetime.bound_ms);
+        Ok(MintedPass {
+            connect_url: PhoneSecret::new(format!(
+                "{}/interactions/{INTERACTION}:webrtc?auth_token={pass}",
+                request.base_url
+            )),
+            pass: PhoneSecret::new(pass),
+            revoke_id: RevokeId::from_suffix(&suffix).unwrap(),
+            expires_at_ms,
+            vendor_expires_at_ms: expires_at_ms.div_ceil(1_000) * 1_000,
+        })
+    }
+
+    async fn revoke(
+        &self,
+        request: InteractionRequest<'_>,
+        _: &RevokeId,
+    ) -> Result<(), EngineFailure> {
+        self.check_interaction(&request);
+        self.revokes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn cancel(
+        &self,
+        request: InteractionRequest<'_>,
+    ) -> Result<CancelOutcome, EngineFailure> {
+        self.check_interaction(&request);
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        Ok(CancelOutcome::Cancelled)
+    }
+}
+
+struct TokenFixture {
+    f: LiveFixture,
+    lane: Lane,
+    budget: Arc<BudgetFake>,
+    vendor: Arc<Vendor>,
+    runner: RunnerFake,
+}
+
+impl TokenFixture {
+    fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
+        let mut f = LiveFixture::new(Some(13), budget.client());
+        let lane = Lane::new(capacity.try_into().unwrap(), f.clock.clone());
+        f.clock.0.store(NOW, Ordering::SeqCst);
+        f.routing.advance_clock(NOW);
+        f.routing.set_admission_ttl_ms(EXTENDED_TTL);
+        f.vault.set_default_descriptor(KeyDescriptor {
+            hosts: Some(vec!["generativelanguage.googleapis.com".into()]),
+            auth: Some(AuthDescriptor {
+                header: "X-Fixture-Live".into(),
+                scheme: AuthScheme::Bearer,
+            }),
+            invalid_key: None,
+        });
+        script_context(&f.inputs, 4);
+        let calls = Arc::get_mut(&mut f.calls).unwrap();
+        let vendor = Arc::new(Vendor {
+            store: RealtimeStore::new(calls.inputs.store.clone()),
+            lane: lane.clone(),
+            routing: f.routing.clone(),
+            creates: 0.into(),
+            create_reply: Mutex::default(),
+            mint_reply: Mutex::default(),
+            mint_lifetimes: Mutex::default(),
+            hold_create: false.into(),
+            create_entered: Notify::new(),
+            create_release: Notify::new(),
+            hold_mint: false.into(),
+            mint_entered: Notify::new(),
+            mint_release: Notify::new(),
+            revokes: 0.into(),
+            cancels: 0.into(),
+        });
+        *calls.gemini_adapter.get_mut().unwrap() = Some(vendor.clone());
+        let runner = RunnerFake::new();
+        let transport = runner.clone();
+        let owner = budget.clone();
+        let routing = f.routing.clone();
+        let store = RealtimeStore::new(calls.inputs.store.clone());
+        calls.front.as_mut().unwrap().runner = Arc::new(move |_| {
+            if let Some(record) = store.gemini_binding(PRINCIPAL, CALL).unwrap() {
+                assert!(record.terminal && record.admission_released);
+                assert_eq!(count_route(&routing, "run_finished"), 1);
+            } else {
+                assert!(!owner.requests.lock().unwrap().is_empty());
+            }
+            transport.client(Duration::from_secs(2))
+        });
+        let ops = REQUIRED_OPS
+            .iter()
+            .copied()
+            .chain(
+                capabilities::GROUPS
+                    .iter()
+                    .find(|(group, _)| *group == "fork_answer")
+                    .unwrap()
+                    .1
+                    .iter()
+                    .copied(),
+            )
+            .map(str::to_owned)
+            .collect();
+        let description =
+            RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "fixture-runner")
+                .with_capabilities(vec!["fork_answer".into()])
+                .with_session_capabilities_from("admission")
+                .with_fork_idle_s(120);
+        runner.script(
+            "role.describe",
+            (0..4)
+                .map(|_| RunnerReply::Answer(json!(description)))
+                .collect(),
+        );
+        runner.script(
+            "session.fork_prepare",
+            (1..=4)
+                .map(|n| RunnerReply::Answer(json!({"fork_id":format!("fixture-fork-{n}")})))
+                .collect(),
+        );
+        runner.script(
+            "session.fork_end",
+            (0..4)
+                .map(|_| RunnerReply::Refused(json!({"code":"unknown_fork"})))
+                .collect(),
+        );
+        Self {
+            f,
+            lane,
+            budget,
+            vendor,
+            runner,
+        }
+    }
+
+    async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+        self.f.calls.token(PRINCIPAL, request, &self.lane).await
+    }
+
+    async fn handler(&self, ttl_ms: u64) -> Handler {
+        let i = &self.f.calls.inputs;
+        let front = self.f.calls.front.as_ref().unwrap();
+        let context = front.context.clone();
+        let facts: Vec<_> = i.rows.iter().map(|row| row.engine.clone()).collect();
+        let mut services = assemble(AssemblyInputs {
+            store: i.store.clone(),
+            clock: i.clock.clone(),
+            routing: Arc::new(RoutingPeerFake::new(self.f.routing.clone()).client()),
+            vault: i.vault.clone(),
+            inventory: Default::default(),
+            context,
+            engines: Default::default(),
+            stream_engines: None,
+            realtime_engines: None,
+            voice_front: None,
+            rows: i.rows.clone(),
+            catalog: i.catalog.clone(),
+            facts: facts.clone(),
+            config: i.config.clone(),
+        })
+        .unwrap();
+        services.calls = Some(self.f.calls.clone());
+        let mut catalog = EngineCatalog::from_engines(facts);
+        catalog.facts.token_max_ttl_ms = Some(ttl_ms);
+        let handler = Handler::with_realtime(
+            services,
+            catalog,
+            self.lane.clone(),
+            Arc::new(
+                DirectoryTokenChecks::new(
+                    front.directory.clone(),
+                    RealtimeStore::new(i.store.clone()),
+                )
+                .with_test_readers(vec![PRINCIPAL.into()]),
+            ),
+        );
+        handler.recover().await.unwrap();
+        handler
+    }
+
+    fn forks(&self, method: &str) -> usize {
+        self.runner
+            .calls()
+            .iter()
+            .filter(|call| call.method == method)
+            .count()
+    }
+
+    fn usage_count(&self) -> i64 {
+        self.f
+            .calls
+            .inputs
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT count(*) FROM usage_entries", [], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+async fn routed_token(handler: &Handler, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+    let bytes = serde_json::to_vec(&json!({"method":"realtime.token", "params":request})).unwrap();
+    match handler.request_as(PRINCIPAL, &bytes).await {
+        subc_client_rs::HandlerOutcome::Response(bytes) => {
+            Ok(cortexkit_role_media::wire::read_reply(&bytes).unwrap())
+        }
+        subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => Err(
+            serde_json::from_value(json!({"code":code,"message":message,"detail":detail})).unwrap(),
+        ),
+        _ => panic!("expected a token answer or structured refusal"),
+    }
+}
+
+fn count_route(routing: &RecordingRoutingPeer, method_or_kind: &str) -> usize {
+    routing
+        .calls()
+        .iter()
+        .filter(|(method, body)| method == method_or_kind || body["kind"] == method_or_kind)
+        .count()
+}
+
+fn vendor_error(outcome: Outcome, provider_code: Option<&str>) -> EngineFailure {
+    EngineFailure::Classified {
+        outcome,
+        message: "fixture failure".into(),
+        provider_code: provider_code.map(str::to_owned),
+        retry_after_ms: None,
+    }
+}
+
+fn allow() -> Verdict {
+    Verdict::allow_with_hold(HOLD, 200_000)
+}
+
+#[tokio::test]
+async fn gemini_protocol_refusal_leaves_no_setup_or_vendor_work() {
+    let f = TokenFixture::new(1, Arc::new(BudgetFake::default()));
+    let handler = f.handler(60_000).await;
+    for offered in [None, Some(vec![CallProtocol::OpenAiRealtime])] {
+        let mut token = request();
+        token.protocols = offered;
+        assert_eq!(
+            routed_token(&handler, token).await.unwrap_err().code,
+            "protocol_unsupported"
+        );
+    }
+    assert!(f.budget.requests.lock().unwrap().is_empty());
+    assert!(f.runner.calls().is_empty());
+    assert!(f.f.routing.calls().is_empty());
+    assert!(f.f.vault.calls().is_empty());
+    assert_eq!(f.lane.in_use(), 0);
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_pass_uses_described_ttl_or_admission_bound_and_persists_vendor_expiry() {
+    for (ttl, admission_ttl, phone, vendor) in [
+        (60_000, EXTENDED_TTL, 61_003, 62_000),
+        (11_200, EXTENDED_TTL, 12_203, 13_000),
+        (60_000, 497, 1_500, 2_000),
+    ] {
+        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        f.f.routing.set_admission_ttl_ms(admission_ttl);
+        let answer = routed_token(&f.handler(ttl).await, request())
+            .await
+            .unwrap();
+        assert_eq!(answer.protocol, Some(CallProtocol::GeminiLive));
+        assert_eq!(answer.interaction_id.as_deref(), Some(INTERACTION));
+        assert_eq!(answer.expires_at_ms, phone);
+        assert_eq!(
+            *f.vendor.mint_lifetimes.lock().unwrap(),
+            [[NOW, ttl, NOW + admission_ttl]]
+        );
+        let reference = Reference::decode(&answer.token_ref, &f.f.calls.key).unwrap();
+        assert_eq!(reference.expires_at_ms, phone);
+        let row = f.vendor.row();
+        assert_eq!(binding(&row).passes.len(), 1);
+        let recorded = &binding(&row).passes[0];
+        assert_eq!(recorded.vendor_expires_at_ms, vendor);
+        let suffix = answer.token.strip_prefix("auth_tokens/").unwrap();
+        assert!(suffix == recorded.revoke_suffix());
+        let serialized = serde_json::to_string(&row).unwrap();
+        assert!(!serialized.contains(&answer.token));
+        assert!(!serialized.contains(answer.connect_url.as_deref().unwrap()));
+        assert_eq!(f.usage_count(), 0);
+        assert_eq!(f.lane.in_use(), 1);
+        let budget = f.budget.requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            budget.est_cost_nanos,
+            45_000 * 3 + 1_500 * 5 + 800 * 13 + (50 + 500) * 7 + 750 * 11
+        );
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gemini_real_route_repeat_validates_purpose_before_engine_eligibility() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let handler = f.handler(60_000).await;
+    routed_token(&handler, request()).await.unwrap();
+    let mut changed = request();
+    changed.purpose = RealtimePurpose::Dictation;
+    let error = routed_token(&handler, changed).await.unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.members["field"], "purpose");
+    let mut changed = request();
+    changed.model = "gpt-realtime-2.1".into();
+    let error = routed_token(&handler, changed.clone()).await.unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.members["field"], "model");
+    changed.protocols = None;
+    assert_eq!(
+        routed_token(&handler, changed).await.unwrap_err().code,
+        "protocol_unsupported"
+    );
+    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let handler = f.handler(60_000).await;
+    routed_token(&handler, request()).await.unwrap();
+    f.f.clock.0.store(NOW + EXTENDED_TTL, Ordering::SeqCst);
+    for _ in 0..2 {
+        let error = routed_token(&handler, request()).await.unwrap_err();
+        assert_eq!(error.code, "admission_lapsed");
+        assert_eq!(
+            binding(&f.vendor.row()).end_reason,
+            Some(GeminiPendingEnd::AdmissionLapsed)
+        );
+        assert_eq!(f.lane.in_use(), 0);
+    }
+    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
+    until(|| !f.vendor.row().cleanup_pending).await;
+    assert_eq!(f.vendor.revokes.load(Ordering::SeqCst), 0);
+    assert_eq!(f.vendor.cancels.load(Ordering::SeqCst), 1);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision() {
+    for capacity in [1, 3] {
+        let f = TokenFixture::new(capacity, BudgetFake::new([allow()]));
+        f.vendor.hold_create.store(true, Ordering::SeqCst);
+        let first = f.token(request());
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::time::timeout(Duration::from_secs(3), f.vendor.create_entered.notified())
+            .await
+            .unwrap();
+        let mut repeated = request();
+        repeated.decision_id = "repeat-decision".into();
+        let repeat = f.token(repeated);
+        tokio::pin!(repeat);
+        assert!(futures_util::poll!(&mut repeat).is_pending());
+        f.vendor.create_release.notify_one();
+        let (first, repeat) = tokio::join!(first, repeat);
+        let (first, repeat) = (first.unwrap(), repeat.unwrap());
+        assert_eq!(first.interaction_id, repeat.interaction_id);
+        assert!(first.token != repeat.token);
+        assert_ne!(first.token_ref, repeat.token_ref);
+        let reference = Reference::decode(&repeat.token_ref, &f.f.calls.key).unwrap();
+        assert_eq!(reference.request.decision_id, "invented-decision");
+        assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+        assert_eq!(f.forks("session.fork_prepare"), 1);
+        assert_eq!(f.lane.in_use(), 1);
+        assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+        assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(binding(&f.vendor.row()).passes.len(), 2);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gemini_claim_without_a_binding_lets_the_next_waiter_try_setup() {
+    let budget = BudgetFake::new([
+        Verdict::Pending {
+            limit: limit(),
+            card_id: "fixture-card".into(),
+        },
+        allow(),
+    ]);
+    let f = TokenFixture::new(1, budget.clone());
+    let (denied, waiter) = tokio::join!(f.token(request()), f.token(request()));
+    assert_eq!(denied.unwrap_err().code, "spend_limit_reached");
+    assert!(waiter.is_ok());
+    assert_eq!(budget.requests.lock().unwrap().len(), 2);
+    assert!(budget.releases.lock().unwrap().is_empty());
+    assert_eq!(f.forks("session.fork_prepare"), 1);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+    assert!(f.token(request()).await.is_ok());
+    f.f.calls.shutdown().await;
+
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
+    f.runner.script(
+        "session.fork_prepare",
+        vec![
+            RunnerReply::Refused(json!({"code":"fork_unsupported"})),
+            RunnerReply::Answer(json!({"fork_id":"fixture-fork-2"})),
+        ],
+    );
+    let (denied, waiter) = tokio::join!(f.token(request()), f.token(request()));
+    assert_eq!(
+        denied.unwrap_err().detail.members["reason"],
+        "fork_unsupported"
+    );
+    assert!(waiter.is_ok());
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 2);
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+    assert_eq!(f.forks("session.fork_prepare"), 2);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+    assert!(f.token(request()).await.is_ok());
+    f.f.calls.shutdown().await;
+
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
+    f.f.routing.refuse_next(json!({"code":"account_hold", "message":"fixture refusal", "detail":{"class":"transient","until_ms":2000}}));
+    let (denied, waiter) = tokio::join!(f.token(request()), f.token(request()));
+    let denied = denied.unwrap_err();
+    assert_eq!(denied.code, "routing_refused");
+    assert_eq!(denied.detail.members["routing_code"], "account_hold");
+    assert!(waiter.is_ok());
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 2);
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+    assert_eq!(f.forks("session.fork_prepare"), 2);
+    assert_eq!(f.forks("session.fork_end"), 1);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
+    assert!(f.token(request()).await.is_ok());
+    f.f.calls.shutdown().await;
+
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow()]));
+    let occupied = f.lane.acquire().unwrap();
+    let (denied, waiter) = tokio::join!(f.token(request()), f.token(request()));
+    for result in [denied, waiter] {
+        assert_eq!(result.unwrap_err().code, "realtime_lane_full");
+    }
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD, HOLD]);
+    assert_eq!(f.forks("session.fork_end"), 2);
+    assert!(f.f.routing.calls().is_empty());
+    assert!(f.f.vault.calls().is_empty());
+    drop(occupied);
+    assert!(f.token(request()).await.is_ok());
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 3);
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_create_refusal_or_lost_reply_ends_once_and_never_recreates() {
+    for (reply, code, reason) in [
+        (
+            CreateError::Refused(vendor_error(Outcome::Refused, Some("http_400"))),
+            "vendor_refused",
+            GeminiPendingEnd::CreateRefused,
+        ),
+        (
+            CreateError::Unknown(vendor_error(Outcome::Unavailable, None)),
+            "vendor_unavailable",
+            GeminiPendingEnd::CreateUnknown,
+        ),
+    ] {
+        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        *f.vendor.create_reply.lock().unwrap() = Some(reply);
+        f.vendor.hold_create.store(true, Ordering::SeqCst);
+        let first = f.token(request());
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::time::timeout(Duration::from_secs(3), f.vendor.create_entered.notified())
+            .await
+            .unwrap();
+        let waiter = f.token(request());
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        f.vendor.create_release.notify_one();
+        let (first, waiter) = tokio::join!(first, waiter);
+        assert_eq!(first.unwrap_err().code, code);
+        assert_eq!(waiter.unwrap_err().code, "call_id_reuse");
+        assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+        assert_eq!(f.lane.in_use(), 0);
+        until(|| !f.vendor.row().cleanup_pending).await;
+        assert_eq!(binding(&f.vendor.row()).end_reason, Some(reason));
+        assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+        assert!(f.vendor.mint_lifetimes.lock().unwrap().is_empty());
+        assert_eq!(f.usage_count(), 0);
+        assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
+        assert_eq!(count_route(&f.f.routing, "credential_refused"), 0);
+        assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+        assert_eq!(f.forks("session.fork_end"), 1);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gemini_malformed_mint_keeps_the_binding_for_a_matching_retry() {
+    // At the HTTP boundary the adapter revokes earlier and later expiry mismatches;
+    // both appear to the service as a malformed reply, not as a second create.
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    *f.vendor.mint_reply.lock().unwrap() = Some(vendor_error(Outcome::MalformedReply, None));
+    assert_eq!(
+        f.token(request()).await.unwrap_err().code,
+        "vendor_malformed_reply"
+    );
+    let row = f.vendor.row();
+    assert!(!row.terminal);
+    assert_eq!(binding(&row).interaction_id.as_deref(), Some(INTERACTION));
+    assert!(binding(&row).passes.is_empty());
+    let retry = f.token(request()).await.unwrap();
+    assert_eq!(retry.interaction_id.as_deref(), Some(INTERACTION));
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 2);
+    assert_eq!(binding(&f.vendor.row()).passes.len(), 1);
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.lane.in_use(), 1);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_account_evidence_is_sent_once_before_releasing_failed_setup() {
+    for create in [true, false] {
+        for status in ["http_401", "http_403"] {
+            let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+            let failure = vendor_error(Outcome::CredentialInvalid, Some(status));
+            let reason = if create {
+                *f.vendor.create_reply.lock().unwrap() = Some(CreateError::Refused(failure));
+                GeminiPendingEnd::CreateRefused
+            } else {
+                *f.vendor.mint_reply.lock().unwrap() = Some(failure);
+                GeminiPendingEnd::MintRefused
+            };
+            assert_eq!(
+                f.token(request()).await.unwrap_err().code,
+                "credential_invalid"
+            );
+            assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+            until(|| !f.vendor.row().cleanup_pending).await;
+            let row = f.vendor.row();
+            assert_eq!(binding(&row).end_reason, Some(reason));
+            let observed: Vec<_> =
+                f.f.routing
+                    .calls()
+                    .into_iter()
+                    .filter(|(method, _)| method == "route.account_observe")
+                    .map(|(_, body)| body)
+                    .collect();
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0]["kind"], "credential_refused");
+            assert_eq!(observed[0]["provider_code"], status);
+            assert_eq!(observed[1]["kind"], "run_finished");
+            assert!(observed
+                .iter()
+                .all(|body| body["admission_id"] == row.admission.admission.id));
+            assert_eq!(f.lane.in_use(), 0);
+            assert_eq!(f.usage_count(), 0);
+            assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+            f.f.calls.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_late_mint_is_not_returned_and_revokes_only_while_connectable() {
+    for (reply_at_ms, expected_revokes) in [(1_500, 1), (2_000, 0)] {
+        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        f.f.routing.set_admission_ttl_ms(497);
+        f.vendor.hold_mint.store(true, Ordering::SeqCst);
+        let request = f.token(request());
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        tokio::time::timeout(Duration::from_secs(3), f.vendor.mint_entered.notified())
+            .await
+            .unwrap();
+        f.f.clock.0.store(reply_at_ms, Ordering::SeqCst);
+        until(|| f.vendor.row().terminal && !f.vendor.row().cleanup_pending).await;
+        assert_eq!(f.lane.in_use(), 0);
+        f.vendor.mint_release.notify_one();
+        assert_eq!(request.await.unwrap_err().code, "admission_lapsed");
+        assert_eq!(f.vendor.revokes.load(Ordering::SeqCst), expected_revokes);
+        assert!(binding(&f.vendor.row()).passes.is_empty());
+        assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
+        assert_eq!(f.usage_count(), 0);
+        f.f.calls.shutdown().await;
+    }
+}

@@ -21,8 +21,17 @@ impl Calls {
         request: TokenRequest,
         lane: &Lane,
     ) -> Result<TokenAnswer, Refusal> {
-        self.token_from_route(principal, request, lane, None, Attribution::default())
-            .await
+        self.token_from_route(
+            principal,
+            request,
+            lane,
+            None,
+            Attribution::default(),
+            crate::describe::EngineCatalog::from_engines(vec![])
+                .facts
+                .token_max_ttl_ms,
+        )
+        .await
     }
 
     pub(crate) async fn token_from_route(
@@ -32,10 +41,35 @@ impl Calls {
         lane: &Lane,
         device: Option<UsageDevice>,
         budget_attribution: Attribution,
+        token_max_ttl_ms: Option<u64>,
     ) -> Result<TokenAnswer, Refusal> {
         id(&request.call_id, "call_id")?;
         id(&request.agent_id, "agent_id")?;
         id(&request.decision_id, "decision_id")?;
+        if self.uses_gemini(principal, &request)? {
+            return self
+                .gemini_token(
+                    principal,
+                    request,
+                    lane,
+                    device,
+                    budget_attribution,
+                    token_max_ttl_ms,
+                )
+                .await;
+        }
+        self.issue_openai_token(principal, request, lane, device, budget_attribution)
+            .await
+    }
+
+    pub(super) async fn issue_openai_token(
+        self: &Arc<Self>,
+        principal: &str,
+        request: TokenRequest,
+        lane: &Lane,
+        device: Option<UsageDevice>,
+        budget_attribution: Attribution,
+    ) -> Result<TokenAnswer, Refusal> {
         self.available(principal, &request.call_id)?;
         self.check_purpose_model(&request)?;
         let declared = self
@@ -167,8 +201,6 @@ impl Calls {
     }
 
     // Reserve only after catalog eligibility has been checked and before any fork or admission.
-    // The Gemini binding will call this once, for the first token only.
-    #[allow(dead_code)]
     pub(super) async fn reserve_gemini_budget(
         &self,
         principal: &str,
@@ -714,7 +746,7 @@ fn connect_url(base: &str) -> Option<String> {
     (url.len() <= 2048).then_some(url)
 }
 
-fn availability(reason: &str) -> Refusal {
+pub(super) fn availability(reason: &str) -> Refusal {
     let mut error = permanent("engine_unavailable");
     if reason == "catalog_unavailable" {
         error.detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000);

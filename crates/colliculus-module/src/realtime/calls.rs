@@ -1,4 +1,4 @@
-//! Token proofs stay in memory until a confirmed call can be recorded durably.
+//! OpenAI token setup stays in memory; Gemini reserves a durable binding before creating an interaction.
 
 use super::{permanent, Lane, Permit, StreamInputs};
 use crate::{attempt::outcome, catalog::CatalogValue, vault::effective_key};
@@ -56,11 +56,15 @@ pub struct Calls {
     key: TokenReferenceKey,
     tokens: Mutex<HashMap<String, Arc<Token>>>,
     token_budget_gate: tokio::sync::Mutex<()>,
+    gemini_claims: gemini::Claims,
+    gemini_pending: Mutex<HashMap<String, gemini::PendingResources>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
     recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(all(test, feature = "test-fakes"))]
     adapter: Mutex<Option<Arc<dyn RealtimeEngine>>>,
+    #[cfg(all(test, feature = "test-fakes"))]
+    gemini_adapter: Mutex<Option<Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>>>,
 }
 
 struct Token {
@@ -190,11 +194,15 @@ impl Calls {
             key,
             tokens: Mutex::default(),
             token_budget_gate: tokio::sync::Mutex::new(()),
+            gemini_claims: Default::default(),
+            gemini_pending: Mutex::default(),
             live: Mutex::default(),
             recovery: Mutex::default(),
             tasks: Mutex::default(),
             #[cfg(all(test, feature = "test-fakes"))]
             adapter: Mutex::default(),
+            #[cfg(all(test, feature = "test-fakes"))]
+            gemini_adapter: Mutex::default(),
         })
     }
 
@@ -581,6 +589,7 @@ impl Calls {
             }
         }
         self.tokens.lock().unwrap().clear();
+        self.gemini_pending.lock().unwrap().clear();
         self.live.lock().unwrap().clear();
     }
 }
