@@ -4,6 +4,7 @@ mod cancel;
 mod duties;
 pub(super) mod front;
 pub(super) mod handoff;
+mod recover;
 mod relay;
 mod renewal;
 mod reports;

@@ -560,12 +560,17 @@ impl Calls {
         Ok(engine)
     }
 
-    pub async fn recover(&self) -> Result<(), Refusal> {
+    pub async fn recover(self: &Arc<Self>) -> Result<(), Refusal> {
         let records = self.store.recover(self.now())?;
-        for record in records
-            .into_iter()
-            .filter(|record| matches!(record.work, Work::Call { .. }))
-        {
+        for record in records {
+            match &record.work {
+                Work::Gemini(_) => {
+                    self.recover_gemini(record)?;
+                    continue;
+                }
+                Work::Call { .. } => {}
+                _ => continue,
+            }
             let delivery = super::observations::Observations::new(&self.inputs);
             let release = delivery.begin_release(&record, None).await;
             let (released, release_done) = oneshot::channel();
