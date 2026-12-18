@@ -58,6 +58,7 @@ pub struct Calls {
     token_budget_gate: tokio::sync::Mutex<()>,
     gemini_claims: gemini::Claims,
     gemini_pending: Mutex<HashMap<String, gemini::PendingResources>>,
+    gemini_live: Mutex<HashMap<String, Arc<gemini::GeminiLive>>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
     recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -196,6 +197,7 @@ impl Calls {
             token_budget_gate: tokio::sync::Mutex::new(()),
             gemini_claims: Default::default(),
             gemini_pending: Mutex::default(),
+            gemini_live: Mutex::default(),
             live: Mutex::default(),
             recovery: Mutex::default(),
             tasks: Mutex::default(),
@@ -323,7 +325,7 @@ impl Calls {
     }
 
     pub async fn ended(
-        &self,
+        self: &Arc<Self>,
         principal: &str,
         request: CallEndedRequest,
     ) -> Result<CallEndedAnswer, Refusal> {
@@ -344,6 +346,9 @@ impl Calls {
                 answer.changed().await.map_err(|_| storage())?;
             }
         }
+        if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
+            return self.gemini_ended(record, request);
+        }
         self.store.end_call(principal, &request.call_id, self.now())
     }
 
@@ -357,10 +362,9 @@ impl Calls {
             .get(&(principal.into(), request.call_id.clone()))
             .cloned();
         let events = live.as_ref().map(|live| live.events.subscribe());
-        let record = self
-            .store
-            .call(principal, &request.call_id)?
-            .ok_or_else(|| permanent("unknown_call"))?;
+        let Some(record) = self.store.call(principal, &request.call_id)? else {
+            return self.gemini_watch(principal, &request.call_id);
+        };
         let event = if record.terminal {
             WatchType::Ended
         } else {
@@ -590,6 +594,7 @@ impl Calls {
         }
         self.tokens.lock().unwrap().clear();
         self.gemini_pending.lock().unwrap().clear();
+        self.gemini_live.lock().unwrap().clear();
         self.live.lock().unwrap().clear();
     }
 }

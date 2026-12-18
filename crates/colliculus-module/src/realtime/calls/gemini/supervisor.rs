@@ -1,0 +1,168 @@
+use super::{super::*, token::Claim};
+use crate::realtime::observations::Observations;
+use colliculus_core::{
+    budget::{self, LiveHold, MINUTE_MS},
+    realtime::GeminiEnd,
+};
+
+pub(in crate::realtime::calls) struct GeminiLive {
+    permit: Mutex<Option<Permit>>,
+    pub(in crate::realtime::calls) events: broadcast::Sender<WatchEvent>,
+    stopped: watch::Sender<bool>,
+    pub(super) renewed: Notify,
+    pub(super) renewing: tokio::sync::Mutex<()>,
+    pub(super) extending: tokio::sync::Mutex<()>,
+}
+
+impl GeminiLive {
+    pub(super) fn new(permit: Option<Permit>) -> Self {
+        Self {
+            permit: Mutex::new(permit),
+            events: broadcast::channel(16).0,
+            stopped: watch::channel(false).0,
+            renewed: Notify::new(),
+            renewing: tokio::sync::Mutex::new(()),
+            extending: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(super) fn finish(&self, answer: &CallEndedAnswer, at_ms: u64) {
+        drop(self.permit.lock().unwrap().take());
+        self.stopped.send_replace(true);
+        let _ = self.events.send(ended_event(answer, at_ms));
+    }
+
+    async fn stopped(&self) {
+        let _ = self.stopped.subscribe().wait_for(|stopped| *stopped).await;
+    }
+}
+
+impl Calls {
+    pub(super) async fn start_gemini_call(
+        self: &Arc<Self>,
+        record: Record,
+        live: Arc<GeminiLive>,
+        hold: Option<LiveHold>,
+        claim: Claim,
+    ) {
+        let start = async {
+            let stopped = live.stopped.subscribe();
+            if !*stopped.borrow() {
+                Observations::new(&self.inputs)
+                    .start(&record, stopped)
+                    .await;
+            }
+            // The claim keeps repeats behind the attach renewal, but does not
+            // keep a terminal commit behind an unresponsive routing peer.
+            let _ = self.renew_gemini_admission(&record).await;
+            drop(claim);
+        };
+        tokio::join!(
+            self.watch_gemini_lapse(&record, &live),
+            start,
+            self.extend_gemini_hold(&record, &live, hold)
+        );
+    }
+
+    async fn watch_gemini_lapse(self: &Arc<Self>, record: &Record, live: &GeminiLive) {
+        loop {
+            let delay = match self.current_gemini(record) {
+                Ok(current) if current.terminal => return,
+                Ok(current) => {
+                    let remaining = current
+                        .admission
+                        .pin
+                        .lease_valid_until_ms
+                        .saturating_sub(self.now());
+                    if remaining == 0 {
+                        match self.commit_gemini_end(&current, GeminiEnd::Lapse) {
+                            Ok(Some(_)) => return,
+                            Ok(None) => continue, // A renewal won the race with the timer.
+                            Err(_) => self.gemini_end_retry_ms(),
+                        }
+                    } else {
+                        remaining
+                    }
+                }
+                Err(_) => self.gemini_end_retry_ms(),
+            };
+            tokio::select! {
+                _ = live.stopped() => return,
+                _ = live.renewed.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
+            }
+        }
+    }
+
+    async fn extend_gemini_hold(
+        self: &Arc<Self>,
+        record: &Record,
+        live: &GeminiLive,
+        hold: Option<LiveHold>,
+    ) {
+        let Some(mut hold) = hold else { return };
+        let mut next = record.usage.started_at_ms.saturating_add(MINUTE_MS);
+        loop {
+            tokio::select! {
+                biased;
+                _ = live.stopped() => return,
+                _ = tokio::time::sleep(Duration::from_millis(next.saturating_sub(self.now()))) => {},
+            }
+            let guard = live.extending.lock().await;
+            if *live.stopped.borrow() {
+                return;
+            }
+            let now = self.now();
+            if !hold.due(now) {
+                continue;
+            }
+            next = now.saturating_add(MINUTE_MS);
+            let Ok(current) = self.current_gemini(record) else {
+                continue;
+            };
+            if current.terminal || now >= current.admission.pin.lease_valid_until_ms {
+                continue;
+            }
+            match hold.extend(now).await {
+                Ok(budget_id) => {
+                    let budget_id = budget_id.map(str::to_owned);
+                    let hold_id = hold.take_hold_id();
+                    if budget_id.is_some() || hold_id.is_some() {
+                        if let Err(error) = self.store.record_gemini_budget(
+                            &record.usage.record_id,
+                            budget_id.as_deref(),
+                            hold_id.as_deref(),
+                            self.now(),
+                        ) {
+                            if let Some(hold_id) = hold_id {
+                                let _ = self.budget.release(&hold_id).await;
+                                return;
+                            }
+                            if error.code == "call_id_reuse" {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(limit) => {
+                    drop(guard);
+                    let failure = budget::failure(&limit, self.now());
+                    while self
+                        .commit_gemini_end(record, GeminiEnd::SpendLimit(failure.clone()))
+                        .is_err()
+                    {
+                        tokio::select! {
+                            _ = live.stopped() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(self.gemini_end_retry_ms())) => {},
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn gemini_end_retry_ms(&self) -> u64 {
+        self.inputs.config.renewal_retry_ms.max(1)
+    }
+}

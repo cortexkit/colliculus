@@ -1,7 +1,7 @@
-use super::{
-    super::*,
-    token::{binding, PendingResources},
-};
+use super::{super::*, token::binding, GeminiLive};
+use colliculus_core::budget::LiveHold;
+
+type AttachedResources = (Record, Arc<GeminiLive>, Option<LiveHold>);
 
 impl Calls {
     pub(in crate::realtime::calls) async fn gemini_started(
@@ -21,8 +21,8 @@ impl Calls {
             match result {
                 Ok((answer, attached)) => {
                     let _ = send.send(Ok(answer));
-                    if let Some((record, resources)) = attached {
-                        service.start_gemini_call(record, resources, claim).await;
+                    if let Some((record, live, hold)) = attached {
+                        service.start_gemini_call(record, live, hold, claim).await;
                     }
                 }
                 Err(error) => {
@@ -37,7 +37,7 @@ impl Calls {
         &self,
         record: &Record,
         request: CallStartedRequest,
-    ) -> Result<(CallStartedAnswer, Option<(Record, PendingResources)>), Refusal> {
+    ) -> Result<(CallStartedAnswer, Option<AttachedResources>), Refusal> {
         // The expiry task can end a pending binding while a token request holds
         // the per-call lock. Use the resource lock shared with expiry for the
         // durable attach and transfer, so expiry cannot take the same resources.
@@ -77,6 +77,7 @@ impl Calls {
         let answer =
             CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
         let vendor_session_id = request.vendor_session_id.clone();
+        let mut live_calls = self.gemini_live.lock().unwrap();
         let attached = self.store.attach_gemini(
             id,
             CallBinding {
@@ -90,7 +91,9 @@ impl Calls {
         if let Some(hold) = &mut resources.hold {
             hold.admitted(&attached.admission.account.credential_id, now);
         }
-        Ok((answer, Some((attached, resources))))
+        let live = Arc::new(GeminiLive::new(resources.permit));
+        live_calls.insert(id.clone(), live.clone());
+        Ok((answer, Some((attached, live, resources.hold))))
     }
 }
 

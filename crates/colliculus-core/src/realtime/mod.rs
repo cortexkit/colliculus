@@ -3,7 +3,11 @@
 
 use crate::store::Migration;
 use cortexkit_role_media::{
-    realtime::{CallEndedAnswer, CallStartedAnswer, CallStartedRequest, RealtimePurpose},
+    errors::Failure,
+    realtime::{
+        CallEndedAnswer, CallEndedRequest, CallReportBody, CallStartedAnswer, CallStartedRequest,
+        RealtimePurpose,
+    },
     usage::UsageRecord,
 };
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
@@ -63,6 +67,28 @@ pub struct GeminiBinding {
     pub end_reason: Option<GeminiPendingEnd>,
     pub slot_pending: bool,
     pub cancel: Option<GeminiCancel>,
+    /// Keep accepted report bodies in application order so a repeated transcript
+    /// line ID keeps its first text even when report sequences arrive out of order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<CallReportBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_answer: Option<CallEndedAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_cleanup: Option<GeminiVoiceCleanup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeminiVoiceCleanup {
+    pub transcript_pending: bool,
+    pub lease_end_pending: bool,
+    pub purge_pending: bool,
+}
+
+pub enum GeminiEnd<'a> {
+    Phone(&'a CallEndedRequest),
+    Lapse,
+    SpendLimit(Failure),
+    Restart,
 }
 
 fn is_zero(value: &u64) -> bool {

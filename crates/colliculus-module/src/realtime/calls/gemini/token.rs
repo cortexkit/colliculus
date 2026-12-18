@@ -184,7 +184,7 @@ impl Calls {
             .await
     }
 
-    fn gemini_engine(&self) -> Result<Arc<dyn GeminiLiveEngine>, Refusal> {
+    pub(super) fn gemini_engine(&self) -> Result<Arc<dyn GeminiLiveEngine>, Refusal> {
         #[cfg(all(test, feature = "test-fakes"))]
         if let Some(engine) = self.gemini_adapter.lock().unwrap().clone() {
             return Ok(engine);

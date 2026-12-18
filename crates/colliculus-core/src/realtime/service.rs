@@ -1,6 +1,7 @@
 use super::{
-    CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty, GeminiPass, GeminiPendingEnd,
-    GeminiSetup, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
+    CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty, GeminiEnd, GeminiPass,
+    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, Record, ResponseReport, ResponseSide,
+    TokenReferenceKey, Work,
 };
 use crate::{
     store::Store,
@@ -8,7 +9,7 @@ use crate::{
 };
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
-    realtime::{CallEndedAnswer, CallStatus, RealtimePurpose},
+    realtime::{CallEndedAnswer, CallReportBody, CallStatus, RealtimePurpose},
     usage::{
         check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
         Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
@@ -194,6 +195,9 @@ impl RealtimeStore {
                 end_reason: None,
                 slot_pending: false,
                 cancel: None,
+                reports: Vec::new(),
+                ended_answer: None,
+                voice_cleanup: None,
             })),
         )?;
         record.forks.push(setup.fork);
@@ -383,6 +387,123 @@ impl RealtimeStore {
                 GeminiDuty::Cancel => binding.cancel = None,
             }
             Ok(())
+        })
+    }
+
+    /// Persist an applied report before acknowledging it. An ended call acknowledges
+    /// without inspecting the body, even if its stored text has already been purged.
+    pub fn apply_gemini_report(
+        &self,
+        record_id: &str,
+        body: CallReportBody,
+        now_ms: u64,
+    ) -> Result<bool, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if gemini(&mut record)?.attached.is_none() {
+                return Err(refuse("unknown_call"));
+            }
+            if record.terminal {
+                return Ok(false);
+            }
+            let reports = &mut gemini(&mut record)?.reports;
+            if let Some(previous) = reports.iter().find(|report| report.seq == body.seq) {
+                return if previous == &body {
+                    Ok(false)
+                } else {
+                    Err(invalid_field("seq"))
+                };
+            }
+            body.validate()
+                .map_err(|error| invalid_field(error.field.as_deref().unwrap_or("params")))?;
+            reports.push(body);
+            save_gemini(tx, &mut record, now_ms)?;
+            Ok(true)
+        })
+    }
+
+    /// The caller that commits owns teardown. A lapse may lose to a renewal;
+    /// a phone end never reapplies final reports after the first commit.
+    pub fn end_attached_gemini(
+        &self,
+        record_id: &str,
+        cause: GeminiEnd<'_>,
+        now_ms: u64,
+        read_usage: impl FnOnce(&[CallReportBody]) -> (Vec<Measurement>, bool),
+    ) -> Result<Option<(Record, bool)>, Refusal> {
+        self.usage_transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            let terminal = record.terminal;
+            let bound = record.admission.pin.lease_valid_until_ms;
+            let binding = gemini(&mut record)?;
+            if binding.attached.is_none() {
+                return Err(invalid());
+            }
+            if terminal {
+                return Ok((Some((record, false)), false));
+            }
+            let failure = match cause {
+                GeminiEnd::Lapse if now_ms < bound => return Ok((None, false)),
+                GeminiEnd::Lapse => None,
+                GeminiEnd::Phone(request) => {
+                    request.validate().map_err(|error| {
+                        invalid_field(error.field.as_deref().unwrap_or("params"))
+                    })?;
+                    let mut reports: Vec<_> = request
+                        .final_report
+                        .iter()
+                        .flat_map(|final_report| &final_report.reports)
+                        .collect();
+                    reports.sort_by_key(|report| report.seq);
+                    let mut applied: std::collections::BTreeSet<_> =
+                        binding.reports.iter().map(|report| report.seq).collect();
+                    for report in reports {
+                        if applied.insert(report.seq) {
+                            binding.reports.push(report.clone());
+                        }
+                    }
+                    None
+                }
+                GeminiEnd::SpendLimit(failure) => Some(failure),
+                GeminiEnd::Restart => Some(Failure::new(
+                    "module_restarted".into(),
+                    RefusalClass::Transient,
+                    "module restarted during call".into(),
+                )),
+            };
+            let (measurements, incomplete) = read_usage(&binding.reports);
+            let mut answer = CallEndedAnswer::new(
+                binding
+                    .attached
+                    .as_ref()
+                    .ok_or_else(storage)?
+                    .answer
+                    .call_id
+                    .clone(),
+                CallStatus::Ended,
+            );
+            answer.failure.clone_from(&failure);
+            binding.ended_answer = Some(answer.clone());
+            binding.slot_pending = true;
+            binding.cancel = binding.interaction_id.as_ref().map(|_| cancel_from(now_ms));
+            binding.voice_cleanup = Some(GeminiVoiceCleanup {
+                transcript_pending: true,
+                lease_end_pending: true,
+                purge_pending: true,
+            });
+            record.terminal = true;
+            record.usage.finished_at_ms = now_ms;
+            // The usage contract allows incomplete usage only on ended calls.
+            // The terminal answer carries the end failure separately.
+            record.usage.status = UsageStatus::Ended;
+            record.usage.failure = None;
+            record.usage.measurements = measurements;
+            record.usage.incomplete = incomplete;
+            remember_end(tx, &record.usage.principal, &answer, now_ms)?;
+            save_gemini(tx, &mut record, now_ms)?;
+            let wrote_usage = publish(tx, &mut record, now_ms)?;
+            save_gemini(tx, &mut record, now_ms)?;
+            Ok((Some((record, true)), wrote_usage))
         })
     }
 
@@ -645,27 +766,6 @@ impl RealtimeStore {
         admission: AccountForAnswer,
         renewal_sequence: u64,
     ) -> Result<(), Refusal> {
-        self.store_admission(record_id, admission, renewal_sequence, None)
-            .map(|_| ())
-    }
-
-    pub fn update_gemini_admission(
-        &self,
-        record_id: &str,
-        admission: AccountForAnswer,
-        renewal_sequence: u64,
-        now_ms: u64,
-    ) -> Result<Record, Refusal> {
-        self.store_admission(record_id, admission, renewal_sequence, Some(now_ms))
-    }
-
-    fn store_admission(
-        &self,
-        record_id: &str,
-        admission: AccountForAnswer,
-        renewal_sequence: u64,
-        gemini_now_ms: Option<u64>,
-    ) -> Result<Record, Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             if record.terminal
@@ -677,17 +777,64 @@ impl RealtimeStore {
             }
             record.admission = admission;
             record.renewal_sequence = renewal_sequence;
-            if let Some(now_ms) = gemini_now_ms {
-                let binding = gemini(&mut record)?;
-                if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+            save(tx, &record)
+        })
+    }
+
+    pub fn update_gemini_admission(
+        &self,
+        record_id: &str,
+        admission: AccountForAnswer,
+        renewal_sequence: u64,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let binding = gemini(record)?;
+            if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+                return Err(invalid());
+            }
+            // A renewal already on the wire may advance the pin used for finish,
+            // but must not reopen an ended call or rewrite its terminal answer or usage.
+            if record.admission_release_attempted
+                || record.admission_released
+                || record.admission.admission.id != admission.admission.id
+                || record.admission.account != admission.account
+                || renewal_sequence <= record.renewal_sequence
+            {
+                return Err(invalid());
+            }
+            record.admission = admission;
+            record.renewal_sequence = renewal_sequence;
+            Ok(())
+        })
+    }
+
+    /// An extension can acquire the first hold if the budget service was
+    /// unavailable at setup. Transfer it to the record only while the call is active.
+    pub fn record_gemini_budget(
+        &self,
+        record_id: &str,
+        budget_id: Option<&str>,
+        hold_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            let binding = gemini(record)?;
+            if let Some(hold_id) = hold_id {
+                if binding.hold_id.is_some() {
                     return Err(invalid());
                 }
-                save_gemini(tx, &mut record, now_ms)?;
-            } else {
-                save(tx, &record)?;
+                binding.hold_id = Some(hold_id.into());
             }
-            Ok(record)
+            if let Some(budget_id) = budget_id {
+                record.usage.budget_request_id = Some(budget_id.into());
+            }
+            Ok(())
         })
+        .map(|_| ())
     }
 
     pub fn finish_stream(
@@ -1086,7 +1233,7 @@ fn update_side(
 fn publish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     let mut records = vec![record.usage.clone()];
     records.extend(record.transcription_usage.clone());
-    if matches!(record.work, Work::Call { .. }) {
+    if matches!(record.work, Work::Call { .. } | Work::Gemini(_)) {
         check_call_usage_records(&records).map_err(|_| invalid())?;
     }
     let mut repaired = false;
@@ -1157,7 +1304,8 @@ fn save_gemini(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result
     let duties = !binding.passes.is_empty()
         || binding.hold_id.is_some()
         || binding.cancel.is_some()
-        || binding.slot_pending;
+        || binding.slot_pending
+        || binding.voice_cleanup.is_some();
     record.cleanup_pending =
         record.terminal && (duties || !record.admission_released || !record.forks.is_empty());
     write(tx, record)
@@ -1275,6 +1423,16 @@ fn add_decimal(left: &str, right: &str) -> Result<String, Refusal> {
 
 fn invalid() -> Refusal {
     refuse("invalid_usage_record")
+}
+
+fn invalid_field(field: &str) -> Refusal {
+    Refusal::new(
+        "invalid_params".into(),
+        "invalid call report".into(),
+        RefusalDetail::new(RefusalClass::Permanent).with_members(std::collections::BTreeMap::from(
+            [("field".into(), field.into())],
+        )),
+    )
 }
 
 fn refuse(code: &str) -> Refusal {

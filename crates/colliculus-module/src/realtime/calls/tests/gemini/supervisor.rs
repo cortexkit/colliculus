@@ -1,0 +1,506 @@
+use super::{
+    super::*,
+    attach::start,
+    binding::binding,
+    front::{request, CALL, PRINCIPAL},
+    token::{allow, count_route, routed_token, TokenFixture, EXTENDED_TTL, HOLD, INTERACTION, NOW},
+    usage::{counts, probe, PROBE_COUNTS},
+};
+use crate::{
+    budget::tests::{limit, Fake as BudgetFake},
+    peers::{fake::RoutingPeerFake, PeerError, PeerTransport, RoutingClient},
+};
+use colliculus_core::realtime::GeminiEnd;
+use colliculus_engines::gemini_live::{
+    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
+    PassLifetime, RevokeId,
+};
+use cortexkit_role_budget::Verdict;
+
+async fn tick(f: &TokenFixture, now: u64) {
+    let delta = now - f.f.calls.now();
+    f.f.clock.0.store(now, Ordering::SeqCst);
+    f.f.routing.advance_clock(delta);
+    tokio::time::advance(Duration::from_millis(delta)).await;
+    tokio::task::yield_now().await;
+}
+
+async fn attach(f: &TokenFixture, pass: &TokenAnswer) -> CallWatch {
+    f.f.calls
+        .started(PRINCIPAL, start(pass, INTERACTION))
+        .await
+        .unwrap();
+    let watch =
+        f.f.calls
+            .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
+            .unwrap();
+    assert_eq!(watch.initial.event_type, WatchType::Started);
+    watch
+}
+
+async fn end(f: &TokenFixture) -> CallEndedAnswer {
+    f.f.calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap()
+}
+
+async fn closed(watch: &mut CallWatch) -> WatchEvent {
+    let event = tokio::time::timeout(Duration::from_secs(3), watch.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.event_type, WatchType::Ended);
+    assert!(matches!(
+        watch.events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+    ));
+    event
+}
+
+async fn torn_down(f: &TokenFixture) {
+    until(|| {
+        let record = f.vendor.row();
+        let binding = binding(&record);
+        record.terminal
+            && record.admission_released
+            && record.forks.is_empty()
+            && binding.passes.is_empty()
+            && binding.hold_id.is_none()
+            && !binding.slot_pending
+            && binding.cancel.is_none()
+    })
+    .await;
+    assert_eq!(f.lane.in_use(), 0);
+    assert_eq!(f.usage_count(), 1);
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
+    assert_eq!(f.forks("session.fork_end"), 1);
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+}
+
+struct CountRevokes {
+    vendor: Arc<dyn GeminiLiveEngine>,
+    revokes: AtomicUsize,
+}
+
+impl CountRevokes {
+    fn install(f: &mut TokenFixture) -> Arc<Self> {
+        let vendor = Arc::new(Self {
+            vendor: f.vendor.clone(),
+            revokes: AtomicUsize::new(0),
+        });
+        *Arc::get_mut(&mut f.f.calls)
+            .unwrap()
+            .gemini_adapter
+            .get_mut()
+            .unwrap() = Some(vendor.clone());
+        vendor
+    }
+}
+
+#[async_trait]
+impl GeminiLiveEngine for CountRevokes {
+    async fn create(&self, request: CreateRequest<'_>) -> Result<String, CreateError> {
+        self.vendor.create(request).await
+    }
+
+    async fn mint(
+        &self,
+        request: InteractionRequest<'_>,
+        lifetime: PassLifetime,
+    ) -> Result<MintedPass, EngineFailure> {
+        self.vendor.mint(request, lifetime).await
+    }
+
+    async fn revoke(
+        &self,
+        request: InteractionRequest<'_>,
+        id: &RevokeId,
+    ) -> Result<(), EngineFailure> {
+        self.revokes.fetch_add(1, Ordering::SeqCst);
+        self.vendor.revoke(request, id).await
+    }
+
+    async fn cancel(
+        &self,
+        request: InteractionRequest<'_>,
+    ) -> Result<CancelOutcome, EngineFailure> {
+        self.vendor.cancel(request).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat() {
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
+    let vendor = CountRevokes::install(&mut f);
+    let handler = f.handler(15_000).await;
+    let pass = routed_token(&handler, request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    until(|| f.vendor.row().renewal_sequence == 1).await;
+    let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
+    assert_eq!(lease, NOW + EXTENDED_TTL);
+
+    tick(&f, NOW + 60_000).await;
+    f.budget.wait_for_calls(2).await;
+    {
+        let requests = f.budget.requests.lock().unwrap();
+        assert_eq!(requests[1].hold_id.as_deref(), Some(HOLD));
+        assert_eq!(requests[1].est_cost_nanos, requests[0].est_cost_nanos);
+        assert_eq!(
+            requests[1].request_id,
+            format!("{}:minute-1", requests[0].request_id)
+        );
+    }
+    tick(&f, NOW + 90_000).await;
+    assert!(watch.events.try_recv().is_err());
+    assert!(!f.vendor.row().terminal);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
+    let row = f.vendor.row();
+    assert!(f
+        .f
+        .calls
+        .store
+        .apply_gemini_report(&row.usage.record_id, probe(9), f.f.calls.now())
+        .unwrap());
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
+
+    tick(&f, lease - 1).await;
+    assert!(!f.vendor.row().terminal);
+    tick(&f, lease).await;
+    assert!(closed(&mut watch).await.failure.is_none());
+    assert_eq!(f.vendor.row().usage.finished_at_ms, lease);
+    assert!(!f.vendor.row().usage.incomplete);
+    assert_eq!(counts(&f.vendor.row().usage.measurements), PROBE_COUNTS);
+    assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+    torn_down(&f).await;
+    assert_eq!(vendor.revokes.load(Ordering::SeqCst), 0);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_repeats_rearm_the_lapse_timer_without_reattaching() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow(), allow()]));
+    let mut pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    until(|| f.vendor.row().renewal_sequence == 1).await;
+    for sequence in 2..=8 {
+        let now = f.f.calls.now();
+        tick(&f, now + (pass.expires_at_ms - now) / 2).await;
+        pass = f.token(request()).await.unwrap();
+        assert_eq!(pass.interaction_id.as_deref(), Some(INTERACTION));
+        let row = f.vendor.row();
+        assert_eq!(row.renewal_sequence, sequence);
+        assert_eq!(
+            row.admission.pin.lease_valid_until_ms,
+            f.f.calls.now() + EXTENDED_TTL
+        );
+        assert!(watch.events.try_recv().is_err());
+        assert_eq!(f.lane.in_use(), 1);
+    }
+    assert!(f.f.calls.now() > NOW + EXTENDED_TTL);
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(count_route(&f.f.routing, "admission_started"), 1);
+    assert!(end(&f).await.failure.is_none());
+    closed(&mut watch).await;
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_terminal_transaction_rolls_back_final_reports_answer_and_duties_on_feed_error() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    until(|| f.vendor.row().renewal_sequence == 1).await;
+    let row = f.vendor.row();
+    let store = &f.f.calls.store;
+    let mut initial = probe(1);
+    initial.usage[0]["usage"]["total_thought_tokens"] = json!(1000);
+    assert!(store
+        .apply_gemini_report(&row.usage.record_id, initial, NOW)
+        .unwrap());
+    let mut conflict = probe(1);
+    conflict.usage[0]["usage"]["total_thought_tokens"] = json!(100);
+    let later_status = CallReportBody::new(
+        3,
+        vec![
+            json!({"event_type":"interaction.status_update", "usage": {"total_thought_tokens": 9}}),
+        ],
+        vec![],
+        vec![],
+    );
+    let request = CallEndedRequest::new(CALL.into()).with_final_report(FinalReport::new(vec![
+        later_status,
+        conflict,
+        probe(2),
+    ]));
+    let sql = |statement| {
+        f.f.calls
+            .inputs
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch(statement)
+            .unwrap()
+    };
+    sql("CREATE TRIGGER reject_gemini_usage BEFORE INSERT ON usage_entries BEGIN SELECT RAISE(FAIL, 'fixture failure'); END;");
+    assert!(f.f.calls.ended(PRINCIPAL, request.clone()).await.is_err());
+    assert!(store.call_ended_answer(PRINCIPAL, CALL).unwrap().is_none());
+    assert!(!f.vendor.row().terminal);
+    assert_eq!(binding(&f.vendor.row()).reports.len(), 1);
+    assert!(binding(&f.vendor.row()).voice_cleanup.is_none());
+    assert_eq!(f.usage_count(), 0);
+    assert_eq!(f.lane.in_use(), 1);
+    assert!(watch.events.try_recv().is_err());
+    sql("DROP TRIGGER reject_gemini_usage");
+
+    let answer = f.f.calls.ended(PRINCIPAL, request).await.unwrap();
+    closed(&mut watch).await;
+    let row = f.vendor.row();
+    let binding = binding(&row);
+    assert_eq!(
+        binding
+            .reports
+            .iter()
+            .map(|report| report.seq)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        binding.reports[0].usage[0]["usage"]["total_thought_tokens"],
+        1000
+    );
+    assert_eq!(counts(&row.usage.measurements), PROBE_COUNTS);
+    assert!(!row.usage.incomplete);
+    assert_eq!(row.usage.provider, "google");
+    assert_eq!(row.usage.model, "gemini-live-1");
+    assert_eq!(row.usage.call_id.as_deref(), Some(CALL));
+    assert_eq!(row.usage.decision_id.as_deref(), Some("invented-decision"));
+    assert_eq!(
+        row.usage.auth_method,
+        Some(cortexkit_role_media::usage::AuthMethod::ApiKey)
+    );
+    let duties = binding.voice_cleanup.as_ref().unwrap();
+    assert!(duties.transcript_pending && duties.lease_end_pending && duties.purge_pending);
+    assert_eq!(end(&f).await, answer);
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}
+
+struct LateRenewal {
+    delegate: RoutingPeerFake,
+    store: RealtimeStore,
+    move_account: bool,
+    entered: Notify,
+    resume: Notify,
+    start_attempts: Mutex<Vec<Value>>,
+    release: Mutex<Vec<AccountForAnswer>>,
+}
+
+impl LateRenewal {
+    fn install(f: &mut TokenFixture, move_account: bool) -> Arc<Self> {
+        let route = Arc::new(Self {
+            delegate: RoutingPeerFake::new(f.f.routing.clone()),
+            store: RealtimeStore::new(f.f.calls.inputs.store.clone()),
+            move_account,
+            entered: Notify::new(),
+            resume: Notify::new(),
+            start_attempts: Mutex::default(),
+            release: Mutex::default(),
+        });
+        let inputs = &mut Arc::get_mut(&mut f.f.calls).unwrap().inputs;
+        inputs.routing = Arc::new(RoutingClient::new(route.clone()));
+        inputs.config.renewal_retry_ms = 25;
+        route
+    }
+}
+
+#[async_trait]
+impl PeerTransport for LateRenewal {
+    async fn call(&self, method: &str, body: Value) -> Result<Vec<u8>, PeerError> {
+        if method == "route.account_observe" && body["kind"] == "admission_started" {
+            let mut attempts = self.start_attempts.lock().unwrap();
+            attempts.push(body.clone());
+            if attempts.len() == 1 {
+                return Err(PeerError::Unavailable);
+            }
+        }
+        if method == "route.account_observe" && body["kind"] == "run_finished" {
+            let current = self
+                .store
+                .gemini_binding(PRINCIPAL, CALL)
+                .unwrap()
+                .unwrap()
+                .admission;
+            assert_eq!(body["admission_id"], current.admission.id);
+            self.release.lock().unwrap().push(current);
+        }
+        if method == "route.account_for"
+            && body["mode"] == "renew"
+            && body["admission_id"].as_str().unwrap().ends_with("/renew/2")
+        {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            if self.move_account {
+                let mut answer = self
+                    .store
+                    .gemini_binding(PRINCIPAL, CALL)
+                    .unwrap()
+                    .unwrap()
+                    .admission;
+                answer.account.account_id = "invented-other-account".into();
+                return cortexkit_role_routing::wire::reply_body(&answer)
+                    .map_err(|_| PeerError::InvalidReply);
+            }
+        }
+        self.delegate.call(method, body).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal() {
+    for (spend, move_account) in [(false, false), (true, false), (false, true)] {
+        let mut f = TokenFixture::new(
+            1,
+            BudgetFake::new([
+                allow(),
+                Verdict::Pending {
+                    limit: limit(),
+                    card_id: "invented-card".into(),
+                },
+            ]),
+        );
+        let route = LateRenewal::install(&mut f, move_account);
+        let pass = f.token(request()).await.unwrap();
+        let mut watch = attach(&f, &pass).await;
+        until(|| f.vendor.row().renewal_sequence == 1).await;
+        {
+            let attempts = route.start_attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0], attempts[1]);
+        }
+        if spend {
+            tick(&f, NOW + 59_999).await;
+        }
+        let prior = f.vendor.row();
+        let mut report = probe(9);
+        if spend {
+            report.usage[0]["event_type"] = json!("interaction.status_update");
+        }
+        assert!(f
+            .f
+            .calls
+            .store
+            .apply_gemini_report(&prior.usage.record_id, report, f.f.calls.now())
+            .unwrap());
+        let mut repeat = Box::pin(f.token(request()));
+        assert!(futures_util::poll!(&mut repeat).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), route.entered.notified())
+            .await
+            .unwrap();
+
+        if spend {
+            tick(&f, NOW + 60_000).await;
+        } else {
+            assert!(end(&f).await.failure.is_none());
+        }
+        let event = closed(&mut watch).await;
+        assert_eq!(
+            event.failure.as_ref().map(|failure| failure.code.as_str()),
+            spend.then_some("spend_limit_reached")
+        );
+        assert_eq!(f.lane.in_use(), 0);
+        assert_eq!(f.usage_count(), 1);
+        assert_eq!(
+            f.budget.requests.lock().unwrap().len(),
+            if spend { 2 } else { 1 }
+        );
+        assert_eq!(counts(&f.vendor.row().usage.measurements), PROBE_COUNTS);
+        assert_eq!(f.vendor.row().usage.incomplete, spend);
+        assert!(route.release.lock().unwrap().is_empty());
+        assert_eq!(f.forks("session.fork_end"), 0);
+        route.resume.notify_one();
+        assert_eq!(repeat.await.unwrap_err().code, "call_id_reuse");
+        assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
+        torn_down(&f).await;
+        {
+            let released = route.release.lock().unwrap();
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].admission.id, prior.admission.admission.id);
+            assert_eq!(released[0].pin == prior.admission.pin, move_account);
+            assert_eq!(released[0].account, prior.admission.account);
+        }
+        assert_eq!(end(&f).await.failure, event.failure);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn gemini_late_remint_is_revoked_without_reopening_committed_teardown() {
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let vendor = CountRevokes::install(&mut f);
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    f.vendor.hold_mint.store(true, Ordering::SeqCst);
+    let mut repeat = Box::pin(f.token(request()));
+    assert!(futures_util::poll!(&mut repeat).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), f.vendor.mint_entered.notified())
+        .await
+        .unwrap();
+    let answer = end(&f).await;
+    closed(&mut watch).await;
+    // Neither the release nor the fork end is held behind a vendor mint.
+    torn_down(&f).await;
+    assert_eq!(vendor.revokes.load(Ordering::SeqCst), 1);
+    f.vendor.mint_release.notify_one();
+    assert_eq!(repeat.await.unwrap_err().code, "call_id_reuse");
+    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 2);
+    torn_down(&f).await;
+    assert_eq!(vendor.revokes.load(Ordering::SeqCst), 2);
+    assert_eq!(end(&f).await, answer);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_restart_commits_returned_attached_record_with_the_same_usage_reader() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let pass = f.token(request()).await.unwrap();
+    attach(&f, &pass).await;
+    until(|| f.vendor.row().renewal_sequence == 1).await;
+    let row = f.vendor.row();
+    let store = &f.f.calls.store;
+    assert!(store
+        .apply_gemini_report(&row.usage.record_id, probe(9), NOW)
+        .unwrap());
+    let mut older = probe(2);
+    older.usage[0]["usage"]["total_thought_tokens"] = json!(1);
+    assert!(store
+        .apply_gemini_report(&row.usage.record_id, older, NOW)
+        .unwrap());
+    f.f.calls.shutdown().await;
+
+    let mut records = store.recover(NOW).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(f.usage_count(), 0);
+    let record = records.pop().unwrap();
+    assert!(!record.terminal);
+    let answer =
+        f.f.calls
+            .commit_gemini_end(&record, GeminiEnd::Restart)
+            .unwrap()
+            .unwrap();
+    assert_eq!(answer.failure.as_ref().unwrap().code, "module_restarted");
+    let watch =
+        f.f.calls
+            .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
+            .unwrap();
+    assert_eq!(watch.initial.event_type, WatchType::Ended);
+    assert_eq!(watch.initial.failure, answer.failure);
+    let after = f.vendor.row();
+    assert_eq!(counts(&after.usage.measurements), PROBE_COUNTS);
+    assert!(!after.usage.incomplete);
+    assert_eq!(end(&f).await, answer);
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}

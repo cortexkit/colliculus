@@ -1,4 +1,5 @@
 use super::super::{runtime, Calls};
+use super::GeminiLive;
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
 use colliculus_engines::gemini_live::{GeminiLiveEngine, InteractionRequest, RevokeId};
@@ -9,6 +10,15 @@ impl Calls {
         self: &Arc<Self>,
         record: Record,
         engine: Option<Arc<dyn GeminiLiveEngine>>,
+    ) {
+        self.resume_gemini_duties_with_live(record, engine, None);
+    }
+
+    pub(super) fn resume_gemini_duties_with_live(
+        self: &Arc<Self>,
+        record: Record,
+        engine: Option<Arc<dyn GeminiLiveEngine>>,
+        live: Option<Arc<GeminiLive>>,
     ) {
         let Work::Gemini(binding) = &record.work else {
             return;
@@ -28,8 +38,30 @@ impl Calls {
             let Work::Gemini(binding) = &record.work else {
                 return;
             };
-            let release = service.release_gemini_and_end_forks(&record);
+            let release = async {
+                let current = if let Some(live) = &live {
+                    let _renewing = live.renewing.lock().await;
+                    // Finish must use the newest same-account pin even when
+                    // routing returned it after the call's usage committed.
+                    loop {
+                        if let Ok(current) = service.current_gemini(&record) {
+                            break current;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            service.inputs.config.renewal_retry_ms.max(1),
+                        ))
+                        .await;
+                    }
+                } else {
+                    record.clone()
+                };
+                service.release_gemini_and_end_forks(&current).await;
+            };
             let hold = async {
+                let _extending = match &live {
+                    Some(live) => Some(live.extending.lock().await),
+                    None => None,
+                };
                 if let Some(hold_id) = &binding.hold_id {
                     if service.budget.release(hold_id).await.is_ok() {
                         service.complete_gemini_duty(&record, GeminiDuty::Hold);
