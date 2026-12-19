@@ -1,5 +1,5 @@
-use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL};
-use colliculus_engines::{gemini_live, openai::realtime::CALL_VOICES};
+use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GPT_LIVE_CALL_MODEL};
+use colliculus_engines::{gemini_live, openai::realtime::CALL_VOICES, openai_live};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use subc_client_rs::config::Schema;
@@ -57,6 +57,7 @@ pub(super) fn document() -> Value {
             "call_model": picker("Call model", "The model you talk with on calls with a Fonso.", DEFAULT_CALL_MODEL, &[
                 (DEFAULT_CALL_MODEL, "OpenAI GPT-Realtime 2.1"),
                 (GEMINI_CALL_MODEL, "Google Gemini Live 1"),
+                (GPT_LIVE_CALL_MODEL, "OpenAI GPT-Live 1.2"),
             ]),
             "voice_front_voice": voice_picker(
                 "Call voice", "The voice you hear on calls with OpenAI's voice model.",
@@ -65,6 +66,10 @@ pub(super) fn document() -> Value {
             "gemini_call_voice": voice_picker(
                 "Gemini call voice", "The voice you hear on calls with a Fonso using Google Gemini Live 1.",
                 gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_CALL_MODEL,
+            ),
+            "gpt_live_call_voice": voice_picker(
+                "GPT-Live call voice", "The voice you hear on calls with a Fonso using OpenAI GPT-Live 1.2.",
+                openai_live::DEFAULT_VOICE, openai_live::CALL_VOICES, GPT_LIVE_CALL_MODEL,
             ),
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,

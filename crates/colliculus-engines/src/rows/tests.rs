@@ -392,6 +392,7 @@ fn compiled_batch_rows_match_pinned_catalog_and_request_urls() {
                 Family::Elevenlabs => "elevenlabs.text_to_speech",
                 Family::GeminiInteractions => "google.interactions",
                 Family::GeminiLive => "google.interactions",
+                Family::OpenaiLive => panic!("the pinned catalog fixture predates GPT-Live"),
                 Family::Fal => "fal.queue",
                 Family::Replicate
                 | Family::Speechmatics
@@ -551,6 +552,63 @@ fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
         let mut row = serde_json::to_value(row).unwrap();
         row[field] = invalid;
         assert!(parse_rows(&[&json!([row]).to_string()]).is_err());
+    }
+}
+
+#[test]
+fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_model() {
+    let rows = parse_rows(&[OPENAI_LIVE_ROWS]).unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected one GPT-Live row")
+    };
+    assert_eq!(
+        row.key(),
+        (Kind::Realtime, "openai".into(), "gpt-live-1.2".into())
+    );
+    assert_eq!(row.family, Family::OpenaiLive);
+    assert_eq!(serde_json::to_value(row).unwrap()["family"], "openai_live");
+    assert_eq!(row.purposes, [RealtimePurpose::VoiceFront]);
+    assert!(!row.engine.local);
+    assert_eq!(row.transcription_model, None);
+    assert_eq!(
+        row.rate_keys,
+        ["rate.input_audio.per_second", "rate.input_video.per_second"]
+    );
+    assert_eq!(row.path, "live/sessions");
+    assert_eq!(
+        request_url(seed_wire_api("openai").unwrap(), row),
+        "https://api.openai.com/v1/live/sessions"
+    );
+    // Today's client-secret path and the Gemini path must never pick it up.
+    assert!(row.realtime_adapter(Duration::from_secs(1)).is_none());
+    assert!(row.gemini_live_adapter(Duration::from_secs(1)).is_none());
+
+    let compiled = compiled_rows().unwrap();
+    assert_eq!(
+        compiled
+            .iter()
+            .filter(|row| row.family == Family::OpenaiLive)
+            .map(EngineRow::key)
+            .collect::<Vec<_>>(),
+        [row.key()]
+    );
+
+    for (field, invalid) in [
+        ("purposes", json!(["dictation"])),
+        ("purposes", json!(["voice_front", "dictation"])),
+        ("transcription_model", json!("gpt-live-transcribe")),
+        ("provider", json!("openai-platform")),
+        ("model", json!("gpt-realtime-2.1")),
+        ("path", json!("realtime/client_secrets")),
+        ("local", json!(true)),
+        ("kind", json!("transcribe")),
+    ] {
+        let mut row = serde_json::to_value(row).unwrap();
+        row[field] = invalid.clone();
+        assert!(
+            parse_rows(&[&json!([row]).to_string()]).is_err(),
+            "accepted {field} {invalid}"
+        );
     }
 }
 

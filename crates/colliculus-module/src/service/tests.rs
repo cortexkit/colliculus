@@ -689,6 +689,10 @@ fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() 
 }
 
 fn expected_gemini_consumer_slot() -> Value {
+    voice_front_slot(json!(["google/gemini-live-1"]))
+}
+
+fn voice_front_slot(ladder: Value) -> Value {
     let mut slot = expected_consumer_slot();
     let voice = slot["consumers"]
         .as_array_mut()
@@ -696,8 +700,46 @@ fn expected_gemini_consumer_slot() -> Value {
         .iter_mut()
         .find(|consumer| consumer["name"] == "colliculus.voice_front_token")
         .unwrap();
-    voice["ladder"] = json!(["google/gemini-live-1"]);
+    voice["ladder"] = ladder;
     slot
+}
+
+/// With GPT-Live in the inventory, the voice-front ladder still follows the
+/// call model alone, and the dictation ladder never changes.
+#[test]
+fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
+    use colliculus_engines::rows::compiled_rows;
+
+    let row = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.provider == "openai" && row.engine.model == "gpt-live-1.2")
+        .expect("GPT-Live is in the startup inventory");
+    let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
+    for (model, expected) in [
+        ("openai/gpt-realtime-2.1", expected_consumer_slot()),
+        ("google/gemini-live-1", expected_gemini_consumer_slot()),
+        (
+            crate::config::GPT_LIVE_CALL_MODEL,
+            voice_front_slot(json!([
+                "openai-platform/gpt-live-1.2",
+                "openai/gpt-live-1.2"
+            ])),
+        ),
+    ] {
+        let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
+        let handler =
+            Handler::with_catalog(services, catalog.clone()).with_call_model(model.into());
+        let live = serde_json::to_value(handler.manifest().unwrap()).unwrap();
+        assert_eq!(live["role_declarations"]["routing/v1"], expected, "{model}");
+        assert_eq!(
+            live["role_declarations"]["media-provider/v1"]["engines"][0]["model"],
+            "gpt-live-1.2"
+        );
+    }
+    super::manifest::consumer_declarations(crate::config::GPT_LIVE_CALL_MODEL)
+        .validate_serving(&["consumer_declarations"])
+        .unwrap();
 }
 
 #[test]

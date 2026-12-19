@@ -35,7 +35,7 @@ What you need:
 
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
 - **On the phone:** voice messages, dictation and calls, through the phone app.
-- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI by default; you can choose Google Gemini Live 1 instead.
+- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI by default; you can choose Google Gemini Live 1 or OpenAI GPT-Live 1.2 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
 - **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending the name list raised correct names from about 50% to between 91% and 100%, depending on the engine.
@@ -95,7 +95,7 @@ Whether a cloud engine may handle the media: `remote_allowed` or `local_only`.
 
 ### `/call_model`
 
-Choose the model for calls with a Fonso: OpenAI GPT-Realtime 2.1 (`openai/gpt-realtime-2.1`, the default) or Google Gemini Live 1 (`google/gemini-live-1`). The chosen model needs a provider key, a price and an allowed address. This setting does not change dictation.
+Choose the model for calls with a Fonso: OpenAI GPT-Realtime 2.1 (`openai/gpt-realtime-2.1`, the default), Google Gemini Live 1 (`google/gemini-live-1`) or OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`). The chosen model needs a provider key, a price and an allowed address. For GPT-Live 1.2 the price must cover both call audio and the camera. This setting does not change dictation.
 
 ### `/voice_front_voice`
 
@@ -104,6 +104,10 @@ Choose the voice you hear on calls with a Fonso when the call model is OpenAI GP
 ### `/gemini_call_voice`
 
 Choose the voice you hear on calls with a Fonso when the call model is Google Gemini Live 1. This picker only appears for that model. It offers Fola (the default) and 30 other voices titled by name and style.
+
+### `/gpt_live_call_voice`
+
+Choose the voice you hear on calls with a Fonso when the call model is OpenAI GPT-Live 1.2. This picker only appears for that model. It offers Marin (`marin`, the default) and the 38 voices in OpenAI's GPT-Live voice table, each titled by name, language and regional accent.
 
 The tuning settings below show at the expert level.
 

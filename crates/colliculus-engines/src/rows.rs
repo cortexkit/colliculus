@@ -25,8 +25,11 @@ use std::{
 // Require text and audio input and output prices for eligibility. Camera and
 // cache prices are optional, and the 17 December Fusiform read bills reasoning as output.
 pub const GEMINI_LIVE_ROWS: &str = include_str!("rows/gemini_live.json");
+// Calls need both the audio and the camera price, so a call is refused as
+// unpriced until the catalog prices the camera.
+pub const OPENAI_LIVE_ROWS: &str = include_str!("rows/openai_live.json");
 
-pub const COMPILED_ROWS: [&str; 21] = [
+pub const COMPILED_ROWS: [&str; 22] = [
     include_str!("rows/openai.json"),
     include_str!("rows/gemini.json"),
     include_str!("rows/elevenlabs.json"),
@@ -50,6 +53,7 @@ pub const COMPILED_ROWS: [&str; 21] = [
     include_str!("rows/runway.json"),
     include_str!("rows/ltx.json"),
     GEMINI_LIVE_ROWS,
+    OPENAI_LIVE_ROWS,
 ];
 pub type EngineKey = (Kind, String, String);
 
@@ -73,6 +77,7 @@ pub enum Family {
     Elevenlabs,
     GeminiInteractions,
     GeminiLive,
+    OpenaiLive,
     Fal,
     Replicate,
     Speechmatics,
@@ -209,7 +214,7 @@ impl EngineRow {
             ),
             Family::Elevenlabs => Arc::new(Elevenlabs::new().with_timeout(timeout)),
             Family::GeminiInteractions => Arc::new(GeminiInteractions::new().with_timeout(timeout)),
-            Family::GeminiLive => Arc::new(crate::engine::StubEngine),
+            Family::GeminiLive | Family::OpenaiLive => Arc::new(crate::engine::StubEngine),
             Family::Fal => Arc::new(Fal::new().with_timeout(timeout)),
             Family::Replicate => Arc::new(Replicate::new().with_timeout(timeout)),
             Family::Speechmatics => Arc::new(Speechmatics::new().with_timeout(timeout)),
@@ -285,7 +290,21 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
         {
             return Err("Gemini Live is a remote Google Live 1 voice-front engine".into());
         }
-        let needs_transcription = row.family != Family::GeminiLive
+        if row.family == Family::OpenaiLive
+            && (row.purposes != [RealtimePurpose::VoiceFront]
+                || row.engine.provider != "openai"
+                || row.engine.model != crate::openai_live::MODEL
+                || row.engine.local
+                || row.path != crate::openai_live::PATH)
+        {
+            return Err(
+                "GPT-Live is a remote OpenAI GPT-Live 1.2 voice-front engine on live/sessions"
+                    .into(),
+            );
+        }
+        // Live sessions transcribe both sides themselves, so neither needs a
+        // separate transcription model.
+        let needs_transcription = !matches!(row.family, Family::GeminiLive | Family::OpenaiLive)
             && row.engine.kind == Kind::Realtime
             && row.purposes.contains(&RealtimePurpose::VoiceFront);
         if needs_transcription != row.transcription_model.is_some()
@@ -308,7 +327,7 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
             ) | (Family::Elevenlabs, Kind::Synthesize)
                 | (Family::GeminiInteractions, Kind::Transcribe | Kind::Video)
-                | (Family::GeminiLive, Kind::Realtime)
+                | (Family::GeminiLive | Family::OpenaiLive, Kind::Realtime)
                 | (Family::Fal, Kind::Synthesize | Kind::Image | Kind::Video)
                 | (
                     Family::Replicate | Family::Runway | Family::Ltx,

@@ -16,6 +16,7 @@ mod inline_speech;
 pub mod inworld;
 pub mod murf;
 pub mod openai;
+pub mod openai_live;
 pub mod recraft;
 pub mod replicate;
 pub mod revai;

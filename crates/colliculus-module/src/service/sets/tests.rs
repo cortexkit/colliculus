@@ -1457,6 +1457,94 @@ async fn batch1_host_checks_use_the_fixture_request_url() {
     }
 }
 
+#[tokio::test]
+async fn gpt_live_is_declared_only_with_an_openai_key_both_prices_and_an_allowed_host() {
+    let row = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.engine.provider == "openai" && row.engine.model == "gpt-live-1.2")
+        .expect("GPT-Live is compiled");
+    let entry = CatalogEngine {
+        provider: "openai".into(),
+        model: "gpt-live-1.2".into(),
+        wire_api: "https://api.openai.com/v1".into(),
+        rate_keys: vec![
+            "rate.input_audio.per_second".into(),
+            "rate.input_video.per_second".into(),
+        ],
+        url: "https://api.openai.com/v1/live/sessions".into(),
+    };
+    assert_eq!(row.rate_keys, entry.rate_keys);
+    assert_eq!(request_url(&entry.wire_api, &row), entry.url);
+    let fixture = || Fixture::from_catalog_fixture(vec![row.clone()], std::slice::from_ref(&entry));
+
+    let f = fixture();
+    f.keys(vec![entry.host_allowed_key()]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines, std::slice::from_ref(&row.engine));
+    let snapshot = f.sets.snapshot().unwrap();
+    assert_eq!(snapshot.runnable[0].account_provider, "openai");
+    assert!(snapshot.unpriced.is_empty());
+    assert!(snapshot.unavailable.is_empty());
+
+    let mut unusable = key("openai");
+    unusable.usable = false;
+    for keys in [vec![], vec![unusable], vec![key("google")]] {
+        let f = fixture();
+        f.keys(keys);
+        let declared = f.sets.initialize().await.unwrap();
+        assert!(f.source.calls().is_empty());
+        f.assert_unavailable(declared, "no active key mapped to this provider")
+            .await;
+    }
+
+    // The camera rate is required as much as the audio rate, whether the
+    // catalog marks it unpriced or does not list it at all.
+    for (rate_key, listed) in [
+        ("rate.input_audio.per_second", true),
+        ("rate.input_video.per_second", true),
+        ("rate.input_video.per_second", false),
+    ] {
+        let f = fixture();
+        f.keys(vec![entry.host_allowed_key()]);
+        let mut answer = entry.priced();
+        let CatalogValue::Entry(catalog_entry) = &mut answer.value else {
+            unreachable!()
+        };
+        if listed {
+            catalog_entry
+                .price_states
+                .insert(rate_key.into(), "unpriced".into());
+        } else {
+            catalog_entry.price_states.remove(rate_key);
+        }
+        f.source.set(&entry.provider, &entry.model, answer);
+        let declared = f.sets.initialize().await.unwrap();
+        assert_eq!(
+            f.sets.snapshot().unwrap().unpriced,
+            [UnpricedEngine {
+                provider: "openai".into(),
+                model: "gpt-live-1.2".into(),
+                kind: Kind::Realtime,
+                billing_unit: rate_key.into(),
+            }],
+            "{rate_key}"
+        );
+        f.assert_unavailable(declared, "a rate key is unpriced")
+            .await;
+    }
+
+    for hosts in [vec![], vec!["outside.example".to_owned()]] {
+        let f = fixture();
+        let mut listed = key("openai");
+        listed.hosts = Some(hosts);
+        f.keys(vec![listed]);
+        let declared = f.sets.initialize().await.unwrap();
+        f.assert_unavailable(declared, "no key allows the wire.api host")
+            .await;
+    }
+}
+
 fn golden_catalog_entries() -> Vec<CatalogEngine> {
     let mut entries = catalog_fixture(SEED);
     entries.extend(present_batch1_rows().into_iter().map(|(_, entry)| entry));

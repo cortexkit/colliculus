@@ -183,6 +183,7 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
         json!([
             {"const":"openai/gpt-realtime-2.1","title":"OpenAI GPT-Realtime 2.1"},
             {"const":"google/gemini-live-1","title":"Google Gemini Live 1"},
+            {"const":"openai/gpt-live-1.2","title":"OpenAI GPT-Live 1.2"},
         ])
     );
     let voice = &properties["gemini_call_voice"];
@@ -217,6 +218,48 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
 }
 
 #[test]
+fn gpt_live_voice_is_a_titled_picker_shown_only_for_its_call_model() {
+    use colliculus_engines::openai_live::{CALL_VOICES, DEFAULT_VOICE, MODEL};
+
+    assert_eq!(
+        crate::config::GPT_LIVE_CALL_MODEL,
+        format!("openai/{MODEL}")
+    );
+    let properties = &schema::checked().normalized()["properties"];
+    let voice = &properties["gpt_live_call_voice"];
+    assert_eq!(voice["title"], "GPT-Live call voice");
+    assert_eq!(voice["x-ck-level"], "simple");
+    assert_eq!(voice["default"], "marin");
+    assert_eq!(DEFAULT_VOICE, "marin");
+    assert_eq!(Config::default().gpt_live_call_voice, "marin");
+    assert_eq!(
+        voice["x-ck-shown-when"],
+        json!({"setting":"/call_model", "equals":"openai/gpt-live-1.2"})
+    );
+    let choices = voice["oneOf"].as_array().unwrap();
+    // Marin plus the 38 voices in OpenAI's GPT-Live voice table.
+    assert_eq!(choices.len(), 39);
+    assert_eq!(CALL_VOICES[0], ("marin", "Marin"));
+    for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
+        assert_eq!(*choice, json!({"const":name,"title":title}));
+        let config = validate_document(
+            &json!({"call_model":"openai/gpt-live-1.2", "gpt_live_call_voice":name}),
+            MODULE,
+        )
+        .unwrap();
+        assert_eq!(config.call_model, "openai/gpt-live-1.2");
+        assert_eq!(config.gpt_live_call_voice, name);
+    }
+    // Voices of the other call models are not GPT-Live voices.
+    for value in ["alloy", "Fola", "Marin", "invented-voice"] {
+        let refusal =
+            validate_document(&json!({"gpt_live_call_voice": value}), MODULE).unwrap_err();
+        assert_eq!(refusal.code, "value_invalid", "{value}");
+        assert_eq!(refusal.paths, ["/gpt_live_call_voice"], "{value}");
+    }
+}
+
+#[test]
 fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
     let normalized = schema::checked().normalized();
     let properties = normalized["properties"].as_object().unwrap();
@@ -225,6 +268,7 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
         ("call_model", "simple"),
         ("voice_front_voice", "simple"),
         ("gemini_call_voice", "simple"),
+        ("gpt_live_call_voice", "simple"),
         ("provider_rate_per_min", "expert"),
         ("transcribe_concurrency", "expert"),
         ("realtime_concurrency", "expert"),
@@ -251,7 +295,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        13
+        14
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
