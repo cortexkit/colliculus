@@ -179,12 +179,11 @@ impl Calls {
                 let mut calls = self.openai_live.lock().unwrap();
                 self.store
                     .begin_openai_live(usage, admission.clone(), target.base.clone(), setup)
-                    .map(|record| {
+                    .inspect(|record| {
                         calls.insert(
                             record.usage.record_id.clone(),
                             Arc::new(LiveCall::new(permit, hold.take())),
                         );
-                        record
                     })
             };
             match written {

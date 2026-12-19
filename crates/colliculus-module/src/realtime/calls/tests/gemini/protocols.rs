@@ -39,11 +39,19 @@ async fn fresh_gpt_live_request_holds_admits_and_creates_nothing() {
         (error.code.as_str(), field(&error)),
         ("unsupported", "model")
     );
-    // Until the vendor session create exists, an offered request is refused
-    // as an unserved model.
+    // An offered request without a usable offer is refused before anything
+    // is held; with one, this fixture has no GPT-Live engine row, so the
+    // request is refused as an unserved model, still holding nothing.
     let error = routed_token(&handler, live_request(vec![CallProtocol::OpenAiLive]))
         .await
         .unwrap_err();
+    assert_eq!(
+        (error.code.as_str(), field(&error)),
+        ("invalid_params", "offer_sdp")
+    );
+    let offered = live_request(vec![CallProtocol::OpenAiLive])
+        .with_offer_sdp("v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\n".into());
+    let error = routed_token(&handler, offered).await.unwrap_err();
     assert_eq!(
         (error.code.as_str(), field(&error)),
         ("unsupported", "model")

@@ -559,18 +559,16 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     assert!(answer.connect_url.is_none());
 
     // Spend hold for one minute: audio and camera, each for 60 seconds.
-    let held = f.budget.requests.lock().unwrap();
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].est_cost_nanos, 60 * (AUDIO_RATE + VIDEO_RATE));
+    let held = f.budget.requests.lock().unwrap()[0].clone();
+    assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+    assert_eq!(held.est_cost_nanos, 60 * (AUDIO_RATE + VIDEO_RATE));
     assert_eq!(
-        held[0].est_cost_nanos,
+        held.est_cost_nanos,
         crate::budget::gpt_live_minute(&f.entry)
     );
-    drop(held);
 
-    let creates = f.vendor.creates.lock().unwrap();
-    assert_eq!(creates.len(), 1);
-    let seen = &creates[0];
+    let seen = f.vendor.creates.lock().unwrap().pop().unwrap();
+    assert!(f.vendor.creates.lock().unwrap().is_empty());
     assert_eq!(
         (
             seen.header.as_str(),
@@ -586,7 +584,6 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     assert!(seen
         .history
         .ends_with("[8] U: Need an outline.\n[9] A: Working on it."));
-    drop(creates);
     assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 1);
 
     let record = f.record().unwrap();
