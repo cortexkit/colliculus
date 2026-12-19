@@ -53,6 +53,8 @@ pub struct Calls {
         colliculus_engines::rows::EngineKey,
         Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>,
     >,
+    #[cfg(feature = "test-fakes")]
+    openai_live_injected: Option<Arc<dyn colliculus_engines::openai_live::OpenaiLiveEngine>>,
     injected: Option<
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
     >,
@@ -68,6 +70,8 @@ pub struct Calls {
     gemini_live: Mutex<HashMap<String, Arc<gemini::GeminiLive>>>,
     /// `openai_live` calls whose vendor create was sent, by record id.
     openai_live: Mutex<HashMap<String, Arc<openai_live::LiveCall>>>,
+    /// `openai_live` calls whose end is owned by a running task, by record id.
+    openai_live_ends: Mutex<HashMap<String, Arc<openai_live::Ending>>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
     recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -202,6 +206,8 @@ impl Calls {
         Ok(Self {
             #[cfg(feature = "test-fakes")]
             gemini_injected: Default::default(),
+            #[cfg(feature = "test-fakes")]
+            openai_live_injected: None,
             injected: None,
             inputs,
             budget: Default::default(),
@@ -214,6 +220,7 @@ impl Calls {
             gemini_pending: Mutex::default(),
             gemini_live: Mutex::default(),
             openai_live: Mutex::default(),
+            openai_live_ends: Mutex::default(),
             live: Mutex::default(),
             recovery: Mutex::default(),
             tasks: Mutex::default(),
@@ -235,6 +242,14 @@ impl Calls {
         >,
     ) {
         self.gemini_injected = adapters;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_openai_live_adapter(
+        &mut self,
+        engine: Arc<dyn colliculus_engines::openai_live::OpenaiLiveEngine>,
+    ) {
+        self.openai_live_injected = Some(engine);
     }
 
     pub(crate) fn with_voice_front(mut self, front: Option<VoiceFrontInputs>) -> Self {
@@ -398,7 +413,9 @@ impl Calls {
             .openai_live_binding(principal, &request.call_id)?
             .is_some()
         {
-            return self.openai_live_ended(principal, &request.call_id).await;
+            return self
+                .openai_live_ended(principal, &request.call_id, request.video_ms)
+                .await;
         }
         self.store.end_call(principal, &request.call_id, self.now())
     }
@@ -601,6 +618,10 @@ impl Calls {
                     self.recover_gemini(record)?;
                     continue;
                 }
+                Work::OpenaiLive(_) => {
+                    self.recover_openai_live(record)?;
+                    continue;
+                }
                 Work::Call { .. } => {}
                 _ => continue,
             }
@@ -661,6 +682,7 @@ impl Calls {
         self.gemini_pending.lock().unwrap().clear();
         self.gemini_live.lock().unwrap().clear();
         self.openai_live.lock().unwrap().clear();
+        self.openai_live_ends.lock().unwrap().clear();
         self.live.lock().unwrap().clear();
     }
 }

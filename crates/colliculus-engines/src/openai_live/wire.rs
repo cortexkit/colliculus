@@ -290,10 +290,28 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<LiveEvent> {
                 .and_then(Value::as_str)
                 .filter(|reason| reason.len() <= 64)
                 .map(str::to_owned),
+            usage: event
+                .get("usage")
+                .filter(|usage| usage.is_object())
+                .map(super::LiveUsage::read),
         }
     } else {
         LiveEvent::Other { kind, event }
     })
+}
+
+/// A non-negative JSON number as a plain decimal string (`12`, `12.5`), or
+/// `None` for anything else, including a number serde would print with an
+/// exponent.
+pub(super) fn decimal(value: &Value) -> Option<String> {
+    let number = value.as_number()?;
+    if let Some(whole) = number.as_u64() {
+        return Some(whole.to_string());
+    }
+    let text = number.to_string();
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, "0"));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(whole) && digits(fraction)).then_some(text)
 }
 
 struct Sender {

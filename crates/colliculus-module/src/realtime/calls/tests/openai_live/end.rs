@@ -1,0 +1,513 @@
+//! How a GPT-Live call ends, driven through the fake server connection:
+//! `session.close` and the final `session.closed` with its usage
+//! (live-conv.md, "Usage and graceful close": `usage` with `active_seconds`,
+//! `paused_seconds` and `seconds`, and the `reason` table), the cumulative
+//! `session.usage.updated`, silence and its holds, a lost connection joined
+//! again with its 3 s replay (live-server-controls.md, "Replay on
+//! attachment"), admission renewal and lapse, the per-minute spend hold, and
+//! recovery after a restart. Ids, words and numbers are invented.
+
+use super::super::*;
+use super::delegation::{
+    answer, commentary, delegation, heard, joined, receipt, reply, runner_params, send_event,
+    send_raw, sent, thinking, vendor_closed, voice_said, watch, Sent,
+};
+use super::token::{allow, request, LiveFixture, CALL, HOLD, OFFER, PRINCIPAL, TTL};
+use crate::{budget::tests::Fake as BudgetFake, peers::fake::RunnerReply};
+use colliculus_core::realtime::OpenaiLiveBinding;
+use colliculus_engines::openai_live::LiveUsage;
+use cortexkit_role_budget::Verdict;
+use cortexkit_role_media::{
+    handoff::hand_off_send_id,
+    usage::{Measure, Source, UsageRecord},
+};
+
+const MISSED: &str =
+    "Part of the conversation was missed. If the caller asked for something, ask them to say it again.";
+const LOST: &str = "The call transcript was lost when Voice and Media restarted.";
+
+fn final_usage(active: &str) -> Option<LiveUsage> {
+    Some(LiveUsage {
+        active_seconds: Some(active.into()),
+        paused_seconds: Some("0".into()),
+        seconds: Some("999".into()),
+    })
+}
+
+fn closes(f: &LiveFixture) -> usize {
+    sent(f).iter().filter(|sent| **sent == Sent::Close).count()
+}
+
+fn live(record: &Record) -> &OpenaiLiveBinding {
+    match &record.work {
+        Work::OpenaiLive(binding) => binding,
+        _ => panic!("not an openai_live record"),
+    }
+}
+
+/// The one usage record: its only role is the active seconds, billed from
+/// the vendor's reply; the total and the camera are never recorded.
+fn audio_seconds(f: &LiveFixture) -> (String, bool) {
+    let usage: Vec<UsageRecord> = f.usage();
+    assert_eq!(usage.len(), 1);
+    let record = &usage[0];
+    assert_eq!(record.measurements.len(), 1, "{:?}", record.measurements);
+    let audio = &record.measurements[0];
+    assert_eq!(
+        (audio.role.as_str(), audio.unit.as_str()),
+        ("input_audio", "second")
+    );
+    assert_eq!(
+        (audio.measure, audio.source),
+        (Measure::Billed, Source::VendorReply)
+    );
+    (audio.quantity.clone(), record.incomplete)
+}
+
+fn ended_event(watch: &mut CallWatch) -> Option<WatchEvent> {
+    while let Ok(event) = watch.events.try_recv() {
+        if event.event_type == WatchType::Ended {
+            return Some(event);
+        }
+    }
+    None
+}
+
+fn failure_code(event: &WatchEvent) -> Option<&str> {
+    event.failure.as_ref().map(|failure| failure.code.as_str())
+}
+
+fn spawn_end(f: &LiveFixture, video_ms: Option<u64>) -> tokio::task::JoinHandle<CallEndedAnswer> {
+    let calls = f.calls.clone();
+    let mut request = CallEndedRequest::new(CALL.into());
+    if let Some(video_ms) = video_ms {
+        request = request.with_video_ms(video_ms);
+    }
+    tokio::spawn(async move { calls.ended(PRINCIPAL, request).await.unwrap() })
+}
+
+fn transcripts(f: &LiveFixture) -> Vec<Value> {
+    let end = format!(
+        "{}-end",
+        hand_off_send_id(CALL, PRINCIPAL, 0)
+            .rsplit_once('-')
+            .unwrap()
+            .0
+    );
+    runner_params(f, "session.send")
+        .into_iter()
+        .filter(|params| params["send_id"] == end)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_phone_end_closes_once_and_records_the_final_usage_and_transcript() {
+    let f = joined().await;
+    let mut watch = watch(&f);
+    *f.vendor.close_usage.lock().unwrap() = final_usage("111.5");
+    f.runner.script("session.send", vec![receipt("pending")]);
+    heard(&f, "restart the", 1_000, 1_400);
+    heard(&f, " build", 1_400, 1_800);
+    voice_said(&f, "On it.", 2_000, 2_400);
+    send_event(
+        &f,
+        json!({"type": "session.usage.updated", "event_id": "invented-usage",
+            "usage": {"active_seconds": 45, "paused_seconds": 0, "seconds": 45},
+            "context_window": {"usage_ratio": 0.1}}),
+    );
+    until(|| {
+        f.record()
+            .is_some_and(|record| live(&record).usage.is_some())
+    })
+    .await;
+
+    let answer = spawn_end(&f, Some(90_400)).await.unwrap();
+    assert_eq!(answer, CallEndedAnswer::new(CALL.into(), CallStatus::Ended));
+    assert_eq!(closes(&f), 1);
+    let ended = ended_event(&mut watch).unwrap();
+    assert_eq!(failure_code(&ended), None);
+    // Values from `session.closed`, not the earlier update, and complete.
+    assert_eq!(audio_seconds(&f), ("111.5".into(), false));
+    let record = f.record().unwrap();
+    assert_eq!(live(&record).video_ms, Some(90_400));
+    // A later end returns the same answer and keeps the first camera time.
+    let again = f
+        .calls
+        .ended(
+            PRINCIPAL,
+            CallEndedRequest::new(CALL.into()).with_video_ms(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, answer);
+    assert_eq!(live(&f.record().unwrap()).video_ms, Some(90_400));
+
+    until(|| transcripts(&f).len() == 1).await;
+    let message = transcripts(&f)[0].to_string();
+    assert!(
+        message.contains("the person: restart the build"),
+        "{message}"
+    );
+    assert!(message.contains("voice front: On it."), "{message}");
+    f.torn_down().await;
+    assert!(!live(&f.record().unwrap()).transcript_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_session_closed_the_last_update_is_recorded_incomplete() {
+    let f = joined().await;
+    f.vendor.quiet_close.store(true, Ordering::SeqCst);
+    send_event(
+        &f,
+        json!({"type": "session.usage.updated", "event_id": "invented-usage",
+            "usage": {"active_seconds": 30, "paused_seconds": 0, "seconds": 30}}),
+    );
+    until(|| {
+        f.record()
+            .is_some_and(|record| live(&record).usage.is_some())
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    let answer = spawn_end(&f, None).await.unwrap();
+    assert_eq!(answer.failure, None);
+    // The phone's own end waits 10 s for `session.closed`, not 30 s.
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(10) && waited < Duration::from_secs(11),
+        "{waited:?}"
+    );
+    assert_eq!(closes(&f), 1);
+    assert_eq!(audio_seconds(&f), ("30".into(), true));
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_ends_the_call_after_a_minute_and_waits_for_the_phone() {
+    let f = joined().await;
+    let mut watch = watch(&f);
+    *f.vendor.close_usage.lock().unwrap() = final_usage("61");
+    heard(&f, "hello", 0, 400);
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert_eq!(closes(&f), 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(closes(&f), 1);
+    // Ended by Voice and Media: nothing is written until the phone reports
+    // in (or 30 s pass), so its camera time can be kept.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!f.record().unwrap().terminal);
+    let answer = spawn_end(&f, Some(1_000)).await.unwrap();
+    assert_eq!(answer.failure, None);
+    assert_eq!(failure_code(&ended_event(&mut watch).unwrap()), None);
+    assert_eq!(audio_seconds(&f), ("61".into(), false));
+    assert_eq!(live(&f.record().unwrap()).video_ms, Some(1_000));
+    assert_eq!(closes(&f), 1);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_in_progress_holds_silence_until_it_ends() {
+    let f = joined().await;
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    f.runner.script(
+        "session.fork_ask",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(answer("It is green.")),
+        }],
+    );
+    heard(&f, "is the deploy green", 0, 900);
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    delegation(&f, "item_s", 900);
+    entered.notified().await;
+    // Past the minute of silence, but the lookup is still running.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(closes(&f), 0);
+    release.notify_one();
+    until(|| closes(&f) == 1).await;
+    assert_eq!(sent(&f)[0], commentary("item_s", "It is green."));
+    f.calls.shutdown().await;
+}
+
+/// A request the quick copy passes on, accepted by the runner.
+async fn handed_off(f: &LiveFixture) -> String {
+    f.runner
+        .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+    f.runner.script("session.send", vec![receipt("active")]);
+    heard(f, "please restart the build", 0, 1_000);
+    delegation(f, "item_h", 1_000);
+    until(|| {
+        sent(f).contains(&thinking(
+            Some("item_h"),
+            "Passed on to Aster. Not done yet.",
+        ))
+    })
+    .await;
+    hand_off_send_id(CALL, PRINCIPAL, 1)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_hand_off_holds_silence_for_three_minutes_and_progress_does_not_release_it() {
+    let f = joined().await;
+    let send_id = handed_off(&f).await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert_eq!(
+        f.calls
+            .voice_reply(reply(&send_id, "key-1", true, "Working on it.")),
+        "accepted"
+    );
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert_eq!(closes(&f), 0);
+    // 180 s after the last delta, the call ends anyway.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(closes(&f), 1);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_reply_releases_the_hold_and_a_failed_delivery_holds_nothing() {
+    let f = joined().await;
+    let send_id = handed_off(&f).await;
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    assert_eq!(closes(&f), 0);
+    assert_eq!(
+        f.calls
+            .voice_reply(reply(&send_id, "key-2", false, "Restarted.")),
+        "accepted"
+    );
+    // Past the minute already, so the call ends once the answer is said.
+    until(|| closes(&f) == 1).await;
+    assert!(sent(&f).contains(&commentary("item_h", "Restarted.")));
+    f.calls.shutdown().await;
+
+    let f = joined().await;
+    f.runner
+        .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+    f.runner.script(
+        "session.send",
+        vec![RunnerReply::Refused(json!({"code": "not_allowed"}))],
+    );
+    heard(&f, "please restart the build", 0, 1_000);
+    delegation(&f, "item_f", 1_000);
+    until(|| sent(&f).contains(&commentary("item_f", "I couldn't pass that on just now."))).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(closes(&f), 1);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_is_joined_again_and_replays_are_acted_on_once() {
+    let f = joined().await;
+    f.runner
+        .script("session.fork_ask", vec![answer("The deploy is green.")]);
+    f.runner.script("session.send", vec![receipt("pending")]);
+    let words = json!({"type": "session.input_transcript.delta", "event_id": "invented-words",
+        "delta": "check the deploy", "start_ms": 0, "end_ms": 900});
+    let request = json!({"type": "session.delegation.created", "event_id": "invented-request",
+        "offset_ms": 900, "delegation": {"id": "item_r", "type": "delegation", "target": "client"}});
+    send_raw(&f, words.clone());
+    send_raw(&f, request.clone());
+    until(|| sent(&f).len() == 1).await;
+    assert_eq!(
+        f.record().map(|record| live(&record).delegations.clone()),
+        Some(vec!["item_r".to_owned()])
+    );
+
+    // A short gap: the replay covers it, so nothing is said about it.
+    f.vendor.disconnect.notify_one();
+    until(|| f.vendor.joins.load(Ordering::SeqCst) == 2).await;
+    send_raw(&f, words.clone());
+    send_raw(&f, request.clone());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(sent(&f).len(), 1);
+
+    // A 5 s gap is longer than the replay: the voice is told.
+    *f.vendor.join_delay.lock().unwrap() = Duration::from_secs(5);
+    f.vendor.disconnect.notify_one();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(sent(&f).len(), 2);
+    assert_eq!(sent(&f)[1], thinking(None, MISSED));
+    send_raw(&f, words);
+    send_raw(&f, request);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Acted on once: one question, one answer, and one line of words.
+    assert_eq!(runner_params(&f, "session.fork_ask").len(), 1);
+    assert_eq!(sent(&f).len(), 2);
+    assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 3);
+
+    spawn_end(&f, None).await.unwrap();
+    until(|| !transcripts(&f).is_empty()).await;
+    let message = transcripts(&f)[0].to_string();
+    assert_eq!(message.matches("check the deploy").count(), 1, "{message}");
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_cannot_be_joined_again_ends_the_call() {
+    let f = joined().await;
+    let mut watch = watch(&f);
+    f.vendor.join_failures.store(usize::MAX, Ordering::SeqCst);
+    f.vendor.disconnect.notify_one();
+    let started = tokio::time::Instant::now();
+    until(|| f.vendor.joins.load(Ordering::SeqCst) > 2).await;
+    // Rejoin for up to 10 s, then the 30 s wait for the phone.
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    let ended = ended_event(&mut watch).unwrap();
+    assert_eq!(failure_code(&ended), Some("vendor_unavailable"));
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    // No connection to close, and no final usage.
+    assert_eq!(closes(&f), 0);
+    assert!(f.usage()[0].incomplete);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_closed_first_sends_no_close_and_maps_its_reason() {
+    for (reason, failure) in [
+        ("remote_hangup", None),
+        ("connection_lost", Some("vendor_unavailable")),
+        ("expired", Some("vendor_unavailable")),
+        ("content", Some("vendor_unavailable")),
+    ] {
+        let f = joined().await;
+        let mut watch = watch(&f);
+        vendor_closed(&f, reason, final_usage("12"));
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!f.record().unwrap().terminal, "{reason}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ended = ended_event(&mut watch).unwrap();
+        assert_eq!(failure_code(&ended), failure, "{reason}");
+        assert_eq!(audio_seconds(&f), ("12".into(), false));
+        assert_eq!(closes(&f), 0, "{reason}");
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_admission_is_renewed_at_half_its_lease_and_a_lapse_ends_the_call() {
+    // Every minute of the call also extends the spend hold.
+    let f = LiveFixture::new(BudgetFake::new([allow(), allow(), allow()]));
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    let lease = |f: &LiveFixture| f.record().unwrap().admission.pin.lease_valid_until_ms;
+    let first = lease(&f);
+    f.advance(TTL / 2 + 1);
+    until(|| lease(&f) > first).await;
+    assert_eq!(f.record().unwrap().renewal_sequence, 1);
+    let renewal = f
+        .routing
+        .calls()
+        .into_iter()
+        .filter(|(method, params)| method == "route.account_for" && params["mode"] == "renew")
+        .count();
+    assert_eq!(renewal, 1);
+
+    // Routing stops renewing; the call ends when the lease runs out.
+    f.routing.refuse_renewals(true);
+    let renewed = lease(&f);
+    f.advance(renewed - f.calls.now() - 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(closes(&f), 0);
+    f.advance(1);
+    until(|| closes(&f) == 1).await;
+    let answer = spawn_end(&f, None).await.unwrap();
+    assert_eq!(answer.failure, None);
+    assert_eq!(failure_code(&ended_event(&mut watch).unwrap()), None);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_minute_extends_the_hold_and_a_refused_extension_ends_with_the_spend_limit() {
+    let f = LiveFixture::new(BudgetFake::new([
+        allow(),
+        allow(),
+        Verdict::Pending {
+            limit: crate::budget::tests::limit(),
+            card_id: "fixture-card".into(),
+        },
+    ]));
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    heard(&f, "hello", 0, 400);
+    f.advance(60_000);
+    f.budget.wait_for_calls(2).await;
+    let extension = f.budget.requests.lock().unwrap()[1].clone();
+    assert!(extension.request_id.ends_with(":minute-1"));
+    assert_eq!(extension.hold_id.as_deref(), Some(HOLD));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(closes(&f), 0);
+
+    f.advance(60_000);
+    until(|| closes(&f) == 1).await;
+    let answer = spawn_end(&f, None).await.unwrap();
+    let failure = answer.failure.unwrap();
+    assert_eq!(failure.code, "spend_limit_reached");
+    assert_eq!(
+        failure_code(&ended_event(&mut watch).unwrap()),
+        Some("spend_limit_reached")
+    );
+    // The failure is on the answer; the usage record itself has none.
+    assert!(f.usage()[0].failure.is_none());
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarted() {
+    let f = joined().await;
+    *f.vendor.close_usage.lock().unwrap() = final_usage("20");
+    f.runner.script("session.send", vec![receipt("pending")]);
+    heard(&f, "this line is lost", 0, 900);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.calls.shutdown().await;
+    assert!(!f.record().unwrap().terminal);
+    // The lease has passed by the time Voice and Media is back: the join
+    // still reads the key with the record's own admission credential.
+    f.advance(TTL + 1);
+    f.calls.recover().await.unwrap();
+    until(|| closes(&f) == 1).await;
+    assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 2);
+    let answer = spawn_end(&f, None).await.unwrap();
+    assert_eq!(answer.failure.unwrap().code, "module_restarted");
+    assert_eq!(audio_seconds(&f), ("20".into(), false));
+    until(|| transcripts(&f).len() == 1).await;
+    let message = &transcripts(&f)[0];
+    assert!(message.to_string().contains(LOST));
+    assert!(!message.to_string().contains("this line is lost"));
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_call_without_a_session_ends_at_once() {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    f.vendor.hold_create.store(true, Ordering::SeqCst);
+    // The module stops while the create is in flight.
+    tokio::select! {
+        _ = f.token(request(Some(OFFER))) => panic!("the create was held"),
+        _ = f.vendor.create_entered.notified() => {}
+    }
+    f.calls.shutdown().await;
+    let record = f.record().unwrap();
+    assert!(!record.terminal && live(&record).attached.is_none());
+    f.calls.recover().await.unwrap();
+    let record = f.record().unwrap();
+    assert!(record.terminal);
+    let answer = f
+        .calls
+        .store
+        .call_ended_answer(PRINCIPAL, CALL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.failure.unwrap().code, "module_restarted");
+    // Nothing was joined, so there is nothing to close, record or report.
+    assert_eq!(closes(&f), 0);
+    assert!(f.usage().is_empty());
+    until(|| *f.budget.releases.lock().unwrap() == [HOLD]).await;
+    assert_eq!(
+        f.token(request(Some(OFFER))).await.unwrap_err().code,
+        "call_id_reuse"
+    );
+    f.calls.shutdown().await;
+}

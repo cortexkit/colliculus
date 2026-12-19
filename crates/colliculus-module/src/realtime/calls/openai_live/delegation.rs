@@ -170,9 +170,15 @@ impl Delivery {
         );
     }
 
-    /// The runner accepted the send: the voice may now say it was passed on.
+    /// The runner accepted the send: the voice may now say it was passed on,
+    /// and the request holds off the end for silence until it is answered.
     pub(in crate::realtime::calls) fn accepted(&self) {
         if !self.accepted.swap(true, Ordering::AcqRel) {
+            self.live
+                .unanswered
+                .lock()
+                .unwrap()
+                .insert(self.delegation_id.clone());
             self.append(
                 false,
                 format!("Passed on to {}. Not done yet.", self.live.agent_name),
@@ -182,7 +188,15 @@ impl Delivery {
 
     fn finished(&self, outcome: handoffs::Outcome) {
         match outcome {
-            handoffs::Outcome::Failed => self.append(true, NOT_PASSED),
+            handoffs::Outcome::Failed => {
+                // A failed delivery holds nothing, even after an acceptance.
+                self.live
+                    .unanswered
+                    .lock()
+                    .unwrap()
+                    .remove(&self.delegation_id);
+                self.append(true, NOT_PASSED);
+            }
             handoffs::Outcome::Unknown if !self.accepted.load(Ordering::Acquire) => {
                 self.append(false, NOT_CONFIRMED);
             }
@@ -234,6 +248,10 @@ impl Calls {
             let (original, delegation_id) = (send.original.clone(), send.delegation_id.clone());
             if !replies.seen.insert((original, reply.call_key.clone())) {
                 return Some(received("duplicate", Some(&live.call_id), None));
+            }
+            // A final reply answers the request; a progress note does not.
+            if reply.is_final() {
+                live.unanswered.lock().unwrap().remove(&delegation_id);
             }
             if let Some(outbox) = live.outbox.lock().unwrap().as_ref() {
                 let _ = outbox.send(Outbound::Reply {

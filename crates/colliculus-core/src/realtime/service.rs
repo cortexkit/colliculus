@@ -2,8 +2,8 @@ use super::{
     gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
     GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
     GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer, OpenaiLiveAttach,
-    OpenaiLiveBinding, OpenaiLiveDuty, OpenaiLiveEnd, OpenaiLiveSetup, Record, ResponseReport,
-    ResponseSide, TokenReferenceKey, Work,
+    OpenaiLiveBinding, OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd, OpenaiLiveSetup, Record,
+    ResponseReport, ResponseSide, TokenReferenceKey, Work, OPENAI_LIVE_DELEGATIONS_MAX,
 };
 use crate::{
     store::Store,
@@ -250,6 +250,10 @@ impl RealtimeStore {
                 attached: None,
                 ended_answer: None,
                 lease_end_pending: false,
+                usage: None,
+                video_ms: None,
+                delegations: Vec::new(),
+                transcript_pending: false,
             })),
         )?;
         record.forks.push(setup.fork);
@@ -329,6 +333,8 @@ impl RealtimeStore {
             let attached = binding.attached.is_some();
             binding.ended_answer = Some(answer.clone());
             binding.lease_end_pending = true;
+            // Only an attached call had a conversation to report.
+            binding.transcript_pending = attached;
             remember_end(tx, &record.usage.principal, &answer, now_ms)?;
             save_openai_live(tx, &mut record)?;
             let wrote_usage = if attached {
@@ -356,6 +362,53 @@ impl RealtimeStore {
             match duty {
                 OpenaiLiveDuty::Hold => binding.hold_id = None,
                 OpenaiLiveDuty::LeaseEnd => binding.lease_end_pending = false,
+                OpenaiLiveDuty::Transcript => binding.transcript_pending = false,
+            }
+            save_openai_live(tx, &mut record)?;
+            Ok(record)
+        })
+    }
+
+    /// Changes a running `openai_live` call's progress: its latest usage, a
+    /// handled request, the phone's camera time, or a spend-hold extension.
+    /// An ended call is never changed (`call_id_reuse`).
+    pub fn change_openai_live(
+        &self,
+        record_id: &str,
+        change: OpenaiLiveChange<'_>,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            let budget_id = match &change {
+                OpenaiLiveChange::Budget { budget_id, .. } => *budget_id,
+                _ => None,
+            };
+            let binding = openai_live(&mut record)?;
+            match change {
+                OpenaiLiveChange::Usage(usage) => binding.usage = Some(usage),
+                OpenaiLiveChange::Delegation(id) => {
+                    if !binding.delegations.iter().any(|handled| handled == id) {
+                        if binding.delegations.len() == OPENAI_LIVE_DELEGATIONS_MAX {
+                            binding.delegations.remove(0);
+                        }
+                        binding.delegations.push(id.to_owned());
+                    }
+                }
+                OpenaiLiveChange::Video(video_ms) => binding.video_ms = Some(video_ms),
+                OpenaiLiveChange::Budget { hold_id, .. } => {
+                    if let Some(hold_id) = hold_id {
+                        if binding.hold_id.is_some() {
+                            return Err(invalid());
+                        }
+                        binding.hold_id = Some(hold_id.to_owned());
+                    }
+                }
+            }
+            if let Some(budget_id) = budget_id {
+                record.usage.budget_request_id = Some(budget_id.to_owned());
             }
             save_openai_live(tx, &mut record)?;
             Ok(record)
@@ -1718,7 +1771,8 @@ fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
 /// whichever write finishes the last one.
 fn save_openai_live(tx: &Transaction<'_>, record: &mut Record) -> Result<(), Refusal> {
     let binding = openai_live(record)?;
-    let duties = binding.hold_id.is_some() || binding.lease_end_pending;
+    let duties =
+        binding.hold_id.is_some() || binding.lease_end_pending || binding.transcript_pending;
     record.cleanup_pending =
         record.terminal && (duties || !record.admission_released || !record.forks.is_empty());
     write(tx, record)

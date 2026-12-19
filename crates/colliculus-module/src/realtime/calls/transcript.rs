@@ -174,6 +174,12 @@ fn render(entries: &[String], dropped: usize) -> String {
     result
 }
 
+/// The end-of-call message for speaker-labelled entries, capped as an
+/// OpenAI call's transcript is.
+pub(super) fn quoted(entries: &[String]) -> String {
+    capped(entries)
+}
+
 fn capped(entries: &[String]) -> String {
     let mut start = 0;
     while start + 1 < entries.len() && render(&entries[start..], start).len() > CAP {

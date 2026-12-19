@@ -177,6 +177,12 @@ impl Calls {
 }
 
 impl VoiceReply {
+    /// A final reply answers the hand-off; a keyed reply not marked done is
+    /// a progress note.
+    pub(super) fn is_final(&self) -> bool {
+        self.key.is_none() || self.done == Some(true)
+    }
+
     fn item_text(&self, is_progress: bool) -> String {
         let header = if is_progress {
             "[your full self sent progress on the request you passed on]"

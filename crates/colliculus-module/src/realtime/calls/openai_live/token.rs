@@ -4,10 +4,12 @@
 //! commit and the join of the server connection.
 
 use super::super::claims::{protocol_unsupported, TokenInput};
-use super::{answer, binding, context::LiveStart, driver, offer_digest, LiveCall, *};
+use super::{
+    answer, binding, context::LiveStart, driver, ending::failure_of, offer_digest, LiveCall, *,
+};
 use colliculus_core::realtime::{call_record_id, OpenaiLiveAnswer, OpenaiLiveEnd, OpenaiLiveSetup};
 use colliculus_engines::openai_live::{
-    create_url, join_url, CreateError, CreateRequest, JoinRequest,
+    create_url, join_url, CreateError, CreateRequest, JoinRequest, LiveConnection,
 };
 use cortexkit_role_media::usage::UsageCaller;
 
@@ -229,7 +231,7 @@ impl Calls {
     ) -> Result<TokenAnswer, Refusal> {
         let offer_sdp = request.offer_sdp.as_deref().unwrap_or_default();
         let url = create_url(&record.base_url).map_err(|_| unavailable())?;
-        let credential = match self.live_credential(record, &url).await {
+        let credential = match self.live_credential(record, &url, false).await {
             Ok(credential) => credential,
             Err(error) => {
                 self.end_openai_live(record, OpenaiLiveEnd::default())
@@ -353,39 +355,18 @@ impl Calls {
         Ok(attached)
     }
 
-    /// Joins the server connection, retrying with backoff within
-    /// [`JOIN_WINDOW`]. A joined connection is kept so ending the call can
-    /// send `session.close`.
+    /// Joins the server connection within [`JOIN_WINDOW`], then hands the
+    /// call to the task that drives it and to its supervisor. From here on,
+    /// that task owns the call's end.
     async fn join_openai_live(
         self: &Arc<Self>,
         record: &Record,
         engine: &Arc<dyn OpenaiLiveEngine>,
         session_id: &str,
     ) -> Result<(), Refusal> {
-        let url = join_url(&record.base_url, session_id).map_err(|_| unavailable())?;
-        let deadline = tokio::time::Instant::now() + JOIN_WINDOW;
-        let mut backoff = JOIN_FIRST_RETRY;
-        let connection = loop {
-            let attempt = async {
-                let credential = self.live_credential(record, &url).await?;
-                engine
-                    .join(JoinRequest {
-                        base_url: &record.base_url,
-                        credential: &credential,
-                        session_id,
-                    })
-                    .await
-                    .map_err(|_| unavailable())
-            };
-            match tokio::time::timeout_at(deadline, attempt).await {
-                Ok(Ok(connection)) => break connection,
-                Ok(Err(_)) if tokio::time::Instant::now() + backoff < deadline => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = backoff.saturating_mul(2);
-                }
-                _ => return Err(unavailable()),
-            }
-        };
+        let connection = self
+            .connect_openai_live(record, engine, session_id, JOIN_WINDOW, false)
+            .await?;
         let live = self
             .openai_live
             .lock()
@@ -401,16 +382,69 @@ impl Calls {
         *live.sender.lock().unwrap() = Some(sender.clone());
         let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel();
         *live.outbox.lock().unwrap() = Some(outbox.clone());
-        let driver = driver::Driver::new(self.clone(), live, sender, outbox, inbox);
+        self.openai_live_ends
+            .lock()
+            .unwrap()
+            .insert(record.usage.record_id.clone(), live.ending.clone());
+        let driver = driver::Driver::new(
+            self.clone(),
+            live.clone(),
+            engine.clone(),
+            record.clone(),
+            sender,
+            outbox,
+            inbox,
+        );
         self.spawn(driver.run(connection));
+        self.spawn(self.clone().supervise_openai_live(live, record.clone()));
         Ok(())
     }
 
-    /// Vendor key reads happen only after admission, bounded by its lease.
+    /// Opens the server connection, retrying with backoff within `window`.
+    /// A late join (a rejoin, or recovery after a restart) reads the key with
+    /// the record's stored admission credential even once its lease has
+    /// passed, as a Gemini cancel does.
+    pub(super) async fn connect_openai_live(
+        &self,
+        record: &Record,
+        engine: &Arc<dyn OpenaiLiveEngine>,
+        session_id: &str,
+        window: Duration,
+        late: bool,
+    ) -> Result<Box<dyn LiveConnection>, Refusal> {
+        let url = join_url(&record.base_url, session_id).map_err(|_| unavailable())?;
+        let deadline = tokio::time::Instant::now() + window;
+        let mut backoff = JOIN_FIRST_RETRY;
+        loop {
+            let attempt = async {
+                let credential = self.live_credential(record, &url, late).await?;
+                engine
+                    .join(JoinRequest {
+                        base_url: &record.base_url,
+                        credential: &credential,
+                        session_id,
+                    })
+                    .await
+                    .map_err(|_| unavailable())
+            };
+            match tokio::time::timeout_at(deadline, attempt).await {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(_)) if tokio::time::Instant::now() + backoff < deadline => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2);
+                }
+                _ => return Err(unavailable()),
+            }
+        }
+    }
+
+    /// Vendor key reads happen only after admission, bounded by its lease
+    /// unless the read is `late`.
     async fn live_credential(
         &self,
         record: &Record,
         url: &str,
+        late: bool,
     ) -> Result<colliculus_engines::engine::EngineCredential, Refusal> {
         tokio::time::timeout(
             self.timeout(),
@@ -418,7 +452,7 @@ impl Calls {
                 &record.usage.provider,
                 &record.admission.account.credential_id,
                 url,
-                Some(record.admission.pin.lease_valid_until_ms),
+                (!late).then_some(record.admission.pin.lease_valid_until_ms),
             ),
         )
         .await
@@ -428,15 +462,8 @@ impl Calls {
 
 /// The end of a call whose session may exist but couldn't be used.
 fn failed_session() -> OpenaiLiveEnd {
-    let error = unavailable();
-    let mut failure = cortexkit_role_media::errors::Failure::new(
-        error.code,
-        RefusalClass::Transient,
-        error.message,
-    );
-    failure.retry_after_ms = error.detail.retry_after_ms;
     OpenaiLiveEnd {
-        failure: Some(failure),
+        failure: Some(failure_of(unavailable())),
         incomplete: true,
         ..Default::default()
     }

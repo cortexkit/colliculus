@@ -12,7 +12,7 @@ use crate::{
     budget::tests::Fake as BudgetFake,
     peers::{bus::wakes::Wake, fake::RunnerReply},
 };
-use colliculus_engines::openai_live::{Command, LiveEvent};
+use colliculus_engines::openai_live::{Command, LiveEvent, LiveUsage};
 use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 use cortexkit_role_media::handoff::hand_off_send_id;
 
@@ -25,39 +25,58 @@ const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has starte
 const HEADER: &str = "[your full self, since the call started]";
 
 #[derive(Debug, Clone, PartialEq)]
-enum Sent {
+pub(super) enum Sent {
     Thinking(Option<String>, String),
     Commentary(Option<String>, String),
     Close,
 }
 
-fn thinking(id: Option<&str>, text: &str) -> Sent {
+pub(super) fn thinking(id: Option<&str>, text: &str) -> Sent {
     Sent::Thinking(id.map(str::to_owned), text.into())
 }
 
-fn commentary(id: &str, text: &str) -> Sent {
+pub(super) fn commentary(id: &str, text: &str) -> Sent {
     Sent::Commentary(Some(id.into()), text.into())
 }
 
-async fn joined() -> LiveFixture {
+pub(super) async fn joined() -> LiveFixture {
     let f = LiveFixture::new(BudgetFake::new([allow()]));
     f.token(request(Some(OFFER))).await.unwrap();
     f
 }
 
-fn send_event(f: &LiveFixture, event: Value) {
+/// Sends an event with an `event_id` of its own, as OpenAI gives every
+/// event; [`send_raw`] keeps the id, as a replay does.
+pub(super) fn send_event(f: &LiveFixture, mut event: Value) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(id) = event["event_id"].as_str() {
+        event["event_id"] = json!(format!("{id}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    }
+    send_raw(f, event);
+}
+
+pub(super) fn send_raw(f: &LiveFixture, event: Value) {
     let kind = event["type"].as_str().unwrap().to_owned();
-    f.vendor
-        .live_events
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
+    connection(f)
         .send(LiveEvent::Other { kind, event })
         .unwrap();
 }
 
-fn heard(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
+/// `session.closed`, with OpenAI's reason and the final usage it carried.
+pub(super) fn vendor_closed(f: &LiveFixture, reason: &str, usage: Option<LiveUsage>) {
+    connection(f)
+        .send(LiveEvent::Closed {
+            reason: Some(reason.into()),
+            usage,
+        })
+        .unwrap();
+}
+
+fn connection(f: &LiveFixture) -> tokio::sync::mpsc::UnboundedSender<LiveEvent> {
+    f.vendor.live_events.lock().unwrap().clone().unwrap()
+}
+
+pub(super) fn heard(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
     send_event(
         f,
         json!({"type": "session.input_transcript.delta", "event_id": "invented-in",
@@ -65,7 +84,7 @@ fn heard(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
     );
 }
 
-fn voice_said(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
+pub(super) fn voice_said(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
     send_event(
         f,
         json!({"type": "session.output_transcript.delta", "event_id": "invented-out",
@@ -73,7 +92,7 @@ fn voice_said(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
     );
 }
 
-fn delegation(f: &LiveFixture, id: &str, offset_ms: u64) {
+pub(super) fn delegation(f: &LiveFixture, id: &str, offset_ms: u64) {
     send_event(
         f,
         json!({"type": "session.delegation.created", "event_id": "invented-delegation",
@@ -84,7 +103,7 @@ fn delegation(f: &LiveFixture, id: &str, offset_ms: u64) {
 
 /// Rejects the command at `index` (0-based) in the order the fake saw it;
 /// the fake names its n-th command `invented-event-n`.
-fn reject(f: &LiveFixture, index: usize) {
+pub(super) fn reject(f: &LiveFixture, index: usize) {
     send_event(
         f,
         json!({"type": "error", "event_id": "invented-error", "error": {
@@ -93,7 +112,7 @@ fn reject(f: &LiveFixture, index: usize) {
     );
 }
 
-fn sent(f: &LiveFixture) -> Vec<Sent> {
+pub(super) fn sent(f: &LiveFixture) -> Vec<Sent> {
     f.vendor
         .commands
         .lock()
@@ -113,17 +132,17 @@ fn sent(f: &LiveFixture) -> Vec<Sent> {
         .collect()
 }
 
-fn answer(text: &str) -> RunnerReply {
+pub(super) fn answer(text: &str) -> RunnerReply {
     RunnerReply::Answer(
         json!({"answer": text, "finish": "end_turn", "usage": {"steps": 0, "unreported_steps": 0}}),
     )
 }
 
-fn receipt(state: &str) -> RunnerReply {
+pub(super) fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state": state, "run_id": "invented-run"}))
 }
 
-fn runner_params(f: &LiveFixture, method: &str) -> Vec<Value> {
+pub(super) fn runner_params(f: &LiveFixture, method: &str) -> Vec<Value> {
     f.runner
         .calls()
         .into_iter()
@@ -139,13 +158,13 @@ fn questions(f: &LiveFixture) -> Vec<String> {
         .collect()
 }
 
-fn watch(f: &LiveFixture) -> CallWatch {
+pub(super) fn watch(f: &LiveFixture) -> CallWatch {
     f.calls
         .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
         .unwrap()
 }
 
-fn tools(watch: &mut CallWatch) -> Vec<WatchTool> {
+pub(super) fn tools(watch: &mut CallWatch) -> Vec<WatchTool> {
     let mut tools = Vec::new();
     while let Ok(event) = watch.events.try_recv() {
         assert_eq!(event.event_type, WatchType::ToolCall);
@@ -154,7 +173,12 @@ fn tools(watch: &mut CallWatch) -> Vec<WatchTool> {
     tools
 }
 
-fn reply(send_id: &str, call_key: &str, progress: bool, text: &str) -> reply::VoiceReply {
+pub(super) fn reply(
+    send_id: &str,
+    call_key: &str,
+    progress: bool,
+    text: &str,
+) -> reply::VoiceReply {
     let mut reply = json!({
         "agent_id": AGENT, "session": "invented-head", "send_id": send_id,
         "mid": "invented-mid", "call_key": call_key, "text": text,
@@ -518,18 +542,23 @@ async fn nothing_is_retried_once_session_close_was_sent() {
     heard(&f, "spell it", 0, 500);
     delegation(&f, "item_c", 500);
     until(|| sent(&f).len() == 1).await;
-    f.calls
-        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
-        .await
-        .unwrap();
+    let calls = f.calls.clone();
+    let ended = tokio::spawn(async move {
+        calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+    });
+    // The phone's end waits for `session.closed` while the connection is
+    // still read; a rejection arriving meanwhile is not retried.
+    until(|| sent(&f).len() == 2).await;
     assert_eq!(sent(&f)[1], Sent::Close);
     reject(&f, 0);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(sent(&f).len(), 2);
-    send_event(
-        &f,
-        json!({"type": "session.closed", "reason": "close_requested"}),
-    );
+    assert!(!ended.is_finished());
+    vendor_closed(&f, "close_requested", None);
+    ended.await.unwrap().unwrap();
+    assert_eq!(sent(&f).len(), 2);
     f.calls.shutdown().await;
 }
 

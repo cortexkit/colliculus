@@ -20,7 +20,7 @@ use colliculus_engines::{
     engine::ClassifiedOutcome as Outcome,
     openai_live::{
         AnswerSdp, Command, CreateError, CreateRequest, Created, JoinRequest, LiveConnection,
-        LiveEvent, LiveSender, OpenaiLiveEngine, MODEL,
+        LiveEvent, LiveSender, LiveUsage, OpenaiLiveEngine, MODEL,
     },
 };
 use cortexkit_role_budget::Verdict;
@@ -36,15 +36,15 @@ pub(super) const PRINCIPAL: &str = "reserved:callosum";
 pub(super) const AGENT: &str = "invented-agent";
 pub(super) const CALL: &str = "invented-call";
 const NOW: u64 = 1_003;
-const TTL: u64 = 120_000;
-const HOLD: &str = "fixture-hold";
+pub(super) const TTL: u64 = 120_000;
+pub(super) const HOLD: &str = "fixture-hold";
 const BASE: &str = "https://api.openai.com/v1";
 const HEADER: &str = "X-Fixture-Live";
 // Offers and answers use documentation address ranges only.
 pub(super) const OFFER: &str = "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n";
 const OTHER_OFFER: &str = "v=0\r\no=- 5 6 IN IP4 192.0.2.11\r\ns=-\r\n";
 const ANSWER: &str = "v=0\r\no=- 3 4 IN IP4 198.51.100.7\r\ns=-\r\n";
-const SESSION: &str = "live_invented";
+pub(super) const SESSION: &str = "live_invented";
 // Per-second prices in nanodollars, near OpenAI's $0.05 a minute for audio
 // and $0.02 a minute more for the camera.
 const AUDIO_RATE: u64 = 833_334;
@@ -66,18 +66,24 @@ pub(super) struct Vendor {
     routing: RecordingRoutingPeer,
     creates: Mutex<Vec<Seen>>,
     create_reply: Mutex<Option<CreateError>>,
-    hold_create: AtomicBool,
-    create_entered: Notify,
+    pub(super) hold_create: AtomicBool,
+    pub(super) create_entered: Notify,
     create_release: Notify,
     // Raised by the create, so a later store write fails.
     break_store_on_create: AtomicBool,
-    joins: AtomicUsize,
-    join_failures: AtomicUsize,
+    pub(super) joins: AtomicUsize,
     pub(super) commands: Arc<Mutex<Vec<Command>>>,
     /// Sends events on the joined server connection.
     pub(super) live_events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LiveEvent>>>,
     /// `session.close` gets no `session.closed` until a test sends one.
     pub(super) quiet_close: Arc<AtomicBool>,
+    /// The final usage `session.closed` carries; none by default.
+    pub(super) close_usage: Arc<Mutex<Option<LiveUsage>>>,
+    /// Drops the joined server connection, as a network failure would.
+    pub(super) disconnect: Arc<Notify>,
+    /// How long each join takes before it answers.
+    pub(super) join_delay: Mutex<Duration>,
+    pub(super) join_failures: AtomicUsize,
 }
 
 impl Vendor {
@@ -138,6 +144,8 @@ impl OpenaiLiveEngine for Vendor {
         // The call is attached before its server connection is joined.
         assert!(live(&self.row()).attached.is_some());
         self.joins.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.join_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let failures = self.join_failures.load(Ordering::SeqCst);
         if failures > 0 {
             self.join_failures
@@ -147,11 +155,13 @@ impl OpenaiLiveEngine for Vendor {
         let (events, receive) = tokio::sync::mpsc::unbounded_channel();
         *self.live_events.lock().unwrap() = Some(events.clone());
         Ok(Box::new(Connection {
+            disconnect: self.disconnect.clone(),
             events: receive,
             sender: Arc::new(Sender {
                 commands: self.commands.clone(),
                 events,
                 quiet_close: self.quiet_close.clone(),
+                close_usage: self.close_usage.clone(),
             }),
         }))
     }
@@ -169,6 +179,7 @@ impl Vendor {
 }
 
 struct Connection {
+    disconnect: Arc<Notify>,
     events: tokio::sync::mpsc::UnboundedReceiver<LiveEvent>,
     sender: Arc<Sender>,
 }
@@ -180,7 +191,10 @@ impl LiveConnection for Connection {
     }
 
     async fn next_event(&mut self) -> Option<LiveEvent> {
-        self.events.recv().await
+        tokio::select! {
+            event = self.events.recv() => event,
+            _ = self.disconnect.notified() => None,
+        }
     }
 }
 
@@ -188,6 +202,7 @@ struct Sender {
     commands: Arc<Mutex<Vec<Command>>>,
     events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
     quiet_close: Arc<AtomicBool>,
+    close_usage: Arc<Mutex<Option<LiveUsage>>>,
 }
 
 #[async_trait]
@@ -198,6 +213,7 @@ impl LiveSender for Sender {
         if command == Command::Close && !self.quiet_close.load(Ordering::SeqCst) {
             let _ = self.events.send(LiveEvent::Closed {
                 reason: Some("close_requested".into()),
+                usage: self.close_usage.lock().unwrap().clone(),
             });
         }
         commands.push(command);
@@ -224,11 +240,12 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
 pub(super) struct LiveFixture {
     pub(super) calls: Arc<Calls>,
     lane: Lane,
-    budget: Arc<BudgetFake>,
+    pub(super) budget: Arc<BudgetFake>,
+    clock: Arc<TestClock>,
     pub(super) vendor: Arc<Vendor>,
     pub(super) runner: RunnerFake,
     pub(super) inputs: Arc<RecordingContextInputs>,
-    routing: RecordingRoutingPeer,
+    pub(super) routing: RecordingRoutingPeer,
     vault: Arc<RecordingVault>,
     entry: CatalogEntry,
 }
@@ -324,7 +341,7 @@ impl LiveFixture {
             notice_display: Arc::new(RunnerFake::new()),
         }))
         .with_budget(budget.client());
-        let lane = Lane::new(std::num::NonZeroUsize::new(2).unwrap(), clock);
+        let lane = Lane::new(std::num::NonZeroUsize::new(2).unwrap(), clock.clone());
         let vendor = Arc::new(Vendor {
             store: RealtimeStore::new(store.clone()),
             raw: store,
@@ -341,12 +358,16 @@ impl LiveFixture {
             commands: Arc::default(),
             live_events: Mutex::default(),
             quiet_close: Arc::default(),
+            close_usage: Arc::default(),
+            disconnect: Arc::default(),
+            join_delay: Mutex::default(),
         });
         *calls.openai_live_adapter.get_mut().unwrap() = Some(vendor.clone());
         Self {
             calls: Arc::new(calls),
             lane,
             budget,
+            clock,
             vendor,
             runner,
             inputs,
@@ -367,7 +388,13 @@ impl LiveFixture {
             .unwrap()
     }
 
-    fn usage(&self) -> Vec<UsageRecord> {
+    /// Moves the module's clock and routing's clock on together.
+    pub(super) fn advance(&self, ms: u64) {
+        self.clock.0.fetch_add(ms, Ordering::SeqCst);
+        self.routing.advance_clock(ms);
+    }
+
+    pub(super) fn usage(&self) -> Vec<UsageRecord> {
         let store = self.calls.inputs.store.lock().unwrap();
         let mut statement = store
             .connection()
@@ -388,7 +415,7 @@ impl LiveFixture {
             .count()
     }
 
-    fn routes(&self, kind: &str) -> usize {
+    pub(super) fn routes(&self, kind: &str) -> usize {
         self.routing
             .calls()
             .iter()
@@ -406,7 +433,7 @@ impl LiveFixture {
 
     /// The hold, the routing admission, the quick-question session and the
     /// head-reader lease are all released, and the call slot is free.
-    async fn torn_down(&self) {
+    pub(super) async fn torn_down(&self) {
         until(|| {
             self.budget.releases.lock().unwrap().as_slice() == [HOLD]
                 && self.routes("run_finished") == 1

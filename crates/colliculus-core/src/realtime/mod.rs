@@ -81,6 +81,35 @@ pub struct OpenaiLiveBinding {
     /// The head-reader lease opened for the call's context still has to end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lease_end_pending: bool,
+    /// The latest cumulative usage from `session.usage.updated`, so an end
+    /// without the final `session.closed`, or after a restart, still records
+    /// what is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<OpenaiLiveUsage>,
+    /// The camera time the phone reported in its `call_ended`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_ms: Option<u64>,
+    /// Requests for help (`session.delegation.created` ids) already acted
+    /// on, newest last, so a replayed request is never acted on twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<String>,
+    /// The end-of-call transcript still has to be sent to the Fonso.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_pending: bool,
+}
+
+/// The most handled request ids an `openai_live` record keeps; older ones
+/// are beyond the vendor's replay window long before this many arrive.
+pub const OPENAI_LIVE_DELEGATIONS_MAX: usize = 256;
+
+/// Cumulative voice seconds as the vendor reported them, each a plain
+/// decimal string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenaiLiveUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_seconds: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_seconds: Option<String>,
 }
 
 /// What the vendor create returned. Both members are absent when the create's
@@ -123,6 +152,21 @@ impl std::fmt::Debug for OpenaiLiveAnswer {
 pub enum OpenaiLiveDuty {
     Hold,
     LeaseEnd,
+    Transcript,
+}
+
+/// Progress of a running `openai_live` call, written as it happens so an end
+/// after a restart still has it.
+pub enum OpenaiLiveChange<'a> {
+    Usage(OpenaiLiveUsage),
+    Delegation(&'a str),
+    Video(u64),
+    /// A spend-hold extension: the usage match key of a first allowance
+    /// that setup could not get, and a hold that the extension reserved.
+    Budget {
+        budget_id: Option<&'a str>,
+        hold_id: Option<&'a str>,
+    },
 }
 
 /// How an `openai_live` call ended. `failure` goes on the ended answer and

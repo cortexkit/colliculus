@@ -8,11 +8,18 @@
 
 use super::{
     delegation::{self, Lookup},
+    ending::{next_event, EndCause},
+    lines::Lines,
     text, LiveCall, Outbound,
 };
 use crate::realtime::calls::{front, Calls};
-use colliculus_core::context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS};
-use colliculus_engines::openai_live::{Command, LiveConnection, LiveEvent, LiveSender};
+use colliculus_core::{
+    context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS},
+    realtime::{OpenaiLiveChange, Record, Work},
+};
+use colliculus_engines::openai_live::{
+    Command, LiveConnection, LiveEvent, LiveSender, LiveUsage, OpenaiLiveEngine,
+};
 use cortexkit_role_media::realtime::{WatchEvent, WatchTool, WatchType};
 use serde_json::Value;
 use std::{
@@ -34,9 +41,17 @@ const GATHER_WAIT: Duration = Duration::from_millis(500);
 const ACKNOWLEDGEMENT_WINDOW: Duration = Duration::from_secs(2);
 /// The backstop for a missed wake of the Fonso's turns or board.
 const REFRESH_BACKSTOP: Duration = Duration::from_secs(120);
-/// After `session.close`, how long the connection is still read for
-/// `session.closed`.
-const CLOSE_WAIT: Duration = Duration::from_secs(10);
+/// With no transcript delta from either side for this long, the call ends.
+const SILENCE: Duration = Duration::from_secs(60);
+/// How long after the last delta a hand-off the Fonso hasn't answered yet
+/// holds off the end for silence.
+const HANDOFF_HOLD: Duration = Duration::from_secs(180);
+/// How long a lost server connection is retried before the call ends.
+const REJOIN_WINDOW: Duration = Duration::from_secs(10);
+/// Every join replays the events of this window; a longer gap loses some.
+const REPLAY_WINDOW: Duration = Duration::from_secs(3);
+/// The event ids remembered to drop replayed events.
+const SEEN_MAX: usize = 4_096;
 /// A person's line ends when nothing more is heard for this long.
 const LINE_GAP_MS: u64 = 1_500;
 /// The person's words kept for the next request; older words are dropped.
@@ -48,6 +63,8 @@ const TAIL_HEADER: &str = "[your full self, since the call started]";
 pub(super) const NOTHING_NEW: &str = "Nothing new to pass on.";
 pub(super) const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
 pub(super) const REPLY_IN_CHAT: &str = "The reply is in the chat.";
+pub(super) const MISSED: &str =
+    "Part of the conversation was missed. If the caller asked for something, ask them to say it again.";
 
 /// One thinking or commentary append and what to do if OpenAI rejects it.
 #[derive(Clone)]
@@ -178,11 +195,24 @@ struct Refresh {
 pub(super) struct Driver {
     service: Arc<Calls>,
     live: Arc<LiveCall>,
+    /// For joining the session again after the connection is lost.
+    engine: Arc<dyn OpenaiLiveEngine>,
+    record: Record,
+    session_id: String,
     sender: Arc<dyn LiveSender>,
     outbox: mpsc::UnboundedSender<Outbound>,
     inbox: mpsc::UnboundedReceiver<Outbound>,
     transcript: Transcript,
+    /// Both sides' lines for the end-of-call transcript.
+    lines: Lines,
     delegations: HashSet<String>,
+    /// Event ids already read, oldest first, so a replayed event is dropped.
+    seen: HashSet<String>,
+    seen_order: VecDeque<String>,
+    /// When the last transcript delta from either side arrived.
+    last_delta: Instant,
+    /// What `session.closed` carried, once it came.
+    closed: Option<Option<LiveUsage>>,
     gathers: VecDeque<Gather>,
     requests: VecDeque<Request>,
     asking: Option<Task<(Request, Lookup)>>,
@@ -201,26 +231,46 @@ pub(super) struct Driver {
     board_asked: u64,
     refresh: Option<Task<Refresh>>,
     refresh_at: Instant,
-    close_by: Option<Instant>,
 }
 
 impl Driver {
     pub(super) fn new(
         service: Arc<Calls>,
         live: Arc<LiveCall>,
+        engine: Arc<dyn OpenaiLiveEngine>,
+        record: Record,
         sender: Arc<dyn LiveSender>,
         outbox: mpsc::UnboundedSender<Outbound>,
         inbox: mpsc::UnboundedReceiver<Outbound>,
     ) -> Self {
         let tail = live.fork.tail.clone();
+        let (session_id, delegations) = match &record.work {
+            Work::OpenaiLive(binding) => (
+                binding
+                    .attached
+                    .as_ref()
+                    .and_then(|attached| attached.vendor_session_id.clone())
+                    .unwrap_or_default(),
+                binding.delegations.iter().cloned().collect(),
+            ),
+            _ => Default::default(),
+        };
         Self {
             service,
             live,
+            engine,
+            record,
+            session_id,
             sender,
             outbox,
             inbox,
             transcript: Transcript::default(),
-            delegations: HashSet::new(),
+            lines: Lines::default(),
+            delegations,
+            seen: HashSet::new(),
+            seen_order: VecDeque::new(),
+            last_delta: Instant::now(),
+            closed: None,
             gathers: VecDeque::new(),
             requests: VecDeque::new(),
             asking: None,
@@ -235,27 +285,56 @@ impl Driver {
             board_asked: 0,
             refresh: None,
             refresh_at: Instant::now() + REFRESH_BACKSTOP,
-            close_by: None,
         }
     }
 
-    /// Reads the connection until `session.closed`, until it closes, or for
-    /// at most [`CLOSE_WAIT`] after the call started closing.
-    pub(super) async fn run(mut self, mut connection: Box<dyn LiveConnection>) {
-        let mut stop = self.live.stop.subscribe();
-        loop {
+    /// Drives the call until an end is decided, joining the session again
+    /// when the connection is lost, then settles and commits that end.
+    pub(super) async fn run(mut self, connection: Box<dyn LiveConnection>) {
+        let mut connection = Some(connection);
+        let mut causes = self.live.ending.causes();
+        let mut rejoin: Option<Task<Option<Box<dyn LiveConnection>>>> = None;
+        let mut lost_at = Instant::now();
+        let cause = loop {
+            if let Some(cause) = causes.borrow_and_update().clone() {
+                break cause;
+            }
             let deadline = self.deadline();
+            let silence = self.silence_deadline();
             tokio::select! {
-                event = connection.next_event() => match event {
-                    Some(LiveEvent::Other { kind, event }) => self.event(&kind, &event).await,
-                    Some(LiveEvent::Closed { .. }) | None => break,
+                _ = causes.changed() => {},
+                event = next_event(&mut connection) => match event {
+                    Some(LiveEvent::Other { kind, event }) => {
+                        if self.fresh(&event) {
+                            self.event(&kind, &event).await;
+                        }
+                    }
+                    Some(LiveEvent::Closed { reason, usage }) => {
+                        self.closed = Some(usage);
+                        self.live.ending.request(EndCause::VendorClosed(reason));
+                    }
+                    None => {
+                        tracing::warn!(
+                            call_id = self.live.call_id,
+                            code = "connection_lost",
+                            "GPT-Live server connection"
+                        );
+                        connection = None;
+                        lost_at = Instant::now();
+                        rejoin = Some(self.rejoin());
+                    }
                 },
-                Some(outbound) = self.inbox.recv() => self.outbound(outbound).await,
-                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; }, if self.close_by.is_none() => {
-                    self.close_by = Some(Instant::now() + CLOSE_WAIT);
-                    self.asking = None;
-                    self.refresh = None;
+                joined = wait(&mut rejoin) => {
+                    rejoin = None;
+                    match joined {
+                        Some(joined) => {
+                            self.rejoined(joined.sender(), lost_at.elapsed()).await;
+                            connection = Some(joined);
+                        }
+                        None => self.live.ending.request(EndCause::ConnectionLost),
+                    }
                 }
+                Some(outbound) = self.inbox.recv() => self.outbound(outbound).await,
                 _ = self.live.context_wake.notified() => self.schedule_refresh(false),
                 refresh = wait(&mut self.refresh) => {
                     self.refresh = None;
@@ -268,23 +347,129 @@ impl Driver {
                     self.next_ask();
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                    if self.close_by.is_some_and(|by| Instant::now() >= by) {
-                        break;
-                    }
                     self.tick().await;
                 }
+                _ = tokio::time::sleep_until(silence.unwrap_or_else(Instant::now)), if silence.is_some() => {
+                    if self.silence_deadline().is_some_and(|due| Instant::now() >= due) {
+                        self.live.ending.request(EndCause::Silence);
+                    }
+                }
+            }
+        };
+        self.finish(connection, cause).await;
+    }
+
+    /// Stops the call's work, settles the end and commits it.
+    async fn finish(mut self, connection: Option<Box<dyn LiveConnection>>, cause: EndCause) {
+        self.live.stop.send_replace(true);
+        self.asking = None;
+        self.refresh = None;
+        let service = self.service.clone();
+        let live = self.live.clone();
+        let record = self.record.clone();
+        let closed = self.closed.take();
+        let closed = service
+            .settle_openai_live(
+                &record,
+                &live.ending,
+                &cause,
+                connection,
+                closed,
+                // Late deltas still belong to the end-of-call transcript.
+                &mut |kind, event| {
+                    if self.fresh(event) {
+                        self.heard(kind, event);
+                    }
+                },
+            )
+            .await;
+        let transcript = self.lines.message();
+        service
+            .commit_openai_live_end(&record, &live.ending, &cause, closed, transcript)
+            .await;
+    }
+
+    /// Whether an event is new: replays after a join keep their event id.
+    /// Events without one are always new.
+    fn fresh(&mut self, event: &Value) -> bool {
+        let Some(id) = event.get("event_id").and_then(Value::as_str) else {
+            return true;
+        };
+        if !self.seen.insert(id.to_owned()) {
+            return false;
+        }
+        self.seen_order.push_back(id.to_owned());
+        if self.seen_order.len() > SEEN_MAX {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen.remove(&oldest);
             }
         }
+        true
+    }
+
+    /// Joins the session again, within [`REJOIN_WINDOW`], with the record's
+    /// newest admission.
+    fn rejoin(&self) -> Task<Option<Box<dyn LiveConnection>>> {
+        let service = self.service.clone();
+        let engine = self.engine.clone();
+        let record = self.record.clone();
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            let call_id = record.usage.call_id.as_deref().unwrap_or_default();
+            let record = service
+                .store
+                .openai_live_binding(&record.usage.principal, call_id)
+                .ok()
+                .flatten()
+                .unwrap_or(record);
+            service
+                .connect_openai_live(&record, &engine, &session_id, REJOIN_WINDOW, true)
+                .await
+                .ok()
+        })
+    }
+
+    /// After a gap longer than the replay window, the voice is told that it
+    /// may have missed a request.
+    async fn rejoined(&mut self, sender: Arc<dyn LiveSender>, gap: Duration) {
+        tracing::info!(
+            call_id = self.live.call_id,
+            gap_ms = gap.as_millis() as u64,
+            "GPT-Live server connection joined again"
+        );
+        *self.live.sender.lock().unwrap() = Some(sender.clone());
+        self.sender = sender;
+        if gap > REPLAY_WINDOW {
+            self.send(Append {
+                commentary: false,
+                delegation_id: None,
+                text: MISSED.into(),
+                retry: Retry::Never,
+            })
+            .await;
+        }
+    }
+
+    /// When silence ends the call: [`SILENCE`] after the last delta, or
+    /// [`HANDOFF_HOLD`] after it while a hand-off waits for its answer. A
+    /// lookup in progress holds it off until the lookup ends.
+    fn silence_deadline(&self) -> Option<Instant> {
+        if self.asking.is_some() || !self.requests.is_empty() || !self.gathers.is_empty() {
+            return None;
+        }
+        let hold = if self.live.unanswered.lock().unwrap().is_empty() {
+            SILENCE
+        } else {
+            HANDOFF_HOLD
+        };
+        Some(self.last_delta + hold)
     }
 
     fn closing(&self) -> bool {
-        self.close_by.is_some() || *self.live.stop.borrow()
+        *self.live.stop.borrow() || self.live.ending.decided()
     }
 
     fn deadline(&self) -> Option<Instant> {
-        if let Some(by) = self.close_by {
-            return Some(by);
-        }
         let gather = self
             .gathers
             .front()
@@ -316,6 +501,7 @@ impl Driver {
     }
 
     async fn event(&mut self, kind: &str, event: &Value) {
+        self.heard(kind, event);
         match kind {
             "session.input_transcript.delta" => {
                 let (Some(text), Some(start_ms), Some(end_ms)) = (
@@ -338,6 +524,15 @@ impl Driver {
                 }
                 self.gather().await;
             }
+            "session.usage.updated" => {
+                if self
+                    .service
+                    .keep_openai_live_usage(&self.record, event)
+                    .is_err()
+                {
+                    self.storage_failed();
+                }
+            }
             "session.delegation.created" => self.delegation(event).await,
             "session.thinking.appended" | "session.commentary.appended" => {
                 if let Some(id) = event.get("client_event_id").and_then(Value::as_str) {
@@ -347,6 +542,35 @@ impl Driver {
             "error" => self.error(event).await,
             _ => {}
         }
+    }
+
+    /// Both sides' transcript deltas, for the end-of-call transcript and the
+    /// silence timer.
+    fn heard(&mut self, kind: &str, event: &Value) {
+        let voice = match kind {
+            "session.input_transcript.delta" => false,
+            "session.output_transcript.delta" => true,
+            _ => return,
+        };
+        self.last_delta = Instant::now();
+        let Some(text) = event.get("delta").and_then(Value::as_str) else {
+            return;
+        };
+        let start_ms = event.get("start_ms").and_then(Value::as_u64).unwrap_or(0);
+        let end_ms = event
+            .get("end_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(start_ms);
+        self.lines.delta(voice, text, start_ms, end_ms);
+    }
+
+    fn storage_failed(&self) {
+        tracing::warn!(
+            call_id = self.live.call_id,
+            code = "storage_unavailable",
+            "GPT-Live call progress not saved"
+        );
+        self.live.ending.request(EndCause::Storage);
     }
 
     async fn delegation(&mut self, event: &Value) {
@@ -361,6 +585,17 @@ impl Driver {
         // A request already seen (replayed after a re-join) is acted on once.
         if !self.delegations.insert(id.to_owned()) {
             return;
+        }
+        match self.service.store.change_openai_live(
+            &self.record.usage.record_id,
+            OpenaiLiveChange::Delegation(id),
+        ) {
+            Ok(_) => {}
+            Err(error) if error.code == "call_id_reuse" => return,
+            Err(_) => {
+                self.storage_failed();
+                return;
+            }
         }
         let now = Instant::now();
         self.windows.retain(|(_, until)| *until > now);

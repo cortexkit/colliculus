@@ -16,10 +16,15 @@ mod context;
 mod delegation;
 mod driver;
 mod end;
+mod ending;
+mod lines;
+mod recover;
+mod supervisor;
 mod text;
 mod token;
 
 pub(super) use delegation::Delivery;
+pub(super) use ending::Ending;
 
 /// A call whose vendor create was sent, held in memory until it ends.
 pub(super) struct LiveCall {
@@ -56,6 +61,12 @@ pub(super) struct LiveCall {
     /// The newest board change counter a bus wake announced for this agent.
     pub(super) board_wake: AtomicU64,
     pub(super) context_wake: Notify,
+    /// How the call ends, once its server connection is joined.
+    pub(super) ending: Arc<Ending>,
+    /// Requests handed off to the Fonso whose send the runner accepted and
+    /// that have no final reply yet, by request id. They hold off the end
+    /// for silence for a while.
+    pub(super) unanswered: Mutex<std::collections::HashSet<String>>,
 }
 
 impl LiveCall {
@@ -84,6 +95,8 @@ impl LiveCall {
             turn_dirty: AtomicBool::new(false),
             board_wake: AtomicU64::new(0),
             context_wake: Notify::new(),
+            ending: Arc::new(Ending::new()),
+            unanswered: Mutex::default(),
         }
     }
 }
@@ -129,7 +142,8 @@ impl Calls {
         if request.offer_sdp.as_deref().map(offer_digest).as_ref() != Some(&binding.offer_sha256) {
             // There is no renegotiation: a new offer means the phone lost the
             // call's media connection, so the call and its session end.
-            self.end_openai_live(record, Default::default()).await?;
+            self.end_openai_live_call(record, ending::EndCause::Replaced)
+                .await?;
             return Err(permanent("call_id_reuse"));
         }
         match binding.attached.as_ref() {
@@ -143,6 +157,10 @@ impl Calls {
     pub(super) fn openai_live_engine(&self) -> Result<Arc<dyn OpenaiLiveEngine>, Refusal> {
         #[cfg(all(test, feature = "test-fakes"))]
         if let Some(engine) = self.openai_live_adapter.lock().unwrap().clone() {
+            return Ok(engine);
+        }
+        #[cfg(feature = "test-fakes")]
+        if let Some(engine) = self.openai_live_injected.clone() {
             return Ok(engine);
         }
         self.inputs

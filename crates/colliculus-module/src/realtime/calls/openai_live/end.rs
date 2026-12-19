@@ -2,15 +2,18 @@
 //! Each teardown step is recorded as done on its own, so a repeated or
 //! resumed teardown only does what is left.
 
-use super::{binding, token::close, *};
+use super::{binding, ending::EndCause, token::close, *};
 use crate::realtime::observations::Observations;
-use colliculus_core::realtime::{OpenaiLiveDuty, OpenaiLiveEnd};
+use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd};
+use cortexkit_role_llm_runner::send::{Delivery as SendDelivery, SendRequest};
+use cortexkit_role_media::handoff::hand_off_send_id;
 
 impl Calls {
-    /// Ends the call once. The first end commits the ended answer (and the
-    /// usage record of an attached call), sends `ended` on the watch, closes a
-    /// joined session and starts the teardown; a later end returns the same
-    /// answer and does nothing else.
+    /// Ends at once a call that no task drives: one whose server connection
+    /// was never joined. The first end commits the ended answer (and the
+    /// usage record of an attached call), sends `ended` on the watch and
+    /// starts the teardown; a later end returns the same answer and does
+    /// nothing else.
     pub(super) async fn end_openai_live(
         self: &Arc<Self>,
         record: &Record,
@@ -26,8 +29,9 @@ impl Calls {
                     record.usage.call_id.as_deref().ok_or_else(storage)?,
                 )?
                 .ok_or_else(storage)?;
-            // Final usage from `session.closed` is not read yet, so an
-            // attached call's record is always marked incomplete.
+            // This path runs only when no task reads the server connection,
+            // so `session.closed` was never read: an attached call's record
+            // is incomplete.
             end.incomplete |= binding(&current)?.attached.is_some();
             let (ended, first) = self.store.end_openai_live(id, end, self.now())?;
             (ended, first.then(|| calls.remove(id)))
@@ -55,15 +59,22 @@ impl Calls {
             if let Some(sender) = sender {
                 close(sender.as_ref(), &ended).await;
             }
-            self.resume_openai_live_teardown(ended);
+            // No server connection was read, so nothing was heard to send.
+            self.resume_openai_live_teardown(ended, None);
         }
         Ok(answer)
     }
 
-    /// Releases the spend hold and the routing admission, ends the
-    /// quick-question session and the head-reader lease. The steps don't
-    /// wait on each other's failures.
-    pub(super) fn resume_openai_live_teardown(self: &Arc<Self>, record: Record) {
+    /// Closes the quick-question session, releases the spend hold and the
+    /// routing admission, sends the end-of-call transcript and ends the
+    /// head-reader lease. The usage record was written with the end. The
+    /// steps don't wait on each other's failures. A pending transcript
+    /// with no `transcript` to send is cleared unsent.
+    pub(super) fn resume_openai_live_teardown(
+        self: &Arc<Self>,
+        record: Record,
+        transcript: Option<String>,
+    ) {
         let Work::OpenaiLive(binding) = &record.work else {
             return;
         };
@@ -99,8 +110,55 @@ impl Calls {
                     service.complete_openai_live_duty(&record, OpenaiLiveDuty::LeaseEnd);
                 }
             };
-            tokio::join!(hold, release, lease);
+            let transcript = async {
+                if binding.transcript_pending {
+                    if let Some(message) = &transcript {
+                        service
+                            .send_openai_live_transcript(&record, &binding.agent_id, message)
+                            .await;
+                    }
+                    service.complete_openai_live_duty(&record, OpenaiLiveDuty::Transcript);
+                }
+            };
+            tokio::join!(hold, release, lease, transcript);
         });
+    }
+
+    /// Queues the end-of-call transcript for the Fonso's head session. The
+    /// send id is fixed per call, so a send repeated after a restart is the
+    /// same send to the runner. Only the outcome code is logged.
+    async fn send_openai_live_transcript(&self, record: &Record, agent_id: &str, message: &str) {
+        let call_id = record.usage.call_id.as_deref().unwrap_or_default();
+        let first = hand_off_send_id(call_id, &record.usage.principal, 0);
+        let prefix = first
+            .rsplit_once('-')
+            .map_or(first.as_str(), |(prefix, _)| prefix);
+        let send_id = format!("{prefix}-end");
+        let send = async {
+            let Some(front) = &self.front else {
+                return "no_front";
+            };
+            let Ok(Some(head)) = front.directory.locate_head(agent_id).await else {
+                return "no_head";
+            };
+            let request = SendRequest::new(message, &send_id).with_delivery(SendDelivery::Queue);
+            match (front.runner)(&head).send(request).await {
+                Ok(reply)
+                    if matches!(
+                        reply.state.as_str(),
+                        "pending" | "active" | "finished" | "paused"
+                    ) =>
+                {
+                    "accepted"
+                }
+                Ok(_) => "not_accepted",
+                Err(_) => "send_failed",
+            }
+        };
+        let code = tokio::time::timeout(self.timeout(), send)
+            .await
+            .unwrap_or("timeout");
+        tracing::info!(call_id, agent_id, send_id, code, "GPT-Live transcript send");
     }
 
     async fn end_openai_live_forks(&self, record: &Record) {
@@ -146,11 +204,14 @@ impl Calls {
     }
 
     /// The phone's `call_ended`. It waits for a token request still creating
-    /// or joining this call, so the end never races the attach commit.
+    /// or joining this call, so the end never races the attach commit. The
+    /// camera time is kept with the record; an ended call keeps its answer
+    /// and changes nothing.
     pub(in crate::realtime::calls) async fn openai_live_ended(
         self: &Arc<Self>,
         principal: &str,
         call_id: &str,
+        video_ms: Option<u64>,
     ) -> Result<CallEndedAnswer, Refusal> {
         let mut claim = self.claim(principal, call_id);
         claim.wait().await;
@@ -158,8 +219,21 @@ impl Calls {
             .store
             .openai_live_binding(principal, call_id)?
             .ok_or_else(storage)?;
-        self.end_openai_live(&record, OpenaiLiveEnd::default())
-            .await
+        if let Some(answer) = &binding(&record)?.ended_answer {
+            return Ok(answer.clone());
+        }
+        if let Some(video_ms) = video_ms {
+            match self
+                .store
+                .change_openai_live(&record.usage.record_id, OpenaiLiveChange::Video(video_ms))
+            {
+                Ok(_) => {}
+                // Ended meanwhile: the end below returns its answer.
+                Err(error) if error.code == "call_id_reuse" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.end_openai_live_call(&record, EndCause::Phone).await
     }
 
     /// An attached call's watch: `started`, then `ended` once it ends. An

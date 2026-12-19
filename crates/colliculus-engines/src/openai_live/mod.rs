@@ -179,12 +179,40 @@ impl fmt::Debug for Command {
     }
 }
 
+/// Cumulative voice usage, as `session.usage.updated` and `session.closed`
+/// report it (`{"active_seconds", "paused_seconds", "seconds"}`). Each value
+/// is the vendor's number written as a plain decimal string, so it can be
+/// recorded without rounding; a member that is absent, negative or not a
+/// number is `None`, and unknown members are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveUsage {
+    pub active_seconds: Option<String>,
+    pub paused_seconds: Option<String>,
+    pub seconds: Option<String>,
+}
+
+impl LiveUsage {
+    /// Reads the `usage` object of a usage event.
+    pub fn read(usage: &Value) -> Self {
+        let decimal = |name: &str| wire::decimal(usage.get(name)?);
+        Self {
+            active_seconds: decimal("active_seconds"),
+            paused_seconds: decimal("paused_seconds"),
+            seconds: decimal("seconds"),
+        }
+    }
+}
+
 /// An event from the server connection. Reflected audio is skipped by the
 /// reader and never surfaces here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveEvent {
-    /// `session.closed`, with OpenAI's reason when it gave one.
-    Closed { reason: Option<String> },
+    /// `session.closed`, with OpenAI's reason and final usage when it gave
+    /// them.
+    Closed {
+        reason: Option<String>,
+        usage: Option<LiveUsage>,
+    },
     /// Any other event, by its `type`.
     Other { kind: String, event: Value },
 }

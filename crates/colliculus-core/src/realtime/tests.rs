@@ -1169,6 +1169,7 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
         )
         .unwrap();
     assert!(first && ended.terminal && ended.cleanup_pending);
+    assert!(live(&ended).transcript_pending);
     let ended_answer = f.live.call_ended_answer("alice", "live").unwrap().unwrap();
     assert_eq!(ended_answer.failure, Some(failure.clone()));
     assert_eq!(live(&ended).ended_answer, Some(ended_answer));
@@ -1194,6 +1195,9 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
         .unwrap();
     f.live
         .complete_openai_live_duty(&id, OpenaiLiveDuty::LeaseEnd)
+        .unwrap();
+    f.live
+        .complete_openai_live_duty(&id, OpenaiLiveDuty::Transcript)
         .unwrap();
     f.live.remove_fork(&id, &live_fork()).unwrap();
     let row = f
@@ -1229,6 +1233,8 @@ fn openai_live_end_before_attach_writes_no_usage() {
         .unwrap();
     assert!(first && ended.terminal);
     assert!(live(&ended).attached.is_none() && live(&ended).lease_end_pending);
+    // No conversation happened, so there is no transcript to send.
+    assert!(!live(&ended).transcript_pending);
     assert!(f.entries().is_empty());
     assert_eq!(
         f.live
@@ -1244,4 +1250,84 @@ fn openai_live_end_before_attach_writes_no_usage() {
     );
     // Recovery still hands the record back until its teardown is done.
     assert_eq!(f.live.recover(30).unwrap().len(), 1);
+}
+
+#[test]
+fn openai_live_progress_is_kept_until_the_end_and_never_changes_an_ended_call() {
+    let f = Fixture::new();
+    let id = reserve_live(&f, "live").usage.record_id;
+    f.live.attach_openai_live(&id, None, 10).unwrap();
+    let usage = OpenaiLiveUsage {
+        active_seconds: Some("12.5".into()),
+        paused_seconds: Some("0".into()),
+    };
+    f.live
+        .change_openai_live(&id, OpenaiLiveChange::Usage(usage.clone()))
+        .unwrap();
+    for handled in ["delegation-a", "delegation-a", "delegation-b"] {
+        f.live
+            .change_openai_live(&id, OpenaiLiveChange::Delegation(handled))
+            .unwrap();
+    }
+    f.live
+        .change_openai_live(&id, OpenaiLiveChange::Video(90_400))
+        .unwrap();
+    let row = f
+        .live
+        .change_openai_live(
+            &id,
+            OpenaiLiveChange::Budget {
+                budget_id: Some("invented-budget"),
+                hold_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(live(&row).usage, Some(usage));
+    assert_eq!(live(&row).delegations, ["delegation-a", "delegation-b"]);
+    assert_eq!(live(&row).video_ms, Some(90_400));
+    assert_eq!(
+        row.usage.budget_request_id.as_deref(),
+        Some("invented-budget")
+    );
+    // The record already names its hold, so an extension can't replace it.
+    assert!(f
+        .live
+        .change_openai_live(
+            &id,
+            OpenaiLiveChange::Budget {
+                budget_id: None,
+                hold_id: Some("other-hold"),
+            },
+        )
+        .is_err());
+    // Older ids give way once the cap is reached.
+    for n in 0..OPENAI_LIVE_DELEGATIONS_MAX {
+        f.live
+            .change_openai_live(&id, OpenaiLiveChange::Delegation(&format!("later-{n}")))
+            .unwrap();
+    }
+    let row = f
+        .live
+        .openai_live_binding("alice", "live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(live(&row).delegations.len(), OPENAI_LIVE_DELEGATIONS_MAX);
+    assert_eq!(live(&row).delegations[0], "later-0");
+
+    f.live
+        .end_openai_live(&id, OpenaiLiveEnd::default(), 20)
+        .unwrap();
+    assert_eq!(
+        f.live
+            .change_openai_live(&id, OpenaiLiveChange::Video(1))
+            .unwrap_err()
+            .code,
+        "call_id_reuse"
+    );
+    let row = f
+        .live
+        .openai_live_binding("alice", "live")
+        .unwrap()
+        .unwrap();
+    assert_eq!(live(&row).video_ms, Some(90_400));
 }

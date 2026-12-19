@@ -281,7 +281,11 @@ async fn join_sends_close_and_reads_events_past_reflected_audio() {
     assert_eq!(
         connection.next_event().await,
         Some(LiveEvent::Closed {
-            reason: Some("close_requested".into())
+            reason: Some("close_requested".into()),
+            usage: Some(LiveUsage {
+                seconds: Some("3".into()),
+                ..Default::default()
+            }),
         })
     );
     assert_eq!(connection.next_event().await, None);
@@ -307,6 +311,43 @@ async fn join_failure_is_unavailable() {
         .err()
         .unwrap();
     assert_eq!(outcome(&error), Outcome::Unavailable);
+}
+
+#[test]
+fn closed_usage_keeps_the_vendor_numbers_as_decimals() {
+    // The final usage the probe call's `session.closed` carried, and the
+    // `session.usage.updated` shape from live-conv.md, "Usage and graceful
+    // close"; the fractional and unusable values are invented.
+    let closed = read_event(
+        br#"{"type":"session.closed","event_id":"evt_9","reason":"close_requested",
+            "usage":{"active_seconds":111,"paused_seconds":0,"seconds":111,"extra":1}}"#,
+    );
+    assert_eq!(
+        closed,
+        Some(LiveEvent::Closed {
+            reason: Some("close_requested".into()),
+            usage: Some(LiveUsage {
+                active_seconds: Some("111".into()),
+                paused_seconds: Some("0".into()),
+                seconds: Some("111".into()),
+            }),
+        })
+    );
+    assert_eq!(
+        LiveUsage::read(&json!({"active_seconds": 12.25, "paused_seconds": -1, "seconds": "12"})),
+        LiveUsage {
+            active_seconds: Some("12.25".into()),
+            paused_seconds: None,
+            seconds: None,
+        }
+    );
+    assert_eq!(
+        read_event(br#"{"type":"session.closed","reason":"connection_lost"}"#),
+        Some(LiveEvent::Closed {
+            reason: Some("connection_lost".into()),
+            usage: None,
+        })
+    );
 }
 
 #[test]
