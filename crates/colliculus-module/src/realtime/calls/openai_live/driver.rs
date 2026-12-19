@@ -314,11 +314,7 @@ impl Driver {
                         self.live.ending.request(EndCause::VendorClosed(reason));
                     }
                     None => {
-                        tracing::warn!(
-                            call_id = self.live.call_id,
-                            code = "connection_lost",
-                            "GPT-Live server connection"
-                        );
+                        self.lost();
                         connection = None;
                         lost_at = Instant::now();
                         rejoin = Some(self.rejoin());
@@ -405,6 +401,14 @@ impl Driver {
             }
         }
         true
+    }
+
+    fn lost(&self) {
+        tracing::warn!(
+            call_id = self.live.call_id,
+            code = "connection_lost",
+            "GPT-Live server connection lost"
+        );
     }
 
     /// Joins the session again, within [`REJOIN_WINDOW`], with the record's

@@ -208,13 +208,7 @@ impl Calls {
                     Some(LiveEvent::Closed { usage, .. }) => closed = Some(usage),
                     Some(LiveEvent::Other { kind, event }) => {
                         if kind == "session.usage.updated" {
-                            if self.keep_openai_live_usage(record, &event).is_err() {
-                                tracing::warn!(
-                                    call_id = record.usage.call_id.as_deref().unwrap_or_default(),
-                                    code = "storage_unavailable",
-                                    "GPT-Live usage not saved"
-                                );
-                            }
+                            self.keep_late_openai_live_usage(record, &event);
                         }
                         heard(&kind, &event);
                     }
@@ -225,6 +219,18 @@ impl Calls {
             }
         }
         closed
+    }
+
+    /// Usage that arrives while the call is closing: a failed write is only
+    /// logged, since the call is ending anyway.
+    fn keep_late_openai_live_usage(&self, record: &Record, event: &Value) {
+        if self.keep_openai_live_usage(record, event).is_err() {
+            tracing::warn!(
+                call_id = record.usage.call_id.as_deref().unwrap_or_default(),
+                code = "storage_unavailable",
+                "GPT-Live usage not saved"
+            );
+        }
     }
 
     /// Keeps the newest `session.usage.updated` values on the record.
