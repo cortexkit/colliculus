@@ -42,7 +42,11 @@ fn services_with_options(
         .collect();
     let (mut rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
     for row in &mut rows {
-        if super::gemini::is_live(&row.engine) {
+        if super::openai_live::is_live(&row.engine) {
+            row.family = colliculus_engines::rows::Family::OpenaiLive;
+            row.transcription_model = None;
+            row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
+        } else if super::gemini::is_live(&row.engine) {
             row.family = colliculus_engines::rows::Family::GeminiLive;
             row.transcription_model = None;
             row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
@@ -186,9 +190,10 @@ fn services_with_options(
     }
     .expect("real service assembly");
     if let Some(adapters) = adapters {
-        Arc::get_mut(services.calls.as_mut().expect("assembled calls"))
-            .expect("calls not shared before handler startup")
-            .set_gemini_adapters(adapters);
+        let calls = Arc::get_mut(services.calls.as_mut().expect("assembled calls"))
+            .expect("calls not shared before handler startup");
+        calls.set_gemini_adapters(adapters);
+        calls.set_openai_live_adapter(Arc::new(super::openai_live::Adapter::new(fixtures)));
     }
     services
 }

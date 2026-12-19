@@ -32,6 +32,7 @@ mod front;
 pub mod gemini;
 mod inputs;
 mod live;
+pub mod openai_live;
 mod real;
 #[cfg(test)]
 mod tests;
@@ -90,7 +91,12 @@ pub struct Harness {
     pub fixtures: Fixtures,
     factory: ServiceFactory,
     instance: tokio::sync::Mutex<Handler>,
+    /// The running handler already admits the kit's orchestrator.
+    orchestrated: Mutex<bool>,
 }
+
+/// The orchestrator module whose voice replies the kit pushes.
+const KIT_ORCHESTRATOR: &str = "kit-orchestrator";
 
 fn setup_error(error: impl std::fmt::Debug) -> SubjectError {
     SubjectError::new(format!("{error:?}"))
@@ -165,6 +171,7 @@ impl Harness {
             fixtures,
             factory,
             instance: tokio::sync::Mutex::new(handler),
+            orchestrated: Mutex::new(false),
         })
     }
 
@@ -250,7 +257,11 @@ impl Harness {
                 if request.method == "realtime.token" {
                     let token: cortexkit_role_media::realtime::TokenAnswer =
                         serde_json::from_value(reply["result"].clone()).map_err(setup_error)?;
-                    if token.interaction_id.is_none() {
+                    // Gemini and GPT-Live answers carry no client secret.
+                    if token.interaction_id.is_none()
+                        && token.protocol
+                            != Some(cortexkit_role_media::realtime::CallProtocol::OpenAiLive)
+                    {
                         self.fixtures.live.token(&token);
                     }
                 }
@@ -301,6 +312,37 @@ impl MediaSubject for Harness {
     async fn configure_voice_front(&self, _: &str, reason: Option<&str>) -> SubjectResult<()> {
         front::configure(&self.fixtures, reason);
         Ok(())
+    }
+
+    /// Sends `voice_front.reply` as the agent orchestrator does. The reply
+    /// names the call's first hand-off send id, so it reaches a call only
+    /// when that call handed a request off.
+    async fn push_voice_front_reply(
+        &self,
+        principal: &str,
+        call_id: &str,
+        text: &str,
+    ) -> SubjectResult<()> {
+        let handler = self.handler().await;
+        {
+            let mut orchestrated = self.orchestrated.lock().unwrap();
+            if !*orchestrated {
+                let _ = handler.with_test_orchestrator(KIT_ORCHESTRATOR);
+                *orchestrated = true;
+            }
+        }
+        let send_id = cortexkit_role_media::handoff::hand_off_send_id(call_id, principal, 1);
+        self.call_as(
+            &format!("reserved:{KIT_ORCHESTRATOR}"),
+            Request::new(
+                "voice_front.reply",
+                json!({"agent_id":"agent","session":"kit-head","send_id":send_id,
+                    "mid":"kit-message","call_key":"kit-reply","text":text,
+                    "has_media":false,"level":"chat"}),
+            ),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn open_stream(&self, principal: &str, params: Value) -> SubjectResult<()> {
@@ -452,6 +494,7 @@ impl MediaSubject for Harness {
         instance.shutdown().await.map_err(setup_error)?;
         *self.fixtures.catalog.write().unwrap() = catalog;
         *instance = Self::start(&self.fixtures, &self.factory).await?;
+        *self.orchestrated.lock().unwrap() = false;
         Ok(())
     }
 
@@ -474,6 +517,7 @@ impl MediaSubject for Harness {
         *self.fixtures.routing.write().unwrap() = RoutingPeerFake::new(routing);
         *self.fixtures.vendor.write().unwrap() = vendor;
         *instance = Self::start(&self.fixtures, &self.factory).await?;
+        *self.orchestrated.lock().unwrap() = false;
         Ok(())
     }
 
@@ -508,6 +552,7 @@ impl MediaSubject for Harness {
         }
         *self.fixtures.access.write().unwrap() = (owners, readers);
         *instance = Self::start(&self.fixtures, &self.factory).await?;
+        *self.orchestrated.lock().unwrap() = false;
         Ok(())
     }
 
@@ -593,6 +638,7 @@ impl MediaSubject for Harness {
         let mut instance = self.instance.lock().await;
         instance.shutdown().await.map_err(setup_error)?;
         *instance = Self::start(&self.fixtures, &self.factory).await?;
+        *self.orchestrated.lock().unwrap() = false;
         Ok(())
     }
 
