@@ -20,18 +20,10 @@ Sources: `cortexkit-role-media-conformance-0.2.19/src/checks.rs` (`CASES` and
 with vendor, core and runner boundaries scripted. The harness declares the
 `openai_live` model `gpt-live-1.2` so the kit's `openai_live` cases run; its
 GPT-Live sessions are created on, and closed at, the kit's `RecordingVendor`.
-Only the two camera-time cases may fail, until Colliculus records the phone's
-camera time. The kit test keeps this list equal to the code's list and fails
-if a listed case passes, so each entry is removed when its path is built.
-Each entry says what the case needs.
-
-- `openai_live_video_recorded`: requires the `input_video` measurement
-  (`second`, billed, `caller_reported`) equal to the smaller of `video_ms` and
-  the attached duration, on a complete record.
-- `openai_live_video_missing_incomplete`: requires a call ended without
-  `video_ms` to write no `input_video` and to mark its record `incomplete`
-  (the media 0.2.2 camera-not-reported mark). Today such a record is complete
-  whenever `session.closed` carried the final usage.
+No case is expected to fail: every kit case must pass. The kit test keeps an
+expected-failure list in the code equal to the entries listed here (there are
+none) and fails if a listed case passes, so a case may only be listed here
+with what it needs while its path is not built yet.
 
 `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and

@@ -364,7 +364,7 @@ impl Driver {
         let live = self.live.clone();
         let record = self.record.clone();
         let closed = self.closed.take();
-        let closed = service
+        let settled = service
             .settle_openai_live(
                 &record,
                 &live.ending,
@@ -381,7 +381,7 @@ impl Driver {
             .await;
         let transcript = self.lines.message();
         service
-            .commit_openai_live_end(&record, &live.ending, &cause, closed, transcript)
+            .commit_openai_live_end(&record, &live.ending, &cause, settled, transcript)
             .await;
     }
 

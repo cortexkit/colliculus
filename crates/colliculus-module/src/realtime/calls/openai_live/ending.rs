@@ -172,8 +172,10 @@ impl Calls {
     /// reads the connection until it comes (at most [`CLOSE_WAIT`]) and, for
     /// a call Voice and Media ended itself, waits for the phone's
     /// `call_ended` (at most [`PHONE_WAIT`]). Returns what `session.closed`
-    /// carried, if it came. Other events are passed to `heard`; newer usage
-    /// is kept on the record.
+    /// carried, if it came, and the module time the call stopped being
+    /// attached: when `session.closed` arrived, or else when the end was
+    /// decided. Other events are passed to `heard`; newer usage is kept on
+    /// the record.
     pub(super) async fn settle_openai_live(
         &self,
         record: &Record,
@@ -182,8 +184,9 @@ impl Calls {
         mut connection: Option<Box<dyn LiveConnection>>,
         mut closed: Option<Option<LiveUsage>>,
         heard: &mut (dyn FnMut(&str, &Value) + Send),
-    ) -> Option<Option<LiveUsage>> {
+    ) -> (Option<Option<LiveUsage>>, u64) {
         let started = Instant::now();
+        let mut detached_ms = self.now();
         if closed.is_none() {
             if let Some(connection) = &connection {
                 close(connection.sender().as_ref(), record).await;
@@ -205,7 +208,10 @@ impl Calls {
             };
             tokio::select! {
                 event = next_event(&mut connection), if reading => match event {
-                    Some(LiveEvent::Closed { usage, .. }) => closed = Some(usage),
+                    Some(LiveEvent::Closed { usage, .. }) => {
+                        closed = Some(usage);
+                        detached_ms = self.now();
+                    }
                     Some(LiveEvent::Other { kind, event }) => {
                         if kind == "session.usage.updated" {
                             self.keep_late_openai_live_usage(record, &event);
@@ -218,7 +224,7 @@ impl Calls {
                 _ = tokio::time::sleep_until(until) => {},
             }
         }
-        closed
+        (closed, detached_ms)
     }
 
     /// Usage that arrives while the call is closing: a failed write is only
@@ -259,12 +265,14 @@ impl Calls {
 
     /// Commits the end (retrying while storage fails), answers everyone
     /// waiting for it, sends `ended` on the watch and starts the teardown.
+    /// `detached_ms` is the module time the call stopped being attached,
+    /// which caps the camera time.
     pub(super) async fn commit_openai_live_end(
         self: &Arc<Self>,
         record: &Record,
         ending: &Ending,
         cause: &EndCause,
-        closed: Option<Option<LiveUsage>>,
+        (closed, detached_ms): (Option<Option<LiveUsage>>, u64),
         transcript: Option<String>,
     ) {
         let id = &record.usage.record_id;
@@ -278,12 +286,13 @@ impl Calls {
                     .ok_or_else(storage)?;
                 let (measurements, incomplete) =
                     measurements(closed.as_ref(), binding(&current)?.usage.as_ref());
-                let end = OpenaiLiveEnd {
+                let mut end = OpenaiLiveEnd {
                     failure: cause.failure(),
                     measurements,
                     incomplete,
                     observation: None,
                 };
+                add_camera_time(&mut end, &current, detached_ms)?;
                 let (ended, first) = self.store.end_openai_live(id, end, self.now())?;
                 Ok::<_, Refusal>((ended, first, first.then(|| calls.remove(id)).flatten()))
             })();
@@ -371,6 +380,48 @@ fn measurements(
         measurements.push(second(MeasurementRole::new("standby"), paused));
     }
     (measurements, incomplete)
+}
+
+/// Adds the camera time the phone reported in `call_ended` to an attached
+/// call's end, as billed `input_video` seconds that are never more than the
+/// call was attached (from the attach commit to `detached_ms`). Without a
+/// report the camera may still have been on, so the record is marked
+/// incomplete instead. A call that was never attached writes no record.
+pub(super) fn add_camera_time(
+    end: &mut OpenaiLiveEnd,
+    record: &Record,
+    detached_ms: u64,
+) -> Result<(), Refusal> {
+    let live = binding(record)?;
+    if live.attached.is_none() {
+        return Ok(());
+    }
+    match live.video_ms {
+        Some(video_ms) => {
+            let attached_ms = detached_ms.saturating_sub(record.usage.started_at_ms);
+            end.measurements.push(Measurement::new(
+                MeasurementRole::InputVideo,
+                Unit::Second,
+                seconds(video_ms.min(attached_ms)),
+                Measure::Billed,
+                Source::CallerReported,
+            ));
+        }
+        None => end.incomplete = true,
+    }
+    Ok(())
+}
+
+/// Milliseconds as a plain decimal count of seconds, with no trailing zeros
+/// after the point: 90400 is "90.4" and 2000 is "2".
+fn seconds(ms: u64) -> String {
+    let (whole, fraction) = (ms / 1_000, ms % 1_000);
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    format!("{whole}.{fraction:03}")
+        .trim_end_matches('0')
+        .to_owned()
 }
 
 pub(super) async fn next_event(
@@ -462,5 +513,19 @@ mod tests {
             (restarted.code.as_str(), restarted.class),
             ("module_restarted", RefusalClass::Transient)
         );
+    }
+
+    #[test]
+    fn camera_seconds_are_plain_decimals() {
+        for (ms, text) in [
+            (0, "0"),
+            (2_000, "2"),
+            (1_250, "1.25"),
+            (90_400, "90.4"),
+            (7, "0.007"),
+            (86_400_000, "86400"),
+        ] {
+            assert_eq!(seconds(ms), text);
+        }
     }
 }

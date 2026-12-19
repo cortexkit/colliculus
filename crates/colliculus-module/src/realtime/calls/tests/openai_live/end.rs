@@ -45,23 +45,49 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
     }
 }
 
-/// The one usage record: its only role is the active seconds, billed from
-/// the vendor's reply; the total and the camera are never recorded.
+/// The one usage record's active seconds, billed from the vendor's reply,
+/// and whether the record is incomplete. Besides them the record may carry
+/// only the camera time; the vendor's total is never recorded.
 fn audio_seconds(f: &LiveFixture) -> (String, bool) {
     let usage: Vec<UsageRecord> = f.usage();
     assert_eq!(usage.len(), 1);
     let record = &usage[0];
-    assert_eq!(record.measurements.len(), 1, "{:?}", record.measurements);
-    let audio = &record.measurements[0];
-    assert_eq!(
-        (audio.role.as_str(), audio.unit.as_str()),
-        ("input_audio", "second")
+    let roles: Vec<_> = record
+        .measurements
+        .iter()
+        .map(|m| m.role.as_str())
+        .collect();
+    assert!(
+        roles == ["input_audio"] || roles == ["input_audio", "input_video"],
+        "{roles:?}"
     );
+    let audio = &record.measurements[0];
+    assert_eq!(audio.unit.as_str(), "second");
     assert_eq!(
         (audio.measure, audio.source),
         (Measure::Billed, Source::VendorReply)
     );
     (audio.quantity.clone(), record.incomplete)
+}
+
+/// The camera time on the one usage record, if it has one: seconds the
+/// phone reported, billed as reported.
+fn camera_seconds(f: &LiveFixture) -> Option<String> {
+    let usage: Vec<UsageRecord> = f.usage();
+    assert_eq!(usage.len(), 1);
+    let video: Vec<_> = usage[0]
+        .measurements
+        .iter()
+        .filter(|m| m.role.as_str() == "input_video")
+        .collect();
+    assert!(video.len() <= 1, "{video:?}");
+    let video = video.first()?;
+    assert_eq!(video.unit.as_str(), "second");
+    assert_eq!(
+        (video.measure, video.source),
+        (Measure::Billed, Source::CallerReported)
+    );
+    Some(video.quantity.clone())
 }
 
 fn ended_event(watch: &mut CallWatch) -> Option<WatchEvent> {
@@ -151,6 +177,55 @@ async fn the_phone_end_closes_once_and_records_the_final_usage_and_transcript() 
     assert!(message.contains("voice front: On it."), "{message}");
     f.torn_down().await;
     assert!(!live(&f.record().unwrap()).transcript_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn camera_time_is_the_reported_time_capped_at_the_attached_duration() {
+    // Attached at t=0; the minute mark extends the spend hold once.
+    let f = LiveFixture::new(BudgetFake::new([allow(), allow()]));
+    f.token(request(Some(OFFER))).await.unwrap();
+    *f.vendor.close_usage.lock().unwrap() = final_usage("90");
+    f.advance(90_400);
+    f.budget.wait_for_calls(2).await;
+    // The phone reports more camera time than the call lasted.
+    spawn_end(&f, Some(120_000)).await.unwrap();
+    assert_eq!(audio_seconds(&f), ("90".into(), false));
+    assert_eq!(camera_seconds(&f).as_deref(), Some("90.4"));
+    f.calls.shutdown().await;
+
+    // Less camera time than the call lasted is recorded as reported.
+    let f = joined().await;
+    *f.vendor.close_usage.lock().unwrap() = final_usage("2");
+    f.advance(2_000);
+    spawn_end(&f, Some(1_250)).await.unwrap();
+    assert_eq!(audio_seconds(&f), ("2".into(), false));
+    assert_eq!(camera_seconds(&f).as_deref(), Some("1.25"));
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn camera_time_stops_when_the_vendor_closes_the_session() {
+    let f = joined().await;
+    f.advance(5_000);
+    vendor_closed(&f, "remote_hangup", final_usage("5"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The phone reports in later; the time after the close is not counted.
+    f.advance(10_000);
+    spawn_end(&f, Some(120_000)).await.unwrap();
+    assert_eq!(audio_seconds(&f), ("5".into(), false));
+    assert_eq!(camera_seconds(&f).as_deref(), Some("5"));
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_reported_camera_time_the_record_has_none_and_is_incomplete() {
+    let f = joined().await;
+    *f.vendor.close_usage.lock().unwrap() = final_usage("7");
+    f.advance(7_000);
+    spawn_end(&f, None).await.unwrap();
+    assert_eq!(audio_seconds(&f), ("7".into(), true));
+    assert_eq!(camera_seconds(&f), None);
     f.calls.shutdown().await;
 }
 
@@ -378,7 +453,10 @@ async fn session_closed_first_sends_no_close_and_maps_its_reason() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let ended = ended_event(&mut watch).unwrap();
         assert_eq!(failure_code(&ended), failure, "{reason}");
-        assert_eq!(audio_seconds(&f), ("12".into(), false));
+        // The phone never reported its camera time within the 30 s wait, so
+        // the record has none and is incomplete despite the final usage.
+        assert_eq!(audio_seconds(&f), ("12".into(), true));
+        assert_eq!(camera_seconds(&f), None);
         assert_eq!(closes(&f), 0, "{reason}");
         f.calls.shutdown().await;
     }
@@ -468,9 +546,11 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     f.calls.recover().await.unwrap();
     until(|| closes(&f) == 1).await;
     assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 2);
-    let answer = spawn_end(&f, None).await.unwrap();
+    let answer = spawn_end(&f, Some(3_000)).await.unwrap();
     assert_eq!(answer.failure.unwrap().code, "module_restarted");
     assert_eq!(audio_seconds(&f), ("20".into(), false));
+    // The call stayed attached across the restart, longer than the camera ran.
+    assert_eq!(camera_seconds(&f).as_deref(), Some("3"));
     until(|| transcripts(&f).len() == 1).await;
     let message = &transcripts(&f)[0];
     assert!(message.to_string().contains(LOST));

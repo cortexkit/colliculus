@@ -2,7 +2,12 @@
 //! Each teardown step is recorded as done on its own, so a repeated or
 //! resumed teardown only does what is left.
 
-use super::{binding, ending::EndCause, token::close, *};
+use super::{
+    binding,
+    ending::{add_camera_time, EndCause},
+    token::close,
+    *,
+};
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd};
 use cortexkit_role_llm_runner::send::{Delivery as SendDelivery, SendRequest};
@@ -33,7 +38,9 @@ impl Calls {
             // so `session.closed` was never read: an attached call's record
             // is incomplete.
             end.incomplete |= binding(&current)?.attached.is_some();
-            let (ended, first) = self.store.end_openai_live(id, end, self.now())?;
+            let now = self.now();
+            add_camera_time(&mut end, &current, now)?;
+            let (ended, first) = self.store.end_openai_live(id, end, now)?;
             (ended, first.then(|| calls.remove(id)))
         };
         let binding = binding(&ended)?;

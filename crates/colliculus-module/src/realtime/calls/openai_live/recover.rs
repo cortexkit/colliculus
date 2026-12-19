@@ -6,7 +6,7 @@
 
 use super::{
     binding,
-    ending::{EndCause, Ending, TRANSCRIPT_LOST},
+    ending::{add_camera_time, EndCause, Ending, TRANSCRIPT_LOST},
     token::JOIN_WINDOW,
     *,
 };
@@ -28,14 +28,16 @@ impl Calls {
         else {
             // Reserved, or created with an unknown outcome: there is no
             // session to close, and no conversation was joined.
-            let end = OpenaiLiveEnd {
+            let mut end = OpenaiLiveEnd {
                 failure: EndCause::Restart.failure(),
                 incomplete: attached.is_some(),
                 ..Default::default()
             };
-            let (ended, first) =
-                self.store
-                    .end_openai_live(&record.usage.record_id, end, self.now())?;
+            let now = self.now();
+            add_camera_time(&mut end, &record, now)?;
+            let (ended, first) = self
+                .store
+                .end_openai_live(&record.usage.record_id, end, now)?;
             if first {
                 self.resume_openai_live_teardown(ended, None);
             }
@@ -65,7 +67,7 @@ impl Calls {
                 },
                 "GPT-Live call recovered"
             );
-            let closed = service
+            let settled = service
                 .settle_openai_live(
                     &record,
                     &ending,
@@ -80,7 +82,7 @@ impl Calls {
                     &record,
                     &ending,
                     &EndCause::Restart,
-                    closed,
+                    settled,
                     Some(TRANSCRIPT_LOST.into()),
                 )
                 .await;
