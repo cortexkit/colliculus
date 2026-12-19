@@ -77,9 +77,9 @@ pub(super) fn document() -> Value {
                 "x-ck-level": "expert",
                 "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
                 "patternProperties": {(IDENTIFIER): {
-                    "type": "integer", "minimum": 0, "maximum": MAX_INTEGER, "x-ck-required": false,
+                    "type": "integer", "minimum": 1, "maximum": MAX_INTEGER, "x-ck-required": false,
                     "title": "Requests per minute",
-                    "description": "The cap on requests per minute for this provider. Zero prevents requests.",
+                    "description": "The cap on requests per minute for this provider.",
                 }},
             },
             "transcribe_concurrency": integer(2, 1, "Transcriptions at once", "Set how many transcription jobs can run at once."),

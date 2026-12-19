@@ -147,6 +147,26 @@ fn non_transcription_rules_only_accept_media_but_keep_the_false_wire_flag() {
 }
 
 #[test]
+fn provider_request_cap_refuses_zero_and_accepts_one() {
+    // Zero would hold every request to the provider in the queue forever.
+    let document = json!({"provider_rate_per_min": {"openai-platform": 0}});
+    let refusal = validate_document(&document, MODULE).unwrap_err();
+    assert_eq!(refusal.code, "value_invalid");
+    assert_eq!(refusal.paths, ["/provider_rate_per_min/openai-platform"]);
+    // The module also refuses a document that never passed the schema.
+    assert!(Config::from_document(&document).is_err());
+    let entry =
+        &schema::checked().normalized()["properties"]["provider_rate_per_min"]["patternProperties"];
+    let entry = entry.as_object().unwrap().values().next().unwrap();
+    assert_eq!(entry["minimum"], 1);
+    assert!(!entry["description"].as_str().unwrap().contains("Zero"));
+
+    let document = json!({"provider_rate_per_min": {"openai-platform": 1}});
+    let config = validate_document(&document, MODULE).unwrap();
+    assert_eq!(config.provider_rate_per_min["openai-platform"], 1);
+}
+
+#[test]
 fn call_voice_picker_refuses_unknown_voice() {
     let document = json!({"voice_front_voice": "invented-voice"});
     let refusal = validate_document(&document, MODULE).expect_err("voice outside the picker");
@@ -493,6 +513,10 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
         (r#"{"queue_full_retry_ms":1.5}"#, "/queue_full_retry_ms"),
         (
             r#"{"provider_rate_per_min":{"openai":-1}}"#,
+            "/provider_rate_per_min/openai",
+        ),
+        (
+            r#"{"provider_rate_per_min":{"openai":0}}"#,
             "/provider_rate_per_min/openai",
         ),
         (

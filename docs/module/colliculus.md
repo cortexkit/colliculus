@@ -113,7 +113,7 @@ The tuning settings below show at the expert level.
 
 ### `/provider_rate_per_min`
 
-A cap on requests per minute for each provider, for accounts that rate-limit. No cap by default.
+A cap on requests per minute for each provider, for accounts that rate-limit. No cap by default. Each cap is at least 1 request per minute. Key a cap by the provider an engine is declared under, the one the Desktop app shows for it (for example `openai-platform`).
 
 ### `/transcribe_concurrency`
 

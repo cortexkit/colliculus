@@ -167,8 +167,15 @@ impl Config {
             }
             Ok(())
         }
-        for provider in self.provider_rate_per_min.keys() {
+        for (provider, cap) in &self.provider_rate_per_min {
             identifier("provider_rate_per_min", provider)?;
+            // A cap of zero would hold every request to the provider in the
+            // queue forever, with no window ever opening to release it.
+            if *cap == 0 {
+                return Err(ConfigError(
+                    "provider_rate_per_min: must be at least 1".into(),
+                ));
+            }
         }
         Ok(())
     }
