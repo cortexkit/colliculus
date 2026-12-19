@@ -266,6 +266,16 @@ impl EngineRow {
         (self.family == Family::GeminiLive && self.engine.kind == Kind::Realtime)
             .then(|| Arc::new(crate::gemini_live::GeminiLive::new(timeout)) as Arc<_>)
     }
+
+    /// Voice and Media creates the session from the phone's offer and joins it
+    /// from its own server connection.
+    pub fn openai_live_adapter(
+        &self,
+        timeout: Duration,
+    ) -> Option<Arc<dyn crate::openai_live::OpenaiLiveEngine>> {
+        (self.family == Family::OpenaiLive && self.engine.kind == Kind::Realtime)
+            .then(|| Arc::new(crate::openai_live::OpenaiLive::new(timeout)) as Arc<_>)
+    }
 }
 
 pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {

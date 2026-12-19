@@ -1002,6 +1002,20 @@ fn openai_live_setup() -> OpenaiLiveSetup {
         agent_id: "invented-agent".into(),
         purpose: cortexkit_role_media::realtime::RealtimePurpose::VoiceFront,
         offer_sha256: "ab".repeat(32),
+        fork: live_fork(),
+        hold_id: Some("invented-hold".into()),
+    }
+}
+
+fn live_fork() -> ForkRecord {
+    ForkRecord {
+        fork_id: "invented-fork".into(),
+        target: crate::context::HeadSession {
+            runner_module: "invented-runner".into(),
+            harness: "invented-harness".into(),
+            session: "invented-session".into(),
+            residence_epoch: 1,
+        },
     }
 }
 
@@ -1084,4 +1098,137 @@ fn openai_live_records_written_before_later_fields_still_decode() {
         cortexkit_role_media::realtime::RealtimePurpose::VoiceFront
     );
     assert!(binding.model.is_empty() && binding.offer_sha256.is_empty());
+    assert!(binding.hold_id.is_none() && binding.attached.is_none());
+    assert!(binding.ended_answer.is_none() && !binding.lease_end_pending);
+}
+
+fn reserve_live(f: &Fixture, call_id: &str) -> Record {
+    let mut usage = template(call_id, true);
+    usage.model = "gpt-live-1.2".into();
+    usage.started_at_ms = 5;
+    f.live
+        .begin_openai_live(usage, admission(), base(), openai_live_setup())
+        .unwrap()
+}
+
+fn live(record: &Record) -> &OpenaiLiveBinding {
+    match &record.work {
+        Work::OpenaiLive(binding) => binding,
+        _ => panic!("not an openai_live record"),
+    }
+}
+
+#[test]
+fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardown() {
+    let f = Fixture::new();
+    let reserved = reserve_live(&f, "live");
+    let id = reserved.usage.record_id.clone();
+    assert_eq!(live(&reserved).hold_id.as_deref(), Some("invented-hold"));
+    assert_eq!(reserved.forks, [live_fork()]);
+    let answer = OpenaiLiveAnswer::new("v=0 invented answer 198.51.100.7".into());
+    assert!(!format!("{answer:?}").contains("198.51.100.7"));
+    assert_eq!(
+        f.live
+            .attach_openai_live(&id, Some((String::new(), answer.clone())), 10)
+            .unwrap_err()
+            .code,
+        "invalid_usage_record"
+    );
+    let attached = f
+        .live
+        .attach_openai_live(&id, Some(("live_invented".into(), answer.clone())), 10)
+        .unwrap();
+    assert!(attached.admission_served && !attached.terminal);
+    assert_eq!(attached.usage.started_at_ms, 10);
+    assert_eq!(
+        live(&attached).attached,
+        Some(OpenaiLiveAttach {
+            vendor_session_id: Some("live_invented".into()),
+            answer: Some(answer.clone()),
+        })
+    );
+    assert!(!format!("{attached:?}").contains("198.51.100.7"));
+    // A second attach of the same call is refused and changes nothing.
+    assert!(f.live.attach_openai_live(&id, None, 11).is_err());
+
+    let failure = Failure::new(
+        "vendor_unavailable".into(),
+        RefusalClass::Transient,
+        "invented".into(),
+    );
+    let (ended, first) = f
+        .live
+        .end_openai_live(&id, Some(failure.clone()), Vec::new(), true, 20)
+        .unwrap();
+    assert!(first && ended.terminal && ended.cleanup_pending);
+    let ended_answer = f.live.call_ended_answer("alice", "live").unwrap().unwrap();
+    assert_eq!(ended_answer.failure, Some(failure.clone()));
+    assert_eq!(live(&ended).ended_answer, Some(ended_answer));
+    let entries = f.entries();
+    assert_eq!(entries.len(), 1);
+    let usage = &entries[0].1;
+    assert_eq!(usage.status, UsageStatus::Ended);
+    assert!(usage.incomplete && usage.failure.is_none() && usage.measurements.is_empty());
+    assert_eq!((usage.started_at_ms, usage.finished_at_ms), (10, 20));
+    // A later end changes nothing and writes no second record.
+    let (again, first) = f
+        .live
+        .end_openai_live(&id, None, Vec::new(), false, 30)
+        .unwrap();
+    assert!(!first);
+    assert_eq!(again.usage.finished_at_ms, 20);
+    assert_eq!(f.entries().len(), 1);
+    assert!(f.live.attach_openai_live(&id, None, 31).is_err());
+
+    // Each teardown step clears its own mark; the last one clears the record's.
+    f.live
+        .complete_openai_live_duty(&id, OpenaiLiveDuty::Hold)
+        .unwrap();
+    f.live
+        .complete_openai_live_duty(&id, OpenaiLiveDuty::LeaseEnd)
+        .unwrap();
+    f.live.remove_fork(&id, &live_fork()).unwrap();
+    let row = f.live.openai_live_binding("alice", "live").unwrap().unwrap();
+    assert!(row.cleanup_pending);
+    f.live.mark_admission_released(&id).unwrap();
+    let row = f.live.openai_live_binding("alice", "live").unwrap().unwrap();
+    assert!(!row.cleanup_pending && live(&row).hold_id.is_none());
+    assert!(f.live.recover(40).unwrap().is_empty());
+}
+
+#[test]
+fn openai_live_end_before_attach_writes_no_usage() {
+    let f = Fixture::new();
+    let id = reserve_live(&f, "live").usage.record_id;
+    assert_eq!(
+        f.live
+            .complete_openai_live_duty(&id, OpenaiLiveDuty::Hold)
+            .unwrap_err()
+            .code,
+        "invalid_usage_record"
+    );
+    let (ended, first) = f
+        .live
+        .end_openai_live(&id, None, Vec::new(), false, 20)
+        .unwrap();
+    assert!(first && ended.terminal);
+    assert!(live(&ended).attached.is_none() && live(&ended).lease_end_pending);
+    assert!(f.entries().is_empty());
+    assert_eq!(
+        f.live
+            .call_ended_answer("alice", "live")
+            .unwrap()
+            .unwrap()
+            .failure,
+        None
+    );
+    assert_eq!(
+        f.live
+            .attach_openai_live(&id, None, 21)
+            .unwrap_err()
+            .code,
+        "call_id_reuse"
+    );
+    // Recovery still hands the record back until its teardown is done.
+    assert_eq!(f.live.recover(30).unwrap().len(), 1);
 }

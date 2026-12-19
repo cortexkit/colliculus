@@ -69,6 +69,60 @@ pub struct OpenaiLiveBinding {
     /// equal repeat is recognised by comparing digests.
     #[serde(default)]
     pub offer_sha256: String,
+    /// The spend-limit hold the call still has to release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_id: Option<String>,
+    /// Set once the vendor create was sent and may have made a session. This
+    /// is the contract's call attach: it sends `started` on the watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<OpenaiLiveAttach>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_answer: Option<CallEndedAnswer>,
+    /// The head-reader lease opened for the call's context still has to end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_end_pending: bool,
+}
+
+/// What the vendor create returned. Both members are absent when the create's
+/// outcome is unknown or its reply was unusable: a session may exist, but
+/// there is nothing to answer the phone with or to join.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenaiLiveAttach {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<OpenaiLiveAnswer>,
+}
+
+/// The vendor's WebRTC answer, kept with its call so an equal repeat of the
+/// token request can be answered again. It carries network addresses, so it
+/// is never shown in Debug output, logs or refusals.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OpenaiLiveAnswer(String);
+
+impl OpenaiLiveAnswer {
+    pub fn new(answer_sdp: String) -> Self {
+        Self(answer_sdp)
+    }
+
+    /// Read only to answer the phone that sent the offer.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OpenaiLiveAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenaiLiveAnswer(<redacted>)")
+    }
+}
+
+/// Teardown steps of an ended `openai_live` call, removed one by one so a
+/// later attempt resumes only what is left.
+pub enum OpenaiLiveDuty {
+    Hold,
+    LeaseEnd,
 }
 
 fn voice_front() -> RealtimePurpose {
@@ -257,6 +311,8 @@ pub struct OpenaiLiveSetup {
     pub agent_id: String,
     pub purpose: RealtimePurpose,
     pub offer_sha256: String,
+    pub fork: ForkRecord,
+    pub hold_id: Option<String>,
 }
 
 pub struct GeminiSetup {

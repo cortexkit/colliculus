@@ -1,7 +1,8 @@
 use super::{
     gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
     GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
-    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveBinding, OpenaiLiveSetup, Record,
+    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer, OpenaiLiveAttach,
+    OpenaiLiveBinding, OpenaiLiveDuty, OpenaiLiveSetup, Record,
     ResponseReport, ResponseSide, TokenReferenceKey, Work,
 };
 use crate::{
@@ -236,7 +237,7 @@ impl RealtimeStore {
             return Err(invalid());
         }
         let model = usage.model.clone();
-        let record = new_record(
+        let mut record = new_record(
             usage,
             admission,
             base_url,
@@ -245,8 +246,13 @@ impl RealtimeStore {
                 purpose: setup.purpose,
                 model,
                 offer_sha256: setup.offer_sha256,
+                hold_id: setup.hold_id,
+                attached: None,
+                ended_answer: None,
+                lease_end_pending: false,
             })),
         )?;
+        record.forks.push(setup.fork);
         self.transaction(|tx| {
             if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
                 || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
@@ -254,6 +260,105 @@ impl RealtimeStore {
                 return Err(refuse("call_id_reuse"));
             }
             insert(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    /// The contract's call attach for `openai_live`, committed once the vendor
+    /// create was sent. `created` is the session id and answer when the create
+    /// succeeded; without them a session may still exist, so the call counts
+    /// as started but not served. The call's usage clock starts here.
+    pub fn attach_openai_live(
+        &self,
+        record_id: &str,
+        created: Option<(String, OpenaiLiveAnswer)>,
+        now_ms: u64,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            if created.as_ref().is_some_and(|(id, _)| id.is_empty()) {
+                return Err(invalid());
+            }
+            let served = created.is_some();
+            let binding = openai_live(&mut record)?;
+            if binding.attached.is_some() {
+                return Err(invalid());
+            }
+            let (vendor_session_id, answer) = created.unzip();
+            binding.attached = Some(OpenaiLiveAttach {
+                vendor_session_id,
+                answer,
+            });
+            record.admission_served = served;
+            record.usage.started_at_ms = now_ms;
+            record.usage.finished_at_ms = now_ms;
+            save_openai_live(tx, &mut record)?;
+            Ok(record)
+        })
+    }
+
+    /// The first end commits the ended answer and, for an attached call, its
+    /// usage record; a later end returns the committed record unchanged with
+    /// `false`. `failure` goes on the ended answer only: the usage contract
+    /// allows `incomplete` only on an ended record without failure.
+    pub fn end_openai_live(
+        &self,
+        record_id: &str,
+        failure: Option<Failure>,
+        measurements: Vec<Measurement>,
+        incomplete: bool,
+        now_ms: u64,
+    ) -> Result<(Record, bool), Refusal> {
+        self.usage_transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            openai_live(&mut record)?;
+            if record.terminal {
+                return Ok(((record, false), false));
+            }
+            let mut answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            answer.failure = failure;
+            record.terminal = true;
+            record.usage.finished_at_ms = now_ms;
+            record.usage.status = UsageStatus::Ended;
+            record.usage.failure = None;
+            record.usage.measurements = measurements;
+            record.usage.incomplete = incomplete;
+            let binding = openai_live(&mut record)?;
+            let attached = binding.attached.is_some();
+            binding.ended_answer = Some(answer.clone());
+            binding.lease_end_pending = true;
+            remember_end(tx, &record.usage.principal, &answer, now_ms)?;
+            save_openai_live(tx, &mut record)?;
+            let wrote_usage = if attached {
+                let wrote = publish(tx, &mut record, now_ms)?;
+                save_openai_live(tx, &mut record)?;
+                wrote
+            } else {
+                false
+            };
+            Ok(((record, true), wrote_usage))
+        })
+    }
+
+    pub fn complete_openai_live_duty(
+        &self,
+        record_id: &str,
+        duty: OpenaiLiveDuty,
+    ) -> Result<Record, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if !record.terminal {
+                return Err(invalid());
+            }
+            let binding = openai_live(&mut record)?;
+            match duty {
+                OpenaiLiveDuty::Hold => binding.hold_id = None,
+                OpenaiLiveDuty::LeaseEnd => binding.lease_end_pending = false,
+            }
+            save_openai_live(tx, &mut record)?;
             Ok(record)
         })
     }
@@ -1552,6 +1657,13 @@ fn gemini(record: &mut Record) -> Result<&mut GeminiBinding, Refusal> {
     }
 }
 
+fn openai_live(record: &mut Record) -> Result<&mut OpenaiLiveBinding, Refusal> {
+    match &mut record.work {
+        Work::OpenaiLive(binding) => Ok(binding),
+        _ => Err(invalid()),
+    }
+}
+
 fn handoff<'a>(record: &'a mut Record, send_id: &str) -> Result<&'a mut GeminiHandOff, Refusal> {
     let terminal = record.terminal;
     let binding = gemini(record)?;
@@ -1597,6 +1709,19 @@ fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
     if matches!(record.work, Work::Gemini(_)) {
         return Err(invalid());
     }
+    if matches!(record.work, Work::OpenaiLive(_)) {
+        return save_openai_live(tx, &mut record.clone());
+    }
+    write(tx, record)
+}
+
+/// An ended call keeps its cleanup mark until every teardown step is done,
+/// whichever write finishes the last one.
+fn save_openai_live(tx: &Transaction<'_>, record: &mut Record) -> Result<(), Refusal> {
+    let binding = openai_live(record)?;
+    let duties = binding.hold_id.is_some() || binding.lease_end_pending;
+    record.cleanup_pending =
+        record.terminal && (duties || !record.admission_released || !record.forks.is_empty());
     write(tx, record)
 }
 
