@@ -439,6 +439,26 @@ async fn dictation_token_connect_url_uses_mint_catalog_base() {
 }
 
 #[tokio::test]
+async fn call_credentials_carry_the_vault_hosts_engines_check_before_sending() {
+    // Gemini Live's adapter refuses any destination the credential's own host
+    // list doesn't name, so a credential without the vault's hosts could never
+    // reach Google.
+    let f = Fixture::new();
+    let credential = f
+        .calls
+        .credential(
+            "openai",
+            "invented-credential",
+            "https://127.0.0.1/v1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(credential.allows_host("127.0.0.1"));
+    assert!(!credential.allows_host("elsewhere.invalid"));
+}
+
+#[tokio::test]
 async fn unusable_connect_url_refuses_before_admission_and_mint() {
     for base in [
         "http://127.0.0.1/v1".to_owned(),
