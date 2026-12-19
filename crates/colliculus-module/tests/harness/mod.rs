@@ -443,6 +443,7 @@ impl MediaSubject for Harness {
             .with_retries_transient(false)
             .with_has_speech_check(false)
             .with_gemini_live_model("gemini-live-1")
+            .with_openai_live_model("gpt-live-1.2")
     }
 
     async fn configure_engines(&self, engines: Vec<Engine>) -> SubjectResult<()> {

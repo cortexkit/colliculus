@@ -6,7 +6,17 @@ use std::collections::BTreeSet;
 
 use cortexkit_role_media_conformance::checks::{Outcome, CASES, STREAM_REALTIME_CASES};
 
-const EXPECTED_FAILURES: &[&str] = &[];
+const EXPECTED_FAILURES: &[&str] = &[
+    "openai_live_no_call_started",
+    "openai_live_no_say",
+    "openai_live_offer_before_admission",
+    "openai_live_offer_change_ends_call",
+    "openai_live_offer_repeat",
+    "openai_live_relay_unknown_call",
+    "openai_live_video_missing_incomplete",
+    "openai_live_video_other_protocol",
+    "openai_live_video_recorded",
+];
 
 fn expected_failure(name: &str) -> bool {
     EXPECTED_FAILURES.contains(&name)

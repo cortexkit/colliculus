@@ -76,7 +76,7 @@ fn gemini_completed_usage_wins_by_sequence_not_arrival_or_event_kind_mix() {
     assert!(!incomplete);
     assert!(matches!(
         measurements[2].role,
-        cortexkit_role_media::usage::MeasurementRole::Unknown(_)
+        cortexkit_role_media::usage::MeasurementRole::InputVideo
     ));
     assert!(matches!(
         measurements[5].role,

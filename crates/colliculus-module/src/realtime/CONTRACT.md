@@ -14,13 +14,40 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Sources: `cortexkit-role-media-conformance-0.2.18/src/checks.rs` (`CASES` and
-`STREAM_REALTIME_CASES`) and `src/checks/gemini_live.rs`. All cases run through
-the production assembly with vendor, core and runner boundaries scripted.
-Kit 0.2.18 accepts the unsupported-model refusal for a dictation token on a
-voice-only Gemini engine, so no case is expected to fail. The list below is
-empty on purpose; the kit test keeps it equal to the code's list and fails if
-a listed case passes.
+Sources: `cortexkit-role-media-conformance-0.2.19/src/checks.rs` (`CASES` and
+`STREAM_REALTIME_CASES`), `src/checks/gemini_live.rs` and
+`src/checks/openai_live.rs`. All cases run through the production assembly
+with vendor, core and runner boundaries scripted. The harness declares the
+`openai_live` model `gpt-live-1.2` so the kit's `openai_live` cases run, and
+only those cases may fail until Colliculus serves `openai_live` calls. The kit
+test keeps this list equal to the code's list and fails if a listed case
+passes, so each entry is removed when its path is built. Each entry says what
+the case needs.
+
+- `openai_live_offer_before_admission`: requires `openai_live` token dispatch
+  and the `offer_sdp` check, refusing `invalid_params {field: "offer_sdp"}`
+  before admission without consuming the `call_id`.
+- `openai_live_offer_repeat`: requires the vendor session created from the
+  phone's offer, an answer with `answer_sdp` and `vendor_session_id` and no
+  `token` or `token_ref`, and an equal-offer repeat that returns the stored
+  answer with no second session.
+- `openai_live_offer_change_ends_call`: requires a repeat with a different
+  offer to end the call and close its vendor session, refusing
+  `call_id_reuse`.
+- `openai_live_no_call_started`: requires `call_started` on an `openai_live`
+  call to give `token_call_mismatch`.
+- `openai_live_relay_unknown_call`: requires `realtime.tool_call` and
+  `realtime.call_report` on an `openai_live` call to give `unknown_call`.
+- `openai_live_no_say`: requires an `openai_live` call whose watch never
+  carries `say`.
+- `openai_live_video_other_protocol`: requires `call_ended` with `video_ms` on
+  an `openai_realtime` call to be refused `invalid_params {field}` without
+  ending the call.
+- `openai_live_video_recorded`: requires the `input_video` measurement
+  (`second`, billed, `caller_reported`) equal to the smaller of `video_ms` and
+  the attached duration, on a complete record.
+- `openai_live_video_missing_incomplete`: requires a call ended without
+  `video_ms` to write no `input_video` and to mark its record `incomplete`.
 
 `NotApplicable` is never an expected failure.
 Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
