@@ -450,11 +450,14 @@ impl Calls {
             return Err(scope("host_not_allowed"));
         }
         valid()?;
+        // Engines check the destination host against the key's allowed hosts
+        // again before sending, so the credential carries the vault's list.
         Ok(EngineCredential::new(
             credential.credential.expose().to_vec(),
             policy.auth,
             policy.invalid_key,
-        ))
+        )
+        .with_hosts(policy.hosts))
     }
 
     async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) -> bool {
