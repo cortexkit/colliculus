@@ -125,6 +125,18 @@ pub enum OpenaiLiveDuty {
     LeaseEnd,
 }
 
+/// How an `openai_live` call ended. `failure` goes on the ended answer and
+/// event only; `incomplete` marks usage that did not come from the vendor's
+/// final `session.closed`; `observation` is routing evidence to replay before
+/// the admission is released.
+#[derive(Debug, Default)]
+pub struct OpenaiLiveEnd {
+    pub failure: Option<Failure>,
+    pub measurements: Vec<cortexkit_role_media::usage::Measurement>,
+    pub incomplete: bool,
+    pub observation: Option<AccountObserveRequest>,
+}
+
 fn voice_front() -> RealtimePurpose {
     RealtimePurpose::VoiceFront
 }

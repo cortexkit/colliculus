@@ -66,6 +66,8 @@ pub struct Calls {
     claims: claims::Claims,
     gemini_pending: Mutex<HashMap<String, gemini::PendingResources>>,
     gemini_live: Mutex<HashMap<String, Arc<gemini::GeminiLive>>>,
+    /// `openai_live` calls whose vendor create was sent, by record id.
+    openai_live: Mutex<HashMap<String, Arc<openai_live::LiveCall>>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
     recovery: Mutex<Vec<(Record, oneshot::Receiver<()>)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -73,6 +75,8 @@ pub struct Calls {
     adapter: Mutex<Option<Arc<dyn RealtimeEngine>>>,
     #[cfg(all(test, feature = "test-fakes"))]
     gemini_adapter: Mutex<Option<Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>>>,
+    #[cfg(all(test, feature = "test-fakes"))]
+    openai_live_adapter: Mutex<Option<Arc<dyn colliculus_engines::openai_live::OpenaiLiveEngine>>>,
 }
 
 struct Token {
@@ -208,6 +212,7 @@ impl Calls {
             claims: Default::default(),
             gemini_pending: Mutex::default(),
             gemini_live: Mutex::default(),
+            openai_live: Mutex::default(),
             live: Mutex::default(),
             recovery: Mutex::default(),
             tasks: Mutex::default(),
@@ -215,6 +220,8 @@ impl Calls {
             adapter: Mutex::default(),
             #[cfg(all(test, feature = "test-fakes"))]
             gemini_adapter: Mutex::default(),
+            #[cfg(all(test, feature = "test-fakes"))]
+            openai_live_adapter: Mutex::default(),
         })
     }
 
@@ -390,9 +397,7 @@ impl Calls {
             .openai_live_binding(principal, &request.call_id)?
             .is_some()
         {
-            // Ending an `openai_live` call needs its vendor session, which is
-            // not created yet; refuse rather than end it as another protocol.
-            return Err(unsupported("model"));
+            return self.openai_live_ended(principal, &request.call_id).await;
         }
         self.store.end_call(principal, &request.call_id, self.now())
     }
@@ -408,6 +413,11 @@ impl Calls {
             .cloned();
         let events = live.as_ref().map(|live| live.events.subscribe());
         let Some(record) = self.store.call(principal, &request.call_id)? else {
+            if self.store.call_protocol(principal, &request.call_id)?
+                == Some(CallProtocol::OpenAiLive)
+            {
+                return self.openai_live_watch(principal, &request.call_id);
+            }
             return self.gemini_watch(principal, &request.call_id);
         };
         let event = if record.terminal {
@@ -646,6 +656,7 @@ impl Calls {
         self.tokens.lock().unwrap().clear();
         self.gemini_pending.lock().unwrap().clear();
         self.gemini_live.lock().unwrap().clear();
+        self.openai_live.lock().unwrap().clear();
         self.live.lock().unwrap().clear();
     }
 }

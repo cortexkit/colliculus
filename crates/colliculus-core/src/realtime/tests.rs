@@ -1158,7 +1158,15 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
     );
     let (ended, first) = f
         .live
-        .end_openai_live(&id, Some(failure.clone()), Vec::new(), true, 20)
+        .end_openai_live(
+            &id,
+            OpenaiLiveEnd {
+                failure: Some(failure.clone()),
+                incomplete: true,
+                ..Default::default()
+            },
+            20,
+        )
         .unwrap();
     assert!(first && ended.terminal && ended.cleanup_pending);
     let ended_answer = f.live.call_ended_answer("alice", "live").unwrap().unwrap();
@@ -1173,7 +1181,7 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
     // A later end changes nothing and writes no second record.
     let (again, first) = f
         .live
-        .end_openai_live(&id, None, Vec::new(), false, 30)
+        .end_openai_live(&id, OpenaiLiveEnd::default(), 30)
         .unwrap();
     assert!(!first);
     assert_eq!(again.usage.finished_at_ms, 20);
@@ -1188,10 +1196,18 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
         .complete_openai_live_duty(&id, OpenaiLiveDuty::LeaseEnd)
         .unwrap();
     f.live.remove_fork(&id, &live_fork()).unwrap();
-    let row = f.live.openai_live_binding("alice", "live").unwrap().unwrap();
+    let row = f
+        .live
+        .openai_live_binding("alice", "live")
+        .unwrap()
+        .unwrap();
     assert!(row.cleanup_pending);
     f.live.mark_admission_released(&id).unwrap();
-    let row = f.live.openai_live_binding("alice", "live").unwrap().unwrap();
+    let row = f
+        .live
+        .openai_live_binding("alice", "live")
+        .unwrap()
+        .unwrap();
     assert!(!row.cleanup_pending && live(&row).hold_id.is_none());
     assert!(f.live.recover(40).unwrap().is_empty());
 }
@@ -1209,7 +1225,7 @@ fn openai_live_end_before_attach_writes_no_usage() {
     );
     let (ended, first) = f
         .live
-        .end_openai_live(&id, None, Vec::new(), false, 20)
+        .end_openai_live(&id, OpenaiLiveEnd::default(), 20)
         .unwrap();
     assert!(first && ended.terminal);
     assert!(live(&ended).attached.is_none() && live(&ended).lease_end_pending);
@@ -1223,10 +1239,7 @@ fn openai_live_end_before_attach_writes_no_usage() {
         None
     );
     assert_eq!(
-        f.live
-            .attach_openai_live(&id, None, 21)
-            .unwrap_err()
-            .code,
+        f.live.attach_openai_live(&id, None, 21).unwrap_err().code,
         "call_id_reuse"
     );
     // Recovery still hands the record back until its teardown is done.

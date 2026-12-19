@@ -1,7 +1,9 @@
 use super::*;
-use colliculus_core::realtime::{call_record_id, OpenaiLiveSetup};
+use colliculus_core::realtime::{call_record_id, ForkRecord, OpenaiLiveSetup};
 use colliculus_engines::openai_live::MODEL;
 use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
+
+mod token;
 
 const BASE: &str = "https://127.0.0.1/v1";
 const CALL: &str = "invented-call";
@@ -38,6 +40,16 @@ fn reserve(f: &Fixture) -> Record {
                 agent_id: "invented-agent".into(),
                 purpose: RealtimePurpose::VoiceFront,
                 offer_sha256: "ab".repeat(32),
+                fork: ForkRecord {
+                    fork_id: "invented-fork".into(),
+                    target: colliculus_core::context::HeadSession {
+                        runner_module: "invented-runner".into(),
+                        harness: "invented-harness".into(),
+                        session: "invented-session".into(),
+                        residence_epoch: 1,
+                    },
+                },
+                hold_id: None,
             },
         )
         .unwrap()
@@ -116,11 +128,6 @@ async fn live_call_keeps_every_later_request_on_its_own_path() {
     let error = token(unoffered).await.unwrap_err();
     assert_eq!(error.code, "protocol_unsupported");
     assert_eq!(error.detail.members["model"], MODEL);
-    assert_eq!(
-        token(live_request()).await.unwrap_err().code,
-        "call_id_reuse"
-    );
-
     nothing_spent(&f);
     let record = f
         .calls
@@ -135,6 +142,31 @@ async fn live_call_keeps_every_later_request_on_its_own_path() {
         .call_ended_answer("reader", CALL)
         .unwrap()
         .is_none());
+
+    // A repeat whose offer differs from the recorded one (here: none) ends
+    // the call, since there is no renegotiation; later repeats are reused ids.
+    for _ in 0..2 {
+        assert_eq!(
+            token(live_request()).await.unwrap_err().code,
+            "call_id_reuse"
+        );
+    }
+    let record = f
+        .calls
+        .store
+        .openai_live_binding("reader", CALL)
+        .unwrap()
+        .unwrap();
+    assert!(record.terminal);
+    assert!(f
+        .calls
+        .store
+        .call_ended_answer("reader", CALL)
+        .unwrap()
+        .is_some());
+    assert!(f.adapter.lifetimes.lock().unwrap().is_empty());
+    assert!(f.peers.admissions.lock().unwrap().is_empty());
+    assert_eq!(f.peers.reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

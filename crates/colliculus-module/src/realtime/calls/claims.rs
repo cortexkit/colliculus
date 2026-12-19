@@ -113,7 +113,7 @@ impl Calls {
             .store
             .openai_live_binding(principal, &request.call_id)?
         {
-            return self.repeat_openai_live(&record, request);
+            return self.repeat_openai_live(&record, request).await;
         }
         if request.model == openai_live::MODEL
             && self
@@ -121,7 +121,7 @@ impl Calls {
                 .gemini_binding(principal, &request.call_id)?
                 .is_none()
         {
-            return self.fresh_openai_live(principal, request);
+            return self.fresh_openai_live(principal, &input).await;
         }
         // Gemini serves its own calls and model, and hands any other request
         // without a Gemini call to today's OpenAI Realtime path.

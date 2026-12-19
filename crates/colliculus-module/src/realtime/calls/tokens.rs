@@ -216,7 +216,7 @@ impl Calls {
         .await
     }
 
-    async fn reserve_token_budget(
+    pub(super) async fn reserve_token_budget(
         &self,
         principal: &str,
         request: &TokenRequest,

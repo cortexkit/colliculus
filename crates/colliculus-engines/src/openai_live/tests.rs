@@ -152,7 +152,10 @@ async fn create_posts_the_offer_with_the_vault_header_and_reads_the_answer() {
 async fn create_reports_refusals_unknown_outcomes_and_unusable_replies_without_quoting_them() {
     let credential = credential();
     let long_id = "a".repeat(SESSION_ID_MAX + 1);
-    let long_sdp = format!("v=0\r\n{}", "a".repeat(cortexkit_role_media::realtime::SDP_MAX));
+    let long_sdp = format!(
+        "v=0\r\n{}",
+        "a".repeat(cortexkit_role_media::realtime::SDP_MAX)
+    );
     let cases: Vec<(ResponseTemplate, bool, Outcome)> = vec![
         (
             ResponseTemplate::new(400).set_body_json(

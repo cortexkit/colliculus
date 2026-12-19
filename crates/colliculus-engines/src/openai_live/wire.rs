@@ -140,8 +140,9 @@ struct CreatedTransport {
 impl OpenaiLiveEngine for OpenaiLive {
     async fn create(&self, request: CreateRequest<'_>) -> Result<Created, CreateError> {
         let url = create_url(request.base_url).map_err(CreateError::Refused)?;
-        let name = reqwest::header::HeaderName::from_bytes(request.credential.auth.header.as_bytes())
-            .map_err(|_| CreateError::Refused(failure(Outcome::Refused)))?;
+        let name =
+            reqwest::header::HeaderName::from_bytes(request.credential.auth.header.as_bytes())
+                .map_err(|_| CreateError::Refused(failure(Outcome::Refused)))?;
         let value = auth(request.credential).map_err(CreateError::Refused)?;
         let send = self
             .client
@@ -160,7 +161,9 @@ impl OpenaiLiveEngine for OpenaiLive {
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(common::seconds_to_ms);
-            let bytes = bounded_bytes(response, MAX_REPLY_BYTES).await.unwrap_or_default();
+            let bytes = bounded_bytes(response, MAX_REPLY_BYTES)
+                .await
+                .unwrap_or_default();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             let code = common::provider_code(body.pointer("/error/code"));
             let invalid_key = request.credential.invalid_key.matches(

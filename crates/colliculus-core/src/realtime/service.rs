@@ -2,8 +2,8 @@ use super::{
     gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
     GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
     GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer, OpenaiLiveAttach,
-    OpenaiLiveBinding, OpenaiLiveDuty, OpenaiLiveSetup, Record,
-    ResponseReport, ResponseSide, TokenReferenceKey, Work,
+    OpenaiLiveBinding, OpenaiLiveDuty, OpenaiLiveEnd, OpenaiLiveSetup, Record, ResponseReport,
+    ResponseSide, TokenReferenceKey, Work,
 };
 use crate::{
     store::Store,
@@ -302,14 +302,12 @@ impl RealtimeStore {
 
     /// The first end commits the ended answer and, for an attached call, its
     /// usage record; a later end returns the committed record unchanged with
-    /// `false`. `failure` goes on the ended answer only: the usage contract
-    /// allows `incomplete` only on an ended record without failure.
+    /// `false`. The usage contract allows `incomplete` only on an ended record
+    /// without failure, so the failure goes on the ended answer alone.
     pub fn end_openai_live(
         &self,
         record_id: &str,
-        failure: Option<Failure>,
-        measurements: Vec<Measurement>,
-        incomplete: bool,
+        end: OpenaiLiveEnd,
         now_ms: u64,
     ) -> Result<(Record, bool), Refusal> {
         self.usage_transaction(|tx| {
@@ -319,13 +317,14 @@ impl RealtimeStore {
                 return Ok(((record, false), false));
             }
             let mut answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
-            answer.failure = failure;
+            answer.failure = end.failure;
             record.terminal = true;
+            record.admission_failure = end.observation;
             record.usage.finished_at_ms = now_ms;
             record.usage.status = UsageStatus::Ended;
             record.usage.failure = None;
-            record.usage.measurements = measurements;
-            record.usage.incomplete = incomplete;
+            record.usage.measurements = end.measurements;
+            record.usage.incomplete = end.incomplete;
             let binding = openai_live(&mut record)?;
             let attached = binding.attached.is_some();
             binding.ended_answer = Some(answer.clone());

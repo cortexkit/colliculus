@@ -472,5 +472,16 @@ pub fn live_minute(entry: &CatalogEntry) -> u64 {
     .unwrap_or(0)
 }
 
+/// One minute of a GPT-Live call. OpenAI bills these calls by duration, and
+/// the camera may be on for the whole minute, so the camera's per-second rate
+/// is added whenever the catalog prices it.
+pub fn gpt_live_minute(entry: &CatalogEntry) -> u64 {
+    add(
+        estimate(entry, INPUT_AUDIO_SECONDS, 60, 1),
+        Some(estimate(entry, "rate.input_video.per_second", 60, 1).unwrap_or(0)),
+    )
+    .unwrap_or(0)
+}
+
 #[cfg(all(test, feature = "test-fakes"))]
 pub(crate) mod tests;
