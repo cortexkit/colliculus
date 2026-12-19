@@ -284,6 +284,15 @@ impl ToolJobs {
         self.0.lock().unwrap().get(id).map(|job| job.call.clone())
     }
 
+    /// The provider the job was admitted under, without starting an attempt.
+    pub(super) fn account_provider(&self, id: &str) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|job| job.account_provider.clone())
+    }
+
     pub(super) fn attempt(self: &Arc<Self>, id: &str) -> Option<(ToolJobTask, String)> {
         let mut jobs = self.0.lock().unwrap();
         let job = jobs.get_mut(id)?;

@@ -1274,6 +1274,75 @@ async fn sliding_provider_window_releases_interactive_before_older_long_work() {
 }
 
 #[tokio::test]
+async fn provider_cap_counts_sends_under_the_declared_account_provider() {
+    // The engine's catalog provider and the provider it is declared and
+    // admitted under differ on live installs; caps use the declared one.
+    for (cap, held) in [("openai-platform", true), ("openai", false)] {
+        let f = Fixture::new(
+            LaneOptions {
+                interactive_max_s: 1,
+                provider_rate_per_min: BTreeMap::from([(cap.into(), 1)]),
+                ..LaneOptions::default()
+            },
+            false,
+        );
+        let long = f.submit("declared-long", Kind::Transcribe, 2_000).await;
+        let short = f.submit("declared-short", Kind::Transcribe, 100).await;
+        {
+            let store = f.store.lock().unwrap();
+            let mut remote = f.engines[0].clone();
+            remote.local = false;
+            remote.provider = "openai".into();
+            store
+                .connection()
+                .execute(
+                    "UPDATE jobs SET engine=?1,admission=?2 WHERE id IN (?3,?4)",
+                    params![
+                        serde_json::to_string(&remote).unwrap(),
+                        json!({"account": {"provider": "openai-platform"}}).to_string(),
+                        long,
+                        short
+                    ],
+                )
+                .unwrap();
+        }
+        let runner = Arc::new(PausedRunner {
+            store: Some(f.store.clone()),
+            ..Default::default()
+        });
+        let jobs = Jobs::new(
+            f.store.clone(),
+            f.clock.clone(),
+            f.engines.clone(),
+            f.options.clone(),
+            f.objects.clone(),
+            f.router.clone(),
+            Some(runner.clone()),
+        );
+        jobs.settle().await.unwrap();
+        let started = runner
+            .started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, client)| client.clone())
+            .collect::<Vec<_>>();
+        let sends = f.snapshot()[1].clone();
+        if held {
+            // The interactive job sends first; the recent send holds the other.
+            assert_eq!(started, ["declared-short"]);
+            assert_eq!(sends, ["'openai-platform'0"]);
+            assert_eq!(jobs.next_timer_ms().await.unwrap(), Some(60_000));
+        } else {
+            assert_eq!(started, ["declared-short", "declared-long"], "{cap}");
+            assert_eq!(sends, ["'openai-platform'0", "'openai-platform'0"]);
+            assert_eq!(jobs.next_timer_ms().await.unwrap(), None);
+        }
+        jobs.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn restart_twice_changes_only_running_jobs_and_terminal_status_wins() {
     let f = Fixture::new(LaneOptions::default(), false);
     let running = f.submit("running", Kind::Transcribe, 10).await;

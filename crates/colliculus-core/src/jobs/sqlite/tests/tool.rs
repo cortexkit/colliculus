@@ -615,3 +615,81 @@ async fn restart_fails_only_tagged_queued_jobs_and_accounts_for_running_tool_onc
     assert!(call.releases.try_recv().is_err());
     assert_eq!(f.router.calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn provider_cap_holds_tool_jobs_under_their_declared_account_provider() {
+    // A tool job's row keeps no admission, so only its registration knows the
+    // declared provider; the cap must read that one, as the send does.
+    for (cap, held) in [("openai-platform", true), ("openai", false)] {
+        let f = Fixture::new(
+            LaneOptions {
+                provider_rate_per_min: BTreeMap::from([(cap.into(), 1)]),
+                ..LaneOptions::default()
+            },
+            false,
+        );
+        let mut declared = binding(&f);
+        declared.engine.provider = "openai".into();
+        declared.account_provider = "openai-platform".into();
+        let bindings = f
+            .engines
+            .iter()
+            .map(|engine| {
+                if engine.kind == Kind::Image {
+                    declared.clone()
+                } else {
+                    engine.clone().into()
+                }
+            })
+            .collect();
+        let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+        let jobs = Jobs::with_shared_engines(
+            f.store.clone(),
+            f.clock.clone(),
+            Arc::new(RwLock::new(bindings)),
+            f.options.clone(),
+            f.objects.clone(),
+            Arc::new(GrantRouter),
+            Some(Arc::new(Runner(dispatch))),
+        );
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "INSERT INTO job_provider_sends VALUES ('openai-platform',0)",
+                [],
+            )
+            .unwrap();
+        let mut call = Call::new("capped-call");
+        let submission = ToolSubmission::new(
+            "stamped-alfonso".into(),
+            Some("fixture-decision".into()),
+            declared.clone(),
+            ImageInput::new("a fox".into()).with_size("small".into()),
+        );
+        // Submit runs dispatch itself; settling here would join the paused attempt.
+        let (id, _) = call.submit(&jobs, submission).await;
+        if held {
+            assert!(dispatched.try_recv().is_err());
+            assert!(jobs.lookup(TOOL_PRINCIPAL, &id).unwrap().slot.is_none());
+            assert_eq!(jobs.next_timer_ms().await.unwrap(), Some(60_000));
+            f.now(60_000);
+            jobs.fire_timer(60_000).await.unwrap();
+        }
+        let (job, task, _resume) = next_dispatch(&mut dispatched).await;
+        assert_eq!(job.job_id, id);
+        assert_eq!(job.account_provider, "openai-platform");
+        assert!(task.is_some());
+        assert_eq!(
+            f.snapshot()[1],
+            [
+                "'openai-platform'0".to_owned(),
+                format!("'openai-platform'{}", if held { 60_000 } else { 0 }),
+            ],
+            "{cap}"
+        );
+        drop(task);
+        jobs.shutdown().await.unwrap();
+    }
+}

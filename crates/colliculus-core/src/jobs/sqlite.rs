@@ -412,16 +412,26 @@ impl Jobs {
             .then_some("long")
     }
 
+    /// The provider a remote send is counted and capped under. Caps are keyed by
+    /// the provider the engine is declared and admitted under (a vault account
+    /// provider such as `openai-platform`), which is what a person sees and
+    /// configures, not the catalog provider stored on the engine. A tool job
+    /// keeps no admission in its row, so its row falls back to the catalog
+    /// provider; the in-memory registration holds the provider it was admitted
+    /// under, the same one dispatch sends it under.
+    fn send_provider(&self, row: &Row) -> String {
+        row.tool_job
+            .then(|| self.0.tool_jobs.account_provider(&row.run.job_id))
+            .flatten()
+            .unwrap_or_else(|| row.run.account_provider.clone())
+    }
+
     fn rate_due(&self, row: &Row, now: u64) -> Result<Option<u64>, Refusal> {
         if row.run.engine.local {
             return Ok(None);
         }
-        let Some(&limit) = self
-            .0
-            .options
-            .provider_rate_per_min
-            .get(&row.run.engine.provider)
-        else {
+        let provider = self.send_provider(row);
+        let Some(&limit) = self.0.options.provider_rate_per_min.get(&provider) else {
             return Ok(None);
         };
         let store = self.0.store.lock().map_err(|_| storage())?;
@@ -430,7 +440,7 @@ impl Jobs {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| storage())?;
-        let (count, first) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![row.run.engine.provider, cutoff], |row| Ok((read_u64(row, 0)?, read_optional_u64(row, 1)?))).map_err(db)?;
+        let (count, first) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![provider, cutoff], |row| Ok((read_u64(row, 0)?, read_optional_u64(row, 1)?))).map_err(db)?;
         Ok(if count >= limit {
             Some(first.map_or(u64::MAX, |first| first.saturating_add(60_000)))
         } else {
@@ -702,6 +712,8 @@ impl Jobs {
                             .await?;
                         continue;
                     };
+                    // The registration that rate_due read is the one the
+                    // attempt sends under, so the cap and the send agree.
                     row.run.account_provider = provider;
                     Some(task)
                 } else {
@@ -719,7 +731,7 @@ impl Jobs {
                         tx.execute(
                             "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
                             params![
-                                row.run.engine.provider,
+                                row.run.account_provider,
                                 i64::try_from(now).map_err(|_| storage())?
                             ],
                         )
