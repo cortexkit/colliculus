@@ -1,0 +1,16 @@
+{
+  "tag": "watch_tool_call_ask",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-gpt-live-call"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 1200,
+    "call_id": "example-gpt-live-call",
+    "tool": "ask",
+    "type": "tool_call"
+  }
+}

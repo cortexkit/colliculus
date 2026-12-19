@@ -1,0 +1,15 @@
+{
+  "tag": "watch_started",
+  "request": {
+    "method": "realtime.watch",
+    "params": {
+      "call_id": "example-gpt-live-call"
+    }
+  },
+  "frame": "stream_data",
+  "answer": {
+    "at_ms": 0,
+    "call_id": "example-gpt-live-call",
+    "type": "started"
+  }
+}

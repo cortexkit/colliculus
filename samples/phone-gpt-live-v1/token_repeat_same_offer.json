@@ -1,0 +1,28 @@
+{
+  "tag": "token_repeat_same_offer",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-gpt-live-call",
+      "decision_id": "example-routing-decision",
+      "model": "gpt-live-1.2",
+      "offer_sdp": "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=example-offer\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 192.0.2.1\r\na=candidate:1 1 udp 1 192.0.2.1 9 typ host\r\na=end-of-candidates\r\n",
+      "protocols": [
+        "openai_live"
+      ],
+      "purpose": "voice_front"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "answer_sdp": "v=0\r\no=- 1 1 IN IP4 198.51.100.1\r\ns=kit-live\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 198.51.100.1\r\n",
+      "expires_at_ms": 1000,
+      "model": "gpt-live-1.2",
+      "protocol": "openai_live",
+      "provider": "fixture",
+      "vendor_session_id": "kit-live-session-1"
+    }
+  }
+}

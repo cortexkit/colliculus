@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 #[path = "samples/gemini_live.rs"]
 mod gemini_live;
 #[cfg(feature = "test-fakes")]
+#[path = "samples/gpt_live.rs"]
+mod gpt_live;
+#[cfg(feature = "test-fakes")]
 mod harness;
 #[cfg(feature = "test-fakes")]
 #[path = "samples/served.rs"]

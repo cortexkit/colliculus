@@ -15,9 +15,47 @@ pub fn is_live(engine: &Engine) -> bool {
     engine.kind == Kind::Realtime && engine.model == MODEL
 }
 
+/// The server connections the fixture vendor opened, by session id. A test
+/// delivers vendor events through them (the person's transcript, requests
+/// for help) to the call that joined the session, as OpenAI's server
+/// connection would, and may set the standby time a session's close reports.
+#[derive(Default)]
+pub struct Connections {
+    events: Mutex<BTreeMap<String, mpsc::UnboundedSender<LiveEvent>>>,
+    /// Standby milliseconds `session.closed` reports; zero when unset.
+    paused_ms: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Connections {
+    /// Delivers `event` on the session's newest connection. False when no
+    /// call has joined the session or its connection has gone.
+    pub fn send(&self, session_id: &str, event: LiveEvent) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|events| events.send(event).is_ok())
+    }
+
+    /// Makes the session's `session.closed` report `paused_ms` of standby
+    /// beside the seconds it ran, as OpenAI reports time the voice spent
+    /// paused. The fixture otherwise reports none.
+    pub fn set_paused_ms(&self, session_id: &str, paused_ms: u64) {
+        self.paused_ms
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), paused_ms);
+    }
+}
+
+fn seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1_000, ms % 1_000)
+}
+
 pub struct Adapter {
     vendor: Arc<RwLock<RecordingVendor>>,
     clock: PeerClock,
+    connections: Arc<Connections>,
     /// When each session was created, on the harness clock.
     created: Mutex<BTreeMap<String, u64>>,
 }
@@ -27,6 +65,7 @@ impl Adapter {
         Self {
             vendor: fixtures.vendor.clone(),
             clock: fixtures.clock.clone(),
+            connections: fixtures.openai_live.clone(),
             created: Mutex::default(),
         }
     }
@@ -69,6 +108,11 @@ impl OpenaiLiveEngine for Adapter {
             .get(request.session_id)
             .ok_or_else(unavailable)?;
         let (events, receive) = mpsc::unbounded_channel();
+        self.connections
+            .events
+            .lock()
+            .unwrap()
+            .insert(request.session_id.into(), events.clone());
         Ok(Box::new(Connection {
             events: receive,
             sender: Arc::new(Sender {
@@ -76,6 +120,7 @@ impl OpenaiLiveEngine for Adapter {
                 session_id: request.session_id.into(),
                 started,
                 clock: self.clock.clone(),
+                connections: self.connections.clone(),
                 events,
                 next: Default::default(),
             }),
@@ -104,6 +149,7 @@ struct Sender {
     session_id: String,
     started: u64,
     clock: PeerClock,
+    connections: Arc<Connections>,
     events: mpsc::UnboundedSender<LiveEvent>,
     next: std::sync::atomic::AtomicU64,
 }
@@ -116,14 +162,28 @@ impl LiveSender for Sender {
             self.vendor
                 .close_live_session(&self.session_id)
                 .map_err(|_| unavailable())?;
+            // The session ran from its create to this close; any standby set
+            // for it is part of that time, the rest is active.
             let ms = self.clock.now_ms().saturating_sub(self.started);
-            let seconds = format!("{}.{:03}", ms / 1_000, ms % 1_000);
+            let paused_ms = self
+                .connections
+                .paused_ms
+                .lock()
+                .unwrap()
+                .get(&self.session_id)
+                .copied()
+                .unwrap_or(0)
+                .min(ms);
             let _ = self.events.send(LiveEvent::Closed {
                 reason: Some("close_requested".into()),
                 usage: Some(LiveUsage {
-                    active_seconds: Some(seconds.clone()),
-                    paused_seconds: Some("0".into()),
-                    seconds: Some(seconds),
+                    active_seconds: Some(seconds(ms - paused_ms)),
+                    paused_seconds: Some(if paused_ms == 0 {
+                        "0".into()
+                    } else {
+                        seconds(paused_ms)
+                    }),
+                    seconds: Some(seconds(ms)),
                 }),
             });
         }

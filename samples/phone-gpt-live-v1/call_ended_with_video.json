@@ -1,0 +1,17 @@
+{
+  "tag": "call_ended_with_video",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-gpt-live-call",
+      "video_ms": 1250
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-gpt-live-call",
+      "status": "ended"
+    }
+  }
+}

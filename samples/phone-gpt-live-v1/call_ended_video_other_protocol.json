@@ -1,0 +1,19 @@
+{
+  "tag": "call_ended_video_other_protocol",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-realtime-call",
+      "video_ms": 1000
+    }
+  },
+  "frame": "error",
+  "answer": {
+    "code": "invalid_params",
+    "detail": {
+      "class": "permanent",
+      "field": "video_ms"
+    },
+    "message": "invalid params"
+  }
+}
