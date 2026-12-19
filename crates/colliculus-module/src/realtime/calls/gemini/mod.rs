@@ -19,4 +19,4 @@ pub(super) mod usage;
 pub(super) use colliculus_core::realtime::gemini_applied_lines as applied_lines;
 pub(super) use relay::voice_front_binding;
 pub(super) use supervisor::GeminiLive;
-pub(super) use token::{Claims, PendingResources};
+pub(super) use token::PendingResources;

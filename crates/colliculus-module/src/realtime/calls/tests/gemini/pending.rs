@@ -446,7 +446,20 @@ async fn relay_refuses_other_protocols_and_purposes_without_mutation() {
             attach_fixture(CALL, "fixture-openai"),
         )
         .unwrap();
-    unknown(&handler, OTHER, true).await;
+    unknown(&handler, OTHER, false).await;
+    // The media contract allows `final` only on a Gemini call: on a recorded
+    // call of another protocol it is a misplaced member, not an unknown call.
+    assert_eq!(
+        route(
+            &handler,
+            OTHER,
+            "realtime.call_ended",
+            json!({"call_id":CALL,"final":{"reports":[]}})
+        )
+        .await
+        .unwrap_err(),
+        "invalid_params"
+    );
     assert_eq!(store.call(OTHER, CALL).unwrap(), Some(legacy));
     assert!(store.call_ended_answer(OTHER, CALL).unwrap().is_none());
 

@@ -12,7 +12,7 @@ impl Calls {
         if let Some(answer) = replay(&record, &request)? {
             return Ok(answer);
         }
-        let mut claim = self.gemini_claim(&record.usage.principal, &request.call_id);
+        let mut claim = self.claim(&record.usage.principal, &request.call_id);
         let (send, receive) = oneshot::channel();
         let service = self.clone();
         self.spawn(async move {

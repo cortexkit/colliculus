@@ -996,3 +996,92 @@ fn realtime_records_name_their_api_key_payment_whatever_the_caller_set() {
     assert_eq!(stream.usage.auth_method, Some(AuthMethod::ApiKey));
     assert_eq!(call.usage.auth_method, Some(AuthMethod::ApiKey));
 }
+
+fn openai_live_setup() -> OpenaiLiveSetup {
+    OpenaiLiveSetup {
+        agent_id: "invented-agent".into(),
+        purpose: cortexkit_role_media::realtime::RealtimePurpose::VoiceFront,
+        offer_sha256: "ab".repeat(32),
+    }
+}
+
+#[test]
+fn openai_live_reservation_owns_its_call_id_and_is_left_to_the_module() {
+    use cortexkit_role_media::realtime::{CallProtocol, RealtimePurpose};
+    let f = Fixture::new();
+    let mut usage = template("live", true);
+    usage.model = "gpt-live-1.2".into();
+    let record = f
+        .live
+        .begin_openai_live(usage.clone(), admission(), base(), openai_live_setup())
+        .unwrap();
+    let Work::OpenaiLive(live) = &record.work else {
+        panic!("reservation is not an openai_live record");
+    };
+    assert_eq!(live.model, "gpt-live-1.2");
+    assert_eq!(live.agent_id, "invented-agent");
+    assert!(!record.terminal);
+    assert_eq!(
+        f.live.call_protocol("alice", "live").unwrap(),
+        Some(CallProtocol::OpenAiLive)
+    );
+    assert_eq!(f.live.call_protocol("bob", "live").unwrap(), None);
+    assert!(f
+        .live
+        .openai_live_binding("alice", "live")
+        .unwrap()
+        .is_some());
+    assert!(f.live.call("alice", "live").unwrap().is_none());
+    assert!(f.live.gemini_binding("alice", "live").unwrap().is_none());
+    // The same key can't be reserved again or attached as another protocol.
+    assert_eq!(
+        f.live
+            .begin_openai_live(usage, admission(), base(), openai_live_setup())
+            .unwrap_err()
+            .code,
+        "call_id_reuse"
+    );
+    assert_eq!(
+        f.live
+            .attach_call(template("live", true), admission(), base(), binding("live"))
+            .unwrap_err()
+            .code,
+        "call_id_reuse"
+    );
+    // Only the module may end it: the OpenAI end path refuses and writes nothing.
+    assert_eq!(
+        f.live.end_call("alice", "live", 20).unwrap_err().code,
+        "invalid_usage_record"
+    );
+    assert!(f.live.call_ended_answer("alice", "live").unwrap().is_none());
+    let pending = f.live.recover(30).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].terminal);
+    assert!(f.entries().is_empty());
+    // A tombstone alone is not a recorded call.
+    f.live.end_call("alice", "gone", 40).unwrap();
+    assert_eq!(f.live.call_protocol("alice", "gone").unwrap(), None);
+    // Only voice-front reservations are accepted.
+    let mut dictation = openai_live_setup();
+    dictation.purpose = RealtimePurpose::Dictation;
+    assert_eq!(
+        f.live
+            .begin_openai_live(template("other", true), admission(), base(), dictation)
+            .unwrap_err()
+            .code,
+        "invalid_usage_record"
+    );
+}
+
+#[test]
+fn openai_live_records_written_before_later_fields_still_decode() {
+    let work: Work = serde_json::from_value(serde_json::json!({"OpenaiLive": {}})).unwrap();
+    let Work::OpenaiLive(binding) = work else {
+        panic!("not an openai_live record");
+    };
+    assert_eq!(
+        binding.purpose,
+        cortexkit_role_media::realtime::RealtimePurpose::VoiceFront
+    );
+    assert!(binding.model.is_empty() && binding.offer_sha256.is_empty());
+}

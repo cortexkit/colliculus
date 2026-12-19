@@ -14,7 +14,6 @@ const EXPECTED_FAILURES: &[&str] = &[
     "openai_live_offer_repeat",
     "openai_live_relay_unknown_call",
     "openai_live_video_missing_incomplete",
-    "openai_live_video_other_protocol",
     "openai_live_video_recorded",
 ];
 

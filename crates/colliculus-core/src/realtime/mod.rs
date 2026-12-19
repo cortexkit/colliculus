@@ -47,6 +47,32 @@ pub enum Work {
         ended_answer: Option<CallEndedAnswer>,
     },
     Gemini(Box<GeminiBinding>),
+    OpenaiLive(Box<OpenaiLiveBinding>),
+}
+
+/// An `openai_live` call, where Voice and Media creates the vendor session from
+/// the phone's WebRTC offer and drives it from its own server connection. The
+/// record is reserved before the session create, so one (principal, call_id)
+/// never gets a second vendor session. Identity, decision and credential live
+/// in the usage template, as on Gemini. Later fields are added with serde
+/// defaults so records written by an older build still decode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenaiLiveBinding {
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default = "voice_front")]
+    pub purpose: RealtimePurpose,
+    #[serde(default)]
+    pub model: String,
+    /// Lowercase hex SHA-256 of the phone's `offer_sdp`. Only the digest is
+    /// kept here, because the offer carries the phone's network addresses; an
+    /// equal repeat is recognised by comparing digests.
+    #[serde(default)]
+    pub offer_sha256: String,
+}
+
+fn voice_front() -> RealtimePurpose {
+    RealtimePurpose::VoiceFront
 }
 
 /// Identity, first decision and credential are in the usage template; the
@@ -225,6 +251,12 @@ pub enum GeminiDuty<'a> {
     Transcript,
     LeaseEnd,
     Purge,
+}
+
+pub struct OpenaiLiveSetup {
+    pub agent_id: String,
+    pub purpose: RealtimePurpose,
+    pub offer_sha256: String,
 }
 
 pub struct GeminiSetup {

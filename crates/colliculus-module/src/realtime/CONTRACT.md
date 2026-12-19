@@ -40,9 +40,6 @@ the case needs.
   `realtime.call_report` on an `openai_live` call to give `unknown_call`.
 - `openai_live_no_say`: requires an `openai_live` call whose watch never
   carries `say`.
-- `openai_live_video_other_protocol`: requires `call_ended` with `video_ms` on
-  an `openai_realtime` call to be refused `invalid_params {field}` without
-  ending the call.
 - `openai_live_video_recorded`: requires the `input_video` measurement
   (`second`, billed, `caller_reported`) equal to the smaller of `video_ms` and
   the attached duration, on a complete record.

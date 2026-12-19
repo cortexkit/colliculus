@@ -1,8 +1,8 @@
 use super::{
     gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
     GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
-    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, Record, ResponseReport, ResponseSide,
-    TokenReferenceKey, Work,
+    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveBinding, OpenaiLiveSetup, Record,
+    ResponseReport, ResponseSide, TokenReferenceKey, Work,
 };
 use crate::{
     store::Store,
@@ -11,7 +11,10 @@ use crate::{
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     handoff::hand_off_send_id,
-    realtime::{CallEndedAnswer, CallReportBody, CallStatus, RealtimePurpose, TranscriptSpeaker},
+    realtime::{
+        CallEndedAnswer, CallProtocol, CallReportBody, CallStatus, RealtimePurpose,
+        TranscriptSpeaker,
+    },
     usage::{
         check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
         Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
@@ -213,6 +216,75 @@ impl RealtimeStore {
             }
             insert(tx, &record)?;
             Ok(record)
+        })
+    }
+
+    /// Reserve the principal/call key for an `openai_live` call before its
+    /// vendor session is created, refusing any call id already recorded or ended.
+    pub fn begin_openai_live(
+        &self,
+        usage: UsageRecord,
+        admission: AccountForAnswer,
+        base_url: String,
+        setup: OpenaiLiveSetup,
+    ) -> Result<Record, Refusal> {
+        if usage.call_id.is_none()
+            || usage.stream_id.is_some()
+            || usage.decision_id.is_none()
+            || setup.purpose != RealtimePurpose::VoiceFront
+        {
+            return Err(invalid());
+        }
+        let model = usage.model.clone();
+        let record = new_record(
+            usage,
+            admission,
+            base_url,
+            Work::OpenaiLive(Box::new(OpenaiLiveBinding {
+                agent_id: setup.agent_id,
+                purpose: setup.purpose,
+                model,
+                offer_sha256: setup.offer_sha256,
+            })),
+        )?;
+        self.transaction(|tx| {
+            if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
+                || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
+            {
+                return Err(refuse("call_id_reuse"));
+            }
+            insert(tx, &record)?;
+            Ok(record)
+        })
+    }
+
+    pub fn openai_live_binding(
+        &self,
+        principal: &str,
+        call_id: &str,
+    ) -> Result<Option<Record>, Refusal> {
+        self.transaction(|tx| {
+            Ok(lookup(tx, "call", principal, call_id)?
+                .filter(|record| matches!(record.work, Work::OpenaiLive(_))))
+        })
+    }
+
+    /// The protocol of the call recorded under this principal and call id,
+    /// terminal or not; `None` when no call record exists.
+    pub fn call_protocol(
+        &self,
+        principal: &str,
+        call_id: &str,
+    ) -> Result<Option<CallProtocol>, Refusal> {
+        self.transaction(|tx| {
+            Ok(
+                lookup(tx, "call", principal, call_id)?.and_then(|record| match record.work {
+                    Work::Call { .. } => Some(CallProtocol::OpenAiRealtime),
+                    Work::Gemini(_) => Some(CallProtocol::GeminiLive),
+                    Work::OpenaiLive(_) => Some(CallProtocol::OpenAiLive),
+                    Work::Stream { .. } => None,
+                }),
+            )
         })
     }
 
@@ -1111,7 +1183,7 @@ impl RealtimeStore {
         self.usage_transaction(|tx| {
             let mut wrote_usage = false;
             if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
-                if matches!(record.work, Work::Gemini(_)) {
+                if matches!(record.work, Work::Gemini(_) | Work::OpenaiLive(_)) {
                     return Err(invalid());
                 }
                 if !record.terminal {
@@ -1159,8 +1231,9 @@ impl RealtimeStore {
             let mut pending = Vec::new();
             let mut wrote_usage = false;
             for mut record in records {
-                if matches!(record.work, Work::Gemini(_)) {
-                    // The module owns Gemini's end transaction and usage reader.
+                if matches!(record.work, Work::Gemini(_) | Work::OpenaiLive(_)) {
+                    // The module owns the end transaction and usage reader of
+                    // the calls whose vendor session it created itself.
                     if !record.terminal || record.cleanup_pending {
                         pending.push(record);
                     }
@@ -1420,7 +1493,10 @@ fn update_side(
 fn publish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     let mut records = vec![record.usage.clone()];
     records.extend(record.transcription_usage.clone());
-    if matches!(record.work, Work::Call { .. } | Work::Gemini(_)) {
+    if matches!(
+        record.work,
+        Work::Call { .. } | Work::Gemini(_) | Work::OpenaiLive(_)
+    ) {
         check_call_usage_records(&records).map_err(|_| invalid())?;
     }
     let mut repaired = false;
@@ -1447,7 +1523,7 @@ fn has_usage(record: &Record) -> bool {
 fn kind(record: &Record) -> &'static str {
     match record.work {
         Work::Stream { .. } => "stream",
-        Work::Call { .. } | Work::Gemini(_) => "call",
+        Work::Call { .. } | Work::Gemini(_) | Work::OpenaiLive(_) => "call",
     }
 }
 

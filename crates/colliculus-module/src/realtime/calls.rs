@@ -30,9 +30,11 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
+mod claims;
 mod front;
 mod gemini;
 mod handoffs;
+mod openai_live;
 mod reference;
 pub(crate) mod reply;
 mod runtime;
@@ -61,7 +63,7 @@ pub struct Calls {
     key: TokenReferenceKey,
     tokens: Mutex<HashMap<String, Arc<Token>>>,
     token_budget_gate: tokio::sync::Mutex<()>,
-    gemini_claims: gemini::Claims,
+    claims: claims::Claims,
     gemini_pending: Mutex<HashMap<String, gemini::PendingResources>>,
     gemini_live: Mutex<HashMap<String, Arc<gemini::GeminiLive>>>,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
@@ -203,7 +205,7 @@ impl Calls {
             key,
             tokens: Mutex::default(),
             token_budget_gate: tokio::sync::Mutex::new(()),
-            gemini_claims: Default::default(),
+            claims: Default::default(),
             gemini_pending: Mutex::default(),
             gemini_live: Mutex::default(),
             live: Mutex::default(),
@@ -312,8 +314,11 @@ impl Calls {
     }
 
     pub fn available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
-        if self.store.call(principal, call)?.is_some()
-            || self.store.call_ended_answer(principal, call)?.is_some()
+        // A Gemini call keeps its own reuse rules on its claimed token path.
+        if matches!(
+            self.store.call_protocol(principal, call)?,
+            Some(CallProtocol::OpenAiRealtime | CallProtocol::OpenAiLive)
+        ) || self.store.call_ended_answer(principal, call)?.is_some()
         {
             return Err(permanent("call_id_reuse"));
         }
@@ -348,6 +353,11 @@ impl Calls {
         principal: &str,
         request: CallEndedRequest,
     ) -> Result<CallEndedAnswer, Refusal> {
+        if request.final_report.is_some() || request.video_ms.is_some() {
+            id(&request.call_id, "call_id")?;
+            let protocol = self.store.call_protocol(principal, &request.call_id)?;
+            openai_live::check_end_members(protocol.as_ref(), &request)?;
+        }
         if request.final_report.is_some() {
             // Only a Gemini relay can carry reports. Plain ends still allow
             // the legacy tombstone for a call that never attached.
@@ -374,6 +384,15 @@ impl Calls {
         if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
             gemini::voice_front_binding(&record)?;
             return self.gemini_ended(record, request);
+        }
+        if self
+            .store
+            .openai_live_binding(principal, &request.call_id)?
+            .is_some()
+        {
+            // Ending an `openai_live` call needs its vendor session, which is
+            // not created yet; refuse rather than end it as another protocol.
+            return Err(unsupported("model"));
         }
         self.store.end_call(principal, &request.call_id, self.now())
     }

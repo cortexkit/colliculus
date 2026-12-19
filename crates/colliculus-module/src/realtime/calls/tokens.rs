@@ -46,17 +46,15 @@ impl Calls {
         id(&request.call_id, "call_id")?;
         id(&request.agent_id, "agent_id")?;
         id(&request.decision_id, "decision_id")?;
-        if self.uses_gemini(principal, &request)? {
-            return self
-                .gemini_token(
-                    principal,
-                    request,
-                    lane,
-                    device,
-                    budget_attribution,
-                    token_max_ttl_ms,
-                )
-                .await;
+        if self.routes_by_call(principal, &request)? {
+            let input = claims::TokenInput {
+                request,
+                lane: lane.clone(),
+                device,
+                attribution: budget_attribution,
+                ttl_ms: token_max_ttl_ms,
+            };
+            return self.claimed_token(principal, input).await;
         }
         self.issue_openai_token(principal, request, lane, device, budget_attribution)
             .await
@@ -483,6 +481,15 @@ impl Calls {
         id(&request.vendor_session_id, "vendor_session_id")?;
         if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
             return self.gemini_started(record, request).await;
+        }
+        // On `openai_live` Voice and Media attaches the call itself when its
+        // vendor create succeeds, so the phone never sends call_started.
+        if self
+            .store
+            .openai_live_binding(principal, &request.call_id)?
+            .is_some()
+        {
+            return Err(permanent("token_call_mismatch"));
         }
         if let Some(answer) = self.replay(principal, &request)? {
             return Ok(answer);

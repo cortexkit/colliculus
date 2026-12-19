@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 
 mod front;
 mod gemini;
+mod openai_live;
 mod release;
 mod spend;
 

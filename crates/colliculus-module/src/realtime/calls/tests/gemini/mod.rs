@@ -4,6 +4,7 @@ mod cancel;
 mod front;
 mod handoff;
 mod pending;
+mod protocols;
 mod recover;
 mod repeats;
 mod reports;

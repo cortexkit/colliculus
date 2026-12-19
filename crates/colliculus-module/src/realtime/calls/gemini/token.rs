@@ -1,7 +1,10 @@
-use super::super::*;
+use super::super::{
+    claims::{protocol_unsupported, TokenInput},
+    *,
+};
 use super::front::LiveFront;
 use colliculus_core::{
-    budget::{Attribution, LiveHold},
+    budget::LiveHold,
     realtime::{call_record_id, GeminiBinding, GeminiPass, GeminiPendingEnd, GeminiSetup},
 };
 use colliculus_engines::{
@@ -10,39 +13,7 @@ use colliculus_engines::{
     },
     rows::Family,
 };
-use cortexkit_role_media::usage::{UsageCaller, UsageDevice};
-
-type CallKey = (String, String);
-type Turn = Arc<tokio::sync::Mutex<()>>;
-
-#[derive(Default)]
-pub(in crate::realtime::calls) struct Claims(Mutex<HashMap<CallKey, Turn>>);
-
-pub(super) struct Claim {
-    service: Arc<Calls>,
-    key: CallKey,
-    turn: Turn,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Claim {
-    pub(super) async fn wait(&mut self) {
-        if self.guard.is_none() {
-            self.guard = Some(self.turn.clone().lock_owned().await);
-        }
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        let mut claims = self.service.gemini_claims.0.lock().unwrap();
-        // The map and this claim are the only owners once the last waiter leaves.
-        if Arc::strong_count(&self.turn) == 2 {
-            claims.remove(&self.key);
-        }
-    }
-}
+use cortexkit_role_media::usage::UsageCaller;
 
 pub(in crate::realtime::calls) struct PendingResources {
     pub(super) permit: Option<Permit>,
@@ -51,73 +22,9 @@ pub(in crate::realtime::calls) struct PendingResources {
     pub(super) fork: front::Fork,
 }
 
-struct TokenInput {
-    request: TokenRequest,
-    lane: Lane,
-    device: Option<UsageDevice>,
-    attribution: Attribution,
-    ttl_ms: Option<u64>,
-}
-
 impl Calls {
-    pub(super) fn gemini_claim(self: &Arc<Self>, principal: &str, call_id: &str) -> Claim {
-        let key = (principal.to_owned(), call_id.to_owned());
-        let mut claims = self.gemini_claims.0.lock().unwrap();
-        let turn = claims.entry(key.clone()).or_default().clone();
-        let guard = turn.clone().try_lock_owned().ok();
-        Claim {
-            service: self.clone(),
-            key,
-            turn,
-            guard,
-        }
-    }
-
-    pub(crate) fn uses_gemini(
-        &self,
-        principal: &str,
-        request: &TokenRequest,
-    ) -> Result<bool, Refusal> {
-        Ok(request.model == MODEL
-            || self
-                .gemini_claims
-                .0
-                .lock()
-                .unwrap()
-                .contains_key(&(principal.into(), request.call_id.clone()))
-            || self
-                .store
-                .gemini_binding(principal, &request.call_id)?
-                .is_some())
-    }
-
-    pub(in crate::realtime::calls) async fn gemini_token(
-        self: &Arc<Self>,
-        principal: &str,
-        request: TokenRequest,
-        lane: &Lane,
-        device: Option<UsageDevice>,
-        attribution: Attribution,
-        ttl_ms: Option<u64>,
-    ) -> Result<TokenAnswer, Refusal> {
-        let mut claim = self.gemini_claim(principal, &request.call_id);
-        let input = TokenInput {
-            request,
-            lane: lane.clone(),
-            device,
-            attribution,
-            ttl_ms,
-        };
-        let (send, receive) = oneshot::channel();
-        // A dropped request must not abandon an admission or an in-flight create.
-        self.spawn(async move {
-            claim.wait().await;
-            let _ = send.send(claim.service.issue_gemini(&claim.key.0, input).await);
-        });
-        receive.await.map_err(|_| unavailable())?
-    }
-
-    async fn issue_gemini(
+    /// Runs while holding the call's claim.
+    pub(in crate::realtime::calls) async fn issue_gemini(
         self: &Arc<Self>,
         principal: &str,
         input: TokenInput,
@@ -125,7 +32,10 @@ impl Calls {
         let request = &input.request;
         let offers_gemini = request.offers_protocol(&CallProtocol::GeminiLive);
         if request.model == MODEL && !offers_gemini {
-            return Err(protocol_unsupported(&request.model));
+            return Err(protocol_unsupported(
+                &CallProtocol::GeminiLive,
+                &request.model,
+            ));
         }
         let known = self.store.gemini_binding(principal, &request.call_id)?;
         if known.is_none() && request.model != MODEL {
@@ -142,7 +52,10 @@ impl Calls {
                 .await;
         }
         if !offers_gemini {
-            return Err(protocol_unsupported(&request.model));
+            return Err(protocol_unsupported(
+                &CallProtocol::GeminiLive,
+                &request.model,
+            ));
         }
         let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
         let (record, engine) = if let Some(record) = known {
@@ -636,16 +549,6 @@ impl Calls {
             }
         });
     }
-}
-
-fn protocol_unsupported(model: &str) -> Refusal {
-    let mut error = permanent("protocol_unsupported");
-    error
-        .detail
-        .members
-        .insert("protocol".into(), "gemini_live".into());
-    error.detail.members.insert("model".into(), model.into());
-    error
 }
 
 pub(super) fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {

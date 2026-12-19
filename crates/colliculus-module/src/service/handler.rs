@@ -965,7 +965,7 @@ impl Handler {
                     return Err(invalid("decision_id"));
                 }
                 if let Some(calls) = &services.calls {
-                    if !calls.uses_gemini(principal, &request)? {
+                    if !calls.routes_by_call(principal, &request)? {
                         calls.check_purpose_model(&request)?;
                     }
                     encode(
