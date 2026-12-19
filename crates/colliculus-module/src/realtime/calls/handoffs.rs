@@ -227,6 +227,7 @@ async fn write_notice(
 enum DeliveryCall<'a> {
     OpenAi(&'a Live),
     Gemini(&'a gemini::handoff::Delivery),
+    OpenaiLive(&'a openai_live::Delivery),
 }
 
 pub(super) async fn deliver_gemini(
@@ -238,6 +239,23 @@ pub(super) async fn deliver_gemini(
     let notice = notice::from_words(words);
     deliver(
         DeliveryCall::Gemini(delivery),
+        id,
+        message,
+        VoiceSend::HandOff(&notice),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn deliver_openai_live(
+    delivery: &openai_live::Delivery,
+    id: String,
+    words: &[String],
+) -> Outcome {
+    let message = hand_off_message(FRAMING, words);
+    let notice = notice::from_words(words);
+    deliver(
+        DeliveryCall::OpenaiLive(delivery),
         id,
         message,
         VoiceSend::HandOff(&notice),
@@ -269,6 +287,13 @@ async fn deliver(
             delivery.yield_refused(),
             delivery.notice_display(),
             Some(delivery),
+        ),
+        DeliveryCall::OpenaiLive(delivery) => (
+            delivery.call_id(),
+            delivery.agent_id(),
+            delivery.yield_refused(),
+            delivery.notice_display(),
+            None,
         ),
     };
     let state = |state| {
@@ -302,6 +327,7 @@ async fn deliver(
         let target = match call {
             DeliveryCall::OpenAi(live) => live.target.lock().unwrap().clone(),
             DeliveryCall::Gemini(delivery) => delivery.target(),
+            DeliveryCall::OpenaiLive(delivery) => delivery.target(),
         };
         let Some(target) = target else {
             state(State::Failed);
@@ -356,6 +382,7 @@ async fn deliver(
                     );
                 }
                 DeliveryCall::Gemini(_) => {}
+                DeliveryCall::OpenaiLive(delivery) => delivery.register(&id, original, &target),
             }
         }
         let request_yield = matches!(mode, VoiceSend::HandOff(_))
@@ -476,6 +503,9 @@ async fn deliver(
                     if let Some(delivery) = gemini {
                         delivery.accepted(&id);
                     }
+                    if let DeliveryCall::OpenaiLive(delivery) = call {
+                        delivery.accepted();
+                    }
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
                         return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
@@ -509,6 +539,9 @@ async fn deliver(
                     state(State::Pending);
                     if let Some(delivery) = gemini {
                         delivery.accepted(&id);
+                    }
+                    if let DeliveryCall::OpenaiLive(delivery) = call {
+                        delivery.accepted();
                     }
                 }
                 _ => {

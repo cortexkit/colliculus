@@ -139,10 +139,44 @@ pub struct JoinRequest<'a> {
 
 /// Commands sent on the server connection. Each send carries a fresh
 /// `event_id` that is never reused, even across joins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Command {
     /// `session.close`: end the session; OpenAI answers `session.closed`.
     Close,
+    /// `session.thinking.append`: context the voice may use without saying
+    /// it now. `None` sends a `null` delegation id, for session-wide context.
+    Thinking {
+        delegation_id: Option<String>,
+        content: String,
+    },
+    /// `session.commentary.append`: text for the voice to say, which it may
+    /// paraphrase.
+    Commentary {
+        delegation_id: Option<String>,
+        content: String,
+    },
+}
+
+// The content of an append is the call's own words, so Debug shows only its size.
+impl fmt::Debug for Command {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, delegation_id, content) = match self {
+            Self::Close => return formatter.write_str("Close"),
+            Self::Thinking {
+                delegation_id,
+                content,
+            } => ("Thinking", delegation_id, content),
+            Self::Commentary {
+                delegation_id,
+                content,
+            } => ("Commentary", delegation_id, content),
+        };
+        formatter
+            .debug_struct(name)
+            .field("delegation_id", delegation_id)
+            .field("content_bytes", &content.len())
+            .finish()
+    }
 }
 
 /// An event from the server connection. Reflected audio is skipped by the

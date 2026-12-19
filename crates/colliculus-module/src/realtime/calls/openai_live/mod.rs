@@ -10,10 +10,16 @@ use colliculus_engines::{
     openai_live::{LiveSender, OpenaiLiveEngine, MODEL},
     rows::Family,
 };
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 mod context;
+mod delegation;
+mod driver;
 mod end;
+mod text;
 mod token;
+
+pub(super) use delegation::Delivery;
 
 /// A call whose vendor create was sent, held in memory until it ends.
 pub(super) struct LiveCall {
@@ -26,17 +32,70 @@ pub(super) struct LiveCall {
     /// Kept for the per-minute extension; the hold's release belongs to the
     /// record's `hold_id`.
     pub(super) hold: Mutex<Option<LiveHold>>,
+    /// Becomes true when the call ends, before `session.close` is sent: from
+    /// then on nothing is sent, retried or replaced on the connection.
+    pub(super) stop: watch::Sender<bool>,
+    pub(super) call_id: String,
+    pub(super) principal: String,
+    pub(super) record_id: String,
+    /// The Fonso's display name, for the line that says a request was
+    /// passed on.
+    pub(super) agent_name: String,
+    /// The quick-question session, and the head session hand-offs go to.
+    /// Its tail says what the session started with.
+    pub(super) fork: front::Fork,
+    /// Set once the server connection is joined: work that finishes off the
+    /// connection's task (hand-offs and their replies) sends appends here.
+    pub(super) outbox: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Outbound>>>,
+    pub(super) replies: Mutex<delegation::HandOffReplies>,
+    pub(super) yield_refused: AtomicBool,
+    /// Hand-offs started on this call, numbering their send ids.
+    pub(super) sends: AtomicU64,
+    /// A turn of the agent's head session ended since the last read.
+    pub(super) turn_dirty: AtomicBool,
+    /// The newest board change counter a bus wake announced for this agent.
+    pub(super) board_wake: AtomicU64,
+    pub(super) context_wake: Notify,
 }
 
 impl LiveCall {
-    fn new(permit: Permit, hold: Option<LiveHold>) -> Self {
+    fn new(
+        permit: Permit,
+        hold: Option<LiveHold>,
+        fork: front::Fork,
+        agent_name: String,
+        record: &Record,
+    ) -> Self {
         Self {
             events: broadcast::channel(64).0,
             sender: Mutex::default(),
             permit: Mutex::new(Some(permit)),
             hold: Mutex::new(hold),
+            stop: watch::channel(false).0,
+            call_id: record.usage.call_id.clone().unwrap_or_default(),
+            principal: record.usage.principal.clone(),
+            record_id: record.usage.record_id.clone(),
+            agent_name,
+            fork,
+            outbox: Mutex::default(),
+            replies: Mutex::default(),
+            yield_refused: AtomicBool::new(false),
+            sends: AtomicU64::new(0),
+            turn_dirty: AtomicBool::new(false),
+            board_wake: AtomicU64::new(0),
+            context_wake: Notify::new(),
         }
     }
+}
+
+/// Work that reaches the server connection's task from elsewhere.
+pub(super) enum Outbound {
+    Append(driver::Append),
+    /// The Fonso's reply to a hand-off, said as commentary on its request.
+    Reply {
+        delegation_id: String,
+        text: String,
+    },
 }
 
 impl Calls {

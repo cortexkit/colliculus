@@ -17,6 +17,12 @@ pub(super) struct LiveStart {
     /// The recent conversation for the opening input; empty when there is none.
     pub history: String,
     pub voice: String,
+    /// The Fonso's display name.
+    pub agent: String,
+    /// The newest head-session message and board change the start holds, so
+    /// later notes carry only what is newer.
+    pub through_message: Option<u64>,
+    pub board_seq: Option<u64>,
 }
 
 impl Calls {
@@ -28,10 +34,16 @@ impl Calls {
     ) -> Result<LiveStart, Refusal> {
         let (pack, agent) = self.front_context(principal, agent_id, call_id).await?;
         let (instructions, history) = start(&agent, &pack);
+        let recent: FrontRecent = serde_json::from_value(pack.recent.clone()).unwrap_or_default();
         Ok(LiveStart {
             instructions,
             history,
             voice: self.inputs.config.gpt_live_call_voice.clone(),
+            agent,
+            through_message: recent.through_message,
+            board_seq: serde_json::from_value::<Board>(pack.board)
+                .ok()
+                .map(|board| board.board_seq),
         })
     }
 }

@@ -4,10 +4,10 @@
 //! commit and the join of the server connection.
 
 use super::super::claims::{protocol_unsupported, TokenInput};
-use super::{answer, binding, context::LiveStart, offer_digest, LiveCall, *};
+use super::{answer, binding, context::LiveStart, driver, offer_digest, LiveCall, *};
 use colliculus_core::realtime::{call_record_id, OpenaiLiveAnswer, OpenaiLiveEnd, OpenaiLiveSetup};
 use colliculus_engines::openai_live::{
-    create_url, join_url, CreateError, CreateRequest, JoinRequest, LiveConnection, LiveEvent,
+    create_url, join_url, CreateError, CreateRequest, JoinRequest,
 };
 use cortexkit_role_media::usage::UsageCaller;
 
@@ -180,9 +180,22 @@ impl Calls {
                 self.store
                     .begin_openai_live(usage, admission.clone(), target.base.clone(), setup)
                     .inspect(|record| {
+                        // Later notes carry only what is newer than the start.
+                        let mut fork = fork.clone();
+                        fork.tail = front::Tail {
+                            session: start.through_message.map(|_| fork.target.clone()),
+                            through: start.through_message,
+                            board_seq: start.board_seq,
+                        };
                         calls.insert(
                             record.usage.record_id.clone(),
-                            Arc::new(LiveCall::new(permit, hold.take())),
+                            Arc::new(LiveCall::new(
+                                permit,
+                                hold.take(),
+                                fork,
+                                start.agent.clone(),
+                                record,
+                            )),
                         );
                     })
             };
@@ -384,8 +397,12 @@ impl Calls {
             close(connection.sender().as_ref(), record).await;
             return Err(permanent("call_id_reuse"));
         };
-        *live.sender.lock().unwrap() = Some(connection.sender());
-        self.spawn(drain(connection));
+        let sender = connection.sender();
+        *live.sender.lock().unwrap() = Some(sender.clone());
+        let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel();
+        *live.outbox.lock().unwrap() = Some(outbox.clone());
+        let driver = driver::Driver::new(self.clone(), live, sender, outbox, inbox);
+        self.spawn(driver.run(connection));
         Ok(())
     }
 
@@ -439,16 +456,6 @@ pub(super) async fn close(sender: &dyn LiveSender, record: &Record) {
         outcome,
         "GPT-Live session close"
     );
-}
-
-/// Reads the server connection so it stays open; the events themselves are
-/// not acted on yet.
-async fn drain(mut connection: Box<dyn LiveConnection>) {
-    while let Some(event) = connection.next_event().await {
-        if matches!(event, LiveEvent::Closed { .. }) {
-            break;
-        }
-    }
 }
 
 async fn release_hold(hold: Option<LiveHold>) {

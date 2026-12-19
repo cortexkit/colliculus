@@ -177,6 +177,7 @@ impl Calls {
             );
             live.context_wake.notify_one();
         }
+        self.openai_live_bus_wake(wake);
     }
 
     pub(crate) fn with_adapters(

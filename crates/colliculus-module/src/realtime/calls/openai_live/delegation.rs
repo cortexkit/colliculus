@@ -1,0 +1,285 @@
+//! A request for help on a GPT-Live call: the Fonso's quick-question copy
+//! answers it, or says it needs the Fonso, who then gets the person's words
+//! through the usual hand-off. Replies to a hand-off come back here and are
+//! said on the request they answer.
+
+use super::{
+    driver::{Append, Request},
+    LiveCall, Outbound,
+};
+use crate::{
+    peers::{bus::wakes::Wake, PeerTransport},
+    realtime::calls::{front, handoffs, reply::VoiceReply, runtime, Calls},
+};
+use cortexkit_role_llm_runner::fork_answer::ForkFinish;
+use cortexkit_role_media::handoff::hand_off_send_id;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// The quick copy's whole reply when the request needs the Fonso itself.
+const NEEDS_FONSO: &str = "NEEDS_FONSO";
+/// Added to the quick question's framing, so the copy answers or passes on.
+const NEEDS_FONSO_FRAMING: &str = "These are the person's own words on the call. Answer them for your voice to say, or reply with exactly NEEDS_FONSO if they ask you to do something or need more than a lookup.";
+/// The quick question's whole budget, busy retries included.
+const LOOKUP_WINDOW: Duration = Duration::from_secs(45);
+/// The longest answer kept from the quick copy.
+const ANSWER_MAX: usize = 16_384;
+
+pub(super) const NOT_PASSED: &str = "I couldn't pass that on just now.";
+pub(super) const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
+
+pub(super) enum Lookup {
+    Answer(String),
+    NeedsFonso,
+    Failed,
+}
+
+/// Asks the quick-question copy about the person's words.
+pub(super) async fn lookup(fork: &front::Fork, ask_id: &str, words: &str) -> Lookup {
+    let (mut request, _) = runtime::quick_question(fork, ask_id, words);
+    match request.framing.as_mut() {
+        Some(framing) => {
+            framing.push('\n');
+            framing.push_str(NEEDS_FONSO_FRAMING);
+        }
+        None => request.question = format!("{NEEDS_FONSO_FRAMING}\n{}", request.question),
+    }
+    let reply = tokio::time::timeout(LOOKUP_WINDOW, async {
+        loop {
+            match fork.runner.fork_ask(request.clone()).await {
+                Err(error) if runtime::refusal_code(&error) == Some("fork_busy") => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                reply => break reply,
+            }
+        }
+    })
+    .await;
+    let Ok(Ok(reply)) = reply else {
+        return Lookup::Failed;
+    };
+    if !matches!(
+        reply.finish,
+        ForkFinish::EndTurn
+            | ForkFinish::MaxTokens
+            | ForkFinish::ToolCallRefused
+            | ForkFinish::StepLimit
+    ) {
+        return Lookup::Failed;
+    }
+    classify(&reply.answer)
+}
+
+/// Only a reply that is exactly the marker passes the request on. Any other
+/// reply holding it is not fit to be said, so it counts as a failed lookup.
+fn classify(answer: &str) -> Lookup {
+    let answer = answer.trim();
+    if answer == NEEDS_FONSO {
+        Lookup::NeedsFonso
+    } else if answer.is_empty() || answer.contains(NEEDS_FONSO) {
+        Lookup::Failed
+    } else {
+        Lookup::Answer(answer[..answer.floor_char_boundary(ANSWER_MAX)].to_owned())
+    }
+}
+
+/// Starts passing the request's lines to the Fonso. It runs beside the
+/// connection's task, which goes on with later requests meanwhile.
+pub(super) fn hand_off(
+    service: &Arc<Calls>,
+    live: &Arc<LiveCall>,
+    outbox: &UnboundedSender<Outbound>,
+    request: Request,
+) {
+    let number = live.sends.fetch_add(1, Ordering::AcqRel) + 1;
+    let send_id = hand_off_send_id(&live.call_id, &live.principal, number);
+    let delivery = Delivery {
+        service: service.clone(),
+        live: live.clone(),
+        outbox: outbox.clone(),
+        delegation_id: request.id,
+        accepted: AtomicBool::new(false),
+    };
+    service.spawn(async move {
+        let mut stop = delivery.live.stop.subscribe();
+        let outcome = tokio::select! {
+            outcome = handoffs::deliver_openai_live(&delivery, send_id, &request.lines) => outcome,
+            _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => return,
+        };
+        delivery.finished(outcome);
+    });
+}
+
+/// One hand-off from a GPT-Live call, as the shared delivery sees it.
+pub(in crate::realtime::calls) struct Delivery {
+    service: Arc<Calls>,
+    live: Arc<LiveCall>,
+    outbox: UnboundedSender<Outbound>,
+    delegation_id: String,
+    accepted: AtomicBool,
+}
+
+impl Delivery {
+    pub(in crate::realtime::calls) fn call_id(&self) -> &str {
+        &self.live.call_id
+    }
+
+    pub(in crate::realtime::calls) fn agent_id(&self) -> &str {
+        &self.live.fork.agent
+    }
+
+    pub(in crate::realtime::calls) fn yield_refused(&self) -> &AtomicBool {
+        &self.live.yield_refused
+    }
+
+    pub(in crate::realtime::calls) fn notice_display(&self) -> Option<&Arc<dyn PeerTransport>> {
+        self.service
+            .front
+            .as_ref()
+            .map(|front| &front.notice_display)
+    }
+
+    pub(in crate::realtime::calls) fn target(&self) -> Option<front::Fork> {
+        (!*self.live.stop.borrow()).then(|| self.live.fork.clone())
+    }
+
+    /// Registers each send id before it goes on the wire, since the Fonso
+    /// can reply before the runner's receipt arrives. A resend shares its
+    /// original's replies.
+    pub(in crate::realtime::calls) fn register(
+        &self,
+        id: &str,
+        original: &str,
+        target: &front::Fork,
+    ) {
+        self.live.replies.lock().unwrap().sends.insert(
+            id.to_owned(),
+            SentHandOff {
+                original: original.to_owned(),
+                delegation_id: self.delegation_id.clone(),
+                agent: target.agent.clone(),
+                session: target.target.session.clone(),
+            },
+        );
+    }
+
+    /// The runner accepted the send: the voice may now say it was passed on.
+    pub(in crate::realtime::calls) fn accepted(&self) {
+        if !self.accepted.swap(true, Ordering::AcqRel) {
+            self.append(
+                false,
+                format!("Passed on to {}. Not done yet.", self.live.agent_name),
+            );
+        }
+    }
+
+    fn finished(&self, outcome: handoffs::Outcome) {
+        match outcome {
+            handoffs::Outcome::Failed => self.append(true, NOT_PASSED),
+            handoffs::Outcome::Unknown if !self.accepted.load(Ordering::Acquire) => {
+                self.append(false, NOT_CONFIRMED);
+            }
+            _ => {}
+        }
+    }
+
+    fn append(&self, commentary: bool, text: impl Into<String>) {
+        let _ = self.outbox.send(Outbound::Append(Append::fixed(
+            commentary,
+            &self.delegation_id,
+            text,
+        )));
+    }
+}
+
+/// Hand-offs sent from one call, so the Fonso's replies find their request.
+#[derive(Default)]
+pub(in crate::realtime::calls) struct HandOffReplies {
+    sends: HashMap<String, SentHandOff>,
+    /// (original send id, reply key) pairs already said.
+    seen: HashSet<(String, String)>,
+}
+
+struct SentHandOff {
+    original: String,
+    delegation_id: String,
+    agent: String,
+    session: String,
+}
+
+impl Calls {
+    /// A `voice_front.reply` for a GPT-Live hand-off, matched by its send id
+    /// and the head it was sent to. Progress and final replies are both said.
+    pub(in crate::realtime::calls) fn openai_live_voice_reply(
+        &self,
+        reply: &VoiceReply,
+        received: impl Fn(&'static str, Option<&str>, Option<&str>) -> &'static str,
+    ) -> Option<&'static str> {
+        let calls = self.openai_live.lock().unwrap();
+        for live in calls.values() {
+            let mut replies = live.replies.lock().unwrap();
+            let Some(send) = replies.sends.get(&reply.send_id) else {
+                continue;
+            };
+            if send.agent != reply.agent_id || send.session != reply.session {
+                continue;
+            }
+            let (original, delegation_id) = (send.original.clone(), send.delegation_id.clone());
+            if !replies.seen.insert((original, reply.call_key.clone())) {
+                return Some(received("duplicate", Some(&live.call_id), None));
+            }
+            if let Some(outbox) = live.outbox.lock().unwrap().as_ref() {
+                let _ = outbox.send(Outbound::Reply {
+                    delegation_id,
+                    text: reply.text.clone(),
+                });
+            }
+            return Some(received("accepted", Some(&live.call_id), None));
+        }
+        None
+    }
+
+    /// A turn or board change of a GPT-Live call's agent: the call's
+    /// connection task reads what is new and sends it as a background note.
+    pub(in crate::realtime) fn openai_live_bus_wake(&self, wake: &Wake) {
+        for live in self.openai_live.lock().unwrap().values() {
+            if *live.stop.borrow() || !wake.matches(&live.fork.agent, &live.fork.target) {
+                continue;
+            }
+            match wake {
+                Wake::Board { seq, .. } => {
+                    live.board_wake.fetch_max(*seq, Ordering::AcqRel);
+                }
+                _ => live.turn_dirty.store(true, Ordering::Release),
+            }
+            live.context_wake.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_marker_passes_a_request_on() {
+        assert!(matches!(classify("  NEEDS_FONSO\n"), Lookup::NeedsFonso));
+        assert!(matches!(classify("NEEDS_FONSO."), Lookup::Failed));
+        assert!(matches!(
+            classify("It's running. NEEDS_FONSO"),
+            Lookup::Failed
+        ));
+        assert!(matches!(classify("  "), Lookup::Failed));
+        assert!(matches!(
+            classify(" The build passed. "),
+            Lookup::Answer(answer) if answer == "The build passed."
+        ));
+    }
+}

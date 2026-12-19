@@ -1,0 +1,701 @@
+//! What the server connection drives during a GPT-Live call: requests for
+//! help (`session.delegation.created`) gathered from the person's words,
+//! the voice's answers and notes sent back as thinking and commentary
+//! appends, rejected appends retried once, and the Fonso's newer work sent
+//! as background notes. One task per call reads the connection and sends
+//! every append, so an append's event id is known before any error naming
+//! it can be read.
+
+use super::{
+    delegation::{self, Lookup},
+    text, LiveCall, Outbound,
+};
+use crate::realtime::calls::{front, Calls};
+use colliculus_core::context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS};
+use colliculus_engines::openai_live::{Command, LiveConnection, LiveEvent, LiveSender};
+use cortexkit_role_media::realtime::{WatchEvent, WatchTool, WatchType};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::Instant};
+
+type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// How long a request's text waits for the person's words that reach its
+/// `offset_ms`, since transcript delivery can be uneven.
+const GATHER_WAIT: Duration = Duration::from_millis(500);
+/// Any append cancels the vendor's pending automatic acknowledgement ("Let me
+/// check…"), so background appends wait this long after each new request.
+const ACKNOWLEDGEMENT_WINDOW: Duration = Duration::from_secs(2);
+/// The backstop for a missed wake of the Fonso's turns or board.
+const REFRESH_BACKSTOP: Duration = Duration::from_secs(120);
+/// After `session.close`, how long the connection is still read for
+/// `session.closed`.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
+/// A person's line ends when nothing more is heard for this long.
+const LINE_GAP_MS: u64 = 1_500;
+/// The person's words kept for the next request; older words are dropped.
+const HEARD_MAX: usize = 2_000;
+/// Opens each background note, so the voice can tell it from the person's
+/// words and from its own.
+const TAIL_HEADER: &str = "[your full self, since the call started]";
+
+pub(super) const NOTHING_NEW: &str = "Nothing new to pass on.";
+pub(super) const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
+pub(super) const REPLY_IN_CHAT: &str = "The reply is in the chat.";
+
+/// One thinking or commentary append and what to do if OpenAI rejects it.
+#[derive(Clone)]
+pub(in crate::realtime::calls) struct Append {
+    pub commentary: bool,
+    pub delegation_id: Option<String>,
+    pub text: String,
+    pub retry: Retry,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::realtime::calls) enum Retry {
+    /// A rejection sends the text again once, as two halves. A rejected half
+    /// of a commentary append is replaced by this line; without one it is
+    /// dropped.
+    Halves(Option<&'static str>),
+    /// One of those halves; `group` names the pair, so the pair is replaced
+    /// at most once.
+    Half {
+        fallback: Option<&'static str>,
+        group: u64,
+    },
+    /// A fixed line or a replacement: dropped when rejected.
+    Never,
+}
+
+impl Append {
+    pub(super) fn fixed(commentary: bool, delegation_id: &str, text: impl Into<String>) -> Self {
+        Self {
+            commentary,
+            delegation_id: Some(delegation_id.to_owned()),
+            text: text.into(),
+            retry: Retry::Never,
+        }
+    }
+}
+
+/// A fragment of the person's speech, kept until a request claims it.
+struct Heard {
+    start_ms: u64,
+    end_ms: u64,
+    text: String,
+    /// Fragments with the same number form one line.
+    line: u64,
+}
+
+#[derive(Default)]
+struct Transcript {
+    heard: VecDeque<Heard>,
+    line: u64,
+    last_end_ms: Option<u64>,
+    voice_spoke: bool,
+}
+
+impl Transcript {
+    fn input(&mut self, text: String, start_ms: u64, end_ms: u64) {
+        // A line ends when the voice speaks in between, or after a pause.
+        if self.voice_spoke
+            || self
+                .last_end_ms
+                .is_some_and(|last| start_ms >= last.saturating_add(LINE_GAP_MS))
+        {
+            self.line += 1;
+        }
+        self.voice_spoke = false;
+        self.last_end_ms = Some(self.last_end_ms.unwrap_or(0).max(end_ms));
+        if self.heard.len() == HEARD_MAX {
+            self.heard.pop_front();
+        }
+        self.heard.push_back(Heard {
+            start_ms,
+            end_ms,
+            text,
+            line: self.line,
+        });
+    }
+
+    fn output(&mut self) {
+        self.voice_spoke = true;
+    }
+
+    /// Whether the person's words are already heard up to `offset_ms`.
+    fn reaches(&self, offset_ms: u64) -> bool {
+        self.heard.iter().any(|heard| heard.end_ms >= offset_ms)
+    }
+
+    /// Takes the person's lines that started by `offset_ms`, in order. Later
+    /// fragments stay for the next request.
+    fn take(&mut self, offset_ms: u64) -> Vec<String> {
+        let (taken, kept) = std::mem::take(&mut self.heard)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|heard| heard.start_ms <= offset_ms);
+        self.heard = kept;
+        let mut lines: Vec<(u64, String)> = Vec::new();
+        for heard in taken {
+            match lines.last_mut() {
+                Some((line, text)) if *line == heard.line => text.push_str(&heard.text),
+                _ => lines.push((heard.line, heard.text)),
+            }
+        }
+        lines
+            .into_iter()
+            .map(|(_, text)| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+}
+
+/// A request for help whose text is still being gathered.
+struct Gather {
+    id: String,
+    offset_ms: u64,
+    deadline: Instant,
+    ready: bool,
+}
+
+/// A request for help with the person's lines it carries.
+pub(super) struct Request {
+    pub id: String,
+    pub lines: Vec<String>,
+}
+
+struct Refresh {
+    recent: Option<(HeadSession, RecentLines)>,
+    board: Option<Board>,
+}
+
+pub(super) struct Driver {
+    service: Arc<Calls>,
+    live: Arc<LiveCall>,
+    sender: Arc<dyn LiveSender>,
+    outbox: mpsc::UnboundedSender<Outbound>,
+    inbox: mpsc::UnboundedReceiver<Outbound>,
+    transcript: Transcript,
+    delegations: HashSet<String>,
+    gathers: VecDeque<Gather>,
+    requests: VecDeque<Request>,
+    asking: Option<Task<(Request, Lookup)>>,
+    asks: u64,
+    /// Appends sent and not yet acknowledged, by their event id.
+    pending: HashMap<String, Append>,
+    groups: u64,
+    replaced: HashSet<u64>,
+    /// Requests whose acknowledgement may still be pending, with the end of
+    /// their window.
+    windows: Vec<(String, Instant)>,
+    held: VecDeque<Append>,
+    /// Hand-off replies already said, normalized.
+    spoken: Vec<String>,
+    tail: front::Tail,
+    board_asked: u64,
+    refresh: Option<Task<Refresh>>,
+    refresh_at: Instant,
+    close_by: Option<Instant>,
+}
+
+impl Driver {
+    pub(super) fn new(
+        service: Arc<Calls>,
+        live: Arc<LiveCall>,
+        sender: Arc<dyn LiveSender>,
+        outbox: mpsc::UnboundedSender<Outbound>,
+        inbox: mpsc::UnboundedReceiver<Outbound>,
+    ) -> Self {
+        let tail = live.fork.tail.clone();
+        Self {
+            service,
+            live,
+            sender,
+            outbox,
+            inbox,
+            transcript: Transcript::default(),
+            delegations: HashSet::new(),
+            gathers: VecDeque::new(),
+            requests: VecDeque::new(),
+            asking: None,
+            asks: 0,
+            pending: HashMap::new(),
+            groups: 0,
+            replaced: HashSet::new(),
+            windows: Vec::new(),
+            held: VecDeque::new(),
+            spoken: Vec::new(),
+            tail,
+            board_asked: 0,
+            refresh: None,
+            refresh_at: Instant::now() + REFRESH_BACKSTOP,
+            close_by: None,
+        }
+    }
+
+    /// Reads the connection until `session.closed`, until it closes, or for
+    /// at most [`CLOSE_WAIT`] after the call started closing.
+    pub(super) async fn run(mut self, mut connection: Box<dyn LiveConnection>) {
+        let mut stop = self.live.stop.subscribe();
+        loop {
+            let deadline = self.deadline();
+            tokio::select! {
+                event = connection.next_event() => match event {
+                    Some(LiveEvent::Other { kind, event }) => self.event(&kind, &event).await,
+                    Some(LiveEvent::Closed { .. }) | None => break,
+                },
+                Some(outbound) = self.inbox.recv() => self.outbound(outbound).await,
+                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; }, if self.close_by.is_none() => {
+                    self.close_by = Some(Instant::now() + CLOSE_WAIT);
+                    self.asking = None;
+                    self.refresh = None;
+                }
+                _ = self.live.context_wake.notified() => self.schedule_refresh(false),
+                refresh = wait(&mut self.refresh) => {
+                    self.refresh = None;
+                    self.refreshed(refresh).await;
+                    self.schedule_refresh(false);
+                }
+                (request, lookup) = wait(&mut self.asking) => {
+                    self.asking = None;
+                    self.looked(request, lookup).await;
+                    self.next_ask();
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                    if self.close_by.is_some_and(|by| Instant::now() >= by) {
+                        break;
+                    }
+                    self.tick().await;
+                }
+            }
+        }
+    }
+
+    fn closing(&self) -> bool {
+        self.close_by.is_some() || *self.live.stop.borrow()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if let Some(by) = self.close_by {
+            return Some(by);
+        }
+        let gather = self
+            .gathers
+            .front()
+            .filter(|gather| !gather.ready)
+            .map(|gather| gather.deadline);
+        let window = (!self.held.is_empty())
+            .then(|| self.windows.iter().map(|(_, until)| *until).min())
+            .flatten();
+        let refresh = self.refresh.is_none().then_some(self.refresh_at);
+        [gather, window, refresh].into_iter().flatten().min()
+    }
+
+    async fn tick(&mut self) {
+        let now = Instant::now();
+        self.gather().await;
+        if !self.held.is_empty() {
+            self.windows.retain(|(_, until)| *until > now);
+            for append in std::mem::take(&mut self.held) {
+                if self.held_back(&append) {
+                    self.held.push_back(append);
+                } else {
+                    self.transmit(append).await;
+                }
+            }
+        }
+        if self.refresh.is_none() && now >= self.refresh_at {
+            self.schedule_refresh(true);
+        }
+    }
+
+    async fn event(&mut self, kind: &str, event: &Value) {
+        match kind {
+            "session.input_transcript.delta" => {
+                let (Some(text), Some(start_ms), Some(end_ms)) = (
+                    event.get("delta").and_then(Value::as_str),
+                    event.get("start_ms").and_then(Value::as_u64),
+                    event.get("end_ms").and_then(Value::as_u64),
+                ) else {
+                    return;
+                };
+                self.transcript.input(text.to_owned(), start_ms, end_ms);
+                for gather in &mut self.gathers {
+                    gather.ready |= end_ms >= gather.offset_ms;
+                }
+                self.gather().await;
+            }
+            "session.output_transcript.delta" => {
+                self.transcript.output();
+                for gather in &mut self.gathers {
+                    gather.ready = true;
+                }
+                self.gather().await;
+            }
+            "session.delegation.created" => self.delegation(event).await,
+            "session.thinking.appended" | "session.commentary.appended" => {
+                if let Some(id) = event.get("client_event_id").and_then(Value::as_str) {
+                    self.pending.remove(id);
+                }
+            }
+            "error" => self.error(event).await,
+            _ => {}
+        }
+    }
+
+    async fn delegation(&mut self, event: &Value) {
+        let id = event
+            .pointer("/delegation/id")
+            .and_then(Value::as_str)
+            .filter(|id| (1..=256).contains(&id.len()));
+        let (Some(id), Some(offset_ms)) = (id, event.get("offset_ms").and_then(Value::as_u64))
+        else {
+            return;
+        };
+        // A request already seen (replayed after a re-join) is acted on once.
+        if !self.delegations.insert(id.to_owned()) {
+            return;
+        }
+        let now = Instant::now();
+        self.windows.retain(|(_, until)| *until > now);
+        self.windows
+            .push((id.to_owned(), now + ACKNOWLEDGEMENT_WINDOW));
+        self.gathers.push_back(Gather {
+            id: id.to_owned(),
+            offset_ms,
+            deadline: now + GATHER_WAIT,
+            ready: self.transcript.reaches(offset_ms),
+        });
+        self.gather().await;
+    }
+
+    /// Gathers the text of each waiting request, in arrival order, once its
+    /// words are in or its wait is over.
+    async fn gather(&mut self) {
+        let now = Instant::now();
+        while self
+            .gathers
+            .front()
+            .is_some_and(|gather| gather.ready || now >= gather.deadline)
+        {
+            let gather = self.gathers.pop_front().unwrap();
+            let lines = self.transcript.take(gather.offset_ms);
+            if lines.is_empty() {
+                self.log(&gather.id, "nothing_new");
+                self.send(Append::fixed(false, &gather.id, NOTHING_NEW))
+                    .await;
+                continue;
+            }
+            self.requests.push_back(Request {
+                id: gather.id,
+                lines,
+            });
+            self.next_ask();
+        }
+    }
+
+    /// Starts the next quick question when none is running: one at a time,
+    /// in arrival order.
+    fn next_ask(&mut self) {
+        if self.asking.is_some() || self.closing() {
+            return;
+        }
+        let Some(request) = self.requests.pop_front() else {
+            return;
+        };
+        self.watch(WatchTool::Ask);
+        self.asks += 1;
+        let ask_id = format!("{}/{}", self.live.record_id, self.asks);
+        let fork = self.live.fork.clone();
+        self.asking = Some(Box::pin(async move {
+            let lookup = delegation::lookup(&fork, &ask_id, &request.lines.join("\n")).await;
+            (request, lookup)
+        }));
+    }
+
+    async fn looked(&mut self, request: Request, lookup: Lookup) {
+        match lookup {
+            Lookup::Answer(answer) => {
+                self.log(&request.id, "answered");
+                for piece in text::split(&answer) {
+                    self.send(Append {
+                        commentary: true,
+                        delegation_id: Some(request.id.clone()),
+                        text: piece,
+                        retry: Retry::Halves(Some(LOOKUP_FAILED)),
+                    })
+                    .await;
+                }
+            }
+            Lookup::Failed => {
+                self.log(&request.id, "lookup_failed");
+                self.send(Append::fixed(true, &request.id, LOOKUP_FAILED))
+                    .await;
+            }
+            Lookup::NeedsFonso => {
+                self.log(&request.id, "hand_off");
+                self.watch(WatchTool::HandOff);
+                delegation::hand_off(&self.service, &self.live, &self.outbox, request);
+            }
+        }
+    }
+
+    async fn outbound(&mut self, outbound: Outbound) {
+        match outbound {
+            Outbound::Append(append) => self.send(append).await,
+            Outbound::Reply {
+                delegation_id,
+                text,
+            } => {
+                let said = text::normalized(&text);
+                if !said.is_empty() {
+                    self.spoken.push(said);
+                }
+                for piece in text::split(&text) {
+                    self.send(Append {
+                        commentary: true,
+                        delegation_id: Some(delegation_id.clone()),
+                        text: piece,
+                        retry: Retry::Halves(Some(REPLY_IN_CHAT)),
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Thinking appends wait out every other request's acknowledgement
+    /// window; commentary and appends on the request's own id never wait.
+    fn held_back(&self, append: &Append) -> bool {
+        let now = Instant::now();
+        !append.commentary
+            && self.windows.iter().any(|(id, until)| {
+                *until > now && append.delegation_id.as_deref() != Some(id.as_str())
+            })
+    }
+
+    async fn send(&mut self, append: Append) {
+        if self.closing() {
+            return;
+        }
+        if self.held_back(&append) {
+            self.held.push_back(append);
+            return;
+        }
+        self.transmit(append).await;
+    }
+
+    async fn transmit(&mut self, append: Append) {
+        if self.closing() {
+            return;
+        }
+        let delegation_id = append.delegation_id.clone();
+        let content = append.text.clone();
+        let command = if append.commentary {
+            Command::Commentary {
+                delegation_id,
+                content,
+            }
+        } else {
+            Command::Thinking {
+                delegation_id,
+                content,
+            }
+        };
+        match self.sender.send(command).await {
+            Ok(event_id) => {
+                self.pending.insert(event_id, append);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    call_id = self.live.call_id,
+                    code = "send_failed",
+                    "GPT-Live append not sent"
+                );
+            }
+        }
+    }
+
+    /// A vendor error naming an append: retried once in halves, then
+    /// replaced or dropped. Only the code is logged, never the text.
+    async fn error(&mut self, event: &Value) {
+        let error = event.get("error").unwrap_or(&Value::Null);
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|code| code.len() <= 64)
+            .unwrap_or("unknown");
+        let append = error
+            .get("client_event_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.pending.remove(id));
+        tracing::warn!(call_id = self.live.call_id, code, "GPT-Live vendor error");
+        let Some(append) = append else {
+            return;
+        };
+        if self.closing() {
+            return;
+        }
+        match append.retry {
+            Retry::Halves(fallback) => match text::halve(&append.text) {
+                Some((first, second)) => {
+                    self.groups += 1;
+                    let group = self.groups;
+                    for half in [first, second] {
+                        self.send(Append {
+                            text: half,
+                            retry: Retry::Half { fallback, group },
+                            ..append.clone()
+                        })
+                        .await;
+                    }
+                }
+                None => self.replace(&append, fallback).await,
+            },
+            Retry::Half { fallback, group } => {
+                if self.replaced.insert(group) {
+                    self.replace(&append, fallback).await;
+                }
+            }
+            Retry::Never => {}
+        }
+    }
+
+    async fn replace(&mut self, append: &Append, fallback: Option<&'static str>) {
+        if let (true, Some(line), Some(id)) =
+            (append.commentary, fallback, append.delegation_id.as_deref())
+        {
+            self.send(Append::fixed(true, id, line)).await;
+        }
+    }
+
+    fn watch(&self, tool: WatchTool) {
+        let _ = self.live.events.send(
+            WatchEvent::new(
+                WatchType::ToolCall,
+                self.live.call_id.clone(),
+                self.service.now(),
+            )
+            .with_tool(tool),
+        );
+    }
+
+    fn log(&self, delegation_id: &str, outcome: &'static str) {
+        tracing::info!(
+            call_id = self.live.call_id,
+            delegation_id,
+            outcome,
+            "GPT-Live request for help"
+        );
+    }
+
+    /// Reads the Fonso's newer turns and board after a wake, or on the
+    /// backstop timer.
+    fn schedule_refresh(&mut self, timer: bool) {
+        if self.refresh.is_some() || self.closing() {
+            return;
+        }
+        let turn = self.live.turn_dirty.swap(false, Ordering::AcqRel);
+        let wake = self.live.board_wake.load(Ordering::Acquire);
+        let board = wake > self.board_asked.max(self.tail.board_seq.unwrap_or(0));
+        if !(turn || board || timer) {
+            return;
+        }
+        self.board_asked = self.board_asked.max(wake);
+        self.refresh_at = Instant::now() + REFRESH_BACKSTOP;
+        let (read_recent, read_board) = (turn || timer, board || timer);
+        let Some(directory) = self
+            .service
+            .front
+            .as_ref()
+            .map(|front| front.directory.clone())
+        else {
+            return;
+        };
+        let head = self.live.fork.target.clone();
+        let agent = self.live.fork.agent.clone();
+        let call_id = self.live.call_id.clone();
+        let timeout = self.service.timeout();
+        self.refresh = Some(Box::pin(async move {
+            let recent = async {
+                if !read_recent {
+                    return None;
+                }
+                match tokio::time::timeout(timeout, directory.recent(&head, FRONT_RECENT_TOKENS))
+                    .await
+                {
+                    Ok(Ok(lines)) => Some((head, lines)),
+                    _ => None,
+                }
+            };
+            let board = async {
+                if !read_board {
+                    return None;
+                }
+                match tokio::time::timeout(timeout, directory.board(&agent, &call_id)).await {
+                    Ok(Ok(board)) => Some(board),
+                    _ => None,
+                }
+            };
+            let (recent, board) = tokio::join!(recent, board);
+            Refresh { recent, board }
+        }));
+    }
+
+    /// Sends what is newer than the call already holds as one background
+    /// note; nothing new sends nothing.
+    async fn refreshed(&mut self, refresh: Refresh) {
+        let mut parts = Vec::new();
+        if let Some((head, recent)) = refresh.recent {
+            // Message numbers compare only within one session; after the head
+            // moved, start after the newest summary, as the call start does.
+            let held = if self.tail.session.as_ref() == Some(&head) {
+                self.tail.through
+            } else {
+                recent.summarized_through
+            };
+            let lines = text::drop_spoken(&recent.after(held), &self.spoken);
+            if !lines.trim().is_empty() {
+                parts.push(lines);
+            }
+            if recent.through_message.is_some() {
+                self.tail.session = Some(head);
+                self.tail.through = recent.through_message;
+            }
+        }
+        if let Some(board) = refresh.board {
+            if self
+                .tail
+                .board_seq
+                .is_none_or(|held| board.board_seq > held)
+            {
+                parts.push(format!("Your board now:\n{}", board.render()));
+                self.tail.board_seq = Some(board.board_seq);
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let note = text::fit_note(&format!("{TAIL_HEADER}\n{}", parts.join("\n\n")));
+        self.send(Append {
+            commentary: false,
+            delegation_id: None,
+            text: note,
+            retry: Retry::Halves(None),
+        })
+        .await;
+    }
+}
+
+async fn wait<T>(task: &mut Option<Task<T>>) -> T {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}

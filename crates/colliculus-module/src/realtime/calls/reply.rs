@@ -162,6 +162,9 @@ impl Calls {
         if let Some(outcome) = self.gemini_voice_reply(&reply, received) {
             return outcome;
         }
+        if let Some(outcome) = self.openai_live_voice_reply(&reply, received) {
+            return outcome;
+        }
         let reason = if closing {
             "call_closing"
         } else if mismatch {

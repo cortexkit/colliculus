@@ -305,9 +305,7 @@ struct Sender {
 impl LiveSender for Sender {
     async fn send(&self, command: Command) -> Result<String, EngineFailure> {
         let event_id = next_event_id();
-        let body = match command {
-            Command::Close => json!({"event_id": event_id, "type": "session.close"}),
-        };
+        let body = command_body(&command, &event_id);
         let write = async {
             self.sink
                 .lock()
@@ -320,6 +318,33 @@ impl LiveSender for Sender {
             .await
             .map_err(|_| failure(Outcome::Unavailable))??;
         Ok(event_id)
+    }
+}
+
+/// The wire form of a command (`live-conv.md`, "Add context during the
+/// conversation": each append takes plain-string `content` and a required
+/// `delegation_id`, `null` for session-wide context).
+pub(super) fn command_body(command: &Command, event_id: &str) -> Value {
+    match command {
+        Command::Close => json!({"event_id": event_id, "type": "session.close"}),
+        Command::Thinking {
+            delegation_id,
+            content,
+        } => json!({
+            "event_id": event_id,
+            "type": "session.thinking.append",
+            "delegation_id": delegation_id,
+            "content": content,
+        }),
+        Command::Commentary {
+            delegation_id,
+            content,
+        } => json!({
+            "event_id": event_id,
+            "type": "session.commentary.append",
+            "delegation_id": delegation_id,
+            "content": content,
+        }),
     }
 }
 

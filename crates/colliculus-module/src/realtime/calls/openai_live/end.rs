@@ -35,6 +35,10 @@ impl Calls {
         let binding = binding(&ended)?;
         let answer = binding.ended_answer.clone().ok_or_else(storage)?;
         if let Some(live) = live {
+            if let Some(live) = &live {
+                // Stops the connection's work before `session.close` goes out.
+                live.stop.send_replace(true);
+            }
             if binding.attached.is_some() {
                 if let Some(live) = &live {
                     let _ = live

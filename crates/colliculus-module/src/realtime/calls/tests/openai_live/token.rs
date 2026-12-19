@@ -32,16 +32,16 @@ use cortexkit_role_llm_runner::{
 use cortexkit_role_media::{errors::Failure, usage::UsageRecord};
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 
-const PRINCIPAL: &str = "reserved:callosum";
-const AGENT: &str = "invented-agent";
-const CALL: &str = "invented-call";
+pub(super) const PRINCIPAL: &str = "reserved:callosum";
+pub(super) const AGENT: &str = "invented-agent";
+pub(super) const CALL: &str = "invented-call";
 const NOW: u64 = 1_003;
 const TTL: u64 = 120_000;
 const HOLD: &str = "fixture-hold";
 const BASE: &str = "https://api.openai.com/v1";
 const HEADER: &str = "X-Fixture-Live";
 // Offers and answers use documentation address ranges only.
-const OFFER: &str = "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n";
+pub(super) const OFFER: &str = "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n";
 const OTHER_OFFER: &str = "v=0\r\no=- 5 6 IN IP4 192.0.2.11\r\ns=-\r\n";
 const ANSWER: &str = "v=0\r\no=- 3 4 IN IP4 198.51.100.7\r\ns=-\r\n";
 const SESSION: &str = "live_invented";
@@ -59,7 +59,7 @@ struct Seen {
     offer: String,
 }
 
-struct Vendor {
+pub(super) struct Vendor {
     store: RealtimeStore,
     raw: Arc<Mutex<Store>>,
     lane: Lane,
@@ -73,7 +73,11 @@ struct Vendor {
     break_store_on_create: AtomicBool,
     joins: AtomicUsize,
     join_failures: AtomicUsize,
-    commands: Arc<Mutex<Vec<Command>>>,
+    pub(super) commands: Arc<Mutex<Vec<Command>>>,
+    /// Sends events on the joined server connection.
+    pub(super) live_events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<LiveEvent>>>,
+    /// `session.close` gets no `session.closed` until a test sends one.
+    pub(super) quiet_close: Arc<AtomicBool>,
 }
 
 impl Vendor {
@@ -141,11 +145,13 @@ impl OpenaiLiveEngine for Vendor {
             return Err(vendor_error(Outcome::Unavailable));
         }
         let (events, receive) = tokio::sync::mpsc::unbounded_channel();
+        *self.live_events.lock().unwrap() = Some(events.clone());
         Ok(Box::new(Connection {
             events: receive,
             sender: Arc::new(Sender {
                 commands: self.commands.clone(),
                 events,
+                quiet_close: self.quiet_close.clone(),
             }),
         }))
     }
@@ -181,16 +187,20 @@ impl LiveConnection for Connection {
 struct Sender {
     commands: Arc<Mutex<Vec<Command>>>,
     events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
+    quiet_close: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl LiveSender for Sender {
     async fn send(&self, command: Command) -> Result<String, EngineFailure> {
         let mut commands = self.commands.lock().unwrap();
+        // OpenAI answers `session.close` with `session.closed`.
+        if command == Command::Close && !self.quiet_close.load(Ordering::SeqCst) {
+            let _ = self.events.send(LiveEvent::Closed {
+                reason: Some("close_requested".into()),
+            });
+        }
         commands.push(command);
-        let _ = self.events.send(LiveEvent::Closed {
-            reason: Some("close_requested".into()),
-        });
         Ok(format!("invented-event-{}", commands.len()))
     }
 }
@@ -211,20 +221,20 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
     }
 }
 
-struct LiveFixture {
-    calls: Arc<Calls>,
+pub(super) struct LiveFixture {
+    pub(super) calls: Arc<Calls>,
     lane: Lane,
     budget: Arc<BudgetFake>,
-    vendor: Arc<Vendor>,
-    runner: RunnerFake,
-    inputs: Arc<RecordingContextInputs>,
+    pub(super) vendor: Arc<Vendor>,
+    pub(super) runner: RunnerFake,
+    pub(super) inputs: Arc<RecordingContextInputs>,
     routing: RecordingRoutingPeer,
     vault: Arc<RecordingVault>,
     entry: CatalogEntry,
 }
 
 impl LiveFixture {
-    fn new(budget: Arc<BudgetFake>) -> Self {
+    pub(super) fn new(budget: Arc<BudgetFake>) -> Self {
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()
@@ -329,6 +339,8 @@ impl LiveFixture {
             joins: 0.into(),
             join_failures: 0.into(),
             commands: Arc::default(),
+            live_events: Mutex::default(),
+            quiet_close: Arc::default(),
         });
         *calls.openai_live_adapter.get_mut().unwrap() = Some(vendor.clone());
         Self {
@@ -344,11 +356,11 @@ impl LiveFixture {
         }
     }
 
-    async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+    pub(super) async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
         self.calls.token(PRINCIPAL, request, &self.lane).await
     }
 
-    fn record(&self) -> Option<Record> {
+    pub(super) fn record(&self) -> Option<Record> {
         self.calls
             .store
             .openai_live_binding(PRINCIPAL, CALL)
@@ -368,7 +380,7 @@ impl LiveFixture {
             .collect()
     }
 
-    fn runner_calls(&self, method: &str) -> usize {
+    pub(super) fn runner_calls(&self, method: &str) -> usize {
         self.runner
             .calls()
             .iter()
@@ -476,24 +488,30 @@ fn script_context(inputs: &RecordingContextInputs) {
 }
 
 fn script_runner(runner: &RunnerFake) {
+    // Quick questions, and hand-offs with the delivery order a voice call asks for.
+    let groups = [
+        "fork_answer",
+        capabilities::STEER,
+        capabilities::QUEUE,
+        capabilities::DELIVERY_ORDER,
+        capabilities::SEND_STATUS,
+    ];
     let ops = REQUIRED_OPS
         .iter()
         .copied()
         .chain(
             capabilities::GROUPS
                 .iter()
-                .find(|(group, _)| *group == "fork_answer")
-                .unwrap()
-                .1
-                .iter()
-                .copied(),
+                .filter(|(group, _)| groups.contains(group))
+                .flat_map(|(_, ops)| ops.iter().copied()),
         )
         .map(str::to_owned)
         .collect();
     let description =
         RoleDescribe::new(vec![Major::new(PROVIDES, ops, "stable")], "fixture-runner")
-            .with_capabilities(vec!["fork_answer".into()])
+            .with_capabilities(groups.into_iter().map(str::to_owned).collect())
             .with_session_capabilities_from("admission")
+            .with_delivery_order_modes(vec!["steer".into(), "idle_start".into()])
             .with_fork_idle_s(120);
     runner.script(
         "role.describe",
@@ -516,7 +534,7 @@ fn script_runner(runner: &RunnerFake) {
     );
 }
 
-fn request(offer: Option<&str>) -> TokenRequest {
+pub(super) fn request(offer: Option<&str>) -> TokenRequest {
     let request = TokenRequest::new(
         CALL.into(),
         AGENT.into(),
@@ -531,7 +549,7 @@ fn request(offer: Option<&str>) -> TokenRequest {
     }
 }
 
-fn allow() -> Verdict {
+pub(super) fn allow() -> Verdict {
     Verdict::allow_with_hold(HOLD, 200_000)
 }
 

@@ -1,4 +1,4 @@
-use super::wire::{next_event_id, read_event, session_body};
+use super::wire::{command_body, next_event_id, read_event, session_body};
 use super::*;
 use crate::engine::{AuthDescriptor, AuthScheme, ClassifiedOutcome as Outcome, InvalidKeyRule};
 use futures_util::{SinkExt, StreamExt};
@@ -332,4 +332,48 @@ fn only_gpt_live_rows_offer_the_live_adapter() {
         .map(|row| row.engine.model.as_str())
         .collect();
     assert_eq!(live, [MODEL]);
+}
+
+/// The append shapes from `live-conv.md`, "Add context during the
+/// conversation" (`type`, `event_id`, `delegation_id`, `content`; a `null`
+/// delegation id for session-wide context), and the delegation id example
+/// from `live-delegation.md`, "Receive a client delegation".
+#[test]
+fn appends_carry_their_delegation_id_or_null_and_debug_hides_the_content() {
+    let thinking = Command::Thinking {
+        delegation_id: None,
+        content: "The build passed.".into(),
+    };
+    assert_eq!(
+        command_body(&thinking, "invented_event_1"),
+        json!({
+            "event_id": "invented_event_1",
+            "type": "session.thinking.append",
+            "delegation_id": null,
+            "content": "The build passed.",
+        })
+    );
+    let commentary = Command::Commentary {
+        delegation_id: Some("item_invented".into()),
+        content: "The order shipped today.".into(),
+    };
+    assert_eq!(
+        command_body(&commentary, "invented_event_2"),
+        json!({
+            "event_id": "invented_event_2",
+            "type": "session.commentary.append",
+            "delegation_id": "item_invented",
+            "content": "The order shipped today.",
+        })
+    );
+    assert_eq!(
+        command_body(&Command::Close, "invented_event_3"),
+        json!({"event_id": "invented_event_3", "type": "session.close"})
+    );
+    let debug = format!("{thinking:?} {commentary:?}");
+    assert!(
+        !debug.contains("build") && !debug.contains("shipped"),
+        "{debug}"
+    );
+    assert!(debug.contains("item_invented"));
 }
