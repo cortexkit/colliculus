@@ -1072,8 +1072,11 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
     let catalog: CatalogAnswer = serde_json::from_value(full.clone()).unwrap();
     assert_eq!(catalog.tools.len(), 1);
     assert_eq!(catalog.tools[0].name, "media");
-    assert_eq!(catalog.tools[0].capabilities, ["colliculus:media/v1"]);
-    assert_eq!(catalog.capability_guides.len(), 1);
+    assert_eq!(
+        catalog.tools[0].capabilities,
+        ["colliculus:media/v1", "colliculus:image.generate/v1"]
+    );
+    assert_eq!(catalog.capability_guides.len(), 2);
     assert!(full.get("presets").is_none());
     assert!(!catalog.generation.is_empty());
     assert!(!catalog.catalog_digest.is_empty());
@@ -1088,7 +1091,7 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
     assert_eq!(response.header.ty, FrameType::Response);
     let selected: CatalogAnswer = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(selected.tools, catalog.tools);
-    assert_eq!(selected.capability_guides.len(), 1);
+    assert_eq!(selected.capability_guides.len(), 2);
     assert_eq!(
         selected.tools[0].input_schema["required"],
         json!(["action"])
