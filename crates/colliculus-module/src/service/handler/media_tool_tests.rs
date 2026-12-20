@@ -708,10 +708,7 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
         panic!("expected one media tool");
     };
     assert_eq!(tool.name, "media");
-    assert_eq!(
-        tool.capabilities,
-        ["colliculus:media/v1", "colliculus:image.generate/v1"]
-    );
+    assert_eq!(tool.capabilities, ["colliculus:media/v1"]);
     assert_eq!(tool.semantics, 1);
     assert_eq!(tool.execution_mode, Some(ExecutionMode::Unfenceable));
     assert_eq!(
@@ -727,12 +724,8 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
         tool.description.as_deref(),
         Some("Make images, video, speech and transcripts. Read knowhow(id=\"tool-colliculus-media-v1\") before the first call.")
     );
-    assert_eq!(catalog.capability_guides.len(), 2);
+    assert_eq!(catalog.capability_guides.len(), 1);
     let guide = &catalog.capability_guides["colliculus:media/v1"];
-    assert_eq!(
-        &catalog.capability_guides["colliculus:image.generate/v1"],
-        guide
-    );
     assert_eq!(guide.title.as_deref(), Some("Make media"));
     assert!(!guide.summary.as_deref().unwrap().is_empty());
     assert!(guide.guide.len() <= MAX_GUIDE_BYTES);
