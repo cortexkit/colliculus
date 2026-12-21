@@ -25,6 +25,7 @@ use subc_client_rs::{
     RouteBindRequest, RouteHandle,
 };
 use subc_protocol::{
+    call_mode::CallMode,
     scope::{FederatedPeerClass, ScopeKind, ScopeStamp},
     ErrorBody, Principal, RouteTarget,
 };
@@ -96,6 +97,25 @@ struct Caller {
     /// Its principal stays `direct`, so this is the only way to tell it apart
     /// from the `ck` command line and other local operator connections.
     desktop_app: bool,
+    /// How the daemon says the route was opened: by a session, a code program or
+    /// an automation. A request body can't change it.
+    call_mode: CallMode,
+}
+
+/// Management operations a code program or an automation may call. Both only read
+/// what the module declares. Everything else acts for the apps or a chat, and an
+/// automation or a program must never pass for either.
+const PROGRAM_OPERATIONS: &[&str] = &["role.describe", "colliculus.unpriced_engines"];
+
+fn check_management_mode(mode: &CallMode, op: &str) -> Result<(), Refusal> {
+    if *mode == CallMode::Classic || PROGRAM_OPERATIONS.contains(&op) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "not_admitted".into(),
+        "This operation can't be called from an automation or a code program.".into(),
+        RefusalDetail::new(RefusalClass::Permanent),
+    ))
 }
 
 pub use colliculus_core::context::DESKTOP_APP_READER;
@@ -1262,6 +1282,7 @@ async fn tool_request(
                 use cortexkit_role_tool_provider::call::{
                     check_call, check_fork_call, ToolCallRequest,
                 };
+                media_tools::catalog::check_mode(&caller.call_mode)?;
                 let subject = Subject::admit(caller.scope.as_ref())?;
                 let envelope: Value = serde_json::from_slice(body)
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
@@ -1370,6 +1391,7 @@ impl ModuleHandler for Handler {
                 None => (serde_json::from_slice(&body).map_err(|_| invalid("request"))?, None),
             };
             log = self.request_log(&caller.principal, &request);
+            check_management_mode(&caller.call_mode, &request.method)?;
             // Only tool calls may use this principal for jobs once it is reserved.
             // Decode the envelope first so malformed frames keep their normal error.
             if self.0.image_tools_enabled && caller.principal == colliculus_core::jobs::TOOL_PRINCIPAL {
@@ -1454,6 +1476,7 @@ impl ModuleHandler for Handler {
                     .operator_app
                     .as_ref()
                     .is_some_and(|app| app.app == DESKTOP_APP),
+                call_mode: req.call_mode.clone(),
             },
         );
         BindDecision::accept()
@@ -1534,6 +1557,7 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
         scope: None,
         tool_route: true,
         desktop_app: false,
+        call_mode: CallMode::Classic,
     };
     let cancel = || image_tool::Cancel::new(std::future::pending());
     let response = async |name, arguments| {

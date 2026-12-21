@@ -38,7 +38,7 @@ What you need:
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI by default; you can choose Google Gemini Live 1 or OpenAI GPT-Live 1.2 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
-- **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending the name list raised correct names from about 50% to between 91% and 100%, depending on the engine.
+- **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending spelling hints (the names of Fonsos, projects and modules) raised correct names from about 50% to between 91% and 100%, depending on the engine.
 
 ## Security
 
@@ -53,7 +53,7 @@ What you need:
 
 You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit daemon manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the daemon supplies the defaults. It refuses unknown keys and invalid values. Every setting has `x-ck-apply: module_restart`: an approved change takes effect when the daemon restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade the daemon.
 
-If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place. Migration drops the old reader settings and the name-list settings for media that never sends names.
+If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place. Migration drops the old reader settings and the spelling-hint settings for media that never sends names.
 
 ### `/privacy/transcribe`
 
@@ -65,7 +65,7 @@ Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (d
 
 ### `/privacy/transcribe/bias_remote`
 
-Controls whether any cloud engine may receive the name list with a voice message. Only engines that accept names use it. Default: `true`.
+Controls whether any cloud engine may receive spelling hints with a voice message: the names of your Fonsos, projects and modules, so it spells them right. Only engines that accept names use it. Default: `true`.
 
 ### `/privacy/stream_transcribe`
 
@@ -77,17 +77,17 @@ Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
 
 ### `/privacy/stream_transcribe/bias_remote`
 
-Controls whether any cloud engine may receive the name list with live dictation. Only engines that accept names use it. Default: `true`.
+Controls whether any cloud engine may receive spelling hints with live dictation. Only engines that accept names use it. Default: `true`.
 
 ### `/privacy/image`
 
-When unset, images can use a cloud engine at every safety level, regardless of `/privacy/transcribe`. An image prompt carries no name list.
+When unset, images can use a cloud engine at every safety level, regardless of `/privacy/transcribe`. An image prompt carries no spelling hints.
 
 ### `/privacy/image/media`
 
 `remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests if no local image engine is available.
 
-You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send name lists.
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send spelling hints.
 
 ### `/privacy/media`
 
@@ -97,15 +97,17 @@ Whether a cloud engine may handle the media: `remote_allowed` or `local_only`.
 
 Choose the model for calls with a Fonso: OpenAI GPT-Realtime 2.1 (`openai/gpt-realtime-2.1`, the default), Google Gemini Live 1 (`google/gemini-live-1`) or OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`). The chosen model needs a provider key, a price and an allowed address. For GPT-Live 1.2 the price must cover both call audio and the camera. This setting does not change dictation.
 
-### `/voice_front_voice`
+### `/call_voice_openai`
+
+The settings page shows one Call voice picker, with the voices of the chosen call model. Each model keeps its own choice under its own key.
 
 Choose the voice you hear on calls with a Fonso when the call model is OpenAI GPT-Realtime 2.1. This picker only appears for that model. Default: Marin (`marin`).
 
-### `/gemini_call_voice`
+### `/call_voice_gemini`
 
 Choose the voice you hear on calls with a Fonso when the call model is Google Gemini Live 1. This picker only appears for that model. It offers Fola (the default) and 30 other voices titled by name and style.
 
-### `/gpt_live_call_voice`
+### `/call_voice_gpt_live`
 
 Choose the voice you hear on calls with a Fonso when the call model is OpenAI GPT-Live 1.2. This picker only appears for that model. It offers Marin (`marin`, the default) and the 38 voices in OpenAI's GPT-Live voice table, each titled by name, language and regional accent.
 
@@ -145,7 +147,7 @@ A long job keeps its permission from AI Model Routing by renewing it. If a renew
 
 ### `/pack_max_bytes`
 
-The largest name list sent with a job, in bytes. Default: 65536.
+The most spelling hints (names of Fonsos, projects and modules) sent with one recording, in bytes. Default: 65536.
 
 ## Commands
 

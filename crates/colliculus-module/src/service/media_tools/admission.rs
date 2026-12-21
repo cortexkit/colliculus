@@ -25,7 +25,7 @@ use cortexkit_role_routing::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use subc_protocol::{
-    scope::{ScopeKind, ScopeSelector, ScopeStamp, SCOPE_ON_BEHALF_OF_CAPABILITY},
+    scope::{ScopeKind, ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_ON_BEHALF_OF_CAPABILITY},
     ErrorBody,
 };
 use tokio::time::{timeout_at, Instant};
@@ -65,6 +65,10 @@ pub(in crate::service) struct Subject {
     pub scope: ScopeSelector,
     pub agent: String,
     pub project: Option<String>,
+    /// The call came from a code program, whose scope names no project. The
+    /// project is read from the chat's own scope before anything is spent.
+    #[serde(skip)]
+    pub from_program: bool,
 }
 
 impl Subject {
@@ -74,22 +78,44 @@ impl Subject {
         if stamp.kind == ScopeKind::Worker || attributes.on_behalf_of_agent.is_some() {
             return Err(Code::WorkerUnsupported);
         }
-        if stamp.kind != ScopeKind::Head || attributes.flow_id.is_some() {
+        if attributes.flow_id.is_some() {
             return Err(Code::RouteUnavailable);
         }
+        // A code program runs under a scope of its own that ends with the
+        // program. A task outlives it, so the task belongs to the chat that ran
+        // the program: the wake, the artifact and a later program's status call
+        // all use the parent scope.
+        let from_program = stamp.kind == ScopeKind::Ephemeral && attributes.run_id.is_some();
+        let scope = if from_program {
+            let parent = stamp
+                .parent
+                .as_ref()
+                .filter(|parent| parent.owner == stamp.owner)
+                .ok_or(Code::RouteUnavailable)?;
+            ScopeSelector::new(
+                parent.owner.clone(),
+                &parent.scope_ref,
+                Some(parent.scope_epoch),
+            )
+        } else if stamp.kind == ScopeKind::Head {
+            ScopeSelector::new(
+                stamp.owner.clone(),
+                &stamp.scope_ref,
+                Some(stamp.scope_epoch),
+            )
+        } else {
+            return Err(Code::RouteUnavailable);
+        };
         let agent = attributes
             .agent_id
             .clone()
             .filter(|id| !id.trim().is_empty())
             .ok_or(Code::RouteUnavailable)?;
         Ok(Self {
-            scope: ScopeSelector::new(
-                stamp.owner.clone(),
-                &stamp.scope_ref,
-                Some(stamp.scope_epoch),
-            ),
+            scope,
             agent,
             project: stamp.project_id.clone(),
+            from_program,
         })
     }
 
@@ -303,9 +329,28 @@ impl MediaTools {
         }
     }
 
+    /// Fill in the project of a call made from a code program. Spending rules
+    /// can apply to a project, so a chat that can't be read stops the request
+    /// instead of letting it pass without those rules.
+    async fn resolve_program(&self, owner: &mut Subject, deadline: Instant) -> Result<(), Code> {
+        if !owner.from_program {
+            return Ok(());
+        }
+        let head = timeout_at(deadline, self.peers.describe(&owner.scope))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|head| {
+                head.status == ScopeStatus::Live && head.agent.as_ref() == Some(&owner.agent)
+            })
+            .ok_or(Code::RouteUnavailable)?;
+        owner.project = head.project;
+        Ok(())
+    }
+
     async fn generate(
         &self,
-        owner: Subject,
+        mut owner: Subject,
         kind: MediaKind,
         args: Value,
         cancelled: &Cancel,
@@ -327,6 +372,7 @@ impl MediaTools {
                 return Err(Code::PrivacyLocalOnly.into());
             }
         }
+        self.resolve_program(&mut owner, deadline).await?;
         let (card_capable, choices) = self
             .choices(&owner, kind, deadline, cancelled, true)
             .await?;

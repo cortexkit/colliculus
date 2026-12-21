@@ -19,6 +19,7 @@ pub(in crate::service) struct ScopeDescription {
     pub owner_synced: bool,
     pub epoch: Option<u64>,
     pub agent: Option<String>,
+    pub project: Option<String>,
 }
 
 #[derive(Debug)]

@@ -27,7 +27,7 @@ pub(super) fn document() -> Value {
                         "Voice messages and Fonso transcripts",
                         "Controls privacy for voice messages and audio a Fonso transcribes.",
                         "Choose whether voice message audio or audio a Fonso transcribes can go to a cloud engine or stays on your devices.",
-                        "Allow the name list to go to a cloud engine with a voice message.",
+                        "Send the names of your Fonsos, projects and modules with a voice message, so the cloud engine spells them right.",
                     ), SafetyLines {
                         media_loose: "Voice messages and Fonso transcripts can use cloud speech engines",
                         media_tight: "Audio for voice messages and Fonso transcripts stays on your devices",
@@ -38,7 +38,7 @@ pub(super) fn document() -> Value {
                         "Live dictation",
                         "Controls privacy for live dictation.",
                         "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
-                        "Allow the name list to go to a cloud engine with live dictation.",
+                        "Send the names of your Fonsos, projects and modules with live dictation, so the cloud engine spells them right.",
                     ), SafetyLines {
                         media_loose: "Live dictation uses cloud speech engines",
                         media_tight: "Live dictation stays on your devices",
@@ -59,16 +59,13 @@ pub(super) fn document() -> Value {
                 (GEMINI_CALL_MODEL, "Google Gemini Live 1"),
                 (GPT_LIVE_CALL_MODEL, "OpenAI GPT-Live 1.2"),
             ]),
-            "voice_front_voice": voice_picker(
-                "Call voice", "The voice you hear on calls with OpenAI's voice model.",
+            "call_voice_openai": voice_picker(
                 "marin", CALL_VOICES, DEFAULT_CALL_MODEL,
             ),
-            "gemini_call_voice": voice_picker(
-                "Gemini call voice", "The voice you hear on calls with a Fonso using Google Gemini Live 1.",
+            "call_voice_gemini": voice_picker(
                 gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_CALL_MODEL,
             ),
-            "gpt_live_call_voice": voice_picker(
-                "GPT-Live call voice", "The voice you hear on calls with a Fonso using OpenAI GPT-Live 1.2.",
+            "call_voice_gpt_live": voice_picker(
                 openai_live::DEFAULT_VOICE, openai_live::CALL_VOICES, GPT_LIVE_CALL_MODEL,
             ),
             "provider_rate_per_min": {
@@ -89,12 +86,12 @@ pub(super) fn document() -> Value {
             "interactive_max_s": integer(120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
             "vendor_timeout_s": integer(300, 0, "Provider timeout", "Set how long a provider request may take, in seconds."),
             "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
-            "pack_max_bytes": integer(65536, 0, "Name list size limit", "Set the largest name list sent with a job, in bytes."),
+            "pack_max_bytes": integer(65536, 0, "Spelling hints size limit", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
         },
     });
     let mut images = optional_media_privacy_rule(
         "Images",
-        "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
+        "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
         "Choose whether images can use a cloud engine or must stay on your devices.",
     );
     images["properties"]["media"]["title"] = json!("Images");
@@ -111,14 +108,17 @@ fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)
         "default": default, "x-ck-level": "simple", "oneOf": choices})
 }
 
-fn voice_picker(
-    title: &str,
-    description: &str,
-    default: &str,
-    choices: &[(&str, &str)],
-    model: &str,
-) -> Value {
-    let mut voice = picker(title, description, default, choices);
+/// Each call model has its own voices, so each has its own key and remembers its
+/// own choice. A person sees one "Call voice" row: only the chosen model's picker
+/// shows. The settings page orders rows by key, so the shared `call_voice_`
+/// prefix keeps that row directly under `call_model`.
+fn voice_picker(default: &str, choices: &[(&str, &str)], model: &str) -> Value {
+    let mut voice = picker(
+        "Call voice",
+        "The voice you hear on calls with a Fonso.",
+        default,
+        choices,
+    );
     voice["x-ck-shown-when"] = json!({"setting": "/call_model", "equals": model});
     voice
 }
@@ -152,7 +152,7 @@ fn speech_privacy_rule(title: &str, description: &str, media: &str, bias: &str) 
     rule["required"] = json!(["media", "bias_remote"]);
     rule["properties"]["media"]["default"] = json!("remote_allowed");
     rule["properties"]["bias_remote"] = json!({
-        "type": "boolean", "title": "Share name list", "description": bias,
+        "type": "boolean", "title": "Send spelling hints", "description": bias,
         "default": true, "x-ck-bound": "lower_only", "x-ck-ordering": [false, true],
     });
     rule

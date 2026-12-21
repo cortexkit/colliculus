@@ -1,3 +1,4 @@
+use subc_protocol::call_mode::CALL_MODES_CAPABILITY;
 use subc_protocol::manifest::{
     build_provenance, BuildGitShaAbsenceReason, CapabilityDeclarations, Concurrency,
     ManagementOperation, ManagementOperationKind, ManifestProvenance, ModuleManifest,
@@ -151,10 +152,6 @@ pub(super) fn manifest_for(
                 },
             ])
             .capabilities(Some(CapabilityDeclarations {
-                // Not `flow-scopes/v1` yet. A flow is an automation Basal runs on
-                // an agent's behalf; declaring the capability lets the daemon route
-                // calls made inside a flow here, and the handler does not yet refuse
-                // such calls on every operation except `colliculus.unpriced_engines`.
                 provides: [
                     "media-provider/v1".into(),
                     "doctor/v1".into(),
@@ -169,6 +166,11 @@ pub(super) fn manifest_for(
                     // The management route still describes only the media role.
                     // Tool-provider discovery runs on its own route.
                     TOOL_VIEWS_CAPABILITY.into(),
+                    // Lets the daemon route calls from code programs and from
+                    // automations here. The handler reads the mode of every
+                    // route: programs may call the media tool, and neither may
+                    // call the operations that act for the apps.
+                    CALL_MODES_CAPABILITY.into(),
                 ]
                 .into_iter()
                 .chain(

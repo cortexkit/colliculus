@@ -53,11 +53,16 @@ impl Peers for DaemonPeers {
             .scope_describe(scope.owner.clone(), scope.scope_ref.clone())
             .await
             .map_err(|_| PeerError::Unavailable)?;
+        let (agent, project) = reply
+            .scope
+            .map(|scope| (scope.attributes.agent_id, scope.project_id))
+            .unwrap_or_default();
         Ok(ScopeDescription {
             status: reply.status,
             owner_synced: reply.owner_synced,
             epoch: reply.scope_epoch,
-            agent: reply.scope.and_then(|scope| scope.attributes.agent_id),
+            agent,
+            project,
         })
     }
 

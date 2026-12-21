@@ -82,7 +82,7 @@ impl LiveFixture {
         let inputs = Arc::new(RecordingContextInputs::new());
         let config = Config::from_document(&json!({
             "call_model": "google/gemini-live-1",
-            "gemini_call_voice": "Zephyr"
+            "call_voice_gemini": "Zephyr"
         }))
         .unwrap();
         let directory = Arc::new(DirectoryInputs::new(inputs.clone()));

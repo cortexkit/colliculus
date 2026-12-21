@@ -37,7 +37,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
         privacy["properties"]["image"],
         json!({
             "type": "object", "unevaluatedProperties": false, "title": "Images",
-            "description": "When unset, cloud engines are allowed with no name list, independent of voice message settings.",
+            "description": "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
             "required": ["media"], "x-ck-required": false,
             "properties": {
                 "media": {
@@ -168,10 +168,10 @@ fn provider_request_cap_refuses_zero_and_accepts_one() {
 
 #[test]
 fn call_voice_picker_refuses_unknown_voice() {
-    let document = json!({"voice_front_voice": "invented-voice"});
+    let document = json!({"call_voice_openai": "invented-voice"});
     let refusal = validate_document(&document, MODULE).expect_err("voice outside the picker");
     assert_eq!(refusal.code, "value_invalid");
-    assert_eq!(refusal.paths, ["/voice_front_voice"]);
+    assert_eq!(refusal.paths, ["/call_voice_openai"]);
 }
 
 #[test]
@@ -179,15 +179,15 @@ fn call_voice_picker_accepts_each_documented_voice() {
     use colliculus_engines::openai::realtime::CALL_VOICES;
 
     let schema = schema::checked().normalized();
-    let picker = &schema["properties"]["voice_front_voice"];
+    let picker = &schema["properties"]["call_voice_openai"];
     assert_eq!(picker["title"], "Call voice");
     assert_eq!(picker["default"], "marin");
     let choices = picker["oneOf"].as_array().unwrap();
     assert_eq!(choices.len(), CALL_VOICES.len());
     for (choice, &(voice, title)) in choices.iter().zip(CALL_VOICES) {
         assert_eq!(*choice, json!({"const": voice, "title": title}));
-        let config = validate_document(&json!({"voice_front_voice": voice}), MODULE).unwrap();
-        assert_eq!(config.voice_front_voice, voice);
+        let config = validate_document(&json!({"call_voice_openai": voice}), MODULE).unwrap();
+        assert_eq!(config.call_voice_openai, voice);
     }
 }
 
@@ -206,22 +206,22 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
             {"const":"openai/gpt-live-1.2","title":"OpenAI GPT-Live 1.2"},
         ])
     );
-    let voice = &properties["gemini_call_voice"];
+    let voice = &properties["call_voice_gemini"];
     assert_eq!(voice["default"], "Fola");
     let choices = voice["oneOf"].as_array().unwrap();
     assert_eq!(choices.len(), 31);
     for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
         assert_eq!(*choice, json!({"const":name,"title":title}));
         let config = validate_document(
-            &json!({"call_model":"google/gemini-live-1", "gemini_call_voice":name}),
+            &json!({"call_model":"google/gemini-live-1", "call_voice_gemini":name}),
             MODULE,
         )
         .unwrap();
         assert_eq!(config.call_model, "google/gemini-live-1");
-        assert_eq!(config.gemini_call_voice, name);
+        assert_eq!(config.call_voice_gemini, name);
     }
     assert_eq!(
-        properties["voice_front_voice"]["x-ck-shown-when"],
+        properties["call_voice_openai"]["x-ck-shown-when"],
         json!({"setting":"/call_model", "equals":"openai/gpt-realtime-2.1"})
     );
     assert_eq!(
@@ -230,7 +230,7 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
     );
     for (key, value) in [
         ("call_model", "google/gemini-live-duplex-1"),
-        ("gemini_call_voice", "marin"),
+        ("call_voice_gemini", "marin"),
     ] {
         let refusal = validate_document(&json!({key:value}), MODULE).unwrap_err();
         assert_eq!(refusal.paths, [format!("/{key}")]);
@@ -246,12 +246,12 @@ fn gpt_live_voice_is_a_titled_picker_shown_only_for_its_call_model() {
         format!("openai/{MODEL}")
     );
     let properties = &schema::checked().normalized()["properties"];
-    let voice = &properties["gpt_live_call_voice"];
-    assert_eq!(voice["title"], "GPT-Live call voice");
+    let voice = &properties["call_voice_gpt_live"];
+    assert_eq!(voice["title"], "Call voice");
     assert_eq!(voice["x-ck-level"], "simple");
     assert_eq!(voice["default"], "marin");
     assert_eq!(DEFAULT_VOICE, "marin");
-    assert_eq!(Config::default().gpt_live_call_voice, "marin");
+    assert_eq!(Config::default().call_voice_gpt_live, "marin");
     assert_eq!(
         voice["x-ck-shown-when"],
         json!({"setting":"/call_model", "equals":"openai/gpt-live-1.2"})
@@ -263,19 +263,19 @@ fn gpt_live_voice_is_a_titled_picker_shown_only_for_its_call_model() {
     for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
         assert_eq!(*choice, json!({"const":name,"title":title}));
         let config = validate_document(
-            &json!({"call_model":"openai/gpt-live-1.2", "gpt_live_call_voice":name}),
+            &json!({"call_model":"openai/gpt-live-1.2", "call_voice_gpt_live":name}),
             MODULE,
         )
         .unwrap();
         assert_eq!(config.call_model, "openai/gpt-live-1.2");
-        assert_eq!(config.gpt_live_call_voice, name);
+        assert_eq!(config.call_voice_gpt_live, name);
     }
     // Voices of the other call models are not GPT-Live voices.
     for value in ["alloy", "Fola", "Marin", "invented-voice"] {
         let refusal =
-            validate_document(&json!({"gpt_live_call_voice": value}), MODULE).unwrap_err();
+            validate_document(&json!({"call_voice_gpt_live": value}), MODULE).unwrap_err();
         assert_eq!(refusal.code, "value_invalid", "{value}");
-        assert_eq!(refusal.paths, ["/gpt_live_call_voice"], "{value}");
+        assert_eq!(refusal.paths, ["/call_voice_gpt_live"], "{value}");
     }
 }
 
@@ -286,9 +286,9 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
     for (key, level) in [
         ("privacy", "simple"),
         ("call_model", "simple"),
-        ("voice_front_voice", "simple"),
-        ("gemini_call_voice", "simple"),
-        ("gpt_live_call_voice", "simple"),
+        ("call_voice_openai", "simple"),
+        ("call_voice_gemini", "simple"),
+        ("call_voice_gpt_live", "simple"),
         ("provider_rate_per_min", "expert"),
         ("transcribe_concurrency", "expert"),
         ("realtime_concurrency", "expert"),

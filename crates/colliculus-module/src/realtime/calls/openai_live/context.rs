@@ -38,7 +38,7 @@ impl Calls {
         Ok(LiveStart {
             instructions,
             history,
-            voice: self.inputs.config.gpt_live_call_voice.clone(),
+            voice: self.inputs.config.call_voice_gpt_live.clone(),
             agent,
             through_message: recent.through_message,
             board_seq: serde_json::from_value::<Board>(pack.board)

@@ -904,6 +904,7 @@ mod tests {
                     ),
                     agent: "fixture-agent".into(),
                     project: None,
+                    from_program: false,
                 },
                 kind: MediaKind::Image,
                 provider: "fixture".into(),
@@ -1082,12 +1083,14 @@ mod tests {
                     owner_synced: false,
                     epoch: None,
                     agent: None,
+                    project: None,
                 },
                 ScopeDescription {
                     status: ScopeStatus::Live,
                     owner_synced: true,
                     epoch: Some(8),
                     agent: Some("fixture-agent".into()),
+                    project: None,
                 },
             ]);
         }

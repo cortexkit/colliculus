@@ -307,7 +307,7 @@ impl LiveFixture {
         script_context(&inputs);
         let config = Config::from_document(&json!({
             "call_model": "openai/gpt-live-1.2",
-            "gpt_live_call_voice": "halo"
+            "call_voice_gpt_live": "halo"
         }))
         .unwrap();
         let directory = Arc::new(DirectoryInputs::new(inputs.clone()));

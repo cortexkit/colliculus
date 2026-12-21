@@ -1,8 +1,10 @@
 use std::fmt::Write;
 
 use cortexkit_role_tool_provider::{
-    catalog::{schema_digest, select_direct, select_tools, CapabilityGuide, CatalogTool},
-    errors::invalid_request,
+    catalog::{
+        schema_digest, select_direct, select_tools, serves_call_mode, CapabilityGuide, CatalogTool,
+    },
+    errors::{invalid_request, CALL_MODE_UNSUPPORTED},
     reply_custody::ExecutionMode,
 };
 use serde_json::{json, Map, Value};
@@ -41,6 +43,20 @@ pub(in crate::service) fn select(
     }
     let tools = direct.into_iter().cloned().collect();
     Ok((tools, guides))
+}
+
+/// The daemon stamps each route with how it was opened. A mode the tool's
+/// catalog entry doesn't list, such as a flow's, is refused before any work.
+pub(in crate::service) fn check_mode(mode: &CallMode) -> Result<(), ErrorBody> {
+    if serves_call_mode(&tool(), mode) {
+        return Ok(());
+    }
+    let mut refusal = ErrorBody::new(
+        CALL_MODE_UNSUPPORTED,
+        "The media tool can't be called this way. Call it directly or from a code program.",
+    );
+    refusal.detail = Some(json!({"tool": NAME, "mode": mode}));
+    Err(refusal)
 }
 
 pub(in crate::service) fn schema() -> Value {

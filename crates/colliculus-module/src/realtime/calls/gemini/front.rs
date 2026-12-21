@@ -20,7 +20,7 @@ impl Calls {
     ) -> Result<LiveFront, Refusal> {
         let (pack, agent) = self.front_context(principal, agent_id, call_id).await?;
         Ok(LiveFront {
-            voice: self.inputs.config.gemini_call_voice.clone(),
+            voice: self.inputs.config.call_voice_gemini.clone(),
             system_instruction: instructions(&agent),
             silent_seed: silent_seed(&pack),
             tools: tools(),

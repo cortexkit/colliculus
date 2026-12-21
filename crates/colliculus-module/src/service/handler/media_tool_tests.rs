@@ -44,7 +44,7 @@ use std::{
 use subc_client_rs::CatalogEntry;
 use subc_protocol::{
     manifest::CapabilityDeclarations,
-    scope::{ScopeAttributes, ScopeSelector},
+    scope::{ScopeAttributes, ScopeParent, ScopeSelector},
 };
 use tokio::sync::Notify;
 
@@ -98,6 +98,7 @@ struct Fake {
     cancel_failure: AtomicBool,
     tracker_absent: AtomicBool,
     without_card_tag: AtomicBool,
+    head_unreadable: AtomicBool,
     block_open: AtomicBool,
     entered: Notify,
     resume: Notify,
@@ -238,6 +239,24 @@ impl image_tool::Peers for Arc<Fake> {
         assert_eq!(scope.scope_epoch, Some(7));
         self.event(format!("bind:{module}"));
         Ok(self.clone())
+    }
+
+    async fn describe(
+        &self,
+        scope: &ScopeSelector,
+    ) -> Result<media_tools::scope::ScopeDescription, PeerError> {
+        assert_eq!(scope.scope_ref, "fixture-scope");
+        self.event("scope.describe");
+        if self.head_unreadable.load(Ordering::SeqCst) {
+            return Err(PeerError::Unavailable);
+        }
+        Ok(media_tools::scope::ScopeDescription {
+            status: subc_protocol::scope::ScopeStatus::Live,
+            owner_synced: true,
+            epoch: Some(7),
+            agent: Some("fixture-alfonso".into()),
+            project: Some("fixture-project".into()),
+        })
     }
 }
 
@@ -432,6 +451,24 @@ fn stamp(agent: &str, worker: bool) -> ScopeStamp {
     stamp
 }
 
+/// A code program's own scope, as Agent Coordination registers it: it names the
+/// Fonso and the run, points at the chat that ran it, and carries no project.
+fn program(run: &str) -> ScopeStamp {
+    let head = stamp("fixture-alfonso", false);
+    let mut stamp = ScopeStamp::new(head.owner.clone(), run, 1, ScopeKind::Ephemeral)
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some("fixture-alfonso".into()))
+                .with_run_id(Some(run.into())),
+        );
+    stamp.parent = Some(ScopeParent::new(
+        head.owner,
+        head.scope_ref,
+        head.scope_epoch,
+    ));
+    stamp
+}
+
 struct Fixture {
     fake: Arc<Fake>,
     clock: Arc<TestClock>,
@@ -515,6 +552,7 @@ impl Fixture {
             cancel_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
+            head_unreadable: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -604,6 +642,7 @@ impl Fixture {
     ) -> (Option<String>, Value) {
         let caller = Caller {
             principal: "direct".into(),
+            call_mode: subc_protocol::call_mode::derive_call_mode(scope.as_ref()),
             scope,
             tool_route: true,
             desktop_app: false,
@@ -1666,6 +1705,95 @@ async fn the_item_acknowledgement_is_the_visibility_barrier_and_card_tag_is_opti
     let progress = f.fake.progress.lock().unwrap();
     assert_eq!(progress.len(), 1);
     assert!(progress[0].get("card_id").is_none());
+}
+
+#[tokio::test]
+async fn a_program_starts_a_task_that_belongs_to_the_chat_that_ran_it() {
+    let f = Fixture::new(false, true, true, vec![Verdict::allow().into()]);
+    let (code, reply) = f
+        .call(Some(program("first-run")), "media", image_args())
+        .await;
+    assert_eq!(code, None);
+    assert_eq!(reply["status"], "accepted");
+    // The fake asserts that every peer route opens under the chat's scope and
+    // that the spend check names the chat's project.
+    assert_eq!(
+        f.events(),
+        [
+            "scope.describe",
+            "catalog",
+            "bind:striatum",
+            "route.media_choices",
+            "media.verdict",
+            "bind:prefrontal",
+            "awaited_work.sync",
+            "awaited_work.open",
+        ]
+    );
+    // Another program, and the chat itself, see the same task.
+    let status = json!({"action":"status","task_id":reply["task_id"]});
+    for scope in [program("later-run"), stamp("fixture-alfonso", false)] {
+        let (code, answer) = f.call(Some(scope), "media", status.clone()).await;
+        assert_eq!(code, None);
+        assert_eq!(answer["status"], "accepted");
+    }
+}
+
+#[tokio::test]
+async fn a_program_spends_nothing_when_its_chat_cannot_be_identified() {
+    let f = Fixture::new(false, true, true, vec![]);
+    f.fake.head_unreadable.store(true, Ordering::SeqCst);
+    let (code, _) = f.call(Some(program("run")), "media", image_args()).await;
+    assert_eq!(code.as_deref(), Some("route_unavailable"));
+    assert_eq!(f.events(), ["scope.describe"]);
+
+    let mut orphan = program("run");
+    orphan.parent = None;
+    let mut foreign = program("run");
+    foreign.parent.as_mut().unwrap().owner = Principal::Direct;
+    for scope in [orphan, foreign] {
+        let (code, _) = f.call(Some(scope), "media", image_args()).await;
+        assert_eq!(code.as_deref(), Some("route_unavailable"));
+    }
+    assert_eq!(f.events(), ["scope.describe"]);
+    assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn an_automation_or_an_unknown_mode_cannot_call_media() {
+    let f = Fixture::new(false, true, true, vec![]);
+    let mut flow = stamp("fixture-alfonso", false);
+    flow.attributes = ScopeAttributes::new().with_flow_id(Some("flow".into()));
+    for action in ["models", "generate", "status", "cancel"] {
+        let (code, detail) = f
+            .call(Some(flow.clone()), "media", json!({"action":action}))
+            .await;
+        assert_eq!(code.as_deref(), Some("call_mode_unsupported"));
+        assert_eq!(detail, json!({"tool":"media","mode":"flow"}));
+    }
+    let unknown = CallMode::Unknown("future".into());
+    let refusal = media_tools::catalog::check_mode(&unknown).unwrap_err();
+    assert_eq!(refusal.detail.unwrap()["mode"], "future");
+    assert!(f.events().is_empty());
+}
+
+#[test]
+fn only_reads_of_the_module_are_open_to_programs_and_automations() {
+    use super::super::manifest::{MODULE_MUTATIONS, MUTATIONS, OPERATOR_QUERIES, QUERIES};
+
+    let operations = [MUTATIONS, QUERIES, MODULE_MUTATIONS, OPERATOR_QUERIES].concat();
+    let modes = [
+        CallMode::Codemode,
+        CallMode::Flow,
+        CallMode::Unknown("future".into()),
+    ];
+    for op in operations {
+        assert!(check_management_mode(&CallMode::Classic, op).is_ok());
+        let open = matches!(op, "role.describe" | "colliculus.unpriced_engines");
+        for mode in &modes {
+            assert_eq!(check_management_mode(mode, op).is_ok(), open, "{op}");
+        }
+    }
 }
 
 #[tokio::test]

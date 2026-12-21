@@ -1793,6 +1793,59 @@ async fn bind_reserved_management(stream: &mut TcpStream, module_id: &str) -> Fr
 }
 
 #[tokio::test]
+async fn an_automation_route_reaches_only_the_reads_of_the_module() {
+    let handler = assembly(&Arc::new(Recording::default()));
+    handler.recover().await.unwrap();
+    let (_handle, mut stream, serving, _) = serve_handler(handler, &[]).await;
+    write_frame(
+        &mut stream,
+        FrameType::Request,
+        0,
+        10,
+        json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"management_surface","module_id":"colliculus-fixture"},
+            "identity":{"harness":"invented-harness", "session":"invented-session"},
+            "principal":{"kind":"reserved", "module_id":"callosum"},
+            "call_mode":"flow",
+        }),
+    )
+    .await;
+    assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+    // `callosum` may submit and watch on an ordinary route, so the mode alone
+    // is what refuses these, the streamed watch included.
+    for (index, (method, admitted)) in [
+        ("media.submit", false),
+        ("media.stream_transcribe", false),
+        ("realtime.watch", false),
+        ("role.describe", true),
+        ("colliculus.unpriced_engines", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_frame(
+            &mut stream,
+            FrameType::Request,
+            7,
+            100 + index as u64,
+            json!({"method":method, "params":{}}),
+        )
+        .await;
+        let response = read_frame(&mut stream).await;
+        if admitted {
+            assert_eq!(response.header.ty, FrameType::Response, "{method}");
+        } else {
+            assert_eq!(response.header.ty, FrameType::Error, "{method}");
+            let error: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(error["code"], "not_admitted", "{method}");
+        }
+    }
+    drop(stream);
+    let _ = serving.await;
+}
+
+#[tokio::test]
 async fn image_tools_reserve_the_colliculus_principal_on_all_management_request_forms() {
     for enabled in [false, true] {
         let recording = Arc::new(Recording::default());
