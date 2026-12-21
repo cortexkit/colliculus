@@ -92,6 +92,10 @@ pub(super) struct Run {
     pub next_cleanup_at_ms: Option<u64>,
     pub reconcile_until_ms: Option<u64>,
     pub next_release_at_ms: Option<u64>,
+    /// The task ended while its approval card may still be open. The card is
+    /// taken back so nobody approves something that will never be made.
+    pub withdraw_card: bool,
+    pub next_withdraw_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -124,6 +128,9 @@ impl Task {
     }
 
     pub fn end(&mut self, status: Status, code: Option<Code>, now_ms: u64) {
+        // A declined card is already closed.
+        let waiting = self.status == Status::WaitingApproval || self.card_id.is_some();
+        self.run.withdraw_card |= waiting && code != Some(Code::Declined);
         self.status = status;
         self.card_id = None;
         self.next_reask_at_ms = None;
@@ -133,7 +140,10 @@ impl Task {
     }
 
     pub fn settle(&mut self, now_ms: u64) {
-        if self.effect_done() && (self.hold_id.is_none() || self.release_sent) {
+        if self.effect_done()
+            && (self.hold_id.is_none() || self.release_sent)
+            && !self.run.withdraw_card
+        {
             self.settled_at_ms.get_or_insert(now_ms);
         }
     }

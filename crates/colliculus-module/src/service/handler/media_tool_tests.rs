@@ -15,7 +15,7 @@ use colliculus_core::{
 };
 use cortexkit_role_budget::{
     ApprovalCard, Covers, MediaRule, MediaScope, Period, ReleaseReply, ReleaseRequest, Scope,
-    SpendLimit, Verdict, VerdictReply, VerdictRequest,
+    SpendLimit, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
@@ -67,6 +67,8 @@ impl Clock for TestClock {
 
 enum Reply {
     Wire(Value),
+    /// An answer that comes only after the approval card was filed.
+    Late(Verdict, &'static str),
     Absent,
     Withheld,
     Blocked(Verdict),
@@ -97,6 +99,7 @@ struct Fake {
     open_failure: AtomicU8,
     release_timeout: AtomicBool,
     cancel_failure: AtomicBool,
+    withdraw_failure: AtomicBool,
     tracker_absent: AtomicBool,
     without_card_tag: AtomicBool,
     without_wake: AtomicBool,
@@ -170,6 +173,10 @@ impl Fake {
                         _ => Unanswered::Unreadable,
                     })
             }
+            Reply::Late(verdict, card) => {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok(VerdictReply::new(verdict).with_approval(ApprovalCard::new(card)))
+            }
             Reply::Absent => Err(Unanswered::Unavailable),
             Reply::Withheld => std::future::pending().await,
             Reply::Blocked(verdict) => {
@@ -201,6 +208,13 @@ impl Owner for Fake {
             return std::future::pending().await;
         }
         Ok(ReleaseReply::new(false))
+    }
+    async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
+        self.event(format!("withdraw:{request_id}"));
+        if self.withdraw_failure.swap(false, Ordering::SeqCst) {
+            return Err(Unanswered::Unavailable);
+        }
+        Ok(WithdrawReply::new(true))
     }
 }
 
@@ -591,6 +605,7 @@ impl Fixture {
             open_failure: AtomicU8::new(0),
             release_timeout: AtomicBool::new(false),
             cancel_failure: AtomicBool::new(false),
+            withdraw_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
             without_wake: AtomicBool::new(false),
@@ -1698,8 +1713,12 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
             if allow {
                 expected.push("release:handoff-hold");
             }
-            assert_eq!(f.events(), expected);
             let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+            let withdraw = format!("withdraw:{id}");
+            if !allow {
+                expected.push(&withdraw);
+            }
+            assert_eq!(f.events(), expected);
             let (code, _) = f
                 .head("media", json!({"action":"status","task_id":id}))
                 .await;
@@ -1717,6 +1736,72 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
             assert_eq!(f.events(), expected);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verdict_may_take_as_long_as_filing_its_card() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![Reply::Late(ask("budget-late"), "el_late")],
+    );
+    let (code, answer) = f.image().await;
+    assert_eq!(code, None);
+    assert_eq!(answer["status"], "waiting_approval");
+    assert_eq!(answer["card_id"], "el_late");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_filed_for_an_abandoned_request_is_taken_back() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            Reply::Withheld,
+            filed(ask("budget-abandoned"), "el_abandoned"),
+        ],
+    );
+    let (code, _) = f.image().await;
+    assert_eq!(code.as_deref(), Some("spend_check_unavailable"));
+    // The refusal itself must wake the timer loop, or this row waits for the
+    // next request.
+    tokio::time::timeout(
+        Duration::from_millis(1),
+        f.handler.0.media_changed.notified(),
+    )
+    .await
+    .unwrap();
+    let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+    f.fake.withdraw_failure.store(true, Ordering::SeqCst);
+    f.tick(30_000).await;
+    assert_eq!(f.rows(), 1, "a lost withdrawal is asked again");
+    f.tick(60_000).await;
+    assert_eq!(f.rows(), 0);
+    let withdraw = format!("withdraw:{id}");
+    assert_eq!(f.events().iter().filter(|e| **e == withdraw).count(), 2);
+    assert!(!f.events().contains(&"awaited_work.open".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_waiting_task_takes_its_card_back_once() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![filed(ask("budget-cancel"), "el_cancel")],
+    );
+    let (_, answer) = f.image().await;
+    let id = answer["task_id"].as_str().unwrap();
+    let (code, answer) = f
+        .head("media", json!({"action":"cancel","task_id":id}))
+        .await;
+    assert_eq!(code, None);
+    assert_eq!(answer["status"], "cancelled");
+    f.tick(60_000).await;
+    let withdraw = format!("withdraw:{id}");
+    assert_eq!(f.events().iter().filter(|e| **e == withdraw).count(), 1);
 }
 
 #[tokio::test(start_paused = true)]

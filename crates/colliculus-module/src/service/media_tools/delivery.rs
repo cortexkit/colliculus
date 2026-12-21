@@ -16,6 +16,7 @@ use super::{
     MediaKind,
 };
 use crate::peers::{PeerError, PeerTransport};
+use colliculus_core::budget::Unanswered;
 
 const TERMINAL_RESEND_INTERVAL: u64 = 30_000;
 const RELEASE_RETRY_MS: u64 = 30_000;
@@ -36,7 +37,10 @@ pub(super) fn due(task: &Task) -> Option<u64> {
                 .unwrap_or_default()
                 .min(deadline(task)),
         )
-    } else if task.settled_at_ms.is_none() && release_due(task).is_none() {
+    } else if task.settled_at_ms.is_none()
+        && release_due(task).is_none()
+        && withdraw_due(task).is_none()
+    {
         Some(0)
     } else {
         None
@@ -46,6 +50,12 @@ pub(super) fn due(task: &Task) -> Option<u64> {
 pub(super) fn release_due(task: &Task) -> Option<u64> {
     (task.hold_id.is_some() && !task.release_sent)
         .then(|| task.run.next_release_at_ms.unwrap_or_default())
+}
+
+pub(super) fn withdraw_due(task: &Task) -> Option<u64> {
+    task.run
+        .withdraw_card
+        .then(|| task.run.next_withdraw_at_ms.unwrap_or_default())
 }
 
 pub(super) fn abandon(task: &mut Task, code: &str) {
@@ -151,6 +161,7 @@ impl MediaTools {
     // Called with the task's side effects serialized. The hold is released
     // independently of the effect acknowledgement so neither can strand the other.
     pub(super) async fn settle_terminal(&self, task: &mut Task) -> Result<(), Code> {
+        self.withdraw_card(task).await?;
         self.release_hold(task).await?;
         let now = self.clock.now_ms();
         let expires = deadline(task);
@@ -207,6 +218,25 @@ impl MediaTools {
         }
         task.settle(self.clock.now_ms());
         self.save_task(task)
+    }
+
+    /// Takes back the approval card of a task that ended without its answer.
+    /// The Tracker ignores a card that is already answered or gone, so asking
+    /// again after a lost reply is safe.
+    pub(super) async fn withdraw_card(&self, task: &mut Task) -> Result<(), Code> {
+        let now = self.clock.now_ms();
+        if withdraw_due(task).is_some_and(|due| due <= now) {
+            let done = match self.budget.withdraw(&task.id).await {
+                Ok(_) | Err(Unanswered::Refused(_)) => true,
+                // By then the card has expired by itself.
+                Err(_) => now >= deadline(task),
+            };
+            task.run.withdraw_card = !done;
+            task.run.next_withdraw_at_ms =
+                (!done).then(|| self.clock.now_ms().saturating_add(RELEASE_RETRY_MS));
+            self.save_task(task)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn release_hold(&self, task: &mut Task) -> Result<(), Code> {

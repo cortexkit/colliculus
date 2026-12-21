@@ -5,7 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use colliculus_core::budget::{
-    Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND, WARM_BOUND,
+    Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
 };
 use colliculus_engines::rows::{
     compiled_rows, price_selectors,
@@ -17,7 +17,8 @@ use colliculus_engines::rows::{
     EngineRow,
 };
 use cortexkit_role_budget::{
-    ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest, CONTRACT, RELEASE, VERDICT,
+    ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
+    WithdrawRequest, CONTRACT, RELEASE, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -44,20 +45,29 @@ struct SpendingTracker {
     transport: Arc<dyn PeerTransport>,
     /// The production transport, which can open its route ahead of a verdict.
     warmable: Option<Arc<CapabilityTransport>>,
+    /// Carries a Fonso's media verdicts, which may take longer than others.
+    media: Option<Arc<CapabilityTransport>>,
 }
 
 pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Budget {
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
-    let transport = Arc::new(CapabilityTransport::with_consumer(
-        consumer,
-        CONTRACT,
-        BindIdentity::new("colliculus", "peers"),
-        options,
-    ));
+    let connect = |options| {
+        Arc::new(CapabilityTransport::with_consumer(
+            consumer.clone(),
+            CONTRACT,
+            BindIdentity::new("colliculus", "peers"),
+            options,
+        ))
+    };
+    let mut media_options = options.clone();
+    media_options.timeout = MEDIA_BOUND;
+    media_options.route_retry_deadline = MEDIA_BOUND;
+    let transport = connect(options);
     Budget::new(Arc::new(SpendingTracker {
         transport: transport.clone(),
         warmable: Some(transport),
+        media: Some(connect(media_options)),
     }))
 }
 
@@ -66,6 +76,7 @@ fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
     Budget::new(Arc::new(SpendingTracker {
         transport,
         warmable: None,
+        media: None,
     }))
 }
 
@@ -93,7 +104,7 @@ impl Owner for SpendingTracker {
     }
 
     async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
-        let transport = self.warmable.as_ref().ok_or(Unanswered::Unavailable)?;
+        let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         decode_media_verdict(
             transport
@@ -112,6 +123,21 @@ impl Owner for SpendingTracker {
                 .call(RELEASE, serde_json::json!(request))
                 .await,
             cortexkit_role_budget::decode_release_reply,
+        )
+    }
+
+    async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
+        let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
+        let request = WithdrawRequest::new(request_id);
+        decode_reply(
+            transport
+                .call_requiring(
+                    cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY,
+                    WITHDRAW,
+                    serde_json::json!(request),
+                )
+                .await,
+            cortexkit_role_budget::decode_withdraw_reply,
         )
     }
 }

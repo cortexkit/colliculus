@@ -1295,9 +1295,10 @@ async fn tool_request(
                     .media_tools
                     .get()
                     .ok_or(ToolCode::TaskUnavailable)?;
-                let answer = tools.invoke(subject, request.arguments, &cancelled).await?;
+                let answer = tools.invoke(subject, request.arguments, &cancelled).await;
+                // A refused request can leave a row to clean up on a timer too.
                 handler.0.media_changed.notify_one();
-                tool_reply(answer)
+                tool_reply(answer?)
             }
             _ => Err(ErrorBody::new(
                 "unknown_operation",

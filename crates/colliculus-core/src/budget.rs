@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use cortexkit_role_budget::{
     Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
+    WithdrawReply,
 };
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
@@ -17,6 +18,10 @@ use std::{
 };
 
 pub const BOUND: Duration = Duration::from_millis(300);
+/// A Fonso's media request can't go ahead without a verdict, and the owner
+/// answers only once the approval card it needs is filed. Waiting is therefore
+/// better than [`BOUND`], which suits requests that proceed unchecked.
+pub const MEDIA_BOUND: Duration = Duration::from_secs(5);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 
@@ -42,12 +47,12 @@ pub enum Unanswered {
     Refused(String),
     /// The owner answered, but not with a verdict this build can read.
     Unreadable,
-    /// No answer within [`BOUND`].
+    /// No answer within [`BOUND`] or [`MEDIA_BOUND`].
     TimedOut,
 }
 
 impl Unanswered {
-    fn reason(&self) -> &str {
+    pub fn reason(&self) -> &str {
         match self {
             Self::NotInstalled => "not_installed",
             Self::Unavailable => "unavailable",
@@ -73,6 +78,10 @@ pub trait Owner: Send + Sync {
         Err(Unanswered::Unavailable)
     }
     async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered>;
+    /// Takes back the open approval card filed for a request that has ended.
+    async fn withdraw(&self, _request_id: &str) -> Result<WithdrawReply, Unanswered> {
+        Err(Unanswered::Unavailable)
+    }
 }
 
 /// How long the first check after a start or an outage may spend finding the
@@ -176,7 +185,7 @@ impl Budget {
         {
             return Err(Unanswered::Unreadable);
         }
-        let installed = tokio::time::timeout(BOUND, client.owner.installed())
+        let installed = tokio::time::timeout(MEDIA_BOUND, client.owner.installed())
             .await
             .unwrap_or(Err(Unanswered::TimedOut))?;
         let was_absent = client.absent.swap(!installed, Ordering::AcqRel);
@@ -194,16 +203,16 @@ impl Budget {
                 "spending tracker is installed; media tools require a spending decision"
             );
         }
-        if !client.warmed.swap(true, Ordering::AcqRel) {
-            let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
-        }
-        let verdict = tokio::time::timeout(BOUND, client.owner.media_verdict(request))
+        tokio::time::timeout(MEDIA_BOUND, client.owner.media_verdict(request))
             .await
-            .unwrap_or(Err(Unanswered::TimedOut));
-        if matches!(verdict, Err(Unanswered::Unavailable | Unanswered::TimedOut)) {
-            client.warmed.store(false, Ordering::Release);
-        }
-        verdict
+            .unwrap_or(Err(Unanswered::TimedOut))
+    }
+
+    pub async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
+        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        tokio::time::timeout(MEDIA_BOUND, client.owner.withdraw(request_id))
+            .await
+            .unwrap_or(Err(Unanswered::TimedOut))
     }
 
     pub async fn release(&self, hold_id: &str) -> Result<ReleaseReply, Unanswered> {

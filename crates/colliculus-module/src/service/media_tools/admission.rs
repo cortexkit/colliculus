@@ -488,7 +488,16 @@ impl MediaTools {
         let answer = match task.verdict_request.clone() {
             Some(request) => match self.budget.media_verdict(request).await {
                 Err(Unanswered::NotInstalled) => Answer::Allow(None),
-                answer => Answer::from(answer),
+                answer => {
+                    if let Err(unanswered) = &answer {
+                        tracing::warn!(
+                            task_id = task.id,
+                            reason = unanswered.reason(),
+                            "the spending tracker gave no answer for a media request"
+                        );
+                    }
+                    Answer::from(answer)
+                }
             },
             None => Answer::Allow(None),
         };
@@ -730,7 +739,9 @@ impl MediaTools {
                 match Answer::from(self.budget.media_verdict(request).await) {
                     Answer::Unknown => return Ok(()),
                     Answer::Allow(hold) => task.hold_id = hold,
-                    Answer::Wait(_) | Answer::Fail(_) => {}
+                    // The caller was already told that the request failed.
+                    Answer::Wait(_) => task.run.withdraw_card = true,
+                    Answer::Fail(_) => {}
                 }
             }
             task.end(Status::Aborted, None, now);
@@ -741,8 +752,12 @@ impl MediaTools {
             task.open_attempted = false;
             self.save_task(task)?;
         }
+        self.withdraw_card(task).await?;
         self.release_hold(task).await?;
-        if !task.open_attempted && (task.hold_id.is_none() || task.release_sent) {
+        if !task.open_attempted
+            && !task.run.withdraw_card
+            && (task.hold_id.is_none() || task.release_sent)
+        {
             self.tasks.delete(task)?;
         }
         Ok(())

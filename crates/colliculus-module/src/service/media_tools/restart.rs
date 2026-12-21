@@ -160,6 +160,7 @@ impl MediaTools {
                 .or_else(|| {
                     delivery::release_due(task)
                         .into_iter()
+                        .chain(delivery::withdraw_due(task))
                         .chain(self.lane.as_ref().and_then(|_| delivery::due(task)))
                         .min()
                 }),
