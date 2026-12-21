@@ -52,6 +52,18 @@ impl MediaKind {
         }
     }
 
+    /// The kind's name in `route.media_choices`. Routing uses the tool's own
+    /// words there, not the engine kinds `synthesize` and `transcribe`, and
+    /// answers a name it doesn't know with an empty list.
+    pub fn choices_kind(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Speech => "speech",
+            Self::Transcription => "transcription",
+        }
+    }
+
     pub fn budget_kind(self) -> cortexkit_role_budget::MediaKind {
         use cortexkit_role_budget::MediaKind as BudgetKind;
         match self {

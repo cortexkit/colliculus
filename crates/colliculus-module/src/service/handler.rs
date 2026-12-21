@@ -1308,11 +1308,14 @@ async fn tool_request(
     .await;
     match result {
         Ok(bytes) => HandlerOutcome::Response(bytes),
-        Err(error) => HandlerOutcome::ErrorWithDetail {
-            code: error.code,
-            message: error.message,
-            detail: error.detail.unwrap_or(Value::Null),
-        },
+        Err(error) => {
+            tracing::info!(code = %error.code, "tool request refused");
+            HandlerOutcome::ErrorWithDetail {
+                code: error.code,
+                message: error.message,
+                detail: error.detail.unwrap_or(Value::Null),
+            }
+        }
     }
 }
 

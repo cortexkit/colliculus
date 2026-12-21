@@ -19,8 +19,10 @@ use cortexkit_role_budget::{MediaSpend, MediaUse, VerdictRequest};
 use cortexkit_role_media::bias::MediaPrivacy;
 use cortexkit_role_routing::{
     capabilities::MEDIA_CHOICES,
+    describe::RoleDescribe,
     media_choices::{check_media_choices, MediaChoicesAnswer, MediaChoicesRequest},
-    ops::ROUTE_MEDIA_CHOICES,
+    ops::{ROLE_DESCRIBE, ROUTE_MEDIA_CHOICES},
+    wire::read_reply,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -565,20 +567,46 @@ impl MediaTools {
         }
         if (handoff && !has("prefrontal", AWAITED_WORK))
             || !has("striatum", SCOPE_ON_BEHALF_OF_CAPABILITY)
-            || !has("striatum", MEDIA_CHOICES)
         {
             return Err(Code::RouteUnavailable);
         }
-        let request = MediaChoicesRequest::new(kind.consumer(), kind.kind().as_str());
+        let request = MediaChoicesRequest::new(kind.consumer(), kind.choices_kind());
+        let listing = async {
+            let routing = self
+                .open_peer("striatum", &owner.scope, deadline)
+                .await
+                .map_err(|error| ("route.open", error))?;
+            // Routing names its optional operations in its own describe; the
+            // daemon's catalog doesn't carry them.
+            let described = routing_call(&*routing, ROLE_DESCRIBE, json!({}), deadline)
+                .await
+                .and_then(|describe: RoleDescribe| {
+                    describe
+                        .serves(MEDIA_CHOICES)
+                        .then_some(())
+                        .ok_or(PeerError::Unavailable)
+                });
+            described.map_err(|error| (ROLE_DESCRIBE, error))?;
+            let answer: MediaChoicesAnswer =
+                routing_call(&*routing, ROUTE_MEDIA_CHOICES, request.clone(), deadline)
+                    .await
+                    .map_err(|error| (ROUTE_MEDIA_CHOICES, error))?;
+            check_media_choices(&request, &answer)
+                .map_err(|_| (ROUTE_MEDIA_CHOICES, PeerError::InvalidReply))?;
+            Ok(answer)
+        };
         let answer = tokio::select! {
             biased;
             _ = cancelled.wait() => return Err(Code::RouteUnavailable),
-            answer = async {
-                let routing = self.open_peer("striatum", &owner.scope, deadline).await?;
-                peer_call(&*routing, ROUTE_MEDIA_CHOICES, request.clone(), deadline).await
-            } => answer.map_err(|_| Code::RouteUnavailable)?,
+            answer = listing => answer.map_err(|(step, error): (&str, PeerError)| {
+                let code = match &error {
+                    PeerError::InvalidReply => "invalid_reply",
+                    error => super::scope::refusal(error).unwrap_or("unavailable"),
+                };
+                tracing::warn!(step, code, "routing didn't list media engines");
+                Code::RouteUnavailable
+            })?,
         };
-        check_media_choices(&request, &answer).map_err(|_| Code::RouteUnavailable)?;
         Ok((has("prefrontal", AWAITED_WORK_CARD), answer))
     }
 
@@ -760,14 +788,35 @@ pub(super) async fn peer_call<T: DeserializeOwned>(
     params: impl Serialize,
     deadline: Instant,
 ) -> Result<T, PeerError> {
+    let bytes = peer_bytes(peer, method, params, deadline).await?;
+    serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidReply)
+}
+
+/// Call routing, whose replies are wrapped as `{"result": ...}`. Prefrontal's
+/// awaited-work replies are not, so the two need their own readers.
+async fn routing_call<T: DeserializeOwned>(
+    peer: &dyn PeerTransport,
+    method: &str,
+    params: impl Serialize,
+    deadline: Instant,
+) -> Result<T, PeerError> {
+    let bytes = peer_bytes(peer, method, params, deadline).await?;
+    read_reply(&bytes).map_err(|_| PeerError::InvalidReply)
+}
+
+async fn peer_bytes(
+    peer: &dyn PeerTransport,
+    method: &str,
+    params: impl Serialize,
+    deadline: Instant,
+) -> Result<Vec<u8>, PeerError> {
     let params = serde_json::to_value(params).map_err(|_| PeerError::InvalidReply)?;
-    let bytes = timeout_at(
+    timeout_at(
         deadline.min(Instant::now() + PEER_BOUND),
         peer.call(method, params),
     )
     .await
-    .map_err(|_| PeerError::Unavailable)??;
-    serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidReply)
+    .map_err(|_| PeerError::Unavailable)?
 }
 
 #[cfg(test)]

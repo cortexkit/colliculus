@@ -150,6 +150,43 @@ fn routing_media_choices_served_replies_project_into_the_listing() {
     }
 }
 
+/// The request the media tool sends for each kind is the one routing recorded,
+/// and the recorded reply body reads with the decoder used for live replies.
+#[test]
+fn media_choices_requests_and_reply_bodies_match_what_routing_serves() {
+    use crate::service::media_tools::MediaKind;
+
+    for (kind, file) in [
+        (
+            MediaKind::Image,
+            &peer_sample!("route-media-choices-v1/image.json")[..],
+        ),
+        (
+            MediaKind::Video,
+            peer_sample!("route-media-choices-v1/video.json"),
+        ),
+        (
+            MediaKind::Speech,
+            peer_sample!("route-media-choices-v1/speech.json"),
+        ),
+        (
+            MediaKind::Transcription,
+            peer_sample!("route-media-choices-v1/transcription.json"),
+        ),
+    ] {
+        let pair: Value = serde_json::from_slice(file).unwrap();
+        let request = MediaChoicesRequest::new(kind.consumer(), kind.choices_kind());
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            pair["request"]["params"]
+        );
+        let body = serde_json::to_vec(&pair["reply"]).unwrap();
+        let answer: MediaChoicesAnswer = cortexkit_role_routing::wire::read_reply(&body).unwrap();
+        check_media_choices(&request, &answer).unwrap();
+        assert!(!answer.engines.is_empty());
+    }
+}
+
 #[test]
 fn awaited_work_samples_decode_all_operations_and_preserve_card_ids() {
     let requests: Value =

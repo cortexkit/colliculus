@@ -27,6 +27,7 @@ use cortexkit_role_routing::{
         Account, AccountForAnswer, AccountForRequest, AccountMode, AccountPin, AccountReason,
         AccountReasonCode, Admission,
     },
+    describe::RoleDescribe,
     media_choices::{MediaBilling, MediaChoicesAnswer, MediaEngineChoice},
     select_engine::SelectedEngine,
     select_media::SelectMediaAnswer,
@@ -99,6 +100,7 @@ struct Fake {
     tracker_absent: AtomicBool,
     without_card_tag: AtomicBool,
     head_unreadable: AtomicBool,
+    without_choices: AtomicBool,
     block_open: AtomicBool,
     entered: Notify,
     resume: Notify,
@@ -224,7 +226,7 @@ impl image_tool::Peers for Arc<Fake> {
         }
         Ok(vec![
             catalog_module("prefrontal", capabilities),
-            catalog_module("striatum", vec!["scope-on-behalf-of/v1", "media_choices"]),
+            catalog_module("striatum", vec!["scope-on-behalf-of/v1"]),
         ])
     }
 
@@ -265,13 +267,19 @@ impl PeerTransport for Fake {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         self.event(method);
         let reply = match method {
+            "role.describe" => {
+                let mut describe = RoleDescribe::new(vec![], false);
+                if !self.without_choices.load(Ordering::SeqCst) {
+                    describe = describe.with_capability("media_choices");
+                }
+                return Ok(reply_body(&describe).unwrap());
+            }
             "route.media_choices" => {
-                let kind = self.engine.kind.as_str();
-                let consumer = match self.engine.kind {
-                    Kind::Image => "colliculus.agent.image",
-                    Kind::Video => "colliculus.agent.video",
-                    Kind::Synthesize => "colliculus.agent.speech",
-                    Kind::Transcribe => "colliculus.agent.transcription",
+                let (consumer, kind) = match self.engine.kind {
+                    Kind::Image => ("colliculus.agent.image", "image"),
+                    Kind::Video => ("colliculus.agent.video", "video"),
+                    Kind::Synthesize => ("colliculus.agent.speech", "speech"),
+                    Kind::Transcribe => ("colliculus.agent.transcription", "transcription"),
                     _ => panic!("unsupported fixture engine"),
                 };
                 assert_eq!(params, json!({"consumer":consumer,"kind":kind}));
@@ -282,7 +290,7 @@ impl PeerTransport for Fake {
                     self.engine.local,
                     MediaBilling::PerUse,
                 ));
-                json!(answer)
+                return Ok(reply_body(&answer).unwrap());
             }
             "route.select" => {
                 if self.engine.kind == Kind::Transcribe {
@@ -553,6 +561,7 @@ impl Fixture {
             tracker_absent: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
             head_unreadable: AtomicBool::new(false),
+            without_choices: AtomicBool::new(false),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -1219,6 +1228,7 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
         let mut events = vec![
             "catalog",
             "bind:striatum",
+            "role.describe",
             "route.media_choices",
             "media.verdict",
         ];
@@ -1637,6 +1647,7 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
             let mut expected = vec![
                 "catalog",
                 "bind:striatum",
+                "role.describe",
                 "route.media_choices",
                 "media.verdict",
                 "bind:prefrontal",
@@ -1723,6 +1734,7 @@ async fn a_program_starts_a_task_that_belongs_to_the_chat_that_ran_it() {
             "scope.describe",
             "catalog",
             "bind:striatum",
+            "role.describe",
             "route.media_choices",
             "media.verdict",
             "bind:prefrontal",
@@ -1757,6 +1769,17 @@ async fn a_program_spends_nothing_when_its_chat_cannot_be_identified() {
     }
     assert_eq!(f.events(), ["scope.describe"]);
     assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn routing_without_media_choices_is_not_asked_for_them() {
+    let f = Fixture::new(false, true, true, vec![]);
+    f.fake.without_choices.store(true, Ordering::SeqCst);
+    let (code, _) = f
+        .head("media", json!({"action":"models","kind":"image"}))
+        .await;
+    assert_eq!(code.as_deref(), Some("route_unavailable"));
+    assert_eq!(f.events(), ["catalog", "bind:striatum", "role.describe"]);
 }
 
 #[tokio::test]
@@ -1877,6 +1900,7 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
         [
             "catalog",
             "bind:striatum",
+            "role.describe",
             "route.media_choices",
             "bind:prefrontal",
             "awaited_work.sync",
@@ -1892,7 +1916,12 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
         assert_eq!(f.rows(), 0);
         assert_eq!(
             f.events(),
-            ["catalog", "bind:striatum", "route.media_choices"]
+            [
+                "catalog",
+                "bind:striatum",
+                "role.describe",
+                "route.media_choices"
+            ]
         );
     }
 }

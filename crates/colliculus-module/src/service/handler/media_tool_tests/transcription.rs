@@ -181,6 +181,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
                 vec![
                     "catalog",
                     "bind:striatum",
+                    "role.describe",
                     "route.media_choices",
                     "bind:prefrontal",
                     "artifact.stat"
@@ -361,6 +362,7 @@ async fn transcription_refuses_a_read_past_preflight_before_spend() {
         [
             "catalog",
             "bind:striatum",
+            "role.describe",
             "route.media_choices",
             "bind:prefrontal",
             "artifact.stat",
