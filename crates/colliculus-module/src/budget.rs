@@ -37,6 +37,10 @@ const INPUT_AUDIO: &str = "rate.input_audio";
 const INPUT_TEXT: &str = "rate.input";
 const OUTPUT_AUDIO: &str = "rate.output_audio";
 const OUTPUT_IMAGE: &str = "rate.output_image";
+const OUTPUT_TEXT: &str = "rate.output";
+/// Google's image models also bill the text they write while planning a picture.
+/// Real jobs used 777 and 845 tokens; the maximum allows twice this estimate.
+const GEMINI_IMAGE_TEXT_TOKENS: u64 = 1_000;
 // Around 10 characters per second is slow speech; rounding up at that speed
 // gives a conservative hold for output seconds before the audio exists.
 const SLOW_SPEECH_CHARS_PER_SECOND: u64 = 10;
@@ -317,6 +321,9 @@ pub(crate) struct JobEstimate<'a> {
     first: RateEstimate<'a>,
     second: Option<RateEstimate<'a>>,
     pub(crate) output_priced: bool,
+    /// What the job may cost beyond its estimate because one part of the output,
+    /// unlike the rest, has no fixed size.
+    pub(crate) headroom_nanos: u64,
 }
 
 impl<'a> JobEstimate<'a> {
@@ -325,6 +332,7 @@ impl<'a> JobEstimate<'a> {
             first,
             second: None,
             output_priced: false,
+            headroom_nanos: 0,
         }
     }
 
@@ -390,6 +398,7 @@ pub(crate) fn job_estimate_with_selectors<'a>(
                     first: rate,
                     second: None,
                     output_priced: true,
+                    headroom_nanos: 0,
                 });
             }
             return Some(JobEstimate {
@@ -401,19 +410,30 @@ pub(crate) fn job_estimate_with_selectors<'a>(
                     GEMINI_TTS_CHARS_PER_SECOND,
                 )?),
                 output_priced: true,
+                headroom_nanos: 0,
             });
         }
         JobInput::Image(input) => {
             // A batch is submitted as separate jobs, charged one image at a time.
-            estimate_unit(entry, "rate.output_image.per_image", selectors, 1, 1).or_else(|| {
-                let tokens = image_tokens(
-                    &engine.provider,
-                    &engine.model,
-                    input.aspect_ratio.as_deref().or(input.size.as_deref())?,
-                    input.resolution.as_deref().or(input.quality.as_deref()),
-                )?;
-                estimate_rate(entry, OUTPUT_IMAGE, tokens, 1)
-            })
+            if let Some(rate) = estimate_unit(entry, "rate.output_image.per_image", selectors, 1, 1)
+            {
+                return Some(JobEstimate::fixed(rate));
+            }
+            let tokens = image_tokens(
+                &engine.provider,
+                &engine.model,
+                input.aspect_ratio.as_deref().or(input.size.as_deref())?,
+                input.resolution.as_deref().or(input.quality.as_deref()),
+            )?;
+            let text = (engine.provider == "google")
+                .then(|| estimate_rate(entry, OUTPUT_TEXT, GEMINI_IMAGE_TEXT_TOKENS, 1))
+                .flatten();
+            return Some(JobEstimate {
+                first: estimate_rate(entry, OUTPUT_IMAGE, tokens, 1)?,
+                output_priced: false,
+                headroom_nanos: text.as_ref().map_or(0, |rate| rate.cost_nanos),
+                second: text,
+            });
         }
         JobInput::Video(input) => estimate_unit(
             entry,

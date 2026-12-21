@@ -83,6 +83,7 @@ pub(crate) fn quote(
     // Do not silently clamp: the approved maximum must cover the whole batch.
     let max_cost_nanos = est_cost_nanos
         .checked_mul(multiplier)
+        .and_then(|cost| cost.checked_add(estimate.headroom_nanos.checked_mul(count)?))
         .filter(|cost| (1..=MAX_NANOS).contains(cost))
         .ok_or(PriceUnknown)?;
     Ok(Some(PriceQuote {
@@ -144,6 +145,40 @@ mod tests {
             "example-voice".into(),
             "audio/wav".into(),
         ))
+    }
+
+    /// The first real image cost more than was reserved for it, because the
+    /// model's own text was left out of the estimate.
+    #[test]
+    fn a_google_image_reserves_enough_for_the_text_the_model_writes() {
+        let mut prices = entry(&[
+            ("rate.input", 1_500),
+            ("rate.output", 7_500),
+            ("rate.output_image", 30_000),
+        ]);
+        let engine = engine(Kind::Image, "google", "gemini-nano-banana-3");
+        let mut image = ImageInput::new("example".into());
+        image.size = Some("1:1".into());
+        let input = JobInput::Image(image);
+        let one = quote(Some(&prices), engine, &input, None, 1)
+            .unwrap()
+            .unwrap();
+        let charged = 17 * 1_500 + 845 * 7_500 + 1_120 * 30_000;
+        assert_eq!(one.est_cost_nanos, 1_120 * 30_000 + 1_000 * 7_500);
+        assert!(one.est_cost_nanos >= charged);
+        assert_eq!(one.max_cost_nanos, one.est_cost_nanos + 1_000 * 7_500);
+        let two = quote(Some(&prices), engine, &input, None, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.max_cost_nanos, 2 * one.max_cost_nanos);
+
+        // A catalog that doesn't price text still gives an image estimate.
+        prices.pricing.usd.remove("rate.output");
+        let quote = quote(Some(&prices), engine, &input, None, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quote.est_cost_nanos, 1_120 * 30_000);
+        assert_eq!(quote.max_cost_nanos, quote.est_cost_nanos);
     }
 
     fn compare_lane(

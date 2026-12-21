@@ -62,7 +62,8 @@ pub(crate) fn list(
             } else {
                 catalog_entry(&provider, &choice.model).filter(|entry| !entry.decommissioned)
             };
-            let typical_output = TypicalOutput::new(kind, row);
+            let typical_output =
+                TypicalOutput::new(kind, row).map(|typical| typical.within(&choice.facts));
             let quote = row
                 .zip(entry.as_ref())
                 .zip(typical_output.as_ref())
@@ -179,6 +180,19 @@ impl TypicalOutput {
         })
     }
 
+    /// A listed example must be one the model accepts, so a clip is no shorter
+    /// than the shortest it makes.
+    fn within(mut self, facts: &Map<String, Value>) -> Self {
+        if let Self::Video { duration_s, .. } = &mut self {
+            let shortest = facts
+                .get("limit.output_duration_min_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            *duration_s = (*duration_s).max(shortest.div_ceil(1_000));
+        }
+        self
+    }
+
     /// Only the estimate sees these inputs; no text or audio is sent to an engine.
     fn pricing_input(&self) -> (JobInput, Option<u64>) {
         match self {
@@ -288,6 +302,28 @@ mod tests {
             json!({key:{"units":7,"exponent":9,"per":1}})
         );
         model_json
+    }
+
+    #[test]
+    fn a_typical_video_is_never_shorter_than_the_model_allows() {
+        let model = "wan-video/wan-2.2-t2v-fast";
+        for (shortest, expected) in [(None, 5), (Some(3_000), 5), (Some(5_063), 6)] {
+            let mut choices = answer(&Kind::Video, "replicate", model);
+            if let Some(ms) = shortest {
+                choices.engines[0]
+                    .facts
+                    .insert("limit.output_duration_min_ms".into(), json!(ms));
+            }
+            let models = list(
+                &choices,
+                &Kind::Video,
+                MediaPrivacy::RemoteAllowed,
+                same,
+                |_, _| None,
+            );
+            let listed = serde_json::to_value(&models[0]).unwrap();
+            assert_eq!(listed["typical_output"]["duration_s"], expected);
+        }
     }
 
     #[test]
