@@ -571,7 +571,7 @@ impl MediaTools {
             return Err(Code::RouteUnavailable);
         }
         let request = MediaChoicesRequest::new(kind.consumer(), kind.choices_kind());
-        let listing = async {
+        let listed = async {
             let routing = self
                 .open_peer("striatum", &owner.scope, deadline)
                 .await
@@ -595,17 +595,20 @@ impl MediaTools {
                 .map_err(|_| (ROUTE_MEDIA_CHOICES, PeerError::InvalidReply))?;
             Ok(answer)
         };
-        let answer = tokio::select! {
-            biased;
-            _ = cancelled.wait() => return Err(Code::RouteUnavailable),
-            answer = listing => answer.map_err(|(step, error): (&str, PeerError)| {
+        let listing = async {
+            listed.await.map_err(|(step, error): (&str, PeerError)| {
                 let code = match &error {
                     PeerError::InvalidReply => "invalid_reply",
                     error => super::scope::refusal(error).unwrap_or("unavailable"),
                 };
                 tracing::warn!(step, code, "routing didn't list media engines");
                 Code::RouteUnavailable
-            })?,
+            })
+        };
+        let answer = tokio::select! {
+            biased;
+            _ = cancelled.wait() => return Err(Code::RouteUnavailable),
+            answer = listing => answer?,
         };
         Ok((has("prefrontal", AWAITED_WORK_CARD), answer))
     }

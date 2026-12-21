@@ -459,8 +459,8 @@ fn stamp(agent: &str, worker: bool) -> ScopeStamp {
     stamp
 }
 
-/// A code program's own scope, as Agent Coordination registers it: it names the
-/// Fonso and the run, points at the chat that ran it, and carries no project.
+/// A code program's own scope: it names the Fonso and the run, points at the
+/// chat that ran the program, and carries no project.
 fn program(run: &str) -> ScopeStamp {
     let head = stamp("fixture-alfonso", false);
     let mut stamp = ScopeStamp::new(head.owner.clone(), run, 1, ScopeKind::Ephemeral)
