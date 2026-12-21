@@ -1,0 +1,4 @@
+# Link the Visual C++ runtime into Windows binaries. A fresh Windows computer
+# doesn't have that runtime, and people must not have to install it separately.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

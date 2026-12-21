@@ -38,8 +38,10 @@ jobs:
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal
 
-      - name: Test the Linux release script
-        run: python3 scripts/tests/test_release.py
+      - name: Test the release scripts
+        run: |
+          python3 scripts/tests/test_release.py
+          python3 scripts/tests/test_windows_imports.py
 
       - name: Compare the tag against the ck-colliculus crate version
         id: source

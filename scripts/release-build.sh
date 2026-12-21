@@ -35,7 +35,15 @@ dirty=$(git status --porcelain --untracked-files=all)
 
 binary=ck-colliculus
 case "$platform" in
-    MINGW*|MSYS*|CYGWIN*) binary+=.exe ;;
+    MINGW*|MSYS*|CYGWIN*)
+        binary+=.exe
+        # dumpbin comes with the C++ build tools but isn't on Git Bash's PATH.
+        dumpbin=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+            -latest -products '*' -find 'VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe' | head -n 1 | tr -d '\r')
+        [[ -n "$dumpbin" ]] || die 'dumpbin.exe was not found'
+        PATH="$(dirname "$(cygpath -u "$dumpbin")"):$PATH" \
+            python scripts/release/check_windows_imports.py "$artifact_dir/$binary"
+        ;;
     Linux) bash scripts/check-release-binaries.sh "$artifact_dir/$binary" ;;
 esac
 version=$("$artifact_dir/$binary" --version) || die 'the --version probe failed'
