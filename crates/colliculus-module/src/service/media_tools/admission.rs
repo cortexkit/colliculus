@@ -571,11 +571,16 @@ impl MediaTools {
         {
             return Err(Code::ArtifactUnavailable);
         }
-        if (handoff && !has("prefrontal", AWAITED_WORK))
-            || !has("striatum", SCOPE_ON_BEHALF_OF_CAPABILITY)
-        {
+        if !has("striatum", SCOPE_ON_BEHALF_OF_CAPABILITY) {
             return Err(Code::RouteUnavailable);
         }
+        // Check that a finished task can wake its chat before anything is spent.
+        let card_capable = handoff
+            && tokio::select! {
+                biased;
+                _ = cancelled.wait() => return Err(Code::RouteUnavailable),
+                cards = self.wake_accepts_cards(&owner.scope, deadline) => cards?,
+            };
         let request = MediaChoicesRequest::new(kind.consumer(), kind.choices_kind());
         let listed = async {
             let routing = self
@@ -616,7 +621,28 @@ impl MediaTools {
             _ = cancelled.wait() => return Err(Code::RouteUnavailable),
             answer = listing => answer?,
         };
-        Ok((has("prefrontal", AWAITED_WORK_CARD), answer))
+        Ok((card_capable, answer))
+    }
+
+    /// Whether prefrontal, which wakes a chat when its task ends, also accepts
+    /// the task's approval card. An error means it can't wake the chat at all.
+    async fn wake_accepts_cards(
+        &self,
+        scope: &ScopeSelector,
+        deadline: Instant,
+    ) -> Result<bool, Code> {
+        let described = async {
+            let peer = self.open_peer("prefrontal", scope, deadline).await?;
+            wake_capabilities(&*peer, deadline).await
+        };
+        described.await.map_err(|error| {
+            let code = match &error {
+                PeerError::InvalidReply => "invalid_reply",
+                error => super::scope::refusal(error).unwrap_or("unavailable"),
+            };
+            tracing::warn!(code, "the chat can't be woken when a media task ends");
+            Code::RouteUnavailable
+        })
     }
 
     pub(super) async fn open_peer(
@@ -764,19 +790,12 @@ impl MediaTools {
         if !matches!(task.status, Status::WaitingApproval | Status::Running) {
             return;
         }
-        let deadline = Instant::now() + PEER_BOUND;
         let send = async {
-            let modules = timeout_at(deadline, self.peers.catalog())
-                .await
-                .map_err(|_| PeerError::Unavailable)??;
-            let card_capable = modules.iter().any(|entry| {
-                entry.module_id == "prefrontal"
-                    && entry.is_running()
-                    && entry.nonce_verified
-                    && entry.capabilities.as_ref().is_some_and(|caps| {
-                        caps.provides.iter().any(|cap| cap == AWAITED_WORK_CARD)
-                    })
-            });
+            let card_capable = self
+                .scoped(&mut task, "prefrontal", |peer, deadline| async move {
+                    wake_capabilities(&*peer, deadline).await
+                })
+                .await?;
             let mut params = ProgressParams::new(instance(), &task.id, text);
             if card_capable {
                 params.card_id.clone_from(&task.card_id);
@@ -789,6 +808,18 @@ impl MediaTools {
             let _ = self.mark_gone(&mut task).await;
         }
     }
+}
+
+/// Prefrontal names its wake operations in its own describe; the daemon's
+/// catalog doesn't carry them. Returns whether it accepts approval cards.
+async fn wake_capabilities(peer: &dyn PeerTransport, deadline: Instant) -> Result<bool, PeerError> {
+    let describe: cortexkit_role_tool_provider::describe::RoleDescribe =
+        peer_call(peer, ROLE_DESCRIBE, json!({}), deadline).await?;
+    let serves = |tag: &str| describe.capabilities.iter().any(|listed| listed == tag);
+    if !serves(AWAITED_WORK) {
+        return Err(PeerError::Unavailable);
+    }
+    Ok(serves(AWAITED_WORK_CARD))
 }
 
 pub(super) async fn peer_call<T: DeserializeOwned>(

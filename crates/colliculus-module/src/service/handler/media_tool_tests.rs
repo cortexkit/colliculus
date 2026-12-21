@@ -99,6 +99,7 @@ struct Fake {
     cancel_failure: AtomicBool,
     tracker_absent: AtomicBool,
     without_card_tag: AtomicBool,
+    without_wake: AtomicBool,
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
     choices: Mutex<Option<Vec<MediaEngineChoice>>>,
@@ -218,10 +219,7 @@ fn catalog_module(name: &str, capabilities: Vec<&str>) -> CatalogEntry {
 impl image_tool::Peers for Arc<Fake> {
     async fn catalog(&self) -> Result<Vec<CatalogEntry>, PeerError> {
         self.event("catalog");
-        let mut capabilities = vec!["artifact-module-maker/v1", "awaited-work/v1"];
-        if !self.without_card_tag.load(Ordering::SeqCst) {
-            capabilities.push("awaited-work-card/v1");
-        }
+        let mut capabilities = vec!["artifact-module-maker/v1"];
         if self.audio.read_capable.load(Ordering::SeqCst) {
             capabilities.push("artifact-module-reader/v1");
         }
@@ -241,6 +239,9 @@ impl image_tool::Peers for Arc<Fake> {
         assert_eq!(scope.scope_ref, "fixture-scope");
         assert_eq!(scope.scope_epoch, Some(7));
         self.event(format!("bind:{module}"));
+        if module == "prefrontal" {
+            return Ok(Arc::new(PrefrontalRoute(self.clone())));
+        }
         Ok(self.clone())
     }
 
@@ -260,6 +261,34 @@ impl image_tool::Peers for Arc<Fake> {
             agent: Some("fixture-alfonso".into()),
             project: Some("fixture-project".into()),
         })
+    }
+}
+
+/// Prefrontal's describe is unwrapped and names the wake operations, which its
+/// catalog entry doesn't. Every other call goes to the shared fake.
+struct PrefrontalRoute(Arc<Fake>);
+
+#[async_trait]
+impl PeerTransport for PrefrontalRoute {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        if method != "role.describe" {
+            return self.0.call(method, params).await;
+        }
+        self.0.event("wake.describe");
+        let mut capabilities = vec![];
+        if !self.0.without_wake.load(Ordering::SeqCst) {
+            capabilities.push("awaited-work/v1");
+            if !self.0.without_card_tag.load(Ordering::SeqCst) {
+                capabilities.push("awaited-work-card/v1");
+            }
+        }
+        Ok(serde_json::to_vec(&json!({
+            "majors":[{"version":"agent-orchestrator/v1","ops":["awaited_work.open"],
+                "stability":"alpha"}],
+            "implementation_version":"fixture",
+            "capabilities":capabilities,
+        }))
+        .unwrap())
     }
 }
 
@@ -564,6 +593,7 @@ impl Fixture {
             cancel_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
             without_card_tag: AtomicBool::new(false),
+            without_wake: AtomicBool::new(false),
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
             choices: Mutex::default(),
@@ -1232,6 +1262,8 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
         let (error, answer) = f.image().await;
         let mut events = vec![
             "catalog",
+            "bind:prefrontal",
+            "wake.describe",
             "bind:striatum",
             "role.describe",
             "route.media_choices",
@@ -1651,6 +1683,8 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
             assert_eq!(detail["retryable"], true);
             let mut expected = vec![
                 "catalog",
+                "bind:prefrontal",
+                "wake.describe",
                 "bind:striatum",
                 "role.describe",
                 "route.media_choices",
@@ -1738,6 +1772,8 @@ async fn a_program_starts_a_task_that_belongs_to_the_chat_that_ran_it() {
         [
             "scope.describe",
             "catalog",
+            "bind:prefrontal",
+            "wake.describe",
             "bind:striatum",
             "role.describe",
             "route.media_choices",
@@ -1833,6 +1869,16 @@ async fn routing_without_media_choices_is_not_asked_for_them() {
         .await;
     assert_eq!(code.as_deref(), Some("route_unavailable"));
     assert_eq!(f.events(), ["catalog", "bind:striatum", "role.describe"]);
+}
+
+#[tokio::test]
+async fn nothing_is_spent_when_a_finished_task_could_not_wake_its_chat() {
+    let f = Fixture::new(false, true, true, vec![]);
+    f.fake.without_wake.store(true, Ordering::SeqCst);
+    let (code, _) = f.image().await;
+    assert_eq!(code.as_deref(), Some("route_unavailable"));
+    assert_eq!(f.events(), ["catalog", "bind:prefrontal", "wake.describe"]);
+    assert_eq!(f.rows(), 0);
 }
 
 #[tokio::test]
@@ -1952,6 +1998,8 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
         f.events(),
         [
             "catalog",
+            "bind:prefrontal",
+            "wake.describe",
             "bind:striatum",
             "role.describe",
             "route.media_choices",
@@ -1971,6 +2019,8 @@ async fn local_calls_skip_verdict_and_remote_disabled_or_unpriced_calls_make_no_
             f.events(),
             [
                 "catalog",
+                "bind:prefrontal",
+                "wake.describe",
                 "bind:striatum",
                 "role.describe",
                 "route.media_choices"

@@ -180,6 +180,8 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
             [
                 vec![
                     "catalog",
+                    "bind:prefrontal",
+                    "wake.describe",
                     "bind:striatum",
                     "role.describe",
                     "route.media_choices",
@@ -361,6 +363,8 @@ async fn transcription_refuses_a_read_past_preflight_before_spend() {
         f.events(),
         [
             "catalog",
+            "bind:prefrontal",
+            "wake.describe",
             "bind:striatum",
             "role.describe",
             "route.media_choices",
