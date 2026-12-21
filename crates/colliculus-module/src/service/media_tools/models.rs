@@ -8,7 +8,7 @@ use cortexkit_role_media::{
     jobs::{ImageInput, JobInput, SynthesizeInput, TranscribeInput, VideoInput},
     objects::MediaValue,
 };
-use cortexkit_role_routing::media_choices::MediaChoicesAnswer;
+use cortexkit_role_routing::media_choices::{MediaChoicesAnswer, MediaEngineChoice};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -34,10 +34,16 @@ pub(crate) struct Model {
 
 /// Project a checked routing answer into the tool listing. Routing determines
 /// availability; the local catalog supplies the same prices used to estimate jobs.
+///
+/// `catalog_provider` names the provider an engine is priced and described
+/// under, which can differ from the account provider routing lists it by. It
+/// returns `None` for an engine this module doesn't run: routing also lists
+/// other modules' local engines, and a task on one of those could only fail.
 pub(crate) fn list(
     choices: &MediaChoicesAnswer,
     kind: &Kind,
     privacy: MediaPrivacy,
+    catalog_provider: impl Fn(&MediaEngineChoice) -> Option<String>,
     mut catalog_entry: impl FnMut(&str, &str) -> Option<CatalogEntry>,
 ) -> Vec<Model> {
     choices
@@ -45,7 +51,8 @@ pub(crate) fn list(
         .iter()
         .filter(|choice| choice.local || privacy != MediaPrivacy::LocalOnly)
         .filter_map(|choice| {
-            let row = engine_row(kind, &choice.provider, &choice.model);
+            let provider = catalog_provider(choice)?;
+            let row = engine_row(kind, &provider, &choice.model);
             let voices = row.and_then(|row| row.engine.voices.as_ref()).cloned();
             if *kind == Kind::Synthesize && voices.as_ref().is_none_or(Vec::is_empty) {
                 return None;
@@ -53,7 +60,7 @@ pub(crate) fn list(
             let entry = if choice.local {
                 None
             } else {
-                catalog_entry(&choice.provider, &choice.model).filter(|entry| !entry.decommissioned)
+                catalog_entry(&provider, &choice.model).filter(|entry| !entry.decommissioned)
             };
             let typical_output = TypicalOutput::new(kind, row);
             let quote = row
@@ -225,8 +232,12 @@ impl TypicalOutput {
 mod tests {
     use super::*;
     use colliculus_core::catalog::Pricing;
-    use cortexkit_role_routing::media_choices::{MediaBilling, MediaEngineChoice};
+    use cortexkit_role_routing::media_choices::MediaBilling;
     use serde_json::json;
+
+    fn same(choice: &MediaEngineChoice) -> Option<String> {
+        Some(choice.provider.clone())
+    }
 
     fn answer(kind: &Kind, provider: &str, model: &str) -> MediaChoicesAnswer {
         let mut choice = MediaEngineChoice::new(provider, model, false, MediaBilling::PerUse);
@@ -240,26 +251,32 @@ mod tests {
     fn listed(kind: Kind, provider: &str, model: &str, key: &str) -> Value {
         let mut choices = answer(&kind, provider, model);
         choices.engines[0].prices.insert(key.into(), json!(0.99));
-        let models = list(&choices, &kind, MediaPrivacy::RemoteAllowed, |p, m| {
-            assert_eq!((p, m), (provider, model));
-            Some(CatalogEntry {
-                decommissioned: false,
-                wire_api: None,
-                price_states: BTreeMap::new(),
-                pricing: Pricing {
-                    usd: [(
-                        key.into(),
-                        Rate {
-                            units: 7,
-                            exponent: 9,
-                            per: 1,
-                        },
-                    )]
-                    .into(),
-                    ..Pricing::default()
-                },
-            })
-        });
+        let models = list(
+            &choices,
+            &kind,
+            MediaPrivacy::RemoteAllowed,
+            same,
+            |p, m| {
+                assert_eq!((p, m), (provider, model));
+                Some(CatalogEntry {
+                    decommissioned: false,
+                    wire_api: None,
+                    price_states: BTreeMap::new(),
+                    pricing: Pricing {
+                        usd: [(
+                            key.into(),
+                            Rate {
+                                units: 7,
+                                exponent: 9,
+                                per: 1,
+                            },
+                        )]
+                        .into(),
+                        ..Pricing::default()
+                    },
+                })
+            },
+        );
         assert_eq!(models.len(), 1);
         let model_json = serde_json::to_value(&models[0]).unwrap();
         assert_eq!(model_json["provider"], provider);
@@ -369,7 +386,7 @@ mod tests {
             0,
             MediaEngineChoice::new("example-local", "speaker", true, MediaBilling::Free),
         );
-        let local = list(&choices, &kind, MediaPrivacy::LocalOnly, |_, _| {
+        let local = list(&choices, &kind, MediaPrivacy::LocalOnly, same, |_, _| {
             panic!("no price read")
         });
         let local = serde_json::to_value(local).unwrap();
@@ -379,7 +396,13 @@ mod tests {
             "prices":{},"limits":{},"typical_output":{"count":1,"aspect_ratio":"1:1"}}])
         );
 
-        let allowed = list(&choices, &kind, MediaPrivacy::RemoteAllowed, |_, _| None);
+        let allowed = list(
+            &choices,
+            &kind,
+            MediaPrivacy::RemoteAllowed,
+            same,
+            |_, _| None,
+        );
         let allowed = serde_json::to_value(allowed).unwrap();
         assert_eq!(allowed.as_array().unwrap().len(), 2);
         assert_eq!(allowed[1]["provider"], "openai");
@@ -392,11 +415,13 @@ mod tests {
     fn speech_engines_without_a_declared_voice_are_not_listed_or_priced() {
         let kind = Kind::Synthesize;
         let choices = answer(&kind, "fixture", "speaker");
-        assert!(
-            list(&choices, &kind, MediaPrivacy::RemoteAllowed, |_, _| panic!(
-                "no price read"
-            ))
-            .is_empty()
-        );
+        assert!(list(
+            &choices,
+            &kind,
+            MediaPrivacy::RemoteAllowed,
+            same,
+            |_, _| panic!("no price read")
+        )
+        .is_empty());
     }
 }

@@ -16,11 +16,13 @@ use cortexkit_role_agent_orchestrator::{
     AWAITED_WORK, AWAITED_WORK_CARD,
 };
 use cortexkit_role_budget::{MediaSpend, MediaUse, VerdictRequest};
-use cortexkit_role_media::bias::MediaPrivacy;
+use cortexkit_role_media::{bias::MediaPrivacy, describe::Engine};
 use cortexkit_role_routing::{
     capabilities::MEDIA_CHOICES,
     describe::RoleDescribe,
-    media_choices::{check_media_choices, MediaChoicesAnswer, MediaChoicesRequest},
+    media_choices::{
+        check_media_choices, MediaChoicesAnswer, MediaChoicesRequest, MediaEngineChoice,
+    },
     ops::{ROLE_DESCRIBE, ROUTE_MEDIA_CHOICES},
     wire::read_reply,
 };
@@ -286,6 +288,7 @@ impl MediaTools {
                     &choices,
                     &kind.kind(),
                     self.privacy(kind),
+                    |choice| self.runnable(kind, choice).map(|engine| engine.provider),
                     |provider, model| self.entry(provider, model),
                 );
                 Ok(json!({"kind":kind,"models":models}))
@@ -322,6 +325,21 @@ impl MediaTools {
             .privacy
             .get(&kind.kind())
             .map_or(MediaPrivacy::RemoteAllowed, |rule| rule.media)
+    }
+
+    /// The engine of this module that serves a choice routing listed.
+    fn runnable(&self, kind: MediaKind, choice: &MediaEngineChoice) -> Option<Engine> {
+        self.bindings
+            .read()
+            .ok()?
+            .iter()
+            .find(|binding| {
+                binding.engine.kind == kind.kind()
+                    && binding.engine.model == choice.model
+                    && binding.account_provider == choice.provider
+                    && binding.engine.local == choice.local
+            })
+            .map(|binding| binding.engine.clone())
     }
 
     pub(super) fn entry(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
@@ -387,19 +405,7 @@ impl MediaTools {
         if privacy == MediaPrivacy::LocalOnly && !choice.local {
             return Err(Code::PrivacyLocalOnly.into());
         }
-        let engine = self
-            .bindings
-            .read()
-            .map_err(|_| Code::TaskUnavailable)?
-            .iter()
-            .find(|binding| {
-                binding.engine.kind == kind.kind()
-                    && binding.engine.model == model
-                    && binding.account_provider == provider
-                    && binding.engine.local == choice.local
-            })
-            .map(|binding| binding.engine.clone())
-            .ok_or(Code::EngineUnavailable)?;
+        let engine = self.runnable(kind, choice).ok_or(Code::EngineUnavailable)?;
         let provider = provider.to_owned();
         let model = model.to_owned();
         let (input, count, output) = if kind == MediaKind::Transcription {

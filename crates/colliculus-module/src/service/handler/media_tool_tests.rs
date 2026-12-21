@@ -101,6 +101,7 @@ struct Fake {
     without_card_tag: AtomicBool,
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
+    choices: Mutex<Option<Vec<MediaEngineChoice>>>,
     block_open: AtomicBool,
     entered: Notify,
     resume: Notify,
@@ -290,6 +291,9 @@ impl PeerTransport for Fake {
                     self.engine.local,
                     MediaBilling::PerUse,
                 ));
+                if let Some(engines) = self.choices.lock().unwrap().clone() {
+                    answer.engines = engines;
+                }
                 return Ok(reply_body(&answer).unwrap());
             }
             "route.select" => {
@@ -562,6 +566,7 @@ impl Fixture {
             without_card_tag: AtomicBool::new(false),
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
+            choices: Mutex::default(),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -1769,6 +1774,54 @@ async fn a_program_spends_nothing_when_its_chat_cannot_be_identified() {
     }
     assert_eq!(f.events(), ["scope.describe"]);
     assert_eq!(f.rows(), 0);
+}
+
+#[tokio::test]
+async fn the_model_list_prices_account_providers_and_skips_engines_of_other_modules() {
+    // Routing lists an engine by the provider its key is declared under, which
+    // for OpenAI differs from the provider the catalog prices it under.
+    let f = Fixture::for_engine(
+        Engine::new(
+            Kind::Image,
+            "openai".into(),
+            "gpt-image-2.6-flare".into(),
+            false,
+            vec!["image/png".into()],
+            LatencyClass::Interactive,
+        )
+        .with_sizes(vec!["1024x1024".into()]),
+        true,
+        Some((
+            "rate.output_image",
+            Rate {
+                units: 7,
+                exponent: 9,
+                per: 1,
+            },
+        )),
+        vec![],
+    );
+    f.bindings.write().unwrap()[0].account_provider = "openai-platform".into();
+    *f.fake.choices.lock().unwrap() = Some(vec![
+        MediaEngineChoice::new("local", "another-module", true, MediaBilling::Free),
+        MediaEngineChoice::new(
+            "openai-platform",
+            "gpt-image-2.6-flare",
+            false,
+            MediaBilling::PerUse,
+        ),
+    ]);
+    let (code, answer) = f
+        .head("media", json!({"action":"models","kind":"image"}))
+        .await;
+    assert_eq!(code, None);
+    let [model] = answer["models"].as_array().unwrap().as_slice() else {
+        panic!("expected only this module's engine: {answer}")
+    };
+    assert_eq!(model["provider"], "openai-platform");
+    assert_eq!(model["typical_output"]["size"], "1024x1024");
+    assert_eq!(model["prices"]["rate.output_image"]["units"], 7);
+    assert_eq!(model["est_cost_nanos"], 11_648);
 }
 
 #[tokio::test]

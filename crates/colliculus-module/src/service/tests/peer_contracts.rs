@@ -143,7 +143,13 @@ fn routing_media_choices_served_replies_project_into_the_listing() {
             serde_json::from_value(pair["reply"]["result"].clone()).unwrap();
         check_media_choices(&request, &answer).unwrap();
         assert_eq!(!answer.engines.is_empty(), listed);
-        let models = list(&answer, &kind, MediaPrivacy::RemoteAllowed, |_, _| None);
+        let models = list(
+            &answer,
+            &kind,
+            MediaPrivacy::RemoteAllowed,
+            |choice| Some(choice.provider.clone()),
+            |_, _| None,
+        );
         if kind != Kind::Synthesize {
             assert_eq!(models.len(), answer.engines.len());
         }
