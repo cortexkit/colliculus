@@ -17,3 +17,5 @@ Engines that run on this computer stay in Synapse, and engines on the phone stay
 in the phone app. All three serve the same media contract, published from the
 commons repository as `cortexkit-role-media`, with its conformance kit
 `cortexkit-role-media-conformance`.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).

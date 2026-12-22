@@ -1,0 +1,57 @@
+# Security
+
+## Reporting a vulnerability
+
+Report vulnerabilities privately through GitHub's private vulnerability
+reporting for this repository. Open the repository's **Security** tab, choose
+**Report a vulnerability**, and submit a private report:
+
+https://github.com/cortexkit/colliculus/security/advisories/new
+
+Include the affected commit (`ck-colliculus --version`), the platform, the
+steps to reproduce it and what an attacker gains. Remove provider keys,
+recordings, transcripts and other private content from logs and examples. Do
+not open a public issue, pull request or discussion for an unpatched
+vulnerability.
+
+## Threat model
+
+Voice and Media (`ck-colliculus`) sends a person's audio, text and images to AI
+providers and spends money with that person's provider keys. It runs as a module
+supervised by the local CortexKit daemon, in the user's own account.
+
+### What it trusts
+
+- **The local daemon** names each caller. Voice and Media doesn't take a
+  caller's identity from the request. An agent id that an app sends with a job
+  only labels its cost and never grants access.
+- **The user's account and operating system.** A program that runs as the same
+  user can read the user's files and inspect processes. Voice and Media doesn't
+  defend against that.
+
+### What it defends
+
+- **Provider keys.** They are read from Credential Vault for each request, held
+  only in memory, and never written to disk or logged. A key is sent only to an
+  address that Credential Vault allows for it, checked again just before
+  sending.
+- **Spending.** Without a valid approval from AI Model Routing, no key is read
+  and nothing is sent to a provider. With Spending Tracker installed, a Fonso's
+  own request for images, video, speech or a transcript also needs the
+  Tracker's decision, and is refused when the Tracker doesn't answer. A
+  person's own voice messages, dictation and calls go ahead in that case, so a
+  spending limit doesn't hold for them during a Tracker outage.
+- **Privacy choices.** Audio that the user keeps on their devices is not sent to
+  a cloud engine. Names go with a recording only if the user allows it.
+- **Results and recordings.** Each caller reads only its own jobs, and a Fonso
+  only its own media tasks. The store, `media.sqlite`, is readable only by the
+  user. It isn't encrypted, so protect the computer's disk. Uploads and results
+  are deleted at least one hour after the job ends and they were last read.
+- **Calls.** A call key is short-lived and bound to one call. The permission to
+  read and write in a Fonso's chat lasts only as long as the call.
+
+All of a user's own paired devices count as one caller: one phone can read a job
+of another if it knows the job's random id.
+
+The [module page](docs/module/colliculus.md#security) says what leaves the
+computer and what is stored.
