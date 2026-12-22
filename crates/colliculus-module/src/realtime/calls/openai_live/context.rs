@@ -1,7 +1,7 @@
 //! What a GPT-Live session knows when it starts: its instructions (the
 //! split-brain prompt, the board and the newest summaries) and the recent
-//! conversation as its opening input. Both have vendor limits, measured here
-//! with a local token count.
+//! conversation as its opening input. OpenAI refuses the whole session when
+//! either is over its token limit, so both are cut to fit first.
 
 use super::super::{Calls, Refusal};
 use colliculus_core::context::{Board, FrontRecent};
@@ -48,13 +48,29 @@ impl Calls {
     }
 }
 
-/// A local token count that never runs below the vendor's: three UTF-8 bytes
-/// per token, or two tokens per non-ASCII character when that is more, so
-/// Japanese, Korean and Chinese text is not undercounted.
+/// Tokens of `text` by OpenAI's published o200k tokenizer, plus 2 percent
+/// because OpenAI doesn't say which tokenizer its limits use. An estimate by
+/// length doesn't work: ids, numbers and markup need far more tokens per byte
+/// than prose.
 pub(super) fn tokens(text: &str) -> u64 {
-    let bytes = text.len() as u64;
-    let non_ascii = text.chars().filter(|c| !c.is_ascii()).count() as u64;
-    bytes.div_ceil(3).max(2 * non_ascii)
+    let counted = cortexkit_tokens::count(cortexkit_tokens::Family::O200k, text)
+        // Never happens for o200k; no text has more tokens than bytes.
+        .unwrap_or(text.len() as u64);
+    counted + counted.div_ceil(50)
+}
+
+/// The first of `candidates`, ordered from longest text to shortest, whose text
+/// fits. Counting is slow for long texts, so this halves the range instead of
+/// trying each one. A shorter text can count a token more than a longer one at
+/// the cut, hence the check of the neighbours after it.
+pub(super) fn first_fitting<'a>(
+    candidates: &[usize],
+    limit: u64,
+    text: impl Fn(usize) -> std::borrow::Cow<'a, str>,
+) -> Option<usize> {
+    let fits = |candidate| tokens(&text(candidate)) <= limit;
+    let first = candidates.partition_point(|&candidate| !fits(candidate));
+    candidates[first..].iter().copied().find(|&c| fits(c))
 }
 
 pub(super) fn start(agent: &str, pack: &FrontPack) -> (String, String) {
@@ -137,22 +153,18 @@ fn cut_end(text: &str, limit: u64) -> &str {
     if tokens(text) <= limit {
         return text;
     }
-    for (end, _) in text.rmatch_indices('\n') {
-        if tokens(&text[..end]) <= limit {
-            return &text[..end];
-        }
+    let line_ends: Vec<usize> = text.rmatch_indices('\n').map(|(end, _)| end).collect();
+    if let Some(end) = first_fitting(&line_ends, limit, |end| text[..end].into()) {
+        return &text[..end];
     }
-    // The count only grows with the text, so the fitting ends form a prefix.
-    let ends: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    let fitting = ends.partition_point(|&end| tokens(&text[..end]) <= limit);
-    &text[..ends[fitting.saturating_sub(1)]]
+    let ends: Vec<usize> = text.char_indices().rev().map(|(index, _)| index).collect();
+    &text[..first_fitting(&ends, limit, |end| text[..end].into()).unwrap_or(0)]
 }
 
 /// The longest end of `text` within `limit` tokens, cut at a character boundary.
 fn keep_end(text: &str, limit: u64) -> &str {
     let starts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
-    let first = starts.partition_point(|&start| tokens(&text[start..]) > limit);
-    starts.get(first).map_or("", |&start| &text[start..])
+    first_fitting(&starts, limit, |start| text[start..].into()).map_or("", |start| &text[start..])
 }
 
 fn history(lines: &str) -> String {
@@ -173,11 +185,9 @@ fn fit_history(lines: &str) -> String {
         }
         offset += physical.len() + 1;
     }
-    for start in starts {
-        let text = history(&lines[start..]);
-        if tokens(&text) <= INPUT_MAX {
-            return text;
-        }
+    if let Some(start) = first_fitting(&starts, INPUT_MAX, |start| history(&lines[start..]).into())
+    {
+        return history(&lines[start..]);
     }
     // Even the newest line alone is too long: keep its end.
     let room = INPUT_MAX.saturating_sub(tokens(&history("")));
@@ -203,14 +213,30 @@ mod tests {
     }
 
     #[test]
-    fn token_count_is_three_bytes_or_two_per_non_ascii_character() {
+    fn token_count_is_high_enough_for_ids_and_markup() {
         assert_eq!(tokens(""), 0);
-        assert_eq!(tokens("abcd"), 2);
-        assert_eq!(tokens("abc"), 1);
-        // Three bytes per Japanese character would give 3; two per character gives 6.
-        assert_eq!(tokens("日本語"), 6);
-        // Mixed: 9 bytes (3), one non-ASCII scalar (2).
-        assert_eq!(tokens("abcdefgé"), 3);
+        // OpenAI refused instructions made of this text at three bytes a token.
+        let text = "## 5-6 \u{b7} Parser\nFixed it.\n".repeat(100);
+        assert!(
+            tokens(&text) > text.len() as u64 * 2 / 5,
+            "{}",
+            tokens(&text)
+        );
+    }
+
+    #[test]
+    fn a_long_chat_is_cut_with_few_counts() {
+        let lines: Vec<usize> = (0..5_000).collect();
+        let counted = std::cell::Cell::new(0);
+        let kept = first_fitting(&lines, 100, |start| {
+            counted.set(counted.get() + 1);
+            "word ".repeat(5_000 - start).into()
+        });
+        assert!(
+            kept.is_some_and(|start| (4_895..4_910).contains(&start)),
+            "{kept:?}"
+        );
+        assert!(counted.get() < 20, "{}", counted.get());
     }
 
     #[test]
@@ -238,7 +264,7 @@ mod tests {
 
     #[test]
     fn long_instructions_drop_oldest_summaries_then_cut_the_board_never_the_prompt() {
-        let summary = |tag: &str| format!("{tag} {}", "x".repeat(30_000));
+        let summary = |tag: &str| format!("{tag} {}", "step ".repeat(9_000));
         let summaries = vec![summary("oldest"), summary("middle"), summary("newest")];
         let (instructions, _) = start("Aster", &pack(summaries, "", 1));
         assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
@@ -249,7 +275,7 @@ mod tests {
         let (instructions, _) = start("Aster", &pack(vec![summary("only")], "", 4_000));
         assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
         assert!(instructions.starts_with(&prompt("Aster")));
-        assert!(!instructions.contains("only x"));
+        assert!(!instructions.contains("only step"));
         assert!(instructions.contains("Board item number 0"));
         assert!(!instructions.contains("Board item number 3999"));
         assert!(instructions.ends_with("words"));
@@ -274,5 +300,101 @@ mod tests {
         );
         assert!(tokens(&history) <= INPUT_MAX);
         assert!(history.ends_with('語'));
+    }
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod live {
+    use super::*;
+    use colliculus_engines::{
+        engine::{AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyRule},
+        openai_live::{
+            Command, CreateRequest, JoinRequest, LiveEvent, OpenaiLive, OpenaiLiveEngine,
+        },
+    };
+    use serde_json::json;
+    use std::time::Duration;
+
+    /// Operator-only: opens, joins and closes a real session with the request a
+    /// call sends, because a stand-in accepts any shape. Reads the OpenAI API key
+    /// from stdin and a WebRTC offer from the file `COLLICULUS_LIVE_OFFER` names.
+    #[tokio::test]
+    #[ignore = "talks to OpenAI with a real key and may cost a few cents"]
+    async fn openai_accepts_the_session_a_call_opens() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut key = String::new();
+        std::io::stdin().read_line(&mut key).unwrap();
+        let offer =
+            std::fs::read_to_string(std::env::var("COLLICULUS_LIVE_OFFER").unwrap()).unwrap();
+        let credential = EngineCredential::new(
+            key.trim().as_bytes(),
+            AuthDescriptor {
+                header: "Authorization".into(),
+                scheme: AuthScheme::Bearer,
+            },
+            InvalidKeyRule::Never,
+        )
+        .with_hosts(vec!["api.openai.com".into()]);
+        let base_url = "https://api.openai.com/v1";
+        // Long enough to reach both of the vendor's token limits.
+        let pack: FrontPack = serde_json::from_value(json!({
+            "version": "front-v1", "persona": "Invented", "memories": [], "board": {},
+            "recent": {"summaries": vec!["## 5-6 \u{b7} Parser\nFixed it.\n".repeat(100); 40],
+                       "lines": "[7] U: Thanks, the parser works now.\n".repeat(2000)},
+            "built_at_ms": 1, "privacy": {},
+        }))
+        .unwrap();
+        let (instructions, history) = start("Invented", &pack);
+        assert!(tokens(&instructions) > INSTRUCTIONS_MAX / 2 && !history.is_empty());
+        let engine = OpenaiLive::new(Duration::from_secs(30));
+        let created = engine
+            .create(CreateRequest {
+                base_url,
+                credential: &credential,
+                instructions: &instructions,
+                history: &history,
+                voice: &crate::config::Config::default().call_voice_gpt_live,
+                offer_sdp: &offer,
+            })
+            .await
+            .expect("create");
+        println!(
+            "created; answer has {} bytes",
+            created.answer_sdp.expose().len()
+        );
+        let mut connection = engine
+            .join(JoinRequest {
+                base_url,
+                credential: &credential,
+                session_id: &created.session_id,
+            })
+            .await
+            .expect("join");
+        let sender = connection.sender();
+        for command in [
+            Command::Thinking {
+                delegation_id: None,
+                content: "The board has one open item.".into(),
+            },
+            Command::Close,
+        ] {
+            sender.send(command).await.expect("send");
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = connection.next_event().await {
+                match event {
+                    LiveEvent::Closed { reason, usage } => {
+                        println!("closed reason={reason:?} usage={usage:?}");
+                        return true;
+                    }
+                    LiveEvent::Other { kind, event } => {
+                        println!("event {kind} error={:?}", event.pointer("/error/message"));
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(closed, Ok(true), "the session was not closed cleanly");
     }
 }

@@ -2,7 +2,7 @@
 //! [`APPEND_MAX`] tokens by the local count in [`tokens`], so longer text is
 //! split into several appends, or cut with a pointer to the chat.
 
-use super::context::tokens;
+use super::context::{first_fitting, tokens};
 
 /// OpenAI's limit on the `content` of one thinking or commentary append.
 pub(super) const APPEND_MAX: u64 = 500;
@@ -16,28 +16,19 @@ fn cut_point(text: &str, limit: u64) -> usize {
     if tokens(text) <= limit {
         return text.len();
     }
-    let fits = |end: usize| end > 0 && tokens(&text[..end]) <= limit;
-    if let Some((end, _)) = text.rmatch_indices('\n').find(|(end, _)| fits(*end)) {
-        return end;
-    }
-    if let Some((end, _)) = text
-        .char_indices()
-        .rev()
-        .find(|(end, c)| c.is_whitespace() && fits(*end))
-    {
-        return end;
-    }
-    // The count only grows with the text, so the fitting ends form a prefix.
-    let ends: Vec<usize> = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .skip(1)
-        .collect();
-    let fitting = ends.partition_point(|&end| tokens(&text[..end]) <= limit);
-    match fitting {
-        0 => text.chars().next().map_or(0, char::len_utf8),
-        n => ends[n - 1],
-    }
+    let last_cut = |cut_at: fn(char) -> bool| {
+        let ends: Vec<usize> = text
+            .char_indices()
+            .rev()
+            .filter(|&(end, c)| end > 0 && cut_at(c))
+            .map(|(end, _)| end)
+            .collect();
+        first_fitting(&ends, limit, |end| text[..end].into())
+    };
+    last_cut(|c| c == '\n')
+        .or_else(|| last_cut(char::is_whitespace))
+        .or_else(|| last_cut(|_| true))
+        .unwrap_or_else(|| text.chars().next().map_or(0, char::len_utf8))
 }
 
 /// Splits text for the voice into appends of at most [`APPEND_MAX`] tokens,
@@ -129,7 +120,7 @@ mod tests {
     fn short_text_is_one_append_and_long_text_splits_at_line_breaks() {
         assert_eq!(split("  Restart the build.  "), ["Restart the build."]);
         assert!(split(" \n ").is_empty());
-        let line = "x".repeat(900);
+        let line = ["word"; 300].join(" ");
         let text = format!("{line}\n{line}\n{line}");
         let pieces = split(&text);
         // Each line is 300 tokens, so only one fits per append.
@@ -145,9 +136,9 @@ mod tests {
         assert!(pieces.iter().all(|piece| piece.ends_with("word")));
         assert_eq!(normalized(&pieces.join(" ")), normalized(&words));
 
-        let unbroken = "語".repeat(400);
+        let unbroken = "語".repeat(1_500);
         let pieces = split(&unbroken);
-        assert_eq!(pieces.len(), 2);
+        assert!(pieces.len() > 1);
         assert!(pieces.iter().all(|piece| tokens(piece) <= APPEND_MAX));
         assert_eq!(pieces.concat(), unbroken);
     }

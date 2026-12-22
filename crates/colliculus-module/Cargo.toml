@@ -34,6 +34,7 @@ async-nats.workspace = true
 cortexkit-role-agent-orchestrator.workspace = true
 cortexkit-role-media.workspace = true
 cortexkit-role-budget.workspace = true
+cortexkit-tokens.workspace = true
 cortexkit-role-media-conformance = { workspace = true, optional = true }
 cortexkit-role-routing.workspace = true
 cortexkit-role-llm-runner.workspace = true

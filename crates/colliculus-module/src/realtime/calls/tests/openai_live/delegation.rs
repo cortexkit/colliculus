@@ -208,9 +208,7 @@ fn turn_wake() -> Wake {
 }
 
 fn tokens(text: &str) -> u64 {
-    (text.len() as u64)
-        .div_ceil(3)
-        .max(2 * text.chars().filter(|c| !c.is_ascii()).count() as u64)
+    cortexkit_tokens::count(cortexkit_tokens::Family::O200k, text).unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -218,7 +216,7 @@ async fn a_request_waits_for_the_persons_words_and_its_answer_is_said_in_appends
     let f = joined().await;
     let mut watch = watch(&f);
     let lines: Vec<String> = (1..=3)
-        .map(|n| format!("{n}{}", " word".repeat(200)))
+        .map(|n| format!("{n}{}", " word".repeat(300)))
         .collect();
     f.runner
         .script("session.fork_ask", vec![answer(&lines.join("\n"))]);

@@ -166,6 +166,14 @@ impl OpenaiLiveEngine for OpenaiLive {
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             let code = common::provider_code(body.pointer("/error/code"));
+            // Names the refused field. OpenAI's message isn't logged, because it
+            // can quote the request, which holds the person's context.
+            tracing::warn!(
+                status = status.as_u16(),
+                code = code.as_deref().unwrap_or_default(),
+                param = common::provider_code(body.pointer("/error/param")).unwrap_or_default(),
+                "OpenAI refused to open a GPT-Live session"
+            );
             let invalid_key = request.credential.invalid_key.matches(
                 status.as_u16(),
                 &body,

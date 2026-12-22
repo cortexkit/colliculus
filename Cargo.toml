@@ -20,6 +20,8 @@ cortexkit-bus-naming = "=0.4.5"
 async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-agent-orchestrator = "=0.3.0"
 cortexkit-role-budget = "=0.1.10"
+# Only the o200k vocabulary, which is always built in.
+cortexkit-tokens = { version = "=0.2.1", default-features = false }
 cortexkit-role-media = "=0.2.2"
 cortexkit-role-media-conformance = "=0.2.19"
 cortexkit-role-routing = "=0.9.1"
