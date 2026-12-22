@@ -338,8 +338,9 @@ This section applies only to `voice_front`. Dictation retains the preceding
 section's exact mint body, terminal-error behavior and observed response usage.
 Fixtures live in `openai/realtime/tests/voice.rs`, with a source URL beside each
 wire shape. They are local HTTP/WebSocket fakes, not evidence from a live voice
-session. Production declares this model only with the voice-front runtime and
-its two-model usage accounting present.
+session. Production does not offer this model for calls: no compiled row declares
+it. The voice-front code for it stays because the media conformance kit drives it
+with a test engine. Dictation still uses it as its session model.
 
 ### 1. Mint configuration and the nested transcription ambiguity
 
@@ -508,6 +509,9 @@ states: “The maximum duration of a Realtime session is **60 minutes**.” This
 the generic session limit, not the token lifetime or a separate nested-ASR limit.
 
 ### 6. Operator live-smoke checklist
+
+This checklist needs a build that offers `gpt-realtime-2.1` for calls. The
+compiled rows do not.
 
 Only the phone opens voice-front calls. An operator using a Direct client
 (a daemon connection without a module launch identity) is not the phone's

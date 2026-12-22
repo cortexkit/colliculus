@@ -206,7 +206,7 @@ impl Calls {
                 .find(|row| row.engine.kind == Kind::Realtime && row.engine.model == model)
                 .and_then(|row| row.transcription_model.as_deref())
                 .ok_or_else(storage)?,
-            &self.inputs.config.call_voice_openai,
+            colliculus_engines::openai::realtime::DEFAULT_VOICE,
             &agent,
             &pack,
         );

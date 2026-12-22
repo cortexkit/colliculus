@@ -474,11 +474,14 @@ The shipped OpenAI declarations distinguish stream and token work:
 | --- | --- | --- | --- |
 | `stream_transcribe` | `openai` | `gpt-live-transcribe` | computer transcription stream |
 | `realtime` | `openai` | `gpt-live-transcribe` | dictation token/call |
-| `realtime` | `openai` | `gpt-realtime-2.1` | voice-front token/call |
+| `realtime` | `openai` | `gpt-live-1.2` | voice-front token/call |
 
 The first two price against the same Fusiform row's `rate.input_audio.per_second`.
-The voice-front row declares all six token rate keys and names
-`gpt-live-transcribe` as its transcription model for seconds pricing and usage.
+The voice-front row declares `rate.input_audio.per_second` and
+`rate.input_video.per_second`, and names no transcription model. No compiled row
+uses the `openai_realtime` voice front: `gpt-realtime-2.1` is not offered for
+calls. That code path stays because the media conformance kit drives a voice
+front over it with a test engine.
 Realtime formats are informative call audio. Identity/duplicate checks use
 `(kind, provider, model)`, so these are distinct engines. The token consumer
 names are `colliculus.dictation_token` and `colliculus.voice_front_token`, both

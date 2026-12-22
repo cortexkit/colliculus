@@ -18,7 +18,7 @@ mod schema;
 pub(crate) use managed::{declaration, review, Applied};
 pub(crate) use migration::migrate_legacy_settings;
 
-pub(crate) const DEFAULT_CALL_MODEL: &str = "openai/gpt-realtime-2.1";
+pub(crate) const DEFAULT_CALL_MODEL: &str = GPT_LIVE_CALL_MODEL;
 pub(crate) const GEMINI_CALL_MODEL: &str = "google/gemini-live-1";
 pub(crate) const GPT_LIVE_CALL_MODEL: &str = "openai/gpt-live-1.2";
 
@@ -34,7 +34,6 @@ pub struct Config {
     pub transcribe_concurrency: usize,
     pub realtime_concurrency: usize,
     pub call_model: String,
-    pub call_voice_openai: String,
     pub call_voice_gemini: String,
     pub call_voice_gpt_live: String,
     pub queue_depth: usize,
@@ -102,7 +101,6 @@ impl Default for Config {
             transcribe_concurrency: 2,
             realtime_concurrency: 4,
             call_model: DEFAULT_CALL_MODEL.into(),
-            call_voice_openai: "marin".into(),
             call_voice_gemini: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gpt_live: colliculus_engines::openai_live::DEFAULT_VOICE.into(),
             queue_depth: 32,
