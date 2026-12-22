@@ -106,6 +106,7 @@ struct Fake {
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
     choices: Mutex<Option<Vec<MediaEngineChoice>>>,
+    trust: Arc<crate::catalog::fake::ScriptedTrust>,
     block_open: AtomicBool,
     entered: Notify,
     resume: Notify,
@@ -571,6 +572,7 @@ impl Fixture {
             .unwrap();
         if let Some((key, rate)) = rate {
             let answer = CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: None,
                 value: CatalogValue::Entry(PriceEntry {
                     decommissioned: false,
@@ -612,6 +614,7 @@ impl Fixture {
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
             choices: Mutex::default(),
+            trust: crate::catalog::fake::ScriptedTrust::verified(),
             block_open: AtomicBool::new(false),
             entered: Notify::new(),
             resume: Notify::new(),
@@ -646,6 +649,7 @@ impl Fixture {
         let catalog = Arc::new(CatalogService::new(
             store.clone(),
             Arc::new(CatalogClient::new(self.fake.clone())),
+            self.fake.trust.clone(),
         ));
         let tools = MediaTools::new(
             media_tools::admission::Inputs {
@@ -1157,6 +1161,7 @@ async fn restart_delivers_the_paid_output_but_rechecks_price_and_privacy_before_
                 PROVIDER,
                 MODEL,
                 &CatalogAnswer {
+                    trust_id: None,
                     resolved_at_ms: None,
                     value: CatalogValue::Entry(PriceEntry {
                         decommissioned: false,
@@ -2196,6 +2201,34 @@ async fn media_rejects_arguments_from_other_actions() {
         assert_eq!(detail, json!({"field":field,"retryable":false}));
     }
     assert!(f.events().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_says_when_the_model_catalog_is_the_cause() {
+    for (withdrawn, expected, retryable) in [
+        (true, "catalog_withdrawn", false),
+        (false, "catalog_unchecked", true),
+    ] {
+        for unlisted in [false, true] {
+            let f = Fixture::new(false, true, true, vec![]);
+            if withdrawn {
+                f.fake.trust.withdraw();
+            } else {
+                f.fake
+                    .trust
+                    .set_file(Err(std::io::ErrorKind::PermissionDenied));
+            }
+            if unlisted {
+                // Routing no longer lists a cloud engine this module withdrew.
+                *f.fake.choices.lock().unwrap() = Some(vec![]);
+            }
+            let (error, detail) = f.image().await;
+            assert_eq!(error.as_deref(), Some(expected));
+            assert_eq!(detail["retryable"], retryable);
+            assert_eq!(f.rows(), 0);
+            assert!(!f.events().contains(&"media.verdict".to_owned()));
+        }
+    }
 }
 
 #[tokio::test]

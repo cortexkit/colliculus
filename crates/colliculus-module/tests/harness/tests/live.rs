@@ -18,6 +18,7 @@ fn local_vendor(subject: &Harness, base: &str) {
         "openai",
         "gpt-live-transcribe",
         &CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),

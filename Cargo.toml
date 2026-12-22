@@ -27,7 +27,10 @@ cortexkit-role-llm-runner-conformance = "=0.19.13"
 cortexkit-role-tool-display = "=0.1.17"
 cortexkit-role-tool-provider = "=0.15.33"
 cortexkit-claustrum-client = "=0.21.0"
-fusiform-protocol = "=0.59.0"
+# The default feature turns on serde_json's arbitrary precision for the whole
+# build, which stops untagged types from reading fractions; prices and trust
+# work without it.
+fusiform-protocol = { version = "=0.110.0", default-features = false }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json", "multipart"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

@@ -5,6 +5,9 @@ use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 #[derive(Debug, PartialEq)]
 pub enum Wake {
     Catalog,
+    /// Model Catalog's trust file changed. The event's state and id are not
+    /// acted on; the file is read again.
+    CatalogTrust,
     /// The agent whose board changed, and the board's change counter.
     Board {
         agent: String,
@@ -25,6 +28,11 @@ impl Wake {
                     serde_json::from_slice(&event.body).map_err(|_| "catalog_payload")?;
                 body["catalog_version"].as_u64().ok_or("catalog_version")?;
                 Ok(Self::Catalog)
+            }
+            ("fusiform", "catalog_trust") => {
+                serde_json::from_slice::<fusiform_protocol::CatalogTrustEvent>(&event.body)
+                    .map_err(|_| "catalog_trust_payload")?;
+                Ok(Self::CatalogTrust)
             }
             // Update readers before publishers rename prefrontal-core to prefrontal.
             // Keep both names until every publisher has switched, then drop the old one.
@@ -71,7 +79,7 @@ impl Wake {
 
     pub fn matches(&self, agent: &str, head: &HeadSession) -> bool {
         match self {
-            Self::Catalog => false,
+            Self::Catalog | Self::CatalogTrust => false,
             Self::Board { agent: changed, .. } => changed == agent,
             Self::Memory => true,
             Self::Turn(reference) => {

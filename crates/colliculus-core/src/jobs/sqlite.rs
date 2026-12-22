@@ -1086,9 +1086,9 @@ impl Jobs {
             } else {
                 budget::mint_request_id()
             };
-            let estimate = self.0.estimator.as_ref().map_or(0, |source| {
+            let estimate = self.0.estimator.as_ref().map_or(Ok(0), |source| {
                 source.estimate(&engine, &request, decoded_duration_ms)
-            });
+            })?;
             let verdict = budget
                 .check(attribution.request(
                     request_id.clone(),

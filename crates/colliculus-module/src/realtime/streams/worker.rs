@@ -17,6 +17,8 @@ pub(super) struct Run {
     pub request: StreamRequest,
     pub binding: EngineBinding,
     pub base: String,
+    /// The trust period `base` was read in.
+    pub trust_id: Option<String>,
     pub adapter: Arc<dyn StreamEngine>,
     pub live: Arc<Live>,
     pub cancelled: watch::Receiver<bool>,
@@ -79,6 +81,14 @@ impl Run {
 }
 
 impl Streams {
+    async fn permit_send(&self, trust_id: Option<&str>) -> Result<(), Refusal> {
+        self.inputs
+            .catalog
+            .permit_send(trust_id)
+            .await
+            .map_err(|error| engine_unavailable(error.reason()))
+    }
+
     pub(super) async fn run(&self, mut run: Run) -> Result<StreamAnswer, Refusal> {
         let conversation = format!(
             "stream:{:x}",
@@ -165,6 +175,7 @@ impl Streams {
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
                 return Err(lapsed(None));
             }
+            self.permit_send(run.trust_id.as_deref()).await?;
             let credential = self
                 .inputs
                 .vault
@@ -185,6 +196,9 @@ impl Streams {
             if !allowed {
                 return Err(scope_mismatch("host_not_allowed"));
             }
+            // Asked again after the key read, and before the usage record, so
+            // a refused stream leaves none.
+            self.permit_send(run.trust_id.as_deref()).await?;
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
                 return Err(lapsed(None));
             }
@@ -462,18 +476,29 @@ impl Streams {
         let mut bytes = 0u64;
         let mut ending = false;
         let mut end_deadline = None;
-        let mut spend_failure = None;
+        // Set when this module ends the stream itself, by the spending limit
+        // or by a withdrawn catalog.
+        let mut stop_failure = None;
         let live = run.live.clone();
         loop {
             let now = self.inputs.clock.now_ms();
             if now >= admission.pin.lease_valid_until_ms {
-                if spend_failure.is_some() {
-                    return spend_failure;
+                if stop_failure.is_some() {
+                    return stop_failure;
                 }
                 return Some(outcome::refusal(lapsed(lease.last_code.as_deref())));
             }
             if !ending {
-                if let Some(hold) = run.budget_hold.as_mut().filter(|hold| hold.due(now)) {
+                let mut stop = self
+                    .inputs
+                    .catalog
+                    .withdrawn()
+                    .then(crate::realtime::withdrawn_failure);
+                if let Some(hold) = run
+                    .budget_hold
+                    .as_mut()
+                    .filter(|hold| stop.is_none() && hold.due(now))
+                {
                     match hold.extend(now).await {
                         Ok(Some(id)) => {
                             if let Err(error) = self
@@ -485,26 +510,28 @@ impl Streams {
                         }
                         Ok(None) => {}
                         Err(limit) => {
-                            let failure = budget::failure(&limit, self.inputs.clock.now_ms());
-                            // Stop accepting audio, but flush final text from audio
-                            // the vendor already received before closing the session.
-                            ending = true;
-                            run.live.audio.lock().unwrap().close();
-                            let grace = self.timeout().min(Duration::from_secs(5));
-                            let deadline = tokio::time::Instant::now() + grace;
-                            if !matches!(
-                                tokio::time::timeout_at(deadline, session.end_input()).await,
-                                Ok(Ok(()))
-                            ) {
-                                return Some(failure);
-                            }
-                            spend_failure = Some(failure);
-                            end_deadline = Some(deadline);
+                            stop = Some(budget::failure(&limit, self.inputs.clock.now_ms()));
                         }
                     }
                 }
+                if let Some(failure) = stop {
+                    // Stop accepting audio, but flush final text from audio
+                    // the vendor already received before closing the session.
+                    ending = true;
+                    run.live.audio.lock().unwrap().close();
+                    let grace = self.timeout().min(Duration::from_secs(5));
+                    let deadline = tokio::time::Instant::now() + grace;
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, session.end_input()).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Some(failure);
+                    }
+                    stop_failure = Some(failure);
+                    end_deadline = Some(deadline);
+                }
             }
-            if spend_failure.is_none() && now >= lease.renew_at {
+            if stop_failure.is_none() && now >= lease.renew_at {
                 let mut renewal = request
                     .clone()
                     .with_mode(AccountMode::Renew)
@@ -657,17 +684,17 @@ impl Streams {
             let deadline = end_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
             tokio::select! {
-                _ = run.cancelled.changed() => return spend_failure.or_else(|| Some(Failure::new("cancelled".into(), RefusalClass::Permanent, "stream caller closed".into()))),
+                _ = run.cancelled.changed() => return stop_failure.or_else(|| Some(Failure::new("cancelled".into(), RefusalClass::Permanent, "stream caller closed".into()))),
                 _ = changed, if !ending => {},
                 _ = tokio::time::sleep(wait) => {},
-                _ = tokio::time::sleep_until(deadline), if ending => return spend_failure.or_else(|| Some(outcome::refusal(unavailable()))),
+                _ = tokio::time::sleep_until(deadline), if ending => return stop_failure.or_else(|| Some(outcome::refusal(unavailable()))),
                 update = session.next_update() => match update {
-                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return spend_failure.or(Some(error)); } },
+                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return stop_failure.or(Some(error)); } },
                     Some(StreamUpdate::Usage(measurements)) => {
-                        if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return spend_failure.or_else(|| Some(outcome::refusal(error))); }
+                        if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return stop_failure.or_else(|| Some(outcome::refusal(error))); }
                     }
-                    Some(StreamUpdate::Finished(report)) => return spend_failure.or_else(|| report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms()))),
-                    None => return spend_failure.or_else(|| Some(outcome::refusal(unavailable()))),
+                    Some(StreamUpdate::Finished(report)) => return stop_failure.or_else(|| report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms()))),
+                    None => return stop_failure.or_else(|| Some(outcome::refusal(unavailable()))),
                 }
             }
         }

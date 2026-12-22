@@ -591,3 +591,98 @@ async fn after_a_restart_a_call_without_a_session_ends_at_once() {
     );
     f.calls.shutdown().await;
 }
+
+fn key_reads(f: &LiveFixture) -> usize {
+    use crate::peers::fake::VaultCall;
+    f.vault
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, VaultCall::GetScoped { .. }))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_refuses_a_gpt_live_call_before_its_session_is_created() {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    f.trust.withdraw();
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
+    assert!(f.budget.requests.lock().unwrap().is_empty());
+    assert_eq!(key_reads(&f), 0);
+
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    let trust = f.trust.clone();
+    f.vault.on_read(move || trust.withdraw());
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.code, "engine_unavailable");
+    assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
+    assert_eq!(key_reads(&f), 1);
+    assert_eq!(f.vendor.created(), 0);
+    f.torn_down().await;
+    assert!(f.usage().is_empty());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_after_the_create_joins_nothing_and_ends_the_call() {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    f.vendor.hold_create.store(true, Ordering::SeqCst);
+    let calls = (f.calls.clone(), f.trust.clone(), f.vendor.clone());
+    let withdraw = async {
+        calls.2.create_entered.notified().await;
+        calls.1.withdraw();
+        // Past the second a look at the trust file may be used for.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        calls.2.create_release.notify_one();
+    };
+    let (answer, ()) = tokio::join!(f.token(request(Some(OFFER))), withdraw);
+    let error = answer.unwrap_err();
+    assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
+    assert_eq!(key_reads(&f), 1);
+    assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 0);
+    let ended = f
+        .calls
+        .store
+        .call_ended_answer(PRINCIPAL, CALL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ended.failure.unwrap().detail.unwrap()["reason"],
+        "catalog_withdrawn"
+    );
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_trust_sample_a_withdrawal_ends_a_gpt_live_call_once_with_its_usage_and_transcript()
+{
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    f.runner.script("session.send", vec![receipt("pending")]);
+    f.token(request(Some(OFFER))).await.unwrap();
+    *f.vendor.close_usage.lock().unwrap() = final_usage("20");
+    let mut watch = watch(&f);
+    heard(&f, "hello", 0, 400);
+    f.trust.set_file(Err(std::io::ErrorKind::PermissionDenied));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(closes(&f), 0, "an unchecked catalog ends nothing");
+
+    f.trust.withdraw();
+    until(|| closes(&f) == 1).await;
+    let answer = spawn_end(&f, None).await.unwrap();
+    let ended = ended_event(&mut watch).unwrap();
+    assert_eq!(answer.failure, ended.failure);
+    crate::catalog::samples::sample(
+        "gpt-live-call-ended.json",
+        serde_json::json!({"frame":"stream_data","event":ended,"ended_answer":answer}),
+    );
+    let failure = answer.failure.unwrap();
+    assert_eq!(failure.code, "engine_unavailable");
+    assert_eq!(failure.detail.unwrap()["reason"], "catalog_withdrawn");
+    assert_eq!(audio_seconds(&f).0, "20");
+    until(|| transcripts(&f).len() == 1).await;
+    assert!(transcripts(&f)[0].to_string().contains("hello"));
+    f.torn_down().await;
+    assert_eq!(closes(&f), 1);
+    f.calls.shutdown().await;
+}

@@ -3,7 +3,7 @@ use super::{
     LivePublisher,
 };
 use crate::{
-    catalog::{CatalogClient, CatalogService},
+    catalog::{CatalogClient, CatalogService, TrustReader},
     config::{self, Applied, Config},
     describe::EngineCatalog,
     peers::RoutingClient,
@@ -66,7 +66,19 @@ pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
 /// the store resolves on every system (local app data on Windows, where `HOME`
 /// is usually unset).
 fn store_path() -> Result<PathBuf, Refusal> {
-    Ok(PathBuf::from(cortexkit_store_types::module_data_dir("colliculus")).join("media.sqlite"))
+    Ok(module_dir().join("media.sqlite"))
+}
+
+fn module_dir() -> PathBuf {
+    PathBuf::from(cortexkit_store_types::module_data_dir("colliculus"))
+}
+
+/// The folder that holds every module's own data folder.
+fn shared_data_dir() -> Result<PathBuf, Refusal> {
+    module_dir()
+        .parent()
+        .map(PathBuf::from)
+        .ok_or_else(|| internal_error("data directory has no parent"))
 }
 
 /// The store holds transcripts and uploaded audio, so its folder is owner-only
@@ -120,13 +132,21 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         options.clone(),
     ));
     let store = Arc::new(Mutex::new(store));
-    let catalog = Arc::new(CatalogService::new(
-        store.clone(),
-        Arc::new(CatalogClient::with_consumer(
-            consumer.clone(),
-            options.clone(),
-        )),
-    ));
+    let catalog = Arc::new(
+        CatalogService::new(
+            store.clone(),
+            Arc::new(CatalogClient::with_consumer(
+                consumer.clone(),
+                options.clone(),
+            )),
+            Arc::new(TrustReader::with_consumer(
+                &shared_data_dir()?,
+                consumer.clone(),
+                options.clone(),
+            )),
+        )
+        .with_rows(&rows),
+    );
     let publisher = Arc::new(LivePublisher::default());
     let sets = Arc::new(EngineSets::new(
         rows.clone(),

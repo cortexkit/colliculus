@@ -80,6 +80,13 @@ pub(crate) fn unsupported() -> Refusal {
     permanent("unsupported")
 }
 
+/// Why a running call or dictation ends when Model Catalog withdraws its data.
+fn withdrawn_failure() -> cortexkit_role_media::errors::Failure {
+    crate::attempt::outcome::refusal(crate::catalog::unavailable(
+        crate::catalog::WITHDRAWN_REASON,
+    ))
+}
+
 pub(crate) fn permanent(code: &str) -> Refusal {
     Refusal::new(
         code.into(),

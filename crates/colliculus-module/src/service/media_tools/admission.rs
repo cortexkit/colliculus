@@ -35,7 +35,7 @@ use subc_protocol::{
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
-    catalog::{CatalogEntry, CatalogService, CatalogValue},
+    catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue, TrustCheck},
     config::Config,
     peers::{PeerError, PeerTransport},
 };
@@ -278,8 +278,40 @@ impl MediaTools {
         args: Value,
         cancelled: &Cancel,
     ) -> Result<Value, ErrorBody> {
+        let action = Action::parse(args, TRANSCRIPTION_ENABLED)?;
+        self.act(subject, action, cancelled)
+            .await
+            .map_err(|error| self.explain(error))
+    }
+
+    /// A withdrawn or unchecked model catalog empties the list of cloud engines
+    /// and makes routing refuse, so a request fails in ways that hide the cause.
+    fn explain(&self, error: ErrorBody) -> ErrorBody {
+        if ![
+            Code::RouteUnavailable,
+            Code::EngineUnavailable,
+            Code::PriceUnknown,
+        ]
+        .iter()
+        .any(|code| error.code == code.as_str())
+        {
+            return error;
+        }
+        match self.catalog.trust() {
+            trust if trust.is_withdrawn() => Code::CatalogWithdrawn.into(),
+            TrustCheck::Unknown => Code::CatalogUnchecked.into(),
+            _ => error,
+        }
+    }
+
+    async fn act(
+        &self,
+        subject: Subject,
+        action: Action,
+        cancelled: &Cancel,
+    ) -> Result<Value, ErrorBody> {
         let deadline = Instant::now() + PREFLIGHT;
-        match Action::parse(args, TRANSCRIPTION_ENABLED)? {
+        match action {
             Action::Models(kind) => {
                 let (_, choices) = self
                     .choices(&subject, kind, deadline, cancelled, false)
@@ -289,7 +321,8 @@ impl MediaTools {
                     &kind.kind(),
                     self.privacy(kind),
                     |choice| self.runnable(kind, choice).map(|engine| engine.provider),
-                    |provider, model| self.entry(provider, model),
+                    // Prices that may not be used are left out of the list.
+                    |provider, model| self.entry(provider, model).ok().flatten(),
                 );
                 Ok(json!({"kind":kind,"models":models}))
             }
@@ -342,10 +375,18 @@ impl MediaTools {
             .map(|binding| binding.engine.clone())
     }
 
-    pub(super) fn entry(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
-        match self.catalog.record(provider, model).ok()??.value {
-            CatalogValue::Entry(entry) => Some(entry),
-            CatalogValue::Tombstone => None,
+    /// The priced entry, if any. Refused as an unavailable engine while the
+    /// catalog's trust doesn't allow its data to be used.
+    pub(super) fn entry(&self, provider: &str, model: &str) -> Result<Option<CatalogEntry>, Code> {
+        match self.catalog.record(provider, model) {
+            Ok(Some(record)) => Ok(match record.value {
+                CatalogValue::Entry(entry) => Some(entry),
+                CatalogValue::Tombstone => None,
+            }),
+            Ok(None) | Err(CatalogError::StoreUnavailable) => Ok(None),
+            Err(CatalogError::Withdrawn) => Err(Code::CatalogWithdrawn),
+            Err(CatalogError::TrustUnknown) => Err(Code::CatalogUnchecked),
+            Err(_) => Err(Code::EngineUnavailable),
         }
     }
 
@@ -421,16 +462,13 @@ impl MediaTools {
         if !engine.local && !self.budget.enabled() {
             return Err(Code::SpendCheckUnavailable.into());
         }
-        let quote = pricing::quote_task(
-            (!engine.local)
-                .then(|| self.entry(&engine.provider, &model))
-                .flatten()
-                .as_ref(),
-            &engine,
-            &input,
-            count,
-        )
-        .map_err(|_| Code::PriceUnknown)?;
+        let entry = if engine.local {
+            None
+        } else {
+            self.entry(&engine.provider, &model)?
+        };
+        let quote = pricing::quote_task(entry.as_ref(), &engine, &input, count)
+            .map_err(|_| Code::PriceUnknown)?;
         let id = colliculus_core::budget::mint_request_id();
         let verdict_request = quote.map(|quote| {
             let mut request = VerdictRequest::new(

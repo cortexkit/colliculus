@@ -26,6 +26,7 @@ mod gemini;
 mod openai_live;
 mod release;
 mod spend;
+mod trust;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -33,6 +34,8 @@ impl Clock for TestClock {
         self.0.load(Ordering::SeqCst)
     }
 }
+type Hook = Box<dyn Fn() + Send>;
+
 struct Peers {
     now: Arc<TestClock>,
     valid: AtomicU64,
@@ -42,6 +45,8 @@ struct Peers {
     admissions: Mutex<Vec<Value>>,
     header: Mutex<String>,
     block_vault: AtomicBool,
+    on_vault_read: Mutex<Option<Hook>>,
+    on_admission: Mutex<Option<Hook>>,
     bad_host: AtomicBool,
     advance_on_read: AtomicU64,
     finish: crate::realtime::observations::fake::Script,
@@ -63,6 +68,9 @@ impl RoutingService for Peers {
             .lock()
             .unwrap()
             .push(serde_json::to_value(&request).unwrap());
+        if let Some(hook) = self.on_admission.lock().unwrap().as_ref() {
+            hook();
+        }
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
             "account":{"provider":request.provider,"account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
@@ -109,6 +117,9 @@ impl RoutingPeer for Peers {
 impl VaultService for Peers {
     async fn get_scoped(&self, _: &str) -> Result<ScopedCredential, Refusal> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.on_vault_read.lock().unwrap().as_ref() {
+            hook();
+        }
         let advance = self.advance_on_read.load(Ordering::SeqCst);
         if advance != 0 {
             self.now.0.store(advance, Ordering::SeqCst);
@@ -240,6 +251,7 @@ struct Fixture {
     peers: Arc<Peers>,
     adapter: Arc<Adapter>,
     updates: mpsc::UnboundedSender<CallUpdate>,
+    trust: Arc<crate::catalog::fake::ScriptedTrust>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -262,6 +274,7 @@ impl Fixture {
             &row.engine.provider,
             &row.engine.model,
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
                     pricing: crate::budget::tests::audio_pricing(),
@@ -274,6 +287,7 @@ impl Fixture {
         .unwrap();
         let store = Arc::new(Mutex::new(store));
         let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
         let peers = Arc::new(Peers {
             now: clock.clone(),
             valid: AtomicU64::new(71000),
@@ -283,6 +297,8 @@ impl Fixture {
             admissions: Mutex::default(),
             header: Mutex::new("X-Invented-Auth".into()),
             block_vault: AtomicBool::new(false),
+            on_vault_read: Mutex::default(),
+            on_admission: Mutex::default(),
             bad_host: AtomicBool::new(false),
             advance_on_read: AtomicU64::new(0),
             finish: Default::default(),
@@ -315,6 +331,7 @@ impl Fixture {
                 catalog: Arc::new(CatalogService::new(
                     store,
                     Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                    trust.clone(),
                 )),
                 declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone().into()])),
                 rows: vec![row],
@@ -334,6 +351,7 @@ impl Fixture {
             peers,
             adapter,
             updates,
+            trust,
         }
     }
     fn request(&self) -> TokenRequest {
@@ -451,6 +469,7 @@ async fn call_credentials_carry_the_vault_hosts_engines_check_before_sending() {
             "invented-credential",
             "https://127.0.0.1/v1",
             None,
+            super::KeyUse::Send(None),
         )
         .await
         .unwrap();
@@ -773,6 +792,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
     // Exercise the real mint and attach transport through a loopback HTTP fake.
     // The separate token tests cover rejecting HTTP before this issuance step.
     let target = super::tokens::MintTarget {
+        trust_id: None,
         binding: f.calls.inputs.declared.read().unwrap()[0].clone(),
         adapter: f.calls.adapter(&f.calls.inputs.rows[0]).unwrap(),
         base,
@@ -832,6 +852,7 @@ fn replace_catalog(f: &Fixture, base: &str, priced: bool) {
         "openai",
         "gpt-live-transcribe",
         &CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(f.calls.now() as i64),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),

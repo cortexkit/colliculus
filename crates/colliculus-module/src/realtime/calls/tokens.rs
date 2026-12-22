@@ -9,6 +9,8 @@ pub(super) struct MintTarget {
     pub(super) binding: EngineBinding,
     pub(super) adapter: Arc<dyn RealtimeEngine>,
     pub(super) base: String,
+    /// The trust period `base` was read in.
+    pub(super) trust_id: Option<String>,
     pub(super) connect_url: String,
     pub(super) budget_cost: u64,
     pub(super) budget_attribution: Attribution,
@@ -98,8 +100,9 @@ impl Calls {
             .inputs
             .catalog
             .record(&engine.provider, &engine.model)
-            .map_err(|_| availability("catalog_unavailable"))?
+            .map_err(|error| availability(error.reason()))?
             .ok_or_else(|| availability("no_catalog"))?;
+        let trust_id = entry.trust_id;
         let CatalogValue::Entry(entry) = entry.value else {
             return Err(availability("no_catalog"));
         };
@@ -114,7 +117,7 @@ impl Calls {
                     &engine.provider,
                     row.transcription_model.as_deref().ok_or_else(storage)?,
                 )
-                .map_err(|_| availability("catalog_unavailable"))?
+                .map_err(|error| availability(error.reason()))?
                 .ok_or_else(|| availability("no_catalog"))?;
             let CatalogValue::Entry(transcription) = transcription.value else {
                 return Err(availability("no_catalog"));
@@ -135,6 +138,7 @@ impl Calls {
             binding,
             adapter,
             base,
+            trust_id,
             connect_url,
             budget_cost,
             budget_attribution,
@@ -269,6 +273,7 @@ impl Calls {
             binding,
             adapter,
             base,
+            trust_id,
             connect_url,
             ..
         } = target;
@@ -310,6 +315,7 @@ impl Calls {
                     &admission.account.credential_id,
                     &url,
                     Some(admission.pin.admission_valid_until_ms),
+                    KeyUse::Send(trust_id.as_deref()),
                 )
                 .await
                 .inspect_err(|error| {
@@ -419,6 +425,7 @@ impl Calls {
         )
         .with_connect_url(connect_url);
         let token = Arc::new(Token {
+            trust_id,
             caller: UsageCaller::new(Some(reference.request.agent_id.clone()), device),
             reference,
             session: minted.session_id,
@@ -572,6 +579,7 @@ impl Calls {
                     &token.admission.account.credential_id,
                     &url,
                     Some(until),
+                    KeyUse::Send(token.trust_id.as_deref()),
                 )
                 .await
                 .inspect_err(|error| {
@@ -758,12 +766,7 @@ fn connect_url(base: &str) -> Option<String> {
 }
 
 pub(super) fn availability(reason: &str) -> Refusal {
-    let mut error = permanent("engine_unavailable");
-    if reason == "catalog_unavailable" {
-        error.detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000);
-    }
-    error.detail.members.insert("reason".into(), reason.into());
-    error
+    crate::catalog::unavailable(reason)
 }
 
 #[cfg(test)]

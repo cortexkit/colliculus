@@ -75,6 +75,7 @@ async fn configured_transcription_model_controls_price_session_and_usage() {
         "openai",
         "invented-transcription-model",
         &CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),

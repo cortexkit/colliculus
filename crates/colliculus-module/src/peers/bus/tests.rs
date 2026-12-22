@@ -338,3 +338,23 @@ async fn missing_bus_does_not_consume_usage() {
     );
     assert_eq!(feed.bus_next().await.unwrap().unwrap().seq, 1);
 }
+
+#[test]
+fn a_trust_event_wakes_only_with_a_body_the_protocol_knows() {
+    use wakes::Wake;
+    let event = |version, body: &str| Event {
+        module: "fusiform".into(),
+        event: "catalog_trust".into(),
+        version,
+        body: body.into(),
+        headers: Default::default(),
+    };
+    for state in ["verified", "withdrawn", "first_release_pending"] {
+        let body = format!(r#"{{"state":"{state}","id":"0123456789abcdef0123456789abcdef"}}"#);
+        assert_eq!(Wake::decode(&event(1, &body)), Ok(Wake::CatalogTrust));
+        assert_eq!(Wake::decode(&event(2, &body)), Err("unknown_version"));
+    }
+    for body in ["{}", r#"{"state":"verified","id":"short"}"#] {
+        assert_eq!(Wake::decode(&event(1, body)), Err("catalog_trust_payload"));
+    }
+}

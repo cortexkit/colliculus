@@ -247,6 +247,7 @@ mod identity_tests {
             &key.1,
             &key.2,
             &crate::catalog::CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(crate::catalog::CatalogEntry {
                     pricing: Default::default(),
@@ -265,6 +266,7 @@ mod identity_tests {
         let catalog = Arc::new(CatalogService::new(
             Arc::new(Mutex::new(store)),
             vault.clone(),
+            crate::catalog::fake::ScriptedTrust::verified(),
         ));
         let inventory = VaultInventory::default();
         assert!(inventory.refresh(vault.as_ref()).await);
@@ -929,7 +931,12 @@ impl AttemptRunner {
         }
     }
 
-    fn remote_url(&self, key: &EngineKey, account_provider: &str) -> Result<String, Failure> {
+    /// The vendor address, and the trust period of the catalog that named it.
+    fn remote_url(
+        &self,
+        key: &EngineKey,
+        account_provider: &str,
+    ) -> Result<(String, Option<String>), Failure> {
         let inventory = self.services.inventory.snapshot();
         if inventory == InventorySnapshot::Unknown {
             return Err(Failure::new(
@@ -960,8 +967,9 @@ impl AttemptRunner {
         let record = self
             .catalog
             .record(&key.1, &key.2)
-            .map_err(|_| engine_unavailable("catalog_unavailable"))?
+            .map_err(|error| engine_unavailable(error.reason()))?
             .ok_or_else(|| engine_unavailable("catalog_unavailable"))?;
+        let trust_id = record.trust_id;
         let CatalogValue::Entry(entry) = record.value else {
             return Err(engine_unavailable("no_catalog"));
         };
@@ -975,7 +983,14 @@ impl AttemptRunner {
             return Err(engine_unavailable("unpriced"));
         }
         // Retain this URL across the vault read, even if a refresh replaces the entry.
-        Ok(request_url(base, row))
+        Ok((request_url(base, row), trust_id))
+    }
+
+    async fn permit_send(&self, trust_id: Option<&str>) -> Result<(), Failure> {
+        self.catalog
+            .permit_send(trust_id)
+            .await
+            .map_err(|error| engine_unavailable(error.reason()))
     }
 
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
@@ -994,8 +1009,8 @@ impl AttemptRunner {
         let engine = self.engines.get(&key).ok_or_else(|| {
             outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
         })?;
-        let url = if job.engine.local {
-            String::new()
+        let (url, trust_id) = if job.engine.local {
+            (String::new(), None)
         } else {
             self.remote_url(&key, &job.account_provider)?
         };
@@ -1078,6 +1093,7 @@ impl AttemptRunner {
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
+            self.permit_send(trust_id.as_deref()).await?;
             let credential = self
                 .services
                 .vault
@@ -1208,6 +1224,16 @@ impl AttemptRunner {
                 .live_admission(&job.job_id)
                 .await
                 .map_err(outcome::refusal)?;
+            if let Err(failure) = self.permit_send(trust_id.as_deref()).await {
+                // Nothing was sent, so the started attempt must leave no usage.
+                self.services
+                    .usage
+                    .discard_attempt(&job.job_id)
+                    .map_err(outcome::refusal)?;
+                let mut pending = self.pending.lock().unwrap();
+                pending.get_mut(&job.job_id).unwrap().record = None;
+                return Err(failure);
+            }
         }
         let duration = request.decoded_duration_ms;
         let mut input = EngineInput::default();
@@ -1397,7 +1423,7 @@ impl AttemptRunner {
 }
 
 fn engine_unavailable(reason: &str) -> Failure {
-    let transient = reason == "catalog_unavailable";
+    let transient = crate::catalog::transient(reason);
     let mut failure = Failure::new(
         "engine_unavailable".into(),
         if transient {
@@ -1405,7 +1431,7 @@ fn engine_unavailable(reason: &str) -> Failure {
         } else {
             RefusalClass::Permanent
         },
-        "engine catalog does not permit this attempt".into(),
+        crate::catalog::message(reason).into(),
     )
     .with_detail([("reason".into(), reason.into())].into());
     if transient {

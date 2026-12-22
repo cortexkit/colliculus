@@ -38,6 +38,8 @@ pub(super) enum EndCause {
     Lapse,
     /// The spend limit refused the next minute.
     SpendLimit(Failure),
+    /// Model Catalog withdrew the data the call was opened with.
+    CatalogWithdrawn,
     /// `session.closed` arrived before any end was decided, with its reason.
     VendorClosed(Option<String>),
     /// The server connection was lost and could not be joined again.
@@ -63,6 +65,7 @@ impl EndCause {
             )
             .then(|| failure_of(unavailable())),
             Self::SpendLimit(failure) => Some(failure.clone()),
+            Self::CatalogWithdrawn => Some(crate::realtime::withdrawn_failure()),
             Self::ConnectionLost => Some(failure_of(unavailable())),
             Self::Storage => Some(failure_of(storage())),
             Self::Restart => Some(Failure::new(
@@ -81,6 +84,7 @@ impl EndCause {
             Self::Silence => "silence",
             Self::Lapse => "admission_lapsed",
             Self::SpendLimit(_) => "spend_limit_reached",
+            Self::CatalogWithdrawn => crate::catalog::WITHDRAWN_REASON,
             Self::VendorClosed(_) => "session_closed",
             Self::ConnectionLost => "connection_lost",
             Self::Storage => "storage_unavailable",

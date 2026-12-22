@@ -1,4 +1,4 @@
-use super::super::{runtime, Calls};
+use super::super::{runtime, Calls, KeyUse};
 use super::GeminiLive;
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
@@ -170,6 +170,7 @@ impl Calls {
                     &record.admission.account.credential_id,
                     &record.base_url,
                     None,
+                    KeyUse::Cleanup,
                 )
                 .await
             else {

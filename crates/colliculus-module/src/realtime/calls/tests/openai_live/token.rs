@@ -68,7 +68,7 @@ pub(super) struct Vendor {
     create_reply: Mutex<Option<CreateError>>,
     pub(super) hold_create: AtomicBool,
     pub(super) create_entered: Notify,
-    create_release: Notify,
+    pub(super) create_release: Notify,
     // Raised by the create, so a later store write fails.
     break_store_on_create: AtomicBool,
     pub(super) joins: AtomicUsize,
@@ -168,6 +168,10 @@ impl OpenaiLiveEngine for Vendor {
 }
 
 impl Vendor {
+    pub(super) fn created(&self) -> usize {
+        self.creates.lock().unwrap().len()
+    }
+
     fn store_sql(&self, sql: &str) {
         self.raw
             .lock()
@@ -246,7 +250,8 @@ pub(super) struct LiveFixture {
     pub(super) runner: RunnerFake,
     pub(super) inputs: Arc<RecordingContextInputs>,
     pub(super) routing: RecordingRoutingPeer,
-    vault: Arc<RecordingVault>,
+    pub(super) vault: Arc<RecordingVault>,
+    pub(super) trust: Arc<crate::catalog::fake::ScriptedTrust>,
     entry: CatalogEntry,
 }
 
@@ -284,6 +289,7 @@ impl LiveFixture {
             "openai",
             MODEL,
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(entry.clone()),
             },
@@ -295,6 +301,7 @@ impl LiveFixture {
         routing.advance_clock(NOW);
         routing.set_admission_ttl_ms(TTL);
         let vault = Arc::new(RecordingVault::new());
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
         vault.set_default_descriptor(KeyDescriptor {
             hosts: Some(vec!["api.openai.com".into()]),
             auth: Some(AuthDescriptor {
@@ -327,6 +334,7 @@ impl LiveFixture {
             catalog: Arc::new(CatalogService::new(
                 store.clone(),
                 Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                trust.clone(),
             )),
             declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone().into()])),
             rows: vec![row],
@@ -373,6 +381,7 @@ impl LiveFixture {
             inputs,
             routing,
             vault,
+            trust,
             entry,
         }
     }

@@ -16,6 +16,8 @@ use colliculus_engines::{
 use cortexkit_role_media::usage::UsageCaller;
 
 pub(in crate::realtime::calls) struct PendingResources {
+    /// The trust period the call's vendor address was read in.
+    pub(super) trust_id: Option<String>,
     pub(super) permit: Option<Permit>,
     // Extension still needs the live hold's request, but release belongs to the record.
     pub(super) hold: Option<LiveHold>,
@@ -141,8 +143,9 @@ impl Calls {
             .inputs
             .catalog
             .record(provider, MODEL)
-            .map_err(|_| tokens::availability("catalog_unavailable"))?
+            .map_err(|error| tokens::availability(error.reason()))?
             .ok_or_else(|| tokens::availability("no_catalog"))?;
+        let trust_id = entry.trust_id;
         let CatalogValue::Entry(entry) = entry.value else {
             return Err(tokens::availability("no_catalog"));
         };
@@ -221,6 +224,7 @@ impl Calls {
                         pending.insert(
                             record.usage.record_id.clone(),
                             PendingResources {
+                                trust_id,
                                 permit: Some(permit),
                                 hold: hold.take(),
                                 fork: fork.clone(),
@@ -411,6 +415,7 @@ impl Calls {
         engine: &Arc<dyn GeminiLiveEngine>,
     ) -> Result<EngineCredential, Refusal> {
         let bound = self.check_gemini_spend_bound(record, engine)?;
+        let trust_id = self.gemini_trust_id(&record.usage.record_id);
         let credential = tokio::time::timeout(
             self.timeout(),
             self.credential(
@@ -418,12 +423,33 @@ impl Calls {
                 &record.admission.account.credential_id,
                 &record.base_url,
                 Some(bound),
+                KeyUse::Send(trust_id.as_deref()),
             ),
         )
         .await
         .unwrap_or_else(|_| Err(unavailable()));
         self.check_gemini_spend_bound(record, engine)?;
         credential
+    }
+
+    fn gemini_trust_id(&self, record_id: &str) -> Option<String> {
+        // An attach moves the call from the first map to the second while it
+        // holds both, so this order can't miss it.
+        let pending = self
+            .gemini_pending
+            .lock()
+            .unwrap()
+            .get(record_id)
+            .map(|resources| resources.trust_id.clone());
+        pending
+            .or_else(|| {
+                self.gemini_live
+                    .lock()
+                    .unwrap()
+                    .get(record_id)
+                    .map(|live| live.trust_id.clone())
+            })
+            .flatten()
     }
 
     fn check_gemini_spend_bound(

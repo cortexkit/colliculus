@@ -393,6 +393,7 @@ async fn paid_image_tool_refusal_uses_scope_attribution_without_touching_routing
         Arc::new(CatalogService::new(
             f.store.clone(),
             Arc::new(RecordingCatalog::default()),
+            crate::catalog::fake::ScriptedTrust::verified(),
         )),
     );
     f.call = Arc::new(

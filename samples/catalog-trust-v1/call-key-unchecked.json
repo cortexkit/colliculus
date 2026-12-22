@@ -1,0 +1,22 @@
+{
+  "answer": {
+    "code": "engine_unavailable",
+    "detail": {
+      "class": "transient",
+      "reason": "catalog_unchecked",
+      "retry_after_ms": 5000
+    },
+    "message": "The model list can't be checked right now. Cloud engines are off until it can."
+  },
+  "frame": "error",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "invented-agent",
+      "call_id": "invented-call",
+      "decision_id": "invented-decision",
+      "model": "gpt-realtime-2.1",
+      "purpose": "voice_front"
+    }
+  }
+}

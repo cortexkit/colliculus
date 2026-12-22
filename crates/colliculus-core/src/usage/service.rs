@@ -337,6 +337,20 @@ impl UsageService for Usage {
         let store = self.store.lock().map_err(|_| storage())?;
         crate::jobs::mark_budget_sent(store.connection(), job)
     }
+    fn discard_attempt(&self, job: &str) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        // A cancellation can finish the attempt first; its entry then stays.
+        store
+            .connection()
+            .execute(
+                "DELETE FROM usage_attempts WHERE job_id=?1 AND NOT EXISTS (
+                    SELECT 1 FROM usage_entries WHERE record_id=usage_attempts.record_id)",
+                [job],
+            )
+            .map(|_| ())
+            .map_err(|_| storage())
+    }
     fn feed_witness_stale(&self) -> bool {
         self.store
             .lock()

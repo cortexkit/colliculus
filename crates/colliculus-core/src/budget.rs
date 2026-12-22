@@ -89,7 +89,14 @@ pub trait Owner: Send + Sync {
 pub const WARM_BOUND: Duration = Duration::from_secs(2);
 
 pub trait BatchEstimator: Send + Sync {
-    fn estimate(&self, engine: &Engine, request: &SubmitRequest, duration_ms: Option<u64>) -> u64;
+    /// Refuses when the price data may not be used, so that a job which can't
+    /// be sent asks for no spending.
+    fn estimate(
+        &self,
+        engine: &Engine,
+        request: &SubmitRequest,
+        duration_ms: Option<u64>,
+    ) -> Result<u64, Refusal>;
 }
 
 #[derive(Clone, Default)]

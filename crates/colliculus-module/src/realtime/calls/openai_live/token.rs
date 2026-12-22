@@ -24,6 +24,8 @@ struct Target {
     account_provider: String,
     entry: crate::catalog::CatalogEntry,
     base: String,
+    /// The trust period `base` was read in.
+    trust_id: Option<String>,
 }
 
 impl Calls {
@@ -54,7 +56,7 @@ impl Calls {
         let engine = self.openai_live_engine()?;
         let target = self.openai_live_target()?;
         let (record, start) = self.begin_openai_live(principal, input, &target).await?;
-        self.create_openai_live(&record, &engine, &start, request)
+        self.create_openai_live(&record, &engine, &start, request, target.trust_id)
             .await
     }
 
@@ -79,8 +81,9 @@ impl Calls {
             .inputs
             .catalog
             .record(&provider, MODEL)
-            .map_err(|_| tokens::availability("catalog_unavailable"))?
+            .map_err(|error| tokens::availability(error.reason()))?
             .ok_or_else(|| tokens::availability("no_catalog"))?;
+        let trust_id = entry.trust_id;
         let CatalogValue::Entry(entry) = entry.value else {
             return Err(tokens::availability("no_catalog"));
         };
@@ -98,6 +101,7 @@ impl Calls {
             account_provider: declared.account_provider,
             entry,
             base,
+            trust_id,
         })
     }
 
@@ -228,10 +232,12 @@ impl Calls {
         engine: &Arc<dyn OpenaiLiveEngine>,
         start: &LiveStart,
         request: &TokenRequest,
+        trust_id: Option<String>,
     ) -> Result<TokenAnswer, Refusal> {
+        let key_use = KeyUse::Send(trust_id.as_deref());
         let offer_sdp = request.offer_sdp.as_deref().unwrap_or_default();
         let url = create_url(&record.base_url).map_err(|_| unavailable())?;
-        let credential = match self.live_credential(record, &url, false).await {
+        let credential = match self.live_credential(record, &url, key_use).await {
             Ok(credential) => credential,
             Err(error) => {
                 self.end_openai_live(record, OpenaiLiveEnd::default())
@@ -294,19 +300,26 @@ impl Calls {
             self.end_openai_live(&attached, failed_session()).await?;
             return Err(unavailable());
         };
-        match self.join_openai_live(&attached, engine, &session_id).await {
+        match self
+            .join_openai_live(&attached, engine, &session_id, key_use)
+            .await
+        {
             Ok(()) => answer(
                 &attached,
                 binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
             ),
-            Err(_) => {
+            Err(error) => {
                 tracing::warn!(
                     call_id = request.call_id,
                     outcome = "join_failed",
                     "GPT-Live server connection"
                 );
-                self.end_openai_live(&attached, failed_session()).await?;
-                Err(unavailable())
+                let mut end = failed_session();
+                if self.inputs.catalog.withdrawn() {
+                    end.failure = Some(crate::realtime::withdrawn_failure());
+                }
+                self.end_openai_live(&attached, end).await?;
+                Err(error)
             }
         }
     }
@@ -363,9 +376,10 @@ impl Calls {
         record: &Record,
         engine: &Arc<dyn OpenaiLiveEngine>,
         session_id: &str,
+        key_use: KeyUse<'_>,
     ) -> Result<(), Refusal> {
         let connection = self
-            .connect_openai_live(record, engine, session_id, JOIN_WINDOW, false)
+            .connect_openai_live(record, engine, session_id, JOIN_WINDOW, key_use)
             .await?;
         let live = self
             .openai_live
@@ -410,14 +424,14 @@ impl Calls {
         engine: &Arc<dyn OpenaiLiveEngine>,
         session_id: &str,
         window: Duration,
-        late: bool,
+        key_use: KeyUse<'_>,
     ) -> Result<Box<dyn LiveConnection>, Refusal> {
         let url = join_url(&record.base_url, session_id).map_err(|_| unavailable())?;
         let deadline = tokio::time::Instant::now() + window;
         let mut backoff = JOIN_FIRST_RETRY;
         loop {
             let attempt = async {
-                let credential = self.live_credential(record, &url, late).await?;
+                let credential = self.live_credential(record, &url, key_use).await?;
                 engine
                     .join(JoinRequest {
                         base_url: &record.base_url,
@@ -429,6 +443,12 @@ impl Calls {
             };
             match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(Ok(connection)) => return Ok(connection),
+                // Another attempt would be refused the key again.
+                Ok(Err(_))
+                    if !matches!(key_use, KeyUse::Cleanup) && self.inputs.catalog.withdrawn() =>
+                {
+                    return Err(tokens::availability(crate::catalog::WITHDRAWN_REASON));
+                }
                 Ok(Err(_)) if tokio::time::Instant::now() + backoff < deadline => {
                     tokio::time::sleep(backoff).await;
                     backoff = backoff.saturating_mul(2);
@@ -438,13 +458,13 @@ impl Calls {
         }
     }
 
-    /// Vendor key reads happen only after admission, bounded by its lease
-    /// unless the read is `late`.
+    /// Vendor key reads happen only after admission. For new work they are
+    /// bounded by its lease.
     async fn live_credential(
         &self,
         record: &Record,
         url: &str,
-        late: bool,
+        key_use: KeyUse<'_>,
     ) -> Result<colliculus_engines::engine::EngineCredential, Refusal> {
         tokio::time::timeout(
             self.timeout(),
@@ -452,7 +472,9 @@ impl Calls {
                 &record.usage.provider,
                 &record.admission.account.credential_id,
                 url,
-                (!late).then_some(record.admission.pin.lease_valid_until_ms),
+                matches!(key_use, KeyUse::Send(_))
+                    .then_some(record.admission.pin.lease_valid_until_ms),
+                key_use,
             ),
         )
         .await

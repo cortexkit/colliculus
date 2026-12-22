@@ -1,7 +1,8 @@
 //! What keeps a GPT-Live call paid for and admitted while it runs: the
 //! routing admission is renewed at half its lease, the call ends when the
 //! lease runs out, and the spend hold is extended every minute; a refused
-//! extension ends the call with the spend limit's failure.
+//! extension ends the call with the spend limit's failure. A withdrawn model
+//! catalog ends it too, because every turn would use its data again.
 
 use super::{ending::EndCause, LiveCall, *};
 use colliculus_core::{budget, realtime::OpenaiLiveChange};
@@ -21,6 +22,10 @@ impl Calls {
         let mut renew_at = halfway(&record.admission, self.now());
         loop {
             if *stop.borrow_and_update() || live.ending.decided() {
+                return;
+            }
+            if self.inputs.catalog.withdrawn() {
+                live.ending.request(EndCause::CatalogWithdrawn);
                 return;
             }
             let now = self.now();

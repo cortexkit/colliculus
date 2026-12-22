@@ -27,7 +27,11 @@ async fn catalog(row: &EngineRow, reply: &'static [u8]) -> CatalogService {
     let mut store = Store::in_memory().unwrap();
     crate::service::migrate(&mut store).unwrap();
     let source = CatalogClient::new(Arc::new(RecordedReply(reply)));
-    let catalog = CatalogService::new(Arc::new(Mutex::new(store)), Arc::new(source));
+    let catalog = CatalogService::new(
+        Arc::new(Mutex::new(store)),
+        Arc::new(source),
+        crate::catalog::fake::ScriptedTrust::verified(),
+    );
     catalog.refresh(row).await.unwrap();
     catalog
 }
@@ -72,7 +76,12 @@ async fn estimates_recorded_deepgram_variants() {
         (None, 6_450_000),
     ] {
         let request = transcription(&row, language, false);
-        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+        assert_eq!(
+            catalog
+                .estimate(&row.engine, &request, Some(90_000))
+                .unwrap(),
+            nanos
+        );
     }
 }
 
@@ -82,7 +91,12 @@ async fn estimates_recorded_assemblyai_variants() {
     let catalog = catalog(&row, reply!("assemblyai--assemblyai-stt-3-7.json")).await;
     for (names, nanos) in [(true, 6_500_000), (false, 5_250_000)] {
         let request = transcription(&row, None, names);
-        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+        assert_eq!(
+            catalog
+                .estimate(&row.engine, &request, Some(90_000))
+                .unwrap(),
+            nanos
+        );
     }
 }
 
@@ -105,7 +119,9 @@ async fn estimates_recorded_ideogram_area_and_quality_variants() {
             input["quality"] = json!(quality);
         }
         assert_eq!(
-            catalog.estimate(&row.engine, &job(&row, input), None),
+            catalog
+                .estimate(&row.engine, &job(&row, input), None)
+                .unwrap(),
             nanos
         );
     }
@@ -120,7 +136,9 @@ async fn estimates_recorded_bria_flat_image_price() {
         json!({"prompt":"a fern", "aspect_ratio":"5:1", "resolution":"1MP", "format":"image/jpeg"}),
     ] {
         assert_eq!(
-            catalog.estimate(&row.engine, &job(&row, input), None),
+            catalog
+                .estimate(&row.engine, &job(&row, input), None)
+                .unwrap(),
             32_000_000
         );
     }
@@ -145,7 +163,12 @@ async fn estimates_recorded_single_unit_rates() {
         let row = row(provider, model, Kind::Transcribe);
         let catalog = catalog(&row, reply).await;
         let request = transcription(&row, None, false);
-        assert_eq!(catalog.estimate(&row.engine, &request, Some(90_000)), nanos);
+        assert_eq!(
+            catalog
+                .estimate(&row.engine, &request, Some(90_000))
+                .unwrap(),
+            nanos
+        );
     }
     for (provider, model, reply, nanos) in [
         (
@@ -163,7 +186,10 @@ async fn estimates_recorded_single_unit_rates() {
             &row,
             json!({"text":"éabcdefghij","voice":"fixture","format":"audio/mpeg"}),
         );
-        assert_eq!(catalog.estimate(&row.engine, &request, None), nanos);
+        assert_eq!(
+            catalog.estimate(&row.engine, &request, None).unwrap(),
+            nanos
+        );
     }
 }
 
@@ -178,7 +204,10 @@ async fn estimates_recorded_fish_audio_utf8_bytes() {
         }),
     );
     // Twelve UTF-8 bytes at USD 15 per million bytes.
-    assert_eq!(catalog.estimate(&row.engine, &request, None), 180_000);
+    assert_eq!(
+        catalog.estimate(&row.engine, &request, None).unwrap(),
+        180_000
+    );
 }
 
 #[tokio::test]
@@ -192,7 +221,10 @@ async fn estimates_recorded_inworld_utf16_units() {
         }),
     );
     // Nine UTF-16 code units at USD 25 per million units.
-    assert_eq!(catalog.estimate(&row.engine, &request, None), 225_000);
+    assert_eq!(
+        catalog.estimate(&row.engine, &request, None).unwrap(),
+        225_000
+    );
 }
 
 fn unit_prices(rates: &[(&str, u64)]) -> CatalogEntry {
@@ -239,14 +271,17 @@ async fn estimates_recorded_bfl_resolution_and_quality_pairs() {
                 }),
             );
             assert_eq!(
-                catalog.estimate(&row.engine, &request, None),
+                catalog.estimate(&row.engine, &request, None).unwrap(),
                 nanos,
                 "{resolution}/{mode}"
             );
         }
     }
     let default = job(&row, json!({"prompt":"A marmot", "aspect_ratio":"1:1"}));
-    assert_eq!(catalog.estimate(&row.engine, &default, None), 30_000_000);
+    assert_eq!(
+        catalog.estimate(&row.engine, &default, None).unwrap(),
+        30_000_000
+    );
 }
 
 #[tokio::test]
@@ -258,7 +293,9 @@ async fn estimates_recorded_recraft_raster_rate_without_selectors() {
         json!({"prompt":"A marmot", "aspect_ratio":"16:9"}),
     ] {
         assert_eq!(
-            catalog.estimate(&row.engine, &job(&row, input), None),
+            catalog
+                .estimate(&row.engine, &job(&row, input), None)
+                .unwrap(),
             35_000_000
         );
     }
@@ -415,7 +452,10 @@ async fn estimates_recorded_runway_seconds_without_selectors() {
         &row,
         json!({"prompt":"a fern", "duration_s":5, "aspect_ratio":"9:16"}),
     );
-    assert_eq!(catalog.estimate(&row.engine, &request, None), 600_000_000);
+    assert_eq!(
+        catalog.estimate(&row.engine, &request, None).unwrap(),
+        600_000_000
+    );
 }
 
 #[tokio::test]
@@ -441,7 +481,9 @@ async fn estimates_recorded_ltx_seconds_at_literal_resolutions() {
         ),
     ] {
         assert_eq!(
-            catalog.estimate(&row.engine, &job(&row, input), None),
+            catalog
+                .estimate(&row.engine, &job(&row, input), None)
+                .unwrap(),
             nanos
         );
     }

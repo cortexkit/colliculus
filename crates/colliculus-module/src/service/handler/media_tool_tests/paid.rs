@@ -74,6 +74,7 @@ async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
         Arc::new(CatalogService::new(
             store.clone(),
             Arc::new(CatalogClient::new(f.fake.clone())),
+            crate::catalog::fake::ScriptedTrust::verified(),
         )),
         Config::default(),
     ));

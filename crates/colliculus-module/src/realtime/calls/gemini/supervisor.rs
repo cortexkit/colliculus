@@ -9,7 +9,12 @@ use colliculus_core::{
     realtime::GeminiEnd,
 };
 
+/// How often a running call looks for a withdrawn catalog.
+const TRUST_CHECK: Duration = Duration::from_secs(1);
+
 pub(in crate::realtime::calls) struct GeminiLive {
+    /// The trust period the call's vendor address was read in.
+    pub(super) trust_id: Option<String>,
     permit: Mutex<Option<Permit>>,
     pub(super) call_id: String,
     pub(in crate::realtime::calls) events: broadcast::Sender<WatchEvent>,
@@ -24,8 +29,14 @@ pub(in crate::realtime::calls) struct GeminiLive {
 }
 
 impl GeminiLive {
-    pub(super) fn new(permit: Option<Permit>, call_id: String, fork: front::Fork) -> Self {
+    pub(super) fn new(
+        trust_id: Option<String>,
+        permit: Option<Permit>,
+        call_id: String,
+        fork: front::Fork,
+    ) -> Self {
         Self {
+            trust_id,
             permit: Mutex::new(permit),
             call_id,
             events: broadcast::channel(16).0,
@@ -76,6 +87,7 @@ impl Calls {
         };
         tokio::join!(
             self.watch_gemini_lapse(&record, &live),
+            self.watch_gemini_trust(&record, &live),
             start,
             self.extend_gemini_hold(&record, &live, hold)
         );
@@ -107,6 +119,27 @@ impl Calls {
                 _ = live.stopped() => return,
                 _ = live.renewed.notified() => {},
                 _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
+            }
+        }
+    }
+
+    async fn watch_gemini_trust(self: &Arc<Self>, record: &Record, live: &GeminiLive) {
+        loop {
+            let mut delay = TRUST_CHECK;
+            if self.inputs.catalog.withdrawn() {
+                let failure = crate::realtime::withdrawn_failure();
+                if self
+                    .commit_gemini_end(record, GeminiEnd::CatalogWithdrawn(failure))
+                    .is_ok()
+                {
+                    return;
+                }
+                delay = Duration::from_millis(self.gemini_end_retry_ms());
+            }
+            tokio::select! {
+                biased;
+                _ = live.stopped() => return,
+                _ = tokio::time::sleep(delay) => {},
             }
         }
     }

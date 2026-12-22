@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 mod release;
 mod spend;
+mod trust;
 
 struct TestClock(AtomicU64);
 impl Clock for TestClock {
@@ -35,6 +36,7 @@ struct Peers {
     calls: Mutex<Vec<(String, Value)>>,
     expired_admission: AtomicBool,
     vault_reads: AtomicUsize,
+    on_vault_read: Mutex<Option<Box<dyn Fn() + Send>>>,
     lease: AtomicU64,
     admission_valid_until: AtomicU64,
     finish: crate::realtime::observations::fake::Script,
@@ -112,6 +114,9 @@ impl RoutingPeer for Peers {
 impl VaultService for Peers {
     async fn get_scoped(&self, _: &str) -> Result<ScopedCredential, Refusal> {
         self.vault_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.on_vault_read.lock().unwrap().as_ref() {
+            hook();
+        }
         Ok(ScopedCredential {
             credential: cortexkit_claustrum_client::ResolvedCredential::new(
                 vec![],
@@ -212,6 +217,7 @@ struct Fixture {
     peers: Arc<Peers>,
     adapter: Arc<Adapter>,
     updates: mpsc::UnboundedSender<StreamUpdate>,
+    trust: Arc<crate::catalog::fake::ScriptedTrust>,
 }
 
 #[test]
@@ -379,6 +385,7 @@ impl Fixture {
             &row.engine.provider,
             &row.engine.model,
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
                     pricing: crate::budget::tests::audio_pricing(),
@@ -390,6 +397,7 @@ impl Fixture {
         )
         .unwrap();
         let store = Arc::new(Mutex::new(store));
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
         let peers = Arc::new(Peers::default());
         let (updates, receive) = mpsc::unbounded_channel();
         let adapter = Arc::new(Adapter {
@@ -410,6 +418,7 @@ impl Fixture {
                 catalog: Arc::new(CatalogService::new(
                     store,
                     Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                    trust.clone(),
                 )),
                 declared: Arc::new(RwLock::new(vec![row.engine.clone().into()])),
                 rows: vec![row],
@@ -428,6 +437,7 @@ impl Fixture {
             peers,
             adapter,
             updates,
+            trust,
         }
     }
     fn request(&self) -> StreamRequest {
@@ -1228,6 +1238,7 @@ async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed
         "openai",
         "gpt-live-transcribe",
         &CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(1),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),

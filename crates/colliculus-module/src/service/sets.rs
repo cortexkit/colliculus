@@ -2,7 +2,7 @@
 
 use super::internal_error;
 use crate::{
-    catalog::{CatalogService, CatalogValue},
+    catalog::{CatalogError, CatalogService, CatalogValue, TrustCheck},
     config::DEFAULT_CALL_MODEL,
     describe::EngineCatalog,
     vault::{InventorySnapshot, VaultInventory, VaultService},
@@ -16,12 +16,15 @@ use cortexkit_role_media::{
 };
 use serde::Serialize;
 use std::{
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 use subc_client_rs::{CatalogUpdateError, ModuleHandle};
 
 const UNREAD_RETRY: Duration = Duration::from_secs(30);
+/// A bus wake announces a change of catalog trust at once. This look at the
+/// trust file covers a wake that never arrives.
+const TRUST_CHECK: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishResult {
@@ -131,6 +134,8 @@ pub struct EngineSets {
     publisher: Arc<dyn EngineSetPublisher>,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
     unsupported: tokio::sync::Mutex<bool>,
+    /// The verified trust id the rows were last read for.
+    read_for: Mutex<Option<String>>,
 }
 
 impl EngineSets {
@@ -148,6 +153,7 @@ impl EngineSets {
             inventory: VaultInventory::default(),
             declared: Arc::default(),
             unsupported: tokio::sync::Mutex::new(false),
+            read_for: Mutex::default(),
         }
     }
 
@@ -155,10 +161,22 @@ impl EngineSets {
     pub async fn initialize(&self) -> Result<EngineCatalog, Refusal> {
         self.inventory.refresh(self.vault.as_ref()).await;
         let inventory = self.inventory.snapshot();
-        let reads = self
+        let readable: Vec<_> = self
             .rows
             .iter()
             .filter(|row| inventory.has_usable_key(&row.engine.provider))
+            .collect();
+        // Without a usable key there is nothing to read, so startup does not
+        // wait for an answer about trust either.
+        let trust = if readable.is_empty() {
+            self.catalog.trust()
+        } else {
+            self.catalog.refresh_trust().await
+        };
+        *self.read_for.lock().expect("catalog trust id poisoned") =
+            trust.verified_id().map(str::to_owned);
+        let reads = readable
+            .into_iter()
             .map(|row| self.catalog.trigger(row).wait());
         futures_util::future::join_all(reads).await;
         let engines = self.snapshot()?.runnable;
@@ -187,6 +205,7 @@ impl EngineSets {
         let mut runnable = Vec::new();
         let mut unpriced = Vec::new();
         let mut unavailable = Vec::new();
+        let trust = self.catalog.trust();
         for row in &self.rows {
             // Inventory may include kinds whose operations are not served yet.
             // Pricing and credentials alone must not advertise those engines.
@@ -203,6 +222,11 @@ impl EngineSets {
             }
             let id = format!("{}/{}", row.engine.provider, row.engine.model);
             let mut skip = |reason: &'static str| unavailable.push((id.clone(), reason));
+            // Without the catalog no cloud engine can run, whatever keys exist.
+            if let Some(reason) = trust_reason(&trust) {
+                skip(reason);
+                continue;
+            }
             if !inventory.has_usable_key(&row.engine.provider) {
                 skip(if matches!(inventory, InventorySnapshot::Unknown) {
                     "vault key list not read yet"
@@ -211,13 +235,25 @@ impl EngineSets {
                 });
                 continue;
             }
-            let Some(record) = self
-                .catalog
-                .record(&row.engine.provider, &row.engine.model)
-                .map_err(|_| internal_error("catalog store unavailable"))?
-            else {
-                skip("no catalog read has succeeded");
-                continue;
+            let record = match self.catalog.record(&row.engine.provider, &row.engine.model) {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    skip("no catalog read has succeeded");
+                    continue;
+                }
+                Err(CatalogError::Outdated) => {
+                    skip("no catalog read since the model catalog's trust changed");
+                    continue;
+                }
+                Err(CatalogError::Withdrawn) => {
+                    skip(WITHDRAWN);
+                    continue;
+                }
+                Err(CatalogError::TrustUnknown) => {
+                    skip(TRUST_UNKNOWN);
+                    continue;
+                }
+                Err(_) => return Err(internal_error("catalog store unavailable")),
             };
             let CatalogValue::Entry(entry) = record.value else {
                 skip("catalog has no such model");
@@ -346,6 +382,28 @@ impl EngineSets {
         }
     }
 
+    /// Trust under a new id covers none of the saved copies, so once the
+    /// catalog is verified again every row is read under that id.
+    fn refresh_for_trust(&self, trust: &TrustCheck) {
+        let Some(id) = trust.verified_id() else {
+            return;
+        };
+        {
+            let mut read_for = self.read_for.lock().expect("catalog trust id poisoned");
+            if read_for.as_deref() == Some(id) {
+                return;
+            }
+            *read_for = Some(id.to_owned());
+        }
+        self.refresh_all();
+    }
+
+    /// The event only says that the trust file changed; `run` acts on what the
+    /// file says.
+    pub(super) async fn trust_from_bus(&self) {
+        self.catalog.refresh_trust().await;
+    }
+
     pub(super) async fn refresh_from_bus(&self) {
         let tickets: Vec<_> = self
             .rows
@@ -366,6 +424,8 @@ impl EngineSets {
     pub async fn run(&self) -> Result<(), Refusal> {
         let mut inventory = self.inventory.subscribe();
         let mut cache = self.catalog.subscribe();
+        let mut trust = self.catalog.trust_changes();
+        trust.mark_unchanged();
         let hour = Duration::from_secs(3_600);
         let mut hourly = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
         hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -374,6 +434,7 @@ impl EngineSets {
         unread.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let monitor = async {
             self.recompute().await?;
+            self.refresh_for_trust(&self.catalog.trust());
             loop {
                 tokio::select! {
                     changed = inventory.changed() => {
@@ -385,15 +446,48 @@ impl EngineSets {
                         changed.map_err(|_| internal_error("catalog subscription closed"))?;
                         self.recompute().await?;
                     }
+                    changed = trust.changed() => {
+                        changed.map_err(|_| internal_error("catalog trust subscription closed"))?;
+                        let current = trust.borrow_and_update().clone();
+                        self.recompute().await?;
+                        self.refresh_for_trust(&current);
+                    }
                     _ = hourly.tick() => self.refresh_all(),
                     _ = unread.tick() => self.refresh_unread(),
                 }
             }
         };
+        let watch_trust = async {
+            loop {
+                let check = self.catalog.refresh_trust().await;
+                // At startup Model Catalog can come up after this module; ask
+                // again sooner while nothing is known.
+                tokio::time::sleep(if check == TrustCheck::Unknown {
+                    UNREAD_RETRY
+                } else {
+                    TRUST_CHECK
+                })
+                .await;
+            }
+        };
         tokio::select! {
             result = monitor => result,
+            () = watch_trust => Ok(()),
             _ = self.inventory.run(self.vault.clone()) => Ok(()),
         }
+    }
+}
+
+const WITHDRAWN: &str = "model catalog withdrawn";
+const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
+
+fn trust_reason(trust: &TrustCheck) -> Option<&'static str> {
+    if trust.is_withdrawn() {
+        Some(WITHDRAWN)
+    } else if *trust == TrustCheck::Unknown {
+        Some(TRUST_UNKNOWN)
+    } else {
+        None
     }
 }
 

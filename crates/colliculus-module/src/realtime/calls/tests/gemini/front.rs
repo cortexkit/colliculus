@@ -23,6 +23,7 @@ pub(super) struct LiveFixture {
     pub routing: RecordingRoutingPeer,
     pub vault: Arc<RecordingVault>,
     pub clock: Arc<TestClock>,
+    pub trust: Arc<crate::catalog::fake::ScriptedTrust>,
 }
 
 impl LiveFixture {
@@ -69,6 +70,7 @@ impl LiveFixture {
             "google",
             MODEL,
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(entry),
             },
@@ -79,6 +81,7 @@ impl LiveFixture {
         let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
         let routing = RecordingRoutingPeer::new();
         let vault = Arc::new(RecordingVault::new());
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
         let inputs = Arc::new(RecordingContextInputs::new());
         let config = Config::from_document(&json!({
             "call_model": "google/gemini-live-1",
@@ -99,6 +102,7 @@ impl LiveFixture {
             catalog: Arc::new(CatalogService::new(
                 store,
                 Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                trust.clone(),
             )),
             declared: Arc::new(std::sync::RwLock::new(vec![row.engine.clone().into()])),
             rows: vec![row],
@@ -119,6 +123,7 @@ impl LiveFixture {
             routing,
             vault,
             clock,
+            trust,
         }
     }
 }

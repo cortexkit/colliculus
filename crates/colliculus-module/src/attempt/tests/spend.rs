@@ -240,6 +240,7 @@ async fn spend_limit_sample_astro_batch_pairs_sent_usage_and_releases_an_unsent_
             "fixture",
             "fixture-model",
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(catalog.resolved_at_ms),
                 value: CatalogValue::Entry(entry),
             },

@@ -1,5 +1,5 @@
 use crate::{
-    catalog::{CatalogEntry, CatalogService, CatalogValue},
+    catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue},
     peers::{PeerError, PeerTransport},
     service::routing_transport::CapabilityTransport,
 };
@@ -23,6 +23,7 @@ use cortexkit_role_budget::{
 use cortexkit_role_media::{
     bias::BiasTerm,
     describe::{Engine, Kind},
+    errors::Refusal,
     jobs::{JobInput, SubmitRequest},
 };
 use std::{
@@ -461,15 +462,23 @@ pub(crate) fn job_estimate_with_selectors<'a>(
 }
 
 impl BatchEstimator for CatalogService {
-    fn estimate(&self, engine: &Engine, request: &SubmitRequest, ms: Option<u64>) -> u64 {
-        self.record(&engine.provider, &engine.model)
-            .ok()
-            .flatten()
+    fn estimate(
+        &self,
+        engine: &Engine,
+        request: &SubmitRequest,
+        ms: Option<u64>,
+    ) -> Result<u64, Refusal> {
+        let record = match self.record(&engine.provider, &engine.model) {
+            Ok(record) => record,
+            Err(CatalogError::StoreUnavailable) => None,
+            Err(error) => return Err(crate::catalog::unavailable(error.reason())),
+        };
+        Ok(record
             .and_then(|record| match record.value {
                 CatalogValue::Entry(entry) => estimate_job(&entry, engine, request, ms),
                 CatalogValue::Tombstone => None,
             })
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 }
 

@@ -136,6 +136,7 @@ async fn catalog_each_price_and_credential_precede_front_work() {
                 "openai",
                 model,
                 &CatalogAnswer {
+                    trust_id: None,
                     resolved_at_ms: Some(0),
                     value: CatalogValue::Entry(CatalogEntry {
                         pricing: Default::default(),
@@ -510,6 +511,7 @@ impl FrontFixture {
             "openai",
             &voice.engine.model,
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
                     pricing: Default::default(),

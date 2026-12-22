@@ -1,6 +1,9 @@
 //! Injected remote engines use stored catalog answers instead of contacting Fusiform.
 
-use crate::catalog::{fake::RecordingCatalog, CatalogService};
+use crate::catalog::{
+    fake::{RecordingCatalog, ScriptedTrust},
+    CatalogService,
+};
 use colliculus_core::{
     catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue},
     store::{Store, StoreResult},
@@ -60,8 +63,17 @@ pub fn synthetic_catalog(
     rows: &[EngineRow],
     bases: &dyn EngineBases,
 ) -> Arc<CatalogService> {
+    synthetic_catalog_with_trust(store, rows, bases, ScriptedTrust::verified())
+}
+
+pub fn synthetic_catalog_with_trust(
+    store: Arc<Mutex<Store>>,
+    rows: &[EngineRow],
+    bases: &dyn EngineBases,
+    trust: Arc<ScriptedTrust>,
+) -> Arc<CatalogService> {
     let source = seed_catalog(&store.lock().unwrap(), rows, bases).expect("synthetic catalog seed");
-    Arc::new(CatalogService::new(store, Arc::new(source)))
+    Arc::new(CatalogService::new(store, Arc::new(source), trust))
 }
 
 fn seed_catalog(
@@ -77,6 +89,7 @@ fn seed_catalog(
             .base(&row.engine.kind, &row.engine.provider, &row.engine.model)
             .expect("synthetic engine base");
         let answer = CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),

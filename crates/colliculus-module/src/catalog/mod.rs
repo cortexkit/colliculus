@@ -5,9 +5,14 @@ use async_trait::async_trait;
 pub use colliculus_core::catalog::{CatalogAnswer, CatalogEntry, CatalogRecord, CatalogValue};
 use colliculus_core::{catalog, store::Store};
 use colliculus_engines::rows::{EngineBases, EngineRow};
-use cortexkit_role_media::describe::Kind;
+use cortexkit_role_media::{
+    describe::Kind,
+    errors::{Refusal, RefusalClass, RefusalDetail},
+};
 use fusiform_protocol::{
-    money::RateValue, refusal::CODE_NO_COVERAGE, served_fact_key_matches, CatalogGetResponse,
+    money::RateValue,
+    refusal::{CODE_CATALOG_WITHDRAWN, CODE_NO_COVERAGE},
+    served_fact_key_matches, CatalogGetResponse,
 };
 use serde_json::{json, Value};
 use std::{
@@ -19,6 +24,10 @@ use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::BindIdentity;
 use tokio::sync::watch;
 
+mod trust;
+use trust::Trust;
+pub use trust::{TrustCheck, TrustReader, TrustSource};
+
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -27,12 +36,67 @@ pub enum CatalogError {
     Unavailable,
     #[error("catalog refused the read")]
     Refused,
+    /// The catalog has never recorded the model. The refusal carries this
+    /// timestamp, if any, and names no trust period.
+    #[error("catalog does not know the model")]
+    NoCoverage(Option<i64>),
     #[error("catalog reply could not be decoded")]
     InvalidReply,
     #[error("catalog read timed out")]
     Timeout,
     #[error("catalog store unavailable")]
     StoreUnavailable,
+    #[error("catalog trust was withdrawn")]
+    Withdrawn,
+    #[error("catalog data is from an earlier trust period")]
+    Outdated,
+    #[error("catalog trust could not be checked")]
+    TrustUnknown,
+}
+
+/// The refusal reason for data that a compromised catalog may have changed.
+pub const WITHDRAWN_REASON: &str = "catalog_withdrawn";
+/// The refusal reason when it can't be told whether the data was withdrawn.
+/// Unlike an outage, apps say that the model list can't be checked.
+pub const UNCHECKED_REASON: &str = "catalog_unchecked";
+pub const WITHDRAWN_MESSAGE: &str =
+    "CortexKit stopped using its model list. Cloud engines are off until a verified list arrives.";
+pub const UNCHECKED_MESSAGE: &str =
+    "The model list can't be checked right now. Cloud engines are off until it can.";
+
+impl CatalogError {
+    /// The `reason` of an `engine_unavailable` refusal.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Withdrawn => WITHDRAWN_REASON,
+            Self::TrustUnknown => UNCHECKED_REASON,
+            _ => "catalog_unavailable",
+        }
+    }
+}
+
+/// Whether a later catalog read can end this refusal by itself. A withdrawal
+/// lasts, and so does a model the catalog doesn't offer.
+pub(crate) fn transient(reason: &str) -> bool {
+    matches!(reason, "catalog_unavailable" | UNCHECKED_REASON)
+}
+
+pub(crate) fn message(reason: &str) -> &'static str {
+    match reason {
+        WITHDRAWN_REASON => WITHDRAWN_MESSAGE,
+        UNCHECKED_REASON => UNCHECKED_MESSAGE,
+        _ => "engine unavailable",
+    }
+}
+
+/// The refusal of a request whose engine has no usable catalog data.
+pub(crate) fn unavailable(reason: &str) -> Refusal {
+    let mut detail = RefusalDetail::new(RefusalClass::Permanent);
+    if transient(reason) {
+        detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5_000);
+    }
+    detail.members.insert("reason".into(), reason.into());
+    Refusal::new("engine_unavailable".into(), message(reason).into(), detail)
 }
 
 #[async_trait]
@@ -86,10 +150,10 @@ impl CatalogClient {
             // Current named reads never ask for an instant before coverage began,
             // so no_coverage is an authoritative unknown model or provider.
             Err(PeerError::Refused(body)) if body["code"] == CODE_NO_COVERAGE => {
-                Ok(CatalogAnswer {
-                    resolved_at_ms: timestamp(&body)?,
-                    value: CatalogValue::Tombstone,
-                })
+                Err(CatalogError::NoCoverage(timestamp(&body)?))
+            }
+            Err(PeerError::Refused(body)) if body["code"] == CODE_CATALOG_WITHDRAWN => {
+                Err(CatalogError::Withdrawn)
             }
             Err(PeerError::Refused(_)) => Err(CatalogError::Refused),
             Err(PeerError::Unavailable) => Err(CatalogError::Unavailable),
@@ -122,23 +186,27 @@ fn timestamp(body: &Value) -> Result<Option<i64>, CatalogError> {
     }
 }
 
+/// The daemon delivers a tool reply as {"result": <payload>}; fusiform's own
+/// fixtures pin the bare payload. Accept both, since the payload itself never
+/// has a `result` member.
+fn result_payload(mut body: Value) -> Value {
+    body.as_object_mut()
+        .and_then(|object| {
+            (object.len() == 1)
+                .then(|| object.remove("result"))
+                .flatten()
+        })
+        .unwrap_or(body)
+}
+
 fn decode(
     bytes: &[u8],
     provider: &str,
     model: &str,
     rate_keys: &[String],
 ) -> Result<CatalogAnswer, CatalogError> {
-    let mut body: Value = serde_json::from_slice(bytes).map_err(|_| CatalogError::InvalidReply)?;
-    // The daemon delivers a tool reply as {"result": <payload>}; fusiform's own
-    // fixtures pin the bare payload. Accept both, since the payload itself never
-    // has a `result` member.
-    if let Some(payload) = body.as_object_mut().and_then(|object| {
-        (object.len() == 1)
-            .then(|| object.remove("result"))
-            .flatten()
-    }) {
-        body = payload;
-    }
+    let body: Value = serde_json::from_slice(bytes).map_err(|_| CatalogError::InvalidReply)?;
+    let mut body = result_payload(body);
     let resolved_at_ms = timestamp(&body)?;
     // Older negative answers can omit the timestamp. Normalize only that field
     // so the protocol type still validates the rest of the response envelope.
@@ -241,6 +309,7 @@ fn decode(
         _ => return Err(CatalogError::InvalidReply),
     };
     Ok(CatalogAnswer {
+        trust_id: reply.trust_id,
         resolved_at_ms,
         value,
     })
@@ -286,16 +355,35 @@ pub struct CatalogService {
     source: Arc<dyn CatalogSource>,
     reads: Arc<Mutex<ReadSlots>>,
     changed: watch::Sender<u64>,
+    trust: Arc<Trust>,
+    rows: Arc<[EngineRow]>,
 }
 
 impl CatalogService {
-    pub fn new(store: Arc<Mutex<Store>>, source: Arc<dyn CatalogSource>) -> Self {
+    pub fn new(
+        store: Arc<Mutex<Store>>,
+        source: Arc<dyn CatalogSource>,
+        trust: Arc<dyn TrustSource>,
+    ) -> Self {
+        let seen = store
+            .lock()
+            .ok()
+            .and_then(|store| catalog::trust_seen(&store).ok().flatten());
         Self {
             store,
             source,
             reads: Arc::default(),
             changed: watch::channel(0).0,
+            trust: Arc::new(Trust::new(trust, seen)),
+            rows: Arc::default(),
         }
+    }
+
+    /// The rows whose copies are read again when they turn out to be from an
+    /// earlier trust period.
+    pub fn with_rows(mut self, rows: &[EngineRow]) -> Self {
+        self.rows = rows.into();
+        self
     }
 
     /// A committed answer invalidates derived engine sets, even for external refreshes.
@@ -303,16 +391,109 @@ impl CatalogService {
         self.changed.subscribe()
     }
 
+    /// Changes of the catalog's trust, seen by any check.
+    pub fn trust_changes(&self) -> watch::Receiver<TrustCheck> {
+        self.trust.subscribe()
+    }
+
+    /// The saved copy, if it may be used now. Every reader of saved addresses
+    /// and prices goes through here, so none can use what was withdrawn.
     pub fn record(
         &self,
         provider: &str,
         model: &str,
     ) -> Result<Option<CatalogRecord>, CatalogError> {
-        let store = self
-            .store
+        let check = self.trust();
+        if check.is_withdrawn() {
+            return Err(CatalogError::Withdrawn);
+        }
+        if check == TrustCheck::Unknown {
+            return Err(CatalogError::TrustUnknown);
+        }
+        let record = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| CatalogError::StoreUnavailable)?;
+            catalog::record(&store, provider, model).map_err(|_| CatalogError::StoreUnavailable)?
+        };
+        if let Some(record) = &record {
+            let permitted = check.permits(record.trust_id.as_deref());
+            if permitted == Err(CatalogError::Outdated) {
+                self.reread(provider, model);
+            }
+            permitted?;
+        }
+        Ok(record)
+    }
+
+    /// Starts a read for a copy that may no longer be used, unless one runs.
+    fn reread(&self, provider: &str, model: &str) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.engine.provider == provider && row.engine.model == model);
+        let running = self
+            .reads
             .lock()
-            .map_err(|_| CatalogError::StoreUnavailable)?;
-        catalog::record(&store, provider, model).map_err(|_| CatalogError::StoreUnavailable)
+            .expect("catalog read map poisoned")
+            .get(&(provider.to_owned(), model.to_owned()))
+            .is_some_and(|slot| slot.lock().expect("catalog read state poisoned").running);
+        if let Some(row) = row.filter(|_| !running) {
+            drop(self.trigger(row));
+        }
+    }
+
+    /// Trust as known without waiting, from a look at most a second old. With
+    /// no trust file this is the last status answer, and status is asked again
+    /// in the background once that answer is a second old.
+    pub fn trust(&self) -> TrustCheck {
+        let look = self.trust.look(trust::CACHE);
+        self.save_trust();
+        if look.ask {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let service = self.clone();
+                runtime.spawn(async move { service.trust_now().await });
+            }
+        }
+        look.check
+    }
+
+    /// Whether the catalog withdrew its data. Running calls and dictations ask
+    /// this; for them an unknown answer is no reason to end.
+    pub fn withdrawn(&self) -> bool {
+        self.trust().is_withdrawn()
+    }
+
+    async fn trust_now(&self) -> TrustCheck {
+        let check = self.trust.check().await;
+        self.save_trust();
+        check
+    }
+
+    /// Looks at trust again and tells `trust_changes` what is new.
+    pub async fn refresh_trust(&self) -> TrustCheck {
+        let check = self.trust.recheck().await;
+        self.save_trust();
+        check
+    }
+
+    /// Whether a request built from a copy read under `trust_id` may still be
+    /// sent. Ask right before reading the vendor key and right before the
+    /// send: trust can be withdrawn while a key is read or a job waits.
+    pub async fn permit_send(&self, trust_id: Option<&str>) -> Result<(), CatalogError> {
+        self.trust_now().await.permits(trust_id)
+    }
+
+    fn save_trust(&self) {
+        self.trust.save(|seen| {
+            self.store
+                .lock()
+                .is_ok_and(|store| catalog::set_trust_seen(&store, seen).is_ok())
+        });
     }
 
     /// Spawn independently of the waiter so cancelling a caller cannot strand a read.
@@ -359,17 +540,52 @@ impl CatalogService {
     }
 
     async fn read_and_apply(&self, row: &EngineRow) -> Result<(), CatalogError> {
+        let before = self.trust_now().await;
+        if before.is_withdrawn() {
+            return Err(CatalogError::Withdrawn);
+        }
+        if before == TrustCheck::Unknown {
+            return Err(CatalogError::TrustUnknown);
+        }
         let answer = tokio::time::timeout(
             READ_TIMEOUT,
             self.source
                 .get(&row.engine.provider, &row.engine.model, &row.rate_keys),
         )
         .await
-        .map_err(|_| CatalogError::Timeout)??;
+        .map_err(|_| CatalogError::Timeout)?;
+        let answer = match answer {
+            // The refusal belongs to the period that was current before the
+            // request, and the check below drops it if that period has ended.
+            Err(CatalogError::NoCoverage(resolved_at_ms)) => CatalogAnswer {
+                trust_id: before.id().map(str::to_owned),
+                resolved_at_ms,
+                value: CatalogValue::Tombstone,
+            },
+            Err(CatalogError::Withdrawn) => {
+                self.trust.refused_as_withdrawn();
+                self.save_trust();
+                return Err(CatalogError::Withdrawn);
+            }
+            answer => answer?,
+        };
+        self.trust_now().await;
         let store = self
             .store
             .lock()
             .map_err(|_| CatalogError::StoreUnavailable)?;
+        // Look at the file once more under the store lock, so an answer from a
+        // period that has just ended can't replace a newer one.
+        let permitted = self
+            .trust
+            .look(Duration::ZERO)
+            .check
+            .permits(answer.trust_id.as_deref());
+        if permitted.is_err() {
+            drop(store);
+            self.save_trust();
+            return permitted;
+        }
         let applied = catalog::apply(&store, &row.engine.provider, &row.engine.model, &answer)
             .map_err(|_| CatalogError::StoreUnavailable)?;
         drop(store);
@@ -407,8 +623,14 @@ impl EngineBases for CatalogService {
     }
 }
 
-#[cfg(feature = "test-fakes")]
+#[cfg(any(test, feature = "test-fakes"))]
 pub mod fake;
 
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
+pub(crate) mod samples;
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod trust_tests;

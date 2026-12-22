@@ -175,6 +175,7 @@ impl CatalogEngine {
 
     fn priced(&self) -> CatalogAnswer {
         CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(10),
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),
@@ -297,6 +298,7 @@ struct Fixture {
     store: Arc<Mutex<Store>>,
     publisher: Arc<Publisher>,
     sets: Arc<EngineSets>,
+    trust: Arc<crate::catalog::fake::ScriptedTrust>,
 }
 
 impl Fixture {
@@ -328,7 +330,10 @@ impl Fixture {
                 .expect("row must have fixture catalog facts");
             source.set(&row.engine.provider, &row.engine.model, entry.priced());
         }
-        let catalog = Arc::new(CatalogService::new(store.clone(), source.clone()));
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
+        let catalog = Arc::new(
+            CatalogService::new(store.clone(), source.clone(), trust.clone()).with_rows(&rows),
+        );
         let publisher = Arc::new(Publisher::default());
         let sets = Arc::new(EngineSets::new(
             rows.clone(),
@@ -344,6 +349,7 @@ impl Fixture {
             store,
             publisher,
             sets,
+            trust,
         }
     }
 
@@ -749,6 +755,7 @@ async fn retirement_and_host_mismatch_exclude_engines_without_listing_priced_rat
         &row.engine.provider,
         &row.engine.model,
         CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(20),
             value: CatalogValue::Tombstone,
         },
@@ -1249,6 +1256,7 @@ async fn health_names_each_undeclared_engine_and_why() {
         &google.engine.provider,
         &google.engine.model,
         CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(20),
             value: CatalogValue::Tombstone,
         },
@@ -1289,6 +1297,7 @@ async fn health_counts_engines_restored_after_startup() {
         &google.engine.provider,
         &google.engine.model,
         CatalogAnswer {
+            trust_id: None,
             resolved_at_ms: Some(20),
             value: CatalogValue::Tombstone,
         },
@@ -1697,4 +1706,120 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap();
     bytes.push(b'\n');
     bytes
+}
+
+const SECOND_TRUST: &str = "abcdefabcdefabcdefabcdefabcdefab";
+
+/// One cloud engine and one that runs on this machine.
+fn cloud_and_local() -> Fixture {
+    let compiled = compiled_rows().unwrap();
+    let entries = catalog_fixture(SEED);
+    let cloud = entries
+        .iter()
+        .find_map(|entry| {
+            entry
+                .row(&compiled)
+                .filter(|row| row.engine.provider == "openai")
+        })
+        .unwrap()
+        .clone();
+    let mut local = cloud.clone();
+    local.engine.local = true;
+    local.engine.model = "on-this-machine".into();
+    let mut f = Fixture::from_catalog_fixture(vec![cloud.clone()], &entries);
+    f.rows.push(local);
+    f.sets = Arc::new(EngineSets::new(
+        f.rows.clone(),
+        Arc::new(ScopedVault::new(f.vault.clone())),
+        f.catalog.clone(),
+        f.publisher.clone(),
+    ));
+    f
+}
+
+fn under(id: &str, row: &EngineRow) -> CatalogAnswer {
+    let mut answer = priced(row);
+    answer.trust_id = Some(id.into());
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_leaves_only_local_engines_and_recovery_reads_every_row_again() {
+    use crate::catalog::fake::trust;
+    use fusiform_protocol::catalog_trust::CatalogTrustState;
+    let f = cloud_and_local();
+    let (cloud, local) = (&f.rows[0], &f.rows[1]);
+    f.keys(vec![key("openai")]);
+    let (_notice, watch) = RecordingVault::watch_channel();
+    f.vault.script_watch(vec![watch]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines.len(), 2);
+    f.keys(vec![key("openai")]);
+    let handler = f.handler(declared);
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    settle().await;
+
+    // No bus event arrives, so the regular look at the file finds it.
+    f.trust.withdraw();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    published(&f.publisher, std::slice::from_ref(&local.engine)).await;
+    let id = format!("{}/{}", cloud.engine.provider, cloud.engine.model);
+    assert_eq!(
+        f.sets.snapshot().unwrap().unavailable,
+        [(id.clone(), "model catalog withdrawn")]
+    );
+    let detail = handler.health().await.detail.unwrap();
+    assert!(
+        detail.contains(&format!("{id} unavailable: model catalog withdrawn")),
+        "{detail}"
+    );
+
+    // Recovery alone does not bring the old copy back; the fresh read does.
+    let calls = f.source.calls().len();
+    let release = f.source.push_blocked(Ok(under(SECOND_TRUST, cloud)));
+    f.trust
+        .set_file(Ok(trust(CatalogTrustState::Verified, SECOND_TRUST, 7)));
+    let event = crate::peers::bus::Event {
+        module: "fusiform".into(),
+        event: "catalog_trust".into(),
+        version: 1,
+        body: json!({"state":"verified","id":SECOND_TRUST})
+            .to_string()
+            .into_bytes(),
+        headers: Default::default(),
+    };
+    handler.bus_wake(&event).await.unwrap();
+    f.source.wait_for_calls(calls + 1).await;
+    settle().await;
+    assert_eq!(f.sets.snapshot().unwrap().runnable.len(), 1);
+    // Later reads under the same id answer alike.
+    f.source.set(
+        &cloud.engine.provider,
+        &cloud.engine.model,
+        under(SECOND_TRUST, cloud),
+    );
+    release.add_permits(1);
+    settle().await;
+    let runnable = f.sets.snapshot().unwrap().runnable;
+    assert_eq!(runnable.len(), 2);
+    published(&f.publisher, &[cloud.engine.clone(), local.engine.clone()]).await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn an_unchecked_catalog_is_named_differently_from_a_withdrawn_one() {
+    let f = cloud_and_local();
+    f.keys(vec![key("openai")]);
+    f.trust.set_file(Err(std::io::ErrorKind::PermissionDenied));
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines.len(), 1);
+    assert_eq!(
+        f.sets.snapshot().unwrap().unavailable[0].1,
+        "model catalog trust can't be checked"
+    );
 }

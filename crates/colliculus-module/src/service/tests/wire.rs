@@ -1420,6 +1420,15 @@ impl Daemon {
     }
 
     fn command(&self, mode: &str) -> Command {
+        // The path is spelled out so that a wrong one makes the child ask
+        // `catalog.status`, which these tests don't expect.
+        let trust = self.directory.path().join("data/cortexkit/fusiform");
+        std::fs::create_dir_all(&trust).unwrap();
+        std::fs::write(
+            trust.join("catalog-trust.json"),
+            include_bytes!("../../../test-vectors/fusiform-catalog-trust-v1/verified-file.json"),
+        )
+        .unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .arg("--exact")

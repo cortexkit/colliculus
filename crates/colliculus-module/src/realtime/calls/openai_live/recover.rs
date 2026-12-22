@@ -53,7 +53,13 @@ impl Calls {
         self.spawn(async move {
             let connection = match service.openai_live_engine() {
                 Ok(engine) => service
-                    .connect_openai_live(&record, &engine, &session_id, JOIN_WINDOW, true)
+                    .connect_openai_live(
+                        &record,
+                        &engine,
+                        &session_id,
+                        JOIN_WINDOW,
+                        KeyUse::Cleanup,
+                    )
                     .await
                     .ok(),
                 Err(_) => None,

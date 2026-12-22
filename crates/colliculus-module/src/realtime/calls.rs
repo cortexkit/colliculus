@@ -1,7 +1,11 @@
 //! OpenAI token setup stays in memory; Gemini reserves a durable binding before creating an interaction.
 
 use super::{permanent, Lane, Permit, StreamInputs};
-use crate::{attempt::outcome, catalog::CatalogValue, vault::effective_key};
+use crate::{
+    attempt::outcome,
+    catalog::{CatalogError, CatalogValue},
+    vault::effective_key,
+};
 use colliculus_core::realtime::{
     CallBinding, ForkRecord, RealtimeStore, Record, TokenReferenceKey, Work,
 };
@@ -83,7 +87,21 @@ pub struct Calls {
     openai_live_adapter: Mutex<Option<Arc<dyn colliculus_engines::openai_live::OpenaiLiveEngine>>>,
 }
 
+/// What a vendor key is read for, which decides how trust in the catalog that
+/// named the vendor's address limits it.
+#[derive(Clone, Copy)]
+enum KeyUse<'a> {
+    /// New vendor work, at an address read under this trust id.
+    Send(Option<&'a str>),
+    /// Joining a running call again. Only a withdrawal stops a running call.
+    Running,
+    /// Ending or cleaning up what the vendor already holds, at the address
+    /// saved with the call.
+    Cleanup,
+}
+
 struct Token {
+    trust_id: Option<String>,
     reference: Reference,
     caller: cortexkit_role_media::usage::UsageCaller,
     session: String,
@@ -146,7 +164,7 @@ impl Calls {
         use crate::peers::bus::wakes::Wake;
         use std::sync::atomic::Ordering;
         // The voice holds no memories, so a memory change needs no read.
-        if matches!(wake, Wake::Memory | Wake::Catalog) {
+        if matches!(wake, Wake::Memory | Wake::Catalog | Wake::CatalogTrust) {
             return;
         }
         for live in self.live.lock().unwrap().values() {
@@ -474,6 +492,7 @@ impl Calls {
         credential_id: &str,
         url: &str,
         valid_until: Option<u64>,
+        key_use: KeyUse<'_>,
     ) -> Result<EngineCredential, Refusal> {
         let valid = || {
             if valid_until.is_some_and(|until| self.now() >= until) {
@@ -482,6 +501,7 @@ impl Calls {
                 Ok(())
             }
         };
+        self.permit_key(key_use).await?;
         valid()?;
         let credential = self.inputs.vault.get_scoped(credential_id).await?;
         let policy = effective_key(provider, &credential.descriptor).map_err(|reason| {
@@ -496,6 +516,9 @@ impl Calls {
         {
             return Err(scope("host_not_allowed"));
         }
+        // Callers send as soon as they have the key, so this is also the
+        // check right before the send.
+        self.permit_key(key_use).await?;
         valid()?;
         // Engines check the destination host against the key's allowed hosts
         // again before sending, so the credential carries the vault's list.
@@ -505,6 +528,15 @@ impl Calls {
             policy.invalid_key,
         )
         .with_hosts(policy.hosts))
+    }
+
+    async fn permit_key(&self, key_use: KeyUse<'_>) -> Result<(), Refusal> {
+        let permitted = match key_use {
+            KeyUse::Send(trust_id) => self.inputs.catalog.permit_send(trust_id).await,
+            KeyUse::Running if self.inputs.catalog.withdrawn() => Err(CatalogError::Withdrawn),
+            KeyUse::Running | KeyUse::Cleanup => Ok(()),
+        };
+        permitted.map_err(|error| tokens::availability(error.reason()))
     }
 
     async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) -> bool {
@@ -578,7 +610,9 @@ impl Calls {
         let attempt = async {
             let url = colliculus_engines::openai::realtime::hangup_url(base, call_id)
                 .map_err(|_| unavailable())?;
-            let credential = self.credential(provider, credential_id, &url, None).await?;
+            let credential = self
+                .credential(provider, credential_id, &url, None, KeyUse::Cleanup)
+                .await?;
             engine
                 .hangup(HangupRequest {
                     base_url: base.into(),

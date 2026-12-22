@@ -10,7 +10,7 @@ use crate::{
     usage::{insert_record_in_transaction, RETENTION_MS},
 };
 use cortexkit_role_media::{
-    errors::{Failure, Refusal, RefusalClass, RefusalDetail},
+    errors::{Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED},
     handoff::hand_off_send_id,
     realtime::{
         CallEndedAnswer, CallProtocol, CallReportBody, CallStatus, RealtimePurpose,
@@ -878,7 +878,9 @@ impl RealtimeStore {
                     }
                     None
                 }
-                GeminiEnd::SpendLimit(failure) => Some(failure),
+                GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
+                    Some(failure)
+                }
                 GeminiEnd::Restart => Some(Failure::new(
                     "module_restarted".into(),
                     RefusalClass::Transient,
@@ -1565,16 +1567,23 @@ fn new_record(
 fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     record.usage.finished_at_ms = now_ms;
     if let Work::Call { ended_answer, .. } = &mut record.work {
-        record.usage.status = if record.usage.failure.is_some() {
-            UsageStatus::Failed
-        } else {
-            UsageStatus::Ended
-        };
         let mut answer = CallEndedAnswer::new(
             record.usage.call_id.clone().ok_or_else(storage)?,
             CallStatus::Ended,
         );
         answer.failure.clone_from(&record.usage.failure);
+        // The usage feed accepts a failed call only for a reached spending
+        // limit. Any other failure is told in the ended answer alone.
+        record.usage.failure = record
+            .usage
+            .failure
+            .take()
+            .filter(|failure| failure.code == SPEND_LIMIT_REACHED);
+        record.usage.status = if record.usage.failure.is_some() {
+            UsageStatus::Failed
+        } else {
+            UsageStatus::Ended
+        };
         remember_end(tx, &record.usage.principal, &answer, now_ms)?;
         *ended_answer = Some(answer);
     }

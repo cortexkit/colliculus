@@ -82,6 +82,7 @@ async fn token_engine_kind_mismatch_logs_reason_and_ids() {
             catalog: Arc::new(crate::catalog::CatalogService::new(
                 store.clone(),
                 Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                crate::catalog::fake::ScriptedTrust::verified(),
             )),
             store,
             clock: clock.clone(),

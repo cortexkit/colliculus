@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 mod served;
 mod spend;
+mod trust;
 mod vendor_cancel;
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ struct Fixture {
     directory: tempfile::TempDir,
     routing_fake: RoutingPeerFake,
     inventory: crate::vault::VaultInventory,
+    trust: Arc<crate::catalog::fake::ScriptedTrust>,
 }
 
 #[derive(Default)]
@@ -133,7 +135,13 @@ impl Fixture {
         .with_max_duration_ms(2_000);
         fact.bias_limit = options.bias_limit;
         let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
-        let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
+        let trust = crate::catalog::fake::ScriptedTrust::verified();
+        let catalog = crate::service::fake::synthetic_catalog_with_trust(
+            store.clone(),
+            &rows,
+            bases.as_ref(),
+            trust.clone(),
+        );
         let inventory = crate::service::fake::synthetic_inventory(&vault, &rows).await;
         let services = crate::service::assemble_with_budget(
             AssemblyInputs {
@@ -174,6 +182,7 @@ impl Fixture {
             directory,
             routing_fake: routing,
             inventory,
+            trust,
         }
     }
 
@@ -316,6 +325,7 @@ async fn descriptor_invalid_key_reports_only_statuses_the_vault_accepts() {
             "google",
             "fixture-model",
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
                     pricing: Default::default(),
@@ -410,6 +420,7 @@ async fn never_invalid_key_rule_preserves_billing_but_does_not_report_openai_401
             "openai",
             "fixture-model",
             &CatalogAnswer {
+                trust_id: None,
                 resolved_at_ms: Some(1),
                 value: CatalogValue::Entry(CatalogEntry {
                     pricing: Default::default(),
@@ -550,6 +561,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
                 "fixture",
                 "fixture-model",
                 &CatalogAnswer {
+                    trust_id: None,
                     value,
                     resolved_at_ms: Some(10),
                 },
@@ -606,6 +618,7 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
             catalog: Arc::new(crate::catalog::CatalogService::new(
                 fixture.store.clone(),
                 Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+                crate::catalog::fake::ScriptedTrust::verified(),
             )),
             facts: vec![],
             config,

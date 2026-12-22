@@ -83,6 +83,11 @@ pub trait UsageService: Send + Sync {
     fn mark_budget_sent(&self, _job: &str) -> Result<(), Refusal> {
         Err(not_implemented("usage.mark_budget_sent"))
     }
+    /// Forget a started attempt that was refused before anything was sent, so
+    /// that it leaves no usage entry, not even after a restart.
+    fn discard_attempt(&self, _job: &str) -> Result<(), Refusal> {
+        Err(not_implemented("usage.discard_attempt"))
+    }
     /// Publish terminal usage, including stream and call records with no job.
     async fn finalize(&self, _record: UsageRecord) -> Result<(), Refusal> {
         Err(not_implemented("usage.finalize"))

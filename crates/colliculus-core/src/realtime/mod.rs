@@ -297,6 +297,8 @@ pub enum GeminiEnd<'a> {
     Phone(&'a CallEndedRequest),
     Lapse,
     SpendLimit(Failure),
+    /// Model Catalog withdrew the data the call was opened with.
+    CatalogWithdrawn(Failure),
     Restart,
 }
 

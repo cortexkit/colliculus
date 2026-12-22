@@ -95,13 +95,20 @@ impl Calls {
         let mut runtime =
             runtime::Runtime::new(sender, live.fork.lock().unwrap().as_ref(), self.now());
         let mut renew_at = halfway(&record.admission, self.now());
-        let mut spend_failure = None;
+        // Set when this module ends the call itself, by the spending limit or
+        // by a withdrawn catalog.
+        let mut stop_failure = None;
+        let mut limit_reached = false;
         let connected = loop {
             let now = self.now();
             if *ended.borrow()
                 || now >= record.admission.pin.lease_valid_until_ms
                 || (!speech && !runtime.activity() && now >= activity.saturating_add(60000))
             {
+                break true;
+            }
+            if self.inputs.catalog.withdrawn() {
+                stop_failure = Some(crate::realtime::withdrawn_failure());
                 break true;
             }
             if let Some(hold) = budget_hold.as_mut().filter(|hold| hold.due(now)) {
@@ -117,7 +124,8 @@ impl Calls {
                     }
                     Ok(None) => {}
                     Err(limit) => {
-                        spend_failure = Some(budget::failure(&limit, self.now()));
+                        stop_failure = Some(budget::failure(&limit, self.now()));
+                        limit_reached = true;
                         break true;
                     }
                 }
@@ -214,7 +222,7 @@ impl Calls {
         };
         // No receive during the final read may dispatch tools or start a client write.
         runtime.close(&live);
-        if voice && spend_failure.is_some() {
+        if voice && limit_reached {
             self.say_limit(
                 &record,
                 session.as_mut(),
@@ -283,7 +291,7 @@ impl Calls {
             record.usage.finished_at_ms,
             served,
             record.admission_failure.clone(),
-            spend_failure.clone(),
+            stop_failure.clone(),
         );
         tracing::info!(
             call_id = call,
@@ -367,7 +375,7 @@ impl Calls {
                     finished_at_ms,
                     served,
                     record.admission_failure.clone(),
-                    spend_failure.clone(),
+                    stop_failure.clone(),
                 ) {
                     tracing::info!(
                         call_id = call,

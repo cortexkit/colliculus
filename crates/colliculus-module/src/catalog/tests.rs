@@ -136,12 +136,15 @@ async fn pinned_retired_and_unknown_replies_decode_as_tombstones() {
     assert_eq!(sdk_error.detail, None);
     transport.error(serde_json::to_value(sdk_error).unwrap());
     let client = CatalogClient::new(transport);
-    for (provider, model) in [("poe", "google/veo-3"), ("openai", "unknown-model")] {
-        assert_eq!(
-            client.get(provider, model, &[]).await.unwrap(),
-            retired(None)
-        );
-    }
+    assert_eq!(
+        client.get("poe", "google/veo-3", &[]).await.unwrap(),
+        retired(None)
+    );
+    // The service turns this into a tombstone of the current trust period.
+    assert_eq!(
+        client.get("openai", "unknown-model", &[]).await,
+        Err(CatalogError::NoCoverage(None))
+    );
 }
 
 #[test]
@@ -334,6 +337,7 @@ async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries(
     assert_eq!(
         cached(&catalog),
         CatalogRecord {
+            trust_id: None,
             resolved_at_ms: 30,
             value: CatalogValue::Entry(CatalogEntry {
                 pricing: Default::default(),
@@ -348,6 +352,7 @@ async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries(
     assert_eq!(
         cached(&catalog),
         CatalogRecord {
+            trust_id: None,
             resolved_at_ms: 30,
             value: CatalogValue::Tombstone
         }
@@ -464,6 +469,7 @@ fn row() -> EngineRow {
 
 fn answer(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
     CatalogAnswer {
+        trust_id: None,
         resolved_at_ms: timestamp,
         value: CatalogValue::Entry(CatalogEntry {
             pricing: Default::default(),
@@ -476,15 +482,21 @@ fn answer(timestamp: Option<i64>, state: &str) -> CatalogAnswer {
 
 fn retired(timestamp: Option<i64>) -> CatalogAnswer {
     CatalogAnswer {
+        trust_id: None,
         resolved_at_ms: timestamp,
         value: CatalogValue::Tombstone,
     }
 }
 
+/// Reads of an older Model Catalog, whose answers carry no trust id.
 fn service(path: &std::path::Path, source: Arc<dyn CatalogSource>) -> CatalogService {
     let mut store = Store::open(path).unwrap();
     crate::service::migrate(&mut store).unwrap();
-    CatalogService::new(Arc::new(Mutex::new(store)), source)
+    CatalogService::new(
+        Arc::new(Mutex::new(store)),
+        source,
+        crate::catalog::fake::ScriptedTrust::not_served(),
+    )
 }
 
 fn cached(service: &CatalogService) -> CatalogRecord {

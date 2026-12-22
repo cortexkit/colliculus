@@ -12,4 +12,5 @@ mod supervisor;
 mod token;
 mod tools;
 mod transcript;
+mod trust;
 mod usage;

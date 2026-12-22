@@ -247,8 +247,9 @@ impl Streams {
             .inputs
             .catalog
             .record(&engine.provider, &engine.model)
-            .map_err(|_| engine_unavailable("catalog_unavailable"))?
+            .map_err(|error| engine_unavailable(error.reason()))?
             .ok_or_else(|| engine_unavailable("no_catalog"))?;
+        let trust_id = entry.trust_id;
         let CatalogValue::Entry(entry) = entry.value else {
             return Err(engine_unavailable("no_catalog"));
         };
@@ -294,6 +295,7 @@ impl Streams {
                     request,
                     binding,
                     base,
+                    trust_id,
                     adapter,
                     live: state.clone(),
                     cancelled,
@@ -560,17 +562,7 @@ fn unsupported(field: &str) -> Refusal {
 }
 
 fn engine_unavailable(reason: &str) -> Refusal {
-    let mut refusal = if reason == "catalog_unavailable" {
-        unavailable()
-    } else {
-        permanent("engine_unavailable")
-    };
-    refusal.code = "engine_unavailable".into();
-    refusal
-        .detail
-        .members
-        .insert("reason".into(), reason.into());
-    refusal
+    crate::catalog::unavailable(reason)
 }
 
 fn unavailable() -> Refusal {

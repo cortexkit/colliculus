@@ -1,0 +1,20 @@
+{
+  "answer": {
+    "failure": {
+      "class": "permanent",
+      "code": "engine_unavailable",
+      "detail": {
+        "reason": "catalog_withdrawn"
+      },
+      "message": "CortexKit stopped using its model list. Cloud engines are off until a verified list arrives."
+    },
+    "status": "failed"
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.status",
+    "params": {
+      "job_id": "example-job"
+    }
+  }
+}

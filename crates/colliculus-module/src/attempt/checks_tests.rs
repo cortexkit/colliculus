@@ -62,6 +62,7 @@ impl VaultService for Peers {
                 "future-provider",
                 "gpt-transcribe",
                 &CatalogAnswer {
+                    trust_id: None,
                     resolved_at_ms: Some(10),
                     value: CatalogValue::Entry(CatalogEntry {
                         pricing: Default::default(),
@@ -125,6 +126,7 @@ async fn attempt(
             &row.engine.provider,
             &row.engine.model,
             &CatalogAnswer {
+                trust_id: None,
                 value,
                 resolved_at_ms: Some(0),
             },
@@ -135,6 +137,7 @@ async fn attempt(
     let catalog = Arc::new(CatalogService::new(
         store.clone(),
         Arc::new(crate::catalog::fake::RecordingCatalog::default()),
+        crate::catalog::fake::ScriptedTrust::verified(),
     ));
     let calls = Arc::new(Calls::default());
     let peers = Arc::new(Peers {

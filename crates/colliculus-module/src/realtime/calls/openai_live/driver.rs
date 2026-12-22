@@ -12,7 +12,7 @@ use super::{
     lines::Lines,
     text, LiveCall, Outbound,
 };
-use crate::realtime::calls::{front, Calls};
+use crate::realtime::calls::{front, Calls, KeyUse};
 use colliculus_core::{
     context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS},
     realtime::{OpenaiLiveChange, Record, Work},
@@ -327,6 +327,10 @@ impl Driver {
                             self.rejoined(joined.sender(), lost_at.elapsed()).await;
                             connection = Some(joined);
                         }
+                        // A withdrawn catalog also refuses the key to rejoin.
+                        None if self.service.inputs.catalog.withdrawn() => {
+                            self.live.ending.request(EndCause::CatalogWithdrawn);
+                        }
                         None => self.live.ending.request(EndCause::ConnectionLost),
                     }
                 }
@@ -427,7 +431,13 @@ impl Driver {
                 .flatten()
                 .unwrap_or(record);
             service
-                .connect_openai_live(&record, &engine, &session_id, REJOIN_WINDOW, true)
+                .connect_openai_live(
+                    &record,
+                    &engine,
+                    &session_id,
+                    REJOIN_WINDOW,
+                    KeyUse::Running,
+                )
                 .await
                 .ok()
         })

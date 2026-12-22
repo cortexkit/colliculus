@@ -92,6 +92,7 @@ impl Calls {
             hold.admitted(&attached.admission.account.credential_id, now);
         }
         let live = Arc::new(GeminiLive::new(
+            resources.trust_id,
             resources.permit,
             answer.call_id.clone(),
             resources.fork,

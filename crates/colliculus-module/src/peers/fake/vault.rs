@@ -53,7 +53,10 @@ struct State {
     listings: VecDeque<VaultListReply>,
     watches: VecDeque<VaultWatchReply>,
     default_descriptor: KeyDescriptor,
+    on_read: Option<ReadHook>,
 }
+
+type ReadHook = Box<dyn Fn() + Send>;
 
 #[derive(Clone, Default)]
 pub struct RecordingVault(Arc<Mutex<State>>);
@@ -68,6 +71,10 @@ impl RecordingVault {
             .unwrap()
             .replies
             .insert(credential_id.into(), replies.into());
+    }
+    /// Runs while a key is being read.
+    pub fn on_read(&self, hook: impl Fn() + Send + 'static) {
+        self.0.lock().unwrap().on_read = Some(Box::new(hook));
     }
     pub fn calls(&self) -> Vec<VaultCall> {
         self.0.lock().unwrap().calls.clone()
@@ -100,6 +107,9 @@ impl KeySource for RecordingVault {
         state.calls.push(VaultCall::GetScoped {
             credential_id: credential_id.into(),
         });
+        if let Some(hook) = &state.on_read {
+            hook();
+        }
         let reply = if let Some(script) = state.replies.get_mut(credential_id) {
             script
                 .pop_front()

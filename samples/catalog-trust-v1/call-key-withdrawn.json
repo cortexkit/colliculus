@@ -1,0 +1,21 @@
+{
+  "answer": {
+    "code": "engine_unavailable",
+    "detail": {
+      "class": "permanent",
+      "reason": "catalog_withdrawn"
+    },
+    "message": "CortexKit stopped using its model list. Cloud engines are off until a verified list arrives."
+  },
+  "frame": "error",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "invented-agent",
+      "call_id": "invented-call",
+      "decision_id": "invented-decision",
+      "model": "gpt-realtime-2.1",
+      "purpose": "voice_front"
+    }
+  }
+}

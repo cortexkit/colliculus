@@ -125,7 +125,7 @@ impl MediaTools {
         let binding = self.binding(task)?;
         if task.priced {
             let quote = pricing::quote_task(
-                self.entry(&binding.engine.provider, &task.model).as_ref(),
+                self.entry(&binding.engine.provider, &task.model)?.as_ref(),
                 &binding.engine,
                 input,
                 task.count,
@@ -877,6 +877,7 @@ mod tests {
                     catalog: Arc::new(CatalogService::new(
                         self.store.clone(),
                         Arc::new(CatalogClient::new(self.peer.clone())),
+                        crate::catalog::fake::ScriptedTrust::verified(),
                     )),
                 },
                 Arc::new(self.peer.clone()),
@@ -1433,6 +1434,7 @@ mod tests {
                     "fixture",
                     "example",
                     &CatalogAnswer {
+                        trust_id: None,
                         resolved_at_ms: None,
                         value: CatalogValue::Entry(CatalogEntry {
                             decommissioned: false,

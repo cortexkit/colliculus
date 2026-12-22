@@ -199,6 +199,10 @@ impl Handler {
             if let Some(sets) = self.0.sets.get() {
                 sets.refresh_from_bus().await;
             }
+        } else if wake == Wake::CatalogTrust {
+            if let Some(sets) = self.0.sets.get() {
+                sets.trust_from_bus().await;
+            }
         } else if let Some(calls) = &self.0.services.calls {
             calls.bus_wake(&wake);
         }

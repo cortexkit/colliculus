@@ -3,7 +3,7 @@ use serde_json::json;
 use subc_protocol::ErrorBody;
 
 macro_rules! codes {
-    ($($name:ident => ($code:literal, $message:literal, $retry:literal)),+ $(,)?) => {
+    ($($name:ident => ($code:literal, $message:expr, $retry:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
         pub(crate) enum Code { $(#[serde(rename = $code)] $name),+ }
 
@@ -23,6 +23,8 @@ codes! {
     RouteUnavailable => ("route_unavailable", "The media route is unavailable.", false),
     ArtifactUnavailable => ("artifact_unavailable", "Media artifact storage is unavailable.", true),
     EngineUnavailable => ("engine_unavailable", "The requested media engine is unavailable.", false),
+    CatalogWithdrawn => ("catalog_withdrawn", crate::catalog::WITHDRAWN_MESSAGE, false),
+    CatalogUnchecked => ("catalog_unchecked", crate::catalog::UNCHECKED_MESSAGE, true),
     InvalidParams => ("invalid_params", "A media tool parameter is invalid.", false),
     PrivacyLocalOnly => ("privacy_local_only", "This media must stay on your devices.", false),
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),

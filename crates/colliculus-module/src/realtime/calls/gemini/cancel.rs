@@ -1,4 +1,4 @@
-use super::super::Calls;
+use super::super::{Calls, KeyUse};
 use colliculus_core::realtime::{GeminiDuty, Record, Work};
 use colliculus_engines::gemini_live::{CancelOutcome, GeminiLiveEngine, InteractionRequest};
 use std::{sync::Arc, time::Duration};
@@ -85,6 +85,7 @@ impl Calls {
                     &record.admission.account.credential_id,
                     &record.base_url,
                     None,
+                    KeyUse::Cleanup,
                 )
                 .await
             else {
