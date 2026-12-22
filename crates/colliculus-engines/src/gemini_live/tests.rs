@@ -89,7 +89,7 @@ async fn create_sends_the_google_body_and_the_vault_header() {
                     {"type":"function","name":"hand_off","description":"Invented function.","parameters":{"type":"object"}},
                     {"type":"function","name":"wait_for_user","description":"Invented function.","parameters":{"type":"object"}},
                 ],
-                "generation_config":{"thinking_level":"low","speech_config":{"voice":"Charon"}},
+                "generation_config":{"thinking_level":"low","speech_config":[{"voice":"Charon"}]},
                 "input":"Invented context.","input_mode":"silent"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ID,"model":"gemini-live-1","status":"idle"})))
@@ -296,4 +296,30 @@ async fn elapsed_admission_and_disallowed_host_send_nothing() {
         Err(CreateError::Refused(_))
     ));
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn a_refusal_names_the_field_but_never_quotes_the_request() {
+    let refusal = |code: &str, message: &str| {
+        wire::refusal_names(&json!({"error": {"code": code, "message": message}}))
+    };
+    // Google's answer to a voice sent as an object.
+    assert_eq!(
+        refusal(
+            "invalid_request",
+            "Unknown parameter 'voice' at 'generation_config.speech_config'."
+        ),
+        (
+            "invalid_request".into(),
+            "voice generation_config.speech_config".into()
+        )
+    );
+    assert_eq!(
+        refusal(
+            "AIzaInvented",
+            "Bad value 'Ada wants the March plan' for Ada"
+        ),
+        (String::new(), String::new())
+    );
+    assert_eq!(wire::refusal_names(&json!("page")), Default::default());
 }

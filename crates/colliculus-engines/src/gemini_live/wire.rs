@@ -61,6 +61,48 @@ fn definite_refusal(status: StatusCode) -> bool {
     status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT
 }
 
+/// Logs which field Google objected to, since the status alone says nothing
+/// about it. The message itself can quote the request, which holds the person's
+/// context, so only names that look like API fields are kept from it.
+async fn log_refusal(request: &'static str, response: Response) {
+    let status = response.status().as_u16();
+    let body = bounded_bytes(response, MAX_REPLY_BYTES)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let (code, fields) = refusal_names(&body);
+    tracing::warn!(
+        request,
+        status,
+        code,
+        fields,
+        "Google refused a Gemini Live request"
+    );
+}
+
+/// The error code and the quoted words of the message that look like API fields,
+/// as in "Unknown parameter 'voice' at 'generation_config.speech_config'."
+pub(super) fn refusal_names(body: &Value) -> (String, String) {
+    fn names_a_field(word: &&str) -> bool {
+        (1..=64).contains(&word.len())
+            && word
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'[' | b']'))
+    }
+    let text = |key| body["error"][key].as_str().unwrap_or_default();
+    let code = Some(text("code")).filter(names_a_field).unwrap_or_default();
+    // Quoted words are every second piece between quote marks.
+    let fields: Vec<_> = text("message")
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .filter(names_a_field)
+        .take(4)
+        .collect();
+    (code.to_owned(), fields.join(" "))
+}
+
 pub(super) fn auth(
     credential: &EngineCredential,
 ) -> Result<(HeaderName, HeaderValue), EngineFailure> {
@@ -172,7 +214,8 @@ impl GeminiLiveEngine for GeminiLive {
                 "tools": tools,
                 "generation_config": {
                     "thinking_level": "low",
-                    "speech_config": {"voice": request.voice},
+                    // A list with one entry per speaker; Google refuses a bare object.
+                    "speech_config": [{"voice": request.voice}],
                 },
                 "input": request.silent_seed,
                 "input_mode": "silent",
@@ -182,6 +225,7 @@ impl GeminiLiveEngine for GeminiLive {
             .map_err(|_| CreateError::Unknown(failure(Outcome::Unavailable)))?;
         let status = response.status();
         if definite_refusal(status) {
+            log_refusal("create", response).await;
             return Err(CreateError::Refused(status_failure(status)));
         }
         if !status.is_success() {
@@ -236,8 +280,10 @@ impl GeminiLiveEngine for GeminiLive {
             .send()
             .await
             .map_err(|_| failure(Outcome::Unavailable))?;
-        if !response.status().is_success() {
-            return Err(status_failure(response.status()));
+        let status = response.status();
+        if !status.is_success() {
+            log_refusal("mint", response).await;
+            return Err(status_failure(status));
         }
         let minted: MintReply = Self::read_json(response).await?;
         let pass = minted.auth_token.expose();

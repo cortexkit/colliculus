@@ -86,3 +86,80 @@ fn tools() -> Vec<VoiceTool> {
         },
     ]
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod live {
+    use super::*;
+    use colliculus_engines::{
+        engine::{AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyRule},
+        gemini_live::{
+            CreateRequest, GeminiLive, GeminiLiveEngine, InteractionRequest, PassLifetime,
+        },
+    };
+
+    /// Operator-only: sends Google the request a real call opens with, because a
+    /// stand-in accepts any shape. Reads the Google API key from stdin. Nobody
+    /// joins the call, so it costs nothing beyond its context.
+    #[tokio::test]
+    #[ignore = "talks to Google with a real key"]
+    async fn google_accepts_the_request_that_opens_a_call() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut key = String::new();
+        std::io::stdin().read_line(&mut key).unwrap();
+        let credential = EngineCredential::new(
+            key.trim().as_bytes(),
+            AuthDescriptor {
+                header: "x-goog-api-key".into(),
+                scheme: AuthScheme::Raw,
+            },
+            InvalidKeyRule::Never,
+        )
+        .with_hosts(vec!["generativelanguage.googleapis.com".into()]);
+        let base_url = "https://generativelanguage.googleapis.com/v1beta";
+        let line = "[7] U: Thanks, the parser works now. ";
+        let pack: FrontPack = serde_json::from_value(json!({
+            "version": "front-v1", "persona": "Invented", "memories": [], "board": {},
+            "recent": {"summaries": ["## 5-6 \u{b7} Parser\nFixed it.\n".repeat(800)],
+                       "lines": line.repeat(1000)},
+            "built_at_ms": 1, "privacy": {},
+        }))
+        .unwrap();
+        let engine = GeminiLive::new(std::time::Duration::from_secs(30));
+        let interaction_id = engine
+            .create(CreateRequest {
+                base_url,
+                credential: &credential,
+                voice: &crate::config::Config::default().call_voice_gemini,
+                system_instruction: &instructions("Invented"),
+                silent_seed: &silent_seed(&pack),
+                tools: &tools(),
+            })
+            .await
+            .expect("create");
+        let request = || InteractionRequest {
+            base_url,
+            credential: &credential,
+            interaction_id: &interaction_id,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let pass = engine
+            .mint(
+                request(),
+                PassLifetime {
+                    issued_at_ms: now,
+                    token_max_ttl_ms: 60_000,
+                    bound_ms: now + 60_000,
+                },
+            )
+            .await
+            .expect("mint");
+        engine
+            .revoke(request(), &pass.revoke_id)
+            .await
+            .expect("revoke");
+        println!("create, mint and revoke accepted");
+    }
+}
