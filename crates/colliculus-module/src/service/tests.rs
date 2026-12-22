@@ -1037,3 +1037,15 @@ fn doctor_knows_the_migrations_owners_apply_at_start() {
         );
     }
 }
+
+#[test]
+fn the_release_manifest_names_the_store_with_its_number_of_migrations() {
+    // Each part of the store counts its own migrations, so only their total
+    // grows with every change. Raise the number in the file when this fails.
+    let stores: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../scripts/release/stores.json")).unwrap();
+    assert_eq!(
+        stores,
+        serde_json::json!({"media.sqlite": super::store_migrations().count()})
+    );
+}

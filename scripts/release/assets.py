@@ -20,6 +20,10 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 PAGE = "module-colliculus.md"
 # License texts of everything in the ZIP, written by the shared release step.
 NOTICES = "THIRD-PARTY-NOTICES.md"
+# The databases `ck upgrade` copies before an update, so that its undo can put
+# back a program that couldn't read a newer one. The number is how many
+# migrations the program has; a Rust test keeps the two together.
+STORES = Path(__file__).with_name("stores.json")
 
 
 def archive_path(directory, target):
@@ -116,7 +120,10 @@ def assemble(args):
         shutil.copyfile(sidecar, args.output / sidecar.name)
     attach_page(args.page, args.output)
 
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
+    manifest: dict[str, object] = {
+        "binaries": {BINARY: {"reports": args.revision}},
+        "stores": json.loads(STORES.read_text(encoding="utf-8")),
+    }
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

@@ -1,5 +1,7 @@
 """Exercise the Linux release build, its glibc gate and packaging without compiling Rust."""
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -126,6 +128,23 @@ class ArchiveTest(unittest.TestCase):
         self.notices.write_text("", encoding="utf-8")
         self.assertEqual(self.pack().returncode, 0)
         self.assertNotEqual(self.verify().returncode, 0)
+
+    def test_release_manifest_names_the_database(self):
+        for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
+            name = "ck-colliculus.exe" if target.startswith("windows-") else "ck-colliculus"
+            executable(self.root / name, "true\n")
+            packed = self.assets("pack", self.root, self.archive.parent, target, "--notices", self.notices)
+            self.assertEqual(packed.returncode, 0, packed.stderr)
+            archive = self.archive.parent / f"ck-colliculus-{target}.zip"
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+        output = self.root / "release"
+        page = ROOT / "docs/module/colliculus.md"
+        result = self.assets("assemble", self.archive.parent, output, REVISION, "--page", page, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((output / "release-manifest.json").read_text())
+        self.assertEqual(list(manifest["stores"]), ["media.sqlite"])
+        self.assertGreaterEqual(manifest["stores"]["media.sqlite"], 17)
 
 
 if __name__ == "__main__":
