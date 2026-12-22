@@ -165,10 +165,12 @@ jobs:
           bash scripts/release-build.sh
 
       - name: Collect the license texts of everything in the archive
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           manifest-paths: crates/colliculus-module/Cargo.toml
-          target: ${{ matrix.host }}
+          # Zig links the Linux programs and adds its own libraries to them.
+          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: Voice and Media
           output: target/THIRD-PARTY-NOTICES.md
 
@@ -228,11 +230,13 @@ jobs:
             --notices target/THIRD-PARTY-NOTICES.md
 
       - name: Check the license texts in the finished ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           mode: check
           manifest-paths: crates/colliculus-module/Cargo.toml
-          target: ${{ matrix.host }}
+          # Zig links the Linux programs and adds its own libraries to them.
+          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: Voice and Media
           archive: target/release-assets/ck-colliculus-${{ matrix.target }}.zip
 
