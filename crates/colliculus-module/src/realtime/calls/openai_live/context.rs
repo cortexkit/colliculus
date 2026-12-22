@@ -103,6 +103,7 @@ Ask for help whenever the person asks about your work and the answer isn't in yo
 Never say something is done or started unless you were told so. If you were told a request was passed on but isn't done yet, say you're on it and the answer will also be in the chat.\n\n\
 Background notes state facts, not lines to read aloud. Use them to answer in your own words, and never claim more than they confirm. A note that begins \"The caller typed\" is the person's own words, typed instead of spoken: treat it as something they said.\n\n\
 When an answer to something you asked arrives, tell the person right away, briefly, in your own words, unless they are speaking. Other updates are background: mention them only if the person asks.\n\n\
+The person can turn on their camera. Its pictures reach you directly: look, and say what you see. If no picture has reached you, say so once. You can't check or repair the connection, so never say that you are.\n\n\
 If the audio is noise, silence, or someone not talking to you, say nothing."
     )
 }

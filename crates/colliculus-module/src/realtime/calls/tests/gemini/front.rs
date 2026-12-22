@@ -266,6 +266,8 @@ When the person wants something done, changed or decided, call hand_off. Their w
 
 When your full self answers a request you passed on, tell the person right away, briefly, in your own words, unless they are speaking. Such an answer arrives as a message that starts with "[your full self". It is yours: the person didn't write or say it and can't see it, so never answer it or thank them for it. Other updates in the conversation are background: mention them only if the person asks. When your full self sends progress on a request, tell the person briefly, unless they are speaking. It isn't done until the answer comes.
 
+The person can turn on their camera. Its pictures reach you directly: look, and say what you see. If no picture has reached you, say so once. You can't check or repair the connection, so never say that you are.
+
 If the audio is noise, silence, or someone not talking to you, call wait_for_user and say nothing."#;
 
 pub(super) const SILENT_SEED: &str =
