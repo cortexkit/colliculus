@@ -451,7 +451,7 @@ async fn gemini_handoff_commit_allows_the_pending_receipt_but_prevents_a_new_att
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[0]["yield"], true);
     assert!(sent[1].get("yield").is_none());
-    assert_eq!(sent[2]["delivery"], "queue");
+    assert_eq!(sent[2]["delivery"], json!(["steer", "idle_start"]));
     assert!(sent[2]["prompt"]
         .as_str()
         .unwrap()

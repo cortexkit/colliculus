@@ -127,6 +127,35 @@ fn transcripts(f: &LiveFixture) -> Vec<Value> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_transcript_reaches_a_busy_fonso_at_its_next_step_or_waits_when_refused() {
+    let next_step = json!(["steer", "idle_start"]);
+    for (first, deliveries) in [
+        (receipt("pending"), vec![next_step.clone()]),
+        (
+            RunnerReply::Refused(
+                json!({"code": "invalid_params", "detail": {"field": "delivery"}}),
+            ),
+            vec![next_step.clone(), json!("queue")],
+        ),
+    ] {
+        let f = joined().await;
+        f.runner
+            .script("session.send", vec![first, receipt("pending")]);
+        heard(&f, "restart the build", 1_000, 1_400);
+        spawn_end(&f, None).await.unwrap();
+        until(|| transcripts(&f).len() == deliveries.len()).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Both sends carry the call's one transcript id, which `transcripts` filters by.
+        let sent: Vec<_> = transcripts(&f)
+            .iter()
+            .map(|send| send["delivery"].clone())
+            .collect();
+        assert_eq!(sent, deliveries);
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_phone_end_closes_once_and_records_the_final_usage_and_transcript() {
     let f = joined().await;
     let mut watch = watch(&f);

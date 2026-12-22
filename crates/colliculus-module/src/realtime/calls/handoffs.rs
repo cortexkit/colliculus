@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    peers::{runner::RunnerError, PeerError},
+    peers::{
+        runner::{RunnerClient, RunnerError},
+        PeerError,
+    },
     realtime::notice,
     service::routing_transport::ROUTE_OPEN_BUDGET,
 };
@@ -264,6 +267,31 @@ pub(super) async fn deliver_openai_live(
     .await
 }
 
+/// At the running turn's next step; a new turn when the agent is idle.
+fn next_step() -> DeliveryOrder {
+    DeliveryOrder::new(ORDER.to_vec())
+}
+
+/// Sends an ended call's transcript so that a busy agent has it at its next
+/// step. A runner that refuses that delivery gets the transcript for the turn
+/// after the running one. A refusal writes nothing, so the send id is still free.
+pub(super) async fn send_transcript(
+    runner: &RunnerClient,
+    message: &str,
+    send_id: &str,
+) -> Result<SendReply, RunnerError> {
+    let request = || SendRequest::new(message, send_id);
+    match runner
+        .send(request().with_delivery_order(&next_step()))
+        .await
+    {
+        Err(error) if code(&error).is_some() => {
+            runner.send(request().with_delivery(Delivery::Queue)).await
+        }
+        answer => answer,
+    }
+}
+
 // Each outer iteration has a new send id and notice. Retries and polls
 // inside it keep the original client, prompt and delivery mode after relocation.
 async fn deliver(
@@ -321,7 +349,9 @@ async fn deliver(
         outcome
     };
     let mut delivery_resend_used = false;
-    // At most one ordinary delivery resend and one fallback without yield.
+    let mut transcript_waits = false;
+    // At most one ordinary delivery resend and one fallback: a hand-off without
+    // yield, or a transcript that waits for the next turn.
     'send: for attempt in 1..=3 {
         state(State::Sending);
         let target = match call {
@@ -356,9 +386,10 @@ async fn deliver(
                     );
                 }
                 write_notice(display, &target, &id, notice).await;
-                request.with_delivery_order(&DeliveryOrder::new(ORDER.to_vec()))
+                request.with_delivery_order(&next_step())
             }
-            VoiceSend::EndTranscript => request.with_delivery(Delivery::Queue),
+            VoiceSend::EndTranscript if transcript_waits => request.with_delivery(Delivery::Queue),
+            VoiceSend::EndTranscript => request.with_delivery_order(&next_step()),
         };
         tracing::info!(
             call_id,
@@ -419,6 +450,15 @@ async fn deliver(
                     continue 'send;
                 }
                 Ok(Err(error)) if code(&error) == Some("scope_owner_mismatch") => {}
+                Ok(Err(error))
+                    if code(&error).is_some()
+                        && !unknown
+                        && matches!(mode, VoiceSend::EndTranscript)
+                        && !transcript_waits =>
+                {
+                    transcript_waits = true;
+                    continue 'send;
+                }
                 Ok(Err(error)) if code(&error).is_some() && !unknown => {
                     failed(&id, runtime::error_kind(&error));
                     state(State::Failed);

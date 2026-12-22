@@ -123,6 +123,12 @@ async fn restart_before_release_marker_write_retries_the_same_event_id() {
     f.f.calls.shutdown().await;
 }
 
+/// A runner's refusal. A transcript is refused twice: at the next step, then for
+/// the next turn.
+fn refused() -> RunnerReply {
+    RunnerReply::Refused(json!({"code":"invented-final-refusal"}))
+}
+
 #[tokio::test(start_paused = true)]
 async fn answer_waits_for_final_read_but_cleanup_never_blocks_transcript_or_lease() {
     let f = FrontFixture::new();
@@ -134,7 +140,7 @@ async fn answer_waits_for_final_read_but_cleanup_never_blocks_transcript_or_leas
     let (send, send_entered, send_release) = held(RunnerReply::Refused(
         json!({"code":"invented-final-refusal"}),
     ));
-    f.runner.script("session.send", vec![send]);
+    f.runner.script("session.send", vec![send, refused()]);
     f.leases.script(
         "head_reader.end",
         vec![Ok(json!({"result":{"outcome":"not_current_call"}}))],
@@ -202,12 +208,7 @@ async fn answer_waits_for_final_read_but_cleanup_never_blocks_transcript_or_leas
 #[tokio::test(start_paused = true)]
 async fn failed_end_write_does_not_hold_transcript_or_lease_and_emits_no_ended() {
     let f = FrontFixture::new();
-    f.runner.script(
-        "session.send",
-        vec![RunnerReply::Refused(
-            json!({"code":"invented-final-refusal"}),
-        )],
-    );
+    f.runner.script("session.send", vec![refused(), refused()]);
     let updates = f.attach_runtime().await;
     let mut watch =
         f.f.calls

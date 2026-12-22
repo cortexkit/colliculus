@@ -800,6 +800,33 @@ async fn clean_run_rebuilds_pack_and_replaces_fork_only_after_inflight_ask_finis
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_transcript_refused_at_the_next_step_waits_for_the_next_turn() {
+    let f = FrontFixture::new();
+    let _updates = f.attach_runtime().await;
+    f.runner.script(
+        "session.send",
+        vec![
+            RunnerReply::Refused(
+                json!({"code": "invalid_params", "detail": {"field": "delivery"}}),
+            ),
+            receipt("finished"),
+        ],
+    );
+    let task = tokio::spawn(handoffs::end(
+        live(&f),
+        f.request().call_id.clone(),
+        "reader".into(),
+        "quoted transcript".into(),
+    ));
+    until(|| sends(&f).len() == 2).await;
+    let sent = sends(&f);
+    assert_eq!(sent[0]["delivery"], json!(["steer", "idle_start"]));
+    assert_eq!(sent[1]["delivery"], "queue");
+    assert_eq!(sent[1]["prompt"], sent[0]["prompt"]);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bound() {
     for run_failure in [false, true] {
         let f = FrontFixture::new();
@@ -834,7 +861,8 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
         assert_eq!(ids[1], format!("{}-r2", ids[0]));
         assert!(sends(&f)
             .iter()
-            .all(|send| send["delivery"] == "queue" && send.get("yield").is_none()));
+            .all(|send| send["delivery"] == json!(["steer", "idle_start"])
+                && send.get("yield").is_none()));
         assert!(f.display.calls().is_empty());
         f.runner.script("session.send", vec![receipt("pending")]);
         let start = tokio::time::Instant::now();

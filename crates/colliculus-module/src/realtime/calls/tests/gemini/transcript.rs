@@ -198,7 +198,7 @@ async fn gemini_transcript_freezes_a_pending_handoff_before_sending_and_purges_e
     let text = sent[1]["prompt"].as_str().unwrap();
     assert!(text.contains(&format!("> the person [passed]: {PERSON}")));
     assert!(text.contains(&format!("> voice front: {VOICE}")));
-    assert_eq!(sent[1]["delivery"], "queue");
+    assert_eq!(sent[1]["delivery"], json!(["steer", "idle_start"]));
     assert_eq!(binding(&f.vendor.row()).handoffs[0].state, State::Passed);
     assert_eq!(
         lease_ends(&f),

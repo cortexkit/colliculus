@@ -3,7 +3,6 @@ use crate::peers::runner::RunnerClient;
 use colliculus_core::realtime::{
     gemini_applied_lines, GeminiBinding, GeminiHandOffAttempt, GeminiHandOffState,
 };
-use cortexkit_role_llm_runner::send::{Delivery, SendRequest};
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
@@ -114,12 +113,13 @@ impl Calls {
                 _ => (front.runner)(target),
             }
         };
-        let request = SendRequest::new(message, send_id).with_delivery(Delivery::Queue);
-        Ok(match runner.send(request).await {
-            Ok(reply) if accepted(&reply.state) => "accepted",
-            Ok(_) => "not_accepted",
-            Err(_) => "send_failed",
-        })
+        Ok(
+            match handoffs::send_transcript(&runner, message, send_id).await {
+                Ok(reply) if accepted(&reply.state) => "accepted",
+                Ok(_) => "not_accepted",
+                Err(_) => "send_failed",
+            },
+        )
     }
 }
 

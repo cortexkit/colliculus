@@ -10,7 +10,6 @@ use super::{
 };
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd};
-use cortexkit_role_llm_runner::send::{Delivery as SendDelivery, SendRequest};
 use cortexkit_role_media::handoff::hand_off_send_id;
 
 impl Calls {
@@ -131,7 +130,7 @@ impl Calls {
         });
     }
 
-    /// Queues the end-of-call transcript for the Fonso's head session. The
+    /// Sends the end-of-call transcript to the Fonso's head session. The
     /// send id is fixed per call, so a send repeated after a restart is the
     /// same send to the runner. Only the outcome code is logged.
     async fn send_openai_live_transcript(&self, record: &Record, agent_id: &str, message: &str) {
@@ -148,8 +147,7 @@ impl Calls {
             let Ok(Some(head)) = front.directory.locate_head(agent_id).await else {
                 return "no_head";
             };
-            let request = SendRequest::new(message, &send_id).with_delivery(SendDelivery::Queue);
-            match (front.runner)(&head).send(request).await {
+            match handoffs::send_transcript(&(front.runner)(&head), message, &send_id).await {
                 Ok(reply)
                     if matches!(
                         reply.state.as_str(),
