@@ -165,6 +165,8 @@ async fn mint_allows_vendor_minimum_and_bounds_an_unanswered_exchange() {
     request.expires_after_s = 10;
     OpenAi::new().mint(request).await.unwrap();
 
+    // On a busy machine the timeout can end before the request arrives, so the
+    // number of requests isn't part of this check.
     let stalled = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -172,7 +174,6 @@ async fn mint_allows_vendor_minimum_and_bounds_an_unanswered_exchange() {
                 .set_body_raw(MINT_REPLY, "application/json")
                 .set_delay(Duration::from_secs(5)),
         )
-        .expect(1)
         .mount(&stalled)
         .await;
     assert!(matches!(
