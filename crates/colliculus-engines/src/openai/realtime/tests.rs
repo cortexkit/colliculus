@@ -632,17 +632,10 @@ fn only_realtime_rows_offer_the_call_boundary() {
                 row.engine.model.as_str()
             ))
             .collect::<Vec<_>>(),
-        [
-            (
-                cortexkit_role_media::describe::Kind::Realtime,
-                "openai",
-                "gpt-live-transcribe"
-            ),
-            (
-                cortexkit_role_media::describe::Kind::Realtime,
-                "openai",
-                "gpt-realtime-2.1"
-            ),
-        ]
+        [(
+            cortexkit_role_media::describe::Kind::Realtime,
+            "openai",
+            "gpt-live-transcribe"
+        )]
     );
 }

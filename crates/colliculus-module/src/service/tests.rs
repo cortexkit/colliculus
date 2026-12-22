@@ -626,7 +626,7 @@ fn expected_consumer_slot() -> Value {
         json!({"name": "colliculus.dictation_token", "kind": "realtime", "selectors": ["callosum"],
             "ladder": ["openai-platform/gpt-live-transcribe", "openai/gpt-live-transcribe"]}),
         json!({"name": "colliculus.voice_front_token", "kind": "realtime", "selectors": ["callosum"],
-            "ladder": ["openai-platform/gpt-realtime-2.1", "openai/gpt-realtime-2.1"]}),
+            "ladder": ["openai-platform/gpt-live-1.2", "openai/gpt-live-1.2"]}),
     ]})
 }
 
@@ -674,7 +674,7 @@ fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() 
         .expect("Live 1 is in the startup inventory");
     let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
     for (model, expected) in [
-        ("openai/gpt-realtime-2.1", expected_consumer_slot()),
+        ("openai/gpt-live-1.2", expected_consumer_slot()),
         ("google/gemini-live-1", expected_gemini_consumer_slot()),
     ] {
         let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
@@ -690,10 +690,6 @@ fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() 
 }
 
 fn expected_gemini_consumer_slot() -> Value {
-    voice_front_slot(json!(["google/gemini-live-1"]))
-}
-
-fn voice_front_slot(ladder: Value) -> Value {
     let mut slot = expected_consumer_slot();
     let voice = slot["consumers"]
         .as_array_mut()
@@ -701,7 +697,7 @@ fn voice_front_slot(ladder: Value) -> Value {
         .iter_mut()
         .find(|consumer| consumer["name"] == "colliculus.voice_front_token")
         .unwrap();
-    voice["ladder"] = ladder;
+    voice["ladder"] = json!(["google/gemini-live-1"]);
     slot
 }
 
@@ -718,15 +714,8 @@ fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
         .expect("GPT-Live is in the startup inventory");
     let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
     for (model, expected) in [
-        ("openai/gpt-realtime-2.1", expected_consumer_slot()),
+        (crate::config::GPT_LIVE_CALL_MODEL, expected_consumer_slot()),
         ("google/gemini-live-1", expected_gemini_consumer_slot()),
-        (
-            crate::config::GPT_LIVE_CALL_MODEL,
-            voice_front_slot(json!([
-                "openai-platform/gpt-live-1.2",
-                "openai/gpt-live-1.2"
-            ])),
-        ),
     ] {
         let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
         let handler =
@@ -741,6 +730,30 @@ fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
     super::manifest::consumer_declarations(crate::config::GPT_LIVE_CALL_MODEL)
         .validate_serving(&["consumer_declarations"])
         .unwrap();
+}
+
+/// A handler given no call model and the manifest registered before the
+/// settings arrive both route calls to GPT-Live.
+#[test]
+fn an_unset_call_model_declares_the_gpt_live_voice_front_ladder() {
+    let handler = Handler::new(recording_services(
+        &Arc::new(Recording::default()),
+        Arc::new(SystemClock),
+    ));
+    for manifest in [handler.manifest().unwrap(), manifest().unwrap()] {
+        let declared = serde_json::to_value(&manifest.role_declarations).unwrap();
+        let voice = declared["routing/v1"]["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|consumer| consumer["name"] == "colliculus.voice_front_token")
+            .unwrap();
+        assert_eq!(
+            voice["ladder"],
+            json!(["openai-platform/gpt-live-1.2", "openai/gpt-live-1.2"])
+        );
+        assert!(!declared.to_string().contains("gpt-realtime-2.1"));
+    }
 }
 
 #[test]

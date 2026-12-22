@@ -18,6 +18,7 @@ fn removed_settings_are_rejected_like_other_unknown_fields() {
         ("image", json!(null)),
         ("usage_reader", json!("reserved:invented-reader")),
         ("context_readers", json!(["reserved:invented-reader"])),
+        ("call_voice_openai", json!("marin")),
     ] {
         let document = json!({(key): value});
         let refusal = validate_document(&document, MODULE).unwrap_err();
@@ -167,28 +168,20 @@ fn provider_request_cap_refuses_zero_and_accepts_one() {
 }
 
 #[test]
-fn call_voice_picker_refuses_unknown_voice() {
-    let document = json!({"call_voice_openai": "invented-voice"});
-    let refusal = validate_document(&document, MODULE).expect_err("voice outside the picker");
-    assert_eq!(refusal.code, "value_invalid");
-    assert_eq!(refusal.paths, ["/call_voice_openai"]);
-}
+fn gpt_live_is_the_default_call_model_and_the_realtime_model_is_an_unknown_value() {
+    assert_eq!(Config::default().call_model, "openai/gpt-live-1.2");
+    let unset = validate_document(&json!({}), MODULE).unwrap();
+    assert_eq!(unset.call_model, "openai/gpt-live-1.2");
 
-#[test]
-fn call_voice_picker_accepts_each_documented_voice() {
-    use colliculus_engines::openai::realtime::CALL_VOICES;
-
-    let schema = schema::checked().normalized();
-    let picker = &schema["properties"]["call_voice_openai"];
-    assert_eq!(picker["title"], "Call voice");
-    assert_eq!(picker["default"], "marin");
-    let choices = picker["oneOf"].as_array().unwrap();
-    assert_eq!(choices.len(), CALL_VOICES.len());
-    for (choice, &(voice, title)) in choices.iter().zip(CALL_VOICES) {
-        assert_eq!(*choice, json!({"const": voice, "title": title}));
-        let config = validate_document(&json!({"call_voice_openai": voice}), MODULE).unwrap();
-        assert_eq!(config.call_voice_openai, voice);
-    }
+    let refuse =
+        |model: &str| validate_document(&json!({"call_model": model}), MODULE).unwrap_err();
+    let unknown = refuse("openai/invented-model");
+    let removed = refuse("openai/gpt-realtime-2.1");
+    assert_eq!(removed.code, "value_invalid");
+    assert_eq!(removed.code, unknown.code);
+    assert_eq!(removed.paths, ["/call_model"]);
+    assert_eq!(removed.paths, unknown.paths);
+    assert_eq!(removed.reasons, unknown.reasons);
 }
 
 #[test]
@@ -197,13 +190,12 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
 
     let properties = &schema::checked().normalized()["properties"];
     let call_model = &properties["call_model"];
-    assert_eq!(call_model["default"], "openai/gpt-realtime-2.1");
+    assert_eq!(call_model["default"], "openai/gpt-live-1.2");
     assert_eq!(
         call_model["oneOf"],
         json!([
-            {"const":"openai/gpt-realtime-2.1","title":"OpenAI GPT-Realtime 2.1"},
-            {"const":"google/gemini-live-1","title":"Google Gemini Live 1"},
             {"const":"openai/gpt-live-1.2","title":"OpenAI GPT-Live 1.2"},
+            {"const":"google/gemini-live-1","title":"Google Gemini Live 1"},
         ])
     );
     let voice = &properties["call_voice_gemini"];
@@ -220,10 +212,6 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
         assert_eq!(config.call_model, "google/gemini-live-1");
         assert_eq!(config.call_voice_gemini, name);
     }
-    assert_eq!(
-        properties["call_voice_openai"]["x-ck-shown-when"],
-        json!({"setting":"/call_model", "equals":"openai/gpt-realtime-2.1"})
-    );
     assert_eq!(
         voice["x-ck-shown-when"],
         json!({"setting":"/call_model", "equals":"google/gemini-live-1"})
@@ -286,7 +274,6 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
     for (key, level) in [
         ("privacy", "simple"),
         ("call_model", "simple"),
-        ("call_voice_openai", "simple"),
         ("call_voice_gemini", "simple"),
         ("call_voice_gpt_live", "simple"),
         ("provider_rate_per_min", "expert"),
@@ -315,7 +302,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        14
+        13
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
@@ -503,6 +490,8 @@ fn review_refuses_unknown_keys_bad_values_and_incomplete_privacy_rules() {
     for (text, path) in [
         (r#"{"unknown":1}"#, "/unknown"),
         (r#"{"bias_forwarding":true}"#, "/bias_forwarding"),
+        (r#"{"call_voice_openai":"marin"}"#, "/call_voice_openai"),
+        (r#"{"call_model":"openai/gpt-realtime-2.1"}"#, "/call_model"),
         (
             r#"{"bias_remote_providers":["openai"]}"#,
             "/bias_remote_providers",

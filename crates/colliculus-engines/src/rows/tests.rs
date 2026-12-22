@@ -481,36 +481,17 @@ fn realtime_rows_require_explicit_purposes() {
 }
 
 #[test]
-fn production_voice_front_row_pins_purpose_transcription_and_six_rates() {
-    let rows = super::compiled_rows().unwrap();
-    let row = rows
-        .iter()
-        .find(|row| {
-            row.engine.kind == Kind::Realtime
-                && row.engine.provider == "openai"
-                && row.engine.model == "gpt-realtime-2.1"
-        })
-        .unwrap();
-    assert_eq!(
-        row.purposes,
-        [cortexkit_role_media::realtime::RealtimePurpose::VoiceFront]
-    );
-    assert_eq!(
-        row.transcription_model.as_deref(),
-        Some("gpt-live-transcribe")
-    );
-    assert_eq!(
-        row.rate_keys,
-        [
-            "rate.input",
-            "rate.cache_read",
-            "rate.output",
-            "rate.input_audio",
-            "rate.cached_input_audio",
-            "rate.output_audio"
-        ]
-    );
-    assert_eq!(row.path, "realtime/client_secrets");
+fn compiled_voice_front_rows_are_gemini_live_and_gpt_live_only() {
+    let mut voice_front: Vec<_> = compiled_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.purposes.contains(&RealtimePurpose::VoiceFront))
+        .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
+        .collect();
+    voice_front.sort();
+    // `gpt-realtime-2.1` is only the session model of a dictation; no call may
+    // be offered on it.
+    assert_eq!(voice_front, ["google/gemini-live-1", "openai/gpt-live-1.2"]);
 }
 
 #[test]
