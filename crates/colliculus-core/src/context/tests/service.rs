@@ -26,6 +26,8 @@ struct State {
     recent: Result<RecentLines, ContextInputError>,
     board: Result<Board, ContextInputError>,
     calls: Vec<String>,
+    /// Holds each Magic Context read until the other one has started too.
+    together: Option<Arc<tokio::sync::Barrier>>,
 }
 
 struct Inputs(Mutex<State>);
@@ -50,6 +52,7 @@ impl Inputs {
             recent: Err(ContextInputError::Unavailable),
             board: Err(ContextInputError::Unavailable),
             calls: vec![],
+            together: None,
         })))
     }
 
@@ -76,13 +79,19 @@ impl ContextInputs for Inputs {
         budget_tokens: u64,
         newest: Option<u32>,
     ) -> Result<Vec<Summary>, ContextInputError> {
-        let mut state = self.0.lock().unwrap();
-        let newest = newest.map(|n| format!(":newest{n}")).unwrap_or_default();
-        state.calls.push(format!(
-            "summaries:{}:{budget_tokens}{newest}",
-            session.session
-        ));
-        state.summaries.clone()
+        let (answer, together) = {
+            let mut state = self.0.lock().unwrap();
+            let newest = newest.map(|n| format!(":newest{n}")).unwrap_or_default();
+            state.calls.push(format!(
+                "summaries:{}:{budget_tokens}{newest}",
+                session.session
+            ));
+            (state.summaries.clone(), state.together.clone())
+        };
+        if let Some(together) = together {
+            together.wait().await;
+        }
+        answer
     }
     async fn recent(
         &self,
@@ -106,12 +115,18 @@ impl ContextInputs for Inputs {
         purpose: &str,
         budget_tokens: u64,
     ) -> Result<Vec<String>, ContextInputError> {
-        let mut state = self.0.lock().unwrap();
-        state.calls.push(format!(
-            "memories:{}:{purpose}:{budget_tokens}",
-            session.session
-        ));
-        state.memories.clone()
+        let (answer, together) = {
+            let mut state = self.0.lock().unwrap();
+            state.calls.push(format!(
+                "memories:{}:{purpose}:{budget_tokens}",
+                session.session
+            ));
+            (state.memories.clone(), state.together.clone())
+        };
+        if let Some(together) = together {
+            together.wait().await;
+        }
+        answer
     }
     async fn shutdown(&self) -> Result<(), Refusal> {
         self.0.lock().unwrap().calls.push("shutdown".into());
@@ -321,11 +336,11 @@ async fn pending_memories_retry_next_build_and_both_reads_use_the_new_head_and_b
         [
             "registered",
             "locate:agent",
-            "summaries:first:4096",
+            "summaries:first:4096:newest16",
             "memories:first:bias:4096",
             "registered",
             "locate:agent",
-            "summaries:moved:4096",
+            "summaries:moved:4096:newest16",
             "memories:moved:bias:4096",
         ]
     );
@@ -339,6 +354,22 @@ async fn pending_memories_retry_next_build_and_both_reads_use_the_new_head_and_b
     assert_eq!(
         serde_json::to_value(same).unwrap(),
         json!({"unchanged":true,"version":second.version})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bias_pack_reads_summaries_and_memories_at_the_same_time() {
+    let inputs = Inputs::new();
+    inputs.0.lock().unwrap().together = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let service = inputs.service();
+    let answer = service.for_agent("reserved:callosum", request());
+    let pack = tokio::time::timeout(std::time::Duration::from_secs(1), answer)
+        .await
+        .expect("one read waited for the other to end")
+        .unwrap();
+    assert_eq!(
+        terms(&bias(pack)),
+        vec![("Agent", 1.0), ("SummaryName", 0.8), ("MemoryName", 0.6)]
     );
 }
 

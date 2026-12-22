@@ -31,6 +31,11 @@ struct Fixtures {
     packs: BTreeMap<(String, String), ContextAnswer>,
 }
 
+/// The most summaries one request may ask for. Without a count, Magic Context
+/// loads every summary of the chat before it applies the token budget, which
+/// takes over a second in a long chat. Recent work ranks names best anyway.
+const BIAS_SUMMARIES: u32 = 16;
+
 impl PackContextService {
     pub fn new(
         inputs: Arc<dyn ContextInputs>,
@@ -52,8 +57,12 @@ impl PackContextService {
         };
         // Neither failed nor pending reads are cached here. In particular,
         // project_pending retries memories on the next build without delaying it.
-        let summaries = self.inputs.summaries(&session, 4096, None).await;
-        let memories = self.inputs.memories(&session, "bias", 4096).await;
+        // Each read can take over a second and the caller waits for both, so
+        // they run together.
+        let (summaries, memories) = tokio::join!(
+            self.inputs.summaries(&session, 4096, Some(BIAS_SUMMARIES)),
+            self.inputs.memories(&session, "bias", 4096),
+        );
         if matches!(summaries, Err(ContextInputError::UnknownSession))
             || matches!(memories, Err(ContextInputError::UnknownSession))
         {

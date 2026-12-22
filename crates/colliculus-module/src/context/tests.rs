@@ -227,6 +227,8 @@ async fn each_build_locates_the_current_session_and_reads_exact_magic_context_pa
             let mut expected = json!({"session": {"harness": "invented-harness", "session": session}, "budget_tokens": 4096});
             if method == "context.memories" {
                 expected["purpose"] = json!("bias");
+            } else {
+                expected["newest"] = json!(16);
             }
             assert_eq!(call.params, expected);
         }
