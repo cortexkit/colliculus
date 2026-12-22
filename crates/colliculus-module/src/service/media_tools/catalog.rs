@@ -16,10 +16,6 @@ pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
 // Prefrontal publishes the colliculus:media/v1 guide to Alfonso head sessions
 // as a knowhow entry with this id.
 const GUIDE_ID: &str = "tool-colliculus-media-v1";
-/// Alfonsos made from persona-base 1.1.0 saved this id for image making. It
-/// stays on `media` until persona-base 1.2.0 moves them to `GUIDE_TAG`;
-/// remove it then.
-const IMAGE_TAG: &str = "colliculus:image.generate/v1";
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
@@ -102,7 +98,7 @@ fn tool() -> CatalogTool {
         schema,
     )
     .with_description(description())
-    .with_capabilities(vec![GUIDE_TAG.into(), IMAGE_TAG.into()])
+    .with_capabilities(vec![GUIDE_TAG.into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode])
     .with_execution_mode(ExecutionMode::Unfenceable)
 }
