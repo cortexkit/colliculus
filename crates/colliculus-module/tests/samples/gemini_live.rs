@@ -634,7 +634,10 @@ async fn say_and_final_samples() -> Vec<Exchange> {
         .map(|event| serde_json::from_value::<WatchEvent>(event).unwrap())
         .find(|event| event.event_type == WatchType::Say)
         .expect("the real reply path pushed say");
-    assert_eq!(say.text.as_deref(), Some("The release is ready."));
+    assert!(say
+        .text
+        .as_deref()
+        .is_some_and(|text| text.ends_with("tell them now]\nThe release is ready.")));
     let say = watch_sample("watch_say", say);
 
     let final_request =

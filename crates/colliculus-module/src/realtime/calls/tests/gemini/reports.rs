@@ -143,7 +143,13 @@ async fn gemini_reply_replays_until_a_durable_report_acknowledges_it() {
     assert_eq!(f.f.calls.voice_reply(reply("invented-head")), "accepted");
     let say = original.events.try_recv().unwrap();
     assert_eq!(say.event_type, WatchType::Say);
-    assert_eq!(say.text.as_deref(), Some("Here is the answer."));
+    assert_eq!(
+        say.text.as_deref(),
+        Some(
+            "[your full self answered the request you passed on; the person didn't say this \
+             and hasn't heard it: tell them now]\nHere is the answer."
+        )
+    );
     assert_eq!(watch(&f).replay, std::slice::from_ref(&say));
     assert_eq!(f.f.calls.voice_reply(reply("invented-head")), "duplicate");
     assert!(original.events.try_recv().is_err());

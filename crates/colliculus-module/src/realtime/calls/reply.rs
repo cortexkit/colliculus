@@ -176,6 +176,10 @@ impl Calls {
     }
 }
 
+/// Completes the label of an answer on a Gemini call.
+const GEMINI_NOT_THE_PERSON: &str =
+    "; the person didn't say this and hasn't heard it: tell them now";
+
 impl VoiceReply {
     /// A final reply answers the hand-off; a keyed reply not marked done is
     /// a progress note.
@@ -184,16 +188,30 @@ impl VoiceReply {
     }
 
     fn item_text(&self, is_progress: bool) -> String {
+        self.labelled(is_progress, "", usize::MAX)
+    }
+
+    /// For Gemini, which takes every text sent into a call for the person
+    /// speaking. Without the label the voice thanked the person for the
+    /// agent's answer. At most `max_bytes` long; a longer answer is cut.
+    pub(super) fn gemini_text(&self, max_bytes: usize) -> String {
+        self.labelled(!self.is_final(), GEMINI_NOT_THE_PERSON, max_bytes)
+    }
+
+    fn labelled(&self, is_progress: bool, note: &str, max_bytes: usize) -> String {
         let header = if is_progress {
-            "[your full self sent progress on the request you passed on]"
+            "[your full self sent progress on the request you passed on"
         } else {
-            "[your full self answered the request you passed on]"
+            "[your full self answered the request you passed on"
         };
-        let mut item = format!("{header}\n{}", self.text);
-        if !is_progress && (self.has_media || markdown_table(&self.text)) {
-            item.push_str("\nThe rest of the answer is in the chat; say so briefly.");
-        }
-        item
+        let rest = if !is_progress && (self.has_media || markdown_table(&self.text)) {
+            "\nThe rest of the answer is in the chat; say so briefly."
+        } else {
+            ""
+        };
+        let room = max_bytes.saturating_sub(header.len() + note.len() + "]\n".len() + rest.len());
+        let text = &self.text[..self.text.floor_char_boundary(room)];
+        format!("{header}{note}]\n{text}{rest}")
     }
 }
 

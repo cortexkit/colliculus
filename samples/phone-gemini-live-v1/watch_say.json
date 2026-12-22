@@ -11,7 +11,7 @@
     "at_ms": 0,
     "call_id": "example-gemini-call",
     "say_id": "say-1",
-    "text": "The release is ready.",
+    "text": "[your full self answered the request you passed on; the person didn't say this and hasn't heard it: tell them now]\nThe release is ready.",
     "type": "say"
   }
 }

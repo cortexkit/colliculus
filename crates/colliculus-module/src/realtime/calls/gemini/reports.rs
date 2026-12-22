@@ -1,6 +1,9 @@
 use super::super::*;
 use std::collections::{HashSet, VecDeque};
 
+/// The contract's limit on the text of a `say` event.
+const SAY_MAX_BYTES: usize = 16_384;
+
 #[derive(Default)]
 pub(in crate::realtime::calls) struct RelayReports {
     /// Accept a reply only from the agent and session that received its send attempt.
@@ -80,9 +83,9 @@ impl Calls {
             reports.next_say += 1;
             let id = format!("say-{}", reports.next_say);
             if !reports.said.contains(&id) {
-                let text = &reply.text[..reply.text.floor_char_boundary(16_384)];
+                let text = reply.gemini_text(SAY_MAX_BYTES);
                 let event = WatchEvent::new(WatchType::Say, live.call_id.clone(), self.now())
-                    .with_say(id, text.to_owned());
+                    .with_say(id, text);
                 reports.pending.push_back(event.clone());
                 let _ = live.events.send(event);
             }
