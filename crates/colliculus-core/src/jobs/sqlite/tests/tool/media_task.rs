@@ -29,8 +29,13 @@ impl budget::Owner for BudgetPeer {
 }
 
 impl BatchEstimator for BudgetPeer {
-    fn estimate(&self, _: &Engine, _: &SubmitRequest, _: Option<u64>) -> Result<u64, Refusal> {
-        Ok(41)
+    fn estimate(
+        &self,
+        _: &Engine,
+        _: &SubmitRequest,
+        _: Option<u64>,
+    ) -> Result<Option<u64>, Refusal> {
+        Ok(Some(41))
     }
 }
 

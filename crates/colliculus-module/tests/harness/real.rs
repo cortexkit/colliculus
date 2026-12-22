@@ -49,6 +49,9 @@ fn services_with_options(
         } else if super::gemini::is_live(&row.engine) {
             row.family = colliculus_engines::rows::Family::GeminiLive;
             row.transcription_model = None;
+            row.rate_keys = ["input", "input_audio", "output", "output_audio"]
+                .map(|role| format!("rate.{role}"))
+                .into();
             row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
         } else if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
             && row.engine.provider == "fixture"

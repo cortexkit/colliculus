@@ -797,7 +797,7 @@ async fn admission_deadline_bounds_real_handshake_update_and_missing_ack_without
         adapter: f.calls.adapter(&f.calls.inputs.rows[0]).unwrap(),
         base,
         connect_url: "https://127.0.0.1/v1/realtime/calls".into(),
-        budget_cost: 0,
+        budget_cost: Some(0),
         budget_attribution: Default::default(),
     };
     let token = f

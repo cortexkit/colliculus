@@ -1,10 +1,9 @@
 use super::sqlite::{db, storage};
 use crate::{
-    budget::{self, Attribution, Budget, LiveHold},
+    budget::{self, Attribution, Budget, LiveHold, SpendCheck},
     clock::Clock,
     store::Store,
 };
-use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_media::errors::Refusal;
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -18,6 +17,29 @@ pub struct PendingKey<'a> {
     principal: &'a str,
     client_job_id: &'a str,
     digest: [u8; 32],
+}
+
+/// A question whose approval card may still be open.
+pub(super) struct PendingBudget {
+    pub(super) job_id: Option<String>,
+    pub(super) request_id: String,
+    est_cost_nanos: Option<i64>,
+}
+
+impl PendingBudget {
+    /// The estimate to repeat the question with. The Spending Tracker refuses a
+    /// repeat whose estimate was added, removed or changed, and work proceeds
+    /// unchecked after such a refusal, past the open card. So the first
+    /// question's estimate is used again, whatever the price is now.
+    ///
+    /// A negative value marks a row written by a build that didn't record the
+    /// estimate. Those builds always sent one, and sent 0 when they knew no
+    /// price. The same calculation gives the same number unless the price has
+    /// changed since, which can't be told from the row.
+    pub(super) fn first_estimate(&self, current: Option<u64>) -> Option<u64> {
+        self.est_cost_nanos
+            .map(|nanos| u64::try_from(nanos).unwrap_or(current.unwrap_or(0)))
+    }
 }
 
 impl<'a> PendingKey<'a> {
@@ -38,11 +60,11 @@ impl<'a> PendingKey<'a> {
         })
     }
 
-    pub(super) fn load(&self, store: &Store) -> Result<Option<(Option<String>, String)>, Refusal> {
+    pub(super) fn load(&self, store: &Store) -> Result<Option<PendingBudget>, Refusal> {
         store
             .connection()
             .query_row(
-                "SELECT job_id,budget_request_id FROM jobs_pending_budget
+                "SELECT job_id,budget_request_id,est_cost_nanos FROM jobs_pending_budget
              WHERE operation=?1 AND principal=?2 AND client_job_id=?3 AND digest=?4",
                 params![
                     self.operation,
@@ -50,7 +72,13 @@ impl<'a> PendingKey<'a> {
                     self.client_job_id,
                     self.digest.as_slice()
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(PendingBudget {
+                        job_id: row.get(0)?,
+                        request_id: row.get(1)?,
+                        est_cost_nanos: row.get(2)?,
+                    })
+                },
             )
             .optional()
             .map_err(db)
@@ -61,14 +89,18 @@ impl<'a> PendingKey<'a> {
         store: &Store,
         job_id: Option<&str>,
         budget_id: &str,
+        estimate: Option<u64>,
         now: u64,
     ) -> Result<(), Refusal> {
         store
             .connection()
             .execute(
-                "INSERT OR IGNORE INTO jobs_pending_budget
-             (operation,principal,client_job_id,digest,job_id,budget_request_id,expires_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                // On a repeat this changes only a row that had no recorded
+                // estimate: the card is open, so the owner took this one.
+                "INSERT INTO jobs_pending_budget
+             (operation,principal,client_job_id,digest,job_id,budget_request_id,expires_at_ms,est_cost_nanos)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT DO UPDATE SET est_cost_nanos=excluded.est_cost_nanos",
                 params![
                     self.operation,
                     self.principal,
@@ -76,7 +108,8 @@ impl<'a> PendingKey<'a> {
                     self.digest.as_slice(),
                     job_id,
                     budget_id,
-                    i64::try_from(now.saturating_add(MAX_AGE_MS)).map_err(|_| storage())?
+                    i64::try_from(now.saturating_add(MAX_AGE_MS)).map_err(|_| storage())?,
+                    estimate.map(i64::try_from).transpose().map_err(|_| storage())?
                 ],
             )
             .map_err(db)?;
@@ -96,7 +129,7 @@ impl<'a> PendingKey<'a> {
         store: &Mutex<Store>,
         clock: &dyn Clock,
         budget: &Budget,
-        mut request: VerdictRequest,
+        mut request: SpendCheck,
     ) -> Result<LiveHold, Refusal> {
         let retained = {
             let store = store.lock().map_err(|_| storage())?;
@@ -104,19 +137,23 @@ impl<'a> PendingKey<'a> {
             self.load(&store)?
         };
         let had_pending = retained.is_some();
-        if let Some((_, id)) = retained {
-            request.request_id = id;
+        let minute_estimate = request.estimate;
+        if let Some(pending) = retained {
+            request.estimate = pending.first_estimate(minute_estimate);
+            request.request_id = pending.request_id;
         }
-        let id = request.request_id.clone();
+        let (id, estimate) = (request.request_id.clone(), request.estimate);
         let verdict = LiveHold::start(budget, request).await;
         let store = store.lock().map_err(|_| storage())?;
         let now = clock.now_ms();
         if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {
-            self.remember(&store, None, &id, now)?;
+            self.remember(&store, None, &id, estimate, now)?;
         } else if had_pending {
             self.forget(&store)?;
         }
-        verdict.map_err(|limit| budget::refusal(&limit, now))
+        verdict
+            .map(|hold| hold.with_minute_estimate(minute_estimate))
+            .map_err(|limit| budget::refusal(&limit, now))
     }
 }
 

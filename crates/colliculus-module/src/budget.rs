@@ -1,11 +1,12 @@
 use crate::{
     catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue},
-    peers::{PeerError, PeerTransport},
+    peers::{PeerError, PeerTransport as _},
     service::routing_transport::CapabilityTransport,
 };
 use async_trait::async_trait;
 use colliculus_core::budget::{
-    Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
+    unpriced_capability, Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND,
+    MEDIA_BOUND, WARM_BOUND,
 };
 use colliculus_engines::rows::{
     compiled_rows, price_selectors,
@@ -17,8 +18,8 @@ use colliculus_engines::rows::{
     EngineRow,
 };
 use cortexkit_role_budget::{
-    ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
-    WithdrawRequest, CONTRACT, RELEASE, VERDICT, WITHDRAW,
+    ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
+    WithdrawReply, WithdrawRequest, CONTRACT, RELEASE, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     bias::BiasTerm,
@@ -47,9 +48,7 @@ const GEMINI_IMAGE_TEXT_TOKENS: u64 = 1_000;
 const SLOW_SPEECH_CHARS_PER_SECOND: u64 = 10;
 
 struct SpendingTracker {
-    transport: Arc<dyn PeerTransport>,
-    /// The production transport, which can open its route ahead of a verdict.
-    warmable: Option<Arc<CapabilityTransport>>,
+    transport: Arc<CapabilityTransport>,
     /// Carries a Fonso's media verdicts, which may take longer than others.
     media: Option<Arc<CapabilityTransport>>,
 }
@@ -68,19 +67,16 @@ pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> B
     let mut media_options = options.clone();
     media_options.timeout = MEDIA_BOUND;
     media_options.route_retry_deadline = MEDIA_BOUND;
-    let transport = connect(options);
     Budget::new(Arc::new(SpendingTracker {
-        transport: transport.clone(),
-        warmable: Some(transport),
+        transport: connect(options),
         media: Some(connect(media_options)),
     }))
 }
 
 #[cfg(all(test, feature = "test-fakes"))]
-fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
+fn over(transport: CapabilityTransport) -> Budget {
     Budget::new(Arc::new(SpendingTracker {
-        transport,
-        warmable: None,
+        transport: Arc::new(transport),
         media: None,
     }))
 }
@@ -88,24 +84,34 @@ fn from_peer(transport: Arc<dyn PeerTransport>) -> Budget {
 #[async_trait]
 impl Owner for SpendingTracker {
     async fn installed(&self) -> Result<bool, Unanswered> {
-        match &self.warmable {
-            Some(transport) => transport
-                .installed()
-                .await
-                .map_err(|_| Unanswered::Unavailable),
-            None => Ok(true),
-        }
+        self.transport
+            .installed()
+            .await
+            .map_err(|_| Unanswered::Unavailable)
     }
 
     async fn warm(&self) {
-        if let Some(transport) = &self.warmable {
-            transport.warm(WARM_BOUND).await;
-        }
+        self.transport.warm(WARM_BOUND).await;
     }
 
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         decode_verdict(self.transport.call(VERDICT, params).await)
+    }
+
+    async fn unpriced_verdict(
+        &self,
+        request: UnpricedVerdictRequest,
+    ) -> Result<Verdict, Unanswered> {
+        let capability = unpriced_capability(&request);
+        let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
+        let reply = self
+            .transport
+            .call_requiring(capability, VERDICT, params)
+            .await
+            .transpose()
+            .ok_or(Unanswered::Unsupported(capability))?;
+        decode_verdict(reply)
     }
 
     async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
@@ -118,7 +124,8 @@ impl Owner for SpendingTracker {
                     VERDICT,
                     params,
                 )
-                .await,
+                .await
+                .and_then(|reply| reply.ok_or(PeerError::Unavailable)),
         )
     }
 
@@ -141,7 +148,8 @@ impl Owner for SpendingTracker {
                     WITHDRAW,
                     serde_json::json!(request),
                 )
-                .await,
+                .await
+                .and_then(|reply| reply.ok_or(PeerError::Unavailable)),
             cortexkit_role_budget::decode_withdraw_reply,
         )
     }
@@ -467,26 +475,26 @@ impl BatchEstimator for CatalogService {
         engine: &Engine,
         request: &SubmitRequest,
         ms: Option<u64>,
-    ) -> Result<u64, Refusal> {
+    ) -> Result<Option<u64>, Refusal> {
         let record = match self.record(&engine.provider, &engine.model) {
             Ok(record) => record,
             Err(CatalogError::StoreUnavailable) => None,
             Err(error) => return Err(crate::catalog::unavailable(error.reason())),
         };
-        Ok(record
-            .and_then(|record| match record.value {
-                CatalogValue::Entry(entry) => estimate_job(&entry, engine, request, ms),
-                CatalogValue::Tombstone => None,
-            })
-            .unwrap_or(0))
+        Ok(record.and_then(|record| match record.value {
+            CatalogValue::Entry(entry) => estimate_job(&entry, engine, request, ms),
+            CatalogValue::Tombstone => None,
+        }))
     }
 }
 
-pub fn dictation_minute(entry: &CatalogEntry) -> u64 {
-    estimate(entry, INPUT_AUDIO_SECONDS, 60, 1).unwrap_or(0)
+// Each of these is `None` when a rate it needs isn't known.
+
+pub fn dictation_minute(entry: &CatalogEntry) -> Option<u64> {
+    estimate(entry, INPUT_AUDIO_SECONDS, 60, 1)
 }
 
-pub fn voice_minute(entry: &CatalogEntry, transcription: &CatalogEntry) -> u64 {
+pub fn voice_minute(entry: &CatalogEntry, transcription: &CatalogEntry) -> Option<u64> {
     add(
         estimate(transcription, INPUT_AUDIO_SECONDS, 60, 1),
         add(
@@ -504,10 +512,9 @@ pub fn voice_minute(entry: &CatalogEntry, transcription: &CatalogEntry) -> u64 {
             ),
         ),
     )
-    .unwrap_or(0)
 }
 
-pub fn live_minute(entry: &CatalogEntry) -> u64 {
+pub fn live_minute(entry: &CatalogEntry) -> Option<u64> {
     use colliculus_engines::gemini_live::live_minute as tokens;
 
     [
@@ -524,18 +531,16 @@ pub fn live_minute(entry: &CatalogEntry) -> u64 {
         estimate(entry, "rate.input_video", tokens::INPUT_VIDEO, 1).unwrap_or(0),
         |total, (rate, quantity)| add(Some(total), estimate(entry, rate, quantity, 1)),
     )
-    .unwrap_or(0)
 }
 
 /// One minute of a GPT-Live call. OpenAI bills these calls by duration, and
 /// the camera may be on for the whole minute, so the camera's per-second rate
 /// is added whenever the catalog prices it.
-pub fn gpt_live_minute(entry: &CatalogEntry) -> u64 {
+pub fn gpt_live_minute(entry: &CatalogEntry) -> Option<u64> {
     add(
         estimate(entry, INPUT_AUDIO_SECONDS, 60, 1),
         Some(estimate(entry, "rate.input_video.per_second", 60, 1).unwrap_or(0)),
     )
-    .unwrap_or(0)
 }
 
 #[cfg(all(test, feature = "test-fakes"))]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::budget::tests::{astro_sample, limit, sample, Fake};
+use crate::budget::tests::{assert_unpriced, astro_sample, forget_price, limit, sample, Fake};
 use cortexkit_role_budget::Verdict;
 use cortexkit_role_media::usage::{Measure, Measurement, MeasurementRole, Source, Unit};
 
@@ -113,5 +113,38 @@ async fn spend_limit_sample_astro_call_uses_its_initial_match_key_after_extensio
             Some(f.row().usage),
         );
     }
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phone_dictation_without_a_known_price_ends_at_a_limit_the_tracker_cannot_extend_to() {
+    // This owner checks a request without a price, but can't extend a hold
+    // with one, so the second minute asks for a hold of its own.
+    let fake = Fake::new([
+        Verdict::allow_with_hold("phone-hold", 500_000),
+        Verdict::Refuse { limit: limit() },
+    ]);
+    *fake.capabilities.lock().unwrap() = vec![cortexkit_role_budget::BUDGET_UNPRICED_CAPABILITY];
+    let f = Fixture::with_budget("https://127.0.0.1/v1", fake.client());
+    forget_price(
+        &f.calls.inputs.store.lock().unwrap(),
+        "openai",
+        "gpt-live-transcribe",
+    );
+    f.attach().await;
+    let mut watch = f
+        .calls
+        .watch("reader", WatchRequest::new("invented-call".into()))
+        .unwrap();
+    f.updates.send(CallUpdate::SpeechStarted).unwrap();
+    f.updates.send(seconds("1")).unwrap();
+    until(|| !f.row().usage.measurements.is_empty()).await;
+    f.set(61_000);
+    let ended = watch.events.recv().await.unwrap();
+    assert_eq!(ended.event_type, WatchType::Ended);
+    assert_eq!(ended.failure.unwrap().code, "spend_limit_reached");
+    assert_unpriced(&fake, 2);
+    assert!(fake.asked()[1].get("hold_id").is_none());
+    until(|| *fake.releases.lock().unwrap() == ["phone-hold"]).await;
     f.calls.shutdown().await;
 }

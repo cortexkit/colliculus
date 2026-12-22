@@ -381,7 +381,8 @@ async fn paid_image_tool_refusal_uses_scope_attribution_without_touching_routing
         peers::fake::VaultCall,
     };
     use cortexkit_role_budget::Verdict;
-    let fake = Fake::new([Verdict::Refuse { limit: limit() }]);
+    // The catalog is empty, so the image has no known price.
+    let fake = Fake::new([Verdict::Refuse { limit: limit() }]).taking_unpriced();
     let mut f = Fixture::new(
         adapter(Ok(JobOutput::Image(ImageOutput::new(vec![png()])))),
         Scope::default(),
@@ -422,7 +423,7 @@ async fn paid_image_tool_refusal_uses_scope_attribution_without_touching_routing
         .all(|call| matches!(call, VaultCall::List | VaultCall::Watch)));
     assert_eq!(f.adapter.sent.load(Ordering::SeqCst), 0);
     assert_eq!(f.count("jobs"), 0);
-    let requests = fake.requests.lock().unwrap();
+    let requests = fake.unpriced.lock().unwrap();
     assert_eq!(requests[0].agent_id.as_deref(), Some("stamped-alfonso"));
     assert_eq!(requests[0].project_id.as_deref(), Some("stamped-project"));
     assert_eq!(requests[0].decision_id.as_deref(), Some("fixture-decision"));

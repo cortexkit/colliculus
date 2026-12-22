@@ -261,24 +261,33 @@ impl CapabilityTransport {
     }
 
     /// Send only if the verified owner also advertises the required capability.
+    /// `None` means the owner is running without it, and nothing was sent.
     pub(crate) async fn call_requiring(
         &self,
         capability: &str,
         method: &str,
         params: Value,
-    ) -> Result<Vec<u8>, PeerError> {
-        let module_id = self.provider().await?;
-        if !self
-            .directory
-            .modules(capability)
-            .await?
-            .contains(&module_id)
-        {
+    ) -> Result<Option<Vec<u8>>, PeerError> {
+        let module_id = loop {
+            let module_id = self.provider().await?;
+            if self
+                .directory
+                .modules(capability)
+                .await?
+                .contains(&module_id)
+            {
+                break module_id;
+            }
+            // An owner that stopped, or was replaced under another module id,
+            // isn't listed either. Look the owner up again to tell those apart
+            // from one that is running without the capability.
             self.resolved.lock().unwrap().take_if(|id| *id == module_id);
-            return Err(PeerError::Unavailable);
-        }
+            if self.provider().await? == module_id {
+                return Ok(None);
+            }
+        };
         match self.route.call(&module_id, method, params).await {
-            Ok(answer) => Ok(answer),
+            Ok(answer) => Ok(Some(answer)),
             Err(RouteError::Open(body)) => {
                 self.resolved.lock().unwrap().take_if(|id| *id == module_id);
                 Err(PeerError::Refused(body))
@@ -312,6 +321,35 @@ impl CapabilityTransport {
                 identity,
                 options,
             }),
+            resolved: Mutex::new(None),
+            deadline,
+        }
+    }
+
+    /// Calls `peer` as whichever module `directory` names.
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(crate) fn over_peer(
+        capability: &'static str,
+        directory: Arc<dyn CapabilityDirectory>,
+        peer: Arc<dyn PeerTransport>,
+        deadline: Duration,
+    ) -> Self {
+        struct Peer(Arc<dyn PeerTransport>);
+        #[async_trait]
+        impl RouteAttempt for Peer {
+            async fn call(
+                &self,
+                _: &str,
+                method: &str,
+                params: Value,
+            ) -> Result<Vec<u8>, RouteError> {
+                self.0.call(method, params).await.map_err(RouteError::Final)
+            }
+        }
+        Self {
+            capability,
+            directory,
+            route: Arc::new(Peer(peer)),
             resolved: Mutex::new(None),
             deadline,
         }
@@ -538,7 +576,7 @@ mod tests {
             transport
                 .call_requiring("budget-media/v1", "budget.verdict", json!({}))
                 .await,
-            Err(PeerError::Unavailable)
+            Ok(None)
         ));
         assert!(log.lock().unwrap().is_empty());
         assert_eq!(
@@ -546,6 +584,67 @@ mod tests {
             [1]
         );
         assert_eq!(*log.lock().unwrap(), ["stack-owner:budget.verdict"]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_or_replaced_owner_is_not_taken_for_one_without_the_capability() {
+        type Answers = Vec<(&'static str, Vec<&'static str>)>;
+        struct Scripted(Mutex<VecDeque<(&'static str, Vec<&'static str>)>>);
+        #[async_trait]
+        impl CapabilityDirectory for Scripted {
+            async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
+                let (asked, modules) = self.0.lock().unwrap().pop_front().unwrap();
+                assert_eq!(asked, capability);
+                Ok(modules.into_iter().map(str::to_owned).collect())
+            }
+        }
+        let (owner, extra) = ("budget/v1", "budget-unpriced/v1");
+        let call = |answers: Answers| async move {
+            let log = Log::default();
+            let transport = CapabilityTransport {
+                capability: owner,
+                directory: Arc::new(Scripted(Mutex::new(answers.into()))),
+                route: Arc::new(Route {
+                    log: log.clone(),
+                    replies: Mutex::new([Ok(vec![1])].into()),
+                }),
+                resolved: Mutex::new(None),
+                deadline: Duration::from_secs(1),
+            };
+            let reply = transport
+                .call_requiring(extra, "budget.verdict", json!({}))
+                .await;
+            let calls = log.lock().unwrap().clone();
+            (reply, calls)
+        };
+
+        let (reply, calls) = call(vec![
+            (owner, vec!["tracker"]),
+            (extra, vec![]),
+            (owner, vec!["tracker"]),
+        ])
+        .await;
+        assert!(matches!(reply, Ok(None)));
+        assert!(calls.is_empty());
+
+        let (reply, calls) = call(vec![
+            (owner, vec!["tracker"]),
+            (extra, vec![]),
+            (owner, vec![]),
+        ])
+        .await;
+        assert!(matches!(reply, Err(PeerError::Unavailable)));
+        assert!(calls.is_empty());
+
+        let (reply, calls) = call(vec![
+            (owner, vec!["old-tracker"]),
+            (extra, vec!["new-tracker"]),
+            (owner, vec!["new-tracker"]),
+            (extra, vec!["new-tracker"]),
+        ])
+        .await;
+        assert_eq!(reply.unwrap(), Some(vec![1]));
+        assert_eq!(calls, ["new-tracker:budget.verdict"]);
     }
 
     #[test]

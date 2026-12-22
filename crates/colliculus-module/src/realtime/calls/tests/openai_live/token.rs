@@ -617,7 +617,7 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     assert_eq!(held.est_cost_nanos, 60 * (AUDIO_RATE + VIDEO_RATE));
     assert_eq!(
-        held.est_cost_nanos,
+        Some(held.est_cost_nanos),
         crate::budget::gpt_live_minute(&f.entry)
     );
 
@@ -994,5 +994,14 @@ async fn the_phone_ending_a_joined_call_closes_its_session_once() {
     assert_eq!(usage.len(), 1);
     assert!(usage[0].incomplete);
     f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn gpt_live_call_without_a_known_price_asks_without_an_estimate() {
+    let f = LiveFixture::new(BudgetFake::new([allow()]).taking_unpriced());
+    crate::budget::tests::forget_price(&f.calls.inputs.store.lock().unwrap(), "openai", MODEL);
+    f.token(request(Some(OFFER))).await.unwrap();
+    crate::budget::tests::assert_unpriced(&f.budget, 1);
     f.calls.shutdown().await;
 }

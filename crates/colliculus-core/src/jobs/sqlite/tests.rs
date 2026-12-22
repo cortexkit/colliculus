@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
+mod pending_price;
 mod tool;
 
 #[derive(Default)]
@@ -526,7 +527,7 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (6, 4, 1));
+    assert_eq!((version, indexes, rows), (7, 4, 1));
 }
 
 #[tokio::test]

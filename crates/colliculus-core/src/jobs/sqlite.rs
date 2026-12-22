@@ -71,6 +71,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
               PRIMARY KEY (operation, principal, client_job_id, digest)
           );
           CREATE INDEX jobs_pending_budget_expiry ON jobs_pending_budget(expires_at_ms);",
+}, Migration {
+    module: "jobs",
+    version: 7,
+    // NULL means the question was asked without an estimate. The default marks
+    // rows whose estimate wasn't recorded: those already here, and those the
+    // previous build adds if it opens this store again.
+    sql: "ALTER TABLE jobs_pending_budget ADD COLUMN est_cost_nanos INTEGER DEFAULT -1;",
 }];
 
 const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider'),EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id";
@@ -1080,15 +1087,16 @@ impl Jobs {
                 key.load(&store)?
             };
             let had_pending = retained.is_some();
-            let request_id = if let Some((job_id, request_id)) = retained {
-                id = job_id.ok_or_else(storage)?;
-                request_id
-            } else {
-                budget::mint_request_id()
-            };
-            let estimate = self.0.estimator.as_ref().map_or(Ok(0), |source| {
+            let estimate = self.0.estimator.as_ref().map_or(Ok(None), |source| {
                 source.estimate(&engine, &request, decoded_duration_ms)
             })?;
+            let (request_id, estimate) = if let Some(pending) = retained {
+                let first = pending.first_estimate(estimate);
+                id = pending.job_id.ok_or_else(storage)?;
+                (pending.request_id, first)
+            } else {
+                (budget::mint_request_id(), estimate)
+            };
             let verdict = budget
                 .check(attribution.request(
                     request_id.clone(),
@@ -1104,7 +1112,7 @@ impl Jobs {
                 let store = self.0.store.lock().map_err(|_| storage())?;
                 if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some())
                 {
-                    key.remember(&store, Some(&id), &request_id, now)?;
+                    key.remember(&store, Some(&id), &request_id, estimate, now)?;
                 } else if had_pending {
                     // A resolved card has been used. A later refusal must not
                     // tie the caller to the old decision after the period resets.

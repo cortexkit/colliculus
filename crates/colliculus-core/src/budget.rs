@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use cortexkit_role_budget::{
-    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, Verdict, VerdictReply, VerdictRequest,
-    WithdrawReply,
+    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, UnpricedVerdictRequest, Verdict,
+    VerdictReply, VerdictRequest, WithdrawReply, BUDGET_UNPRICED_CAPABILITY,
+    BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
@@ -49,6 +50,9 @@ pub enum Unanswered {
     Unreadable,
     /// No answer within [`BOUND`] or [`MEDIA_BOUND`].
     TimedOut,
+    /// The owner is running but doesn't list this capability, which the request
+    /// needs, so nothing was sent.
+    Unsupported(&'static str),
 }
 
 impl Unanswered {
@@ -59,6 +63,7 @@ impl Unanswered {
             Self::Refused(code) => code,
             Self::Unreadable => "unreadable_answer",
             Self::TimedOut => "timed_out",
+            Self::Unsupported(capability) => capability,
         }
     }
 }
@@ -73,6 +78,14 @@ pub trait Owner: Send + Sync {
     /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
     async fn warm(&self) {}
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
+    /// Asks about work whose price isn't known. Sent only to an owner that lists
+    /// the capability [`unpriced_capability`] names for the request.
+    async fn unpriced_verdict(
+        &self,
+        request: UnpricedVerdictRequest,
+    ) -> Result<Verdict, Unanswered> {
+        Err(Unanswered::Unsupported(unpriced_capability(&request)))
+    }
     /// Do not send an Alfonso media request to an owner that only serves stack verdicts.
     async fn media_verdict(&self, _request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         Err(Unanswered::Unavailable)
@@ -84,11 +97,21 @@ pub trait Owner: Send + Sync {
     }
 }
 
+/// What an owner must list before it is sent this request.
+pub fn unpriced_capability(request: &UnpricedVerdictRequest) -> &'static str {
+    if request.hold_id.is_some() {
+        BUDGET_UNPRICED_EXTEND_CAPABILITY
+    } else {
+        BUDGET_UNPRICED_CAPABILITY
+    }
+}
+
 /// How long the first check after a start or an outage may spend finding the
 /// owner and opening its route before asking for the verdict.
 pub const WARM_BOUND: Duration = Duration::from_secs(2);
 
 pub trait BatchEstimator: Send + Sync {
+    /// `None` when the price can't be worked out, which is not a price of zero.
     /// Refuses when the price data may not be used, so that a job which can't
     /// be sent asks for no spending.
     fn estimate(
@@ -96,7 +119,7 @@ pub trait BatchEstimator: Send + Sync {
         engine: &Engine,
         request: &SubmitRequest,
         duration_ms: Option<u64>,
-    ) -> Result<u64, Refusal>;
+    ) -> Result<Option<u64>, Refusal>;
 }
 
 #[derive(Clone, Default)]
@@ -109,12 +132,65 @@ struct Client {
     /// Set once the owner's route is known to be open; cleared when a verdict
     /// goes unanswered, so the next check opens it again first.
     warmed: AtomicBool,
+    unpriced_missing: AtomicBool,
+    unpriced_extend_missing: AtomicBool,
+}
+
+impl Client {
+    async fn ask(&self, check: SpendCheck) -> Result<Verdict, Unanswered> {
+        let SpendCheck {
+            request_id,
+            estimate,
+            agent_id,
+            project_id,
+            credential_id,
+            decision_id,
+            hold_id,
+        } = check;
+        if let Some(estimate) = estimate {
+            let mut request = VerdictRequest::new(request_id, Kind::Media, estimate);
+            request.agent_id = agent_id;
+            request.project_id = project_id;
+            request.credential_id = credential_id;
+            request.decision_id = decision_id;
+            request.hold_id = hold_id;
+            self.owner.verdict(request).await
+        } else {
+            let mut request = UnpricedVerdictRequest::new(request_id, Kind::Media);
+            request.agent_id = agent_id;
+            request.project_id = project_id;
+            request.credential_id = credential_id;
+            request.decision_id = decision_id;
+            request.hold_id = hold_id;
+            self.owner.unpriced_verdict(request).await
+        }
+    }
+
+    /// Says once per process what the owner lacks. An owner that is running but
+    /// older isn't an outage, so nothing else about it changes.
+    fn log_missing(&self, capability: &'static str) {
+        if capability == BUDGET_UNPRICED_EXTEND_CAPABILITY {
+            if !self.unpriced_extend_missing.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    missing = capability,
+                    "spending tracker can't extend a hold without a price; such a minute is checked with a hold of its own"
+                );
+            }
+        } else if !self.unpriced_missing.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                missing = capability,
+                "spending tracker can't check a request without a price; paid media with no known price is proceeding without a spend-limit check"
+            );
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Approval {
     Allowed(Option<String>),
     Unavailable,
+    /// The owner is running but can't be asked this without a price.
+    Unsupported,
 }
 
 impl Budget {
@@ -124,6 +200,8 @@ impl Budget {
             unavailable: AtomicBool::new(false),
             absent: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
+            unpriced_missing: AtomicBool::new(false),
+            unpriced_extend_missing: AtomicBool::new(false),
         })))
     }
 
@@ -131,7 +209,7 @@ impl Budget {
         self.0.is_some()
     }
 
-    pub async fn check(&self, request: VerdictRequest) -> Result<Approval, CheckRefusal> {
+    pub async fn check(&self, check: SpendCheck) -> Result<Approval, CheckRefusal> {
         let Some(client) = &self.0 else {
             return Ok(Approval::Unavailable);
         };
@@ -140,8 +218,8 @@ impl Budget {
         if !client.warmed.swap(true, Ordering::AcqRel) {
             let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
         }
-        let request_id = request.request_id.clone();
-        let verdict = tokio::time::timeout(BOUND, client.owner.verdict(request))
+        let request_id = check.request_id.clone();
+        let verdict = tokio::time::timeout(BOUND, client.ask(check))
             .await
             .unwrap_or(Err(Unanswered::TimedOut));
         let result = match verdict {
@@ -159,6 +237,10 @@ impl Budget {
                     "stack budget check refused"
                 );
                 Err(CheckRefusal::UnexpectedMediaVerdict)
+            }
+            Err(Unanswered::Unsupported(capability)) => {
+                client.log_missing(capability);
+                return Ok(Approval::Unsupported);
             }
             other => {
                 let unanswered = other.err().unwrap_or(Unanswered::Unreadable);
@@ -277,13 +359,37 @@ pub struct Attribution {
 }
 
 impl Attribution {
-    pub fn request(&self, id: String, estimate: u64, decision: Option<String>) -> VerdictRequest {
-        let mut request = VerdictRequest::new(id, Kind::Media, estimate);
-        request.agent_id.clone_from(&self.agent_id);
-        request.project_id.clone_from(&self.project_id);
-        request.decision_id = decision;
-        request
+    pub fn request(
+        &self,
+        id: String,
+        estimate: Option<u64>,
+        decision: Option<String>,
+    ) -> SpendCheck {
+        SpendCheck {
+            request_id: id,
+            estimate,
+            agent_id: self.agent_id.clone(),
+            project_id: self.project_id.clone(),
+            credential_id: None,
+            decision_id: decision,
+            hold_id: None,
+        }
     }
+}
+
+/// A question about the stack's own media spend, before it takes one of the
+/// contract's two request shapes. It has no field that only one shape allows,
+/// so it can't describe a request the owner would refuse as malformed.
+#[derive(Clone, Debug)]
+pub struct SpendCheck {
+    pub(crate) request_id: String,
+    /// `None` when the price isn't known; `Some(0)` is a real price of zero.
+    pub(crate) estimate: Option<u64>,
+    agent_id: Option<String>,
+    project_id: Option<String>,
+    credential_id: Option<String>,
+    decision_id: Option<String>,
+    hold_id: Option<String>,
 }
 
 pub fn mint_request_id() -> String {
@@ -332,22 +438,33 @@ pub fn failure(error: &CheckRefusal, now_ms: u64) -> Failure {
 }
 
 pub struct LiveHold {
-    request: VerdictRequest,
+    /// The first check. Its estimate stays as first asked, because the owner
+    /// refuses a repeat of the same id with another one.
+    request: SpendCheck,
+    /// What each further minute costs. It differs from the first check's
+    /// estimate when that repeats a question asked before the price changed.
+    minute_estimate: Option<u64>,
     reservation: Reservation,
+    /// The current minute's own hold, for a minute without a price that the
+    /// owner can't add to `reservation`. It is never written to the store: it
+    /// reserves nothing, and after a crash the owner lets it expire.
+    minute_reservation: Option<Reservation>,
     approved: bool,
     minute: u64,
     next_at_ms: u64,
 }
 
 impl LiveHold {
-    pub async fn start(budget: &Budget, request: VerdictRequest) -> Result<Self, CheckRefusal> {
+    pub async fn start(budget: &Budget, request: SpendCheck) -> Result<Self, CheckRefusal> {
         let (approved, hold_id) = match budget.check(request.clone()).await? {
             Approval::Allowed(hold) => (true, hold),
-            Approval::Unavailable => (false, None),
+            Approval::Unavailable | Approval::Unsupported => (false, None),
         };
         Ok(Self {
+            minute_estimate: request.estimate,
             request,
             reservation: budget.reservation(hold_id),
+            minute_reservation: None,
             approved,
             minute: 0,
             next_at_ms: u64::MAX,
@@ -385,31 +502,50 @@ impl LiveHold {
     pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, CheckRefusal> {
         self.minute += 1;
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
-        let mut request = self.request.clone();
-        if let Some(hold) = self
-            .reservation
-            .id
-            .as_ref()
-            .or(self.request.hold_id.as_ref())
-        {
-            request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
-            request.hold_id = Some(hold.clone());
-        }
-        // Without a hold, retry the base id so new limits can reserve under
-        // the same match key as usage. Retain any hold across owner outages.
-        if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
-            if hold.is_some() && self.request.hold_id.is_none() {
+        // The minute this was for is over; dropping it releases it.
+        self.minute_reservation = None;
+        let hold = self.reservation.id.as_ref();
+        let Some(hold) = hold.or(self.request.hold_id.as_ref()).cloned() else {
+            // Without a hold, retry the base id so new limits can reserve under
+            // the same match key as usage.
+            if let Approval::Allowed(hold) =
+                self.reservation.budget.check(self.request.clone()).await?
+            {
                 self.reservation.id = hold;
+                if !self.approved {
+                    self.approved = true;
+                    return Ok(self.usage_id());
+                }
             }
-            if !self.approved {
-                self.approved = true;
-                return Ok(self.usage_id());
+            return Ok(None);
+        };
+        // Retain the hold when the owner is out, or can't extend it.
+        let budget = &self.reservation.budget;
+        let mut request = self.request.clone();
+        request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
+        request.estimate = self.minute_estimate;
+        request.hold_id = Some(hold);
+        if budget.check(request.clone()).await? == Approval::Unsupported {
+            // Nothing was sent under this id, so the minute can use it to ask
+            // for a hold of its own. A reached limit then still ends the work.
+            request.hold_id = None;
+            if let Approval::Allowed(hold) = budget.check(request).await? {
+                self.minute_reservation = Some(budget.reservation(hold));
             }
         }
         Ok(None)
     }
 
     pub async fn release(self) {
+        if let Some(minute) = self.minute_reservation {
+            minute.release().await;
+        }
         self.reservation.release().await;
+    }
+
+    /// Later minutes ask with this estimate; the first check keeps its own.
+    pub(crate) fn with_minute_estimate(mut self, estimate: Option<u64>) -> Self {
+        self.minute_estimate = estimate;
+        self
     }
 }

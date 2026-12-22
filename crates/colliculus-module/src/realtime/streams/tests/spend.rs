@@ -1,5 +1,7 @@
 use super::*;
-use crate::budget::tests::{astro_sample, limit, sample, Answer, Fake};
+use crate::budget::tests::{
+    assert_unpriced, astro_sample, forget_price, limit, sample, Answer, Fake,
+};
 use cortexkit_role_budget::Verdict;
 
 #[tokio::test(start_paused = true)]
@@ -186,5 +188,34 @@ async fn stream_started_during_outage_links_usage_only_after_first_allowance() {
         Some(requests[0].request_id.as_str())
     );
     assert_eq!(*fake.releases.lock().unwrap(), ["recovered-hold"]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dictation_without_a_known_price_asks_without_an_estimate() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("stream-hold", 500_000),
+        Verdict::allow_with_hold("stream-hold", 500_000),
+    ])
+    .taking_unpriced();
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    forget_price(
+        &f.streams.inputs.store.lock().unwrap(),
+        "openai",
+        "gpt-live-transcribe",
+    );
+    let mut call = f.open().await;
+    clock.0.store(61_000, Ordering::SeqCst);
+    fake.wait_for_calls(2).await;
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    assert_unpriced(&fake, 2);
+    assert_eq!(fake.asked()[1]["hold_id"], "stream-hold");
+    assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
     f.streams.shutdown().await;
 }

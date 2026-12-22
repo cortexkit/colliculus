@@ -309,7 +309,7 @@ async fn live_minute_reserves_only_live_1_rates_with_or_without_a_camera_price()
             panic!("missing Live 1 fixture price row");
         };
 
-        assert_eq!(crate::budget::live_minute(&entry), expected);
+        assert_eq!(crate::budget::live_minute(&entry), Some(expected));
         let hold = fixture
             .calls
             .reserve_gemini_budget(PRINCIPAL, &request(), &Attribution::default(), &entry)

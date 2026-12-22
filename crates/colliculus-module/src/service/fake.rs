@@ -5,7 +5,7 @@ use crate::catalog::{
     CatalogService,
 };
 use colliculus_core::{
-    catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue},
+    catalog::{apply, CatalogAnswer, CatalogEntry, CatalogValue, Pricing, Rate},
     store::{Store, StoreResult},
 };
 use colliculus_engines::rows::{EngineBases, EngineRow};
@@ -76,6 +76,22 @@ pub fn synthetic_catalog_with_trust(
     Arc::new(CatalogService::new(store, Arc::new(source), trust))
 }
 
+/// A known price of zero for each rate, which is not the same as no price.
+fn free(rate_keys: &[String]) -> Pricing {
+    let zero = Rate {
+        units: 0,
+        exponent: 0,
+        per: 1,
+    };
+    Pricing {
+        usd: rate_keys
+            .iter()
+            .map(|key| (key.clone(), zero.clone()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
 fn seed_catalog(
     store: &Store,
     rows: &[EngineRow],
@@ -92,7 +108,7 @@ fn seed_catalog(
             trust_id: None,
             resolved_at_ms: Some(0),
             value: CatalogValue::Entry(CatalogEntry {
-                pricing: Default::default(),
+                pricing: free(&row.rate_keys),
                 decommissioned: false,
                 wire_api: Some(base),
                 price_states: row

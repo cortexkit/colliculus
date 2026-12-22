@@ -5,12 +5,12 @@ use crate::{
     peers::fake::{RecordingContextInputs, RunnerFake, RunnerReply},
 };
 use colliculus_core::{
-    budget::{Budget, LiveHold},
+    budget::{Attribution, Budget, LiveHold},
     context::HeadSession,
     realtime::{call_record_id, GeminiBinding, GeminiPendingEnd, GeminiSetup},
 };
 use colliculus_engines::gemini_live::{MintedPass, PhoneSecret, RevokeId, MODEL};
-use cortexkit_role_budget::{Kind as BudgetKind, Verdict, VerdictRequest};
+use cortexkit_role_budget::Verdict;
 
 const PRINCIPAL: &str = "invented-reader";
 const CALL: &str = "invented-call";
@@ -369,8 +369,12 @@ async fn gemini_transferred_hold_extends_without_releasing_on_its_own() {
         Verdict::allow_with_hold("drop-owned-hold", 60_000),
     ]);
     let budget: Budget = owner.client();
-    let reserve =
-        |id: &str| LiveHold::start(&budget, VerdictRequest::new(id, BudgetKind::Media, 10));
+    let reserve = |id: &str| {
+        LiveHold::start(
+            &budget,
+            Attribution::default().request(id.into(), Some(10), None),
+        )
+    };
     let mut hold = reserve("durable-request").await.unwrap();
     assert_eq!(hold.take_hold_id().as_deref(), Some("durable-hold"));
     hold.extend(60_000).await.unwrap();

@@ -25,7 +25,7 @@ pub(super) struct Run {
     pub events: mpsc::UnboundedSender<StreamEvent>,
     pub _permit: Option<Permit>,
     pub routing_failure: Option<AccountObserveRequest>,
-    pub budget_cost: u64,
+    pub budget_cost: Option<u64>,
     pub budget_hold: Option<LiveHold>,
 }
 

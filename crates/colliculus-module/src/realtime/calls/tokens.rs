@@ -12,7 +12,7 @@ pub(super) struct MintTarget {
     /// The trust period `base` was read in.
     pub(super) trust_id: Option<String>,
     pub(super) connect_url: String,
-    pub(super) budget_cost: u64,
+    pub(super) budget_cost: Option<u64>,
     pub(super) budget_attribution: Attribution,
 }
 
@@ -226,7 +226,7 @@ impl Calls {
         request: &TokenRequest,
         local: bool,
         attribution: &Attribution,
-        cost: u64,
+        cost: Option<u64>,
     ) -> Result<Option<LiveHold>, Refusal> {
         Ok(if !local && self.budget.enabled() {
             // Two overlapping mints must not both consume one card approval.

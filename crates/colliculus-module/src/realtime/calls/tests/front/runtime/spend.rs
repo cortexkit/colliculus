@@ -1,5 +1,7 @@
 use super::*;
-use crate::budget::tests::{contract_sample, error_frame, limit, sample, Fake};
+use crate::budget::tests::{
+    assert_unpriced, contract_sample, error_frame, forget_price, limit, sample, Fake,
+};
 use cortexkit_role_budget::{Period, Scope, SpendLimit, Verdict};
 
 #[tokio::test(start_paused = true)]
@@ -261,4 +263,16 @@ async fn catalog_trust_sample_a_withdrawal_ends_the_voice_without_a_word_and_del
         .to_string()
         .contains("Can we send the report?"));
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voice_call_asks_without_an_estimate_when_either_model_has_no_known_price() {
+    for model in ["gpt-realtime-2.1", "gpt-live-transcribe"] {
+        let fake = Fake::new([Verdict::allow()]).taking_unpriced();
+        let f = FrontFixture::with_budget(None, "gpt-live-transcribe", fake.client());
+        forget_price(&f.f.calls.inputs.store.lock().unwrap(), "openai", model);
+        f.token("reader", f.request()).await.unwrap();
+        assert_unpriced(&fake, 1);
+        f.f.calls.shutdown().await;
+    }
 }

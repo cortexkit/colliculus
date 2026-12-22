@@ -217,7 +217,7 @@ impl TokenFixture {
                 assert!(record.terminal && record.admission_released);
                 assert_eq!(count_route(&routing, "run_finished"), 1);
             } else {
-                assert!(!owner.requests.lock().unwrap().is_empty());
+                assert!(!owner.asked().is_empty());
             }
             transport.client(Duration::from_secs(2))
         });
@@ -733,4 +733,17 @@ async fn gemini_late_mint_is_not_returned_and_revokes_only_while_connectable() {
         assert_eq!(f.usage_count(), 0);
         f.f.calls.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn gemini_call_without_a_known_price_asks_without_an_estimate() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]).taking_unpriced());
+    crate::budget::tests::forget_price(
+        &f.f.calls.inputs.store.lock().unwrap(),
+        "google",
+        colliculus_engines::gemini_live::MODEL,
+    );
+    f.token(request()).await.unwrap();
+    crate::budget::tests::assert_unpriced(&f.budget, 1);
+    f.f.calls.shutdown().await;
 }

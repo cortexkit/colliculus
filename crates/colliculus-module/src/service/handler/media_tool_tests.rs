@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    budget::{Approval, Budget, CheckRefusal, Owner, Unanswered},
+    budget::{Approval, Attribution, Budget, CheckRefusal, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
     jobs::{EngineBinding, Jobs, LaneOptions},
     objects::Objects,
@@ -2268,7 +2268,7 @@ async fn stack_pending_still_refuses_and_stack_unanswered_still_proceeds_uncheck
             Reply::Withheld,
         ],
     );
-    let stack = || VerdictRequest::new("stack-request", cortexkit_role_budget::Kind::Media, 250);
+    let stack = || Attribution::default().request("stack-request".into(), Some(250), None);
     let CheckRefusal::Limit(limit) = f.budget.check(stack()).await.unwrap_err() else {
         panic!("expected a spend limit");
     };

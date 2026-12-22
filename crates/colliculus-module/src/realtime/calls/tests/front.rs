@@ -514,7 +514,21 @@ impl FrontFixture {
                 trust_id: None,
                 resolved_at_ms: Some(0),
                 value: CatalogValue::Entry(CatalogEntry {
-                    pricing: Default::default(),
+                    pricing: colliculus_core::catalog::Pricing {
+                        usd: voice
+                            .rate_keys
+                            .iter()
+                            .map(|key| {
+                                let rate = colliculus_core::catalog::Rate {
+                                    units: 1,
+                                    exponent: 9,
+                                    per: 1,
+                                };
+                                (key.clone(), rate)
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
                     decommissioned: false,
                     wire_api: Some("https://127.0.0.1/v1".into()),
                     price_states: voice

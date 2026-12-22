@@ -1,14 +1,19 @@
 use super::*;
-use crate::{peers::PeerError, service::routing_transport::management_request};
-use colliculus_core::budget::{Approval, CheckRefusal};
+use crate::{
+    peers::PeerTransport,
+    service::routing_transport::{management_request, CapabilityDirectory},
+};
+use colliculus_core::budget::{Approval, CheckRefusal, SpendCheck};
 use cortexkit_role_budget::{
-    validate_verdict_request, Kind, Period, ReleaseReply, Scope, SpendLimit, SpendLimitReached,
+    decode_verdict_ask, Period, ReleaseReply, Scope, SpendLimit, SpendLimitReached, VerdictAsk,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use cortexkit_role_media::usage::{check_usage_record, UsageRecord};
 use std::{collections::VecDeque, sync::Mutex};
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
 mod media;
+mod unpriced;
 
 fn sample_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1")
@@ -179,6 +184,32 @@ pub(crate) fn audio_pricing() -> colliculus_core::catalog::Pricing {
     }
 }
 
+/// Takes the rates out of a stored catalog entry that still says it is priced,
+/// so the model stays usable but what it costs isn't known.
+pub(crate) fn forget_price(store: &colliculus_core::store::Store, provider: &str, model: &str) {
+    use colliculus_core::catalog::{apply, record, CatalogAnswer};
+    let stored = record(store, provider, model).unwrap().unwrap();
+    let CatalogValue::Entry(mut entry) = stored.value else {
+        panic!("expected a catalog entry");
+    };
+    entry.pricing = Default::default();
+    let answer = CatalogAnswer {
+        trust_id: stored.trust_id,
+        resolved_at_ms: Some(stored.resolved_at_ms),
+        value: CatalogValue::Entry(entry),
+    };
+    apply(store, provider, model, &answer).unwrap();
+}
+
+/// Checks that every question sent so far left the estimate out.
+pub(crate) fn assert_unpriced(fake: &Fake, count: usize) {
+    let asked = fake.asked();
+    assert_eq!(asked.len(), count);
+    for question in asked {
+        assert!(question.get("est_cost_nanos").is_none(), "{question}");
+    }
+}
+
 pub(crate) enum Answer {
     Verdict(Verdict),
     /// Exact reply bytes, for owner answers this build's types don't produce.
@@ -193,13 +224,41 @@ impl From<Verdict> for Answer {
     }
 }
 
+/// A check of work that costs 10 nanos.
+fn priced(id: &str) -> SpendCheck {
+    Attribution::default().request(id.into(), Some(10), None)
+}
+
+/// A Spending Tracker behind the production client and transport. It answers
+/// with the scripted verdicts in order, lists the capabilities it is given, and
+/// like the real one refuses a repeat of a pending question whose estimate was
+/// added, removed or changed.
 #[derive(Default)]
 pub(crate) struct Fake {
     responses: Mutex<VecDeque<Answer>>,
     pub requests: Mutex<Vec<VerdictRequest>>,
+    pub unpriced: Mutex<Vec<UnpricedVerdictRequest>>,
     pub releases: Mutex<Vec<String>>,
     pub wire: Mutex<Vec<Vec<u8>>>,
+    /// Listed beside `budget/v1`.
+    pub capabilities: Mutex<Vec<&'static str>>,
+    /// The estimate each open card was asked with, by request id.
+    cards: Mutex<BTreeMap<String, Option<u64>>>,
     requested: tokio::sync::Notify,
+}
+
+struct Listing(Arc<Fake>);
+
+#[async_trait]
+impl CapabilityDirectory for Listing {
+    async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
+        let listed =
+            capability == CONTRACT || self.0.capabilities.lock().unwrap().contains(&capability);
+        Ok(listed
+            .then(|| "fixture-tracker".into())
+            .into_iter()
+            .collect())
+    }
 }
 
 impl Fake {
@@ -210,15 +269,42 @@ impl Fake {
         })
     }
 
+    /// Lists what the owner needs for requests without an estimate.
+    pub fn taking_unpriced(self: Arc<Self>) -> Arc<Self> {
+        *self.capabilities.lock().unwrap() = vec![
+            BUDGET_UNPRICED_CAPABILITY,
+            BUDGET_UNPRICED_EXTEND_CAPABILITY,
+        ];
+        self
+    }
+
     pub fn client(self: &Arc<Self>) -> Budget {
-        from_peer(self.clone())
+        over(CapabilityTransport::over_peer(
+            CONTRACT,
+            Arc::new(Listing(self.clone())),
+            self.clone(),
+            // Longer than a verdict's bound, so that the client's bound decides.
+            MEDIA_BOUND,
+        ))
+    }
+
+    /// Verdict params in the order they were sent, with and without estimates.
+    pub fn asked(&self) -> Vec<serde_json::Value> {
+        self.wire
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+            .filter(|request| request["method"] == VERDICT)
+            .map(|mut request| request["params"].take())
+            .collect()
     }
 
     pub async fn wait_for_calls(&self, count: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let changed = self.requested.notified();
-                if self.requests.lock().unwrap().len() >= count {
+                if self.asked().len() >= count {
                     return;
                 }
                 changed.await;
@@ -238,11 +324,28 @@ impl PeerTransport for Fake {
             .push(management_request(method, params.clone()).unwrap());
         match method {
             VERDICT => {
-                self.requests
-                    .lock()
-                    .unwrap()
-                    .push(validate_verdict_request(&params).unwrap());
+                let (id, estimate) = match decode_verdict_ask(&params).unwrap() {
+                    VerdictAsk::Priced(request) => {
+                        let asked = (request.request_id.clone(), Some(request.est_cost_nanos));
+                        self.requests.lock().unwrap().push(request);
+                        asked
+                    }
+                    VerdictAsk::Unpriced(request) => {
+                        let asked = (request.request_id.clone(), None);
+                        self.unpriced.lock().unwrap().push(request);
+                        asked
+                    }
+                    _ => panic!("unexpected kind of verdict request"),
+                };
                 self.requested.notify_one();
+                let first = self.cards.lock().unwrap().get(&id).copied();
+                if first.is_some_and(|first| first != estimate) {
+                    return Err(PeerError::Refused(serde_json::json!({
+                        "code": "malformed",
+                        "message": "Malformed budget request",
+                        "detail": {"field": "est_cost_nanos"},
+                    })));
+                }
                 let next = self
                     .responses
                     .lock()
@@ -252,6 +355,11 @@ impl PeerTransport for Fake {
                 match next {
                     // The real owner wraps every answer under `result`.
                     Answer::Verdict(verdict) => {
+                        if matches!(verdict, Verdict::Pending { .. }) {
+                            self.cards.lock().unwrap().insert(id, estimate);
+                        } else {
+                            self.cards.lock().unwrap().remove(&id);
+                        }
                         Ok(serde_json::to_vec(&serde_json::json!({"result": verdict})).unwrap())
                     }
                     Answer::Raw(value) => Ok(serde_json::to_vec(&value).unwrap()),
@@ -343,10 +451,7 @@ async fn stack_checks_refuse_media_only_verdicts_without_a_fake_limit() {
     ]);
     let client = fake.client();
     for id in ["stack-ask", "stack-declined"] {
-        let error = client
-            .check(VerdictRequest::new(id, Kind::Media, 10))
-            .await
-            .unwrap_err();
+        let error = client.check(priced(id)).await.unwrap_err();
         assert!(matches!(error, CheckRefusal::UnexpectedMediaVerdict));
         let refusal = colliculus_core::budget::refusal(&error, 0);
         assert_eq!(refusal.code, "budget_unexpected_media_verdict");
@@ -372,10 +477,7 @@ async fn the_route_is_opened_before_the_first_verdict_and_again_after_an_outage(
     });
     let client = Budget::new(owner.clone());
     for _ in 0..6 {
-        client
-            .check(VerdictRequest::new("test-request", Kind::Media, 10))
-            .await
-            .unwrap();
+        client.check(priced("test-request")).await.unwrap();
     }
     // A refusal is the owner's answer, not a lost route, so it opens nothing.
     assert_eq!(
@@ -402,7 +504,7 @@ async fn the_spending_trackers_own_replies_read_as_verdicts() {
         Answer::Raw(reply("pending")),
     ]);
     let client = fake.client();
-    let check = || client.check(VerdictRequest::new("test-request", Kind::Media, 10));
+    let check = || client.check(priced("test-request"));
     assert_eq!(check().await.unwrap(), Approval::Allowed(None));
     assert_eq!(
         check().await.unwrap(),
@@ -426,7 +528,7 @@ async fn a_refusal_naming_an_unknown_scope_still_refuses() {
     }}))]);
     let refusal = reached(
         fake.client()
-            .check(VerdictRequest::new("test-request", Kind::Media, 10))
+            .check(priced("test-request"))
             .await
             .unwrap_err(),
     );
@@ -453,7 +555,7 @@ async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
     let warnings = WarnCount::default();
     let _logs =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
-    let request = || VerdictRequest::new("test-request", Kind::Media, 10);
+    let request = || priced("test-request");
     assert_eq!(
         client.check(request()).await.unwrap(),
         Approval::Unavailable
@@ -496,9 +598,7 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         Verdict::Refuse { limit: limit() }.into(),
     ]);
     let client = fake.client();
-    let mut hold = LiveHold::start(&client, VerdictRequest::new("base", Kind::Media, 10))
-        .await
-        .unwrap();
+    let mut hold = LiveHold::start(&client, priced("base")).await.unwrap();
     hold.admitted("fixture-credential-id", 0);
     assert!(!hold.due(59_999));
     assert!(hold.due(60_000));
@@ -621,6 +721,6 @@ fn estimates_use_catalog_units_without_rounding_down_fractional_nanos() {
         ),
         5_600_000
     );
-    assert_eq!(dictation_minute(&entry), 60_000);
+    assert_eq!(dictation_minute(&entry), Some(60_000));
     assert_eq!(price(3, 10, 2).estimate(1, 1), 1);
 }

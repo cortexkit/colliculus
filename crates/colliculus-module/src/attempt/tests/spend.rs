@@ -1,5 +1,8 @@
 use super::*;
-use crate::budget::tests::{astro_sample, audio_pricing, error_frame, limit, sample, Answer, Fake};
+use crate::budget::tests::{
+    assert_unpriced, astro_sample, audio_pricing, error_frame, forget_price, limit, sample, Answer,
+    Fake,
+};
 use cortexkit_role_budget::Verdict;
 
 async fn fixture(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>, local: bool) -> Fixture {
@@ -291,4 +294,32 @@ async fn fail_open_batch_usage_does_not_claim_a_budget_allowance() {
     let record = &entries["entries"][0]["record"];
     assert_eq!(record["status"], "done");
     assert!(record.get("budget_request_id").is_none());
+}
+
+#[tokio::test]
+async fn a_job_without_a_known_price_asks_without_an_estimate_or_runs_unchecked() {
+    for listed in [true, false] {
+        let mut fake = Fake::new([Verdict::allow_with_hold("unpriced-hold", 500_000)]);
+        if listed {
+            fake = fake.taking_unpriced();
+        }
+        let engine = Arc::new(ScriptedEngine::new());
+        engine.script_engine(
+            "fixture-model",
+            Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
+        );
+        let f = fixture(engine, &fake, false).await;
+        forget_price(&f.store.lock().unwrap(), "fixture", "fixture-model");
+        f.submit().await;
+        f.settle().await;
+        let entries = f.entries().await;
+        let record = &entries["entries"][0]["record"];
+        assert_eq!(record["status"], "done");
+        assert_unpriced(&fake, usize::from(listed));
+        let asked = fake.asked().pop();
+        assert_eq!(
+            record.get("budget_request_id"),
+            asked.as_ref().map(|asked| &asked["request_id"])
+        );
+    }
 }

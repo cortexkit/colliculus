@@ -1,0 +1,194 @@
+//! A question that waits on an approval card is asked again as it was first
+//! asked, whatever has become known about the price since.
+
+use super::*;
+use cortexkit_role_budget::{
+    Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit, UnpricedVerdictRequest, Verdict,
+    VerdictRequest,
+};
+
+/// Keeps a card open for every request, and like the Spending Tracker refuses
+/// a repeat whose estimate differs from the first.
+#[derive(Default)]
+struct OpenCard {
+    asked: Mutex<Vec<(String, Option<u64>)>>,
+    price: Mutex<Option<u64>>,
+    approved: AtomicBool,
+}
+
+impl OpenCard {
+    fn answer(&self, id: String, estimate: Option<u64>) -> Result<Verdict, budget::Unanswered> {
+        let mut asked = self.asked.lock().unwrap();
+        let first = asked.iter().find(|(first, _)| *first == id).cloned();
+        asked.push((id, estimate));
+        if first.is_some_and(|(_, first)| first != estimate) {
+            return Err(budget::Unanswered::Refused("malformed".into()));
+        }
+        if self.approved.load(Ordering::SeqCst) {
+            return Ok(Verdict::allow_with_hold("fixture-hold", 60_000));
+        }
+        Ok(Verdict::Pending {
+            limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, 60_000),
+            card_id: "fixture-card".into(),
+        })
+    }
+
+    fn estimates(&self) -> Vec<Option<u64>> {
+        let asked = self.asked.lock().unwrap();
+        assert!(asked.iter().all(|(id, _)| *id == asked[0].0));
+        asked.iter().map(|(_, estimate)| *estimate).collect()
+    }
+}
+
+#[async_trait]
+impl budget::Owner for OpenCard {
+    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, budget::Unanswered> {
+        self.answer(request.request_id, Some(request.est_cost_nanos))
+    }
+
+    async fn unpriced_verdict(
+        &self,
+        request: UnpricedVerdictRequest,
+    ) -> Result<Verdict, budget::Unanswered> {
+        self.answer(request.request_id, None)
+    }
+
+    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
+        Ok(ReleaseReply::new(true))
+    }
+}
+
+impl BatchEstimator for OpenCard {
+    fn estimate(
+        &self,
+        _: &Engine,
+        _: &SubmitRequest,
+        _: Option<u64>,
+    ) -> Result<Option<u64>, Refusal> {
+        Ok(*self.price.lock().unwrap())
+    }
+}
+
+/// A job service over `store` that has asked `owner` nothing yet, as after a start.
+fn started(f: &Fixture, store: Arc<Mutex<Store>>, owner: &Arc<OpenCard>) -> Jobs {
+    let engines = f.engines.iter().cloned().map(|mut engine| {
+        engine.local = false;
+        engine
+    });
+    Jobs::new(
+        store.clone(),
+        f.clock.clone(),
+        engines.collect(),
+        f.options.clone(),
+        Arc::new(Objects::new(store, f.clock.clone())),
+        f.router.clone(),
+        None,
+    )
+    .with_budget(Budget::new(owner.clone()), owner.clone())
+}
+
+fn open(path: &std::path::Path) -> Arc<Mutex<Store>> {
+    let mut store = Store::open(path).unwrap();
+    store.migrate(MIGRATIONS).unwrap();
+    store.migrate(crate::objects::migrations()).unwrap();
+    Arc::new(Mutex::new(store))
+}
+
+fn job() -> SubmitRequest {
+    request("fixture-pending", Kind::Transcribe, 10).with_decision_id("fixture-decision".into())
+}
+
+async fn assert_blocked(jobs: &Jobs) {
+    let error = jobs.submit("alice", job()).await.unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+    assert_eq!(error.detail.members["card_id"], "fixture-card");
+}
+
+#[tokio::test]
+async fn an_open_card_still_blocks_a_job_whose_price_changed_since_it_was_asked() {
+    for restart in [false, true] {
+        for (first, later) in [(None, Some(41)), (Some(41), None), (Some(41), Some(42))] {
+            let f = Fixture::new(LaneOptions::default(), false);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("media.sqlite");
+            let owner = Arc::new(OpenCard::default());
+            *owner.price.lock().unwrap() = first;
+            let mut jobs = started(&f, open(&path), &owner);
+            assert_blocked(&jobs).await;
+
+            *owner.price.lock().unwrap() = later;
+            if restart {
+                drop(jobs);
+                jobs = started(&f, open(&path), &owner);
+            }
+            assert_blocked(&jobs).await;
+            assert_blocked(&jobs).await;
+            owner.approved.store(true, Ordering::SeqCst);
+            // The fixture's routing refuses whatever gets past the spending check.
+            let error = jobs.submit("alice", job()).await.unwrap_err();
+            assert_eq!(error.code, "routing_refused");
+            assert_eq!(
+                owner.estimates(),
+                [first; 4],
+                "restart={restart} later={later:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pending_row_from_before_the_estimate_was_saved_is_asked_with_an_estimate() {
+    // The earlier build sent 0 when it knew no price.
+    for (sent, current) in [(41, Some(41)), (0, None)] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let owner = Arc::new(OpenCard::default());
+        *owner.price.lock().unwrap() = Some(sent);
+        let jobs = started(&f, f.store.clone(), &owner);
+        assert_blocked(&jobs).await;
+        {
+            // Turn the row into one written before the column existed.
+            let mut store = f.store.lock().unwrap();
+            store
+                .connection()
+                .execute_batch(
+                    "ALTER TABLE jobs_pending_budget DROP COLUMN est_cost_nanos;
+                     DELETE FROM colliculus_migrations WHERE module='jobs' AND version=7;",
+                )
+                .unwrap();
+            store.migrate(MIGRATIONS).unwrap();
+        }
+        *owner.price.lock().unwrap() = current;
+        let jobs = started(&f, f.store.clone(), &owner);
+        assert_blocked(&jobs).await;
+        // The answer proved the estimate right, so it is now kept like any other.
+        *owner.price.lock().unwrap() = Some(99);
+        assert_blocked(&jobs).await;
+        assert_eq!(owner.estimates(), [Some(sent); 3]);
+    }
+}
+
+#[test]
+fn the_previous_build_can_use_the_migrated_pending_rows() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let mut store = f.store.lock().unwrap();
+    store.migrate(&MIGRATIONS[..6]).unwrap();
+    // The statements of the build before the estimate was saved.
+    store
+        .connection()
+        .execute(
+            "INSERT OR IGNORE INTO jobs_pending_budget
+             (operation,principal,client_job_id,digest,job_id,budget_request_id,expires_at_ms)
+             VALUES ('media.submit','alice','fixture',x'00','fixture-job','fixture-request',5)",
+            [],
+        )
+        .unwrap();
+    let row: (Option<String>, String) = store
+        .connection()
+        .query_row(
+            "SELECT job_id,budget_request_id FROM jobs_pending_budget",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (Some("fixture-job".into()), "fixture-request".into()));
+}

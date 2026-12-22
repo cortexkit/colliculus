@@ -80,7 +80,7 @@ async fn estimates_recorded_deepgram_variants() {
             catalog
                 .estimate(&row.engine, &request, Some(90_000))
                 .unwrap(),
-            nanos
+            Some(nanos)
         );
     }
 }
@@ -95,9 +95,17 @@ async fn estimates_recorded_assemblyai_variants() {
             catalog
                 .estimate(&row.engine, &request, Some(90_000))
                 .unwrap(),
-            nanos
+            Some(nanos)
         );
     }
+}
+
+#[tokio::test]
+async fn audio_of_unknown_length_has_no_estimate() {
+    let row = row("deepgram", "nova-3", Kind::Transcribe);
+    let catalog = catalog(&row, reply!("deepgram--nova-3.json")).await;
+    let request = transcription(&row, None, false);
+    assert_eq!(catalog.estimate(&row.engine, &request, None).unwrap(), None);
 }
 
 #[tokio::test]
@@ -105,14 +113,15 @@ async fn estimates_recorded_ideogram_area_and_quality_variants() {
     let row = row("ideogram", "ideogram-4-6", Kind::Image);
     let catalog = catalog(&row, reply!("ideogram--ideogram-4-6.json")).await;
     for (size, quality, nanos) in [
-        ("1024x1024", Some("very_low"), 8_000_000),
-        ("1536x1024", Some("low"), 30_000_000),
-        ("2048x2048", Some("high"), 100_000_000),
-        ("2048x2080", Some("high"), 200_000_000),
-        ("auto", None, 60_000_000),
-        ("auto_2k", Some("very_low"), 8_000_000),
-        ("auto_4k", None, 120_000_000),
-        ("auto_4k", Some("very_low"), 0),
+        ("1024x1024", Some("very_low"), Some(8_000_000)),
+        ("1536x1024", Some("low"), Some(30_000_000)),
+        ("2048x2048", Some("high"), Some(100_000_000)),
+        ("2048x2080", Some("high"), Some(200_000_000)),
+        ("auto", None, Some(60_000_000)),
+        ("auto_2k", Some("very_low"), Some(8_000_000)),
+        ("auto_4k", None, Some(120_000_000)),
+        // The catalog prices no such pair.
+        ("auto_4k", Some("very_low"), None),
     ] {
         let mut input = json!({"prompt":"a fern", "size":size});
         if let Some(quality) = quality {
@@ -139,7 +148,7 @@ async fn estimates_recorded_bria_flat_image_price() {
             catalog
                 .estimate(&row.engine, &job(&row, input), None)
                 .unwrap(),
-            32_000_000
+            Some(32_000_000)
         );
     }
 }
@@ -167,7 +176,7 @@ async fn estimates_recorded_single_unit_rates() {
             catalog
                 .estimate(&row.engine, &request, Some(90_000))
                 .unwrap(),
-            nanos
+            Some(nanos)
         );
     }
     for (provider, model, reply, nanos) in [
@@ -188,7 +197,7 @@ async fn estimates_recorded_single_unit_rates() {
         );
         assert_eq!(
             catalog.estimate(&row.engine, &request, None).unwrap(),
-            nanos
+            Some(nanos)
         );
     }
 }
@@ -206,7 +215,7 @@ async fn estimates_recorded_fish_audio_utf8_bytes() {
     // Twelve UTF-8 bytes at USD 15 per million bytes.
     assert_eq!(
         catalog.estimate(&row.engine, &request, None).unwrap(),
-        180_000
+        Some(180_000)
     );
 }
 
@@ -223,7 +232,7 @@ async fn estimates_recorded_inworld_utf16_units() {
     // Nine UTF-16 code units at USD 25 per million units.
     assert_eq!(
         catalog.estimate(&row.engine, &request, None).unwrap(),
-        225_000
+        Some(225_000)
     );
 }
 
@@ -272,7 +281,7 @@ async fn estimates_recorded_bfl_resolution_and_quality_pairs() {
             );
             assert_eq!(
                 catalog.estimate(&row.engine, &request, None).unwrap(),
-                nanos,
+                Some(nanos),
                 "{resolution}/{mode}"
             );
         }
@@ -280,7 +289,7 @@ async fn estimates_recorded_bfl_resolution_and_quality_pairs() {
     let default = job(&row, json!({"prompt":"A marmot", "aspect_ratio":"1:1"}));
     assert_eq!(
         catalog.estimate(&row.engine, &default, None).unwrap(),
-        30_000_000
+        Some(30_000_000)
     );
 }
 
@@ -296,7 +305,7 @@ async fn estimates_recorded_recraft_raster_rate_without_selectors() {
             catalog
                 .estimate(&row.engine, &job(&row, input), None)
                 .unwrap(),
-            35_000_000
+            Some(35_000_000)
         );
     }
 }
@@ -454,7 +463,7 @@ async fn estimates_recorded_runway_seconds_without_selectors() {
     );
     assert_eq!(
         catalog.estimate(&row.engine, &request, None).unwrap(),
-        600_000_000
+        Some(600_000_000)
     );
 }
 
@@ -484,7 +493,7 @@ async fn estimates_recorded_ltx_seconds_at_literal_resolutions() {
             catalog
                 .estimate(&row.engine, &job(&row, input), None)
                 .unwrap(),
-            nanos
+            Some(nanos)
         );
     }
 }
