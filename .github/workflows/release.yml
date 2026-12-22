@@ -165,7 +165,7 @@ jobs:
           bash scripts/release-build.sh
 
       - name: Collect the license texts of everything in the archive
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           manifest-paths: crates/colliculus-module/Cargo.toml
           # Zig links the Linux programs and adds its own libraries to them.
@@ -230,7 +230,7 @@ jobs:
             --notices target/THIRD-PARTY-NOTICES.md
 
       - name: Check the license texts in the finished ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           mode: check
           manifest-paths: crates/colliculus-module/Cargo.toml
