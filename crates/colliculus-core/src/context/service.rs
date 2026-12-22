@@ -12,8 +12,8 @@ use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
-use tokio::sync::RwLock;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::{sync::RwLock, time::Instant};
 
 /// A service owns no background work; its input client owns any polling tasks.
 pub struct PackContextService {
@@ -36,6 +36,15 @@ struct Fixtures {
 /// takes over a second in a long chat. Recent work ranks names best anyway.
 const BIAS_SUMMARIES: u32 = 16;
 
+/// A voice message recorded before an app has the list is transcribed without
+/// it, so a build this slow is worth a log line that names the chat.
+const SLOW_BIAS_INPUTS: Duration = Duration::from_secs(1);
+
+async fn timed<T>(read: impl std::future::Future<Output = T>) -> (T, Duration) {
+    let started = Instant::now();
+    (read.await, started.elapsed())
+}
+
 impl PackContextService {
     pub fn new(
         inputs: Arc<dyn ContextInputs>,
@@ -52,17 +61,32 @@ impl PackContextService {
     }
 
     async fn magic_context(&self, agent_id: &str) -> MagicContext {
+        let started = Instant::now();
         let Ok(Some(session)) = self.inputs.locate_head(agent_id).await else {
             return MagicContext::default();
         };
+        let located = started.elapsed();
         // Neither failed nor pending reads are cached here. In particular,
         // project_pending retries memories on the next build without delaying it.
         // Each read can take over a second and the caller waits for both, so
         // they run together.
-        let (summaries, memories) = tokio::join!(
-            self.inputs.summaries(&session, 4096, Some(BIAS_SUMMARIES)),
-            self.inputs.memories(&session, "bias", 4096),
+        let ((summaries, summaries_took), (memories, memories_took)) = tokio::join!(
+            timed(self.inputs.summaries(&session, 4096, Some(BIAS_SUMMARIES))),
+            timed(self.inputs.memories(&session, "bias", 4096)),
         );
+        let took = started.elapsed();
+        if took >= SLOW_BIAS_INPUTS {
+            tracing::info!(
+                agent_id,
+                harness = session.harness,
+                session = session.session,
+                took_ms = took.as_millis() as u64,
+                locate_ms = located.as_millis() as u64,
+                summaries_ms = summaries_took.as_millis() as u64,
+                memories_ms = memories_took.as_millis() as u64,
+                "name list inputs were slow"
+            );
+        }
         if matches!(summaries, Err(ContextInputError::UnknownSession))
             || matches!(memories, Err(ContextInputError::UnknownSession))
         {
