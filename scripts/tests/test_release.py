@@ -1,11 +1,13 @@
-"""Exercise the Linux release build and glibc gate without compiling Rust."""
+"""Exercise the Linux release build, its glibc gate and packaging without compiling Rust."""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +85,47 @@ exit "$MOCK_READELF_STATUS"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("readelf version inspection failed", result.stderr)
         self.assertNotIn("sha256:", result.stdout)
+
+
+class ArchiveTest(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        executable(self.root / "ck-colliculus", f"echo 'ck-colliculus {VERSION} {REVISION} marker control'\n")
+        self.notices = self.root / "notices.md"
+        self.notices.write_text("license texts\n", encoding="utf-8")
+        self.archive = self.root / "assets/ck-colliculus-linux-x64.zip"
+
+    def assets(self, *arguments):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/release/assets.py"), *map(str, arguments)],
+            capture_output=True, text=True, check=False,
+        )
+
+    def pack(self):
+        return self.assets("pack", self.root, self.archive.parent, "linux-x64", "--notices", self.notices)
+
+    def verify(self):
+        return self.assets("verify-target", self.archive.parent, "linux-x64", VERSION, REVISION)
+
+    def test_archive_holds_the_program_and_its_license_texts(self):
+        self.assertEqual(self.pack().returncode, 0)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.archive) as archive:
+            self.assertEqual(archive.namelist(), ["ck-colliculus", "THIRD-PARTY-NOTICES.md"])
+            self.assertEqual(archive.read("THIRD-PARTY-NOTICES.md"), b"license texts\n")
+
+    def test_archive_without_license_texts_is_refused(self):
+        self.archive.parent.mkdir()
+        with ZipFile(self.archive, "x") as archive:
+            archive.write(self.root / "ck-colliculus", arcname="ck-colliculus")
+        self.assertIn("THIRD-PARTY-NOTICES.md", self.verify().stderr)
+        self.archive.unlink()
+        self.notices.write_text("", encoding="utf-8")
+        self.assertEqual(self.pack().returncode, 0)
+        self.assertNotEqual(self.verify().returncode, 0)
 
 
 if __name__ == "__main__":

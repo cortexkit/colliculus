@@ -18,6 +18,8 @@ TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-a
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-colliculus.md"
+# License texts of everything in the ZIP, written by the shared release step.
+NOTICES = "THIRD-PARTY-NOTICES.md"
 
 
 def archive_path(directory, target):
@@ -33,6 +35,7 @@ def pack(args):
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
+        archive.write(args.notices, arcname=NOTICES)
 
 
 def checksum(path):
@@ -46,8 +49,9 @@ def checksum(path):
 def archive_member(archive, target):
     expected = member_name(target)
     entries = archive.infolist()
-    if len(entries) != 1 or entries[0].filename != expected or not entries[0].file_size:
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} at the ZIP root")
+    names = [entry.filename for entry in entries]
+    if names != [expected, NOTICES] or not all(entry.file_size for entry in entries):
+        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} and {NOTICES} at the ZIP root")
     if not target.startswith("windows-"):
         mode = entries[0].external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
@@ -140,6 +144,7 @@ def main():
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
     packaging.add_argument("target", choices=TARGETS)
+    packaging.add_argument("--notices", type=Path, required=True, help="license texts to add as " + NOTICES)
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)

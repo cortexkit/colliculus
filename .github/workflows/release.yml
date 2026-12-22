@@ -164,6 +164,14 @@ jobs:
           esac
           bash scripts/release-build.sh
 
+      - name: Collect the license texts of everything in the archive
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/colliculus-module/Cargo.toml
+          target: ${{ matrix.host }}
+          program-name: Voice and Media
+          output: target/THIRD-PARTY-NOTICES.md
+
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
         env:
@@ -197,7 +205,8 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
           unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET"
+          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET" \
+            target/THIRD-PARTY-NOTICES.md
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -215,7 +224,17 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             release_dir="target/$RUST_TARGET/release"
           fi
-          python scripts/release/assets.py pack "$release_dir" target/release-assets "$RELEASE_TARGET"
+          python scripts/release/assets.py pack "$release_dir" target/release-assets "$RELEASE_TARGET" \
+            --notices target/THIRD-PARTY-NOTICES.md
+
+      - name: Check the license texts in the finished ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/colliculus-module/Cargo.toml
+          target: ${{ matrix.host }}
+          program-name: Voice and Media
+          archive: target/release-assets/ck-colliculus-${{ matrix.target }}.zip
 
       - name: Verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
