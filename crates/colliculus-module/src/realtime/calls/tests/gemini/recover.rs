@@ -4,7 +4,7 @@ use super::{
     binding::binding,
     front::{request, request_for, AGENT, CALL, PRINCIPAL},
     token::{allow, count_route, TokenFixture, Vendor, HOLD, NOW},
-    usage::{counts, probe, PROBE_COUNTS},
+    usage::{counts, probe, probe_for, PROBE_COUNTS},
 };
 use crate::{
     budget::tests::Fake as BudgetFake,
@@ -185,10 +185,15 @@ async fn assert_terminal_replay(calls: &Arc<Calls>, before: &Record) {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
-    for completed in [false, true] {
-        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for (model, completed) in [
+        (LiveModel::Live1, false),
+        (LiveModel::Live1, true),
+        (LiveModel::Duplex1, false),
+        (LiveModel::Duplex1, true),
+    ] {
+        let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
         let vendor = CleanupVendor::install(&f, true);
-        let pass = f.token(request()).await.unwrap();
+        let pass = f.token(request_for(model)).await.unwrap();
         f.f.calls
             .started(
                 PRINCIPAL,
@@ -197,7 +202,8 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             .await
             .unwrap();
         until(|| f.vendor.row().renewal_sequence == 1).await;
-        let mut usage = probe(9).usage;
+        let (report, billed) = probe_for(model, 9);
+        let mut usage = report.usage;
         if !completed {
             usage[0]["event_type"] = json!("interaction.status_update");
         }
@@ -225,7 +231,7 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             committed.terminal,
             "startup must commit before admitting callers"
         );
-        assert_eq!(counts(&committed.usage.measurements), PROBE_COUNTS);
+        assert_eq!(counts(&committed.usage.measurements), billed);
         assert_eq!(committed.usage.incomplete, !completed);
         assert_eq!(f.usage_count(), 1);
         let answer = binding(&committed).ended_answer.as_ref().unwrap();

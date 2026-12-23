@@ -4,7 +4,7 @@ use super::{
     binding::binding,
     front::{request, request_for, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, EXTENDED_TTL, HOLD, INTERACTION, NOW},
-    usage::{counts, probe, PROBE_COUNTS},
+    usage::{counts, probe, probe_for, PROBE_COUNTS},
 };
 use crate::{
     budget::tests::{limit, Fake as BudgetFake},
@@ -142,6 +142,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
 async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat_on(
     model: LiveModel,
 ) {
+    let (usage, billed) = probe_for(model, 9);
     let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow()]));
     let vendor = CountRevokes::install(&mut f);
     let handler = f.handler(15_000).await;
@@ -171,7 +172,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
         .f
         .calls
         .store
-        .apply_gemini_report(&row.usage.record_id, probe(9), f.f.calls.now())
+        .apply_gemini_report(&row.usage.record_id, usage, f.f.calls.now())
         .unwrap());
     assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
 
@@ -181,7 +182,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     assert!(closed(&mut watch).await.failure.is_none());
     assert_eq!(f.vendor.row().usage.finished_at_ms, lease);
     assert!(!f.vendor.row().usage.incomplete);
-    assert_eq!(counts(&f.vendor.row().usage.measurements), PROBE_COUNTS);
+    assert_eq!(counts(&f.vendor.row().usage.measurements), billed);
     assert_eq!(
         f.token(request_for(model)).await.unwrap_err().code,
         "call_id_reuse"

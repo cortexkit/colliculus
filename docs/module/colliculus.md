@@ -6,7 +6,7 @@ Voice and Media turns speech into text, and text into speech, images and video, 
 
 - **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your Fonsos, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
 - **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. If you choose to keep live dictation on your devices, it isn't available; your computer's own dictation still works.
-- **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes. When you hang up, the Fonso gets a transcript of the call.
+- **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes (on Google Gemini Live Duplex 1, when you ask for it). When you hang up, the Fonso gets a transcript of the call.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
 
 The phone and desktop apps use Voice and Media through Connected Devices. To do its work it uses:
@@ -22,7 +22,7 @@ The phone and desktop apps use Voice and Media through Connected Devices. To do 
 There is nothing to start or configure for the common tasks:
 
 - **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
-- **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer.
+- **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer. On Google Gemini Live Duplex 1, ask whether there is an answer yet.
 
 What you need:
 
@@ -34,7 +34,7 @@ What you need:
 
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, call keys and call handling, speech, image and video jobs.
 - **On the phone:** voice messages and calls, through the phone app.
-- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 instead.
+- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 or Google Gemini Live Duplex 1 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
 - **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending spelling hints (the names of Fonsos, projects and modules) raised correct names from about 50% to between 91% and 100%, depending on the engine.
@@ -95,13 +95,19 @@ Whether a cloud engine may handle the media: `remote_allowed` or `local_only`. W
 
 ### `/call_model`
 
-Choose the model for calls with a Fonso: OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`, the default) or Google Gemini Live 1 (`google/gemini-live-1`). The chosen model needs a provider key, a price and an allowed address. For GPT-Live 1.2 the price must cover both call audio and the camera. This setting does not change dictation.
+Choose the model for calls with a Fonso: OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`, the default), Google Gemini Live 1 (`google/gemini-live-1`) or Google Gemini Live Duplex 1 (`google/gemini-live-duplex-1`). The chosen model needs a provider key, a price and an allowed address. For GPT-Live 1.2 and Gemini Live Duplex 1 the price must cover both call audio and the camera. This setting does not change dictation.
+
+Gemini Live Duplex 1 is good for calls about what your camera shows: it watches all the time, not only when you speak, and can react to what it sees. Its limit: it can't tell you by itself when the Fonso's answer to a request has come. Ask for it, for example "Anything back yet?". The answer is also in the Fonso's chat. As of December 2026 it costs $0.09 per minute, and $0.105 per minute while the camera is on, plus a small amount for text and thinking.
 
 ### `/call_voice_gemini`
 
 The settings page shows one Call voice picker, with the voices of the chosen call model. Each model keeps its own choice under its own key.
 
 Choose the voice you hear on calls with a Fonso when the call model is Google Gemini Live 1. This picker only appears for that model. It offers Fola (the default) and 30 other voices titled by name and style.
+
+### `/call_voice_gemini_duplex`
+
+Choose the voice you hear on calls with a Fonso when the call model is Google Gemini Live Duplex 1. This picker only appears for that model. It offers the same voices as Google Gemini Live 1, with Fola as the default.
 
 ### `/call_voice_gpt_live`
 

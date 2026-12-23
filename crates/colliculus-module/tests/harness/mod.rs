@@ -109,11 +109,14 @@ impl Harness {
     }
 
     /// Fixed invented Gemini answers keep generated phone exchanges stable.
-    pub async fn gemini_samples(budget: Option<Budget>) -> SubjectResult<Self> {
-        Self::with_factory(Arc::new(move |fixtures| {
-            real::sample_services(fixtures, budget.clone())
-        }))
-        .await
+    /// A fixed feed id does the same for the usage pages.
+    pub async fn gemini_samples(
+        budget: Option<Budget>,
+        feed_id: Option<&str>,
+    ) -> SubjectResult<Self> {
+        let factory: ServiceFactory =
+            Arc::new(move |fixtures| real::sample_services(fixtures, budget.clone()));
+        Self::with_initial_feed(factory, feed_id).await
     }
 
     pub async fn with_factory(factory: ServiceFactory) -> SubjectResult<Self> {

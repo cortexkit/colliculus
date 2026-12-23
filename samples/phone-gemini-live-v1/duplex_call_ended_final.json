@@ -1,0 +1,74 @@
+{
+  "tag": "duplex_call_ended_final",
+  "request": {
+    "method": "realtime.call_ended",
+    "params": {
+      "call_id": "example-gemini-call",
+      "final": {
+        "reports": [
+          {
+            "said": [],
+            "seq": 2,
+            "transcript": [],
+            "usage": [
+              {
+                "event_type": "interaction.completed",
+                "interaction_id": "example-gemini-interaction",
+                "usage": {
+                  "cached_tokens_by_modality": [
+                    {
+                      "modality": "text",
+                      "tokens": 500
+                    },
+                    {
+                      "modality": "audio",
+                      "tokens": 306
+                    }
+                  ],
+                  "input_tokens_by_modality": [
+                    {
+                      "modality": "text",
+                      "tokens": 1200
+                    },
+                    {
+                      "modality": "audio",
+                      "tokens": 1665
+                    },
+                    {
+                      "modality": "video",
+                      "tokens": 1000
+                    }
+                  ],
+                  "output_tokens_by_modality": [
+                    {
+                      "modality": "text",
+                      "tokens": 8
+                    },
+                    {
+                      "modality": "audio",
+                      "tokens": 40
+                    }
+                  ],
+                  "total_audio_seconds": 19,
+                  "total_audio_video_seconds": 69,
+                  "total_cached_tokens": 806,
+                  "total_input_tokens": 3865,
+                  "total_output_tokens": 48,
+                  "total_thought_tokens": 118,
+                  "total_tokens": 4031
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "call_id": "example-gemini-call",
+      "status": "ended"
+    }
+  }
+}

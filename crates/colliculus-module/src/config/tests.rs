@@ -321,7 +321,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        13
+        14
     );
 
     fn check_metadata(schema: &Value, parent: &str) {

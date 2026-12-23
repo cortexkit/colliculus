@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::realtime::calls::gemini::usage::{read, read_duplex};
+use colliculus_engines::gemini_live::LiveModel;
 
 pub(super) fn probe(seq: u64) -> CallReportBody {
     CallReportBody::new(
@@ -43,6 +44,32 @@ pub(super) const PROBE_COUNTS: [(&str, &str); 6] = [
     ("output", "52"),
     ("output_audio", "789"),
     ("reasoning", "1536"),
+];
+
+/// The end total each model's test call reported, and what it bills.
+pub(super) fn probe_for(
+    model: LiveModel,
+    seq: u64,
+) -> (CallReportBody, [(&'static str, &'static str); 6]) {
+    match model {
+        LiveModel::Live1 => (probe(seq), PROBE_COUNTS),
+        LiveModel::Duplex1 => (
+            report(
+                seq,
+                vec![duplex("interaction.completed", json!(19), json!(69))],
+            ),
+            DUPLEX_COUNTS,
+        ),
+    }
+}
+
+const DUPLEX_COUNTS: [(&str, &str); 6] = [
+    ("input_audio", "88"),
+    ("input_video", "69"),
+    ("input", "700"),
+    ("output", "8"),
+    ("reasoning", "118"),
+    ("cache_read", "500"),
 ];
 
 fn total(kind: &str, tokens: u64) -> Value {
@@ -220,6 +247,7 @@ fn duplex_bills_seconds_and_text_and_leaves_sound_and_picture_tokens_out() {
         report(12, vec![running(500, 500)]),
     ]);
     assert_eq!(quantities(&measurements), expected);
+    assert_eq!(counts(&measurements), DUPLEX_COUNTS);
     assert!(!incomplete);
 
     // Without the end total, the newest running total stands, by sequence.

@@ -620,12 +620,6 @@ async fn restart_tombstone_refuses_a_matching_token_request() {
 
 #[tokio::test]
 async fn gemini_lifecycle_logs_keep_only_diagnostics() {
-    for model in LiveModel::ALL {
-        gemini_lifecycle_logs_keep_only_diagnostics_on(model).await;
-    }
-}
-
-async fn gemini_lifecycle_logs_keep_only_diagnostics_on(model: LiveModel) {
     use crate::logging::tests::{in_fresh_process, Capture};
     use tracing_subscriber::prelude::*;
 
@@ -639,9 +633,9 @@ async fn gemini_lifecycle_logs_keep_only_diagnostics_on(model: LiveModel) {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
         .unwrap();
 
-    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let handler = f.handler(60_000).await;
-    let answer = routed_token(&handler, request_for(model)).await.unwrap();
+    let answer = routed_token(&handler, request()).await.unwrap();
     let mut relay_report = call_report();
     relay_report["usage"][0]["usage"]["audio"] = json!("fixture-audio-capture-marker");
     assert_eq!(

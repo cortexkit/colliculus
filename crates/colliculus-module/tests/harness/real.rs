@@ -49,9 +49,12 @@ fn services_with_options(
         } else if super::gemini::is_live(&row.engine) {
             row.family = colliculus_engines::rows::Family::GeminiLive;
             row.transcription_model = None;
-            row.rate_keys = ["input", "input_audio", "output", "output_audio"]
-                .map(|role| format!("rate.{role}"))
-                .into();
+            row.rate_keys = colliculus_engines::rows::compiled_rows()
+                .unwrap()
+                .into_iter()
+                .find(|compiled| compiled.engine.model == row.engine.model)
+                .unwrap()
+                .rate_keys;
             row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
         } else if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
             && row.engine.provider == "fixture"

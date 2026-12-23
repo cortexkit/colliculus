@@ -1,4 +1,5 @@
-//! Gemini Live phone exchanges served by the real handler and call supervisor.
+//! Gemini Live phone exchanges served by the real handler and call supervisor,
+//! and the usage record Astrocyte reads for a Duplex call.
 
 use super::Exchange;
 use crate::harness::{
@@ -14,6 +15,7 @@ use cortexkit_role_budget::{
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
     realtime::*,
+    usage::{check_usage_record, Measure, Source, Unit, UsageReadAnswer},
 };
 use cortexkit_role_media_conformance::{
     peers::{RecordingRoutingPeer, RecordingVendor},
@@ -32,8 +34,12 @@ const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 const CALL: &str = "example-gemini-call";
 const MODEL: &str = "gemini-live-1";
+const DUPLEX: &str = "gemini-live-duplex-1";
 const TOKEN_REF: &str = "example-gemini-token-reference";
 const READER: &str = "example-usage-reader";
+/// The reader of the Astrocyte page, under its real name.
+const ASTROCYTE: &str = "reserved:astrocyte";
+const FEED: &str = "fixture-gemini-live-duplex-call";
 const REGENERATE: &str = "COLLICULUS_REGENERATE_GEMINI_LIVE_SAMPLES";
 
 // This owner only supplies scripted verdicts to the production budget client.
@@ -87,25 +93,42 @@ fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/phone-gemini-live-v1")
 }
 
+fn astrocyte_directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/astrocyte-gemini-live-duplex-v1")
+}
+
 fn request() -> TokenRequest {
+    request_for(MODEL)
+}
+
+fn request_for(model: &str) -> TokenRequest {
     TokenRequest::new(
         CALL.into(),
         AGENT.into(),
         RealtimePurpose::VoiceFront,
-        MODEL.into(),
+        model.into(),
         "example-routing-decision".into(),
     )
     .with_protocols(vec![CallProtocol::GeminiLive])
 }
 
 async fn subject(budget: Option<Budget>, admission_ttl_ms: u64) -> Harness {
-    let subject = Harness::gemini_samples(budget).await.unwrap();
+    subject_for(MODEL, READER, budget, admission_ttl_ms).await
+}
+
+async fn subject_for(
+    model: &str,
+    reader: &str,
+    budget: Option<Budget>,
+    admission_ttl_ms: u64,
+) -> Harness {
+    let subject = Harness::gemini_samples(budget, Some(FEED)).await.unwrap();
     subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
     subject
         .configure_engines(vec![Engine::new(
             Kind::Realtime,
             "google".into(),
-            MODEL.into(),
+            model.into(),
             false,
             vec!["audio/pcm".into()],
             LatencyClass::Realtime,
@@ -119,7 +142,7 @@ async fn subject(budget: Option<Budget>, admission_ttl_ms: u64) -> Harness {
         .await
         .unwrap();
     subject
-        .configure_principals(Principals::new(READER, vec![Agent::new(AGENT, PRINCIPAL)]))
+        .configure_principals(Principals::new(reader, vec![Agent::new(AGENT, PRINCIPAL)]))
         .await
         .unwrap();
     subject
@@ -181,11 +204,15 @@ fn result(sample: &Exchange) -> Value {
 }
 
 async fn mint(subject: &Harness, tag: &str) -> (Exchange, TokenAnswer) {
+    mint_for(subject, tag, MODEL).await
+}
+
+async fn mint_for(subject: &Harness, tag: &str, model: &str) -> (Exchange, TokenAnswer) {
     let sample = exchange(
         subject,
         tag,
         "realtime.token",
-        serde_json::to_value(request()).unwrap(),
+        serde_json::to_value(request_for(model)).unwrap(),
     )
     .await;
     let token: TokenAnswer = serde_json::from_value(result(&sample)).unwrap();
@@ -597,17 +624,7 @@ async fn say_and_final_samples() -> Vec<Exchange> {
         result(&passed),
         json!({"result":"Passed on. The answer will be read out on this call when it comes.","is_error":false})
     );
-    let send_id = subject
-        .fixtures
-        .runner
-        .calls()
-        .into_iter()
-        .find(|call| call.method == "session.send")
-        .unwrap()
-        .params["send_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let send_id = sent(&subject);
 
     let _ = subject
         .handler()
@@ -658,6 +675,226 @@ async fn say_and_final_samples() -> Vec<Exchange> {
     let ended_watch = initial_watch(&subject, "watch_ended", WatchType::Ended).await;
     subject.shutdown().await.unwrap();
     vec![passed, say, ended, ended_watch]
+}
+
+/// The seconds of a recorded test call: 19 without and 69 with the camera on.
+/// The token counts are invented in the recorded shape.
+fn duplex_final() -> CallEndedRequest {
+    let usage = json!({
+        "interaction_id":SAMPLE_INTERACTION,
+        "event_type":"interaction.completed",
+        "usage":{
+            "total_audio_seconds":19,
+            "total_audio_video_seconds":69,
+            "total_tokens":4031,
+            "total_input_tokens":3865,
+            "input_tokens_by_modality":[
+                {"modality":"text","tokens":1200},
+                {"modality":"audio","tokens":1665},
+                {"modality":"video","tokens":1000}
+            ],
+            "total_cached_tokens":806,
+            "cached_tokens_by_modality":[
+                {"modality":"text","tokens":500},
+                {"modality":"audio","tokens":306}
+            ],
+            "total_output_tokens":48,
+            "output_tokens_by_modality":[
+                {"modality":"text","tokens":8},
+                {"modality":"audio","tokens":40}
+            ],
+            "total_thought_tokens":118
+        }
+    });
+    CallEndedRequest::new(CALL.into()).with_final_report(FinalReport::new(vec![
+        CallReportBody::new(2, vec![usage], vec![], vec![]),
+    ]))
+}
+
+fn sent(subject: &Harness) -> String {
+    subject
+        .fixtures
+        .runner
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "session.send")
+        .unwrap()
+        .params["send_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A Duplex call: the answer waits for `check_replies` and never comes as `say`.
+async fn duplex_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
+    let subject = subject_for(DUPLEX, READER, None, 60_000).await;
+    enable_handoff(&subject);
+    let (token_sample, token) = mint_for(&subject, "duplex_token_ok", DUPLEX).await;
+    assert_eq!(token.model, DUPLEX);
+    assert_eq!(token.protocol, Some(CallProtocol::GeminiLive));
+    ids.push((token.token_ref.clone(), TOKEN_REF.into()));
+    attach(&subject, &token, "duplex_start_setup").await;
+    subject.open_watch(PRINCIPAL, CALL).await.unwrap();
+    let line = TranscriptLine::new(
+        "line-1".into(),
+        TranscriptSpeaker::Person,
+        "Please prepare the release.".into(),
+    );
+    call_report(
+        &subject,
+        "duplex_report_setup",
+        report(1, vec![], vec![line], vec![]),
+    )
+    .await;
+    subject.fixtures.runner.script(
+        "session.send",
+        vec![RunnerReply::Answer(
+            json!({"state":"pending","run_id":"example-run"}),
+        )],
+    );
+    let passed = tool(
+        &subject,
+        "duplex_tool_call_hand_off_passed",
+        "hand-off-passed",
+        "hand_off",
+        json!({}),
+        0,
+    )
+    .await;
+    assert_eq!(
+        result(&passed),
+        json!({"result":"Passed on. The person can ask for the answer at any time, and it will also be in the chat.","is_error":false})
+    );
+    let waiting = tool(
+        &subject,
+        "duplex_tool_call_check_replies_no_answer",
+        "check-replies-1",
+        "check_replies",
+        json!({}),
+        0,
+    )
+    .await;
+    assert_eq!(
+        result(&waiting),
+        json!({"result":"No answer yet.","is_error":false})
+    );
+
+    let _ = subject
+        .handler()
+        .await
+        .with_test_orchestrator("example-orchestrator");
+    let reply = exchange_as(
+        &subject,
+        "reserved:example-orchestrator",
+        "duplex_voice_reply_setup",
+        "voice_front.reply",
+        json!({
+            "agent_id":AGENT,"session":"invented-head","send_id":sent(&subject),
+            "mid":"example-message","call_key":"example-reply",
+            "text":"The release is ready.","has_media":false,"level":"chat"
+        }),
+    )
+    .await;
+    assert_eq!(result(&reply), json!({"outcome":"accepted"}));
+    let answered = tool(
+        &subject,
+        "duplex_tool_call_check_replies_answered",
+        "check-replies-2",
+        "check_replies",
+        json!({}),
+        0,
+    )
+    .await;
+    assert!(result(&answered)["result"]
+        .as_str()
+        .unwrap()
+        .ends_with("tell them now]\nThe release is ready."));
+
+    let ended = exchange(
+        &subject,
+        "duplex_call_ended_final",
+        "realtime.call_ended",
+        serde_json::to_value(duplex_final()).unwrap(),
+    )
+    .await;
+    let answer: CallEndedAnswer = serde_json::from_value(result(&ended)).unwrap();
+    assert_eq!(answer.status, CallStatus::Ended);
+    assert_incomplete(&subject, false).await;
+    let events = subject.poll_watch(PRINCIPAL, CALL).await.unwrap();
+    assert!(!events.is_empty());
+    assert!(events.iter().all(|event| event["type"] != "say"));
+    subject.shutdown().await.unwrap();
+    vec![token_sample, passed, waiting, answered, ended]
+}
+
+/// The `usage.read` reply Astrocyte gets after a Duplex call of a paired phone.
+async fn duplex_usage_page() -> Vec<u8> {
+    let subject = subject_for(DUPLEX, ASTROCYTE, None, 120_000).await;
+    let handler = subject.handler().await;
+    let scope = super::phone_scope("example-phone-pairing");
+    let call = |method: &'static str, params: Value| {
+        let body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+        let (handler, scope) = (&handler, &scope);
+        async move {
+            let outcome = handler
+                .request_as_scoped(PRINCIPAL, Some(scope), &body)
+                .await;
+            result(&exchange_frame(method, method, params, outcome))
+        }
+    };
+    let token = call(
+        "realtime.token",
+        serde_json::to_value(request_for(DUPLEX)).unwrap(),
+    )
+    .await;
+    call(
+        "realtime.call_started",
+        json!({"call_id":CALL,"token_ref":token["token_ref"],"vendor_session_id":SAMPLE_INTERACTION}),
+    )
+    .await;
+    subject.advance_clock(88_000).await.unwrap();
+    call(
+        "realtime.call_ended",
+        serde_json::to_value(duplex_final()).unwrap(),
+    )
+    .await;
+    let read = br#"{"method":"usage.read","params":{"after_seq":0,"limit":10}}"#;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = handler.request_as(ASTROCYTE, read).await
+    else {
+        panic!("usage.read refused")
+    };
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    let page: UsageReadAnswer = serde_json::from_value(page["result"].clone()).unwrap();
+    let [entry] = page.entries.as_slice() else {
+        panic!("one Duplex call writes exactly one usage record")
+    };
+    let record = entry.record.clone().unwrap();
+    check_usage_record(&record).unwrap();
+    assert_eq!(record.model, DUPLEX);
+    assert!(!record.incomplete);
+    assert_eq!(record.caller.unwrap().device.unwrap().class, "phone");
+    let measured: Vec<_> = record
+        .measurements
+        .iter()
+        .map(|m| {
+            assert_eq!(m.measure, Measure::Billed);
+            assert_eq!(m.source, Source::VendorReply);
+            (m.role.as_str(), m.unit.clone(), m.quantity.as_str())
+        })
+        .collect();
+    assert_eq!(
+        measured,
+        [
+            ("input_audio", Unit::Second, "88"),
+            ("input_video", Unit::Second, "69"),
+            ("input", Unit::Token, "700"),
+            ("output", Unit::Token, "8"),
+            ("reasoning", Unit::Token, "118"),
+            ("cache_read", Unit::Token, "500"),
+        ]
+    );
+    subject.shutdown().await.unwrap();
+    bytes
 }
 
 async fn incomplete_end() -> Exchange {
@@ -759,10 +996,10 @@ fn check_no_secret_bytes(name: &str, bytes: &[u8]) {
     visit(&value);
     let token: Option<&Value> = value["answer"]["result"].get("token");
     if let Some(token) = token {
-        assert_eq!(name, "token_ok.json");
+        assert!(["token_ok.json", "duplex_token_ok.json"].contains(&name));
         assert_eq!(token, SAMPLE_PASS);
     }
-    if name == "token_ok.json" {
+    if name.ends_with("token_ok.json") {
         assert_eq!(value["answer"]["result"]["connect_url"], SAMPLE_CONNECT_URL);
         assert_eq!(value["answer"]["result"]["token_ref"], TOKEN_REF);
     }
@@ -778,6 +1015,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
     exchanges.extend(say_and_final_samples().await);
     exchanges.push(incomplete_end().await);
     exchanges.push(spend_limit_ended().await);
+    exchanges.extend(duplex_samples(&mut replacements).await);
 
     let served: BTreeMap<_, _> = exchanges
         .into_iter()
@@ -803,6 +1041,11 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         "call_ended_incomplete.json",
         "call_report_ack.json",
         "call_started_ok.json",
+        "duplex_call_ended_final.json",
+        "duplex_token_ok.json",
+        "duplex_tool_call_check_replies_answered.json",
+        "duplex_tool_call_check_replies_no_answer.json",
+        "duplex_tool_call_hand_off_passed.json",
         "token_admission_lapsed.json",
         "token_ok.json",
         "token_protocol_unsupported.json",
@@ -849,16 +1092,27 @@ fn checksums(directory: &Path) -> String {
 
 #[tokio::test]
 async fn phone_gemini_live_samples_replay_served_handler_bytes() {
-    let directory = directory();
-    let served = served().await;
+    replay(&directory(), served().await);
+}
+
+#[tokio::test]
+async fn astrocyte_gemini_live_duplex_sample_replays_the_served_usage_page() {
+    let page = duplex_usage_page().await;
+    let served = [("call_with_camera.json".into(), page)].into();
+    replay(&astrocyte_directory(), served);
+}
+
+/// Rewrites the set when regenerating, then checks the directory holds
+/// exactly the served bytes, its README and checksums of every other file.
+fn replay(directory: &Path, served: BTreeMap<String, Vec<u8>>) {
     if std::env::var(REGENERATE).as_deref() == Ok("1") {
-        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(directory).unwrap();
         for (name, bytes) in &served {
             std::fs::write(directory.join(name), bytes).unwrap();
         }
-        std::fs::write(directory.join("SHA256SUMS"), checksums(&directory)).unwrap();
+        std::fs::write(directory.join("SHA256SUMS"), checksums(directory)).unwrap();
     }
-    let files: BTreeSet<_> = std::fs::read_dir(&directory)
+    let files: BTreeSet<_> = std::fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -877,7 +1131,7 @@ async fn phone_gemini_live_samples_replay_served_handler_bytes() {
     }
     assert_eq!(
         std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
-        checksums(&directory),
+        checksums(directory),
         "SHA256SUMS"
     );
 }

@@ -1,0 +1,20 @@
+{
+  "tag": "duplex_tool_call_check_replies_answered",
+  "request": {
+    "method": "realtime.tool_call",
+    "params": {
+      "arguments": {},
+      "call_id": "example-gemini-call",
+      "elapsed_ms": 0,
+      "name": "check_replies",
+      "tool_call_id": "check-replies-2"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "is_error": false,
+      "result": "[your full self answered the request you passed on; the person didn't say this and hasn't heard it: tell them now]\nThe release is ready."
+    }
+  }
+}

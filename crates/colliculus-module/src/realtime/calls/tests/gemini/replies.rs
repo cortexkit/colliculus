@@ -197,8 +197,7 @@ async fn duplex_gives_each_message_out_once_on_request_and_never_says_it() {
 
 #[tokio::test(start_paused = true)]
 async fn live_1_says_the_answer_and_has_no_replies_to_check() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
-    let mut f = f;
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let runner = runner(&mut f, vec![], true);
     runner.script(
         "session.send",
@@ -420,4 +419,41 @@ async fn held_messages_survive_a_restart_which_ends_the_call() {
     }
     calls.shutdown().await;
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_log_names_a_held_answer_without_quoting_it() {
+    use crate::logging::tests::{in_fresh_process, Capture};
+    use tracing_subscriber::prelude::*;
+
+    if !in_fresh_process(&format!(
+        "{}::the_log_names_a_held_answer_without_quoting_it",
+        module_path!().split_once("::").unwrap().1
+    )) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let f = fixture_on(LiveModel::Duplex1).await;
+    let send_id = pass_on(&f, 1).await;
+    reply(&f, &send_id, "key", false, "Invented private answer.");
+    assert_eq!(
+        check(&f, "check").await,
+        answered("Invented private answer.")
+    );
+    f.f.calls.shutdown().await;
+    let logs = capture.0.lock().unwrap().clone();
+    assert!(logs.iter().any(|entry| {
+        entry
+            .get("message")
+            .is_some_and(|m| m == "voice reply received")
+            && entry
+                .get("outcome")
+                .is_some_and(|outcome| outcome == "accepted")
+    }));
+    assert!(logs
+        .iter()
+        .flat_map(|entry| entry.values())
+        .all(|value| !value.contains("private answer")));
 }

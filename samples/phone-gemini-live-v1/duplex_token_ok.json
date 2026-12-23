@@ -1,0 +1,29 @@
+{
+  "tag": "duplex_token_ok",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "example-agent",
+      "call_id": "example-gemini-call",
+      "decision_id": "example-routing-decision",
+      "model": "gemini-live-duplex-1",
+      "protocols": [
+        "gemini_live"
+      ],
+      "purpose": "voice_front"
+    }
+  },
+  "frame": "response",
+  "answer": {
+    "result": {
+      "connect_url": "https://example.invalid/gemini-live/connect",
+      "expires_at_ms": 60000,
+      "interaction_id": "example-gemini-interaction",
+      "model": "gemini-live-duplex-1",
+      "protocol": "gemini_live",
+      "provider": "google",
+      "token": "invented-fixed-gemini-pass",
+      "token_ref": "example-gemini-token-reference"
+    }
+  }
+}
