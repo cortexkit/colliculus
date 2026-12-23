@@ -17,6 +17,7 @@ use colliculus_core::{
     clock::Clock,
     jobs::{normalize_tool_image, JobOrigin, JobRunner, RunJob, ToolJobTask},
     objects::ObjectService,
+    privacy::check_media,
     routing::RoutingService,
     usage::UsageService,
 };
@@ -998,6 +999,14 @@ impl AttemptRunner {
         if let Some(task) = &tool {
             task.call()
                 .while_open(|| Ok(()))
+                .map_err(outcome::refusal)?;
+        }
+        // The person can tighten the setting while an accepted job is queued: the
+        // change restarts this module, and the job is still queued afterwards.
+        // Evaluation jobs ignore it, because the operator starts them by hand on
+        // their own recordings to compare cloud engines.
+        if job.origin != Some(JobOrigin::OperatorEval) {
+            check_media(&self.config.privacy, &job.request.kind, job.engine.local)
                 .map_err(outcome::refusal)?;
         }
         let routing = self.routing(tool.as_ref());

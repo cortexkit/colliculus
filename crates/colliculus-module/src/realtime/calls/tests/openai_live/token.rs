@@ -454,7 +454,7 @@ impl LiveFixture {
         assert_eq!(self.lane.in_use(), 0);
     }
 
-    fn nothing_held(&self) {
+    pub(super) fn nothing_held(&self) {
         assert!(self.vendor.creates.lock().unwrap().is_empty());
         assert!(self.routing.calls().is_empty());
         assert!(self.vault.calls().is_empty());

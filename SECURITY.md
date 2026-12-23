@@ -41,8 +41,14 @@ supervised by the local CortexKit daemon, in the user's own account.
   Tracker's decision, and is refused when the Tracker doesn't answer. A
   person's own voice messages, dictation and calls go ahead in that case, so a
   spending limit doesn't hold for them during a Tracker outage.
-- **Privacy choices.** Audio that the user keeps on their devices is not sent to
-  a cloud engine. Names go with a recording only if the user allows it.
+- **Privacy choices.** The user chooses for each kind of media whether it stays
+  on their devices. Voice and Media itself then refuses to send that kind to a
+  cloud engine, whichever app asks: it asks for no approval, reads no key and
+  issues no key for live dictation or a call. It checks a waiting job again
+  before sending it. A kind of media without a choice may go to a cloud engine.
+  Names go with a recording only if the user allows it. The one exception is the
+  speech evaluation that a local operator starts by hand on their own recordings:
+  it sends those recordings and names whatever the choice is.
 - **Results and recordings.** Each caller reads only its own jobs, and a Fonso
   only its own media tasks. The store, `media.sqlite`, is readable only by the
   user. It isn't encrypted, so protect the computer's disk. Recordings

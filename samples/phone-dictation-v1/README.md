@@ -1,6 +1,6 @@
 # Phone dictation exchanges
 
-Set: `phone-dictation-v1.2`. Token success includes `connect_url`.
+Set: `phone-dictation-v1.3`. Token success includes `connect_url`.
 
 Each JSON file is one management exchange generated from the served handler.
 `request` is the
@@ -20,6 +20,7 @@ The fixed generated tags are:
 - `token_unsupported`
 - `token_realtime_lane_full`
 - `token_vendor_unavailable`
+- `token_privacy_local_only`
 - `call_started_ok`
 - `call_started_call_id_reuse`
 - `call_started_token_call_mismatch`
@@ -39,7 +40,8 @@ assembly for each request, with the same scripted vendor boundary as the
 `cortexkit-role-media-conformance` kit exercised by
 `crates/colliculus-module/tests/kit.rs`.
 Refusal scenarios use actual ended-call state, another call's
-token or vendor binding, a full lane, or a vendor mint that never replies.
+token or vendor binding, a full lane, a vendor mint that never replies, or the
+person's setting that keeps live dictation on their devices.
 Watch samples capture the real handler's initial pushed event for an attached
 or ended call. No answer or reply envelope is constructed by the generator.
 The dictation usage record keeps `reserved:callosum` as principal and shows the

@@ -5,6 +5,7 @@ use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
 
 mod delegation;
 mod end;
+mod privacy;
 mod token;
 
 const BASE: &str = "https://127.0.0.1/v1";

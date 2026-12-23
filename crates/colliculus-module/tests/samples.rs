@@ -135,6 +135,7 @@ fn phone_dictation_samples_match_the_contract() {
             "call_started_vendor_call_mismatch",
             "token_call_id_reuse",
             "token_ok",
+            "token_privacy_local_only",
             "token_realtime_lane_full",
             "token_unknown_agent",
             "token_unsupported",

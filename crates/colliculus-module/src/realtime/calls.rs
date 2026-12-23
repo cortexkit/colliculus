@@ -6,8 +6,9 @@ use crate::{
     catalog::{CatalogError, CatalogValue},
     vault::effective_key,
 };
-use colliculus_core::realtime::{
-    CallBinding, ForkRecord, RealtimeStore, Record, TokenReferenceKey, Work,
+use colliculus_core::{
+    privacy::check_media,
+    realtime::{CallBinding, ForkRecord, RealtimeStore, Record, TokenReferenceKey, Work},
 };
 use colliculus_engines::engine::{
     realtime::{
@@ -290,6 +291,16 @@ impl Calls {
         }
         // Unknown models go through the existing engine lookup, not purpose inference.
         Ok(())
+    }
+
+    /// Every protocol runs this before a new call or dictation holds anything.
+    /// A call that is already running keeps its own path and isn't checked again.
+    fn check_privacy(&self, purpose: RealtimePurpose, local: bool) -> Result<(), Refusal> {
+        let kind = match purpose {
+            RealtimePurpose::Dictation => Kind::StreamTranscribe,
+            _ => Kind::Realtime,
+        };
+        check_media(&self.inputs.config.privacy, &kind, local)
     }
 
     pub(crate) fn describe_token_log(&self, log: &mut crate::logging::RequestLog) {

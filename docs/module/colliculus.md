@@ -5,7 +5,7 @@ Voice and Media turns speech into text, and text into speech, images and video, 
 ## What it does
 
 - **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your Fonsos, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
-- **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider.
+- **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider. If you choose to keep live dictation on your devices, dictation in Alfonso isn't available; your keyboard's own dictation still works.
 - **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes. When you hang up, the Fonso gets a transcript of the call.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
 
@@ -43,7 +43,7 @@ What you need:
 ## Security
 
 - **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
-- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your Fonsos, projects and modules go to a cloud engine that accepts names. Choose "keep on my devices" to send no audio at all.
+- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your Fonsos, projects and modules go to a cloud engine that accepts names. If you choose "Keep on my devices" for a kind of media, Voice and Media itself refuses to send that kind to a cloud engine, whichever app asks.
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Recordings and other uploads are deleted about an hour after the job ends and they were last read. Texts and generated files are deleted 24 hours after the job ends; large files go sooner, about an hour after they were last read. Prompts and spelling hints go with their job. For the costs, one line per job or call stays for 30 days, or longer until Spending Tracker has read it. Records of calls and dictation hold no spoken text and are deleted after 30 days. A job or call that still has something to finish, such as reporting its end to AI Model Routing, stays until that is done. Logs record codes and ids, never keys, audio or transcript text. Backup and Restore leaves this folder out of its backups, so no recording ends up in one.
 - **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, local programs on the computer, and your Fonsos through their media tools. A Fonso can read and cancel only its own media tasks, and can transcribe only its own or its project's files. Live dictation streams are refused from the phone and from other computers. A call key is issued only for a Fonso that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the Fonso's chat and to send into it, for that call only. It ends when the call ends.
@@ -62,7 +62,7 @@ The privacy choice for voice messages and audio a Fonso transcribes. If you set 
 
 ### `/privacy/transcribe/media`
 
-Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices. For voice messages, the phone then transcribes the audio itself.
+Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices: Voice and Media refuses to send it to a cloud engine, whichever app asks. For voice messages, the phone then transcribes the audio itself. A job that was still waiting when you changed the setting fails without being sent.
 
 ### `/privacy/transcribe/bias_remote`
 
@@ -74,7 +74,7 @@ The same choice for live dictation. If you set it, give both fields.
 
 ### `/privacy/stream_transcribe/media`
 
-Where live dictation audio may go: `remote_allowed` (default) or `local_only`.
+Where live dictation audio may go: `remote_allowed` (default) or `local_only`. With `local_only`, Voice and Media refuses live dictation on a cloud engine, whichever app asks, and gives the phone no dictation key. It has no local engine for live dictation, so dictation in Alfonso isn't available then. Your keyboard's own dictation still works.
 
 ### `/privacy/stream_transcribe/bias_remote`
 
@@ -88,11 +88,11 @@ When unset, images can use a cloud engine at every safety level, regardless of `
 
 `remote_allowed` lets a cloud engine make the image. `local_only` refuses image requests if no local image engine is available.
 
-You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send spelling hints.
+You can also set privacy rules for speech synthesis (`/privacy/synthesize`), video (`/privacy/video`), and calls (`/privacy/realtime`). If you set a rule, give the `media` field under that media kind. These rules do not send spelling hints. `local_only` for `/privacy/realtime` turns calls off, because every call model runs at a cloud provider.
 
 ### `/privacy/media`
 
-Whether a cloud engine may handle the media: `remote_allowed` or `local_only`.
+Whether a cloud engine may handle the media: `remote_allowed` or `local_only`. With `local_only`, Voice and Media refuses to send that media to a cloud engine, whichever app asks. Without a rule, cloud engines are allowed.
 
 ### `/call_model`
 
@@ -158,6 +158,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 
 - `ck doctor` checks Voice and Media's store on disk. "Can't read its store" means the file is damaged or isn't a store, so Voice and Media won't start: restore it from Backup & Restore in Alfonso Desktop. "Saved by a newer version" means an older Voice and Media is running on a newer store: run `ck upgrade` to install the newest release. "Failed its integrity check" (with `--full`) means the store is damaged: restore it from Backup & Restore. If the data folder or store can be read by other accounts (Linux and macOS), the Fix it button beside that finding on the doctor page makes them readable only by you.
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI or a Google key, and that `/privacy/transcribe/media` isn't `local_only`.
+- **Dictation, a call or a job is refused with `privacy_local_only`:** you chose to keep that kind of media on your devices, and only a cloud engine could handle it. Change the choice under Privacy if you want to use a cloud engine.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
 - **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.

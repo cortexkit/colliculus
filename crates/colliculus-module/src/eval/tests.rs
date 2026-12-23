@@ -60,6 +60,10 @@ impl Fixture {
     }
 
     async fn with_additional_engines(hold: bool, additional: Vec<Engine>) -> Self {
+        Self::with_media(hold, additional, MediaPrivacy::RemoteAllowed).await
+    }
+
+    async fn with_media(hold: bool, additional: Vec<Engine>, media: MediaPrivacy) -> Self {
         std::fs::create_dir_all("target/scratch").unwrap();
         let directory = tempfile::tempdir_in("target/scratch").unwrap();
         std::fs::create_dir(directory.path().join("audio")).unwrap();
@@ -84,11 +88,10 @@ impl Fixture {
         let routing = RoutingPeerFake::new(peer.clone());
         routing.declare_engine_measurements(true);
         let mut config = Config::default();
-        // Allow audio but not names so the test exercises the evaluation exception.
-        config.privacy.insert(
-            Kind::Transcribe,
-            PrivacyRule::new(MediaPrivacy::RemoteAllowed, false),
-        );
+        // Never allow names, so the tests exercise the evaluation exception.
+        config
+            .privacy
+            .insert(Kind::Transcribe, PrivacyRule::new(media, false));
         let engine = Arc::new(ScriptedEngine::new());
         let mut facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
@@ -400,6 +403,37 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
             .unwrap_err(),
         "eval_invalid_output"
     );
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn evaluation_runs_on_cloud_engines_while_the_persons_audio_stays_on_their_devices() {
+    let fixture = Fixture::with_media(false, vec![], MediaPrivacy::LocalOnly).await;
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["clips_done"], 4);
+
+    // The exception is the evaluation's own: the same caller can't submit a job.
+    let admitted = fixture.peer.calls().len();
+    let media = wav();
+    let submit = json!({
+        "client_job_id":"invented-job", "kind":"transcribe", "model":"model-a",
+        "decision_id":"invented-decision", "origin":"operator_eval",
+        "input":{"audio":{"mime":"audio/wav", "bytes":media.len(),
+            "sha256":format!("{:x}", Sha256::digest(&media)), "data":STANDARD.encode(&media)}}
+    });
+    let mut plain = submit.clone();
+    plain.as_object_mut().unwrap().remove("origin");
+    let refused = async |params| {
+        fixture
+            .call("direct", "media.submit", params)
+            .await
+            .unwrap_err()
+    };
+    assert_eq!(refused(plain).await, "privacy_local_only");
+    assert_eq!(refused(submit).await, "invalid_params");
+    assert_eq!(fixture.peer.calls().len(), admitted);
     fixture.handler.shutdown().await.unwrap();
 }
 

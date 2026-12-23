@@ -54,20 +54,22 @@ impl Calls {
             .check_offer_sdp()
             .map_err(|_| cortexkit_role_media::errors::offer_sdp_invalid())?;
         let engine = self.openai_live_engine()?;
-        let target = self.openai_live_target()?;
+        let target = self.openai_live_target(request.purpose)?;
         let (record, start) = self.begin_openai_live(principal, input, &target).await?;
         self.create_openai_live(&record, &engine, &start, request, target.trust_id)
             .await
     }
 
-    /// Row, catalog entry, prices and declared credential binding.
-    fn openai_live_target(&self) -> Result<Target, Refusal> {
+    /// Row, the person's privacy choice, catalog entry, prices and declared
+    /// credential binding.
+    fn openai_live_target(&self, purpose: RealtimePurpose) -> Result<Target, Refusal> {
         let row = self
             .inputs
             .rows
             .iter()
             .find(|row| row.family == Family::OpenaiLive && row.engine.model == MODEL)
             .ok_or_else(|| unsupported("model"))?;
+        self.check_privacy(purpose, row.engine.local)?;
         let provider = row.engine.provider.clone();
         let declared = self
             .inputs

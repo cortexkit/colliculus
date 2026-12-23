@@ -9,6 +9,7 @@ use colliculus_core::context::{
 };
 use cortexkit_role_media::bias::{ContextAnswer, ContextRequest, FrontPack};
 
+mod privacy;
 mod runtime;
 mod samples;
 mod usage;
@@ -489,7 +490,18 @@ impl FrontFixture {
         transcription_model: &str,
         budget: colliculus_core::budget::Budget,
     ) -> Self {
+        Self::with_privacy(relocated, transcription_model, budget, [])
+    }
+    fn with_privacy(
+        relocated: Option<RunnerFake>,
+        transcription_model: &str,
+        budget: colliculus_core::budget::Budget,
+        choices: impl IntoIterator<Item = (Kind, Option<MediaPrivacy>)>,
+    ) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
+        for (kind, media) in choices {
+            choose(&mut f.calls, kind, media);
+        }
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
         let mut voice = rows[0].clone();

@@ -96,6 +96,12 @@ impl Calls {
             .ok_or_else(|| unsupported("model"))?;
         let engine = &row.engine;
         let adapter = self.adapter(row)?;
+        self.check_privacy(
+            request.purpose,
+            declared
+                .as_ref()
+                .map_or(engine.local, |binding| binding.engine.local),
+        )?;
         let entry = self
             .inputs
             .catalog

@@ -6,6 +6,7 @@ pub mod clock;
 pub mod context;
 pub mod jobs;
 pub mod objects;
+pub mod privacy;
 pub mod realtime;
 mod retention;
 pub mod routing;

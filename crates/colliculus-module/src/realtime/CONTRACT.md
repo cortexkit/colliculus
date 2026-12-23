@@ -152,7 +152,8 @@ the audio cap is on decoded data, not its base64 representation.
 - Stream: validate open params and submit-equivalent model/format/language/bias,
   id and decision rules; a refused first frame is ERROR, opens/writes nothing
   and remembers no id. Accepted ids survive restart for at least 3,600 seconds;
-  repeats give `stream_id_reuse`.
+  repeats give `stream_id_reuse`. Then `privacy_local_only` when the person
+  keeps live dictation on their devices, before the lane slot and admission.
 - Audio: `{stream_id, seq, data}` or `{stream_id, seq, end: true}`; seq begins
   at zero. At most eight requests may await replies. Buffer/reorder within
   next-expected seq through next-expected seq + 7; duplicates, repeats or an outside-window
@@ -188,7 +189,9 @@ the audio cap is on decoded data, not its base64 representation.
   cumulative engine limit, which ends the stream (entry 9).
 - Token: admit owner/context readers first, otherwise `unknown_agent` without
   any read/admission; then `call_id_reuse`; then members (decision required,
-  unsupported model names `model`); then purpose/model compatibility, catalog,
+  unsupported model names `model`); then purpose/model compatibility, then
+  `privacy_local_only` when the person keeps this kind of media on their
+  devices (`stream_transcribe` for dictation, `realtime` for calls), catalog,
   all row prices (including the row's transcription model), credential and
   voice-front readiness (entry 3); then lane capacity, admission and mint.
 - Attach: first replay equal recorded requests, otherwise recorded/ended calls
@@ -300,7 +303,7 @@ Watch uses `unknown_call` and has open event types `started`, `tool_call`,
 
 For the owner's phone sample policy, the resulting tags are `token_ok`,
 `token_unknown_agent`, `token_call_id_reuse`, `token_unsupported`,
-`token_realtime_lane_full`, `token_front_unavailable` (only the refused
+`token_privacy_local_only`, `token_realtime_lane_full`, `token_front_unavailable` (only the refused
 `voice_front` request), `token_vendor_unavailable`, `call_started_ok`,
 `call_started_call_id_reuse`, `call_started_token_call_mismatch`,
 `call_started_vendor_call_mismatch`, `call_ended_ok`, `watch_started`,

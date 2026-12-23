@@ -85,6 +85,7 @@ pub(crate) fn log_failure(
             | "admission_lapsed"
             | "credential_missing"
             | "credential_invalid"
+            | "privacy_local_only"
             | "vendor_refused"
             | "vendor_rate_limited"
             | "vendor_billing"

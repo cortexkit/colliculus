@@ -12,6 +12,7 @@ use std::{
 use colliculus_core::{
     clock::Clock,
     jobs::EngineBinding,
+    privacy::check_media,
     realtime::{RealtimeStore, Record, Work},
     store::Store,
 };
@@ -266,6 +267,11 @@ impl Streams {
         if live.contains_key(&key) || self.store.stream(principal, &request.stream_id)?.is_some() {
             return Err(permanent("stream_id_reuse"));
         }
+        check_media(
+            &self.inputs.config.privacy,
+            &Kind::StreamTranscribe,
+            binding.engine.local,
+        )?;
         let permit = lane.acquire()?;
         let state = Arc::new(Live {
             ready: AtomicBool::new(false),

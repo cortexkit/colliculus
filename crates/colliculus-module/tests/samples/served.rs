@@ -2,6 +2,7 @@
 
 use super::{harness::Harness, phone_scope, Call, Exchange};
 use cortexkit_role_media::{
+    bias::{MediaPrivacy, PrivacyRule},
     describe::{Engine, Kind, LatencyClass},
     realtime::{CallStartedRequest, RealtimePurpose, TokenAnswer, TokenRequest, WatchRequest},
 };
@@ -102,10 +103,21 @@ impl Normalization {
 }
 
 async fn subject() -> Harness {
+    subject_with(MediaPrivacy::RemoteAllowed).await
+}
+
+/// `dictation` is the person's choice for live dictation audio.
+async fn subject_with(dictation: MediaPrivacy) -> Harness {
     let subject = Harness::with_sample_feed_id("example-dictation-feed")
         .await
         .unwrap();
-    subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
+    {
+        let mut config = subject.fixtures.config.write().unwrap();
+        config.vendor_timeout_s = 1;
+        config
+            .privacy
+            .insert(Kind::StreamTranscribe, PrivacyRule::new(dictation, true));
+    }
     subject
         .configure_engines(vec![Engine::new(
             Kind::Realtime,
@@ -247,13 +259,17 @@ async fn replay(sample: &Exchange) -> Exchange {
     if sample.tag == "usage_read_with_caller" {
         return served_usage().await;
     }
-    let subject = subject().await;
+    let subject = subject_with(match sample.tag.as_str() {
+        "token_privacy_local_only" => MediaPrivacy::LocalOnly,
+        _ => MediaPrivacy::RemoteAllowed,
+    })
+    .await;
     let mut normalization = Normalization::default();
     let mut call: Call = serde_json::from_value(sample.request.clone()).unwrap();
     let call_id = call.params["call_id"].as_str().unwrap().to_owned();
 
     match sample.tag.as_str() {
-        "token_ok" | "token_unknown_agent" | "token_unsupported" => {}
+        "token_ok" | "token_unknown_agent" | "token_unsupported" | "token_privacy_local_only" => {}
         "token_call_id_reuse" => end(&subject, &call_id).await,
         "token_realtime_lane_full" => {
             let limit = subject.fixtures.config.read().unwrap().realtime_concurrency;

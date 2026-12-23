@@ -197,6 +197,7 @@ fn assemble_services(
                     queue_full_retry_ms: config.queue_full_retry_ms,
                     interactive_max_s: config.interactive_max_s,
                     provider_rate_per_min: config.provider_rate_per_min,
+                    privacy: config.privacy,
                 },
                 objects.clone(),
                 routing.clone(),

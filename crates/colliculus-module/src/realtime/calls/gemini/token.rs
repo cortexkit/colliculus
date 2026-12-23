@@ -130,6 +130,7 @@ impl Calls {
             .iter()
             .find(|row| row.family == Family::GeminiLive && row.engine.model == MODEL)
             .ok_or_else(|| unsupported("model"))?;
+        self.check_privacy(request.purpose, row.engine.local)?;
         let provider = &row.engine.provider;
         let declared = self
             .inputs

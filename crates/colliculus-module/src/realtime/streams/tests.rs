@@ -20,6 +20,7 @@ use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
+mod privacy;
 mod release;
 mod spend;
 mod trust;

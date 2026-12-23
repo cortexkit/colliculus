@@ -17,6 +17,7 @@ use colliculus_engines::engine::{
     realtime::{CallReport, ClientSecret, Minted},
     AuthDescriptor, AuthScheme, EngineFailure, KeyDescriptor,
 };
+use cortexkit_role_media::bias::{MediaPrivacy, PrivacyRule};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
@@ -414,6 +415,40 @@ impl Fixture {
             .execute_batch(sql)
             .unwrap();
     }
+}
+/// Set or remove the person's rule for a kind of media, before the fixture is used.
+fn choose(calls: &mut Arc<Calls>, kind: Kind, media: Option<MediaPrivacy>) {
+    let privacy = &mut Arc::get_mut(calls).unwrap().inputs.config.privacy;
+    match media {
+        Some(media) => privacy.insert(kind, PrivacyRule::new(media, false)),
+        None => privacy.remove(&kind),
+    };
+}
+fn stays_on_devices(error: &Refusal) {
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        json!({"code":"privacy_local_only",
+            "message":"this media must stay on the person's devices",
+            "detail":{"class":"permanent"}})
+    );
+}
+/// Calls, call ends, waiting spend approvals and usage, whichever protocol wrote them.
+fn realtime_rows(calls: &Calls) -> i64 {
+    calls
+        .inputs
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row(
+            "SELECT (SELECT count(*) FROM realtime_records)
+                + (SELECT count(*) FROM realtime_ended_calls)
+                + (SELECT count(*) FROM jobs_pending_budget)
+                + (SELECT count(*) FROM usage_entries)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 async fn until(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(3), async {
