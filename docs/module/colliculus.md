@@ -48,6 +48,7 @@ What you need:
 - **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, local programs on the computer, and your Fonsos through their media tools. A Fonso can read and cancel only its own media tasks, and can transcribe only its own or its project's files. Live dictation streams are refused from the phone and from other computers. A call key is issued only for a Fonso that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the Fonso's chat and to send into it, for that call only. It ends when the call ends.
 - **Known limits:** speech providers receive what you say. Calls can cost more than voice messages: as of December 2026, about $0.14 for a short OpenAI call, against about a tenth of a cent for a 30-second voice message.
+- **What providers keep:** as of December 2026, OpenAI says it uses nothing sent through its API for training; it keeps nothing of voice messages, and dictation and calls for up to 30 days to detect abuse. Google keeps paid use for 55 days for the same reason. With a Google key without billing, outside the European Economic Area, Switzerland and the United Kingdom, Google may use what you send to improve its products, and people may read it. Add billing to such a key before you use it for voice.
 
 ## Settings
 
