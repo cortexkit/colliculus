@@ -118,8 +118,8 @@ pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
     },
     PhoneOperation {
         name: "realtime.call_ended",
-        title: "End a call or dictation",
-        description: "Ends a call or dictation and closes its access to the provider.",
+        title: "End a call",
+        description: "Ends a call and closes its access to the provider.",
     },
     PhoneOperation {
         name: "realtime.call_report",
@@ -128,13 +128,13 @@ pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
     },
     PhoneOperation {
         name: "realtime.call_started",
-        title: "Begin a call or dictation",
-        description: "Tells this computer that a call or dictation is connected.",
+        title: "Begin a call",
+        description: "Tells this computer that a call is connected.",
     },
     PhoneOperation {
         name: "realtime.token",
-        title: "Call a Fonso or dictate",
-        description: "Gets short-lived access to the provider for one call or dictation. It uses your provider keys and costs money.",
+        title: "Call a Fonso",
+        description: "Gets short-lived access to the provider for one call. It uses your provider keys and costs money.",
     },
     PhoneOperation {
         name: "realtime.tool_call",
@@ -149,7 +149,7 @@ pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
     PhoneOperation {
         name: "role.describe",
         title: "See what Voice and Media can do",
-        description: "The media jobs, calls and dictation that this computer offers.",
+        description: "The media jobs and calls that this computer offers.",
     },
 ];
 

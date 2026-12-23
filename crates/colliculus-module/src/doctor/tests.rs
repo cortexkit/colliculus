@@ -89,7 +89,8 @@ fn non_database_is_unreadable_and_points_to_restore() {
     fs::create_dir_all(&location.folder).unwrap();
     fs::write(location.store(), b"not SQLite").unwrap();
     let finding = only(&location, Mode::Quick, "store.unreadable", Severity::Error);
-    assert!(finding.summary().contains("Backup & Restore"));
+    // The store is never part of a backup, so there is nothing to restore.
+    assert!(finding.summary().contains("starts with an empty store"));
 }
 
 #[test]

@@ -5,7 +5,7 @@ Voice and Media turns speech into text, and text into speech, images and video, 
 ## What it does
 
 - **Voice messages.** When you record a voice message in the phone app, Voice and Media transcribes it on your computer with a cloud speech engine. When your privacy settings allow it, it gives the engine the names of your Fonsos, projects and modules, so they come out spelled right. If you choose to keep audio on your devices, the phone transcribes the message itself instead.
-- **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. It also issues short-lived keys that let the phone dictate directly to the speech provider. If you choose to keep live dictation on your devices, dictation in Alfonso isn't available; your keyboard's own dictation still works.
+- **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. If you choose to keep live dictation on your devices, it isn't available; your computer's own dictation still works.
 - **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes. When you hang up, the Fonso gets a transcript of the call.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
 
@@ -22,7 +22,6 @@ The phone and desktop apps use Voice and Media through Connected Devices. To do 
 There is nothing to start or configure for the common tasks:
 
 - **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
-- **Dictate on the phone:** dictate into the phone app's message field.
 - **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer.
 
 What you need:
@@ -33,8 +32,8 @@ What you need:
 
 ## Features
 
-- **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, issuing phone dictation and call keys, call handling, speech, image and video jobs.
-- **On the phone:** voice messages, dictation and calls, through the phone app.
+- **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, call keys and call handling, speech, image and video jobs.
+- **On the phone:** voice messages and calls, through the phone app.
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
@@ -74,7 +73,7 @@ The same choice for live dictation. If you set it, give both fields.
 
 ### `/privacy/stream_transcribe/media`
 
-Where live dictation audio may go: `remote_allowed` (default) or `local_only`. With `local_only`, Voice and Media refuses live dictation on a cloud engine, whichever app asks, and gives the phone no dictation key. It has no local engine for live dictation, so dictation in Alfonso isn't available then. Your keyboard's own dictation still works.
+Where live dictation audio may go: `remote_allowed` (default) or `local_only`. With `local_only`, Voice and Media refuses live dictation on a cloud engine, whichever app asks. It has no local engine for live dictation, so live dictation isn't available then. Your computer's own dictation still works.
 
 ### `/privacy/stream_transcribe/bias_remote`
 
@@ -156,7 +155,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 
 ## Troubleshooting
 
-- `ck doctor` checks Voice and Media's store on disk. "Can't read its store" means the file is damaged or isn't a store, so Voice and Media won't start: restore it from Backup & Restore in Alfonso Desktop. "Saved by a newer version" means an older Voice and Media is running on a newer store: run `ck upgrade` to install the newest release. "Failed its integrity check" (with `--full`) means the store is damaged: restore it from Backup & Restore. If the data folder or store can be read by other accounts (Linux and macOS), the Fix it button beside that finding on the doctor page makes them readable only by you.
+- `ck doctor` checks Voice and Media's store on disk. "Can't read its store" means the file is damaged or isn't a store, so Voice and Media won't start: rename `media.sqlite` in its data folder and run `ck module restart colliculus`. It then starts with an empty store. You lose the jobs that were waiting, results from the last 24 hours that no app has fetched, and costs that Spending Tracker hasn't read yet. "Saved by a newer version" means an older Voice and Media is running on a newer store: run `ck upgrade` to install the newest release. "Failed its integrity check" (with `--full`) means the store is damaged: do the same. If the data folder or store can be read by other accounts (Linux and macOS), the Fix it button beside that finding on the doctor page makes them readable only by you.
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI or a Google key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **Dictation, a call or a job is refused with `privacy_local_only`:** you chose to keep that kind of media on your devices, and only a cloud engine could handle it. Change the choice under Privacy if you want to use a cloud engine.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.

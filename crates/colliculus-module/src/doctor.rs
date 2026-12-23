@@ -172,7 +172,7 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         findings.push(finding(
             "store.corrupt",
             Severity::Error,
-            "Voice and Media's store failed its integrity check. Restore Voice and Media from Backup & Restore in Alfonso Desktop.",
+            "Voice and Media's store failed its integrity check. Rename media.sqlite in its data folder and restart Voice and Media: it starts with an empty store.",
             vec![
                 path_evidence("store_path", &path)?,
                 count("problem_count", state.problems)?,
@@ -331,7 +331,7 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
     single(
         "store.unreadable",
         Severity::Error,
-        "Voice and Media can't read its store, so it won't start. Restore Voice and Media from Backup & Restore in Alfonso Desktop.",
+        "Voice and Media can't read its store, so it won't start. Rename media.sqlite in its data folder and restart Voice and Media: it starts with an empty store.",
         path,
     )
 }
