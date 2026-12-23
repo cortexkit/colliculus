@@ -27,7 +27,7 @@ There is nothing to start or configure for the common tasks:
 
 What you need:
 
-- A provider key in Credential Vault for at least one speech provider: OpenAI, Google or ElevenLabs. An engine is offered only when a key, a price and an allowed address exist for it.
+- A provider key in Credential Vault. An OpenAI or a Google key covers voice messages and calls; live dictation needs an OpenAI key. Fonsos can also make images, video and speech with keys from other providers, such as ElevenLabs, fal or Replicate. An engine is offered only when a key, a price and an allowed address exist for it.
 - Your phone paired with your computer through Connected Devices.
 - For calls, a Fonso whose host program can answer such side questions. If it can't, the phone says the Fonso can't take calls right now.
 
@@ -157,7 +157,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 ## Troubleshooting
 
 - `ck doctor` checks Voice and Media's store on disk. "Can't read its store" means the file is damaged or isn't a store, so Voice and Media won't start: restore it from Backup & Restore in Alfonso Desktop. "Saved by a newer version" means an older Voice and Media is running on a newer store: run `ck upgrade` to install the newest release. "Failed its integrity check" (with `--full`) means the store is damaged: restore it from Backup & Restore. If the data folder or store can be read by other accounts (Linux and macOS), the Fix it button beside that finding on the doctor page makes them readable only by you.
-- **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI, Google or ElevenLabs key, and that `/privacy/transcribe/media` isn't `local_only`.
+- **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI or a Google key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
 - **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
