@@ -437,7 +437,8 @@ fn priced(rates: &[(&str, u64)]) -> CatalogEntry {
 
 #[test]
 fn a_duplex_minute_counts_the_camera_as_on_and_needs_every_rate_it_uses() {
-    // $0.09 and $0.015 per 60 seconds, and distinct token rates in nanos.
+    // In billionths of a dollar: $0.09 and $0.015 per 60 seconds, and invented
+    // token rates that all differ.
     let rates = [
         ("rate.input_audio.per_second", 1_500_000),
         ("rate.input_video.per_second", 250_000),

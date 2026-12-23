@@ -4,7 +4,7 @@ use super::{
     binding::binding,
     front::{request, request_for, AGENT, CALL, PRINCIPAL},
     token::{allow, count_route, TokenFixture, Vendor, HOLD, NOW},
-    usage::{counts, probe, probe_for, PROBE_COUNTS},
+    usage::{counts, probe, probe_for},
 };
 use crate::{
     budget::tests::Fake as BudgetFake,
