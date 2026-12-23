@@ -35,6 +35,7 @@ use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 
 const INPUT_AUDIO_SECONDS: &str = "rate.input_audio.per_second";
+const INPUT_VIDEO_SECONDS: &str = "rate.input_video.per_second";
 const INPUT_AUDIO: &str = "rate.input_audio";
 const INPUT_TEXT: &str = "rate.input";
 const OUTPUT_AUDIO: &str = "rate.output_audio";
@@ -533,13 +534,32 @@ pub fn live_minute(entry: &CatalogEntry) -> Option<u64> {
     )
 }
 
+/// One minute of a Duplex call with the camera on. Google bills its sound and
+/// picture by the second and adds text and thought tokens. `None` unless every
+/// one of these rates is known: this model isn't offered without them.
+pub fn duplex_minute(entry: &CatalogEntry) -> Option<u64> {
+    use colliculus_engines::gemini_live::duplex_minute as minute;
+
+    [
+        (INPUT_AUDIO_SECONDS, minute::SECONDS),
+        (INPUT_VIDEO_SECONDS, minute::SECONDS),
+        (INPUT_TEXT, minute::INPUT),
+        ("rate.output", minute::OUTPUT),
+        ("rate.reasoning", minute::REASONING),
+    ]
+    .into_iter()
+    .try_fold(0, |total, (rate, quantity)| {
+        add(Some(total), estimate(entry, rate, quantity, 1))
+    })
+}
+
 /// One minute of a GPT-Live call. OpenAI bills these calls by duration, and
 /// the camera may be on for the whole minute, so the camera's per-second rate
 /// is added whenever the catalog prices it.
 pub fn gpt_live_minute(entry: &CatalogEntry) -> Option<u64> {
     add(
         estimate(entry, INPUT_AUDIO_SECONDS, 60, 1),
-        Some(estimate(entry, "rate.input_video.per_second", 60, 1).unwrap_or(0)),
+        Some(estimate(entry, INPUT_VIDEO_SECONDS, 60, 1).unwrap_or(0)),
     )
 }
 

@@ -1,4 +1,5 @@
-use super::{super::*, handoff, GeminiLive};
+use super::{super::*, handoff, replies, GeminiLive};
+use colliculus_engines::gemini_live::LiveModel;
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,12 +29,13 @@ impl ToolCalls {
 enum Tool {
     Ask(String),
     HandOff,
+    CheckReplies,
     Wait,
     Invalid,
 }
 
 impl Tool {
-    fn parse(request: &ToolCallRequest) -> Self {
+    fn parse(model: LiveModel, request: &ToolCallRequest) -> Self {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Ask {
@@ -57,6 +59,12 @@ impl Tool {
             {
                 Self::HandOff
             }
+            _ if model == LiveModel::Duplex1
+                && request.name.as_str() == replies::CHECK_REPLIES
+                && serde_json::from_value::<Empty>(request.arguments.clone()).is_ok() =>
+            {
+                Self::CheckReplies
+            }
             _ if request.name.as_str() == "wait_for_user"
                 && serde_json::from_value::<Empty>(request.arguments.clone()).is_ok() =>
             {
@@ -70,7 +78,7 @@ impl Tool {
         match self {
             Self::Ask(_) => Some(WatchTool::Ask),
             Self::HandOff => Some(WatchTool::HandOff),
-            Self::Wait | Self::Invalid => None,
+            Self::CheckReplies | Self::Wait | Self::Invalid => None,
         }
     }
 }
@@ -117,7 +125,7 @@ impl Calls {
         if !(1..=256).contains(&request.tool_call_id.len()) {
             return Err(super::super::super::audio::invalid("tool_call_id"));
         }
-        let tool = Tool::parse(&request);
+        let tool = Tool::parse(live.model, &request);
         let deadline =
             received + Duration::from_millis(15_000_u64.saturating_sub(request.elapsed_ms));
         let (result, receive) = watch::channel(None);
@@ -136,6 +144,13 @@ impl Calls {
                 WatchEvent::new(WatchType::ToolCall, request.call_id, self.now()).with_tool(name),
             );
         }
+        if matches!(tool, Tool::CheckReplies) {
+            // Answered here because the caller still holds the commit lock: no
+            // message can arrive and the call can't end between giving out the
+            // held messages and keeping the result for a repeat.
+            result.send_replace(Some(self.check_gemini_replies(&record_id, deadline)));
+            return Ok(receive);
+        }
         let live = live.clone();
         let service = self.clone();
         // The worker, not the first RPC, owns the result and its deadline.
@@ -143,6 +158,7 @@ impl Calls {
             let answer = match tool {
                 Tool::Wait => ToolCallAnswer::new(String::new(), false),
                 Tool::Invalid => ToolCallAnswer::new("could not do that".into(), true),
+                Tool::CheckReplies => unreachable!("answered before the worker starts"),
                 Tool::Ask(question) => {
                     let id = format!("{record_id}/{number}");
                     run(

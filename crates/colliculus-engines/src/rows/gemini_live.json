@@ -11,5 +11,24 @@
     "latency_class": "realtime",
     "max_duration_ms": 3600000,
     "rate_keys": ["rate.input", "rate.input_audio", "rate.output", "rate.output_audio"]
+  },
+  {
+    "provider": "google",
+    "model": "gemini-live-duplex-1",
+    "kind": "realtime",
+    "purposes": ["voice_front"],
+    "family": "gemini_live",
+    "path": "interactions",
+    "local": false,
+    "formats": ["audio/L16;rate=24000;channels=1"],
+    "latency_class": "realtime",
+    "rate_keys": [
+      "rate.input_audio.per_second",
+      "rate.input_video.per_second",
+      "rate.input",
+      "rate.cache_read",
+      "rate.output",
+      "rate.reasoning"
+    ]
   }
 ]

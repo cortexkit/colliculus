@@ -8,6 +8,7 @@ use crate::{
     peers::fake::{RunnerFake, RunnerReply},
     realtime::calls::*,
 };
+use colliculus_engines::gemini_live::LiveModel;
 use cortexkit_role_llm_runner::{
     capabilities,
     describe::{Major, RoleDescribe},
@@ -99,7 +100,16 @@ fn answer(text: &str) -> RunnerReply {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_ask_replay_waits_for_the_first_deadline_even_if_the_caller_disconnects() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_ask_replay_waits_for_the_first_deadline_even_if_the_caller_disconnects_on(model)
+            .await;
+    }
+}
+
+async fn gemini_ask_replay_waits_for_the_first_deadline_even_if_the_caller_disconnects_on(
+    model: LiveModel,
+) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let entered = Arc::new(Notify::new());
     let runner = runner(
         &mut f,
@@ -181,7 +191,13 @@ async fn gemini_ask_replay_waits_for_the_first_deadline_even_if_the_caller_disco
 
 #[tokio::test]
 async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout_on(model).await;
+    }
+}
+
+async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout_on(model: LiveModel) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let runner = runner(
         &mut f,
         vec![

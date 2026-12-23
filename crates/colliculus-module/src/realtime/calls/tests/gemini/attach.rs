@@ -1,11 +1,12 @@
 use super::{
     super::*,
     binding::binding,
-    front::{request, LiveFixture, CALL, PRINCIPAL},
+    front::{request, request_for, LiveFixture, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, EXTENDED_TTL, HOLD, INTERACTION, NOW},
 };
 use crate::budget::tests::Fake as BudgetFake;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+use colliculus_engines::gemini_live::LiveModel;
 
 pub(super) fn start(pass: &TokenAnswer, interaction: &str) -> CallStartedRequest {
     CallStartedRequest::new(CALL.into(), pass.token_ref.clone(), interaction.into())
@@ -13,14 +14,22 @@ pub(super) fn start(pass: &TokenAnswer, interaction: &str) -> CallStartedRequest
 
 #[tokio::test]
 async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once_on(model).await;
+    }
+}
+
+async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once_on(
+    model: LiveModel,
+) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let handler = f.handler(1_000).await;
-    let a = routed_token(&handler, request()).await.unwrap();
+    let a = routed_token(&handler, request_for(model)).await.unwrap();
     assert!(!f.vendor.row().admission_served);
     let delta = 2_000;
     f.f.clock.0.store(NOW + delta, Ordering::SeqCst);
     f.f.routing.advance_clock(delta);
-    let mut repeat = request();
+    let mut repeat = request_for(model);
     repeat.decision_id = "invented-repeat-decision".into();
     let b = routed_token(&handler, repeat).await.unwrap();
     assert_eq!(b.interaction_id.as_deref(), Some(INTERACTION));
@@ -121,15 +130,28 @@ async fn interaction_id_is_authenticated_in_gemini_reference() {
 
 #[tokio::test]
 async fn attach_with_repeat_reference_preserves_first_decision_after_reopening_store() {
+    for model in LiveModel::ALL {
+        attach_with_repeat_reference_preserves_first_decision_after_reopening_store_on(model).await;
+    }
+}
+
+async fn attach_with_repeat_reference_preserves_first_decision_after_reopening_store_on(
+    model: LiveModel,
+) {
     std::fs::create_dir_all("target/scratch").unwrap();
     let directory = tempfile::tempdir_in("target/scratch").unwrap();
     let path = directory.path().join("realtime.sqlite");
     let budget = BudgetFake::new([allow()]);
-    let live = LiveFixture::with_store(Some(13), budget.client(), Store::open(&path).unwrap());
+    let live = LiveFixture::for_model(
+        model,
+        Some(13),
+        budget.client(),
+        Store::open(&path).unwrap(),
+    );
     let f = TokenFixture::from_live(1, budget, live);
-    let first = f.token(request()).await.unwrap();
+    let first = f.token(request_for(model)).await.unwrap();
     let first_row = f.vendor.row();
-    let mut repeat = request();
+    let mut repeat = request_for(model);
     repeat.decision_id = "invented-repeat-decision".into();
     let second = f.token(repeat).await.unwrap();
     assert!(first.token_ref != second.token_ref);

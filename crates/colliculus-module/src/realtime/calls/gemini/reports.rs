@@ -1,4 +1,5 @@
 use super::super::*;
+use colliculus_engines::gemini_live::LiveModel;
 use std::collections::{HashSet, VecDeque};
 
 /// The contract's limit on the text of a `say` event.
@@ -66,7 +67,7 @@ impl Calls {
         received: impl Fn(&'static str, Option<&str>, Option<&str>) -> &'static str,
     ) -> Option<&'static str> {
         let attached = self.gemini_live.lock().unwrap();
-        for live in attached.values() {
+        for (record_id, live) in attached.iter() {
             let mut reports = live.reports.lock().unwrap();
             let Some((agent, session)) = reports.reply_targets.get(&reply.send_id) else {
                 continue;
@@ -74,12 +75,25 @@ impl Calls {
             if agent != &reply.agent_id || session != &reply.session {
                 continue;
             }
-            if !reports
-                .seen_replies
-                .insert((reply.send_id.clone(), reply.call_key.clone()))
-            {
+            let seen = (reply.send_id.clone(), reply.call_key.clone());
+            if reports.seen_replies.contains(&seen) {
                 return Some(received("duplicate", Some(&live.call_id), None));
             }
+            if live.model == LiveModel::Duplex1 {
+                // Nothing can be sent into this call, so the message waits for
+                // the voice's next check. One that can't be saved isn't marked
+                // as seen, so sending it again can still succeed.
+                if self.hold_gemini_reply(record_id, reply).is_err() {
+                    return Some(received(
+                        "no_call",
+                        Some(&live.call_id),
+                        Some("storage_unavailable"),
+                    ));
+                }
+                reports.seen_replies.insert(seen);
+                return Some(received("accepted", Some(&live.call_id), None));
+            }
+            reports.seen_replies.insert(seen);
             reports.next_say += 1;
             let id = format!("say-{}", reports.next_say);
             if !reports.said.contains(&id) {

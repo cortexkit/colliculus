@@ -685,7 +685,14 @@ fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() 
     let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
     for (model, expected) in [
         ("openai/gpt-live-1.2", expected_consumer_slot()),
-        ("google/gemini-live-1", expected_gemini_consumer_slot()),
+        (
+            "google/gemini-live-1",
+            expected_gemini_consumer_slot("google/gemini-live-1"),
+        ),
+        (
+            "google/gemini-live-duplex-1",
+            expected_gemini_consumer_slot("google/gemini-live-duplex-1"),
+        ),
     ] {
         let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
         let handler =
@@ -699,7 +706,8 @@ fn call_model_switches_only_the_live_voice_front_ladder_with_gemini_available() 
     }
 }
 
-fn expected_gemini_consumer_slot() -> Value {
+/// The ladder names exactly the picked model.
+fn expected_gemini_consumer_slot(model: &str) -> Value {
     let mut slot = expected_consumer_slot();
     let voice = slot["consumers"]
         .as_array_mut()
@@ -707,7 +715,7 @@ fn expected_gemini_consumer_slot() -> Value {
         .iter_mut()
         .find(|consumer| consumer["name"] == "colliculus.voice_front_token")
         .unwrap();
-    voice["ladder"] = json!(["google/gemini-live-1"]);
+    voice["ladder"] = json!([model]);
     slot
 }
 
@@ -725,7 +733,14 @@ fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
     let catalog = crate::describe::EngineCatalog::from_engines(vec![row.engine]);
     for (model, expected) in [
         (crate::config::GPT_LIVE_CALL_MODEL, expected_consumer_slot()),
-        ("google/gemini-live-1", expected_gemini_consumer_slot()),
+        (
+            "google/gemini-live-1",
+            expected_gemini_consumer_slot("google/gemini-live-1"),
+        ),
+        (
+            "google/gemini-live-duplex-1",
+            expected_gemini_consumer_slot("google/gemini-live-duplex-1"),
+        ),
     ] {
         let services = recording_services(&Arc::new(Recording::default()), Arc::new(SystemClock));
         let handler =

@@ -8,11 +8,13 @@ use colliculus_core::{
     budget::{self, LiveHold, MINUTE_MS},
     realtime::GeminiEnd,
 };
+use colliculus_engines::gemini_live::LiveModel;
 
 /// How often a running call looks for a withdrawn catalog.
 const TRUST_CHECK: Duration = Duration::from_secs(1);
 
 pub(in crate::realtime::calls) struct GeminiLive {
+    pub(super) model: LiveModel,
     /// The trust period the call's vendor address was read in.
     pub(super) trust_id: Option<String>,
     permit: Mutex<Option<Permit>>,
@@ -30,12 +32,14 @@ pub(in crate::realtime::calls) struct GeminiLive {
 
 impl GeminiLive {
     pub(super) fn new(
+        model: LiveModel,
         trust_id: Option<String>,
         permit: Option<Permit>,
         call_id: String,
         fork: front::Fork,
     ) -> Self {
         Self {
+            model,
             trust_id,
             permit: Mutex::new(permit),
             call_id,

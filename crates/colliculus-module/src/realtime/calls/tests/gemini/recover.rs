@@ -2,9 +2,9 @@ use super::{
     super::*,
     attach::start,
     binding::binding,
-    front::{request, AGENT, CALL, PRINCIPAL},
+    front::{request, request_for, AGENT, CALL, PRINCIPAL},
     token::{allow, count_route, TokenFixture, Vendor, HOLD, NOW},
-    usage::{counts, probe, PROBE_COUNTS},
+    usage::{counts, probe, probe_for},
 };
 use crate::{
     budget::tests::Fake as BudgetFake,
@@ -12,8 +12,8 @@ use crate::{
 };
 use colliculus_core::realtime::{GeminiHandOffAttempt, GeminiHandOffState, GeminiPendingEnd};
 use colliculus_engines::gemini_live::{
-    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
-    PassLifetime, RevokeId,
+    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel,
+    MintedPass, PassLifetime, RevokeId,
 };
 
 const LINE: &str = "Please send the garden plan.";
@@ -185,10 +185,15 @@ async fn assert_terminal_replay(calls: &Arc<Calls>, before: &Record) {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
-    for completed in [false, true] {
-        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for (model, completed) in [
+        (LiveModel::Live1, false),
+        (LiveModel::Live1, true),
+        (LiveModel::Duplex1, false),
+        (LiveModel::Duplex1, true),
+    ] {
+        let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
         let vendor = CleanupVendor::install(&f, true);
-        let pass = f.token(request()).await.unwrap();
+        let pass = f.token(request_for(model)).await.unwrap();
         f.f.calls
             .started(
                 PRINCIPAL,
@@ -197,7 +202,8 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             .await
             .unwrap();
         until(|| f.vendor.row().renewal_sequence == 1).await;
-        let mut usage = probe(9).usage;
+        let (report, billed) = probe_for(model, 9);
+        let mut usage = report.usage;
         if !completed {
             usage[0]["event_type"] = json!("interaction.status_update");
         }
@@ -225,7 +231,7 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             committed.terminal,
             "startup must commit before admitting callers"
         );
-        assert_eq!(counts(&committed.usage.measurements), PROBE_COUNTS);
+        assert_eq!(counts(&committed.usage.measurements), billed);
         assert_eq!(committed.usage.incomplete, !completed);
         assert_eq!(f.usage_count(), 1);
         let answer = binding(&committed).ended_answer.as_ref().unwrap();
@@ -258,10 +264,18 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_startup_ends_pending_binding_with_recorded_credential_and_fork_on(model).await;
+    }
+}
+
+async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork_on(
+    model: LiveModel,
+) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let vendor = CleanupVendor::install(&f, false);
-    f.token(request()).await.unwrap();
-    f.token(request()).await.unwrap();
+    f.token(request_for(model)).await.unwrap();
+    f.token(request_for(model)).await.unwrap();
     let before = f.vendor.row();
     assert_eq!(binding(&before).passes.len(), 2);
     assert_eq!(f.lane.in_use(), 1);
@@ -326,7 +340,7 @@ async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork()
     );
     assert_eq!(
         calls
-            .token(PRINCIPAL, request(), &f.lane)
+            .token(PRINCIPAL, request_for(model), &f.lane)
             .await
             .unwrap_err()
             .code,
@@ -354,15 +368,23 @@ async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork()
 
 #[tokio::test(start_paused = true)]
 async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_twice() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_twice_on(model).await;
+    }
+}
+
+async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_twice_on(
+    model: LiveModel,
+) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let vendor = CleanupVendor::install(&f, true);
     f.f.routing.set_admission_ttl_ms(40_497);
-    let pass = f.token(request()).await.unwrap();
+    let pass = f.token(request_for(model)).await.unwrap();
     let bound = f.vendor.row().admission.pin.admission_valid_until_ms;
     assert_eq!(bound, pass.expires_at_ms);
     f.f.clock.0.store(bound, Ordering::SeqCst);
     assert_eq!(
-        f.token(request()).await.unwrap_err().code,
+        f.token(request_for(model)).await.unwrap_err().code,
         "admission_lapsed"
     );
     until(|| {
@@ -395,7 +417,7 @@ async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_t
     assert_eq!(f.usage_count(), 0);
     assert_eq!(
         calls
-            .token(PRINCIPAL, request(), &f.lane)
+            .token(PRINCIPAL, request_for(model), &f.lane)
             .await
             .unwrap_err()
             .code,

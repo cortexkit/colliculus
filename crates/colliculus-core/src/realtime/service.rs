@@ -1,9 +1,10 @@
 use super::{
-    gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiDuty,
-    GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
-    GeminiPendingEnd, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer, OpenaiLiveAttach,
-    OpenaiLiveBinding, OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd, OpenaiLiveSetup, Record,
-    ResponseReport, ResponseSide, TokenReferenceKey, Work, OPENAI_LIVE_DELEGATIONS_MAX,
+    gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiCheck,
+    GeminiDuty, GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
+    GeminiPendingEnd, GeminiReply, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer,
+    OpenaiLiveAttach, OpenaiLiveBinding, OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd,
+    OpenaiLiveSetup, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
+    OPENAI_LIVE_DELEGATIONS_MAX,
 };
 use crate::{
     retention::SweepTimer,
@@ -209,6 +210,7 @@ impl RealtimeStore {
                 cancel: None,
                 reports: Vec::new(),
                 handoffs: Vec::new(),
+                replies: Vec::new(),
                 ended_answer: None,
                 voice_cleanup: None,
             })),
@@ -639,6 +641,9 @@ impl RealtimeStore {
                                     line.text.clear();
                                 }
                             }
+                            for reply in &mut binding.replies {
+                                reply.text = None;
+                            }
                             cleanup.purge_pending = false;
                         }
                         _ => return Err(invalid()),
@@ -797,6 +802,99 @@ impl RealtimeStore {
             Ok(())
         })
         .map(drop)
+    }
+
+    /// Hold a message of the agent until the voice asks for it. `attempt_id` is
+    /// the send it answers. A final answer replaces the request's progress notes
+    /// that the voice hasn't been given.
+    pub fn hold_gemini_reply(
+        &self,
+        record_id: &str,
+        attempt_id: &str,
+        is_final: bool,
+        text: String,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            if record.terminal {
+                return Err(invalid());
+            }
+            let binding = gemini(record)?;
+            let send_id = binding
+                .handoffs
+                .iter()
+                .find(|send| {
+                    send.attempts
+                        .iter()
+                        .any(|entry| entry.send_id == attempt_id)
+                })
+                .ok_or_else(invalid)?
+                .send_id
+                .clone();
+            if is_final {
+                binding.replies.retain(|reply| {
+                    reply.is_final || reply.text.is_none() || reply.send_id != send_id
+                });
+            }
+            binding.replies.push(GeminiReply {
+                send_id,
+                is_final,
+                text: Some(text),
+            });
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Give out held messages, oldest first, as many whole ones as fit into
+    /// `max_bytes` when joined by `separator`. They count as given out once this
+    /// is committed.
+    pub fn take_gemini_replies(
+        &self,
+        record_id: &str,
+        separator: &str,
+        max_bytes: usize,
+        now_ms: u64,
+    ) -> Result<GeminiCheck, Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(invalid());
+            }
+            let binding = gemini(&mut record)?;
+            let mut check = GeminiCheck::default();
+            for send in &binding.handoffs {
+                let mut replies = binding
+                    .replies
+                    .iter()
+                    .filter(|reply| reply.send_id == send.send_id)
+                    .peekable();
+                // A message about a request proves that the agent has it.
+                let reached = replies.peek().is_some();
+                if replies.any(|reply| reply.is_final) {
+                    check.answered += 1;
+                } else if reached || send.frozen_state() == GeminiHandOffState::Passed {
+                    check.open += 1;
+                } else if send.frozen_state() != GeminiHandOffState::Failed {
+                    check.unconfirmed += 1;
+                }
+            }
+            let mut size = 0;
+            for reply in &mut binding.replies {
+                let Some(text) = &reply.text else { continue };
+                let added = text.len() + if size == 0 { 0 } else { separator.len() };
+                if size + added > max_bytes {
+                    check.more = true;
+                    break;
+                }
+                size += added;
+                check.texts.extend(reply.text.take());
+            }
+            if !check.texts.is_empty() {
+                save_gemini(tx, &mut record, now_ms)?;
+            }
+            Ok(check)
+        })
     }
 
     /// Save the transcript marks before any transcript send. Recovery must use

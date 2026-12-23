@@ -3,8 +3,8 @@ use super::{binding::binding, front::*, token::*};
 use crate::{budget::tests::Fake as BudgetFake, service::Handler};
 use colliculus_core::realtime::{call_record_id, GeminiEnd, GeminiPendingEnd, GeminiSetup};
 use colliculus_engines::gemini_live::{
-    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
-    PassLifetime, RevokeId,
+    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel,
+    MintedPass, PassLifetime, RevokeId,
 };
 use subc_client_rs::HandlerOutcome;
 
@@ -229,15 +229,21 @@ async fn pending_end_respects_vendor_expiry_and_ignores_final_reports() {
 
 #[tokio::test]
 async fn pending_end_wins_over_a_create_and_its_waiter() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        pending_end_wins_over_a_create_and_its_waiter_on(model).await;
+    }
+}
+
+async fn pending_end_wins_over_a_create_and_its_waiter_on(model: LiveModel) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let vendor = PendingVendor::install(&mut f, true);
     let gate = vendor.create_gate.as_ref().unwrap();
     let handler = f.handler(60_000).await;
-    let first = routed_token(&handler, request());
+    let first = routed_token(&handler, request_for(model));
     tokio::pin!(first);
     assert!(futures_util::poll!(&mut first).is_pending());
     gate.wait_until_entered().await;
-    let waiter = routed_token(&handler, request());
+    let waiter = routed_token(&handler, request_for(model));
     tokio::pin!(waiter);
     assert!(futures_util::poll!(&mut waiter).is_pending());
 

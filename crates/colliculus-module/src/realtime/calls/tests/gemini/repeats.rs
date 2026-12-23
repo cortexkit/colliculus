@@ -2,13 +2,14 @@ use super::{
     super::*,
     attach::start,
     binding::binding,
-    front::{request, CALL, PRINCIPAL},
+    front::{request, request_for, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, INTERACTION, NOW},
 };
 use crate::{
     budget::tests::Fake as BudgetFake,
     peers::{fake::RoutingPeerFake, PeerError, PeerTransport, RoutingClient},
 };
+use colliculus_engines::gemini_live::LiveModel;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -188,6 +189,12 @@ async fn gemini_repeat_identity_and_protocol_are_checked_before_available() {
         let model_error = routed_token(&handler, changed).await.unwrap_err();
         assert_eq!(model_error.code, "invalid_params");
         assert_eq!(model_error.detail.members["field"], "model");
+        let mut other_google_model = request();
+        other_google_model.model = LiveModel::Duplex1.name().into();
+        let model_error = routed_token(&handler, other_google_model)
+            .await
+            .unwrap_err();
+        assert_eq!(model_error.detail.members["field"], "model");
         let mut changed = request();
         changed.purpose = RealtimePurpose::Dictation;
         let purpose_error = routed_token(&handler, changed).await.unwrap_err();
@@ -304,20 +311,26 @@ async fn failed_renewals_keep_the_pin_and_later_success_does_not_reuse_an_id() {
 
 #[tokio::test]
 async fn concurrent_repeats_wait_and_use_successive_renewal_ids_and_pins() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        concurrent_repeats_wait_and_use_successive_renewal_ids_and_pins_on(model).await;
+    }
+}
+
+async fn concurrent_repeats_wait_and_use_successive_renewal_ids_and_pins_on(model: LiveModel) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let route = Route::install(&mut f, false, [Renewal::Forward, Renewal::Hold]);
-    let pass = f.token(request()).await.unwrap();
+    let pass = f.token(request_for(model)).await.unwrap();
     f.f.calls
         .started(PRINCIPAL, start(&pass, INTERACTION))
         .await
         .unwrap();
-    let mut a = Box::pin(f.token(request()));
+    let mut a = Box::pin(f.token(request_for(model)));
     assert!(futures_util::poll!(&mut a).is_pending());
     route.held_renewal.wait_until_held().await;
     let after_start = f.vendor.row();
     assert_eq!(after_start.renewal_sequence, 1);
     route.check(2, &after_start.admission);
-    let mut b = Box::pin(f.token(request()));
+    let mut b = Box::pin(f.token(request_for(model)));
     assert!(futures_util::poll!(&mut b).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(route.renewals.lock().unwrap().len(), 2);

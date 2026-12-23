@@ -294,11 +294,13 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
         if row.family == Family::GeminiLive
             && (row.purposes != [RealtimePurpose::VoiceFront]
                 || row.engine.provider != "google"
-                || row.engine.model != crate::gemini_live::MODEL
+                || crate::gemini_live::LiveModel::from_name(&row.engine.model).is_none()
                 || row.engine.local
                 || row.path != "interactions")
         {
-            return Err("Gemini Live is a remote Google Live 1 voice-front engine".into());
+            return Err(
+                "Gemini Live is a remote Google Live 1 or Live Duplex 1 voice-front engine".into(),
+            );
         }
         if row.family == Family::OpenaiLive
             && (row.purposes != [RealtimePurpose::VoiceFront]

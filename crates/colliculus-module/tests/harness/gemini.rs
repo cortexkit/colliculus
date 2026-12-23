@@ -9,7 +9,7 @@ use cortexkit_role_media::{
 };
 
 pub fn is_live(engine: &Engine) -> bool {
-    engine.kind == Kind::Realtime && engine.model == MODEL
+    engine.kind == Kind::Realtime && LiveModel::from_name(&engine.model).is_some()
 }
 
 pub const SAMPLE_CONNECT_URL: &str = "https://example.invalid/gemini-live/connect";

@@ -315,7 +315,7 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert_eq!(body, json!({"op":"catalog.update_role_declarations", "role_declarations":{
                 "media-provider/v1":catalog.facts,
-                "routing/v1":expected_gemini_consumer_slot(),
+                "routing/v1":expected_gemini_consumer_slot("google/gemini-live-1"),
             }}));
             let (ty, reply) = if matches!(scenario, CallModelUpdate::Accepted) {
                 (FrameType::Response, json!({"op":"catalog.update_role_declarations"}))
@@ -344,7 +344,7 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
     }
 
     let expected = if matches!(scenario, CallModelUpdate::Accepted) {
-        expected_gemini_consumer_slot()
+        expected_gemini_consumer_slot("google/gemini-live-1")
     } else {
         expected_consumer_slot()
     };

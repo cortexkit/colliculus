@@ -1,4 +1,8 @@
-use super::{super::*, token::binding, usage};
+use super::{
+    super::*,
+    token::{binding, live_model},
+    usage,
+};
 use colliculus_core::realtime::{GeminiEnd, GeminiPendingEnd};
 
 impl Calls {
@@ -55,7 +59,9 @@ impl Calls {
                     GeminiPendingEnd::CallEnded,
                     None,
                     resources.map_or(&mut None, |resources| &mut resources.permit),
-                    self.gemini_engine().ok(),
+                    live_model(&current)
+                        .and_then(|model| self.gemini_engine(model))
+                        .ok(),
                 )?;
                 pending.remove(id);
                 return Ok(CallEndedAnswer::new(request.call_id, CallStatus::Ended));
@@ -74,10 +80,12 @@ impl Calls {
     ) -> Result<Option<CallEndedAnswer>, Refusal> {
         let mut attached = self.gemini_live.lock().unwrap();
         let id = &record.usage.record_id;
-        let engine = self.gemini_engine().ok();
+        let model = live_model(record)?;
+        let engine = self.gemini_engine(model).ok();
+        let google = usage::reader(model);
         let read_usage = engine
             .as_ref()
-            .map_or(usage::read as _, |engine| engine.usage_reader(usage::read));
+            .map_or(google, |engine| engine.usage_reader(google));
         let Some((committed, first)) =
             self.store
                 .end_attached_gemini(id, cause, self.now(), read_usage)?

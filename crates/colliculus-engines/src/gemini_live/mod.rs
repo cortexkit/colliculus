@@ -15,6 +15,34 @@ mod wire;
 mod tests;
 
 pub const MODEL: &str = "gemini-live-1";
+pub const DUPLEX_MODEL: &str = "gemini-live-duplex-1";
+
+/// Google's live models share one API. What differs between them is decided by
+/// matching on this type, so a third model can't be added without deciding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveModel {
+    /// Takes text into a running call and speaks it.
+    Live1,
+    /// Takes nothing into a running call but tool results, and is billed
+    /// mostly by the second.
+    Duplex1,
+}
+
+impl LiveModel {
+    pub const ALL: [Self; 2] = [Self::Live1, Self::Duplex1];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|model| model.name() == name)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Live1 => MODEL,
+            Self::Duplex1 => DUPLEX_MODEL,
+        }
+    }
+}
+
 pub const DEFAULT_VOICE: &str = "Fola";
 pub const CALL_VOICES: &[(&str, &str)] = &[
     (DEFAULT_VOICE, DEFAULT_VOICE),
@@ -67,6 +95,22 @@ pub mod live_minute {
     pub const REASONING: u64 = 500;
 }
 
+pub mod duplex_minute {
+    //! Estimated quantities for a minute on Duplex, not provider usage. Sound and
+    //! picture are billed by the second, so only text and thinking are counted
+    //! in tokens.
+
+    // The camera may be on for the whole minute, which adds its rate to the audio rate.
+    pub const SECONDS: u64 = 60;
+    // Three exchanges per minute can each reread up to 15,000 tokens of starting context.
+    // Counted as uncached, because nothing promises that Google serves it from its cache.
+    pub const INPUT: u64 = 45_000;
+    // Test calls used up to about 60 output text tokens per minute.
+    pub const OUTPUT: u64 = 100;
+    // Test calls used up to about 150 thought tokens per minute.
+    pub const REASONING: u64 = 250;
+}
+
 /// A pass or its authenticated WebRTC address. Neither is serializable.
 pub struct PhoneSecret(crate::engine::realtime::ClientSecret);
 
@@ -116,6 +160,7 @@ impl fmt::Display for RevokeId {
 }
 
 pub struct CreateRequest<'a> {
+    pub model: LiveModel,
     /// The catalog's wire.api prefix, not its full request URL.
     pub base_url: &'a str,
     pub credential: &'a EngineCredential,

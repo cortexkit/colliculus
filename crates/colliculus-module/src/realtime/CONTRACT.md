@@ -579,6 +579,60 @@ fixture gives the attach renewal a 500 ms lease and advances 501 ms to cross it.
 `google/gemini-live-1` row alone. Neither the voice-front pack nor usage needs
 a companion transcription model or price row.
 
+**Two models.** `google/gemini-live-1` and `google/gemini-live-duplex-1` share
+everything in this section except what is named here. `LiveModel` in the
+engines crate decides each difference. The model is fixed when the binding is
+created; a repeat that names the other one is refused with field `model`.
+Google takes nothing into a running Duplex call except tool results
+(`media.realtime.say` names this case), so on Duplex:
+
+- No `say` is ever sent. `voice_front.reply` stores the message in the
+  binding's `replies`, in arrival order, under the hand-off it answers. A final
+  answer removes that hand-off's progress notes the voice hasn't been given.
+- The voice has the extra tool `check_replies`, without arguments. It is
+  answered under the commit lock, so a message can't arrive and the call can't
+  end meanwhile. It gives out held messages oldest first, whole, as many as fit
+  into the 16,384 bytes of a tool result, and says when more is waiting. A single
+  message is cut to fit. Then it states what is known about the requests: none
+  passed on, all answered, or how many are answered, open or not confirmed as
+  passed on. A message counts as given out once that is committed; an equal
+  repeat of the `tool_call_id` returns the kept result. A check whose 15 seconds
+  are already over gives nothing out, because the phone has answered the voice
+  itself. Like `wait_for_user`, a check sends no `tool_call` watch event.
+- The prompt and the `hand_off` result say that the person can ask for the
+  answer, not that it will be read out.
+- The messages' texts are cleared with the transcript's texts after the end.
+  What the voice never fetched is in the agent's chat anyway.
+
+An older build opens a store with `replies` and ignores them: they matter only
+while the call runs, and a restart ends the call.
+
+**Duplex pricing and usage.** Google bills sound and picture by the second, and
+only text and thoughts by the token. The end total and running totals carry
+`total_audio_seconds` and `total_audio_video_seconds`, which exclude each other.
+All measurements are billed with source `vendor_reply`:
+
+| role | unit | quantity |
+| --- | --- | --- |
+| `input_audio` | second | audio-only plus audio-with-video seconds |
+| `input_video` | second | audio-with-video seconds, priced as an addition |
+| `input` | token | text input less cached text |
+| `cache_read` | token | cached text |
+| `output` | token | text output |
+| `reasoning` | token | thoughts |
+
+Sound and picture tokens are covered by the seconds and are neither billed nor
+logged as dropped. A missing breakdown must not raise the charge: input or
+output tokens without one are not billed, and cached tokens of an unnamed kind
+count as cached text, up to the text there was. A usage report without either
+seconds total isn't a total for the call and is skipped, so such an end report
+leaves the record on the newest running total, marked incomplete. Seconds are
+summed exactly in nanoseconds, the nine decimals a quantity can carry.
+
+The model is offered only with all six rates priced. Its minute estimate counts
+60 seconds of sound with the camera on, plus the token quantities in
+`gemini_live::duplex_minute`.
+
 **Relay.** `realtime.tool_call` and `realtime.call_report` are changes; token
 remains a query and watch remains watch-delivered. The new relay operations
 admit only the recorded principal of a `gemini_live` voice-front call; they
