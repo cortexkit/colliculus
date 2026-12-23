@@ -16,7 +16,8 @@ scripts/check-cortexkit-layout.sh
 ```
 
 Run the same cargo gates on Linux too, on the remote build server (the bash tool's
-`runon: "linux"` option). Don't run Windows gates yourself: the repository's
+`runon: "linux,8c,12gb"` option, without `net` and with a `timeout` of at most
+one hour: such a job starts in seconds, a bigger one can wait 20 minutes). Don't run Windows gates yourself: the repository's
 GitHub CI runs fmt, clippy and the tests natively on Windows x64 and arm64 (and
 on every other release target) for each commit on main, and the head merges only
 what CI passes. If your change touches Windows-only code (`#[cfg(windows)]`, paths,
