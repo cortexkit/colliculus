@@ -614,6 +614,15 @@ ends nonterminal bindings and calls in the module; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 
+**Deletion.** `realtime_records` and `realtime_ended_calls` rows are deleted 30
+days after the end. A record stays while it runs, while its clean-up mark is set
+(finish report, spend hold, unexpired phone passes, conversation forks, a vendor
+cancel still being retried, transcript, head-reader lease), while a stream's
+release is unacknowledged, and while recovery would still write its usage entry.
+An ended mark stays as long as its call's record. Rows that stay
+are looked at again after an hour. The rows hold no spoken text by then: Gemini
+lines are purged at teardown, and `openai_live` never stores any.
+
 ## WebSocket dependency preparation
 
 Sources: `tokio-tungstenite-0.28.0/Cargo.toml:55-95`,

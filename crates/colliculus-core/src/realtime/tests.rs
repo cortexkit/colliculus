@@ -12,6 +12,8 @@ use cortexkit_role_routing::account::*;
 use rusqlite::params;
 use std::sync::{Arc, Mutex};
 
+mod prune;
+
 struct Fixture {
     db: Arc<Mutex<Store>>,
     live: RealtimeStore,

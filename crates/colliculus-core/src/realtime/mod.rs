@@ -13,6 +13,17 @@ use cortexkit_role_media::{
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
 use serde::{Deserialize, Serialize};
 
+/// When a stored record ended, or NULL while it runs. SQLite uses the index
+/// only for a query that repeats its exact expression.
+macro_rules! ended_at_ms {
+    () => {
+        "CASE WHEN json_valid(CAST(body AS TEXT)) THEN
+         CASE WHEN json_extract(CAST(body AS TEXT),'$.terminal')
+         THEN json_extract(CAST(body AS TEXT),'$.usage.finished_at_ms') END END"
+    };
+}
+
+mod prune;
 mod service;
 pub use service::RealtimeStore;
 
@@ -20,11 +31,25 @@ pub use service::RealtimeStore;
 mod tests;
 
 pub fn migrations() -> &'static [Migration] {
-    &[Migration {
-        module: "realtime",
-        version: 1,
-        sql: include_str!("schema.sql"),
-    }]
+    &[
+        Migration {
+            module: "realtime",
+            version: 1,
+            sql: include_str!("schema.sql"),
+        },
+        // An index over the stored record, not a column: an older build that
+        // opens this store again keeps the index right without knowing of it.
+        Migration {
+            module: "realtime",
+            version: 2,
+            sql: concat!(
+                "CREATE INDEX realtime_records_ended ON realtime_records(",
+                ended_at_ms!(),
+                ");
+                CREATE INDEX realtime_ended_calls_end ON realtime_ended_calls(ended_at_ms);"
+            ),
+        },
+    ]
 }
 
 /// Only a confirmed attach may create this durable binding. The request's

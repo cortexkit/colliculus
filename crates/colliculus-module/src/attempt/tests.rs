@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
+mod retention;
 mod served;
 mod spend;
 mod trust;
@@ -224,6 +225,25 @@ impl Fixture {
         // Routing reconciliation and peer observation calls share the routing service's mutex.
         // Settle only attempts so an unanswered peer cannot block clock advancement.
         self.services.jobs.settle().await.unwrap();
+    }
+
+    /// Nothing more happens to a finished job until it is deleted a day later.
+    async fn assert_only_deletion_is_due(&self) {
+        let ended: u64 = self
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row("SELECT max(ended_at_ms) FROM jobs", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            self.services.jobs.next_timer_ms().await.unwrap(),
+            Some(ended + 86_400_000)
+        );
     }
 
     async fn status(&self, id: &str) -> StatusAnswer {
@@ -1874,7 +1894,7 @@ async fn lapse_stops_failure_observation_retries_before_run_finished() {
         fixture.services.routing.next_timer_ms().await.unwrap(),
         None
     );
-    assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
+    fixture.assert_only_deletion_is_due().await;
 }
 
 #[async_trait]
@@ -2205,7 +2225,7 @@ async fn refused_and_unanswered_failure_observations_retry_three_times_then_fini
                 });
             }
             assert_eq!(fixture.key_calls(), calls);
-            assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
+            fixture.assert_only_deletion_is_due().await;
             fixture.advance_jobs(60_000).await;
             fixture
                 .services
@@ -2288,7 +2308,7 @@ async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_
             fixture.entries().await["entries"].as_array().unwrap().len(),
             1
         );
-        assert_eq!(fixture.services.jobs.next_timer_ms().await.unwrap(), None);
+        fixture.assert_only_deletion_is_due().await;
         let observations = fixture.observations();
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0]["event_id"], format!("{id}/1/started"));

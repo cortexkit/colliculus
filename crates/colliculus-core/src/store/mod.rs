@@ -63,6 +63,9 @@ impl Store {
 
     fn from_connection(connection: Connection) -> rusqlite::Result<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        // Overwrite deleted transcripts, prompts and media with zeros. SQLite
+        // otherwise leaves them readable in the file until it reuses the space.
+        connection.pragma_update(None, "secure_delete", "ON")?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS colliculus_migrations (

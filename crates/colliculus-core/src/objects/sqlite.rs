@@ -201,6 +201,17 @@ const VALUE_DEADLINES: &str = "SELECT v.id, CASE
         THEN max(v.last_read, (SELECT max(r.ended_at) FROM object_job_references r WHERE r.object_id=v.id)) + 3600000
     ELSE v.committed_at + 3600000 END AS due FROM object_values v";
 
+/// A job's references go with the objects they keep, an hour after the last
+/// read. One that the job never closed would keep its object for ever.
+pub(crate) fn forget_job(tx: &Connection, job_id: &str, ended_at_ms: i64) -> Result<(), Refusal> {
+    tx.prepare_cached(
+        "UPDATE object_job_references SET ended_at=?2 WHERE job_id=?1 AND ended_at IS NULL",
+    )
+    .and_then(|mut statement| statement.execute(params![job_id, ended_at_ms]))
+    .map(|_| ())
+    .map_err(db_error)
+}
+
 #[async_trait]
 impl ObjectService for Objects {
     fn reference_for_job_in_transaction(

@@ -681,12 +681,15 @@ async fn provider_cap_holds_tool_jobs_under_their_declared_account_provider() {
         assert_eq!(job.job_id, id);
         assert_eq!(job.account_provider, "openai-platform");
         assert!(task.is_some());
+        // The held send starts once the earlier one no longer counts, and
+        // then that one is deleted.
         assert_eq!(
             f.snapshot()[1],
-            [
-                "'openai-platform'0".to_owned(),
-                format!("'openai-platform'{}", if held { 60_000 } else { 0 }),
-            ],
+            if held {
+                vec!["'openai-platform'60000"]
+            } else {
+                vec!["'openai-platform'0", "'openai-platform'0"]
+            },
             "{cap}"
         );
         drop(task);

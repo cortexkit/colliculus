@@ -9,6 +9,7 @@ use cortexkit_role_media::{
 
 mod output;
 mod sqlite;
+pub(crate) use sqlite::forget_job;
 pub use sqlite::Objects;
 
 pub fn migrations() -> &'static [Migration] {

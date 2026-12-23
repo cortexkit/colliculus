@@ -55,7 +55,7 @@ pub use accounting::{
 };
 pub use audio::duration_ms as audio_duration_ms;
 pub use pending_budget::PendingKey;
-pub use sqlite::{JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
+pub use sqlite::{JobReaders, JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 pub use tool::{
     ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };

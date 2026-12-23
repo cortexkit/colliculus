@@ -8,7 +8,7 @@ use crate::{
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
-    errors::{routing_refusal_class, RefusalClass, RefusalDetail},
+    errors::{routing_refusal_class, Failure, RefusalClass, RefusalDetail},
     jobs::{ImageInput, JobInput, StatusAnswer, StatusRequest, SubmitRequest},
 };
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
@@ -32,6 +32,7 @@ struct Peer {
     silent_for: AtomicBool,
     unavailable_for: AtomicBool,
     silent_finish: AtomicBool,
+    slow_finish: AtomicBool,
     silent_start: AtomicBool,
     success: AtomicBool,
 }
@@ -95,6 +96,9 @@ impl RoutingService for Peer {
         if silent {
             return std::future::pending().await;
         }
+        if self.slow_finish.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         Ok(serde_json::from_value(answer).unwrap())
     }
 }
@@ -113,6 +117,7 @@ impl Fixture {
         store.migrate(migrations()).unwrap();
         store.migrate(crate::jobs::migrations()).unwrap();
         store.migrate(crate::objects::migrations()).unwrap();
+        store.migrate(crate::usage::migrations()).unwrap();
         let store = Arc::new(Mutex::new(store));
         let peer = Arc::new(Peer::default());
         let clock = Arc::new(PeerClock(peer.recording.clone()));
@@ -964,4 +969,118 @@ async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_
     assert_eq!(facts[0], facts[2], "retry reuses the entire original fact");
     assert_eq!(facts[0]["event_id"], format!("{admission}/served"));
     assert!(f.row()["run_finished_answered"].as_bool().unwrap());
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+impl Fixture {
+    async fn sweep(&self) {
+        self.jobs.fire_timer(self.clock.now_ms()).await.unwrap();
+    }
+    async fn finish_unreported(&self) -> String {
+        let id = self.submit(false).await.unwrap();
+        self.jobs
+            .finish(
+                &id,
+                Err(Failure::new(
+                    "fixture".into(),
+                    RefusalClass::Transient,
+                    "fixture".into(),
+                )),
+            )
+            .await
+            .unwrap();
+        id
+    }
+}
+
+#[tokio::test]
+async fn a_job_waits_until_its_finish_report_is_answered() {
+    let f = Fixture::new(100);
+    f.finish_unreported().await;
+    f.peer.recording.advance_clock(DAY_MS);
+    f.sweep().await;
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (1, 1));
+
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.row()["run_finished_answered"], true);
+    f.peer.recording.advance_clock(3_600_000);
+    f.sweep().await;
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_finish_report_holds_a_job_only_until_its_pin_expires() {
+    let f = Fixture::new(100);
+    f.peer.recording.set_admission_ttl_ms(2 * DAY_MS);
+    f.peer.silent_finish.store(true, Ordering::Release);
+    f.finish_unreported().await;
+    f.routing.settle().await.unwrap();
+    f.peer.recording.advance_clock(DAY_MS);
+    f.sweep().await;
+    assert_eq!(f.count("jobs"), 1, "the report is still retried");
+
+    f.peer.recording.advance_clock(DAY_MS);
+    f.routing.fire_timer(f.clock.now_ms()).await.unwrap();
+    assert_eq!(f.row()["finish_due_ms"], Value::Null);
+    assert_eq!(f.row()["run_finished_answered"], false);
+    f.sweep().await;
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_finish_reply_does_not_bring_back_a_deleted_admission() {
+    let f = Fixture::new(100);
+    f.peer.slow_finish.store(true, Ordering::Release);
+    f.finish_unreported().await;
+    f.peer.recording.advance_clock(DAY_MS);
+    let settle = f.routing.settle();
+    let sweep = async {
+        // The finish is on the wire past the pin's end when the sweep runs.
+        while f.peer.recording.calls().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        f.sweep().await;
+        assert_eq!(f.count("routing_admissions"), 0);
+        f.routing.fire_timer(f.clock.now_ms()).await.unwrap();
+    };
+    let (settled, ()) = tokio::join!(settle, sweep);
+    settled.unwrap();
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 0));
+}
+
+#[tokio::test]
+async fn an_admission_without_a_job_goes_once_its_release_is_settled() {
+    let f = Fixture::new(100);
+    f.submit(false).await.unwrap();
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch("DELETE FROM jobs")
+        .unwrap();
+    let old = f.submit(true).await.unwrap();
+    f.jobs
+        .cancel(
+            "fixture-principal",
+            cortexkit_role_media::jobs::CancelRequest::new(old),
+        )
+        .await
+        .unwrap();
+    f.peer.recording.advance_clock(DAY_MS);
+    f.sweep().await;
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 1));
+
+    f.routing.startup().await.unwrap();
+    let next = f.submit(true).await.unwrap();
+    f.jobs
+        .cancel(
+            "fixture-principal",
+            cortexkit_role_media::jobs::CancelRequest::new(next),
+        )
+        .await
+        .unwrap();
+    f.peer.recording.advance_clock(DAY_MS);
+    f.sweep().await;
+    assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 0));
 }

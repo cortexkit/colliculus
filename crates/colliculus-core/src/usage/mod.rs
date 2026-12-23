@@ -7,8 +7,8 @@ use cortexkit_role_routing::account::AccountForAnswer;
 
 pub(crate) mod feed;
 mod service;
-pub(crate) use service::insert_record_in_transaction;
 pub use service::Usage;
+pub(crate) use service::{forget_job, insert_record_in_transaction, job_entry_owed};
 pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[cfg(test)]

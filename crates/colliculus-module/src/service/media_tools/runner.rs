@@ -29,7 +29,7 @@ use super::{
     pricing,
     restart::Child,
     scope::ScopeError,
-    store::{Checked, Input, Position, PositionOutcome, Status, Task},
+    store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
     MediaKind,
 };
 use crate::{peers::PeerError, routing::ScopedRoutingHandle};
@@ -58,6 +58,7 @@ impl RunLane {
         managed: Arc<dyn JobService>,
         objects: Arc<dyn ObjectService>,
     ) -> Self {
+        jobs.bind_readers(Arc::new(UnfinishedTasks));
         Self {
             jobs,
             managed,
@@ -827,6 +828,8 @@ mod tests {
             for migrations in [
                 colliculus_core::jobs::migrations(),
                 colliculus_core::objects::migrations(),
+                colliculus_core::routing::migrations(),
+                colliculus_core::usage::migrations(),
                 colliculus_core::catalog::migrations(),
             ] {
                 store.lock().unwrap().migrate(migrations).unwrap();
@@ -967,6 +970,32 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_kept_until_its_task_has_ended() {
+        const DAY_MS: u64 = 86_400_000;
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        let id = running.positions()[0].client_job_id;
+        f.done(id).await;
+
+        // The task has not collected the result yet, as after a long outage.
+        f.clock.0.store(DAY_MS, Ordering::SeqCst);
+        f.jobs.fire_timer(DAY_MS).await.unwrap();
+        assert!(f.jobs.lookup_tool_job(id).unwrap().is_some());
+
+        f.tick(&tools, DAY_MS).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert!(ended.status.terminal());
+        let recheck = f.jobs.next_timer_ms().await.unwrap().unwrap();
+        assert!(recheck > DAY_MS);
+        f.clock.0.store(recheck, Ordering::SeqCst);
+        f.jobs.fire_timer(recheck).await.unwrap();
+        assert!(f.jobs.lookup_tool_job(id).unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -14,7 +14,10 @@ use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
 mod pending_price;
+mod sweep;
 mod tool;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Default)]
 struct ManualClock(AtomicU64);
@@ -256,7 +259,12 @@ impl Fixture {
     fn new(options: LaneOptions, running: bool) -> Self {
         let mut store = Store::in_memory().unwrap();
         store.migrate(MIGRATIONS).unwrap();
+        Self::with_store(store, options, running)
+    }
+    fn with_store(mut store: Store, options: LaneOptions, running: bool) -> Self {
         store.migrate(crate::objects::migrations()).unwrap();
+        store.migrate(crate::routing::migrations()).unwrap();
+        store.migrate(crate::usage::migrations()).unwrap();
         let store = Arc::new(Mutex::new(store));
         let clock = Arc::new(ManualClock::default());
         let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
@@ -521,13 +529,13 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
     store.migrate(MIGRATIONS).unwrap();
     let (version, indexes, rows): (u32, u32, u32) = store.connection().query_row(
         "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
-                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry')),
+                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry','jobs_finished')),
                 (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done'
                  AND caller_device IS NULL AND budget_request_id IS NULL AND budget_hold_id IS NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (7, 4, 1));
+    assert_eq!((version, indexes, rows), (8, 5, 1));
 }
 
 #[tokio::test]
@@ -1401,7 +1409,8 @@ async fn deadline_timer_includes_queue_time_and_is_consumed() {
         f.status(&id).await.failure.unwrap().code,
         "deadline_exceeded"
     );
-    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), None);
+    // Only the ended job's own deletion is left.
+    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(150 + DAY_MS));
 }
 
 #[tokio::test]

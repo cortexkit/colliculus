@@ -9,6 +9,7 @@ use crate::{
     budget::{self, Approval, Attribution, BatchEstimator, Budget},
     clock::Clock,
     objects::ObjectService,
+    retention::SweepTimer,
     routing::{AdmissionState, AdmissionWork, RoutingService},
     store::{read_optional_u64, read_u64, Migration, Store},
 };
@@ -28,7 +29,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
 };
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -78,10 +79,19 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     // rows whose estimate wasn't recorded: those already here, and those the
     // previous build adds if it opens this store again.
     sql: "ALTER TABLE jobs_pending_budget ADD COLUMN est_cost_nanos INTEGER DEFAULT -1;",
+}, Migration {
+    module: "jobs",
+    version: 8,
+    sql: "CREATE INDEX jobs_finished ON jobs(ended_at_ms) WHERE ended_at_ms IS NOT NULL;",
 }];
 
 const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider'),EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id";
 const BUDGET_RELEASE_RETRY_MS: u64 = 30_000;
+/// A provider's requests per minute are counted over this long.
+const SEND_WINDOW_MS: u64 = 60_000;
+
+mod sweep;
+pub use sweep::JobReaders;
 
 #[derive(Clone, Debug)]
 pub struct LaneOptions {
@@ -169,6 +179,8 @@ struct Inner {
     tasks: Mutex<HashMap<String, Task>>,
     tool_jobs: Arc<ToolJobs>,
     unavailable: Mutex<BTreeSet<String>>,
+    sweep: SweepTimer,
+    readers: OnceLock<Arc<dyn JobReaders>>,
     stopping: AtomicBool,
 }
 
@@ -292,6 +304,8 @@ impl Jobs {
             tasks: Mutex::default(),
             tool_jobs: Arc::default(),
             unavailable: Mutex::default(),
+            sweep: SweepTimer::new(sweep::KEEP_MS),
+            readers: OnceLock::new(),
             stopping: AtomicBool::new(false),
         }))
     }
@@ -301,6 +315,12 @@ impl Jobs {
         inner.budget = budget;
         inner.estimator = Some(estimator);
         self
+    }
+
+    /// Finished jobs that these readers still need are not deleted. The first
+    /// call wins; there is one owner of media tasks.
+    pub fn bind_readers(&self, readers: Arc<dyn JobReaders>) {
+        let _ = self.0.readers.set(readers);
     }
 
     /// Health never acquires the store, admission gate or a lane lock.
@@ -443,13 +463,13 @@ impl Jobs {
         };
         let store = self.0.store.lock().map_err(|_| storage())?;
         let cutoff = now
-            .checked_sub(60_000)
+            .checked_sub(SEND_WINDOW_MS)
             .map(i64::try_from)
             .transpose()
             .map_err(|_| storage())?;
         let (count, first) = store.connection().query_row("SELECT count(*), min(sent_at_ms) FROM job_provider_sends WHERE provider=?1 AND (?2 IS NULL OR sent_at_ms > ?2)", params![provider, cutoff], |row| Ok((read_u64(row, 0)?, read_optional_u64(row, 1)?))).map_err(db)?;
         Ok(if count >= limit {
-            Some(first.map_or(u64::MAX, |first| first.saturating_add(60_000)))
+            Some(first.map_or(u64::MAX, |first| first.saturating_add(SEND_WINDOW_MS)))
         } else {
             None
         })
@@ -735,6 +755,7 @@ impl Jobs {
                     )
                     .map_err(db)?;
                     if !row.run.engine.local {
+                        expire_sends(&tx, now)?;
                         tx.execute(
                             "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
                             params![
@@ -1448,7 +1469,11 @@ impl JobService for Jobs {
 
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
         let rows = self.live_rows()?;
-        let mut due = rows.iter().filter_map(|row| row.deadline).min();
+        let mut due = rows
+            .iter()
+            .filter_map(|row| row.deadline)
+            .chain(self.next_sweep_ms()?)
+            .min();
         for row in rows.iter().filter(|row| row.status == "queued") {
             if let Some(rate) = self
                 .rate_due(row, self.0.clock.now_ms())?
@@ -1500,6 +1525,7 @@ impl JobService for Jobs {
                 }
             }
             self.dispatch().await?;
+            self.sweep_if_due(now_ms).await?;
         }
         Ok(())
     }
@@ -1523,6 +1549,19 @@ impl JobService for Jobs {
         }
         Ok(())
     }
+}
+
+/// Delete sends that no longer count towards any provider's limit.
+fn expire_sends(tx: &rusqlite::Transaction<'_>, now_ms: u64) -> Result<(), Refusal> {
+    let Some(cutoff) = now_ms.checked_sub(SEND_WINDOW_MS) else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM job_provider_sends WHERE sent_at_ms<=?1",
+        [i64::try_from(cutoff).map_err(|_| storage())?],
+    )
+    .map_err(db)?;
+    Ok(())
 }
 
 fn index(kind: &Kind) -> Option<usize> {

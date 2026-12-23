@@ -12,7 +12,7 @@ use cortexkit_role_routing::{
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -74,6 +74,13 @@ impl Admission {
     }
     fn released(&self) -> bool {
         self.finish.is_some()
+    }
+    /// Routing still has to hear that the run finished. Once the pin has
+    /// expired and the last attempt went unanswered, nothing more is sent.
+    fn finish_owed(&self, now_ms: u64) -> bool {
+        !self.released()
+            || (!self.run_finished_answered
+                && (self.finish_due_ms.is_some() || now_ms < self.validity()))
     }
     fn schedule(&mut self) {
         let validity = self.validity();
@@ -168,11 +175,38 @@ impl Routing {
             .collect()
     }
 
+    fn insert(&self, admission: &Admission) -> Result<(), Refusal> {
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .execute(
+                "INSERT INTO routing_admissions(admission_id,job_id,state) VALUES (?1,?2,?3)",
+                params![
+                    admission.request.admission_id,
+                    admission.request.conversation_key,
+                    serde_json::to_string(admission).map_err(|_| storage())?
+                ],
+            )
+            .map_err(|_| storage())?;
+        Ok(())
+    }
+
+    /// Only updates: a reply that arrives after the job was deleted must not
+    /// bring its admission back.
     fn save(&self, admission: &Admission) -> Result<(), Refusal> {
-        self.store.lock().map_err(|_| storage())?.connection().execute(
-            "INSERT INTO routing_admissions(admission_id,job_id,state) VALUES (?1,?2,?3) ON CONFLICT(admission_id) DO UPDATE SET state=excluded.state",
-            params![admission.request.admission_id, admission.request.conversation_key,
-                serde_json::to_string(admission).map_err(|_| storage())?]).map_err(|_| storage())?;
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .execute(
+                "UPDATE routing_admissions SET state=?2 WHERE admission_id=?1",
+                params![
+                    admission.request.admission_id,
+                    serde_json::to_string(admission).map_err(|_| storage())?
+                ],
+            )
+            .map_err(|_| storage())?;
         Ok(())
     }
 
@@ -365,11 +399,14 @@ impl Routing {
             // coordinator mutex while calling into the job owner.
             let state = work.admission_state(&row.request.conversation_key).await?;
             let _gate = self.gate.lock().await;
-            let mut row = self
+            let Some(mut row) = self
                 .rows()?
                 .into_iter()
                 .find(|current| current.request.admission_id == row.request.admission_id)
-                .ok_or_else(storage)?;
+            else {
+                // Deleted with its job, so another caller already released it.
+                continue;
+            };
             if row.released() {
                 continue;
             }
@@ -435,11 +472,14 @@ impl Routing {
                         .await?;
                 }
                 let _gate = self.gate.lock().await;
-                row = self
+                let current = self
                     .rows()?
                     .into_iter()
-                    .find(|current| current.request.admission_id == row.request.admission_id)
-                    .ok_or_else(storage)?;
+                    .find(|current| current.request.admission_id == row.request.admission_id);
+                let Some(current) = current else {
+                    return Ok(true);
+                };
+                row = current;
                 // Another lapse callback or the completing attempt may already
                 // have released the admission while the job transition ran.
                 if row.released() {
@@ -545,7 +585,7 @@ impl RoutingService for Routing {
             served_at_ms: None,
         };
         row.schedule();
-        self.save(&row)?;
+        self.insert(&row)?;
         Ok(answer)
     }
 
@@ -658,6 +698,60 @@ impl RoutingService for Routing {
         *self.lifecycle.write().await = true;
         Ok(())
     }
+}
+
+/// Whether routing still has to hear that the job finished.
+pub(crate) fn job_finish_owed(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    now_ms: u64,
+) -> Result<bool, Refusal> {
+    let state: Option<String> = tx
+        .prepare_cached("SELECT state FROM routing_admissions WHERE job_id=?1")
+        .and_then(|mut statement| statement.query_row([job_id], |row| row.get(0)).optional())
+        .map_err(|_| storage())?;
+    // An unreadable admission says nothing about its report, so it stays.
+    Ok(state.is_some_and(|state| {
+        serde_json::from_str::<Admission>(&state)
+            .map_or(true, |admission| admission.finish_owed(now_ms))
+    }))
+}
+
+pub(crate) fn forget_job(tx: &Transaction<'_>, job_id: &str) -> Result<(), Refusal> {
+    tx.prepare_cached("DELETE FROM routing_admissions WHERE job_id=?1")
+        .and_then(|mut statement| statement.execute([job_id]))
+        .map(|_| ())
+        .map_err(|_| storage())
+}
+
+/// A submit that is refused after routing admitted it leaves an admission
+/// without a job. Delete those too once their release is settled.
+pub(crate) fn forget_jobless(
+    tx: &Transaction<'_>,
+    now_ms: u64,
+    cutoff_ms: i64,
+) -> Result<(), Refusal> {
+    let states = tx
+        .prepare(
+            "SELECT state FROM routing_admissions
+             WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE id=routing_admissions.job_id)",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| storage())?;
+    for state in states {
+        let Ok(admission) = serde_json::from_str::<Admission>(&state) else {
+            continue;
+        };
+        let old = i64::try_from(admission.answered_at_ms).is_ok_and(|at| at <= cutoff_ms);
+        if old && !admission.finish_owed(now_ms) {
+            forget_job(tx, &admission.request.conversation_key)?;
+        }
+    }
+    Ok(())
 }
 
 fn refusal(code: &str, class: RefusalClass) -> Refusal {

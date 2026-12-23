@@ -6,6 +6,7 @@ use super::{
     ResponseReport, ResponseSide, TokenReferenceKey, Work, OPENAI_LIVE_DELEGATIONS_MAX,
 };
 use crate::{
+    retention::SweepTimer,
     store::Store,
     usage::{insert_record_in_transaction, RETENTION_MS},
 };
@@ -29,12 +30,16 @@ use std::sync::{Arc, Mutex};
 /// This store owns no background work and stores no phone tokens.
 /// Callers migrate both realtime and usage before creating live work.
 pub struct RealtimeStore {
-    store: Arc<Mutex<Store>>,
+    pub(super) store: Arc<Mutex<Store>>,
+    pub(super) prune: SweepTimer,
 }
 
 impl RealtimeStore {
     pub fn new(store: Arc<Mutex<Store>>) -> Self {
-        Self { store }
+        Self {
+            store,
+            prune: SweepTimer::new(RETENTION_MS),
+        }
     }
 
     fn transaction<T>(
@@ -1667,19 +1672,21 @@ fn publish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<boo
     }
     let mut repaired = false;
     for usage in std::iter::once(&mut record.usage).chain(record.transcription_usage.iter_mut()) {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
-                [&usage.record_id],
-                |row| row.get(0),
-            )
-            .map_err(|_| storage())?;
-        if !exists {
+        if !published(tx, usage)? {
             *usage = insert_record_in_transaction(tx, usage, now_ms)?;
             repaired = true;
         }
     }
     Ok(repaired)
+}
+
+pub(super) fn published(tx: &Transaction<'_>, usage: &UsageRecord) -> Result<bool, Refusal> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_entries WHERE record_id=?1)",
+        [&usage.record_id],
+        |row| row.get(0),
+    )
+    .map_err(|_| storage())
 }
 
 fn has_usage(record: &Record) -> bool {
@@ -1827,7 +1834,7 @@ fn by_id(tx: &Transaction<'_>, record_id: &str) -> Result<Record, Refusal> {
     decode(&bytes)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Refusal> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Refusal> {
     serde_json::from_slice(bytes).map_err(|_| storage())
 }
 
@@ -1911,7 +1918,7 @@ fn refuse(code: &str) -> Refusal {
     )
 }
 
-fn storage() -> Refusal {
+pub(super) fn storage() -> Refusal {
     Refusal::new(
         "storage_unavailable".into(),
         "realtime store unavailable".into(),

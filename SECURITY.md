@@ -45,8 +45,14 @@ supervised by the local CortexKit daemon, in the user's own account.
   a cloud engine. Names go with a recording only if the user allows it.
 - **Results and recordings.** Each caller reads only its own jobs, and a Fonso
   only its own media tasks. The store, `media.sqlite`, is readable only by the
-  user. It isn't encrypted, so protect the computer's disk. Uploads and results
-  are deleted at least one hour after the job ends and they were last read.
+  user. It isn't encrypted, so protect the computer's disk. Recordings
+  and other uploads are deleted about an hour after the job ends and they were
+  last read. Texts and generated files are deleted 24 hours after the job ends,
+  large files about an hour after they were last read. One line per job or call
+  stays for 30 days to account for its cost. Records of calls and dictation hold
+  no spoken text and are deleted after 30 days. Deleted content is overwritten
+  in the store. Something stays longer only while part of its work is
+  unfinished, such as a cost line that Spending Tracker hasn't read yet.
 - **Calls.** A call key is short-lived and bound to one call. The permission to
   read and write in a Fonso's chat lasts only as long as the call.
 

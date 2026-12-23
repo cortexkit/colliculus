@@ -670,6 +670,16 @@ impl Calls {
         }
         Ok(())
     }
+    /// When the records of ended calls and dictation streams are next due for
+    /// deletion. Streams share this store, so they have no timer of their own.
+    pub fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
+        self.store.next_timer_ms()
+    }
+
+    pub async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
+        self.store.fire_timer(now_ms).await
+    }
+
     pub fn settled(self: &Arc<Self>) {
         for (record, release_done) in std::mem::take(&mut *self.recovery.lock().unwrap()) {
             let service = self.clone();

@@ -295,6 +295,21 @@ impl Handler {
         })
     }
 
+    fn next_call_timer(&self) -> Result<Option<u64>, Refusal> {
+        self.0
+            .services
+            .calls
+            .as_ref()
+            .map_or(Ok(None), |calls| calls.next_timer_ms())
+    }
+
+    async fn fire_call_timer(&self, now: u64) -> Result<(), Refusal> {
+        match &self.0.services.calls {
+            Some(calls) => calls.fire_timer(now).await,
+            None => Ok(()),
+        }
+    }
+
     async fn fire_media_timer(&self, now: u64) -> Result<(), Refusal> {
         if let Some(tools) = self.0.media_tools.get() {
             tools
@@ -620,6 +635,7 @@ impl Handler {
                 services.jobs.next_timer_ms().await?.map(|due| (due, 1)),
                 services.objects.next_timer_ms().await?.map(|due| (due, 2)),
                 services.usage.next_timer_ms().await?.map(|due| (due, 3)),
+                self.next_call_timer()?.map(|due| (due, 4)),
             ]
             .into_iter()
             .flatten()
@@ -630,7 +646,8 @@ impl Handler {
                     0 => services.routing.fire_timer(now).await?,
                     1 => services.jobs.fire_timer(now).await?,
                     2 => services.objects.fire_timer(now).await?,
-                    _ => services.usage.fire_timer(now).await?,
+                    3 => services.usage.fire_timer(now).await?,
+                    _ => self.fire_call_timer(now).await?,
                 }
                 continue;
             }
@@ -663,6 +680,7 @@ impl Handler {
                 objects.map(|t| (t, 2)),
                 self.next_media_timer()?.map(|t| (t, 3)),
                 services.usage.next_timer_ms().await?.map(|t| (t, 4)),
+                self.next_call_timer()?.map(|t| (t, 5)),
             ]
             .into_iter()
             .flatten()
@@ -678,7 +696,8 @@ impl Handler {
                 1 => services.jobs.fire_timer(now).await?,
                 2 => services.objects.fire_timer(now).await?,
                 3 => self.fire_media_timer(now).await?,
-                _ => services.usage.fire_timer(now).await?,
+                4 => services.usage.fire_timer(now).await?,
+                _ => self.fire_call_timer(now).await?,
             }
             self.settle().await?;
         }

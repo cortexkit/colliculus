@@ -1,9 +1,19 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
-use colliculus_core::store::{Migration, Store};
+use colliculus_core::{
+    jobs::JobReaders,
+    store::{Migration, Store},
+};
 use cortexkit_role_budget::VerdictRequest;
-use cortexkit_role_media::jobs::JobInput;
+use cortexkit_role_media::{
+    errors::{Refusal, RefusalClass, RefusalDetail},
+    jobs::JobInput,
+};
 use cortexkit_role_routing::select_media::SelectMediaRequest;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
@@ -229,6 +239,41 @@ impl Task {
             reply["card_id"] = json!(card_id);
         }
         reply
+    }
+}
+
+/// An unfinished task still turns its jobs' results into artifacts. An ended
+/// one holds artifact ids and never reads its jobs again.
+pub(super) struct UnfinishedTasks;
+
+impl JobReaders for UnfinishedTasks {
+    fn unread(&self, connection: &Connection) -> Result<HashSet<String>, Refusal> {
+        let records = connection
+            .prepare("SELECT record FROM media_tasks")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|_| {
+                Refusal::new(
+                    "task_store_unavailable".into(),
+                    "media task store unavailable".into(),
+                    RefusalDetail::new(RefusalClass::Transient),
+                )
+            })?;
+        // A task whose record can't be read never runs again.
+        Ok(records
+            .iter()
+            .filter_map(|record| serde_json::from_str::<Task>(record).ok())
+            .filter(|task| !task.status.terminal())
+            .flat_map(|task| {
+                task.positions()
+                    .iter()
+                    .map(|position| position.client_job_id.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect())
     }
 }
 

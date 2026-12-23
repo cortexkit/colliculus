@@ -7,6 +7,7 @@ pub mod context;
 pub mod jobs;
 pub mod objects;
 pub mod realtime;
+mod retention;
 pub mod routing;
 pub mod store;
 pub mod usage;

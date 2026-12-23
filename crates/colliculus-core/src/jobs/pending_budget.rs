@@ -168,6 +168,13 @@ pub(super) fn expire(store: &Store, now: u64) -> Result<(), Refusal> {
     Ok(())
 }
 
+pub(super) fn forget_job(connection: &rusqlite::Connection, job_id: &str) -> Result<(), Refusal> {
+    connection
+        .execute("DELETE FROM jobs_pending_budget WHERE job_id=?1", [job_id])
+        .map_err(db)?;
+    Ok(())
+}
+
 pub(super) fn next_expiry(store: &Store) -> Result<Option<u64>, Refusal> {
     store
         .connection()

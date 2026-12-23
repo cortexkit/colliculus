@@ -15,6 +15,7 @@ pub fn migrations() -> &'static [Migration] {
 }
 
 mod service;
+pub(crate) use service::{forget_job, forget_jobless, job_finish_owed};
 pub use service::{AdmissionState, AdmissionWork, Routing};
 
 #[cfg(test)]

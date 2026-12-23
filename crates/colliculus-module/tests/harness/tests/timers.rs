@@ -213,3 +213,84 @@ async fn shared_clock_drives_the_daily_usage_prune() {
     assert_eq!(count(), 0);
     subject.shutdown().await.unwrap();
 }
+
+/// A store whose jobs were never deleted gets its first sweep after recovery,
+/// which first writes the usage entry that the last run still owed.
+#[tokio::test]
+async fn a_restart_deletes_old_jobs_and_calls_after_recovery() {
+    use cortexkit_role_media::{
+        describe::{Engine, Kind, LatencyClass},
+        jobs::{ImageInput, JobInput, SubmitRequest},
+        usage::{ChargeBasis, UsageRecord, UsageStatus},
+    };
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    let subject = Harness::new().await.unwrap();
+    subject.advance_clock(40 * DAY_MS).await.unwrap();
+    let ended = 38 * DAY_MS;
+    let store = subject.fixtures.store.clone();
+    let execute = |sql: String| {
+        store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch(&sql)
+            .unwrap()
+    };
+    let count = |table: &str| {
+        store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let engine = serde_json::to_string(&Engine::new(
+        Kind::Image,
+        "local".into(),
+        "local".into(),
+        true,
+        vec!["image/png".into()],
+        LatencyClass::Batch,
+    ))
+    .unwrap();
+    let request = serde_json::to_string(&SubmitRequest::new(
+        "old".into(),
+        Kind::Image,
+        JobInput::Image(ImageInput::new("old prompt".into())),
+        "local".into(),
+    ))
+    .unwrap();
+    let template = serde_json::to_string(
+        &UsageRecord::new(
+            "old/1".into(),
+            "alice".into(),
+            "local".into(),
+            "local".into(),
+            ChargeBasis::Local,
+            UsageStatus::Cancelled,
+        )
+        .with_job_id("old".into())
+        .with_times(1, 1),
+    )
+    .unwrap();
+    execute(format!(
+        "INSERT INTO jobs(id,principal,client_job_id,request,engine,accepted_at_ms,status,ended_at_ms,objects_linked,objects_ended)
+             VALUES ('old','alice','old','{request}','{engine}',1,'cancelled',{ended},1,1);
+         INSERT INTO usage_attempts VALUES ('old',1,'old/1',CAST('{template}' AS BLOB));
+         INSERT INTO realtime_ended_calls VALUES ('alice','call','{{}}',1);"
+    ));
+    subject.restart().await.unwrap();
+    assert_eq!((count("jobs"), count("usage_entries")), (1, 1));
+
+    subject.advance_clock(0).await.unwrap();
+    assert_eq!(count("jobs"), 0);
+    assert_eq!(count("usage_attempts"), 0);
+    assert_eq!(count("realtime_ended_calls"), 0);
+    subject.restart().await.unwrap();
+    subject.advance_clock(0).await.unwrap();
+    assert_eq!(count("usage_entries"), 1, "an entry is never written twice");
+    subject.shutdown().await.unwrap();
+}

@@ -613,6 +613,34 @@ fn recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, Refusal> {
     .map_err(|_| storage())
 }
 
+/// Whether an attempt's entry still has to be written to the feed. After the
+/// feed's own retention a missing entry may have been published and pruned, so
+/// startup never writes it again, and it isn't owed either.
+pub(crate) fn job_entry_owed(
+    tx: &Transaction<'_>,
+    job: &str,
+    ended_at_ms: i64,
+    now_ms: u64,
+) -> Result<bool, Refusal> {
+    if ended_at_ms < sql_time(now_ms.saturating_sub(RETENTION_MS)) {
+        return Ok(false);
+    }
+    tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM usage_attempts WHERE job_id=?1 AND NOT EXISTS (
+             SELECT 1 FROM usage_entries WHERE record_id=usage_attempts.record_id))",
+    )
+    .and_then(|mut statement| statement.query_row([job], |row| row.get(0)))
+    .map_err(|_| storage())
+}
+
+/// Drop what was kept to finish the job's accounting. Its feed entry stays.
+pub(crate) fn forget_job(tx: &Transaction<'_>, job: &str) -> Result<(), Refusal> {
+    tx.prepare_cached("DELETE FROM usage_attempts WHERE job_id=?1")
+        .and_then(|mut statement| statement.execute([job]))
+        .map(|_| ())
+        .map_err(|_| storage())
+}
+
 fn copy_terminal(record: &mut UsageRecord, row: &AccountingSnapshot) -> Result<(), Refusal> {
     record.status = match row.status.as_str() {
         "done" => UsageStatus::Done,
