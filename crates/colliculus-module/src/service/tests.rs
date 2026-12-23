@@ -1062,3 +1062,25 @@ fn the_release_manifest_names_the_store_with_its_number_of_migrations() {
         serde_json::json!({"media.sqlite": super::store_migrations().count()})
     );
 }
+
+#[test]
+fn the_backup_catalog_leaves_everything_out_and_replaces_an_older_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("engram-catalog.json");
+    for before in [None, Some("{}")] {
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+        }
+        super::lifecycle::write_backup_catalog(folder.path()).unwrap();
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(catalog["module_id"], "colliculus");
+        let entries = catalog["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["path"], "media.sqlite");
+        // Recordings and transcripts must never enter a backup.
+        assert!(entries
+            .iter()
+            .all(|entry| entry["class"] == "excluded" && entry["reason"].is_string()));
+    }
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+}

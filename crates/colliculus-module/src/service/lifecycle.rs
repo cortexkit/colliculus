@@ -111,6 +111,23 @@ pub(super) fn secure_store_path(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Tells Backup and Restore what in this folder belongs in a backup. Nothing
+/// does; without the file, it can't tell that from a module it doesn't know.
+const BACKUP_CATALOG: &str = include_str!("../../engram-catalog.json");
+
+pub(super) fn write_backup_catalog(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let path = folder.join("engram-catalog.json");
+    if std::fs::read(&path).is_ok_and(|current| current == BACKUP_CATALOG.as_bytes()) {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(BACKUP_CATALOG.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
 pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let config_home = PathBuf::from(cortexkit_store_types::resolve_config_home());
     config::migrate_legacy_settings(&config_home)
@@ -125,6 +142,9 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let bus = Arc::new(crate::peers::bus::BusSession::starting_at(started_ms));
     let path = store_path()?;
     secure_store_path(&path).map_err(|_| internal_error("data directory unavailable"))?;
+    if let Some(Err(error)) = path.parent().map(write_backup_catalog) {
+        tracing::warn!(kind = ?error.kind(), "could not write the backup catalog");
+    }
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
     let vault = Arc::new(ScopedVault::with_consumer(
