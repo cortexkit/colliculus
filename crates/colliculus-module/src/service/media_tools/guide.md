@@ -1,5 +1,3 @@
-# Make media
-
 The `media` tool is for Fonso sessions, including their code programs, not
 workers. List engines first, choose one, then pass its exact `provider` and
 `model` to `media` to generate. Routing does not substitute another engine.

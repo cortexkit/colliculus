@@ -570,7 +570,17 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         "realtime.watch",
         "role.describe",
     ]
-    .map(|name| json!({"surface":"management", "name":name, "audience":["app", "phone"]}))
+    .map(|name| {
+        let operation = super::manifest::PHONE_OPERATIONS
+            .iter()
+            .find(|operation| operation.name == name)
+            .unwrap();
+        // Connected Devices shows both on a phone and refuses longer ones.
+        assert!((1..=60).contains(&operation.title.len()), "{name}");
+        assert!((1..=120).contains(&operation.description.len()), "{name}");
+        json!({"surface":"management", "name":name, "audience":["app", "phone"],
+            "title":operation.title, "description":operation.description})
+    })
     .into();
     // The daemon checks the declarations' size and shape at registration.
     subc_protocol::provider_declarations::validate_hello_provider_declarations(

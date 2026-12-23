@@ -52,29 +52,105 @@ fn manifest_tools() -> Vec<Tool> {
     }]
 }
 
+/// An operation a person can switch off for a phone. Connected
+/// Devices shows the title and the description on that page.
+pub struct PhoneOperation {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
 /// The operations a paired phone, or a desktop app paired from another
 /// computer, may call through Connected Devices:
 /// voice messages, phone dictation keys and calls. Computer dictation streams,
 /// usage reads and operator tools stay off this list, so the phone gets them
 /// from no declaration.
-pub const PHONE_OPERATIONS: &[&str] = &[
-    "context.for_agent",
-    "media.cancel",
-    "media.read",
-    "media.result",
-    "media.status",
-    "media.submit",
-    "media.upload_append",
-    "media.upload_begin",
-    "media.upload_commit",
-    "media.upload_status",
-    "realtime.call_ended",
-    "realtime.call_report",
-    "realtime.call_started",
-    "realtime.token",
-    "realtime.tool_call",
-    "realtime.watch",
-    "role.describe",
+pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
+    PhoneOperation {
+        name: "context.for_agent",
+        title: "Read spelling hints",
+        description: "The names of your Fonsos, projects and modules. They go with a recording so that they are spelled right.",
+    },
+    PhoneOperation {
+        name: "media.cancel",
+        title: "Cancel a job",
+        description: "Stops a recording from being transcribed, or another job that is still running.",
+    },
+    PhoneOperation {
+        name: "media.read",
+        title: "Load a finished file",
+        description: "Loads audio, images or video that a finished job made.",
+    },
+    PhoneOperation {
+        name: "media.result",
+        title: "Read a finished text",
+        description: "The text of a voice message, or the result of another job.",
+    },
+    PhoneOperation {
+        name: "media.status",
+        title: "See how a job is going",
+        description: "Whether a job waits, runs, is finished or has failed.",
+    },
+    PhoneOperation {
+        name: "media.submit",
+        title: "Turn a voice message into text",
+        description: "Starts a job, such as transcribing a voice message. It uses your provider keys and can cost money.",
+    },
+    PhoneOperation {
+        name: "media.upload_append",
+        title: "Send the parts of a recording",
+        description: "Sends the next part of a recording to this computer.",
+    },
+    PhoneOperation {
+        name: "media.upload_begin",
+        title: "Start sending a recording",
+        description: "Begins to send a recording to this computer.",
+    },
+    PhoneOperation {
+        name: "media.upload_commit",
+        title: "Finish sending a recording",
+        description: "Tells this computer that the recording is complete.",
+    },
+    PhoneOperation {
+        name: "media.upload_status",
+        title: "Check what was sent",
+        description: "How much of a recording has arrived, for going on after a lost connection.",
+    },
+    PhoneOperation {
+        name: "realtime.call_ended",
+        title: "End a call or dictation",
+        description: "Ends a call or dictation and closes its access to the provider.",
+    },
+    PhoneOperation {
+        name: "realtime.call_report",
+        title: "Keep a record of a call",
+        description: "What was said and used in a call, for the transcript and the cost.",
+    },
+    PhoneOperation {
+        name: "realtime.call_started",
+        title: "Begin a call or dictation",
+        description: "Tells this computer that a call or dictation is connected.",
+    },
+    PhoneOperation {
+        name: "realtime.token",
+        title: "Call a Fonso or dictate",
+        description: "Gets short-lived access to the provider for one call or dictation. It uses your provider keys and costs money.",
+    },
+    PhoneOperation {
+        name: "realtime.tool_call",
+        title: "Ask your Fonso during a call",
+        description: "Passes a question or a request from a call on to your Fonso.",
+    },
+    PhoneOperation {
+        name: "realtime.watch",
+        title: "Hear from your Fonso during a call",
+        description: "Receives your Fonso's answers, and the end of the call.",
+    },
+    PhoneOperation {
+        name: "role.describe",
+        title: "See what Voice and Media can do",
+        description: "The media jobs, calls and dictation that this computer offers.",
+    },
 ];
 
 /// Connected Devices grants these operations to a paired phone running a
@@ -84,7 +160,12 @@ pub const PHONE_OPERATIONS: &[&str] = &[
 fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let operations = PHONE_OPERATIONS
         .iter()
-        .map(|name| serde_json::json!({"surface": "management", "name": name, "audience": ["app", "phone"]}))
+        .map(|operation| {
+            serde_json::json!({
+                "surface": "management", "name": operation.name, "audience": ["app", "phone"],
+                "title": operation.title, "description": operation.description,
+            })
+        })
         .collect::<Vec<_>>();
     let serde_json::Value::Object(callosum) =
         serde_json::json!({"version": 1, "phone_operations": operations})
