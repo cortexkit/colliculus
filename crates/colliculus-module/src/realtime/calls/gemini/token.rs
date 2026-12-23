@@ -9,7 +9,7 @@ use colliculus_core::{
 };
 use colliculus_engines::{
     gemini_live::{
-        CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, PassLifetime, MODEL,
+        CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel, PassLifetime,
     },
     rows::Family,
 };
@@ -33,14 +33,15 @@ impl Calls {
     ) -> Result<TokenAnswer, Refusal> {
         let request = &input.request;
         let offers_gemini = request.offers_protocol(&CallProtocol::GeminiLive);
-        if request.model == MODEL && !offers_gemini {
+        let model = LiveModel::from_name(&request.model);
+        if model.is_some() && !offers_gemini {
             return Err(protocol_unsupported(
                 &CallProtocol::GeminiLive,
                 &request.model,
             ));
         }
         let known = self.store.gemini_binding(principal, &request.call_id)?;
-        if known.is_none() && request.model != MODEL {
+        if known.is_none() && model.is_none() {
             // A claimant can refuse before reserving a binding. Only then may a
             // request for another protocol proceed without a Gemini binding.
             return self
@@ -72,7 +73,7 @@ impl Calls {
                 }
             }
             gemini_bound(&record)?;
-            let engine = self.gemini_engine()?;
+            let engine = self.gemini_engine(live_model(&record)?)?;
             let record = if binding.attached.is_some() {
                 self.renew_gemini_admission(&record).await?
             } else {
@@ -86,8 +87,9 @@ impl Calls {
             if request.purpose != RealtimePurpose::VoiceFront {
                 return Err(unsupported("model"));
             }
-            let engine = self.gemini_engine()?;
-            let (record, front) = self.begin_gemini_token(principal, &input).await?;
+            let model = model.ok_or_else(|| unsupported("model"))?;
+            let engine = self.gemini_engine(model)?;
+            let (record, front) = self.begin_gemini_token(principal, model, &input).await?;
             self.watch_gemini_pending(&record, engine.clone());
             (
                 self.create_gemini_interaction(&record, &engine, &front)
@@ -99,7 +101,10 @@ impl Calls {
             .await
     }
 
-    pub(super) fn gemini_engine(&self) -> Result<Arc<dyn GeminiLiveEngine>, Refusal> {
+    pub(super) fn gemini_engine(
+        &self,
+        model: LiveModel,
+    ) -> Result<Arc<dyn GeminiLiveEngine>, Refusal> {
         #[cfg(all(test, feature = "test-fakes"))]
         if let Some(engine) = self.gemini_adapter.lock().unwrap().clone() {
             return Ok(engine);
@@ -107,7 +112,7 @@ impl Calls {
         self.inputs
             .rows
             .iter()
-            .find(|row| row.family == Family::GeminiLive && row.engine.model == MODEL)
+            .find(|row| row.family == Family::GeminiLive && row.engine.model == model.name())
             .and_then(|row| {
                 #[cfg(feature = "test-fakes")]
                 if let Some(engine) = self.gemini_injected.get(&row.key()) {
@@ -121,6 +126,7 @@ impl Calls {
     async fn begin_gemini_token(
         &self,
         principal: &str,
+        model: LiveModel,
         input: &TokenInput,
     ) -> Result<(Record, LiveFront), Refusal> {
         let request = &input.request;
@@ -128,7 +134,7 @@ impl Calls {
             .inputs
             .rows
             .iter()
-            .find(|row| row.family == Family::GeminiLive && row.engine.model == MODEL)
+            .find(|row| row.family == Family::GeminiLive && row.engine.model == model.name())
             .ok_or_else(|| unsupported("model"))?;
         self.check_privacy(request.purpose, row.engine.local)?;
         let provider = &row.engine.provider;
@@ -143,7 +149,7 @@ impl Calls {
         let entry = self
             .inputs
             .catalog
-            .record(provider, MODEL)
+            .record(provider, model.name())
             .map_err(|error| tokens::availability(error.reason()))?
             .ok_or_else(|| tokens::availability("no_catalog"))?;
         let trust_id = entry.trust_id;
@@ -159,7 +165,7 @@ impl Calls {
             .clone()
             .ok_or_else(|| tokens::availability("no_catalog"))?;
         let mut hold = self
-            .reserve_gemini_budget(principal, request, &input.attribution, &entry)
+            .reserve_gemini_budget(principal, model, request, &input.attribution, &entry)
             .await?;
         let fork = match self.prepare_fork(&request.agent_id).await {
             Ok(fork) => fork,
@@ -171,15 +177,15 @@ impl Calls {
         let result = async {
             let front = tokio::time::timeout(
                 self.timeout(),
-                self.gemini_front_pack(principal, &request.agent_id, &request.call_id),
+                self.gemini_front_pack(principal, model, &request.agent_id, &request.call_id),
             )
             .await
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
-            let record_id = call_record_id(principal, &request.call_id, provider, MODEL);
+            let record_id = call_record_id(principal, &request.call_id, provider, model.name());
             let route = AccountForRequest::new(
                 declared.account_provider,
-                MODEL,
+                model.name(),
                 &record_id,
                 format!("{record_id}/t/{}", uuid::Uuid::new_v4().simple()),
             )
@@ -194,7 +200,7 @@ impl Calls {
                 record_id,
                 principal.into(),
                 provider.clone(),
-                MODEL.into(),
+                model.name().into(),
                 ChargeBasis::Vendor,
                 UsageStatus::Ended,
             )
@@ -273,6 +279,7 @@ impl Calls {
         };
         let id = match engine
             .create(CreateRequest {
+                model: live_model(record)?,
                 base_url: &record.base_url,
                 credential: &credential,
                 voice: &front.voice,
@@ -583,6 +590,11 @@ pub(super) fn binding(record: &Record) -> Result<&GeminiBinding, Refusal> {
         Work::Gemini(binding) => Ok(binding),
         _ => Err(storage()),
     }
+}
+
+/// The Google model the call was created with, whatever a later request names.
+pub(super) fn live_model(record: &Record) -> Result<LiveModel, Refusal> {
+    LiveModel::from_name(&record.usage.model).ok_or_else(storage)
 }
 
 fn pending_bound(record: &Record) -> Result<u64, Refusal> {

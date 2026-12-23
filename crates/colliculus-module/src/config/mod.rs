@@ -20,6 +20,7 @@ pub(crate) use migration::migrate_legacy_settings;
 
 pub(crate) const DEFAULT_CALL_MODEL: &str = GPT_LIVE_CALL_MODEL;
 pub(crate) const GEMINI_CALL_MODEL: &str = "google/gemini-live-1";
+pub(crate) const GEMINI_DUPLEX_CALL_MODEL: &str = "google/gemini-live-duplex-1";
 pub(crate) const GPT_LIVE_CALL_MODEL: &str = "openai/gpt-live-1.2";
 
 fn user_file(config_home: &Path) -> PathBuf {
@@ -35,6 +36,7 @@ pub struct Config {
     pub realtime_concurrency: usize,
     pub call_model: String,
     pub call_voice_gemini: String,
+    pub call_voice_gemini_duplex: String,
     pub call_voice_gpt_live: String,
     pub queue_depth: usize,
     pub queue_full_retry_ms: u64,
@@ -102,6 +104,7 @@ impl Default for Config {
             realtime_concurrency: 4,
             call_model: DEFAULT_CALL_MODEL.into(),
             call_voice_gemini: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
+            call_voice_gemini_duplex: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gpt_live: colliculus_engines::openai_live::DEFAULT_VOICE.into(),
             queue_depth: 32,
             queue_full_retry_ms: 5000,

@@ -491,15 +491,58 @@ fn compiled_voice_front_rows_are_gemini_live_and_gpt_live_only() {
     voice_front.sort();
     // `gpt-realtime-2.1` is only the session model of a dictation; no call may
     // be offered on it.
-    assert_eq!(voice_front, ["google/gemini-live-1", "openai/gpt-live-1.2"]);
+    assert_eq!(
+        voice_front,
+        [
+            "google/gemini-live-1",
+            "google/gemini-live-duplex-1",
+            "openai/gpt-live-1.2"
+        ]
+    );
+}
+
+#[test]
+fn duplex_row_shares_the_live_adapter_and_names_every_rate_it_is_billed_by() {
+    let rows = parse_rows(&[GEMINI_LIVE_ROWS]).unwrap();
+    let [live_1, duplex] = rows.as_slice() else {
+        panic!("expected a Live 1 and a Duplex row")
+    };
+    assert_eq!(
+        duplex.key(),
+        (
+            Kind::Realtime,
+            "google".into(),
+            "gemini-live-duplex-1".into()
+        )
+    );
+    assert_eq!(duplex.family, live_1.family);
+    assert_eq!(duplex.purposes, live_1.purposes);
+    assert_eq!(duplex.path, live_1.path);
+    assert_eq!(
+        duplex.rate_keys,
+        [
+            "rate.input_audio.per_second",
+            "rate.input_video.per_second",
+            "rate.input",
+            "rate.cache_read",
+            "rate.output",
+            "rate.reasoning"
+        ]
+    );
+    // The recorded test calls show no session limit for this model.
+    assert_eq!(duplex.engine.max_duration_ms, None);
+    assert!(duplex.gemini_live_adapter(Duration::from_secs(1)).is_some());
+    assert!(duplex.realtime_adapter(Duration::from_secs(1)).is_none());
+
+    let mut unknown = serde_json::to_value(duplex).unwrap();
+    unknown["model"] = json!("gemini-live-invented");
+    assert!(parse_rows(&[&json!([unknown]).to_string()]).is_err());
 }
 
 #[test]
 fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
     let rows = parse_rows(&[GEMINI_LIVE_ROWS]).unwrap();
-    let [row] = rows.as_slice() else {
-        panic!("expected one Live 1 row")
-    };
+    let row = &rows[0];
     assert_eq!(
         row.key(),
         (Kind::Realtime, "google".into(), "gemini-live-1".into())

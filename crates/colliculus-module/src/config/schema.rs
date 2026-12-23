@@ -1,4 +1,4 @@
-use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GPT_LIVE_CALL_MODEL};
+use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GEMINI_DUPLEX_CALL_MODEL, GPT_LIVE_CALL_MODEL};
 use colliculus_engines::{gemini_live, openai_live};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -57,9 +57,13 @@ pub(super) fn document() -> Value {
             "call_model": picker("Call model", "The model you talk with on calls with a Fonso.", DEFAULT_CALL_MODEL, &[
                 (GPT_LIVE_CALL_MODEL, "OpenAI GPT-Live 1.2"),
                 (GEMINI_CALL_MODEL, "Google Gemini Live 1"),
+                (GEMINI_DUPLEX_CALL_MODEL, "Google Gemini Live Duplex 1"),
             ]),
             "call_voice_gemini": voice_picker(
                 gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_CALL_MODEL,
+            ),
+            "call_voice_gemini_duplex": voice_picker(
+                gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_DUPLEX_CALL_MODEL,
             ),
             "call_voice_gpt_live": voice_picker(
                 openai_live::DEFAULT_VOICE, openai_live::CALL_VOICES, GPT_LIVE_CALL_MODEL,
@@ -104,8 +108,8 @@ fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)
         "default": default, "x-ck-level": "simple", "oneOf": choices})
 }
 
-/// Each call model has its own voices, so each has its own key and remembers its
-/// own choice. A person sees one "Call voice" row: only the chosen model's picker
+/// Each call model has its own key and remembers its own voice, also when two
+/// models offer the same voices: the hint that shows a row can name one value only. A person sees one "Call voice" row: only the chosen model's picker
 /// shows. The settings page orders rows by key, so the shared `call_voice_`
 /// prefix keeps that row directly under `call_model`.
 fn voice_picker(default: &str, choices: &[(&str, &str)], model: &str) -> Value {

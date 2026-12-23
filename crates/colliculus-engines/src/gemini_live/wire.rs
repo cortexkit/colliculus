@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{
     CancelOutcome, CreateError, CreateRequest, GeminiLive, GeminiLiveEngine, InteractionRequest,
-    MintedPass, PassLifetime, PhoneSecret, RevokeId, MODEL,
+    MintedPass, PassLifetime, PhoneSecret, RevokeId,
 };
 use crate::{
     engine::{
@@ -208,7 +208,7 @@ impl GeminiLiveEngine for GeminiLive {
             .request(Method::POST, url, request.credential)
             .map_err(CreateError::Refused)?
             .json(&json!({
-                "model": MODEL,
+                "model": request.model.name(),
                 "store": false,
                 "system_instruction": request.system_instruction,
                 "tools": tools,

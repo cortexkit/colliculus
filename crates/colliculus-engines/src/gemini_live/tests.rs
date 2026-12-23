@@ -44,6 +44,7 @@ fn create<'a>(
     tools: &'a [VoiceTool],
 ) -> CreateRequest<'a> {
     CreateRequest {
+        model: LiveModel::Live1,
         base_url,
         credential,
         tools,
@@ -78,11 +79,15 @@ async fn create_sends_the_google_body_and_the_vault_header() {
             parameters: json!({"type":"object"}),
         })
         .collect();
-    for name in [HEADER, "x-invented-vault-header"] {
+    for (model, wire_model, name) in [
+        (LiveModel::Live1, "gemini-live-1", HEADER),
+        (LiveModel::Live1, "gemini-live-1", "x-invented-vault-header"),
+        (LiveModel::Duplex1, "gemini-live-duplex-1", HEADER),
+    ] {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path(interactions())).and(header(name, PLACEHOLDER))
             .and(body_json(json!({
-                "model":"gemini-live-1", "store":false,
+                "model":wire_model, "store":false,
                 "system_instruction":"Invented prompt.",
                 "tools":[
                     {"type":"function","name":"ask","description":"Invented function.","parameters":{"type":"object"}},
@@ -92,10 +97,13 @@ async fn create_sends_the_google_body_and_the_vault_header() {
                 "generation_config":{"thinking_level":"low","speech_config":[{"voice":"Charon"}]},
                 "input":"Invented context.","input_mode":"silent"
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ID,"model":"gemini-live-1","status":"idle"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ID,"model":wire_model,"status":"idle"})))
             .expect(1).mount(&server).await;
         let id = GeminiLive::new(TIMEOUT)
-            .create(create(&base(&server), &credential(name), &tools))
+            .create(CreateRequest {
+                model,
+                ..create(&base(&server), &credential(name), &tools)
+            })
             .await
             .unwrap();
         assert_eq!(id, ID);

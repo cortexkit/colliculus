@@ -234,6 +234,10 @@ pub struct GeminiBinding {
     pub reports: Vec<CallReportBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<GeminiHandOff>,
+    /// The agent's messages on a call whose model can't be told anything on its
+    /// own, in the order they arrived. An older build ignores this member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<GeminiReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_answer: Option<CallEndedAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,33 @@ impl GeminiHandOff {
             Unconfirmed
         }
     }
+}
+
+/// A message about one hand-off, held until the voice asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiReply {
+    /// The hand-off's own id, also when the message answered a resend of it.
+    pub send_id: String,
+    /// False for a progress note.
+    pub is_final: bool,
+    /// The labelled text; taken out when it's given to the voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// What one check of the held messages gives the voice.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GeminiCheck {
+    /// Oldest first.
+    pub texts: Vec<String>,
+    /// Held messages that didn't fit.
+    pub more: bool,
+    /// Requests with a final answer.
+    pub answered: usize,
+    /// Requests that reached the agent and have no final answer.
+    pub open: usize,
+    /// Requests without an answer whose delivery to the agent isn't confirmed.
+    pub unconfirmed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

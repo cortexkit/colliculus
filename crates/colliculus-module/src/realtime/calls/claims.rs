@@ -72,7 +72,7 @@ impl Calls {
         principal: &str,
         request: &TokenRequest,
     ) -> Result<bool, Refusal> {
-        Ok(request.model == gemini_live::MODEL
+        Ok(gemini_live::LiveModel::from_name(&request.model).is_some()
             || request.model == openai_live::MODEL
             || self
                 .claims

@@ -1,6 +1,7 @@
 use super::{super::*, tools, GeminiLive};
 use crate::peers::PeerTransport;
 use colliculus_core::realtime::{GeminiHandOffAttempt, GeminiHandOffState};
+use colliculus_engines::gemini_live::LiveModel;
 use handoffs::Outcome;
 use std::{
     future::{poll_fn, Future},
@@ -13,6 +14,9 @@ use tokio::{
 };
 
 const PASSED: &str = "Passed on. The answer will be read out on this call when it comes.";
+/// For a model that can't be told the answer when it comes.
+const PASSED_ON_REQUEST: &str =
+    "Passed on. The person can ask for the answer at any time, and it will also be in the chat.";
 const FAILED: &str = "Delivery failed.";
 
 pub(super) struct HandOffs {
@@ -242,7 +246,7 @@ impl Delivery {
         if !self.saved_acceptance.load(Relaxed) && self.observe(id, None) {
             self.saved_acceptance.store(true, Relaxed);
         }
-        self.answer(PASSED, false);
+        self.passed();
     }
 
     pub(in crate::realtime::calls) fn attempt_failed(&self, id: &str, reason: &str) -> bool {
@@ -290,11 +294,19 @@ impl Delivery {
         }
         self.live.handoffs.changed.notify_one();
         match state {
-            Passed => self.answer(PASSED, false),
+            Passed => self.passed(),
             Failed => self.answer(FAILED, true),
             Unconfirmed => self.answer(HAND_OFF_TIMEOUT_RESULT, true),
             GeminiHandOffState::Sending => unreachable!(),
         }
+    }
+
+    fn passed(&self) {
+        let text = match self.live.model {
+            LiveModel::Live1 => PASSED,
+            LiveModel::Duplex1 => PASSED_ON_REQUEST,
+        };
+        self.answer(text, false);
     }
 
     fn answer(&self, text: &str, is_error: bool) {

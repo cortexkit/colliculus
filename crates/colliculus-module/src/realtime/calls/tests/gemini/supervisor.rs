@@ -2,7 +2,7 @@ use super::{
     super::*,
     attach::start,
     binding::binding,
-    front::{request, CALL, PRINCIPAL},
+    front::{request, request_for, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, EXTENDED_TTL, HOLD, INTERACTION, NOW},
     usage::{counts, probe, PROBE_COUNTS},
 };
@@ -12,8 +12,8 @@ use crate::{
 };
 use colliculus_core::realtime::GeminiEnd;
 use colliculus_engines::gemini_live::{
-    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
-    PassLifetime, RevokeId,
+    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel,
+    MintedPass, PassLifetime, RevokeId,
 };
 use cortexkit_role_budget::Verdict;
 
@@ -131,10 +131,21 @@ impl GeminiLiveEngine for CountRevokes {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
+    for model in LiveModel::ALL {
+        gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat_on(
+            model,
+        )
+        .await;
+    }
+}
+
+async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat_on(
+    model: LiveModel,
+) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow()]));
     let vendor = CountRevokes::install(&mut f);
     let handler = f.handler(15_000).await;
-    let pass = routed_token(&handler, request()).await.unwrap();
+    let pass = routed_token(&handler, request_for(model)).await.unwrap();
     let mut watch = attach(&f, &pass).await;
     until(|| f.vendor.row().renewal_sequence == 1).await;
     let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
@@ -171,7 +182,10 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     assert_eq!(f.vendor.row().usage.finished_at_ms, lease);
     assert!(!f.vendor.row().usage.incomplete);
     assert_eq!(counts(&f.vendor.row().usage.measurements), PROBE_COUNTS);
-    assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+    assert_eq!(
+        f.token(request_for(model)).await.unwrap_err().code,
+        "call_id_reuse"
+    );
     torn_down(&f).await;
     assert_eq!(vendor.revokes.load(Ordering::SeqCst), 0);
     f.f.calls.shutdown().await;
@@ -438,12 +452,18 @@ async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal()
 
 #[tokio::test]
 async fn gemini_late_remint_is_revoked_without_reopening_committed_teardown() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_late_remint_is_revoked_without_reopening_committed_teardown_on(model).await;
+    }
+}
+
+async fn gemini_late_remint_is_revoked_without_reopening_committed_teardown_on(model: LiveModel) {
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let vendor = CountRevokes::install(&mut f);
-    let pass = f.token(request()).await.unwrap();
+    let pass = f.token(request_for(model)).await.unwrap();
     let mut watch = attach(&f, &pass).await;
     f.vendor.hold_mint.store(true, Ordering::SeqCst);
-    let mut repeat = Box::pin(f.token(request()));
+    let mut repeat = Box::pin(f.token(request_for(model)));
     assert!(futures_util::poll!(&mut repeat).is_pending());
     tokio::time::timeout(Duration::from_secs(2), f.vendor.mint_entered.notified())
         .await

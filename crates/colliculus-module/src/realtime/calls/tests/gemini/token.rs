@@ -11,7 +11,7 @@ use colliculus_core::realtime::GeminiPendingEnd;
 use colliculus_engines::{
     engine::ClassifiedOutcome as Outcome,
     gemini_live::{
-        CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest,
+        CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel,
         MintedPass, PassLifetime, PhoneSecret, RevokeId,
     },
 };
@@ -29,6 +29,7 @@ pub(super) const EXTENDED_TTL: u64 = 120_000;
 pub(super) const NOW: u64 = 1_003;
 
 pub(super) struct Vendor {
+    model: LiveModel,
     store: RealtimeStore,
     lane: Lane,
     routing: RecordingRoutingPeer,
@@ -68,7 +69,8 @@ impl GeminiLiveEngine for Vendor {
         assert_eq!(row.admission.account.credential_id, "fixture-credential");
         assert_eq!(row.usage.decision_id.as_deref(), Some("invented-decision"));
         assert!(row.usage.budget_request_id.is_some());
-        assert_eq!(row.usage.model, "gemini-live-1");
+        assert_eq!(request.model, self.model);
+        assert_eq!(row.usage.model, self.model.name());
         assert!(row.transcription_model.is_none());
         assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
         assert_eq!(row.forks[0].target.session, "invented-head");
@@ -77,8 +79,20 @@ impl GeminiLiveEngine for Vendor {
         assert!(binding(&row).passes.is_empty());
         assert_eq!(request.base_url, row.base_url);
         assert_eq!(request.credential.auth.header, "X-Fixture-Live");
-        assert_eq!(request.voice, "Zephyr");
-        assert_eq!(request.system_instruction, SYSTEM_INSTRUCTION);
+        let (voice, instruction, tools): (_, _, &[&str]) = match self.model {
+            LiveModel::Live1 => (
+                "Zephyr",
+                SYSTEM_INSTRUCTION,
+                &["ask", "hand_off", "wait_for_user"],
+            ),
+            LiveModel::Duplex1 => (
+                "Puck",
+                DUPLEX_SYSTEM_INSTRUCTION,
+                &["ask", "hand_off", "wait_for_user", "check_replies"],
+            ),
+        };
+        assert_eq!(request.voice, voice);
+        assert_eq!(request.system_instruction, instruction);
         assert_eq!(request.silent_seed, SILENT_SEED);
         assert_eq!(
             request
@@ -86,7 +100,7 @@ impl GeminiLiveEngine for Vendor {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["ask", "hand_off", "wait_for_user"]
+            tools
         );
         if self.hold_create.load(Ordering::SeqCst) {
             self.create_entered.notify_one();
@@ -170,8 +184,18 @@ pub(super) struct TokenFixture {
 
 impl TokenFixture {
     pub(super) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
-        let f = LiveFixture::new(Some(13), budget.client());
+        Self::for_model(LiveModel::Live1, capacity, budget)
+    }
+
+    pub(super) fn for_model(model: LiveModel, capacity: usize, budget: Arc<BudgetFake>) -> Self {
+        let store = Store::in_memory().unwrap();
+        let f = LiveFixture::for_model(model, Some(13), budget.client(), store);
         Self::from_live(capacity, budget, f)
+    }
+
+    /// The request a phone sends for a call on this fixture's model.
+    pub(super) fn request(&self) -> TokenRequest {
+        request_for(self.vendor.model)
     }
 
     pub(super) fn from_live(capacity: usize, budget: Arc<BudgetFake>, mut f: LiveFixture) -> Self {
@@ -190,6 +214,7 @@ impl TokenFixture {
         script_context(&f.inputs, 4);
         let calls = Arc::get_mut(&mut f.calls).unwrap();
         let vendor = Arc::new(Vendor {
+            model: LiveModel::from_name(&calls.inputs.rows[0].engine.model).unwrap(),
             store: RealtimeStore::new(calls.inputs.store.clone()),
             lane: lane.clone(),
             routing: f.routing.clone(),
@@ -376,10 +401,16 @@ pub(super) fn allow() -> Verdict {
 
 #[tokio::test]
 async fn gemini_protocol_refusal_leaves_no_setup_or_vendor_work() {
-    let f = TokenFixture::new(1, Arc::new(BudgetFake::default()));
+    for model in LiveModel::ALL {
+        gemini_protocol_refusal_leaves_no_setup_or_vendor_work_on(model).await;
+    }
+}
+
+async fn gemini_protocol_refusal_leaves_no_setup_or_vendor_work_on(model: LiveModel) {
+    let f = TokenFixture::for_model(model, 1, Arc::new(BudgetFake::default()));
     let handler = f.handler(60_000).await;
     for offered in [None, Some(vec![CallProtocol::OpenAiRealtime])] {
-        let mut token = request();
+        let mut token = request_for(model);
         token.protocols = offered;
         assert_eq!(
             routed_token(&handler, token).await.unwrap_err().code,
@@ -463,12 +494,22 @@ async fn gemini_real_route_repeat_validates_purpose_before_engine_eligibility() 
 
 #[tokio::test]
 async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone_on(model).await;
+    }
+}
+
+async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone_on(
+    model: LiveModel,
+) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let handler = f.handler(60_000).await;
-    routed_token(&handler, request()).await.unwrap();
+    routed_token(&handler, request_for(model)).await.unwrap();
     f.f.clock.0.store(NOW + EXTENDED_TTL, Ordering::SeqCst);
     for _ in 0..2 {
-        let error = routed_token(&handler, request()).await.unwrap_err();
+        let error = routed_token(&handler, request_for(model))
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "admission_lapsed");
         // The media contract lists this code as transient.
         assert_eq!(
@@ -490,16 +531,22 @@ async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone
 
 #[tokio::test]
 async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision() {
+    for model in LiveModel::ALL {
+        gemini_overlapping_first_requests_share_setup_and_the_first_decision_on(model).await;
+    }
+}
+
+async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision_on(model: LiveModel) {
     for capacity in [1, 3] {
-        let f = TokenFixture::new(capacity, BudgetFake::new([allow()]));
+        let f = TokenFixture::for_model(model, capacity, BudgetFake::new([allow()]));
         f.vendor.hold_create.store(true, Ordering::SeqCst);
-        let first = f.token(request());
+        let first = f.token(request_for(model));
         tokio::pin!(first);
         assert!(futures_util::poll!(&mut first).is_pending());
         tokio::time::timeout(Duration::from_secs(3), f.vendor.create_entered.notified())
             .await
             .unwrap();
-        let mut repeated = request();
+        let mut repeated = request_for(model);
         repeated.decision_id = "repeat-decision".into();
         let repeat = f.token(repeated);
         tokio::pin!(repeat);
@@ -598,6 +645,12 @@ async fn gemini_claim_without_a_binding_lets_the_next_waiter_try_setup() {
 
 #[tokio::test]
 async fn gemini_create_refusal_or_lost_reply_ends_once_and_never_recreates() {
+    for model in LiveModel::ALL {
+        gemini_create_refusal_or_lost_reply_ends_once_and_never_recreates_on(model).await;
+    }
+}
+
+async fn gemini_create_refusal_or_lost_reply_ends_once_and_never_recreates_on(model: LiveModel) {
     for (reply, code, reason) in [
         (
             CreateError::Refused(vendor_error(Outcome::Refused, Some("http_400"))),
@@ -610,23 +663,26 @@ async fn gemini_create_refusal_or_lost_reply_ends_once_and_never_recreates() {
             GeminiPendingEnd::CreateUnknown,
         ),
     ] {
-        let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
         *f.vendor.create_reply.lock().unwrap() = Some(reply);
         f.vendor.hold_create.store(true, Ordering::SeqCst);
-        let first = f.token(request());
+        let first = f.token(request_for(model));
         tokio::pin!(first);
         assert!(futures_util::poll!(&mut first).is_pending());
         tokio::time::timeout(Duration::from_secs(3), f.vendor.create_entered.notified())
             .await
             .unwrap();
-        let waiter = f.token(request());
+        let waiter = f.token(request_for(model));
         tokio::pin!(waiter);
         assert!(futures_util::poll!(&mut waiter).is_pending());
         f.vendor.create_release.notify_one();
         let (first, waiter) = tokio::join!(first, waiter);
         assert_eq!(first.unwrap_err().code, code);
         assert_eq!(waiter.unwrap_err().code, "call_id_reuse");
-        assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+        assert_eq!(
+            f.token(request_for(model)).await.unwrap_err().code,
+            "call_id_reuse"
+        );
         assert_eq!(f.lane.in_use(), 0);
         until(|| !f.vendor.row().cleanup_pending).await;
         assert_eq!(binding(&f.vendor.row()).end_reason, Some(reason));
@@ -746,4 +802,53 @@ async fn gemini_call_without_a_known_price_asks_without_an_estimate() {
     f.token(request()).await.unwrap();
     crate::budget::tests::assert_unpriced(&f.budget, 1);
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplex_is_not_offered_while_any_of_its_prices_is_missing() {
+    let keys = [
+        "rate.input_audio.per_second",
+        "rate.input_video.per_second",
+        "rate.input",
+        "rate.cache_read",
+        "rate.output",
+        "rate.reasoning",
+    ];
+    for missing in std::iter::once(None).chain(keys.map(Some)) {
+        let budget = BudgetFake::new([allow()]);
+        let f = TokenFixture::for_model(LiveModel::Duplex1, 1, budget);
+        if let Some(key) = missing {
+            let name = LiveModel::Duplex1.name();
+            let inputs = &f.f.calls.inputs;
+            let stored = inputs.catalog.record("google", name).unwrap().unwrap();
+            let CatalogValue::Entry(mut entry) = stored.value else {
+                panic!("missing Duplex fixture price row");
+            };
+            entry.price_states.remove(key);
+            entry.pricing.usd.remove(key);
+            apply(
+                &inputs.store.lock().unwrap(),
+                "google",
+                name,
+                &CatalogAnswer {
+                    trust_id: None,
+                    resolved_at_ms: Some(1),
+                    value: CatalogValue::Entry(entry),
+                },
+            )
+            .unwrap();
+        }
+        let answer = f.token(f.request()).await;
+        let Some(key) = missing else {
+            answer.unwrap();
+            assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+            f.f.calls.shutdown().await;
+            continue;
+        };
+        let refusal = answer.unwrap_err();
+        assert_eq!(refusal.detail.members["reason"], "unpriced", "{key}");
+        assert!(f.budget.asked().is_empty());
+        assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+        f.f.calls.shutdown().await;
+    }
 }

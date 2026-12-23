@@ -1,9 +1,10 @@
 //! What a withdrawn or unchecked model catalog does to Gemini Live calls.
+use colliculus_engines::gemini_live::LiveModel;
 
 use super::{
     super::*,
     attach::start,
-    front::{request, CALL, PRINCIPAL},
+    front::{request_for, CALL, PRINCIPAL},
     token::{allow, count_route, TokenFixture, HOLD, INTERACTION},
 };
 use crate::budget::tests::Fake as BudgetFake;
@@ -19,17 +20,23 @@ fn reads(f: &TokenFixture) -> usize {
 
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_refuses_a_gemini_call_before_anything_is_created() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    for model in LiveModel::ALL {
+        a_withdrawal_refuses_a_gemini_call_before_anything_is_created_on(model).await;
+    }
+}
+
+async fn a_withdrawal_refuses_a_gemini_call_before_anything_is_created_on(model: LiveModel) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     f.f.trust.withdraw();
-    let error = f.token(request()).await.unwrap_err();
+    let error = f.token(request_for(model)).await.unwrap_err();
     assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
     assert!(f.budget.requests.lock().unwrap().is_empty());
     assert_eq!(reads(&f), 0);
 
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
     let trust = f.f.trust.clone();
     f.f.vault.on_read(move || trust.withdraw());
-    let error = f.token(request()).await.unwrap_err();
+    let error = f.token(request_for(model)).await.unwrap_err();
     assert_eq!(error.code, "engine_unavailable");
     assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
     assert_eq!(reads(&f), 1);
@@ -47,8 +54,17 @@ async fn a_withdrawal_refuses_a_gemini_call_before_anything_is_created() {
 
 #[tokio::test(start_paused = true)]
 async fn catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_other_pass() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
-    let pass = f.token(request()).await.unwrap();
+    for model in LiveModel::ALL {
+        catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_other_pass_on(model)
+            .await;
+    }
+}
+
+async fn catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_other_pass_on(
+    model: LiveModel,
+) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow()]));
+    let pass = f.token(request_for(model)).await.unwrap();
     f.f.calls
         .started(PRINCIPAL, start(&pass, INTERACTION))
         .await
@@ -64,7 +80,7 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_
         .set_file(Err(std::io::ErrorKind::PermissionDenied));
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!f.vendor.row().terminal);
-    let error = f.token(request()).await.unwrap_err();
+    let error = f.token(request_for(model)).await.unwrap_err();
     assert_eq!(error.detail.members["reason"], "catalog_unchecked");
     assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
 

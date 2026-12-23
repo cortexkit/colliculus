@@ -1,7 +1,7 @@
 use super::{
     super::*,
     binding::binding,
-    front::{request, LiveFixture, AGENT, CALL, PRINCIPAL},
+    front::{request_for, LiveFixture, AGENT, CALL, PRINCIPAL},
     reports::attach,
     token::{allow, count_route, TokenFixture, Vendor},
     tools::runner,
@@ -12,8 +12,8 @@ use crate::{
 };
 use colliculus_core::realtime::{GeminiEnd, GeminiHandOffAttempt, GeminiHandOffState as State};
 use colliculus_engines::gemini_live::{
-    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
-    PassLifetime, RevokeId,
+    CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, LiveModel,
+    MintedPass, PassLifetime, RevokeId,
 };
 
 const PERSON: &str = "Please file the garden plan.";
@@ -249,7 +249,7 @@ async fn gemini_transcript_freezes_unconfirmed_when_a_send_outlives_the_vendor_t
     f.f.calls.shutdown().await;
 }
 
-fn restart(f: &TokenFixture, store: Arc<Mutex<Store>>) -> Arc<Calls> {
+pub(super) fn restart(f: &TokenFixture, store: Arc<Mutex<Store>>) -> Arc<Calls> {
     let inputs = &f.f.calls.inputs;
     Arc::new(
         Calls::new(StreamInputs {
@@ -428,11 +428,24 @@ impl GeminiLiveEngine for BusyCancel {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purged() {
+    for model in LiveModel::ALL {
+        gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purged_on(model).await;
+    }
+}
+
+async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purged_on(
+    model: LiveModel,
+) {
     std::fs::create_dir_all("target/scratch").unwrap();
     let temp = tempfile::tempdir_in("target/scratch").unwrap();
     let path = temp.path().join("transcript.sqlite");
     let budget = BudgetFake::new([allow()]);
-    let live = LiveFixture::with_store(Some(13), budget.client(), Store::open(&path).unwrap());
+    let live = LiveFixture::for_model(
+        model,
+        Some(13),
+        budget.client(),
+        Store::open(&path).unwrap(),
+    );
     let mut f = TokenFixture::from_live(1, budget, live);
     let runner = scripted_runner(&mut f);
     let vendor = Arc::new(BusyCancel {
@@ -458,7 +471,7 @@ async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purg
         original(head)
     });
     attach(&f).await;
-    f.token(request()).await.unwrap();
+    f.token(request_for(model)).await.unwrap();
     assert_eq!(binding(&f.vendor.row()).passes.len(), 2);
     report(&f);
     runner.script("session.send", vec![host_refused(), pending()]);
@@ -467,6 +480,8 @@ async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purg
         2,
         vec![json!({"event_type":"interaction.completed", "usage":{
             "total_thought_tokens": 9,
+            // Duplex counts a report as a total only when it names the seconds.
+            "total_audio_seconds": 0,
         }})],
         vec![],
         vec![],

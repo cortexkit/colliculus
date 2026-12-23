@@ -3,6 +3,7 @@ use colliculus_core::{
     budget::{self, Attribution, LiveHold},
     jobs::{EngineBinding, PendingKey},
 };
+use colliculus_engines::gemini_live::LiveModel;
 use cortexkit_role_media::usage::{UsageCaller, UsageDevice};
 
 pub(super) struct MintTarget {
@@ -212,6 +213,7 @@ impl Calls {
     pub(super) async fn reserve_gemini_budget(
         &self,
         principal: &str,
+        model: LiveModel,
         request: &TokenRequest,
         attribution: &Attribution,
         entry: &crate::catalog::CatalogEntry,
@@ -221,7 +223,10 @@ impl Calls {
             request,
             false,
             attribution,
-            crate::budget::live_minute(entry),
+            match model {
+                LiveModel::Live1 => crate::budget::live_minute(entry),
+                LiveModel::Duplex1 => crate::budget::duplex_minute(entry),
+            },
         )
         .await
     }

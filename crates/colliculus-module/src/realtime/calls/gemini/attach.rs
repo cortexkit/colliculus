@@ -1,4 +1,8 @@
-use super::{super::*, token::binding, GeminiLive};
+use super::{
+    super::*,
+    token::{binding, live_model},
+    GeminiLive,
+};
 use colliculus_core::budget::LiveHold;
 
 type AttachedResources = (Record, Arc<GeminiLive>, Option<LiveHold>);
@@ -77,6 +81,7 @@ impl Calls {
         let answer =
             CallStartedAnswer::new(request.call_id.clone(), request.vendor_session_id.clone());
         let vendor_session_id = request.vendor_session_id.clone();
+        let model = live_model(&record)?;
         let mut live_calls = self.gemini_live.lock().unwrap();
         let attached = self.store.attach_gemini(
             id,
@@ -92,6 +97,7 @@ impl Calls {
             hold.admitted(&attached.admission.account.credential_id, now);
         }
         let live = Arc::new(GeminiLive::new(
+            model,
             resources.trust_id,
             resources.permit,
             answer.call_id.clone(),

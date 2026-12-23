@@ -185,7 +185,7 @@ fn gpt_live_is_the_default_call_model_and_the_realtime_model_is_an_unknown_value
 }
 
 #[test]
-fn call_model_and_gemini_voice_are_titled_pickers() {
+fn call_model_and_gemini_voices_are_titled_pickers() {
     use colliculus_engines::gemini_live::CALL_VOICES;
 
     let properties = &schema::checked().normalized()["properties"];
@@ -196,29 +196,47 @@ fn call_model_and_gemini_voice_are_titled_pickers() {
         json!([
             {"const":"openai/gpt-live-1.2","title":"OpenAI GPT-Live 1.2"},
             {"const":"google/gemini-live-1","title":"Google Gemini Live 1"},
+            {"const":"google/gemini-live-duplex-1","title":"Google Gemini Live Duplex 1"},
         ])
     );
-    let voice = &properties["call_voice_gemini"];
-    assert_eq!(voice["default"], "Fola");
-    let choices = voice["oneOf"].as_array().unwrap();
-    assert_eq!(choices.len(), 31);
-    for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
-        assert_eq!(*choice, json!({"const":name,"title":title}));
-        let config = validate_document(
-            &json!({"call_model":"google/gemini-live-1", "call_voice_gemini":name}),
-            MODULE,
-        )
-        .unwrap();
-        assert_eq!(config.call_model, "google/gemini-live-1");
-        assert_eq!(config.call_voice_gemini, name);
+    // Each model remembers its own choice from the same list of voices.
+    for (key, other, model) in [
+        (
+            "call_voice_gemini",
+            "call_voice_gemini_duplex",
+            "google/gemini-live-1",
+        ),
+        (
+            "call_voice_gemini_duplex",
+            "call_voice_gemini",
+            "google/gemini-live-duplex-1",
+        ),
+    ] {
+        let voice = &properties[key];
+        assert_eq!(voice["title"], "Call voice");
+        assert_eq!(voice["default"], "Fola");
+        let choices = voice["oneOf"].as_array().unwrap();
+        assert_eq!(choices.len(), 31);
+        for (choice, &(name, title)) in choices.iter().zip(CALL_VOICES) {
+            assert_eq!(*choice, json!({"const":name,"title":title}));
+            let config = validate_document(&json!({"call_model":model, key:name}), MODULE).unwrap();
+            assert_eq!(config.call_model, model);
+            let chosen = |key| match key {
+                "call_voice_gemini" => &config.call_voice_gemini,
+                _ => &config.call_voice_gemini_duplex,
+            };
+            assert_eq!(chosen(key), name);
+            assert_eq!(chosen(other), "Fola");
+        }
+        assert_eq!(
+            voice["x-ck-shown-when"],
+            json!({"setting":"/call_model", "equals":model})
+        );
     }
-    assert_eq!(
-        voice["x-ck-shown-when"],
-        json!({"setting":"/call_model", "equals":"google/gemini-live-1"})
-    );
     for (key, value) in [
-        ("call_model", "google/gemini-live-duplex-1"),
+        ("call_model", "google/gemini-live-invented"),
         ("call_voice_gemini", "marin"),
+        ("call_voice_gemini_duplex", "marin"),
     ] {
         let refusal = validate_document(&json!({key:value}), MODULE).unwrap_err();
         assert_eq!(refusal.paths, [format!("/{key}")]);
@@ -275,6 +293,7 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
         ("privacy", "simple"),
         ("call_model", "simple"),
         ("call_voice_gemini", "simple"),
+        ("call_voice_gemini_duplex", "simple"),
         ("call_voice_gpt_live", "simple"),
         ("provider_rate_per_min", "expert"),
         ("transcribe_concurrency", "expert"),

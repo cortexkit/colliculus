@@ -1,7 +1,7 @@
 use super::{
     attach::start,
     binding::binding,
-    front::{request, LiveFixture, AGENT, CALL, PRINCIPAL},
+    front::{LiveFixture, AGENT, CALL, PRINCIPAL},
     token::{allow, TokenFixture},
 };
 use crate::{
@@ -13,7 +13,7 @@ use serde_json::json;
 use subc_client_rs::HandlerOutcome;
 
 pub(super) async fn attach(f: &TokenFixture) {
-    let pass = f.token(request()).await.unwrap();
+    let pass = f.token(f.request()).await.unwrap();
     let interaction = pass.interaction_id.as_deref().unwrap();
     f.f.calls
         .started(PRINCIPAL, start(&pass, interaction))
