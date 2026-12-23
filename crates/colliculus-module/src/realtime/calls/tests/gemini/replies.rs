@@ -222,6 +222,9 @@ async fn live_1_says_the_answer_and_has_no_replies_to_check() {
         ToolCallAnswer::new("could not do that".into(), true)
     );
     assert!(replies(&f).is_empty());
+    // A Live 1 record keeps the shape older builds wrote.
+    let record = serde_json::to_value(binding(&f.vendor.row())).unwrap();
+    assert!(record.get("replies").is_none());
     assert_eq!(events.try_recv().unwrap().tool, Some(WatchTool::HandOff));
     let say = events.try_recv().unwrap();
     assert_eq!(say.event_type, WatchType::Say);

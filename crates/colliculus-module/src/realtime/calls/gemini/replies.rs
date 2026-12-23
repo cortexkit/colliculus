@@ -7,7 +7,8 @@ use tokio::time::Instant;
 
 pub(super) const CHECK_REPLIES: &str = "check_replies";
 
-/// The contract's limit on a tool result.
+/// The most bytes a tool result may have under the media role contract
+/// (`media.realtime.tool_call`).
 const RESULT_MAX_BYTES: usize = 16_384;
 /// Kept free for the facts that follow the messages in a result.
 const FACTS_MAX_BYTES: usize = 384;
