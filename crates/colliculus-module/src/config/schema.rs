@@ -109,8 +109,9 @@ fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)
 }
 
 /// Each call model has its own key and remembers its own voice, also when two
-/// models offer the same voices: the hint that shows a row can name one value only. A person sees one "Call voice" row: only the chosen model's picker
-/// shows. The settings page orders rows by key, so the shared `call_voice_`
+/// models offer the same voices: the hint that shows a row can name one value
+/// only. A person sees one "Call voice" row, because only the chosen model's
+/// picker shows. The settings page orders rows by key, so the shared `call_voice_`
 /// prefix keeps that row directly under `call_model`.
 fn voice_picker(default: &str, choices: &[(&str, &str)], model: &str) -> Value {
     let mut voice = picker(

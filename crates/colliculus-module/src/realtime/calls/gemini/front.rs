@@ -132,9 +132,10 @@ mod live {
         },
     };
 
-    /// Operator-only: sends Google the request a real call opens with, because a
-    /// stand-in accepts any shape, once for each model. Reads the Google API key from stdin. Nobody
-    /// joins the calls, so they cost nothing beyond their context.
+    /// Operator-only: sends Google the request a real call opens with, once for
+    /// each model, because a stand-in accepts any shape. Reads the Google API key
+    /// from stdin. Nobody joins the calls, so they cost nothing beyond their
+    /// context.
     #[tokio::test]
     #[ignore = "talks to Google with a real key"]
     async fn google_accepts_the_request_that_opens_a_call() {
