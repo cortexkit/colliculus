@@ -9,7 +9,11 @@ use rustls::{
     crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer, server::Acceptor, CipherSuite, NamedGroup,
     ServerConfig, SignatureScheme,
 };
-use tokio::{io::AsyncWriteExt, net::TcpListener, sync::mpsc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::mpsc,
+};
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_tungstenite::{connect_async, connect_async_tls_with_config};
 
@@ -154,7 +158,11 @@ impl Server {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let tls = acceptor.accept(tcp).await;
                 let _ = report.send(tls.is_ok());
-                if let Ok(mut tls) = tls {
+                if let Ok(tls) = tls {
+                    let mut tls = BufReader::new(tls);
+                    // Closing with an unread request makes Windows drop the reply.
+                    let mut line = String::new();
+                    while tls.read_line(&mut line).await.is_ok_and(|bytes| bytes > 2) {}
                     let _ = tls
                         .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
                         .await;
@@ -269,7 +277,9 @@ async fn websocket_accepts_an_authority_on_the_computers_list() {
     let _ = websocket(server.address).await;
     assert!(server.accepted().await);
 
-    // A connection that forgets the connector knows no authority at all.
+    // A connection that forgets the connector knows no authority at all. It takes
+    // the provider of the process, which the module sets when it starts.
+    let _ = aws_lc_rs::default_provider().install_default();
     let forgotten = connect_async(format!("wss://{}/", server.address)).await;
     assert!(forgotten.is_err());
     assert!(!server.accepted().await);
