@@ -110,10 +110,11 @@ chunk-line or board read only leaves that part out of the pack. None holds a lan
 slot or admission.
 
 During a call, on both protocols, `calls/call_fork.rs` replaces the fork before
-the next question once the agent has finished a turn or its head has moved, and
-after a question is refused with `fork_ended`, `unknown_fork` or
-`fork_base_unavailable`, the ask refusals of `cortexkit-role-llm-runner-0.10.14`
-that a new fork cures. Every fork is on the call's record before it is asked. If
+the next question once the agent has finished a turn or its head has moved. It
+also replaces it when a question is refused with `fork_ended`, `unknown_fork` or
+`fork_base_unavailable`: those are all the refusals that mean this fork answers
+no new question (`cortexkit-role-llm-runner-0.10.14/CONTRACT.md`, section 9.20).
+Every fork is on the call's record before it is asked. If
 no new one can be prepared, the old one answers.
 
 ## 4. SDK transport and watch wire shape
