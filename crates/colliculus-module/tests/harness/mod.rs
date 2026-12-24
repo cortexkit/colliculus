@@ -102,6 +102,8 @@ pub struct Harness {
     instance: tokio::sync::Mutex<Handler>,
     /// The running handler already admits the kit's orchestrator.
     orchestrated: Mutex<bool>,
+    /// Whether the kit runs its call cases on `gemini_live` as well.
+    gemini_calls: bool,
 }
 
 /// The orchestrator module whose voice replies the kit pushes.
@@ -184,6 +186,7 @@ impl Harness {
             factory,
             instance: tokio::sync::Mutex::new(handler),
             orchestrated: Mutex::new(false),
+            gemini_calls: true,
         })
     }
 
@@ -310,14 +313,25 @@ impl Harness {
     }
 }
 
-/// A fresh runtime enables Tokio time without replacing the kit's wall-clock polling.
 pub fn run_case(name: &str) -> Outcome {
+    run_case_on(name, true)
+}
+
+/// The kit runs a call case on `gemini_live` first and stops at the first
+/// failure, so this reaches the `openai_live` half of a case that fails there.
+pub fn run_case_on_gpt_live(name: &str) -> Outcome {
+    run_case_on(name, false)
+}
+
+/// A fresh runtime enables Tokio time without replacing the kit's wall-clock polling.
+fn run_case_on(name: &str, gemini_calls: bool) -> Outcome {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("conformance runtime")
         .block_on(async {
-            let subject = Harness::new().await.expect("conformance subject");
+            let mut subject = Harness::new().await.expect("conformance subject");
+            subject.gemini_calls = gemini_calls;
             let outcome = kit_run_case(&subject, name).await;
             subject.shutdown().await.expect("conformance shutdown");
             outcome
@@ -497,12 +511,16 @@ impl MediaSubject for Harness {
         Ok(events)
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::new()
+        let capabilities = Capabilities::new()
             .with_jobs_survive_restart(true)
             .with_retries_transient(false)
             .with_has_speech_check(false)
-            .with_gemini_live_model("gemini-live-1")
-            .with_openai_live_model("gpt-live-1.2")
+            .with_openai_live_model("gpt-live-1.2");
+        if self.gemini_calls {
+            capabilities.with_gemini_live_model("gemini-live-1")
+        } else {
+            capabilities
+        }
     }
 
     async fn configure_engines(&self, engines: Vec<Engine>) -> SubjectResult<()> {

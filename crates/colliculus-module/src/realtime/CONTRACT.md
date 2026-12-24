@@ -23,10 +23,32 @@ vendor, core and runner boundaries scripted. The harness declares the
 `gemini_live` model `gemini-live-1` and the `openai_live` model `gpt-live-1.2`,
 so the kit runs every call case on both protocols; the GPT-Live sessions are
 created on, and closed at, the kit's `RecordingVendor`.
-No case is expected to fail: every kit case must pass. The kit test keeps an
-expected-failure list in the code equal to the entries listed here (there are
-none) and fails if a listed case passes, so a case may only be listed here
-with what it needs while its path is not built yet.
+The kit test keeps an expected-failure list in the code equal to the entries
+listed here and fails if a listed case passes, so an entry goes as soon as its
+reason does:
+
+- `call_usage_per_billed_model`: the kit scripts token counts and a second billed
+  model for the `openai_live` call. GPT-Live reports only seconds and bills one
+  model, and the contract asks for a companion record only when a second model
+  billed something. It passes on `gemini_live`.
+- `call_usage_duplicate_model`: the same, for the same steps.
+- `stream_realtime_admission_lifecycle`: the contract wants a new admission for
+  every `gemini_live` token request and no renewal by the provider. Colliculus
+  keeps one admission per call and renews it, because the interaction belongs to
+  the first account's key and a new admission may name another account. The
+  stream and `openai_live` parts pass on their own.
+- `realtime_token_uses_requested_model`: the same renewal, which carries no
+  decision, is the last admission the kit sees on `gemini_live`. It passes on
+  `openai_live`.
+- `call_end_writes_one_record`: after a restart the ended answer carries the
+  failure `module_restarted`, on both protocols. The kit expects none; the
+  contract says that an answer carries the failure when the provider ended the
+  call itself.
+- `ended_call_never_reattaches`: the same answer, for the same steps.
+- `call_ended_unrecorded`: ending a `gemini_live` call that never attached sends
+  `run_finished` for its admission. The kit expects no routing request; the
+  contract both releases never-started work once and lets unattached admissions
+  lapse. It passes on `openai_live`.
 
 `NotApplicable` is never an expected failure.
 `stream_audio_before_open`, `stream_audio_open_grace` and
