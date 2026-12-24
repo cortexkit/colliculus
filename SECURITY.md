@@ -34,7 +34,10 @@ supervised by the local CortexKit daemon, in the user's own account.
 - **Provider keys.** They are read from Credential Vault for each request, held
   only in memory, and never written to disk or logged. A key is sent only to an
   address that Credential Vault allows for it, checked again just before
-  sending.
+  sending. If Voice and Media doesn't know who issued the certificate of a
+  provider's server, it accepts an issuer on the computer's own certificate list.
+  An antivirus program or a company network that has put its certificate on that
+  list can therefore read the connection, including the key.
 - **Spending.** Without a valid approval from AI Model Routing, no key is read
   and nothing is sent to a provider. With Spending Tracker installed, a Fonso's
   own request for images, video, speech or a transcript also needs the

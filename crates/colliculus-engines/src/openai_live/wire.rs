@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpStream, sync::Mutex};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, http::HeaderName, Message},
     MaybeTlsStream, WebSocketStream,
 };
@@ -28,6 +28,7 @@ use super::{
 use crate::{
     engine::{http::bounded_bytes, ClassifiedOutcome as Outcome, EngineCredential, EngineFailure},
     openai::{common, error_outcome},
+    tls,
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -230,7 +231,9 @@ impl OpenaiLiveEngine for OpenaiLive {
         handshake
             .headers_mut()
             .insert(name, auth(request.credential)?);
-        let (socket, _) = tokio::time::timeout(self.timeout, connect_async(handshake))
+        let connect =
+            connect_async_tls_with_config(handshake, None, false, Some(tls::websocket_connector()));
+        let (socket, _) = tokio::time::timeout(self.timeout, connect)
             .await
             .map_err(|_| failure(Outcome::Unavailable))?
             .map_err(|_| failure(Outcome::Unavailable))?;

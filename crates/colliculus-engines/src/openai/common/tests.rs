@@ -1,6 +1,5 @@
 use super::*;
 use cortexkit_role_media::jobs::{ImageOutput, SynthesizeOutput, VideoOutput};
-use rustls::{ClientConfig, NamedGroup, RootCertStore};
 
 #[test]
 fn the_header_carries_each_schemes_prefix_and_an_unknown_scheme_sends_nothing() {
@@ -29,22 +28,13 @@ fn the_header_carries_each_schemes_prefix_and_an_unknown_scheme_sends_nothing() 
     assert!(header(AuthScheme::Unsupported).is_err());
 }
 
-#[test]
-fn vendor_tls_prefers_hybrid_key_exchange_with_x25519_fallback() {
-    let _client = client();
-    // The HTTPS and WebSocket clients both use the process default provider.
-    // Trust roots do not affect its key exchange groups.
-    let config = ClientConfig::builder()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-    let groups = &config.crypto_provider().kx_groups;
-    assert_eq!(
-        groups.first().map(|group| group.name()),
-        Some(NamedGroup::X25519MLKEM768)
-    );
-    assert!(groups
-        .iter()
-        .any(|group| group.name() == NamedGroup::X25519));
+#[tokio::test]
+async fn vendor_tls_prefers_hybrid_key_exchange_with_x25519_fallback() {
+    let hello = crate::tls::tests::hello(|address| async move {
+        let _ = client().get(format!("https://{address}/")).send().await;
+    })
+    .await;
+    hello.assert_prefers_hybrid_key_exchange();
 }
 
 #[test]
