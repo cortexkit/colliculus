@@ -997,7 +997,7 @@ async fn tool_provider_request(
 }
 
 #[tokio::test]
-async fn tool_views_serves_a_bare_hand_off_view() {
+async fn tool_views_serves_the_hand_off_and_call_views() {
     use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
 
     let daemon = Daemon::new().await;
@@ -1006,8 +1006,9 @@ async fn tool_views_serves_a_bare_hand_off_view() {
     bind_tool_provider(&mut stream).await;
 
     let pin = "nv1:colliculus:hand_off:1";
+    let call = "nv1:colliculus:call:1";
     let unknown = "nv1:another-writer:hand_off:1";
-    let request = ViewsRequest::new(vec![pin.into(), unknown.into()]);
+    let request = ViewsRequest::new(vec![pin.into(), call.into(), unknown.into()]);
     let response = tool_provider_request(&mut stream, 100, "tool.views", json!(request)).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let reply: ViewsReply = serde_json::from_slice(&response.body).unwrap();
@@ -1039,6 +1040,30 @@ async fn tool_views_serves_a_bare_hand_off_view() {
         view.template.page["source"],
         "<TextContent text={input.said} />\n"
     );
+
+    let ViewEntry::Notice(card) = &reply.views[call] else {
+        panic!("expected a notice view")
+    };
+    card.check_pin("colliculus", call).unwrap();
+    assert_eq!(card.template_revision, 1);
+    let schema = &card.notice.data_schema;
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["lines"]["items"]["properties"]["who"]["enum"],
+        json!(["person", "fonso"])
+    );
+    // Only the camera may be unknown.
+    let members = schema["properties"].as_object().unwrap().keys();
+    let required = schema["required"].as_array().unwrap();
+    assert_eq!(
+        members
+            .filter(|name| !required.contains(&json!(name)))
+            .collect::<Vec<_>>(),
+        ["camera"]
+    );
+    for template in [&card.template.row, &card.template.page] {
+        assert_eq!(template["catalog"], view.template.row["catalog"]);
+    }
 
     let response = tool_provider_request(
         &mut stream,

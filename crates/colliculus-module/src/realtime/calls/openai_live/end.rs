@@ -4,13 +4,33 @@
 
 use super::{
     binding,
-    ending::{add_camera_time, EndCause},
+    ending::{add_camera_time, EndCause, TRANSCRIPT_LOST},
     token::close,
     *,
 };
-use crate::realtime::observations::Observations;
+use crate::realtime::{
+    notice::{self, Conversation},
+    observations::Observations,
+};
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd};
 use cortexkit_role_media::handoff::hand_off_send_id;
+
+/// What an ended call sends the Fonso: the transcript message, and the
+/// conversation for the call's card.
+pub(super) struct EndTranscript {
+    pub(super) message: String,
+    pub(super) conversation: Conversation,
+}
+
+impl EndTranscript {
+    /// After a restart: neither the lines nor the hand-offs were kept.
+    pub(super) fn lost() -> Self {
+        Self {
+            message: TRANSCRIPT_LOST.into(),
+            conversation: Conversation::default(),
+        }
+    }
+}
 
 impl Calls {
     /// Ends at once a call that no task drives: one whose server connection
@@ -79,7 +99,7 @@ impl Calls {
     pub(super) fn resume_openai_live_teardown(
         self: &Arc<Self>,
         record: Record,
-        transcript: Option<String>,
+        transcript: Option<EndTranscript>,
     ) {
         let Work::OpenaiLive(binding) = &record.work else {
             return;
@@ -118,9 +138,9 @@ impl Calls {
             };
             let transcript = async {
                 if binding.transcript_pending {
-                    if let Some(message) = &transcript {
+                    if let Some(transcript) = &transcript {
                         service
-                            .send_openai_live_transcript(&record, &binding.agent_id, message)
+                            .send_openai_live_transcript(&record, &binding, transcript)
                             .await;
                     }
                     service.complete_openai_live_duty(&record, OpenaiLiveDuty::Transcript);
@@ -132,23 +152,40 @@ impl Calls {
 
     /// Sends the end-of-call transcript to the Fonso's head session. The
     /// send id is fixed per call, so a send repeated after a restart is the
-    /// same send to the runner. Only the outcome code is logged.
-    async fn send_openai_live_transcript(&self, record: &Record, agent_id: &str, message: &str) {
+    /// same send to the runner. The call's card record goes out first, on its
+    /// own short deadline. Only the outcome code is logged.
+    async fn send_openai_live_transcript(
+        &self,
+        record: &Record,
+        binding: &OpenaiLiveBinding,
+        transcript: &EndTranscript,
+    ) {
+        let agent_id = binding.agent_id.as_str();
         let call_id = record.usage.call_id.as_deref().unwrap_or_default();
         let first = hand_off_send_id(call_id, &record.usage.principal, 0);
         let prefix = first
             .rsplit_once('-')
             .map_or(first.as_str(), |(prefix, _)| prefix);
         let send_id = format!("{prefix}-end");
+        let camera = binding.video_ms.map(|ms| ms > 0);
+        let card = notice::from_call(&record.usage, camera, &transcript.conversation);
         let send = async {
             let Some(front) = &self.front else {
                 return "no_front";
             };
-            let Ok(Some(head)) = front.directory.locate_head(agent_id).await else {
-                return "no_head";
+            let located =
+                tokio::time::timeout(self.timeout(), front.directory.locate_head(agent_id));
+            let head = match located.await {
+                Ok(Ok(Some(head))) => head,
+                Ok(_) => return "no_head",
+                Err(_) => return "timeout",
             };
-            match handoffs::send_transcript(&(front.runner)(&head), message, &send_id).await {
-                Ok(reply)
+            let display = Some(&front.notice_display);
+            handoffs::write_call_record(display, &head, call_id, &send_id, &card).await;
+            let runner = (front.runner)(&head);
+            let sent = handoffs::send_transcript(&runner, &transcript.message, &send_id);
+            match tokio::time::timeout(self.timeout(), sent).await {
+                Ok(Ok(reply))
                     if matches!(
                         reply.state.as_str(),
                         "pending" | "active" | "finished" | "paused"
@@ -156,13 +193,12 @@ impl Calls {
                 {
                     "accepted"
                 }
-                Ok(_) => "not_accepted",
-                Err(_) => "send_failed",
+                Ok(Ok(_)) => "not_accepted",
+                Ok(Err(_)) => "send_failed",
+                Err(_) => "timeout",
             }
         };
-        let code = tokio::time::timeout(self.timeout(), send)
-            .await
-            .unwrap_or("timeout");
+        let code = send.await;
         tracing::info!(call_id, agent_id, send_id, code, "GPT-Live transcript send");
     }
 

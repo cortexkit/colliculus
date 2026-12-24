@@ -101,7 +101,7 @@ fn services_with_options(
             context: context.clone(),
             runner: Arc::new(move |_| runner.client(std::time::Duration::from_secs(1))),
             leases: fixtures.inputs.clone(),
-            notice_display: Arc::new(colliculus_module::peers::fake::RunnerFake::new()),
+            notice_display: Arc::new(fixtures.display.clone()),
         }),
         stream_engines: inject.then(|| {
             facts

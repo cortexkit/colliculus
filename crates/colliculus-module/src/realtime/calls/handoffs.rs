@@ -7,6 +7,7 @@ use crate::{
     realtime::notice,
     service::routing_transport::ROUTE_OPEN_BUDGET,
 };
+use colliculus_core::context::HeadSession;
 use cortexkit_role_llm_runner::{
     capabilities,
     delivery_order::{DeliveryOrder, Mode},
@@ -49,6 +50,8 @@ struct Sent {
     call: String,
     items: Vec<String>,
     state: watch::Receiver<State>,
+    /// The send id the runner accepted last: a resend goes out under a new one.
+    accepted: Arc<Mutex<Option<String>>>,
     at: Instant,
     answered: bool,
 }
@@ -106,7 +109,12 @@ impl HandOffs {
             let notice = notice::from_words(&words);
             self.claimed.extend(items.iter().cloned());
             let (state, receiver) = watch::channel(State::Sending);
-            let state = Progress(state, self.changed.clone());
+            let accepted = Arc::new(Mutex::new(None));
+            let state = Progress {
+                state,
+                accepted: accepted.clone(),
+                changed: self.changed.clone(),
+            };
             let call = window.call.clone();
             let live = live.clone();
             self.tasks.push(Box::pin(async move {
@@ -126,6 +134,7 @@ impl HandOffs {
                 call: window.call,
                 items,
                 state: receiver,
+                accepted,
                 at: window.at,
                 answered: false,
             });
@@ -161,12 +170,22 @@ impl HandOffs {
         }
     }
 
+    /// The tool calls whose words reached the Fonso.
     pub fn passed(&self) -> HashSet<String> {
+        self.delivered().map(|send| send.call.clone()).collect()
+    }
+
+    /// The send ids of the messages that carried those words, in order.
+    pub fn passed_on(&self) -> Vec<String> {
+        self.delivered()
+            .filter_map(|send| send.accepted.lock().unwrap().clone())
+            .collect()
+    }
+
+    fn delivered(&self) -> impl Iterator<Item = &Sent> {
         self.sent
             .iter()
             .filter(|send| matches!(*send.state.borrow(), State::Pending | State::Delivered))
-            .map(|send| send.call.clone())
-            .collect()
     }
 
     pub async fn next(&mut self) -> Option<(String, Outcome)> {
@@ -182,11 +201,15 @@ impl HandOffs {
     }
 }
 
-pub(super) struct Progress(watch::Sender<State>, Arc<Notify>);
+struct Progress {
+    state: watch::Sender<State>,
+    accepted: Arc<Mutex<Option<String>>>,
+    changed: Arc<Notify>,
+}
 impl Progress {
     fn send_replace(&self, state: State) {
-        self.0.send_replace(state);
-        self.1.notify_one();
+        self.state.send_replace(state);
+        self.changed.notify_one();
     }
 }
 
@@ -204,27 +227,42 @@ fn yield_refused(error: &RunnerError) -> bool {
 
 enum VoiceSend<'a> {
     HandOff(&'a NoticeBody),
-    EndTranscript,
+    EndTranscript(&'a NoticeBody),
 }
 
+/// Writes the display record of a message about to be sent, within its own
+/// short deadline. An error is the code to log; the message goes out anyway.
 async fn write_notice(
     display: Option<&Arc<dyn crate::peers::PeerTransport>>,
-    target: &front::Fork,
+    target: &HeadSession,
     id: &str,
     body: &NoticeBody,
-) {
+) -> Result<(), &'static str> {
     let result = async {
         let peer = display.ok_or(PeerError::Unavailable)?;
-        notice::write(peer.as_ref(), &target.target, id, body.clone()).await
+        notice::write(peer.as_ref(), target, id, body.clone()).await
     };
-    let code = match tokio::time::timeout(ROUTE_OPEN_BUDGET, result).await {
-        Ok(Ok(_)) => return,
-        Ok(Err(PeerError::Unavailable)) => "peer_unavailable",
-        Ok(Err(PeerError::InvalidReply)) => "invalid_reply",
-        Ok(Err(PeerError::Refused(_))) => "peer_refused",
-        Err(_) => "timeout",
-    };
-    tracing::warn!(code, "voice handoff notice write failed");
+    match tokio::time::timeout(ROUTE_OPEN_BUDGET, result).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(PeerError::Unavailable)) => Err("peer_unavailable"),
+        Ok(Err(PeerError::InvalidReply)) => Err("invalid_reply"),
+        Ok(Err(PeerError::Refused(_))) => Err("peer_refused"),
+        Err(_) => Err("timeout"),
+    }
+}
+
+/// Writes an ended call's card record under the id its end-of-call message
+/// is about to be sent with.
+pub(super) async fn write_call_record(
+    display: Option<&Arc<dyn crate::peers::PeerTransport>>,
+    target: &HeadSession,
+    call_id: &str,
+    send_id: &str,
+    record: &NoticeBody,
+) {
+    if let Err(code) = write_notice(display, target, send_id, record).await {
+        tracing::warn!(call_id, send_id, code, "voice call record write failed");
+    }
 }
 
 enum DeliveryCall<'a> {
@@ -274,7 +312,8 @@ fn next_step() -> DeliveryOrder {
 
 /// Sends an ended call's transcript so that a busy agent has it at its next
 /// step. A runner that refuses that delivery gets the transcript for the turn
-/// after the running one. A refusal writes nothing, so the send id is still free.
+/// after the running one. A refusal writes nothing, so the send id is still free,
+/// and the record written under it serves either send.
 pub(super) async fn send_transcript(
     runner: &RunnerClient,
     message: &str,
@@ -301,27 +340,24 @@ async fn deliver(
     mode: VoiceSend<'_>,
     progress: Option<Progress>,
 ) -> Outcome {
-    let (call_id, agent_id, yield_refused_flag, display, gemini) = match call {
+    let (call_id, agent_id, yield_refused_flag, display) = match call {
         DeliveryCall::OpenAi(live) => (
             live.log.call_id.as_str(),
             live.log.agent_id.as_str(),
             &live.yield_refused,
             live.notice_display.as_ref(),
-            None,
         ),
         DeliveryCall::Gemini(delivery) => (
             delivery.call_id(),
             delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
-            Some(delivery),
         ),
         DeliveryCall::OpenaiLive(delivery) => (
             delivery.call_id(),
             delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
-            None,
         ),
     };
     let state = |state| {
@@ -329,8 +365,26 @@ async fn deliver(
             progress.send_replace(state);
         }
     };
-    let failed =
-        |id: &str, reason: &str| gemini.is_none_or(|delivery| delivery.attempt_failed(id, reason));
+    let accepted = |id: &str, delivered: State| {
+        if let Some(progress) = &progress {
+            *progress.accepted.lock().unwrap() = Some(id.to_owned());
+        }
+        state(delivered);
+        match &call {
+            DeliveryCall::OpenAi(_) => {}
+            DeliveryCall::Gemini(delivery) => delivery.accepted(id),
+            DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id),
+        }
+    };
+    // Whether the failure could be recorded.
+    let failed = |id: &str, reason: &str| match &call {
+        DeliveryCall::OpenAi(_) => true,
+        DeliveryCall::Gemini(delivery) => delivery.attempt_failed(id, reason),
+        DeliveryCall::OpenaiLive(delivery) => {
+            delivery.attempt_failed();
+            true
+        }
+    };
     let terminal = |send_id: &str, agent_id: &str, outcome: Outcome, reason: &str| {
         let outcome_name = match outcome {
             Outcome::Clean => "Clean",
@@ -385,11 +439,19 @@ async fn deliver(
                         "delivery_order_unsupported",
                     );
                 }
-                write_notice(display, &target, &id, notice).await;
+                if let Err(code) = write_notice(display, &target.target, &id, notice).await {
+                    tracing::warn!(code, "voice handoff notice write failed");
+                }
                 request.with_delivery_order(&next_step())
             }
-            VoiceSend::EndTranscript if transcript_waits => request.with_delivery(Delivery::Queue),
-            VoiceSend::EndTranscript => request.with_delivery_order(&next_step()),
+            VoiceSend::EndTranscript(record) => {
+                write_call_record(display, &target.target, call_id, &id, record).await;
+                if transcript_waits {
+                    request.with_delivery(Delivery::Queue)
+                } else {
+                    request.with_delivery_order(&next_step())
+                }
+            }
         };
         tracing::info!(
             call_id,
@@ -453,7 +515,7 @@ async fn deliver(
                 Ok(Err(error))
                     if code(&error).is_some()
                         && !unknown
-                        && matches!(mode, VoiceSend::EndTranscript)
+                        && matches!(mode, VoiceSend::EndTranscript(_))
                         && !transcript_waits =>
                 {
                     transcript_waits = true;
@@ -539,13 +601,7 @@ async fn deliver(
                     break;
                 }
                 "active" | "finished" | "paused" => {
-                    state(State::Delivered);
-                    if let Some(delivery) = gemini {
-                        delivery.accepted(&id);
-                    }
-                    if let DeliveryCall::OpenaiLive(delivery) = call {
-                        delivery.accepted();
-                    }
+                    accepted(&id, State::Delivered);
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
                         return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
@@ -576,13 +632,7 @@ async fn deliver(
                     }
                 }
                 "pending" => {
-                    state(State::Pending);
-                    if let Some(delivery) = gemini {
-                        delivery.accepted(&id);
-                    }
-                    if let DeliveryCall::OpenaiLive(delivery) = call {
-                        delivery.accepted();
-                    }
+                    accepted(&id, State::Pending);
                 }
                 _ => {
                     state(State::Unknown);
@@ -605,11 +655,16 @@ async fn deliver(
     Outcome::Failed
 }
 
-pub(super) async fn end(live: Arc<Live>, call: String, principal: String, message: String) {
+/// Sends an ended call's transcript, with `record` for its card.
+pub(super) async fn end(
+    live: Arc<Live>,
+    call: String,
+    principal: String,
+    message: String,
+    record: NoticeBody,
+) {
     let prefix = hand_off_send_id(&call, &principal, 0);
     let prefix = prefix.rsplit_once('-').unwrap().0;
-    let (state, _) = watch::channel(State::Sending);
-    let state = Progress(state, Arc::new(Notify::new()));
     let send_id = format!("{prefix}-end");
     let result = tokio::time::timeout(
         Duration::from_secs(90),
@@ -617,8 +672,8 @@ pub(super) async fn end(live: Arc<Live>, call: String, principal: String, messag
             DeliveryCall::OpenAi(&live),
             send_id.clone(),
             message,
-            VoiceSend::EndTranscript,
-            Some(state),
+            VoiceSend::EndTranscript(&record),
+            None,
         ),
     )
     .await;

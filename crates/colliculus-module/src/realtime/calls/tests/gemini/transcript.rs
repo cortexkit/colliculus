@@ -160,7 +160,10 @@ async fn until(bound: Duration, mut condition: impl FnMut() -> bool) {
 
 #[tokio::test(start_paused = true)]
 async fn gemini_transcript_freezes_a_pending_handoff_before_sending_and_purges_even_on_refusal() {
-    let (f, runner) = fixture();
+    let (mut f, runner) = fixture();
+    let display = RunnerFake::new();
+    let front = Arc::get_mut(&mut f.f.calls).unwrap().front.as_mut();
+    front.unwrap().notice_display = Arc::new(display.clone());
     attach(&f).await;
     report(&f);
     let entered = Arc::new(Notify::new());
@@ -195,6 +198,26 @@ async fn gemini_transcript_freezes_a_pending_handoff_before_sending_and_purges_e
 
     let sent = sends(&runner);
     assert_eq!(sent.len(), 2);
+    let cards: Vec<Value> = display
+        .calls()
+        .into_iter()
+        .map(|call| call.params)
+        .filter(|params| params["body"]["view"] == "call:1")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["send_id"], sent[1]["send_id"]);
+    let usage = f.vendor.row().usage;
+    assert_eq!(
+        cards[0]["body"]["data"],
+        json!({
+            "call_id": CALL,
+            "started_at_ms": usage.started_at_ms,
+            "duration_ms": usage.finished_at_ms - usage.started_at_ms,
+            "lines": [{"who": "person", "text": PERSON}, {"who": "fonso", "text": VOICE}],
+            "omitted_lines": 0,
+            "passed_on": [sent[0]["send_id"]],
+        })
+    );
     let text = sent[1]["prompt"].as_str().unwrap();
     assert!(text.contains(&format!("> the person [passed]: {PERSON}")));
     assert!(text.contains(&format!("> voice front: {VOICE}")));
@@ -271,6 +294,9 @@ fn restart(f: &TokenFixture, store: Arc<Mutex<Store>>) -> Arc<Calls> {
 #[tokio::test(start_paused = true)]
 async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_without_resending() {
     let (mut f, head) = fixture();
+    let display = RunnerFake::new();
+    let front = Arc::get_mut(&mut f.f.calls).unwrap().front.as_mut();
+    front.unwrap().notice_display = Arc::new(display.clone());
     let next_head = RunnerFake::new();
     let original = head.clone();
     let next = next_head.clone();
@@ -357,6 +383,10 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
     assert!(sends(&next_head).is_empty());
     let sent = sends(&head);
     assert_eq!(sent.len(), 1);
+    // The card names the attempt that arrived, not the one that was refused.
+    let [card] = display.calls().try_into().unwrap();
+    assert_eq!(card.params["send_id"], sent[0]["send_id"]);
+    assert_eq!(card.params["body"]["data"]["passed_on"], json!([retry]));
     assert!(sent[0]["prompt"]
         .as_str()
         .unwrap()

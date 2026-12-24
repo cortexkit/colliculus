@@ -1,0 +1,43 @@
+{
+  "arguments": {
+    "body": {
+      "data": {
+        "call_id": "example-gpt-live-call",
+        "camera": true,
+        "duration_ms": 45250,
+        "lines": [
+          {
+            "text": "Is the release ready?",
+            "who": "person"
+          },
+          {
+            "text": "Yes, it's been ready since this morning.",
+            "who": "fonso"
+          },
+          {
+            "text": "Then please publish it.",
+            "who": "person"
+          },
+          {
+            "text": "I've passed it on. \"Publish\" it is.",
+            "who": "fonso"
+          }
+        ],
+        "omitted_lines": 0,
+        "passed_on": [
+          "vf-0a0fe00a0fa784142c9913fd7b2d0147c81f10f46e250adfcf299c240e278f79-1"
+        ],
+        "started_at_ms": 1800000000000
+      },
+      "view": "call:1"
+    },
+    "kind": "notice",
+    "runner": {
+      "kind": "reserved",
+      "module_id": "invented-runner"
+    },
+    "send_id": "vf-0a0fe00a0fa784142c9913fd7b2d0147c81f10f46e250adfcf299c240e278f79-end",
+    "session": "invented-head"
+  },
+  "name": "display.write"
+}

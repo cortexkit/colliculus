@@ -6,7 +6,8 @@
 
 use super::{
     binding,
-    ending::{add_camera_time, EndCause, Ending, TRANSCRIPT_LOST},
+    end::EndTranscript,
+    ending::{add_camera_time, EndCause, Ending},
     token::JOIN_WINDOW,
     *,
 };
@@ -18,7 +19,7 @@ impl Calls {
         record: Record,
     ) -> Result<(), Refusal> {
         if record.terminal {
-            self.resume_openai_live_teardown(record, Some(TRANSCRIPT_LOST.into()));
+            self.resume_openai_live_teardown(record, Some(EndTranscript::lost()));
             return Ok(());
         }
         let attached = binding(&record)?.attached.clone();
@@ -89,7 +90,7 @@ impl Calls {
                     &ending,
                     &EndCause::Restart,
                     settled,
-                    Some(TRANSCRIPT_LOST.into()),
+                    Some(EndTranscript::lost()),
                 )
                 .await;
         });

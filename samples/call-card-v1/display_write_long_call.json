@@ -1,0 +1,1088 @@
+{
+  "arguments": {
+    "body": {
+      "data": {
+        "call_id": "example-gpt-live-call",
+        "duration_ms": 40000,
+        "lines": [
+          {
+            "text": "What about chapter 68?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 68 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 69?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 69 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 70?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 70 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 71?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 71 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 72?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 72 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 73?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 73 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 74?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 74 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 75?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 75 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 76?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 76 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 77?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 77 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 78?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 78 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 79?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 79 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 80?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 80 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 81?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 81 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 82?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 82 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 83?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 83 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 84?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 84 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 85?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 85 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 86?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 86 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 87?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 87 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 88?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 88 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 89?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 89 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 90?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 90 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 91?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 91 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 92?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 92 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 93?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 93 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 94?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 94 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 95?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 95 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 96?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 96 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 97?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 97 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 98?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 98 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 99?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 99 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 100?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 100 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 101?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 101 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 102?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 102 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 103?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 103 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 104?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 104 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 105?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 105 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 106?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 106 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 107?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 107 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 108?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 108 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 109?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 109 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 110?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 110 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 111?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 111 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 112?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 112 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 113?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 113 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 114?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 114 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 115?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 115 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 116?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 116 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 117?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 117 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 118?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 118 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 119?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 119 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 120?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 120 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 121?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 121 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 122?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 122 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 123?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 123 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 124?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 124 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 125?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 125 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 126?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 126 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 127?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 127 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 128?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 128 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 129?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 129 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 130?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 130 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 131?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 131 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 132?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 132 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 133?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 133 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 134?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 134 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 135?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 135 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 136?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 136 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 137?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 137 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 138?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 138 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 139?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 139 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 140?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 140 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 141?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 141 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 142?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 142 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 143?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 143 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 144?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 144 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 145?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 145 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 146?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 146 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 147?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 147 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 148?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 148 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 149?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 149 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 150?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 150 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 151?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 151 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 152?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 152 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 153?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 153 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 154?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 154 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 155?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 155 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 156?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 156 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 157?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 157 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 158?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 158 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 159?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 159 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 160?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 160 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 161?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 161 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 162?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 162 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 163?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 163 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 164?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 164 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 165?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 165 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 166?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 166 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 167?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 167 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 168?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 168 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 169?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 169 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 170?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 170 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 171?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 171 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 172?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 172 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 173?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 173 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 174?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 174 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 175?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 175 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 176?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 176 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 177?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 177 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 178?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 178 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 179?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 179 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 180?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 180 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 181?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 181 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 182?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 182 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 183?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 183 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 184?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 184 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 185?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 185 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 186?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 186 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 187?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 187 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 188?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 188 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 189?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 189 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 190?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 190 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 191?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 191 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 192?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 192 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 193?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 193 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 194?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 194 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 195?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 195 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 196?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 196 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 197?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 197 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 198?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 198 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 199?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 199 is done, and the next one is open.",
+            "who": "fonso"
+          },
+          {
+            "text": "What about chapter 200?",
+            "who": "person"
+          },
+          {
+            "text": "Chapter 200 is done, and the next one is open.",
+            "who": "fonso"
+          }
+        ],
+        "omitted_lines": 134,
+        "passed_on": [],
+        "started_at_ms": 1800000000000
+      },
+      "view": "call:1"
+    },
+    "kind": "notice",
+    "runner": {
+      "kind": "reserved",
+      "module_id": "invented-runner"
+    },
+    "send_id": "vf-0a0fe00a0fa784142c9913fd7b2d0147c81f10f46e250adfcf299c240e278f79-end",
+    "session": "invented-head"
+  },
+  "name": "display.write"
+}
