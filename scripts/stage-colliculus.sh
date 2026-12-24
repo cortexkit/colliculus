@@ -5,12 +5,14 @@ set -euo pipefail
 refuse() { printf 'REFUSED: %s\n' "$*" >&2; exit 1; }
 usage() {
   printf '%s\n' \
-    'Usage: scripts/stage-colliculus.sh [--dry-run] [--staging-dir DIR]' \
+    'Usage: scripts/stage-colliculus.sh [--dry-run] [--staging-dir DIR] [--program FILE]' \
+    '--program takes a macOS arm64 program already built from HEAD, for example by the release workflow, and compiles nothing.' \
     'Signs ad hoc with hardened runtime; never installs the candidate or pushes Git commits.' \
     '--dry-run skips deployment signing and uses a separate dry-run subdirectory.'
 }
 
 dry_run=0
+program_file=
 staging_dir=${COLLICULUS_STAGING_DIR:-}
 while (($#)); do
   case "$1" in
@@ -18,6 +20,9 @@ while (($#)); do
     --staging-dir)
       (($# >= 2)) && [[ -n "$2" ]] || refuse '--staging-dir needs a directory'
       staging_dir=$2; shift 2 ;;
+    --program)
+      (($# >= 2)) && [[ -f "$2" ]] || refuse '--program needs a file'
+      program_file=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2"); shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) refuse "unknown argument: $1" ;;
   esac
@@ -42,15 +47,21 @@ if (( dry_run )); then
   mkdir -p "$staging_dir"
 fi
 
-# Use an empty target directory so staging rebuilds instead of reusing a cached executable.
+# Use an empty directory so that a build never reuses a cached executable.
 mkdir -p "$root/target"
 build_dir=$(mktemp -d "$root/target/stage-colliculus.XXXXXX")
 cleanup() { rm -rf "$build_dir"; }
 trap cleanup EXIT
-printf 'Rebuilding %s in fresh target directory %s\n' "$revision" "$build_dir"
-CARGO_TARGET_DIR="$build_dir" CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
-  cargo build --release --locked --package colliculus-module --bin ck-colliculus
 candidate=$build_dir/release/ck-colliculus
+if [[ -n $program_file ]]; then
+  mkdir "$build_dir/release"
+  cp "$program_file" "$candidate"
+  chmod 755 "$candidate"
+else
+  printf 'Rebuilding %s in fresh target directory %s\n' "$revision" "$build_dir"
+  CARGO_TARGET_DIR="$build_dir" CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
+    cargo build --release --locked --package colliculus-module --bin ck-colliculus
+fi
 
 [[ -z $(git status --porcelain --untracked-files=normal) && $(git rev-parse HEAD) == "$revision" ]] || refuse 'source changed during the build'
 version=$("$candidate" --version)
