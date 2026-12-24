@@ -3,14 +3,12 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const FILES: [&str; 10] = [
+const FILES: [&str; 8] = [
     "call-key-unchecked.json",
     "call-key-withdrawn.json",
     "computer-dictation-ended.json",
     "gemini-call-ended.json",
     "gpt-live-call-ended.json",
-    "openai-call-ended.json",
-    "phone-dictation-ended.json",
     "voice-message-failed.json",
     "voice-message-unchecked.json",
     "voice-message-withdrawn.json",

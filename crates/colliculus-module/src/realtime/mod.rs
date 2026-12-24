@@ -15,7 +15,7 @@ pub use streams::{StreamCall, StreamInputs, Streams};
 
 use async_trait::async_trait;
 use cortexkit_role_media::{
-    errors::{Refusal, RefusalClass, RefusalDetail},
+    errors::{self, Refusal, RefusalClass, RefusalDetail},
     realtime::TokenRequest,
 };
 
@@ -65,6 +65,13 @@ pub async fn check_token(
 ) -> Result<(), Refusal> {
     checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
+    check_token_members(request)?;
+    checks.members(&request.agent_id).await
+}
+
+/// A purpose the contract doesn't define is refused here, with the invalid
+/// members: before any key, admission or cost, and without using up the call id.
+fn check_token_members(request: &TokenRequest) -> Result<(), Refusal> {
     for (value, field) in [
         (&request.call_id, "call_id"),
         (&request.agent_id, "agent_id"),
@@ -72,15 +79,20 @@ pub async fn check_token(
     ] {
         cortexkit_role_media::check_caller_id(value, field).map_err(|_| audio::invalid(field))?;
     }
-    checks.members(&request.agent_id).await?;
-    Ok(())
+    request.validate().map_err(|error| {
+        if error.code == "unsupported" {
+            errors::purpose_unsupported()
+        } else {
+            audio::invalid(error.field.as_deref().unwrap_or("params"))
+        }
+    })
 }
 
 pub(crate) fn unsupported() -> Refusal {
     permanent("unsupported")
 }
 
-/// Why a running call or dictation ends when Model Catalog withdraws its data.
+/// Why a running call or live dictation ends when Model Catalog withdraws its data.
 fn withdrawn_failure() -> cortexkit_role_media::errors::Failure {
     crate::attempt::outcome::refusal(crate::catalog::unavailable(
         crate::catalog::WITHDRAWN_REASON,

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     peers::{bus::wakes::Wake, PeerTransport},
-    realtime::calls::{front, handoffs, reply::VoiceReply, runtime, Calls},
+    realtime::calls::{front, handoffs, quick_question::quick_question, reply::VoiceReply, Calls},
 };
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
 use cortexkit_role_media::handoff::hand_off_send_id;
@@ -43,7 +43,7 @@ pub(super) enum Lookup {
 
 /// Asks the quick-question copy about the person's words.
 pub(super) async fn lookup(fork: &front::Fork, ask_id: &str, words: &str) -> Lookup {
-    let (mut request, _) = runtime::quick_question(fork, ask_id, words);
+    let mut request = quick_question(fork, ask_id, words);
     match request.framing.as_mut() {
         Some(framing) => {
             framing.push('\n');
@@ -54,7 +54,7 @@ pub(super) async fn lookup(fork: &front::Fork, ask_id: &str, words: &str) -> Loo
     let reply = tokio::time::timeout(LOOKUP_WINDOW, async {
         loop {
             match fork.runner.fork_ask(request.clone()).await {
-                Err(error) if runtime::refusal_code(&error) == Some("fork_busy") => {
+                Err(error) if error.refusal_code() == Some("fork_busy") => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 reply => break reply,
@@ -279,7 +279,11 @@ impl Calls {
 
     /// A turn or board change of a GPT-Live call's agent: the call's
     /// connection task reads what is new and sends it as a background note.
-    pub(in crate::realtime) fn openai_live_bus_wake(&self, wake: &Wake) {
+    pub(crate) fn bus_wake(&self, wake: &Wake) {
+        // The voice holds no memories, so a memory change needs no read.
+        if matches!(wake, Wake::Memory | Wake::Catalog | Wake::CatalogTrust) {
+            return;
+        }
         for live in self.openai_live.lock().unwrap().values() {
             if *live.stop.borrow() || !wake.matches(&live.fork.agent, &live.fork.target) {
                 continue;

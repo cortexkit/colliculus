@@ -325,7 +325,8 @@ async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() 
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp = TcpStream::connect(listener.local_addr().unwrap())
+    let port = listener.local_addr().unwrap().port();
+    let tcp = cortexkit_tls::proxy::connect("ws", "127.0.0.1", port)
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();

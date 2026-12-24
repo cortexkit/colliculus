@@ -27,9 +27,8 @@ const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 pub(super) const CALL: &str = "example-gpt-live-call";
 const MODEL: &str = "gpt-live-1.2";
-/// A realtime model on the default `openai_realtime` protocol, for the call
-/// that may not report camera time.
-const OTHER_MODEL: &str = "example-realtime";
+/// A model on the other protocol, for the call that may not report camera time.
+const OTHER_MODEL: &str = "gemini-live-1";
 const OTHER_CALL: &str = "example-realtime-call";
 const DECISION: &str = "example-routing-decision";
 /// The fixture vendor numbers the sessions it creates; every call here is the
@@ -85,14 +84,15 @@ fn realtime_engine(provider: &str, model: &str) -> Engine {
 }
 
 pub(super) async fn subject() -> Harness {
+    subject_with(MODEL).await
+}
+
+async fn subject_with(model: &str) -> Harness {
     // A fixed feed id keeps the served usage pages reproducible.
     let subject = Harness::with_sample_feed_id(FEED).await.unwrap();
     subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
     subject
-        .configure_engines(vec![
-            realtime_engine("fixture", MODEL),
-            realtime_engine("fixture", OTHER_MODEL),
-        ])
+        .configure_engines(vec![realtime_engine("fixture", model)])
         .await
         .unwrap();
     subject
@@ -180,7 +180,7 @@ pub(super) async fn mint(subject: &Harness, tag: &str, offer: String) -> (Exchan
     assert!(body.get("token").is_none() && body.get("token_ref").is_none());
     let token: TokenAnswer = serde_json::from_value(body).unwrap();
     token.validate().unwrap();
-    assert_eq!(token.protocol, Some(CallProtocol::OpenAiLive));
+    assert_eq!(token.protocol, CallProtocol::OpenAiLive);
     assert_eq!(token.vendor_session_id.as_deref(), Some(SESSION));
     (sample, token)
 }
@@ -344,7 +344,7 @@ async fn token_refusals(served: &mut Served) {
     .await;
     refused(&missing, "invalid_params", Some("offer_sdp"));
     let mut other = request(Some(offer("1")));
-    other["protocols"] = json!([CallProtocol::OpenAiRealtime]);
+    other["protocols"] = json!([CallProtocol::GeminiLive]);
     let unsupported = exchange(
         &subject,
         "token_protocol_unsupported",
@@ -421,40 +421,27 @@ async fn standby_call(served: &mut Served) {
         .push(("call_with_standby.json".into(), page));
 }
 
-/// Camera time is a GPT-Live report: an `openai_realtime` call refuses it.
+/// Camera time is a GPT-Live report: a `gemini_live` call refuses it.
 async fn other_protocol(served: &mut Served) {
-    let subject = subject().await;
-    let token = subject
-        .call_as_scoped(
-            PRINCIPAL,
-            Some(&phone()),
-            Request::new(
-                "realtime.token",
-                json!({"call_id":OTHER_CALL,"agent_id":AGENT,"purpose":"dictation",
-                    "model":OTHER_MODEL,"decision_id":DECISION}),
-            ),
-        )
-        .await
-        .unwrap();
-    let token_ref = token["result"]["token_ref"].as_str().unwrap().to_owned();
-    vendor(&subject).open_session(
-        "example-realtime-session",
-        &token_ref,
-        json!([{"role":"input_audio","unit":"second","quantity":"1","measure":"billed",
-            "source":"vendor_reply"}]),
-    );
-    subject
-        .call_as_scoped(
-            PRINCIPAL,
-            Some(&phone()),
-            Request::new(
-                "realtime.call_started",
-                json!({"call_id":OTHER_CALL,"token_ref":token_ref,
-                    "vendor_session_id":"example-realtime-session"}),
-            ),
-        )
-        .await
-        .unwrap();
+    let subject = subject_with(OTHER_MODEL).await;
+    let token = exchange(
+        &subject,
+        "other_protocol_setup",
+        "realtime.token",
+        json!({"call_id":OTHER_CALL,"agent_id":AGENT,"purpose":"voice_front",
+            "model":OTHER_MODEL,"decision_id":DECISION,"protocols":[CallProtocol::GeminiLive]}),
+    )
+    .await;
+    let token = result(&token);
+    let started = exchange(
+        &subject,
+        "other_protocol_attach",
+        "realtime.call_started",
+        json!({"call_id":OTHER_CALL,"token_ref":token["token_ref"],
+            "vendor_session_id":token["interaction_id"]}),
+    )
+    .await;
+    result(&started);
     let sample = exchange(
         &subject,
         "call_ended_video_other_protocol",

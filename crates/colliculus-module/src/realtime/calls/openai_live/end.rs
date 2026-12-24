@@ -213,7 +213,7 @@ impl Calls {
                     Ok(Ok(_)) => true,
                     // The runner may have accepted the end before a crash.
                     Ok(Err(error)) => {
-                        matches!(runtime::error_kind(&error), "fork_ended" | "unknown_fork")
+                        matches!(error.kind(), "fork_ended" | "unknown_fork")
                     }
                     Err(_) => false,
                 };

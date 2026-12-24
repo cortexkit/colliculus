@@ -431,21 +431,10 @@ async fn relay_refuses_other_protocols_and_purposes_without_mutation() {
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let handler = f.handler(60_000).await;
     routed_token(&handler, request()).await.unwrap();
-    let row = f.vendor.row();
     let store = &f.f.calls.store;
-    let mut usage = row.usage.clone();
-    usage.record_id = call_record_id(OTHER, CALL, "openai", "gpt-realtime-2.1");
-    usage.principal = OTHER.into();
-    usage.provider = "openai".into();
-    usage.model = "gpt-realtime-2.1".into();
-    let legacy = store
-        .attach_call(
-            usage,
-            row.admission.clone(),
-            row.base_url.clone(),
-            attach_fixture(CALL, "fixture-openai"),
-        )
-        .unwrap();
+    super::super::retired::insert(&f.f.calls, OTHER, CALL);
+    let retired = store.retired_call(OTHER, CALL).unwrap();
+    assert!(retired.is_some());
     unknown(&handler, OTHER, false).await;
     // The media contract allows `final` only on a Gemini call: on a recorded
     // call of another protocol it is a misplaced member, not an unknown call.
@@ -460,7 +449,7 @@ async fn relay_refuses_other_protocols_and_purposes_without_mutation() {
         .unwrap_err(),
         "invalid_params"
     );
-    assert_eq!(store.call(OTHER, CALL).unwrap(), Some(legacy));
+    assert_eq!(store.retired_call(OTHER, CALL).unwrap(), retired);
     assert!(store.call_ended_answer(OTHER, CALL).unwrap().is_none());
 
     // Setup rejects this combination. Seed an attached row to exercise the
@@ -469,7 +458,7 @@ async fn relay_refuses_other_protocols_and_purposes_without_mutation() {
     let Work::Gemini(work) = &mut misplaced.work else {
         unreachable!()
     };
-    work.purpose = RealtimePurpose::Dictation;
+    work.purpose = RealtimePurpose::new("dictation");
     work.attached = Some(Box::new(attach_fixture(CALL, "fixture-other-interaction")));
     f.f.calls
         .inputs

@@ -21,7 +21,7 @@ async fn a_gpt_live_call_kept_on_the_devices_is_refused_before_anything_happens(
     let mut unoffered = request(Some(OFFER));
     unoffered.protocols = None;
     let mut dictation = request(Some(OFFER));
-    dictation.purpose = RealtimePurpose::Dictation;
+    dictation.purpose = RealtimePurpose::new("dictation");
     for (request, expected) in [
         (unoffered, "protocol_unsupported"),
         (dictation, "unsupported"),
@@ -73,7 +73,7 @@ async fn a_gpt_live_repeat_after_the_choice_was_tightened_is_refused_and_ends_no
     other_agent.agent_id = "other-agent".into();
     assert_eq!(
         f.token(other_agent).await.unwrap_err().code,
-        "invalid_params"
+        "call_id_reuse"
     );
     assert_eq!(f.record().unwrap(), running);
     assert!(!running.terminal);

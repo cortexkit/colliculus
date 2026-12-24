@@ -1,0 +1,276 @@
+//! What an app and Astrocyte receive for a call at a spending limit or without
+//! a trusted model catalog, served by a GPT-Live call, and the replies the agent's
+//! orchestrator gets when it answers a request the call passed on.
+
+use super::super::*;
+use super::{
+    delegation::{answer, commentary, delegation, heard, receipt, sent, watch},
+    token::{allow, request, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL},
+};
+use crate::budget::tests::{
+    astro_sample, contract_sample, error_frame, limit, sample, Fake as BudgetFake,
+};
+use cortexkit_role_budget::{Period, Scope, SpendLimit, Verdict};
+
+/// The served refusal of a key request, beside that request.
+async fn refused_key(f: &LiveFixture, change: impl FnOnce()) -> Value {
+    let handler = serve(&f.calls, &f.routing, &f.lane, PRINCIPAL, TTL).await;
+    change();
+    let request = json!({"method":"realtime.token","params":request(Some(OFFER))});
+    let error = error_frame(
+        handler
+            .request_as(PRINCIPAL, &serde_json::to_vec(&request).unwrap())
+            .await,
+    );
+    json!({"request":request,"frame":"error","answer":error})
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_sample_call_key_refuses_before_routing_vault_and_create() {
+    let f = LiveFixture::new(BudgetFake::new([Verdict::Refuse { limit: limit() }]));
+    let served = refused_key(&f, || {}).await;
+    assert_eq!(served["answer"]["code"], "spend_limit_reached");
+    assert_eq!(served["answer"]["detail"]["limit"], json!(limit()));
+    assert!(f.runner.calls().is_empty());
+    f.nothing_held();
+    assert!(
+        f.budget.requests.lock().unwrap()[0].agent_id.is_none(),
+        "the body target is not route attribution"
+    );
+    sample("call-key-refused.json", served);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn catalog_trust_sample_call_key_refusals() {
+    for (name, withdrawn, reason) in [
+        ("call-key-withdrawn.json", true, "catalog_withdrawn"),
+        ("call-key-unchecked.json", false, "catalog_unchecked"),
+    ] {
+        let f = LiveFixture::new(BudgetFake::new([allow()]));
+        let served = refused_key(&f, || {
+            if withdrawn {
+                f.trust.withdraw();
+            } else {
+                f.trust.set_file(Err(std::io::ErrorKind::PermissionDenied));
+            }
+        })
+        .await;
+        assert_eq!(served["answer"]["detail"]["reason"], reason);
+        f.nothing_held();
+        crate::catalog::samples::sample(name, served);
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_sample_a_call_ends_at_the_limit_with_its_usage() {
+    const RESETS: u64 = 91_003;
+    let limit = SpendLimit::new(
+        Scope::Project,
+        Period::Day,
+        200_000_000,
+        199_000_000,
+        RESETS,
+    )
+    .with_id("example-project");
+    let f = LiveFixture::new(BudgetFake::new([
+        allow(),
+        Verdict::Pending {
+            limit,
+            card_id: "example-card".into(),
+        },
+    ]));
+    f.runner.script("session.send", vec![receipt("pending")]);
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    heard(&f, "Can we send the report?", 0, 400);
+    f.advance(60_000);
+    let event = loop {
+        let event = watch.events.recv().await.unwrap();
+        if event.event_type == WatchType::Ended {
+            break event;
+        }
+    };
+    let answer = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert_eq!(answer.failure, event.failure);
+    let published = contract_sample("realtime-spend-limit.json");
+    let mut detail = published["ended_event"]["failure"]["detail"].clone();
+    detail["resets_at_ms"] = json!(RESETS.to_string());
+    for (served, published) in [
+        (json!(event), &published["ended_event"]),
+        (json!(answer), &published["ended_answer"]),
+    ] {
+        assert_eq!(
+            served.as_object().unwrap().keys().collect::<Vec<_>>(),
+            published.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        for field in ["code", "class", "retry_after_ms"] {
+            assert_eq!(served["failure"][field], published["failure"][field]);
+        }
+        assert_eq!(served["failure"]["detail"], detail);
+    }
+    let [mut usage] = <[_; 1]>::try_from(f.usage()).unwrap();
+    let asked = f.budget.requests.lock().unwrap()[0].request_id.clone();
+    assert_eq!(usage.budget_request_id, Some(asked));
+    usage.budget_request_id = Some("colliculus-00000000-0000-4000-8000-000000000001".into());
+    sample(
+        "call-ended.json",
+        json!({"frame":"stream_data","event":event,"ended_answer":answer,"usage":usage}),
+    );
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_sample_astro_call_uses_its_initial_match_key_after_extension() {
+    let f = LiveFixture::new(BudgetFake::new([allow(), allow()]));
+    *f.vendor.close_usage.lock().unwrap() = Some(colliculus_engines::openai_live::LiveUsage {
+        active_seconds: Some("18.75".into()),
+        paused_seconds: Some("0".into()),
+        seconds: Some("18.75".into()),
+    });
+    f.token(request(Some(OFFER))).await.unwrap();
+    f.advance(60_000);
+    f.budget.wait_for_calls(2).await;
+    let ended = f
+        .calls
+        .ended(
+            PRINCIPAL,
+            CallEndedRequest::new(CALL.into()).with_video_ms(2_500),
+        )
+        .await
+        .unwrap();
+    assert!(ended.failure.is_none());
+    f.torn_down().await;
+    let requests = f.budget.requests.lock().unwrap().clone();
+    // A minute of audio and of camera time at the fixture's prices.
+    assert_eq!(requests[0].est_cost_nanos, 70_000_080);
+    assert_eq!(requests[1].est_cost_nanos, 70_000_080);
+    assert_eq!(
+        requests[1].request_id,
+        format!("{}:minute-1", requests[0].request_id)
+    );
+    assert_eq!(requests[1].hold_id.as_deref(), Some(HOLD));
+    let [usage] = <[_; 1]>::try_from(f.usage()).unwrap();
+    {
+        let wire = f.budget.wire.lock().unwrap();
+        assert_eq!(wire.len(), 3);
+        astro_sample("call", &wire, &requests[0].request_id, 104, Some(usage));
+    }
+    f.calls.shutdown().await;
+}
+
+const ORCHESTRATOR: &str = "invented-orchestrator";
+
+/// One of Prefrontal's recorded `voice_front.reply` exchanges, whose set's
+/// checksums still hold.
+fn prefrontal(set: &str, name: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors")
+        .join(set);
+    for pin in std::fs::read_to_string(directory.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+    {
+        let (checksum, file) = pin.split_once("  ").unwrap();
+        let bytes = std::fs::read(directory.join(file)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), checksum, "{file}");
+    }
+    let path = directory.join(format!("voice-reply-{name}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The recorded request, addressed to the request this call passed on.
+fn addressed(sample: &Value) -> Value {
+    let mut request = sample["request"].clone();
+    let params = request["params"].as_object_mut().unwrap();
+    params.insert("agent_id".into(), json!(AGENT));
+    params.insert("session".into(), json!("invented-head"));
+    params.insert(
+        "send_id".into(),
+        json!(cortexkit_role_media::handoff::hand_off_send_id(
+            CALL, PRINCIPAL, 1
+        )),
+    );
+    request
+}
+
+/// A call that passed one request on, and the handler its orchestrator answers.
+async fn passed_on() -> (LiveFixture, crate::service::Handler) {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    let handler = serve(&f.calls, &f.routing, &f.lane, PRINCIPAL, TTL)
+        .await
+        .with_test_orchestrator(ORCHESTRATOR);
+    f.runner
+        .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+    f.runner.script("session.send", vec![receipt("pending")]);
+    f.token(request(Some(OFFER))).await.unwrap();
+    heard(&f, "please check the build", 0, 1_000);
+    delegation(&f, "item_h", 1_000);
+    until(|| sent(&f).len() == 1).await;
+    (f, handler)
+}
+
+async fn replies(handler: &crate::service::Handler, request: &Value, sample: &Value) {
+    let outcome = handler
+        .request_as(
+            &format!("reserved:{ORCHESTRATOR}"),
+            &serde_json::to_vec(request).unwrap(),
+        )
+        .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = outcome else {
+        panic!("expected a unary voice reply outcome");
+    };
+    assert_eq!(bytes, serde_json::to_vec(&sample["reply"]).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefrontal_samples_replay_exact_handler_replies() {
+    const SET: &str = "prefrontal-voice-handoff-v1";
+    let (f, handler) = passed_on().await;
+    let [no_call, accepted, duplicate] =
+        ["no-call", "accepted", "duplicate"].map(|name| prefrontal(SET, name));
+    replies(&handler, &no_call["request"], &no_call).await;
+    let request = addressed(&accepted);
+    for principal in ["reserved:impostor", "unverified", "direct"] {
+        assert!(matches!(
+            handler
+                .request_as(principal, &serde_json::to_vec(&request).unwrap())
+                .await,
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { code, .. } if code == "not_allowed"
+        ));
+    }
+    replies(&handler, &request, &accepted).await;
+    // The same reply sent again gets the recorded duplicate answer.
+    replies(&handler, &request, &duplicate).await;
+    until(|| sent(&f).len() == 2).await;
+    let text = request["params"]["text"].as_str().unwrap();
+    assert_eq!(sent(&f)[1], commentary("item_h", text));
+    f.calls.shutdown().await;
+}
+
+/// A progress note (`key`, no `done`) is spoken and leaves the request open; the
+/// keyed final (`done: true`) is spoken as the answer.
+#[tokio::test(start_paused = true)]
+async fn prefrontal_keyed_samples_speak_progress_then_answer() {
+    let (f, handler) = passed_on().await;
+    let mut spoken = Vec::new();
+    for name in ["keyed-progress", "keyed-done"] {
+        let sample = prefrontal("prefrontal-voice-handoff-v1.1", name);
+        let request = addressed(&sample);
+        replies(&handler, &request, &sample).await;
+        spoken.push(commentary(
+            "item_h",
+            request["params"]["text"].as_str().unwrap(),
+        ));
+        until(|| sent(&f).len() == 1 + spoken.len()).await;
+    }
+    assert_eq!(sent(&f)[1..], spoken);
+    f.calls.shutdown().await;
+}

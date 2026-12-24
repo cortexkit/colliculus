@@ -133,7 +133,6 @@ impl Fixture {
         let services = assemble(AssemblyInputs {
             voice_front: None,
             stream_engines: None,
-            realtime_engines: None,
             store: store.clone(),
             clock: clock.clone(),
             routing: Arc::new(routing.client()),
@@ -300,8 +299,8 @@ async fn evaluation_does_not_list_live_transcription_even_if_declared() {
         .filter(|row| row.engine.model == "gpt-live-transcribe")
         .map(|row| row.engine)
         .collect();
-    assert_eq!(live.len(), 2);
-    // Inject both future declarations so this tests the evaluation kind filter,
+    assert_eq!(live.len(), 1);
+    // Inject the declaration so this tests the evaluation kind filter,
     // independently of the production gate that keeps unserved kinds undeclared.
     let fixture = Fixture::with_additional_engines(false, live).await;
     assert_eq!(fixture.call("direct", "media.submit", json!({

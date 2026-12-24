@@ -3,7 +3,6 @@
     "provider": "openai",
     "model": "gpt-live-1.2",
     "kind": "realtime",
-    "purposes": ["voice_front"],
     "family": "openai_live",
     "path": "live/sessions",
     "local": false,

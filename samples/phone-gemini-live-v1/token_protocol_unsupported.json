@@ -8,7 +8,7 @@
       "decision_id": "example-routing-decision",
       "model": "gemini-live-1",
       "protocols": [
-        "openai_realtime"
+        "openai_live"
       ],
       "purpose": "voice_front"
     }

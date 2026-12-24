@@ -11,6 +11,12 @@ pub(super) fn start(pass: &TokenAnswer, interaction: &str) -> CallStartedRequest
     CallStartedRequest::new(CALL.into(), pass.token_ref.clone(), interaction.into())
 }
 
+/// Routing knows a call by the caller and the call id alone.
+pub(super) fn conversation_key() -> String {
+    let identity = format!(r#"{{"call_id":"{CALL}","principal":"{PRINCIPAL}"}}"#);
+    format!("call:{:x}", Sha256::digest(identity))
+}
+
 #[tokio::test]
 async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once() {
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
@@ -30,6 +36,17 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     assert_eq!(f.forks("session.fork_prepare"), 1);
     let pending = f.vendor.row();
+    let asked = f.f.routing.calls();
+    let (_, asked) = asked
+        .iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap();
+    assert_eq!(asked["conversation_key"], conversation_key().as_str());
+    assert!(pending
+        .admission
+        .admission
+        .id
+        .starts_with(&format!("{}/t/", conversation_key())));
     assert_eq!(binding(&pending).passes.len(), 1);
     assert_eq!(binding(&pending).hold_id.as_deref(), Some(HOLD));
     let calls = &f.f.calls;
@@ -50,6 +67,10 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
         "vendor_call_mismatch"
     );
     assert_eq!(f.vendor.row(), pending);
+    // Passes that never attached start and release nothing, the expired one
+    // included.
+    assert_eq!(count_route(&f.f.routing, "admission_started"), 0);
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
 
     let started = start(&b, INTERACTION);
     let answer = calls.started(PRINCIPAL, started.clone()).await.unwrap();
@@ -68,6 +89,37 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
     f.f.clock.0.store(b.expires_at_ms, Ordering::SeqCst);
     assert_eq!(calls.started(PRINCIPAL, started).await.unwrap(), answer);
     assert_eq!(f.usage_count(), 0);
+
+    // One start and one release for the whole call, both on its admission.
+    calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f.vendor.row().admission_released {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let observed: Vec<_> =
+        f.f.routing
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "route.account_observe")
+            .map(|(_, body)| body)
+            .collect();
+    for kind in ["admission_started", "run_finished"] {
+        let sent: Vec<_> = observed
+            .iter()
+            .filter(|body| body["kind"] == kind)
+            .collect();
+        assert_eq!(sent.len(), 1, "{kind}");
+        assert_eq!(
+            sent[0]["admission_id"],
+            pending.admission.admission.id.as_str()
+        );
+    }
     calls.shutdown().await;
 }
 

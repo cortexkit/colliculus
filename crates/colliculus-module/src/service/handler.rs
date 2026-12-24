@@ -237,7 +237,6 @@ impl Handler {
         let lane = crate::realtime::Lane::new(
             std::num::NonZeroUsize::new(crate::config::Config::default().realtime_concurrency)
                 .unwrap(),
-            services.clock.clone(),
         );
         Self::with_realtime(
             services,
@@ -821,9 +820,6 @@ impl Handler {
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
         services.routing.settle().await?;
-        if let Some(calls) = &services.calls {
-            calls.settled();
-        }
         services.objects.startup().await?;
         if let Some(tools) = self.0.media_tools.get() {
             tools
@@ -1030,9 +1026,6 @@ impl Handler {
                     return Err(invalid("decision_id"));
                 }
                 if let Some(calls) = &services.calls {
-                    if !calls.routes_by_call(principal, &request)? {
-                        calls.check_purpose_model(&request)?;
-                    }
                     encode(
                         calls
                             .token_from_route(

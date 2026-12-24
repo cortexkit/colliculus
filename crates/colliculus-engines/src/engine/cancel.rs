@@ -1,9 +1,12 @@
 use std::{future::Future, pin::Pin, sync::Mutex};
 
+use cortexkit_tls::Fault;
+
 #[derive(Debug)]
 pub enum CancelError {
     Refused,
-    Unavailable,
+    /// With the reason for the log, if it's known why the provider wasn't reached.
+    Unavailable(Option<Fault>),
     Status(u16),
 }
 

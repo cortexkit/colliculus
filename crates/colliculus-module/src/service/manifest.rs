@@ -62,7 +62,7 @@ pub struct PhoneOperation {
 
 /// The operations a paired phone, or a desktop app paired from another
 /// computer, may call through Connected Devices:
-/// voice messages, phone dictation keys and calls. Computer dictation streams,
+/// voice messages and calls. Computer dictation streams,
 /// usage reads and operator tools stay off this list, so the phone gets them
 /// from no declaration.
 pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
@@ -333,26 +333,19 @@ pub(super) fn role_declarations(
 /// Routing demand level for voice messages; see `consumer_declarations`.
 const VOICE_MESSAGE_LEVEL: u8 = 75;
 
-/// Keep the voice-front choice separate from dictation even when both providers
-/// are available: routing matches realtime kinds, not call purposes.
-fn realtime_ladder(
-    purpose: cortexkit_role_media::realtime::RealtimePurpose,
-    call_model: &str,
-) -> Vec<String> {
-    use cortexkit_role_media::{describe::Kind, realtime::RealtimePurpose};
+/// The person's chosen model for calls. OpenAI's may also run on the platform
+/// account, which is tried first.
+fn call_ladder(call_model: &str) -> Vec<String> {
+    use cortexkit_role_media::describe::Kind;
 
     colliculus_engines::rows::compiled_rows()
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.engine.kind == Kind::Realtime && row.purposes.contains(&purpose))
+        .filter(|row| row.engine.kind == Kind::Realtime)
         .filter_map(|row| {
             let model = row.engine.model;
             let catalog = format!("{}/{model}", row.engine.provider);
-            (purpose != RealtimePurpose::VoiceFront || catalog == call_model).then_some((
-                row.engine.provider,
-                model,
-                catalog,
-            ))
+            (catalog == call_model).then_some((row.engine.provider, model, catalog))
         })
         .flat_map(|(provider, model, catalog)| {
             (provider == "openai")
@@ -366,7 +359,6 @@ fn realtime_ladder(
 pub(super) fn consumer_declarations(
     call_model: &str,
 ) -> cortexkit_role_routing::ConsumerDeclarations {
-    use cortexkit_role_media::realtime::RealtimePurpose;
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
         placement::Kind,
@@ -377,14 +369,6 @@ pub(super) fn consumer_declarations(
             DemandDefaults::new()
                 .with_kind(kind)
                 .with_selectors(vec!["colliculus".into()]),
-        )
-    };
-    let realtime = |name: &str, purpose: RealtimePurpose| {
-        ConsumerDeclaration::new(format!("colliculus.{name}")).with_defaults(
-            DemandDefaults::new()
-                .with_kind(Kind::Realtime)
-                .with_selectors(vec!["callosum".into()])
-                .with_ladder(realtime_ladder(purpose, call_model)),
         )
     };
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![
@@ -412,8 +396,12 @@ pub(super) fn consumer_declarations(
         // Computer dictation has no routing name yet. Its callers must be local,
         // and Callosum, the only selector these names list, is refused there;
         // no local app selects today. A name is added with its first selector.
-        realtime("dictation_token", RealtimePurpose::Dictation),
-        realtime("voice_front_token", RealtimePurpose::VoiceFront),
+        ConsumerDeclaration::new("colliculus.voice_front_token").with_defaults(
+            DemandDefaults::new()
+                .with_kind(Kind::Realtime)
+                .with_selectors(vec!["callosum".into()])
+                .with_ladder(call_ladder(call_model)),
+        ),
     ])
 }
 

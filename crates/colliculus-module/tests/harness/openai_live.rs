@@ -1,7 +1,9 @@
 //! GPT-Live fixture vendor: sessions are created on, and closed at, the
 //! kit's `RecordingVendor`. The server connection answers `session.close`
-//! with `session.closed` carrying the seconds the session ran, in the shape
-//! of OpenAI's Live docs (live-conv.md, "Usage and graceful close").
+//! with `session.closed` carrying the seconds the kit scripted for the session,
+//! or else the seconds it ran, in the shape of OpenAI's Live docs
+//! (live-conv.md, "Usage and graceful close"). A request for help the kit
+//! queued arrives as a `session.delegation.created` event.
 
 use super::*;
 use colliculus_engines::{
@@ -9,6 +11,7 @@ use colliculus_engines::{
     openai_live::*,
 };
 use cortexkit_role_media::describe::Kind;
+use std::collections::VecDeque;
 use tokio::sync::mpsc;
 
 pub fn is_live(engine: &Engine) -> bool {
@@ -50,6 +53,50 @@ impl Connections {
 
 fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1_000, ms % 1_000)
+}
+
+/// The usage the kit scripted for a session, as `session.closed` would carry it.
+/// OpenAI reports a GPT-Live call only in seconds of its one model, so token
+/// counts and other models' usage in the script have no place here.
+fn scripted_usage(vendor: &RecordingVendor, session_id: &str) -> Option<LiveUsage> {
+    let script = vendor.live_usage(session_id)?;
+    let measurements = match script.get("models").and_then(Value::as_array) {
+        Some(models) => models
+            .iter()
+            .find(|model| model["model"] == MODEL)
+            .map(|model| model["measurements"].clone())
+            .unwrap_or_default(),
+        None => script,
+    };
+    let active_seconds = measurements
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["role"] == "input_audio" && entry["unit"] == "second")
+        .and_then(|entry| entry["quantity"].as_str())
+        .map(str::to_owned);
+    Some(LiveUsage {
+        seconds: active_seconds.clone(),
+        active_seconds,
+        paused_seconds: None,
+    })
+}
+
+/// What OpenAI sends when the person asks for something the voice can't answer.
+fn help_events(n: u64) -> [LiveEvent; 2] {
+    let (start_ms, end_ms) = (n * 1_000, n * 1_000 + 500);
+    [
+        json!({"type":"session.input_transcript.delta","event_id":format!("fixture-words-{n}"),
+            "delta":"What time is it?","start_ms":start_ms,"end_ms":end_ms}),
+        json!({"type":"session.delegation.created","event_id":format!("fixture-help-{n}"),
+            "offset_ms":end_ms,
+            "delegation":{"id":format!("fixture-delegation-{n}"),"type":"delegation",
+                "target":"client"}}),
+    ]
+    .map(|event| LiveEvent::Other {
+        kind: event["type"].as_str().unwrap().to_owned(),
+        event,
+    })
 }
 
 pub struct Adapter {
@@ -115,6 +162,8 @@ impl OpenaiLiveEngine for Adapter {
             .insert(request.session_id.into(), events.clone());
         Ok(Box::new(Connection {
             events: receive,
+            helped: 0,
+            queued: VecDeque::new(),
             sender: Arc::new(Sender {
                 vendor: self.vendor.read().unwrap().clone(),
                 session_id: request.session_id.into(),
@@ -130,6 +179,9 @@ impl OpenaiLiveEngine for Adapter {
 
 struct Connection {
     events: mpsc::UnboundedReceiver<LiveEvent>,
+    /// Requests for help delivered so far, which number their events.
+    helped: u64,
+    queued: VecDeque<LiveEvent>,
     sender: Arc<Sender>,
 }
 
@@ -140,7 +192,23 @@ impl LiveConnection for Connection {
     }
 
     async fn next_event(&mut self) -> Option<LiveEvent> {
-        self.events.recv().await
+        loop {
+            if let Some(event) = self.queued.pop_front() {
+                return Some(event);
+            }
+            for _ in 0..self.sender.vendor.take_tool_calls(&self.sender.session_id) {
+                self.queued.extend(help_events(self.helped));
+                self.helped += 1;
+            }
+            if !self.queued.is_empty() {
+                continue;
+            }
+            tokio::select! {
+                event = self.events.recv() => return event,
+                // The kit queues a request without waking anyone.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
     }
 }
 
@@ -154,6 +222,32 @@ struct Sender {
     next: std::sync::atomic::AtomicU64,
 }
 
+impl Sender {
+    /// The session ran from its create to now; any standby set for it is part of
+    /// that time, the rest is active.
+    fn measured_usage(&self) -> LiveUsage {
+        let ms = self.clock.now_ms().saturating_sub(self.started);
+        let paused_ms = self
+            .connections
+            .paused_ms
+            .lock()
+            .unwrap()
+            .get(&self.session_id)
+            .copied()
+            .unwrap_or(0)
+            .min(ms);
+        LiveUsage {
+            active_seconds: Some(seconds(ms - paused_ms)),
+            paused_seconds: Some(if paused_ms == 0 {
+                "0".into()
+            } else {
+                seconds(paused_ms)
+            }),
+            seconds: Some(seconds(ms)),
+        }
+    }
+}
+
 #[async_trait]
 impl LiveSender for Sender {
     async fn send(&self, command: Command) -> Result<String, EngineFailure> {
@@ -162,29 +256,11 @@ impl LiveSender for Sender {
             self.vendor
                 .close_live_session(&self.session_id)
                 .map_err(|_| unavailable())?;
-            // The session ran from its create to this close; any standby set
-            // for it is part of that time, the rest is active.
-            let ms = self.clock.now_ms().saturating_sub(self.started);
-            let paused_ms = self
-                .connections
-                .paused_ms
-                .lock()
-                .unwrap()
-                .get(&self.session_id)
-                .copied()
-                .unwrap_or(0)
-                .min(ms);
+            let usage = scripted_usage(&self.vendor, &self.session_id)
+                .unwrap_or_else(|| self.measured_usage());
             let _ = self.events.send(LiveEvent::Closed {
                 reason: Some("close_requested".into()),
-                usage: Some(LiveUsage {
-                    active_seconds: Some(seconds(ms - paused_ms)),
-                    paused_seconds: Some(if paused_ms == 0 {
-                        "0".into()
-                    } else {
-                        seconds(paused_ms)
-                    }),
-                    seconds: Some(seconds(ms)),
-                }),
+                usage: Some(usage),
             });
         }
         Ok(format!("fixture-event-{n}"))

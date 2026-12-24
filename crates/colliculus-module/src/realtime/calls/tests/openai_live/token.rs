@@ -32,11 +32,11 @@ use cortexkit_role_llm_runner::{
 use cortexkit_role_media::{errors::Failure, usage::UsageRecord};
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 
-pub(super) const PRINCIPAL: &str = "reserved:callosum";
-pub(super) const AGENT: &str = "invented-agent";
+pub(in crate::realtime::calls::tests) const PRINCIPAL: &str = "reserved:callosum";
+pub(in crate::realtime::calls::tests) const AGENT: &str = "invented-agent";
 pub(super) const CALL: &str = "invented-call";
 const NOW: u64 = 1_003;
-pub(super) const TTL: u64 = 120_000;
+pub(in crate::realtime::calls::tests) const TTL: u64 = 120_000;
 pub(super) const HOLD: &str = "fixture-hold";
 const BASE: &str = "https://api.openai.com/v1";
 const HEADER: &str = "X-Fixture-Live";
@@ -241,23 +241,23 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
     }
 }
 
-pub(super) struct LiveFixture {
-    pub(super) calls: Arc<Calls>,
-    pub(super) lane: Lane,
+pub(in crate::realtime::calls::tests) struct LiveFixture {
+    pub(in crate::realtime::calls::tests) calls: Arc<Calls>,
+    pub(in crate::realtime::calls::tests) lane: Lane,
     pub(super) budget: Arc<BudgetFake>,
     clock: Arc<TestClock>,
     pub(super) vendor: Arc<Vendor>,
     pub(super) runner: RunnerFake,
     pub(super) display: RunnerFake,
     pub(super) inputs: Arc<RecordingContextInputs>,
-    pub(super) routing: RecordingRoutingPeer,
+    pub(in crate::realtime::calls::tests) routing: RecordingRoutingPeer,
     pub(super) vault: Arc<RecordingVault>,
     pub(super) trust: Arc<crate::catalog::fake::ScriptedTrust>,
     entry: CatalogEntry,
 }
 
 impl LiveFixture {
-    pub(super) fn new(budget: Arc<BudgetFake>) -> Self {
+    pub(in crate::realtime::calls::tests) fn new(budget: Arc<BudgetFake>) -> Self {
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
         let row = colliculus_engines::rows::compiled_rows()
@@ -351,7 +351,7 @@ impl LiveFixture {
             notice_display: Arc::new(display.clone()),
         }))
         .with_budget(budget.client());
-        let lane = Lane::new(std::num::NonZeroUsize::new(2).unwrap(), clock.clone());
+        let lane = Lane::new(std::num::NonZeroUsize::new(2).unwrap());
         let vendor = Arc::new(Vendor {
             store: RealtimeStore::new(store.clone()),
             raw: store,
@@ -401,7 +401,7 @@ impl LiveFixture {
     }
 
     /// Moves the module's clock and routing's clock on together.
-    pub(super) fn advance(&self, ms: u64) {
+    pub(in crate::realtime::calls::tests) fn advance(&self, ms: u64) {
         self.clock.0.fetch_add(ms, Ordering::SeqCst);
         self.routing.advance_clock(ms);
     }
@@ -419,7 +419,7 @@ impl LiveFixture {
             .collect()
     }
 
-    pub(super) fn runner_calls(&self, method: &str) -> usize {
+    pub(in crate::realtime::calls::tests) fn runner_calls(&self, method: &str) -> usize {
         self.runner
             .calls()
             .iter()
@@ -427,7 +427,7 @@ impl LiveFixture {
             .count()
     }
 
-    pub(super) fn routes(&self, kind: &str) -> usize {
+    pub(in crate::realtime::calls::tests) fn routes(&self, kind: &str) -> usize {
         self.routing
             .calls()
             .iter()
@@ -588,7 +588,7 @@ pub(super) fn request(offer: Option<&str>) -> TokenRequest {
     }
 }
 
-pub(super) fn allow() -> Verdict {
+pub(in crate::realtime::calls::tests) fn allow() -> Verdict {
     Verdict::allow_with_hold(HOLD, 200_000)
 }
 
@@ -598,7 +598,8 @@ fn field(error: &Refusal) -> &str {
 
 fn expected_answer() -> TokenAnswer {
     TokenAnswer::openai_live(
-        NOW + TTL,
+        // The declared `token_max_ttl_ms`, which ends before the admission does.
+        NOW + 60_000,
         "openai".into(),
         MODEL.into(),
         ANSWER.into(),
@@ -611,7 +612,7 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     let f = LiveFixture::new(BudgetFake::new([allow()]));
     let answer = f.token(request(Some(OFFER))).await.unwrap();
     assert_eq!(answer, expected_answer());
-    assert_eq!(answer.protocol, Some(CallProtocol::OpenAiLive));
+    assert_eq!(answer.protocol, CallProtocol::OpenAiLive);
     assert!(answer.token.is_empty() && answer.token_ref.is_empty());
     assert!(answer.connect_url.is_none());
 
@@ -661,6 +662,34 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     let debug = format!("{record:?} {answer:?}");
     assert!(!debug.contains("192.0.2.10") && !debug.contains("198.51.100.7"));
     assert_eq!(f.lane.in_use(), 1);
+
+    // Routing knows the call by the caller and the call id alone.
+    let asked = f.routing.calls();
+    let (_, asked) = asked
+        .iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap();
+    let identity = format!(r#"{{"call_id":"{CALL}","principal":"{PRINCIPAL}"}}"#);
+    let key = format!("call:{:x}", Sha256::digest(identity));
+    assert_eq!(asked["conversation_key"], key.as_str());
+    let admission_id = asked["admission_id"].as_str().unwrap();
+    assert!(admission_id.starts_with(&format!("{key}/t/")));
+    assert_eq!(admission_id.len(), 104);
+
+    // Routing learns once that the admission's work started.
+    until(|| f.routes("admission_started") == 1).await;
+    let started = f
+        .routing
+        .calls()
+        .into_iter()
+        .find(|(_, body)| body["kind"] == "admission_started")
+        .unwrap()
+        .1;
+    assert_eq!(
+        started["admission_id"],
+        record.admission.admission.id.as_str()
+    );
+    assert_eq!(started["run_id"], CALL);
 
     let watch = f
         .calls
@@ -721,10 +750,7 @@ async fn protocol_and_member_repeats_end_nothing() {
     let mut other_agent = request(Some(OTHER_OFFER));
     other_agent.agent_id = "other-agent".into();
     let error = f.token(other_agent).await.unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "agent_id")
-    );
+    assert_eq!(error.code, "call_id_reuse");
     assert!(!f.record().unwrap().terminal);
     assert!(f.vendor.commands.lock().unwrap().is_empty());
     assert_eq!(

@@ -640,13 +640,18 @@ async fn the_admission_is_renewed_at_half_its_lease_and_a_lapse_ends_the_call() 
     f.advance(TTL / 2 + 1);
     until(|| lease(&f) > first).await;
     assert_eq!(f.record().unwrap().renewal_sequence, 1);
-    let renewal = f
+    let (renewals, admissions): (Vec<_>, Vec<_>) = f
         .routing
         .calls()
         .into_iter()
-        .filter(|(method, params)| method == "route.account_for" && params["mode"] == "renew")
-        .count();
-    assert_eq!(renewal, 1);
+        .filter(|(method, _)| method == "route.account_for")
+        .map(|(_, params)| params)
+        .partition(|params| params["mode"] == "renew");
+    assert_eq!((renewals.len(), admissions.len()), (1, 1));
+    assert_eq!(
+        renewals[0]["conversation_key"],
+        admissions[0]["conversation_key"]
+    );
 
     // Routing stops renewing; the call ends when the lease runs out.
     f.routing.refuse_renewals(true);
@@ -714,7 +719,7 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     until(|| closes(&f) == 1).await;
     assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 2);
     let answer = spawn_end(&f, Some(3_000)).await.unwrap();
-    assert_eq!(answer.failure.unwrap().code, "module_restarted");
+    assert_eq!(answer.failure.as_ref().unwrap().code, "module_restarted");
     assert_eq!(audio_seconds(&f), ("20".into(), false));
     // The call stayed attached across the restart, longer than the camera ran.
     assert_eq!(camera_seconds(&f).as_deref(), Some("3"));
@@ -729,6 +734,17 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     assert_eq!(cards[0].1["lines"], json!([]));
     assert_eq!(cards[0].1["camera"], true);
     f.torn_down().await;
+    // Asking again changes nothing: the same answer, no second session or
+    // connection, and still one usage record.
+    let repeated = spawn_end(&f, None).await.unwrap();
+    assert_eq!(repeated, answer);
+    assert_eq!(
+        f.token(request(Some(OFFER))).await.unwrap_err().code,
+        "call_id_reuse"
+    );
+    assert_eq!(f.vendor.joins.load(Ordering::SeqCst), 2);
+    assert_eq!(closes(&f), 1);
+    assert_eq!(f.usage().len(), 1);
     f.calls.shutdown().await;
 }
 

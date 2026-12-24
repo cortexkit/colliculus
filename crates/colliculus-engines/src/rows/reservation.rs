@@ -13,9 +13,6 @@ const GPT_IMAGE_2_6_FLARE_TOKENS: (u64, u64) = (1664, 2496);
 const GEMINI_3_1_FLASH_IMAGE_TOKENS: u64 = 1290;
 const GEMINI_NANO_BANANA_3_TOKENS_BY_SIZE: (u64, u64, u64) = (1120, 2240, 4480);
 
-// A full minute reserves tokens for both sides of the conversation.
-pub const GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE: (u64, u64) = (600, 1200);
-
 pub fn image_tokens(provider: &str, model: &str, size: &str, quality: Option<&str>) -> Option<u64> {
     Some(match (provider, model) {
         ("openai", "gpt-image-2.6-flare") => {
