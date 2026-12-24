@@ -26,18 +26,21 @@ use tokio::{
     sync::{watch, Mutex},
 };
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
 use zeroize::Zeroizing;
 
-use crate::engine::{
-    realtime::{
-        AttachRequest, CallReport, CallSender, CallSession, CallUpdate, ClientEvent, ClientSecret,
-        HangupRequest, MintRequest, Minted, RealtimeEngine, SessionConfig,
+use crate::{
+    engine::{
+        realtime::{
+            AttachRequest, CallReport, CallSender, CallSession, CallUpdate, ClientEvent,
+            ClientSecret, HangupRequest, MintRequest, Minted, RealtimeEngine, SessionConfig,
+        },
+        ClassifiedOutcome as Outcome, EngineFailure,
     },
-    ClassifiedOutcome as Outcome, EngineFailure,
+    tls,
 };
 
 use super::{common, error_outcome, OpenAi};
@@ -221,7 +224,10 @@ impl RealtimeEngine for OpenAi {
             common::auth_header(&request.credential)
                 .map_err(|_| failure(Outcome::Refused, None))?,
         );
-        let (mut socket, _) = connect_async(handshake).await.map_err(|_| mismatch(None))?;
+        let (mut socket, _) =
+            connect_async_tls_with_config(handshake, None, false, Some(tls::websocket_connector()))
+                .await
+                .map_err(|_| mismatch(None))?;
         let binding = if request.purpose == RealtimePurpose::VoiceFront {
             serde_json::json!({"event_id": next_event_id(), "type": "session.update", "session": {"type": "realtime"}}).to_string()
         } else {

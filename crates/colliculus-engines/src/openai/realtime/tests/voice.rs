@@ -410,7 +410,7 @@ async fn writes_are_bounded_nonblocking_and_cancelled_with_session() {
         socket.send(Message::text(BOUND)).await.unwrap();
         stopped.await.unwrap();
     });
-    let (socket, _) = connect_async(url).await.unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let (sink, stream) = socket.split();
     let (alive, closed) = watch::channel(());
     let sender = Arc::new(Sender {

@@ -16,8 +16,10 @@ base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 cortexkit-role-media.workspace = true
 cortexkit-role-media-conformance = { workspace = true, optional = true }
+cortexkit-tls.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,5 +31,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 cortexkit-role-media-conformance.workspace = true
-rustls.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
 wiremock.workspace = true

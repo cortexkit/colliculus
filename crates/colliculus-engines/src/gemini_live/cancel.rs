@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         client::IntoClientRequest,
         protocol::{frame::coding::CloseCode, WebSocketConfig},
@@ -14,7 +14,10 @@ use super::{
     wire::{auth, endpoint, failure, status_failure, valid_interaction_id},
     CancelOutcome, GeminiLive, InteractionRequest,
 };
-use crate::engine::{ClassifiedOutcome as Outcome, EngineFailure};
+use crate::{
+    engine::{ClassifiedOutcome as Outcome, EngineFailure},
+    tls,
+};
 
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const ALREADY_CONNECTED: &str = "another client is already connected";
@@ -66,7 +69,13 @@ impl GeminiLive {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_EVENT_BYTES))
             .max_frame_size(Some(MAX_EVENT_BYTES));
-        let (mut socket, _) = match connect_async_with_config(handshake, Some(config), false).await
+        let (mut socket, _) = match connect_async_tls_with_config(
+            handshake,
+            Some(config),
+            false,
+            Some(tls::websocket_connector()),
+        )
+        .await
         {
             Ok(value) => value,
             Err(Error::Http(response)) => {
