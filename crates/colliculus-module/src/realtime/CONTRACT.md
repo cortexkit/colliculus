@@ -25,6 +25,7 @@ so the kit runs every call case on both protocols; the GPT-Live sessions are
 created on, and closed at, the kit's `RecordingVendor`. The kit takes one model
 per protocol, so the stream and realtime cases run a second time with
 `gemini-live-duplex-1` in place of `gemini-live-1`.
+
 No case fails. The kit test keeps an expected-failure list in the code equal to
 the entries listed in this section, each written as a list item with the case's
 name and the reason, and fails if a listed case passes. So an entry goes as soon
@@ -510,8 +511,11 @@ Google takes nothing into a running Duplex call except tool results
 - The messages' texts are cleared with the transcript's texts after the end.
   What the voice never fetched is in the agent's chat anyway.
 
-An older build opens a store with `replies` and ignores them: they matter only
-while the call runs, and a restart ends the call.
+A build that knows only Live 1 opens a store with a Duplex call. It ignores
+`replies`, which matter only while the call runs, and ends an unfinished call like
+any other. But it reads that call's usage by the rule for Live 1, so the usage
+record names sound tokens where Google bills seconds. Records of calls that ended
+before keep their seconds.
 
 **Duplex pricing and usage.** Google bills sound and picture by the second, and
 only text and thoughts by the token. The end total and running totals carry
