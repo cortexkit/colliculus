@@ -247,6 +247,7 @@ fn call_view() -> NoticeView {
 
 const CALL_ROW: &str = "<ToolHeader icon=\"message\" title=\"Call\" subtitle={FormatDuration(input.duration_ms, \"compact\")} />\n";
 const CALL_PAGE: &str = concat!(
+    "{Count(input.lines) == 0 ? <Hint text=\"What was said on this call was not kept.\" /> : null}\n\n",
     "{input.omitted_lines > 0 ? <Hint text=\"The start of this call is left out.\" /> : null}\n\n",
     "{Each(input.lines, \"line\", <ToolText text={(line.who == \"person\" ? \"You: \" : \"Fonso: \") + line.text} maxLines={100} />)}\n",
 );

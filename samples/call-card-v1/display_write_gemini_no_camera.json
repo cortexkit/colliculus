@@ -1,0 +1,37 @@
+{
+  "arguments": {
+    "body": {
+      "data": {
+        "call_id": "example-gemini-call",
+        "camera": false,
+        "duration_ms": 12000,
+        "lines": [
+          {
+            "text": "Good morning.",
+            "who": "person"
+          },
+          {
+            "text": "Good morning! What's up?",
+            "who": "fonso"
+          },
+          {
+            "text": "Just checking the line.",
+            "who": "person"
+          }
+        ],
+        "omitted_lines": 0,
+        "passed_on": [],
+        "started_at_ms": 1800000000000
+      },
+      "view": "call:1"
+    },
+    "kind": "notice",
+    "runner": {
+      "kind": "reserved",
+      "module_id": "invented-runner"
+    },
+    "send_id": "vf-9a03f4e51d31a1dfc9ea00bc1c5f094f8e7a20cead97a8be18b1d2d5c3e9db83-end",
+    "session": "invented-head"
+  },
+  "name": "display.write"
+}

@@ -25,7 +25,7 @@ use std::{
 
 const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
-const CALL: &str = "example-gpt-live-call";
+pub(super) const CALL: &str = "example-gpt-live-call";
 const MODEL: &str = "gpt-live-1.2";
 /// A realtime model on the default `openai_realtime` protocol, for the call
 /// that may not report camera time.
@@ -49,7 +49,7 @@ fn astrocyte_directory() -> PathBuf {
 
 /// A complete synthetic WebRTC offer. Its only address is from the
 /// documentation range 192.0.2.0/24; `tag` makes offers differ.
-fn offer(tag: &str) -> String {
+pub(super) fn offer(tag: &str) -> String {
     format!(
         "v=0\r\no=- {tag} 1 IN IP4 192.0.2.1\r\ns=example-offer\r\nt=0 0\r\n\
          m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 192.0.2.1\r\n\
@@ -84,7 +84,7 @@ fn realtime_engine(provider: &str, model: &str) -> Engine {
     )
 }
 
-async fn subject() -> Harness {
+pub(super) async fn subject() -> Harness {
     // A fixed feed id keeps the served usage pages reproducible.
     let subject = Harness::with_sample_feed_id(FEED).await.unwrap();
     subject.fixtures.config.write().unwrap().vendor_timeout_s = 1;
@@ -173,7 +173,7 @@ fn refused(sample: &Exchange, code: &str, field: Option<&str>) {
     }
 }
 
-async fn mint(subject: &Harness, tag: &str, offer: String) -> (Exchange, TokenAnswer) {
+pub(super) async fn mint(subject: &Harness, tag: &str, offer: String) -> (Exchange, TokenAnswer) {
     let sample = exchange(subject, tag, "realtime.token", request(Some(offer))).await;
     let body = result(&sample);
     // The phone connects with the answer itself: no client secret is issued.
@@ -185,7 +185,7 @@ async fn mint(subject: &Harness, tag: &str, offer: String) -> (Exchange, TokenAn
     (sample, token)
 }
 
-async fn ended(subject: &Harness, tag: &str, video_ms: Option<u64>) -> Exchange {
+pub(super) async fn ended(subject: &Harness, tag: &str, video_ms: Option<u64>) -> Exchange {
     let request = CallEndedRequest::new(CALL.into());
     let request = match video_ms {
         Some(video_ms) => request.with_video_ms(video_ms),
@@ -509,7 +509,7 @@ async fn next_watch_event(subject: &Harness, event_type: WatchType) -> WatchEven
 
 /// Delivers a vendor event on the call's server connection, in the shape of
 /// OpenAI's Live docs.
-fn vendor_event(subject: &Harness, event: Value) {
+pub(super) fn vendor_event(subject: &Harness, event: Value) {
     let kind = event["type"].as_str().unwrap().to_owned();
     assert!(subject
         .fixtures
@@ -690,10 +690,10 @@ fn checksums(directory: &Path) -> String {
         .collect()
 }
 
-/// Rewrites the set when regenerating, then checks the directory holds
+/// Rewrites the set when the `regenerate` variable is 1, then checks the directory holds
 /// exactly the served bytes, its README and checksums of every other file.
-fn replay(directory: &Path, served: BTreeMap<String, Vec<u8>>) {
-    if std::env::var(REGENERATE).as_deref() == Ok("1") {
+pub(super) fn replay(directory: &Path, regenerate: &str, served: BTreeMap<String, Vec<u8>>) {
+    if std::env::var(regenerate).as_deref() == Ok("1") {
         std::fs::create_dir_all(directory).unwrap();
         for (name, bytes) in &served {
             std::fs::write(directory.join(name), bytes).unwrap();
@@ -727,11 +727,11 @@ fn replay(directory: &Path, served: BTreeMap<String, Vec<u8>>) {
 #[tokio::test]
 async fn phone_gpt_live_samples_replay_served_handler_bytes() {
     let (phone, _) = served().await;
-    replay(&phone_directory(), phone);
+    replay(&phone_directory(), REGENERATE, phone);
 }
 
 #[tokio::test]
 async fn astrocyte_gpt_live_samples_replay_served_usage_pages() {
     let (_, astrocyte) = served().await;
-    replay(&astrocyte_directory(), astrocyte);
+    replay(&astrocyte_directory(), REGENERATE, astrocyte);
 }

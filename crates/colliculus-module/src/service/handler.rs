@@ -454,6 +454,21 @@ impl Handler {
         self.test_unary(principal, scope, false, body).await
     }
 
+    /// A test's tool-provider request enters the same dispatcher as an SDK call
+    /// on the tool route.
+    #[cfg(feature = "test-fakes")]
+    pub async fn tool_request_as(&self, principal: &str, body: &[u8]) -> HandlerOutcome {
+        let caller = Caller {
+            principal: principal.into(),
+            scope: None,
+            tool_route: true,
+            desktop_app: false,
+            call_mode: CallMode::Classic,
+        };
+        let cancelled = image_tool::Cancel::new(std::future::pending());
+        tool_request(self, &caller, body, true, cancelled).await
+    }
+
     /// Exercise a local route marked by the daemon as the Alfonso desktop app.
     #[cfg(feature = "test-fakes")]
     pub async fn request_as_desktop_app(&self, body: &[u8]) -> HandlerOutcome {

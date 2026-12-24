@@ -13,6 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "test-fakes")]
+#[path = "samples/call_card.rs"]
+mod call_card;
+#[cfg(feature = "test-fakes")]
 #[path = "samples/gemini_live.rs"]
 mod gemini_live;
 #[cfg(feature = "test-fakes")]

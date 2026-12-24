@@ -124,7 +124,7 @@ pub(in crate::realtime::calls) struct Delivery {
     live: Arc<LiveCall>,
     outbox: UnboundedSender<Outbound>,
     delegation_id: String,
-    /// The hand-off's place among this call's.
+    /// The hand-off's position among this call's hand-offs.
     number: u64,
     accepted: AtomicBool,
 }
