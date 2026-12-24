@@ -56,7 +56,10 @@ impl DirectVideo {
         if let Some(body) = body {
             builder = builder.json(body);
         }
-        builder.send().await.map_err(|_| CancelError::Unavailable)
+        builder
+            .send()
+            .await
+            .map_err(|error| CancelError::Unavailable(crate::tls::fault(&error)))
     }
 
     pub(super) async fn reply(

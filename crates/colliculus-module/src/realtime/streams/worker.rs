@@ -50,7 +50,9 @@ impl Run {
         log.credential_id
             .clone_from(&admission.account.credential_id);
         log.engine_kind.clone_from(&log.requested_kind);
-        log.refusal(&refusal(failure.clone()));
+        let mut logged = refusal(failure.clone());
+        outcome::add_fault(&mut logged, error);
+        log.refusal(&logged);
         failure
     }
 

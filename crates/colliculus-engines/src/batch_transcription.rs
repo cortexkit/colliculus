@@ -76,7 +76,7 @@ impl Transport {
         prepare(builder)
             .send()
             .await
-            .map_err(|_| CancelError::Unavailable)
+            .map_err(|error| CancelError::Unavailable(crate::tls::fault(&error)))
     }
 
     pub(crate) async fn json_reply(

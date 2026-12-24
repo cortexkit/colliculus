@@ -643,7 +643,7 @@ lines are purged at teardown, and `openai_live` never stores any.
 
 Sources: `tokio-tungstenite-0.28.0/Cargo.toml:55-95`,
 `src/tls.rs:70-134`; `reqwest-0.12.28/src/async_impl/client.rs:641-681`;
-`cortexkit-tls-0.1.0/README.md`.
+`cortexkit-tls-0.1.1/README.md`.
 
 The engines crate uses `tokio-tungstenite` with defaults disabled and only
 `connect` and `__rustls-tls` enabled, and reqwest with
@@ -652,10 +652,11 @@ plain `connect_async` to a `wss://` address, or a client built without TLS
 settings, refuses every server. `colliculus-engines/src/tls.rs` supplies the
 settings of every connection to a provider from `cortexkit-tls`: the built-in
 webpki roots decide first, and the computer's own certificate list is asked only
-when they don't know the issuer. The connection to the local daemon doesn't use
-them. The HTTP upgrade request is caller-built through `IntoClientRequest` and
-its mutable headers before `connect_async_tls_with_config`, which gets the
-connector from `tls::websocket_connector`.
+when they don't know the issuer. The same module asks for the proxy that is set
+on the computer for each new connection, and a failing proxy fails the
+connection. The connection to the local daemon uses none of this. The HTTP
+upgrade request is caller-built through `IntoClientRequest` and its mutable
+headers before `tls::websocket`, the only way to open a WebSocket to a provider.
 `colliculus-engines/tests/websocket.rs` verifies custom headers on a loopback
 upgrade and a two-way message exchange, without contacting a vendor. The
 dependency adds no production live-engine advertisement or SDK wire shim.
