@@ -157,6 +157,7 @@ impl Calls {
         engine: &dyn GeminiLiveEngine,
         pass: &GeminiPass,
     ) {
+        let mut fault = None;
         let attempt = async {
             let Some(revoke_id) = RevokeId::from_suffix(pass.revoke_suffix()) else {
                 return "invalid_revoke_id";
@@ -191,13 +192,16 @@ impl Calls {
                 .await
             {
                 Ok(()) => "revoked",
-                Err(_) => "revoke_failed",
+                Err(error) => {
+                    fault = error.fault();
+                    "revoke_failed"
+                }
             }
         };
         let code = tokio::time::timeout(self.timeout(), attempt)
             .await
             .unwrap_or("timeout");
-        tracing::info!(code, "Gemini pass revoke");
+        tracing::info!(code, reason = fault, "Gemini pass revoke");
         if matches!(code, "revoked" | "expired") {
             self.complete_gemini_duty(record, GeminiDuty::Revoke(pass));
         }

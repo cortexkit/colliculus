@@ -1,6 +1,5 @@
 use std::{
-    fmt::Debug, future::Future, net::SocketAddr, path::PathBuf, process::Command, sync::Arc,
-    time::Duration,
+    fmt::Debug, future::Future, net::SocketAddr, process::Command, sync::Arc, time::Duration,
 };
 
 use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair};
@@ -9,14 +8,17 @@ use rustls::{
     ServerConfig, SignatureScheme,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::mpsc,
 };
-use tokio_rustls::LazyConfigAcceptor;
-use tokio_tungstenite::{connect_async, connect_async_tls_with_config};
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, client::IntoClientRequest},
+};
 
-use super::{http_client, websocket_connector};
+use super::{fault, http_client, websocket};
 use crate::{
     engine::{
         stream::{StreamEngine, StreamEngineRequest},
@@ -26,6 +28,9 @@ use crate::{
     openai::{common, OpenAi},
     openai_live::{self, OpenaiLive, OpenaiLiveEngine},
 };
+use cortexkit_tls::Fault;
+
+mod proxy;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -94,7 +99,7 @@ async fn websockets_introduce_themselves_as_tungstenite_does_by_itself() {
     // Tungstenite's own settings use the provider of the process.
     let _ = aws_lc_rs::default_provider().install_default();
     let ours = hello(|address| async move {
-        let _ = websocket(address).await;
+        let _ = open(&format!("wss://{address}/")).await;
     })
     .await;
     let own = hello(|address| async move {
@@ -124,6 +129,26 @@ impl Authority {
     }
 }
 
+/// Accepts TLS with a certificate for these names and addresses.
+fn acceptor(authority: &Authority, names: &[&str]) -> TlsAcceptor {
+    let key = KeyPair::generate().unwrap();
+    let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+    let certificate = CertificateParams::new(names)
+        .unwrap()
+        .signed_by(&key, &authority.certificate, &authority.key)
+        .unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
+
 /// A local TLS server that reports for each connection whether the client accepted
 /// its certificate, and answers every accepted one with an empty HTTP reply.
 struct Server {
@@ -133,21 +158,11 @@ struct Server {
 
 impl Server {
     async fn start(authority: &Authority) -> Self {
-        let key = KeyPair::generate().unwrap();
-        let certificate = CertificateParams::new(["127.0.0.1".to_owned()])
-            .unwrap()
-            .signed_by(&key, &authority.certificate, &authority.key)
-            .unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        Self::start_as(authority, &["127.0.0.1"]).await
+    }
+
+    async fn start_as(authority: &Authority, names: &[&str]) -> Self {
+        let acceptor = acceptor(authority, names);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (report, accepted) = mpsc::unbounded_channel();
@@ -159,8 +174,12 @@ impl Server {
                 if let Ok(tls) = tls {
                     let mut tls = BufReader::new(tls);
                     // Closing with an unread request makes Windows drop the reply.
-                    let mut line = String::new();
-                    while tls.read_line(&mut line).await.is_ok_and(|bytes| bytes > 2) {}
+                    let head = read_head(&mut tls).await.to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |length| length.trim().parse().unwrap());
+                    let _ = tls.read_exact(&mut vec![0; length]).await;
                     let _ = tls
                         .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
                         .await;
@@ -179,27 +198,46 @@ impl Server {
     }
 }
 
-/// Runs `test` again in a process of its own and returns a path only in there: the
-/// file that stands for the computer's list. The list is read once per process, so
-/// whatever a test needs on it must be in the file before its first connection. In
-/// the parent this checks that the child passed and returns nothing.
-fn computer_list(test: &str) -> Option<PathBuf> {
-    const CHILD: &str = "COLLICULUS_COMPUTER_LIST_CHILD";
-    const LIST: &str = "SSL_CERT_FILE";
-    if std::env::var_os(CHILD).is_some() {
-        return Some(std::env::var_os(LIST).unwrap().into());
-    }
+/// The start line and the headers of a request, up to the empty line.
+async fn read_head(stream: &mut (impl AsyncBufReadExt + Unpin)) -> String {
+    let mut head = String::new();
+    while stream
+        .read_line(&mut head)
+        .await
+        .is_ok_and(|bytes| bytes > 2)
+    {}
+    head
+}
+
+const CHILD: &str = "COLLICULUS_TLS_TEST_CHILD";
+/// This file stands for the computer's certificate list. The list is read once per
+/// process, so whatever a test needs on it must be in the file before its first
+/// connection.
+const LIST: &str = "SSL_CERT_FILE";
+
+fn is_child() -> bool {
+    std::env::var_os(CHILD).is_some()
+}
+
+/// Runs `test` of this module again in a process of its own, with an empty path for
+/// the computer's list, with these variables and with no other ones for proxies.
+fn run_child(test: &str, variables: &[(&str, &str)]) {
     let directory = tempfile::tempdir().unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("tls::tests::{test}"),
-            "--test-threads=1",
-            "--nocapture",
-        ])
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args([
+        "--exact",
+        &format!("tls::tests::{test}"),
+        "--test-threads=1",
+        "--nocapture",
+    ]);
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        child.env_remove(name).env_remove(name.to_lowercase());
+    }
+    let output = child
         .env(CHILD, "1")
         .env(LIST, directory.path().join("list.pem"))
         .env_remove("SSL_CERT_DIR")
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -208,31 +246,39 @@ fn computer_list(test: &str) -> Option<PathBuf> {
         "the test failed in its own process: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    None
 }
 
-async fn websocket(address: SocketAddr) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    connect_async_tls_with_config(
-        format!("wss://{address}/"),
-        None,
-        false,
-        Some(websocket_connector()),
-    )
-    .await
-    .map(|_| ())
+/// Whether this is the child process of `test`, with this authority on the computer's
+/// list. In the parent it checks that the child passed.
+fn has_list_of_its_own(test: &str, authority: &Authority) -> bool {
+    if is_child() {
+        std::fs::write(std::env::var_os(LIST).unwrap(), authority.certificate.pem()).unwrap();
+    } else {
+        run_child(test, &[]);
+    }
+    is_child()
 }
 
-fn assert_unknown_issuer(error: impl Debug) {
+async fn open(url: &str) -> Result<super::Socket, tungstenite::Error> {
+    websocket(url.into_client_request().unwrap(), None, None)
+        .await
+        .map(|(socket, _)| socket)
+}
+
+fn assert_unknown_issuer(error: impl std::error::Error + 'static) {
+    assert_eq!(fault(&error), Some(Fault::Untrusted));
     let error = format!("{error:?}");
     assert!(error.contains("UnknownIssuer"), "{error}");
 }
 
 #[tokio::test]
 async fn http_refuses_an_authority_that_is_on_neither_list() {
-    let Some(list) = computer_list("http_refuses_an_authority_that_is_on_neither_list") else {
+    if !has_list_of_its_own(
+        "http_refuses_an_authority_that_is_on_neither_list",
+        &Authority::new("Another"),
+    ) {
         return;
-    };
-    std::fs::write(list, Authority::new("Another").certificate.pem()).unwrap();
+    }
     let mut server = Server::start(&Authority::new("Inspector")).await;
     let request = common::client().get(format!("https://{}/", server.address));
     assert_unknown_issuer(request.send().await.unwrap_err());
@@ -241,11 +287,13 @@ async fn http_refuses_an_authority_that_is_on_neither_list() {
 
 #[tokio::test]
 async fn http_accepts_an_authority_on_the_computers_list() {
-    let Some(list) = computer_list("http_accepts_an_authority_on_the_computers_list") else {
-        return;
-    };
     let authority = Authority::new("Inspector");
-    std::fs::write(list, authority.certificate.pem()).unwrap();
+    if !has_list_of_its_own(
+        "http_accepts_an_authority_on_the_computers_list",
+        &authority,
+    ) {
+        return;
+    }
     let mut server = Server::start(&authority).await;
     let request = common::client().get(format!("https://{}/", server.address));
     assert_eq!(request.send().await.unwrap().status(), 200);
@@ -254,25 +302,33 @@ async fn http_accepts_an_authority_on_the_computers_list() {
 
 #[tokio::test]
 async fn websocket_refuses_an_authority_that_is_on_neither_list() {
-    let Some(list) = computer_list("websocket_refuses_an_authority_that_is_on_neither_list") else {
+    if !has_list_of_its_own(
+        "websocket_refuses_an_authority_that_is_on_neither_list",
+        &Authority::new("Another"),
+    ) {
         return;
-    };
-    std::fs::write(list, Authority::new("Another").certificate.pem()).unwrap();
+    }
     let mut server = Server::start(&Authority::new("Inspector")).await;
-    assert_unknown_issuer(websocket(server.address).await.unwrap_err());
+    assert_unknown_issuer(
+        open(&format!("wss://{}/", server.address))
+            .await
+            .unwrap_err(),
+    );
     assert!(!server.accepted().await);
 }
 
 #[tokio::test]
 async fn websocket_accepts_an_authority_on_the_computers_list() {
-    let Some(list) = computer_list("websocket_accepts_an_authority_on_the_computers_list") else {
-        return;
-    };
     let authority = Authority::new("Inspector");
-    std::fs::write(list, authority.certificate.pem()).unwrap();
+    if !has_list_of_its_own(
+        "websocket_accepts_an_authority_on_the_computers_list",
+        &authority,
+    ) {
+        return;
+    }
     let mut server = Server::start(&authority).await;
     // The server isn't a WebSocket server, so only its certificate is accepted.
-    let _ = websocket(server.address).await;
+    let _ = open(&format!("wss://{}/", server.address)).await;
     assert!(server.accepted().await);
 
     // A connection that forgets the connector knows no authority at all. It takes
@@ -288,76 +344,103 @@ async fn websocket_accepts_an_authority_on_the_computers_list() {
 /// plain local servers and wouldn't notice.
 #[tokio::test]
 async fn every_way_to_a_provider_asks_the_computers_list() {
-    let Some(list) = computer_list("every_way_to_a_provider_asks_the_computers_list") else {
-        return;
-    };
     let authority = Authority::new("Inspector");
-    std::fs::write(list, authority.certificate.pem()).unwrap();
+    if !has_list_of_its_own(
+        "every_way_to_a_provider_asks_the_computers_list",
+        &authority,
+    ) {
+        return;
+    }
     let mut server = Server::start(&authority).await;
     let base = format!("https://{}", server.address);
-    let credential = || {
-        EngineCredential::new(
-            b"invented-provider-value".to_vec(),
-            AuthDescriptor {
-                header: "x-invented-auth".into(),
-                scheme: AuthScheme::Raw,
-            },
-            InvalidKeyRule::Never,
-        )
-        .with_hosts(vec!["127.0.0.1".into()])
-    };
-    let key = credential();
+    for way in WAYS {
+        go(way, &base).await;
+        assert!(server.accepted().await, "{way}");
+    }
+}
 
-    // Each call fails after the connection, because the server speaks no provider's
-    // protocol. Only the certificate matters here.
+/// Every kind of connection to a provider. Each name can also stand in a host name.
+const WAYS: [&str; 5] = [
+    "openai-dictation",
+    "gpt-live-create",
+    "gpt-live-join",
+    "gemini-live-create",
+    "gemini-live-cancel",
+];
+
+/// Goes one of the [`WAYS`] through the adapter's own function and returns its
+/// failure. It always fails after the connection, because the test server speaks no
+/// provider's protocol.
+async fn go(way: &str, base: &str) -> String {
+    let host = reqwest::Url::parse(base)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_owned();
+    let credential = EngineCredential::new(
+        b"invented-provider-value".to_vec(),
+        AuthDescriptor {
+            header: "x-invented-auth".into(),
+            scheme: AuthScheme::Raw,
+        },
+        InvalidKeyRule::Never,
+    )
+    .with_hosts(vec![host]);
     let openai = OpenAi::new().with_timeout(TIMEOUT);
-    let _ = openai
-        .open(StreamEngineRequest {
-            base_url: base.clone(),
-            credential: credential(),
-        })
-        .await;
-    assert!(server.accepted().await, "OpenAI dictation");
-
     let live = OpenaiLive::new(TIMEOUT);
-    let _ = live
-        .create(openai_live::CreateRequest {
-            base_url: &base,
-            credential: &key,
-            instructions: "Invented instructions.",
-            history: "",
-            voice: "invented-voice",
-            offer_sdp: "v=0\r\n",
-        })
-        .await;
-    assert!(server.accepted().await, "GPT-Live create");
-    let _ = live
-        .join(openai_live::JoinRequest {
-            base_url: &base,
-            credential: &key,
-            session_id: "invented-session",
-        })
-        .await;
-    assert!(server.accepted().await, "GPT-Live join");
-
     let gemini = GeminiLive::new(TIMEOUT);
-    let _ = gemini
-        .create(gemini_live::CreateRequest {
-            base_url: &base,
-            credential: &key,
-            voice: "invented-voice",
-            system_instruction: "Invented instructions.",
-            silent_seed: "",
-            tools: &[],
-        })
-        .await;
-    assert!(server.accepted().await, "Gemini Live create");
-    let _ = gemini
-        .cancel(gemini_live::InteractionRequest {
-            base_url: &base,
-            credential: &key,
-            interaction_id: "invented-interaction",
-        })
-        .await;
-    assert!(server.accepted().await, "Gemini Live cancel");
+    fn failure<T>(result: Result<T, impl Debug>) -> String {
+        format!("{:?}", result.err().unwrap())
+    }
+    match way {
+        "openai-dictation" => failure(
+            openai
+                .open(StreamEngineRequest {
+                    base_url: base.into(),
+                    credential,
+                })
+                .await,
+        ),
+        "gpt-live-create" => failure(
+            live.create(openai_live::CreateRequest {
+                base_url: base,
+                credential: &credential,
+                instructions: "Invented instructions.",
+                history: "",
+                voice: "invented-voice",
+                offer_sdp: "v=0\r\n",
+            })
+            .await,
+        ),
+        "gpt-live-join" => failure(
+            live.join(openai_live::JoinRequest {
+                base_url: base,
+                credential: &credential,
+                session_id: "invented-session",
+            })
+            .await,
+        ),
+        "gemini-live-create" => failure(
+            gemini
+                .create(gemini_live::CreateRequest {
+                    base_url: base,
+                    credential: &credential,
+                    voice: "invented-voice",
+                    system_instruction: "Invented instructions.",
+                    silent_seed: "",
+                    tools: &[],
+                })
+                .await,
+        ),
+        "gemini-live-cancel" => failure(
+            gemini
+                .cancel(gemini_live::InteractionRequest {
+                    base_url: base,
+                    credential: &credential,
+                    interaction_id: "invented-interaction",
+                })
+                .await,
+        ),
+        _ => unreachable!("{way}"),
+    }
 }

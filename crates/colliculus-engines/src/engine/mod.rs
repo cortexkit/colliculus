@@ -20,6 +20,7 @@ pub mod realtime;
 pub mod stream;
 pub(crate) mod visual;
 pub use cancel::{CancelError, CancelSlot};
+pub use cortexkit_tls::Fault;
 pub use credential::{allows_host, EngineCredential};
 pub use descriptor::{
     legacy_descriptor, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule,
@@ -75,7 +76,20 @@ pub enum EngineFailure {
         provider_code: Option<String>,
         retry_after_ms: Option<u64>,
     },
+    /// The provider wasn't reached, and it's known why, such as a proxy that doesn't
+    /// answer. Callers get the answer for `Unavailable`; the reason is for the log.
+    NoConnection(Fault),
     Passthrough(Failure),
+}
+
+impl EngineFailure {
+    /// The short code for the log if it's known why the provider wasn't reached.
+    pub fn fault(&self) -> Option<&'static str> {
+        match self {
+            Self::NoConnection(fault) => Some(fault.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

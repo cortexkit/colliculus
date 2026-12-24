@@ -146,8 +146,7 @@ impl Calls {
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, provider, MODEL);
-            let (conversation, admission_id) =
-                tokens::admission_ids(principal, &request.call_id);
+            let (conversation, admission_id) = tokens::admission_ids(principal, &request.call_id);
             let route = AccountForRequest::new(
                 declared.account_provider,
                 MODEL,

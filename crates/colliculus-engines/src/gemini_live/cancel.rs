@@ -1,12 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{
-        client::IntoClientRequest,
-        protocol::{frame::coding::CloseCode, WebSocketConfig},
-        Error, Message,
-    },
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    protocol::{frame::coding::CloseCode, WebSocketConfig},
+    Error, Message,
 };
 use tracing::instrument::WithSubscriber;
 
@@ -35,10 +33,11 @@ impl GeminiLive {
         &self,
         request: InteractionRequest<'_>,
     ) -> Result<CancelOutcome, EngineFailure> {
-        tokio::time::timeout(
-            self.timeout,
+        let deadline = Instant::now() + self.timeout;
+        tokio::time::timeout_at(
+            deadline,
             // The socket library can trace raw handshakes and peer messages.
-            self.cancel_exchange(request)
+            self.cancel_exchange(request, deadline)
                 .with_subscriber(tracing::subscriber::NoSubscriber::default()),
         )
         .await
@@ -48,6 +47,7 @@ impl GeminiLive {
     async fn cancel_exchange(
         &self,
         request: InteractionRequest<'_>,
+        deadline: Instant,
     ) -> Result<CancelOutcome, EngineFailure> {
         if !valid_interaction_id(request.interaction_id) {
             return Err(failure(Outcome::Refused));
@@ -69,14 +69,8 @@ impl GeminiLive {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_EVENT_BYTES))
             .max_frame_size(Some(MAX_EVENT_BYTES));
-        let (mut socket, _) = match connect_async_tls_with_config(
-            handshake,
-            Some(config),
-            false,
-            Some(tls::websocket_connector()),
-        )
-        .await
-        {
+        let opened = tls::websocket(handshake, Some(config), Some(deadline)).await;
+        let (mut socket, _) = match opened {
             Ok(value) => value,
             Err(Error::Http(response)) => {
                 if response
@@ -89,7 +83,9 @@ impl GeminiLive {
                 }
                 return Err(status_failure(response.status()));
             }
-            Err(_) => return Err(failure(Outcome::Unavailable)),
+            Err(error) => {
+                return Err(tls::no_connection(&error, failure(Outcome::Unavailable)));
+            }
         };
         socket
             .send(Message::text(

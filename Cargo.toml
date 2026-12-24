@@ -29,7 +29,7 @@ cortexkit-role-llm-runner = "=0.10.14"
 cortexkit-role-llm-runner-conformance = "=0.19.13"
 cortexkit-role-tool-display = "=0.1.17"
 cortexkit-role-tool-provider = "=0.15.33"
-cortexkit-tls = "0.1.0"
+cortexkit-tls = { version = "=0.1.1", features = ["tokio"] }
 cortexkit-claustrum-client = "=0.21.0"
 # The default feature turns on serde_json's arbitrary precision for the whole
 # build, which stops untagged types from reading fractions; prices and trust
@@ -38,7 +38,7 @@ fusiform-protocol = { version = "=0.110.0", default-features = false }
 futures-util = "0.3"
 # No certificate list of its own: colliculus-engines passes the TLS settings, and
 # a client without them trusts nobody.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "json", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "json", "multipart", "socks"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }

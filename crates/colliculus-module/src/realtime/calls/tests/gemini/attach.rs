@@ -110,7 +110,10 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
             .map(|(_, body)| body)
             .collect();
     for kind in ["admission_started", "run_finished"] {
-        let sent: Vec<_> = observed.iter().filter(|body| body["kind"] == kind).collect();
+        let sent: Vec<_> = observed
+            .iter()
+            .filter(|body| body["kind"] == kind)
+            .collect();
         assert_eq!(sent.len(), 1, "{kind}");
         assert_eq!(
             sent[0]["admission_id"],

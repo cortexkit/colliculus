@@ -12,9 +12,8 @@ documentation does not establish the fact, not that the vendor cannot do it.
 
 ### 1. Transcription configuration and setup acknowledgement
 
-Computer streams use a **realtime session that only transcribes**, selected by
-recorded supplied ruling 3 item 3 and owner ruling 8. The session body is
-exactly:
+Computer streams use a **realtime session that only transcribes**, the one the
+live test confirmed. The session body is exactly:
 
 ```json
 {"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}
@@ -35,11 +34,10 @@ turns is not guaranteed: match `item_id`, not arrival order.
 errors. The initial event alone does not acknowledge the later update.
 
 `gpt-realtime-2.1` is the session model, not another engine row: the routed
-engine is `openai/gpt-live-transcribe`. In the live test (recorded supplied
-ruling 3, live test 2026-11-13), this session delivered 174 transcription
-deltas and 15 completed items over 75 s of speech. That test sent its audio
-over WebRTC. Owner ruling 8 uses the same session for computer dictation, whose
-audio goes over the WebSocket; that transport was not part of the live test.
+engine is `openai/gpt-live-transcribe`. In the live test on
+2026-11-13 this session delivered 174 transcription deltas and 15 completed
+items over 75 s of speech. That test sent its audio over WebRTC; computer
+dictation sends it over the WebSocket, which was not part of the live test.
 
 Sources: <https://developers.openai.com/api/docs/guides/realtime-transcription>;
 <https://developers.openai.com/api/reference/resources/realtime/client-events#session.update>;
@@ -462,7 +460,7 @@ behavior from a similar model or to probe a real vendor session:
 
 | Vendor / item | Not documented in the cited sources | Consequence |
 | --- | --- | --- |
-| OpenAI 1 | Guaranteed delta cadence | Ruling 3 and owner ruling 8 select the server-VAD realtime session. The live test demonstrates incremental delivery, not a cadence bound. |
+| OpenAI 1 | Guaranteed delta cadence | The server-VAD realtime session is used. The live test demonstrates incremental delivery, not a cadence bound. |
 | OpenAI 3 | Exhaustive language-code list, total session audio-byte allowance, numeric prompt/keyword bias limit | Do not invent row limits; bias remains unsupported without a documented numeric limit. |
 | OpenAI 5 | Distinct model-specific maximum and idle timeout beyond the generic Realtime maximum | Record the generic 60-minute statement as such. |
 | OpenAI 6 | Exact empty-commit error payload/code; numeric nonempty minimum; below-minimum reply | Avoid empty commits; no special short-buffer refusal fixture is justified. Absence of a documented refusal does not itself stop the stream: its end remains time-bounded. |

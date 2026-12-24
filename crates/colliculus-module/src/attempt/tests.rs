@@ -2577,3 +2577,42 @@ fn a_vendor_refusal_keeps_only_its_bounded_code_in_the_failure_detail() {
     );
     assert_eq!(super::outcome::failure(&refused(None)).detail, None);
 }
+
+#[test]
+fn whose_fault_a_failed_connection_was_reaches_only_the_log() {
+    use crate::logging::{
+        tests::{in_fresh_process, Capture},
+        RequestLog,
+    };
+    use colliculus_engines::engine::Fault;
+    use cortexkit_role_media::errors::RefusalDetail;
+    use tracing_subscriber::prelude::*;
+    if !in_fresh_process("attempt::tests::whose_fault_a_failed_connection_was_reaches_only_the_log")
+    {
+        return;
+    }
+    let error = EngineFailure::NoConnection(Fault::ProxyUnreachable);
+    let failure = super::outcome::failure(&error);
+    let unavailable = super::outcome::failure(&EngineFailure::Classified {
+        outcome: ClassifiedOutcome::Unavailable,
+        message: String::new(),
+        provider_code: None,
+        retry_after_ms: None,
+    });
+    assert_eq!(failure.code, "vendor_unavailable");
+    assert_eq!(failure, unavailable);
+
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let mut logged = Refusal::new(
+        failure.code,
+        failure.message,
+        RefusalDetail::new(failure.class),
+    );
+    super::outcome::add_fault(&mut logged, &error);
+    RequestLog::new("media.stream_transcribe", "alice", &Value::Null).refusal(&logged);
+    let lines = capture.0.lock().unwrap();
+    assert_eq!(lines[0]["code"], "vendor_unavailable");
+    assert_eq!(lines[0]["reason"], "proxy_unreachable");
+}
