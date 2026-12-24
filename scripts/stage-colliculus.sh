@@ -57,6 +57,8 @@ if [[ -n $program_file ]]; then
   mkdir "$build_dir/release"
   cp "$program_file" "$candidate"
   chmod 755 "$candidate"
+  # A release program's signature names its app, and macOS ends a copy outside it.
+  codesign --force -s - "$candidate"
 else
   printf 'Rebuilding %s in fresh target directory %s\n' "$revision" "$build_dir"
   CARGO_TARGET_DIR="$build_dir" CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
