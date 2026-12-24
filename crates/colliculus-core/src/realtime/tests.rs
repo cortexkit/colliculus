@@ -1050,7 +1050,7 @@ fn a_running_call_keeps_every_fork_until_it_is_removed_and_an_ended_one_takes_no
             .iter()
             .find(|row| &row.usage.record_id == id)
             .unwrap();
-        assert_eq!(row.forks, [other.clone()]);
+        assert_eq!(row.forks, std::slice::from_ref(&other));
     }
 }
 
