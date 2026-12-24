@@ -19,7 +19,11 @@ pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
 // as a knowhow entry with this id.
 const GUIDE_ID: &str = "tool-colliculus-media-v1";
 
-/// The version of the media tool's definition.
+/// The version of the media tool's definition. A running chat takes a changed
+/// definition only when this is higher. Raise the minor for new wording, a new
+/// optional argument or a removed one. Raise the major when an argument that
+/// stays is renamed, becomes required, or changes its type or meaning; calls
+/// from chats that hold the old definition are then refused.
 const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
@@ -70,11 +74,13 @@ pub(in crate::service) fn check_pin(call: &ToolCallRequest) -> Result<(), ErrorB
     if pin.major == VERSION.major {
         return Ok(());
     }
-    let current = tool().with_version(VERSION).schema_pin();
     Err(tool_major_changed(
         NAME,
         call.schema_pin.as_deref().unwrap_or_default(),
-        &current.encode().expect("fixed tool name and digest"),
+        &tool()
+            .schema_pin()
+            .encode()
+            .expect("fixed tool name and digest"),
     ))
 }
 
@@ -120,6 +126,7 @@ fn tool() -> CatalogTool {
         1,
         schema,
     )
+    .with_version(VERSION)
     .with_description(description())
     .with_capabilities(vec![GUIDE_TAG.into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode])
@@ -148,6 +155,26 @@ fn guide() -> CapabilityGuide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When this fails because the definition changed, raise `VERSION` too:
+    /// otherwise running chats keep the old definition.
+    #[test]
+    fn a_changed_definition_needs_a_new_version() {
+        use cortexkit_role_tool_provider::catalog::composition_digest;
+
+        let mut definition = serde_json::to_value(tool()).unwrap();
+        let version = definition.as_object_mut().unwrap().remove("version");
+        assert_eq!(
+            (
+                version.unwrap().as_str().unwrap(),
+                composition_digest(&definition).unwrap().as_str(),
+            ),
+            (
+                "1.0.0",
+                "3fde36f089a08cc69b24dfee6c4811dba7da15c6ac228cde49bfbc1ce82f47a5"
+            )
+        );
+    }
 
     #[test]
     fn schema_omits_transcription_kind_when_disabled() {

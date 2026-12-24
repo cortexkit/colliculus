@@ -818,6 +818,7 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
     assert_eq!(tool.name, "media");
     assert_eq!(tool.capabilities, ["colliculus:media/v1"]);
     assert_eq!(tool.semantics, 1);
+    assert_eq!(tool.version.unwrap().to_string(), "1.0.0");
     assert_eq!(tool.execution_mode, Some(ExecutionMode::Unfenceable));
     assert_eq!(
         tool.modes.as_deref(),
