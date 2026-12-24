@@ -44,7 +44,6 @@ mod retired;
 mod tokens;
 mod transcript;
 pub use front::VoiceFrontInputs;
-pub(super) use gemini::gemini_open;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
 use reference::Reference;
@@ -377,20 +376,11 @@ impl Calls {
         permitted.map_err(|error| tokens::availability(error.reason()))
     }
 
-    async fn observe(&self, admission: &AccountForAnswer, kind: ObserveKind, suffix: &str) -> bool {
-        let request =
-            AccountObserveRequest::new(format!("{}/{suffix}", admission.admission.id), kind)
-                .with_admission_id(&admission.admission.id)
-                .with_observed_at_ms(self.now());
-        matches!(
-            tokio::time::timeout(self.timeout(), self.inputs.routing.account_observe(request))
-                .await,
-            Ok(Ok(_))
-        )
-    }
-    async fn release(&self, admission: &AccountForAnswer) {
-        self.observe(admission, ObserveKind::RunFinished, "finished")
-            .await;
+    /// Releases an admission whose call could not be recorded. The caller gets its
+    /// refusal at once; the report goes on in the background.
+    fn release(&self, admission: AccountForAnswer) {
+        let delivery = super::observations::Observations::new(&self.inputs);
+        self.spawn(async move { delivery.release(&admission, None).await });
     }
 
     pub async fn recover(self: &Arc<Self>) -> Result<(), Refusal> {

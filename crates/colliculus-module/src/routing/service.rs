@@ -2,7 +2,10 @@ use super::{lapsed, route_refusal, transport, unavailable};
 use crate::peers::{PeerTransport, RoutingClient};
 use colliculus_core::{
     clock::Clock,
-    routing::{served_observation, AdmissionWork, ObserveDelivery, RoutingService},
+    routing::{
+        report_refusal, served_observation, AdmissionWork, ObserveDelivery, ReportRefusal,
+        RoutingService,
+    },
 };
 use cortexkit_role_media::errors::{routing_refusal_class, Failure, Refusal, RefusalClass};
 use cortexkit_role_routing::{
@@ -79,6 +82,15 @@ struct Admission {
     renewals: u64,
     last_refusal: Option<String>,
     release: Option<Vec<oneshot::Sender<()>>>,
+    /// Ends when the latest report no longer keeps back the one after it.
+    last_report: Option<oneshot::Receiver<()>>,
+}
+
+/// A report's place among those of its admission.
+struct Turn {
+    before: Option<oneshot::Receiver<()>>,
+    /// Dropped when the next report may go.
+    next: oneshot::Sender<()>,
 }
 
 impl Admission {
@@ -96,6 +108,7 @@ impl Admission {
             renewals: 0,
             last_refusal: None,
             release: None,
+            last_report: None,
         };
         row.schedule_renewal();
         row
@@ -103,6 +116,14 @@ impl Admission {
 
     fn expires_at(&self) -> u64 {
         *self.validity.borrow()
+    }
+
+    fn turn(&mut self) -> Turn {
+        let (next, last_report) = oneshot::channel();
+        Turn {
+            before: self.last_report.replace(last_report),
+            next,
+        }
     }
 
     fn schedule_renewal(&mut self) {
@@ -393,9 +414,10 @@ impl Service {
         }
         let settings = self.settings.clone();
         let validity = row.validity.subscribe();
+        let turn = row.turn();
         self.active.push(
             async move {
-                deliver(settings, request, validity, Some(reply)).await;
+                deliver(settings, request, validity, Some(reply), turn).await;
                 Done::Other
             }
             .boxed(),
@@ -416,9 +438,10 @@ impl Service {
             let settings = self.settings.clone();
             let validity = row.validity.subscribe();
             let request = served_observation(&row.answer, settings.clock.now_ms());
+            let turn = row.turn();
             self.active.push(
                 async move {
-                    deliver(settings, request, validity, None).await;
+                    deliver(settings, request, validity, None, turn).await;
                     Done::Other
                 }
                 .boxed(),
@@ -443,9 +466,10 @@ impl Service {
         row.release = Some(vec![reply]);
         let settings = self.settings.clone();
         let validity = row.validity.subscribe();
+        let turn = row.turn();
         self.active.push(
             async move {
-                deliver(settings, request, validity, None).await;
+                deliver(settings, request, validity, None, turn).await;
                 Done::Release(id)
             }
             .boxed(),
@@ -581,31 +605,72 @@ fn late_release(settings: Arc<Settings>, grant: AccountForAnswer) -> BoxFuture<'
     .boxed()
 }
 
+/// Sends one report until routing takes it or the pin expires. The reports of an
+/// admission go out in their order: each waits for the first answer to the one
+/// before it, and longer while routing says that it can't take that one yet.
 async fn deliver(
     settings: Arc<Settings>,
     request: AccountObserveRequest,
     validity: watch::Receiver<u64>,
     mut first_reply: Option<Reply<ObserveDelivery>>,
+    turn: Turn,
 ) {
+    let mut expired = std::pin::pin!(pin_expired(settings.clock.as_ref(), validity));
+    if let Some(mut before) = turn.before {
+        if matches!(before.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            // The report is in this coordinator's hands now, and the caller goes on.
+            if let Some(reply) = first_reply.take() {
+                let _ = reply.send(Ok(ObserveDelivery::Published { duplicate: false }));
+            }
+            let waited_out = tokio::select! {
+                // First: a report that is kept back ends with the pin too.
+                biased;
+                _ = &mut expired => true,
+                _ = before => false,
+            };
+            if waited_out {
+                // Every report gets one try, even when the pin expired while it
+                // stood behind another one.
+                let _ = settings
+                    .bounded(settings.client.account_observe(request))
+                    .await;
+                return;
+            }
+        }
+    }
+    let mut next = Some(turn.next);
+    let mut kept = false;
     let delivery = async {
         loop {
-            let retry_at = Instant::now() + Duration::from_millis(settings.retry_ms);
+            let mut retry_at = Instant::now() + Duration::from_millis(settings.retry_ms);
             let result = settings
                 .bounded(settings.client.account_observe(request.clone()))
                 .await;
             let answered = result.is_ok();
+            let refused = result.as_ref().err().map(report_refusal);
             if let Some(reply) = first_reply.take() {
                 let _ = reply.send(result);
             }
             if answered {
                 return;
             }
+            match refused {
+                Some(ReportRefusal::Later(wait)) => {
+                    kept = true;
+                    if let Some(wait) = wait {
+                        retry_at = Instant::now() + Duration::from_millis(wait);
+                    }
+                }
+                // Once routing asked for the report again, a lost try keeps its place.
+                Some(ReportRefusal::Unclear) if kept => {}
+                _ => drop(next.take()),
+            }
             time::sleep_until(retry_at).await;
         }
     };
     tokio::select! {
         biased;
-        _ = pin_expired(settings.clock.as_ref(), validity) => {},
+        _ = &mut expired => {},
         _ = delivery => {},
     }
     if let Some(reply) = first_reply {

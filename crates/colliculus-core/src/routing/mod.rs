@@ -7,6 +7,7 @@ use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::AccountObserveRequest,
+    refusals::{retry_class, RetryClass},
 };
 use tokio::sync::oneshot;
 
@@ -127,6 +128,41 @@ pub fn served_observation(
     request.attempt_outcome = Some(AttemptOutcome::new(AttemptStatus::Served));
     request
 }
+/// What routing's refusal of a report says about sending that report again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportRefusal {
+    /// Routing can't tell yet whether the caller may report. The caller keeps the
+    /// report and sends it again under the same event id, after this many
+    /// milliseconds if routing named a time.
+    Later(Option<u64>),
+    /// Routing will not take the report, however often it is sent.
+    Final,
+    /// Routing gave no answer, or a passing refusal of another kind.
+    Unclear,
+}
+
+pub fn report_refusal(refusal: &Refusal) -> ReportRefusal {
+    let members = &refusal.detail.members;
+    let Some(code) = members.get("routing_code").and_then(|code| code.as_str()) else {
+        return ReportRefusal::Unclear;
+    };
+    if code == "account_selection_unavailable" {
+        let seconds = members
+            .get("retry_after_s")
+            .and_then(|seconds| seconds.as_u64());
+        return ReportRefusal::Later(
+            seconds
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| seconds.saturating_mul(1_000)),
+        );
+    }
+    let detail = members.clone().into_iter().collect();
+    match retry_class(code, &detail) {
+        RetryClass::Permanent => ReportRefusal::Final,
+        _ => ReportRefusal::Unclear,
+    }
+}
+
 /// A durable handoff is not a claim that routing has already applied the fact.
 /// The untagged applied variant preserves answers persisted by older versions.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

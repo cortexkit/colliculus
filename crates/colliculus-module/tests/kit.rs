@@ -13,7 +13,6 @@ const EXPECTED_FAILURES: &[&str] = &[
     "call_usage_duplicate_model",
     "call_usage_per_billed_model",
     "ended_call_never_reattaches",
-    "realtime_token_uses_requested_model",
     "stream_realtime_admission_lifecycle",
 ];
 
@@ -33,17 +32,13 @@ fn held_and_running_streams_renew_through_the_production_assembly() {
     assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
 }
 
-/// These two are expected failures only because of `gemini_live`.
+/// This one is an expected failure only because of `gemini_live`.
 #[test]
-fn cases_that_fail_on_gemini_live_alone_pass_on_gpt_live() {
-    for name in [
-        "call_ended_unrecorded",
-        "realtime_token_uses_requested_model",
-    ] {
-        assert!(expected_failure(name));
-        let outcome = harness::run_case_on_gpt_live(name);
-        assert!(matches!(outcome, Outcome::Passed), "{name}: {outcome:?}");
-    }
+fn a_case_that_fails_on_gemini_live_alone_passes_on_gpt_live() {
+    let name = "call_ended_unrecorded";
+    assert!(expected_failure(name));
+    let outcome = harness::run_case_on_gpt_live(name);
+    assert!(matches!(outcome, Outcome::Passed), "{outcome:?}");
 }
 
 #[test]

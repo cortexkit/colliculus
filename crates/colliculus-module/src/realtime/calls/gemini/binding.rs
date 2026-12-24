@@ -1,4 +1,5 @@
 use super::super::{storage, Calls, Permit};
+use super::renewal::RenewalGate;
 use colliculus_core::realtime::{GeminiPass, GeminiPendingEnd, Record, Work};
 use colliculus_engines::gemini_live::{GeminiLiveEngine, MintedPass};
 use cortexkit_role_media::errors::Refusal;
@@ -24,6 +25,7 @@ impl Calls {
         reason: GeminiPendingEnd,
         observation: Option<AccountObserveRequest>,
         permit: &mut Option<Permit>,
+        renewing: Option<RenewalGate>,
         engine: Option<Arc<dyn GeminiLiveEngine>>,
     ) -> Result<(), Refusal> {
         let record = self
@@ -33,7 +35,7 @@ impl Calls {
         // it does not wait for routing, the fork, the vault, or a busy cancel.
         drop(permit.take());
         if let Some(record) = record {
-            self.resume_gemini_duties(record, engine);
+            self.resume_ended_gemini_duties(record, engine, None, renewing);
         }
         Ok(())
     }
@@ -56,6 +58,7 @@ impl Calls {
                 GeminiPendingEnd::ModuleRestarted,
                 None,
                 &mut None,
+                None,
                 engine,
             )
         }

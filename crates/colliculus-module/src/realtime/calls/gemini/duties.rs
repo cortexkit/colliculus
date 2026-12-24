@@ -1,5 +1,5 @@
 use super::super::{Calls, KeyUse};
-use super::GeminiLive;
+use super::{renewal::RenewalGate, GeminiLive};
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
 use colliculus_engines::gemini_live::{GeminiLiveEngine, InteractionRequest, RevokeId};
@@ -11,14 +11,16 @@ impl Calls {
         record: Record,
         engine: Option<Arc<dyn GeminiLiveEngine>>,
     ) {
-        self.resume_gemini_duties_with_live(record, engine, None);
+        self.resume_ended_gemini_duties(record, engine, None, None);
     }
 
-    pub(super) fn resume_gemini_duties_with_live(
+    /// `live` and `renewing` belong to a call that ended while this process ran it.
+    pub(super) fn resume_ended_gemini_duties(
         self: &Arc<Self>,
         record: Record,
         engine: Option<Arc<dyn GeminiLiveEngine>>,
         live: Option<Arc<GeminiLive>>,
+        renewing: Option<RenewalGate>,
     ) {
         let Work::Gemini(binding) = &record.work else {
             return;
@@ -45,10 +47,10 @@ impl Calls {
                 return;
             };
             let release = async {
-                let current = if let Some(live) = &live {
-                    let _renewing = live.renewing.lock().await;
+                let current = if let Some(renewing) = &renewing {
+                    let _renewing = renewing.lock().await;
                     // Finish must use the newest same-account pin even when
-                    // routing returned it after the call's usage committed.
+                    // routing returned it after the call ended.
                     loop {
                         if let Ok(current) = service.current_gemini(&record) {
                             break current;
@@ -61,7 +63,9 @@ impl Calls {
                 } else {
                     record.clone()
                 };
-                service.release_gemini_and_end_forks(&current).await;
+                service
+                    .release_gemini_and_end_forks(&current, live.as_deref())
+                    .await;
             };
             let hold = async {
                 let _extending = match &live {
@@ -118,12 +122,12 @@ impl Calls {
         }
     }
 
-    async fn release_gemini_and_end_forks(&self, record: &Record) {
+    async fn release_gemini_and_end_forks(&self, record: &Record, live: Option<&GeminiLive>) {
         if !record.admission_released {
             // Retry under the original admission id. This returns after the
             // acknowledgement (or lease lapse) is durable, not just sent.
             Observations::new(&self.inputs)
-                .release_record(record, None)
+                .release_record(record, live.map(|live| &live.started))
                 .await;
         }
         for fork in &record.forks {

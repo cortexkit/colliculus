@@ -1,9 +1,5 @@
-use super::{
-    super::{claims::Claim, *},
-    reports::RelayReports,
-    tools::ToolCalls,
-};
-use crate::realtime::observations::Observations;
+use super::{super::*, renewal::RenewalGate, reports::RelayReports, tools::ToolCalls};
+use crate::realtime::observations::{Observations, StartReport};
 use colliculus_core::{
     budget::{self, LiveHold, MINUTE_MS},
     realtime::GeminiEnd,
@@ -23,8 +19,9 @@ pub(in crate::realtime::calls) struct GeminiLive {
     pub(super) handoffs: super::handoff::HandOffs,
     pub(in crate::realtime::calls) reports: Mutex<RelayReports>,
     stopped: watch::Sender<bool>,
+    pub(super) started: StartReport,
     pub(super) renewed: Notify,
-    pub(super) renewing: tokio::sync::Mutex<()>,
+    pub(super) renewing: RenewalGate,
     pub(super) extending: tokio::sync::Mutex<()>,
 }
 
@@ -34,6 +31,7 @@ impl GeminiLive {
         permit: Option<Permit>,
         call_id: String,
         fork: Arc<call_fork::CallFork>,
+        renewing: RenewalGate,
     ) -> Self {
         Self {
             trust_id,
@@ -45,8 +43,9 @@ impl GeminiLive {
             handoffs: super::handoff::HandOffs::default(),
             reports: Mutex::default(),
             stopped: watch::channel(false).0,
+            started: StartReport::default(),
             renewed: Notify::new(),
-            renewing: tokio::sync::Mutex::new(()),
+            renewing,
             extending: tokio::sync::Mutex::new(()),
         }
     }
@@ -71,24 +70,12 @@ impl Calls {
         record: Record,
         live: Arc<GeminiLive>,
         hold: Option<LiveHold>,
-        claim: Claim,
     ) {
-        let start = async {
-            let stopped = live.stopped.subscribe();
-            if !*stopped.borrow() {
-                Observations::new(&self.inputs)
-                    .start(&record, stopped)
-                    .await;
-            }
-            // The claim keeps repeats behind the attach renewal, but does not
-            // keep a terminal commit behind an unresponsive routing peer.
-            let _ = self.renew_gemini_admission(&record).await;
-            drop(claim);
-        };
+        let observations = Observations::new(&self.inputs);
         tokio::join!(
             self.watch_gemini_lapse(&record, &live),
             self.watch_gemini_trust(&record, &live),
-            start,
+            observations.start(&record, live.started.clone()),
             self.extend_gemini_hold(&record, &live, hold)
         );
     }

@@ -110,6 +110,7 @@ fn start(f: &CleanupFixture, record: &Record, engine: Arc<Vendor>) {
             GeminiPendingEnd::AdmissionLapsed,
             None,
             &mut slot,
+            None,
             Some(engine),
         )
         .unwrap();

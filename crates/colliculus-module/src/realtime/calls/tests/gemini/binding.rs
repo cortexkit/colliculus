@@ -255,7 +255,14 @@ async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
     f.f.sql("CREATE TRIGGER fail_binding_end BEFORE UPDATE ON realtime_records BEGIN SELECT RAISE(FAIL, 'invented failure'); END;");
     let mut permit = Some(f.f.lane.acquire().unwrap());
     assert!(calls
-        .end_gemini_pending(id, GeminiPendingEnd::CallEnded, None, &mut permit, None)
+        .end_gemini_pending(
+            id,
+            GeminiPendingEnd::CallEnded,
+            None,
+            &mut permit,
+            None,
+            None
+        )
         .is_err());
     assert_eq!(f.f.lane.in_use(), 1);
     assert!(!f.row().terminal);
@@ -341,6 +348,7 @@ async fn gemini_late_create_keeps_original_end_anchor_and_does_not_reopen_duties
             GeminiPendingEnd::CallEnded,
             None,
             &mut None,
+            None,
             None,
         )
         .unwrap();

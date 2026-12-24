@@ -75,9 +75,12 @@ fn check_token_members(request: &TokenRequest) -> Result<(), Refusal> {
     for (value, field) in [
         (&request.call_id, "call_id"),
         (&request.agent_id, "agent_id"),
-        (&request.decision_id, "decision_id"),
     ] {
         cortexkit_role_media::check_caller_id(value, field).map_err(|_| audio::invalid(field))?;
+    }
+    // Routing chose this id, not the caller, and may make it longer than theirs.
+    if !(1..=256).contains(&request.decision_id.chars().count()) {
+        return Err(audio::invalid("decision_id"));
     }
     request.validate().map_err(|error| {
         if error.code == "unsupported" {
