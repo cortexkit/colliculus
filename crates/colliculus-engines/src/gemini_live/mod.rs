@@ -41,6 +41,17 @@ impl LiveModel {
             Self::Duplex1 => DUPLEX_MODEL,
         }
     }
+
+    /// The least that each model accepts. From "low" upwards Google adds
+    /// background reasoning, which cost Live 1 three times as much in the same
+    /// scripted call (2026-12-24) and chose the tools no better. Duplex always
+    /// reasons in the background and refuses "minimal".
+    pub(super) const fn thinking_level(self) -> &'static str {
+        match self {
+            Self::Live1 => "minimal",
+            Self::Duplex1 => "low",
+        }
+    }
 }
 
 pub const DEFAULT_VOICE: &str = "Fola";
@@ -241,12 +252,9 @@ pub struct GeminiLive {
 
 impl GeminiLive {
     pub fn new(timeout: Duration) -> Self {
-        #[cfg(test)]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
         Self {
             // A create must not be replayed, and a redirect must not forward the key.
-            client: Client::builder()
+            client: crate::tls::http_client()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 // HTTP/2 frame tracing can include the revoke path as a pseudo-header.

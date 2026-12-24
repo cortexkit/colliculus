@@ -161,7 +161,7 @@ async fn a_submit_for_audio_kept_on_the_devices_is_refused_before_anything_happe
 
     assert_eq!(
         submit(valid).await,
-        json!({"code":REFUSED, "message":"this media must stay on the person's devices",
+        json!({"code":REFUSED, "message":"Your privacy settings keep this on your devices, so it was not sent to an online service",
             "detail":{"class":"permanent"}})
     );
     handler.settle().await.unwrap();
@@ -243,7 +243,7 @@ async fn a_job_queued_before_the_choice_was_tightened_fails_unsent_and_its_repla
     assert_eq!(
         serde_json::to_value(answer.failure).unwrap(),
         json!({"code":REFUSED, "class":"permanent",
-            "message":"this media must stay on the person's devices"})
+            "message":"Your privacy settings keep this on your devices, so it was not sent to an online service"})
     );
     assert_eq!(replay().await.unwrap().job_id, id);
     assert!(f.key_calls().is_empty());

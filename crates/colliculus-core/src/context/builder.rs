@@ -1,4 +1,5 @@
 use super::{version, FrontParts, MagicContext, RegisteredNames};
+use crate::privacy::served_rules;
 use cortexkit_role_media::{
     bias::{BiasPack, BiasTerm, ContextAnswer, FrontPack, MediaPrivacy, Privacy, PrivacyRule},
     describe::Kind,
@@ -134,7 +135,7 @@ impl ContextBuilder {
             String::new(),
             terms,
             built_at_ms,
-            self.config.privacy.clone(),
+            served_rules(&self.config.privacy),
         );
         loop {
             pack.version = version::bias(&pack);
@@ -172,7 +173,7 @@ impl ContextBuilder {
                     .unwrap_or_else(|| serde_json::json!({})),
                 serde_json::to_value(&recent).map_err(|_| internal_error())?,
                 built_at_ms,
-                self.config.privacy.clone(),
+                served_rules(&self.config.privacy),
             );
             pack.version = version::front(&pack);
             let answer = ContextAnswer::Front(pack);

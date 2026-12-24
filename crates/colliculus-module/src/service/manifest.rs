@@ -287,6 +287,12 @@ pub(super) fn manifest_for(
                 ]
                 .into(),
             )
+            .flow_operations(Some(
+                super::handler::PROGRAM_OPERATIONS
+                    .iter()
+                    .map(|name| (*name).into())
+                    .collect(),
+            ))
             .operation_delivery(
                 [(
                     "realtime.watch".into(),

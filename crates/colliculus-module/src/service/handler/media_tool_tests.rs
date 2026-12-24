@@ -703,6 +703,14 @@ impl Fixture {
         name: &str,
         arguments: Value,
     ) -> (Option<String>, Value) {
+        self.send(
+            scope,
+            json!({"name":name,"arguments":arguments, "agent_id":"untrusted"}),
+        )
+        .await
+    }
+
+    async fn send(&self, scope: Option<ScopeStamp>, body: Value) -> (Option<String>, Value) {
         let caller = Caller {
             principal: "direct".into(),
             call_mode: subc_protocol::call_mode::derive_call_mode(scope.as_ref()),
@@ -710,9 +718,7 @@ impl Fixture {
             tool_route: true,
             desktop_app: false,
         };
-        let body =
-            serde_json::to_vec(&json!({"name":name,"arguments":arguments, "agent_id":"untrusted"}))
-                .unwrap();
+        let body = serde_json::to_vec(&body).unwrap();
         match tool_request(
             &self.handler,
             &caller,
@@ -812,6 +818,7 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
     assert_eq!(tool.name, "media");
     assert_eq!(tool.capabilities, ["colliculus:media/v1"]);
     assert_eq!(tool.semantics, 1);
+    assert_eq!(tool.version.unwrap().to_string(), "1.0.0");
     assert_eq!(tool.execution_mode, Some(ExecutionMode::Unfenceable));
     assert_eq!(
         tool.modes.as_deref(),
@@ -885,6 +892,47 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
         let (error, detail) = f.head("tool.catalog", json!({"params":params})).await;
         assert_eq!(error.as_deref(), Some("invalid_request"));
         assert_eq!(detail["field"], field);
+    }
+}
+
+/// Chats keep the definition they were given, so calls name older and newer
+/// ones, and runners from before tool versions use the older pin form.
+#[tokio::test]
+async fn calls_run_for_every_definition_of_the_current_major() {
+    const CURRENT: &str = "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5";
+    let f = Fixture::new(true, false, false, vec![]);
+    let send = |pin: Option<String>| {
+        let mut body = json!({"name":"media","arguments":{"action":"status","task_id":"unknown"}});
+        if let Some(pin) = pin {
+            body["schema_pin"] = json!(pin);
+        }
+        f.send(Some(stamp("fixture-alfonso", false)), body)
+    };
+    let unpinned = send(None).await;
+    let other = "0".repeat(64);
+    for pin in [
+        format!("tp1:media:{CURRENT}:1"),
+        format!("tp1:media:{other}:1"),
+        format!("tp2:media:{CURRENT}:1"),
+        format!("tp2:media:{other}:1"),
+    ] {
+        assert_eq!(send(Some(pin.clone())).await, unpinned, "{pin}");
+    }
+
+    let expected = format!("tp2:media:{CURRENT}:2");
+    let (error, detail) = send(Some(expected.clone())).await;
+    assert_eq!(error.as_deref(), Some("tool_major_changed"));
+    assert_eq!(
+        detail,
+        json!({"tool":"media", "expected":expected, "current":format!("tp2:media:{CURRENT}:1")})
+    );
+    for pin in [
+        format!("tp2:media:{CURRENT}:01"),
+        format!("tp2:generate_image:{CURRENT}:1"),
+    ] {
+        let (error, detail) = send(Some(pin)).await;
+        assert_eq!(error.as_deref(), Some("invalid_request"));
+        assert_eq!(detail["field"], "schema_pin");
     }
 }
 
@@ -1987,13 +2035,10 @@ fn only_reads_of_the_module_are_open_to_programs_and_automations() {
     use super::super::manifest::{MODULE_MUTATIONS, MUTATIONS, OPERATOR_QUERIES, QUERIES};
 
     let operations = [MUTATIONS, QUERIES, MODULE_MUTATIONS, OPERATOR_QUERIES].concat();
-    let modes = [
-        CallMode::Codemode,
-        CallMode::Flow,
-        CallMode::Unknown("future".into()),
-    ];
+    let modes = [CallMode::Codemode, CallMode::Flow];
     for op in operations {
         assert!(check_management_mode(&CallMode::Classic, op).is_ok());
+        assert!(check_management_mode(&CallMode::Unknown("future".into()), op).is_err());
         let open = matches!(op, "role.describe" | "colliculus.unpriced_engines");
         for mode in &modes {
             assert_eq!(check_management_mode(mode, op).is_ok(), open, "{op}");

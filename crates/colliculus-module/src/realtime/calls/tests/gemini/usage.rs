@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::realtime::calls::gemini::usage::{read, read_duplex};
+use crate::realtime::calls::gemini::usage::{camera, read, read_duplex};
 use colliculus_engines::gemini_live::LiveModel;
 
 pub(super) fn probe(seq: u64) -> CallReportBody {
@@ -109,6 +109,36 @@ fn gemini_completed_usage_wins_by_sequence_not_arrival_or_event_kind_mix() {
         measurements[5].role,
         cortexkit_role_media::usage::MeasurementRole::Unknown(_)
     ));
+}
+
+#[test]
+fn the_camera_is_known_only_from_pictures_or_a_final_total_split_by_kind() {
+    let spoken = |seq| report(seq, vec![total("interaction.completed", 5)]);
+    let edited = |edit: fn(&mut Value)| {
+        let mut body = spoken(3);
+        edit(&mut body.usage[0]["usage"]);
+        body
+    };
+    assert_eq!(camera(&[probe(1)]), Some(true));
+    // A picture counted earlier in the call is enough.
+    let mut running = probe(1);
+    running.usage[0]["event_type"] = json!("interaction.status_update");
+    assert_eq!(camera(&[running, spoken(2)]), Some(true));
+    assert_eq!(camera(&[spoken(2)]), Some(false));
+
+    assert_eq!(camera(&[]), None);
+    let unfinished = report(1, vec![total("interaction.status_update", 5)]);
+    assert_eq!(camera(&[unfinished]), None);
+    for unclear in [
+        edited(|usage| usage["input_tokens_by_modality"] = Value::Null),
+        edited(|usage| {
+            usage["input_tokens_by_modality"][0]["modality"] = json!("invented-kind");
+        }),
+        edited(|usage| usage["total_audio_video_seconds"] = json!(30.25)),
+        edited(|usage| usage["total_input_tokens"] = json!("9000")),
+    ] {
+        assert_eq!(camera(&[spoken(2), unclear]), None);
+    }
 }
 
 #[test]
@@ -368,5 +398,13 @@ fn duplex_does_not_take_a_total_without_seconds_for_the_end_total() {
         last["usage"]["total_audio_seconds"] = bad;
         let (measurements, incomplete) = read_duplex(&[report(1, vec![last.clone()])]);
         assert!(incomplete && measurements.is_empty());
+    }
+}
+
+#[test]
+fn duplex_tells_the_camera_by_its_seconds() {
+    for (with_camera, expected) in [(json!(69), Some(true)), (json!(0), Some(false))] {
+        let ended = duplex("interaction.completed", json!(19), with_camera);
+        assert_eq!(camera(&[report(1, vec![ended])]), expected);
     }
 }

@@ -1,6 +1,6 @@
 # Desktop voice-message exchanges
 
-Set: `desktop-voice-message-v1`.
+Set: `desktop-voice-message-v1.1`.
 
 Each JSON file is one generated management exchange. `request` is the body the
 desktop app sends, with the contract's qualified `method` and its `params`.
@@ -41,6 +41,7 @@ vendor is contacted.
   `upload_append_framed`: append its bytes in either supported form;
   `upload_status`: inspect the open upload; `upload_commit`: commit it.
 - `context_full`: the agent's real bias pack, built from invented fleet names.
+  Its `privacy` names all six kinds of media, those without a setting included.
   `context_refused_plain_direct`: the identical request without the desktop
   app mark gets a refusal, although the route principal is still `direct`.
 - `submit_accepted`: submit the committed audio with the stated `agent_id` and
@@ -63,6 +64,8 @@ vendor is contacted.
   `submit_routing_refused`: the fake router refuses an unknown decision;
   `submit_input_too_large`: a real committed 53-byte object exceeds the fixture
   engine's 52-byte limit. Production limits come from the selected engine.
+- `submit_privacy_local_only`: the person set voice messages to "Keep on my
+  devices", and the chosen engine runs at a provider. Nothing was sent.
 
 ## Regeneration and drift checks
 

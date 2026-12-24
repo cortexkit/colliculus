@@ -67,6 +67,8 @@ pub(super) struct LiveCall {
     /// that have no final reply yet, by request id. They hold off the end
     /// for silence for a while.
     pub(super) unanswered: Mutex<std::collections::HashSet<String>>,
+    /// The send id the runner accepted for each hand-off, by its number.
+    pub(super) passed_on: Mutex<std::collections::BTreeMap<u64, String>>,
 }
 
 impl LiveCall {
@@ -97,6 +99,7 @@ impl LiveCall {
             context_wake: Notify::new(),
             ending: Arc::new(Ending::new()),
             unanswered: Mutex::default(),
+            passed_on: Mutex::default(),
         }
     }
 }
@@ -146,6 +149,7 @@ impl Calls {
                 .await?;
             return Err(permanent("call_id_reuse"));
         }
+        self.check_repeat_privacy(binding.purpose, record)?;
         match binding.attached.as_ref() {
             Some(attached) => answer(record, attached),
             // Only a record left by a stopped module is reserved without a

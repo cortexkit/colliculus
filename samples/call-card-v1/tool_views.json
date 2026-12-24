@@ -1,0 +1,103 @@
+{
+  "answer": {
+    "views": {
+      "nv1:colliculus:call:1": {
+        "notice": {
+          "data_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "camera": {
+                "type": "boolean"
+              },
+              "duration_ms": {
+                "type": "integer"
+              },
+              "lines": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    },
+                    "who": {
+                      "enum": [
+                        "person",
+                        "fonso"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "who",
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "omitted_lines": {
+                "type": "integer"
+              },
+              "passed_on": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "started_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "call_id",
+              "started_at_ms",
+              "duration_ms",
+              "lines",
+              "omitted_lines",
+              "passed_on"
+            ],
+            "type": "object"
+          },
+          "name": "call",
+          "version": 1
+        },
+        "template": {
+          "page": {
+            "catalog": {
+              "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+              "version": "1.1"
+            },
+            "executionDialect": "1.0",
+            "profile": "tool_page",
+            "reads": [],
+            "schema": "occipital.template/1",
+            "source": "{Count(input.lines) == 0 ? <Hint text=\"What was said on this call was not kept.\" /> : null}\n\n{input.omitted_lines > 0 ? <Hint text=\"The start of this call is left out.\" /> : null}\n\n{Each(input.lines, \"line\", <ToolText text={(line.who == \"person\" ? \"You: \" : \"Fonso: \") + line.text} maxLines={100} />)}\n"
+          },
+          "row": {
+            "catalog": {
+              "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1",
+              "version": "1.1"
+            },
+            "executionDialect": "1.0",
+            "profile": "tool_row",
+            "reads": [],
+            "schema": "occipital.template/1",
+            "source": "<ToolHeader icon=\"message\" title=\"Call\" subtitle={FormatDuration(input.duration_ms, \"compact\")} />\n"
+          }
+        },
+        "template_revision": 1
+      }
+    }
+  },
+  "request": {
+    "arguments": {
+      "pins": [
+        "nv1:colliculus:call:1"
+      ]
+    },
+    "name": "tool.views"
+  }
+}

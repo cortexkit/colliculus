@@ -6,6 +6,7 @@ use super::{
 };
 use crate::harness::Harness;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_media::{bias::MediaPrivacy, describe::Kind};
 use cortexkit_role_media_conformance::subject::{Agent, MediaSubject, Script, ScriptStep};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -216,6 +217,19 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         framed
             .into_iter()
             .filter(|exchange| exchange["tag"] == "upload_append_framed"),
+    );
+    subject
+        .configure_media_rule(Kind::Transcribe, MediaPrivacy::LocalOnly)
+        .await
+        .unwrap();
+    exchanges.push(
+        exchange(
+            &subject,
+            "submit_privacy_local_only",
+            "media.submit",
+            submit(uploaded, "example-desktop-local-only"),
+        )
+        .await,
     );
     subject.shutdown().await.unwrap();
     canonical_exchanges(exchanges, &ids)

@@ -1,9 +1,13 @@
-use super::{super::*, token::binding, GeminiLive};
-use crate::peers::runner::RunnerClient;
+use super::{super::*, token::binding, usage, GeminiLive};
+use crate::{
+    peers::runner::RunnerClient,
+    realtime::notice::{self, CallLine, Conversation},
+};
 use colliculus_core::realtime::{
     gemini_applied_lines, GeminiBinding, GeminiHandOffAttempt, GeminiHandOffState,
 };
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+use cortexkit_role_tool_display::NoticeBody;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use tokio::time::{timeout, timeout_at, Instant};
@@ -58,12 +62,11 @@ impl Calls {
             .rsplit_once('-')
             .expect("handoff id ends in a number");
         let send_id = format!("{prefix}-end");
-        let code = timeout(
-            self.timeout(),
-            self.transmit_transcript(&record, live, &send_id, &message),
-        )
-        .await
-        .unwrap_or(Ok("timeout"))?;
+        let camera = usage::camera(&bound.reports);
+        let card = notice::from_call(&record.usage, camera, &conversation(bound));
+        let code = self
+            .transmit_transcript(&record, live, &send_id, &message, &card)
+            .await?;
         tracing::info!(
             call_id,
             agent_id = bound.agent_id,
@@ -80,23 +83,30 @@ impl Calls {
         live: Option<&GeminiLive>,
         send_id: &str,
         message: &str,
+        card: &NoticeBody,
     ) -> Result<&'static str, Refusal> {
         let Some(front) = &self.front else {
             return Ok("no_front");
         };
         let bound = binding(record)?;
         let cleanup = bound.voice_cleanup.as_ref().ok_or_else(storage)?;
-        let runner = if let Some(target) = &cleanup.transcript_target {
+        let (runner, target) = if let Some(target) = &cleanup.transcript_target {
             let runner = (front.runner)(target);
             // A previous process may have sent the transcript but not recorded completion.
-            match runner.send_status(send_id).await {
-                Ok(_) => return Ok("already_observed"),
-                Err(error) if runtime::refusal_code(&error) == Some("unknown_send") => runner,
-                Err(_) => return Ok("unobservable"),
+            match timeout(self.timeout(), runner.send_status(send_id)).await {
+                Ok(Ok(_)) => return Ok("already_observed"),
+                Ok(Err(error)) if runtime::refusal_code(&error) == Some("unknown_send") => {
+                    (runner, target.clone())
+                }
+                Ok(Err(_)) => return Ok("unobservable"),
+                Err(_) => return Ok("timeout"),
             }
         } else {
-            let Ok(Some(head)) = front.directory.locate_head(&bound.agent_id).await else {
-                return Ok("no_head");
+            let located = timeout(self.timeout(), front.directory.locate_head(&bound.agent_id));
+            let head = match located.await {
+                Ok(Ok(Some(head))) => head,
+                Ok(_) => return Ok("no_head"),
+                Err(_) => return Ok("timeout"),
             };
             let pinned = self.store.pin_gemini_transcript_target(
                 &record.usage.record_id,
@@ -108,18 +118,23 @@ impl Calls {
                 .as_ref()
                 .and_then(|cleanup| cleanup.transcript_target.as_ref())
                 .ok_or_else(storage)?;
-            match live {
+            let runner = match live {
                 Some(live) if live.fork.target == *target => live.fork.runner.clone(),
                 _ => (front.runner)(target),
-            }
+            };
+            (runner, target.clone())
         };
-        Ok(
-            match handoffs::send_transcript(&runner, message, send_id).await {
-                Ok(reply) if accepted(&reply.state) => "accepted",
-                Ok(_) => "not_accepted",
-                Err(_) => "send_failed",
-            },
-        )
+        // The record has its own short deadline, so it takes nothing from the send's.
+        let call_id = record.usage.call_id.as_deref().ok_or_else(storage)?;
+        let display = Some(&front.notice_display);
+        handoffs::write_call_record(display, &target, call_id, send_id, card).await;
+        let sent = handoffs::send_transcript(&runner, message, send_id);
+        Ok(match timeout(self.timeout(), sent).await {
+            Ok(Ok(reply)) if accepted(&reply.state) => "accepted",
+            Ok(Ok(_)) => "not_accepted",
+            Ok(Err(_)) => "send_failed",
+            Err(_) => "timeout",
+        })
     }
 }
 
@@ -161,6 +176,44 @@ async fn reconcile_attempt(
             return;
         }
         tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_secs(2))).await;
+    }
+}
+
+/// What both sides said, and the messages that passed requests on.
+fn conversation(bound: &GeminiBinding) -> Conversation {
+    let lines = gemini_applied_lines(&bound.reports)
+        .filter(|line| !line.text.is_empty())
+        .filter_map(|line| {
+            let voice = match line.speaker {
+                TranscriptSpeaker::Person => false,
+                TranscriptSpeaker::Voice => true,
+                _ => return None,
+            };
+            Some(CallLine {
+                voice,
+                text: line.text.clone(),
+            })
+        })
+        .collect();
+    let passed_on = bound
+        .handoffs
+        .iter()
+        .filter(|send| send.state == GeminiHandOffState::Passed)
+        .map(|send| {
+            // Only a failed attempt is resent, so the one that has not failed arrived.
+            let arrived = send
+                .attempts
+                .iter()
+                .find(|attempt| attempt.failure.is_none());
+            arrived
+                .map_or(&send.send_id, |attempt| &attempt.send_id)
+                .clone()
+        })
+        .collect();
+    Conversation {
+        lines,
+        omitted: 0,
+        passed_on,
     }
 }
 

@@ -3,7 +3,7 @@
 use cortexkit_role_media::{
     bias::{MediaPrivacy, Privacy, PrivacyRule},
     describe::Kind,
-    errors::{Refusal, RefusalClass, RefusalDetail},
+    errors::{privacy_local_only, Refusal},
 };
 use serde::{Deserialize, Deserializer};
 use std::{
@@ -125,17 +125,9 @@ impl Config {
     /// Resolve image tool privacy before opening any peer routes.
     /// An unset image rule is independent of the settings for voice messages.
     pub fn image_tool_privacy(&self, has_local_image_engine: bool) -> Result<PrivacyRule, Refusal> {
-        let rule = self
-            .privacy
-            .get(&Kind::Image)
-            .cloned()
-            .unwrap_or_else(|| PrivacyRule::new(MediaPrivacy::RemoteAllowed, false));
+        let rule = colliculus_core::privacy::rule_for(&self.privacy, &Kind::Image);
         if rule.media == MediaPrivacy::LocalOnly && !has_local_image_engine {
-            return Err(Refusal::new(
-                "privacy_local_only".into(),
-                "Images must stay on your devices, but no local image engine is available.".into(),
-                RefusalDetail::new(RefusalClass::Permanent),
-            ));
+            return Err(privacy_local_only());
         }
         Ok(rule)
     }

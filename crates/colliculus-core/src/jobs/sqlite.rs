@@ -9,14 +9,13 @@ use crate::{
     budget::{self, Approval, Attribution, BatchEstimator, Budget},
     clock::Clock,
     objects::ObjectService,
-    privacy::check_media,
+    privacy::MediaRules,
     retention::SweepTimer,
     routing::{AdmissionState, AdmissionWork, RoutingService},
     store::{read_optional_u64, read_u64, Migration, Store},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{
-    bias::Privacy,
     describe::{Engine, Kind},
     errors::{truncate_failure_message, Failure, Refusal, RefusalClass, RefusalDetail},
     jobs::*,
@@ -103,7 +102,7 @@ pub struct LaneOptions {
     pub interactive_max_s: u64,
     pub provider_rate_per_min: BTreeMap<String, u64>,
     /// What the person lets leave their devices, by kind of media.
-    pub privacy: Privacy,
+    pub privacy: MediaRules,
 }
 
 impl Default for LaneOptions {
@@ -114,7 +113,7 @@ impl Default for LaneOptions {
             queue_full_retry_ms: 5_000,
             interactive_max_s: 120,
             provider_rate_per_min: BTreeMap::new(),
-            privacy: Privacy::new(),
+            privacy: MediaRules::default(),
         }
     }
 }
@@ -1079,7 +1078,7 @@ impl Jobs {
         // compare cloud engines, so its jobs ignore the person's audio setting.
         // Only the evaluator can pin an engine; no wire request can.
         if pinned.is_none() {
-            check_media(&self.0.options.privacy, &request.kind, engine.local)?;
+            self.0.options.privacy.check(&request.kind, engine.local)?;
         }
         if self.0.stopping.load(Ordering::Acquire) {
             return Err(refusal("lane_paused", true));

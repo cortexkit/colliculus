@@ -416,19 +416,17 @@ impl Fixture {
             .unwrap();
     }
 }
-/// Set or remove the person's rule for a kind of media, before the fixture is used.
-fn choose(calls: &mut Arc<Calls>, kind: Kind, media: Option<MediaPrivacy>) {
-    let privacy = &mut Arc::get_mut(calls).unwrap().inputs.config.privacy;
-    match media {
-        Some(media) => privacy.insert(kind, PrivacyRule::new(media, false)),
-        None => privacy.remove(&kind),
-    };
+/// Set or remove the person's rule for a kind of media.
+fn choose(calls: &Calls, kind: Kind, media: Option<MediaPrivacy>) {
+    calls
+        .privacy
+        .set(kind, media.map(|media| PrivacyRule::new(media, false)));
 }
 fn stays_on_devices(error: &Refusal) {
     assert_eq!(
         serde_json::to_value(error).unwrap(),
         json!({"code":"privacy_local_only",
-            "message":"this media must stay on the person's devices",
+            "message":"Your privacy settings keep this on your devices, so it was not sent to an online service",
             "detail":{"class":"permanent"}})
     );
 }

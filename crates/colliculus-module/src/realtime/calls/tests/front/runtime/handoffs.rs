@@ -1,6 +1,7 @@
 use super::*;
 use crate::realtime::calls::{handoffs, transcript::Transcript, Live};
 use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+use cortexkit_role_tool_display::NoticeBody;
 
 fn full_description(fixture: &FrontFixture) {
     describe_runner(&fixture.runner, true);
@@ -125,6 +126,11 @@ fn handoff(updates: &mpsc::UnboundedSender<CallUpdate>, id: &str) {
 }
 pub(super) fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state":state,"run_id":"run-one"}))
+}
+
+fn card(text: &str) -> NoticeBody {
+    let data = serde_json::Map::from_iter([("invented".into(), json!(text))]);
+    NoticeBody::new("call:1", None, data)
 }
 
 fn not_delivered_vector(file: &str, reason: &str) -> Value {
@@ -552,6 +558,59 @@ async fn handoff_writes_only_spoken_words_before_send_under_same_id() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_call_card_has_both_sides_and_the_hand_off_that_arrived() {
+    let f = FrontFixture::new();
+    full_description(&f);
+    f.runner
+        .script("session.fork_ask", vec![answer("looked up", "end_turn")]);
+    f.runner.script(
+        "session.send",
+        vec![
+            RunnerReply::Answer(json!({"state":"not_delivered","reason":"withdrawn"})),
+            receipt("pending"),
+            receipt("pending"),
+        ],
+    );
+    let updates = f.attach_runtime().await;
+    updates
+        .send(function("ask", "ask", r#"{"question":"status?"}"#))
+        .unwrap();
+    until(|| f.outputs().len() == 1).await;
+    spoken(&updates, "one", "Restart the build.");
+    handoff(&updates, "pass");
+    until(|| f.outputs().len() == 2).await;
+    updates
+        .send(CallUpdate::FrontTranscript {
+            item_id: "voice".into(),
+            text: "I passed it on.".into(),
+        })
+        .unwrap();
+    turns().await;
+    f.end_runtime().await;
+    until(|| sends(&f).len() == 3).await;
+    let sent = sends(&f);
+    assert_eq!(
+        sent[1]["send_id"],
+        json!(format!("{}-r2", sent[0]["send_id"].as_str().unwrap()))
+    );
+    let write = f.display.calls().pop().unwrap().params;
+    assert_eq!(write["send_id"], sent[2]["send_id"]);
+    assert_eq!(write["body"]["view"], "call:1");
+    let data = &write["body"]["data"];
+    assert_eq!(
+        data["lines"],
+        json!([
+            {"who": "person", "text": "Restart the build."},
+            {"who": "fonso", "text": "I passed it on."},
+        ])
+    );
+    assert_eq!(data["passed_on"], json!([sent[1]["send_id"]]));
+    assert_eq!(data["call_id"], f.request().call_id);
+    assert!(data.get("camera").is_none());
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn handoff_sends_after_notice_refusal_or_short_deadline() {
     for hangs in [false, true] {
         let f = FrontFixture::new();
@@ -817,12 +876,20 @@ async fn a_transcript_refused_at_the_next_step_waits_for_the_next_turn() {
         f.request().call_id.clone(),
         "reader".into(),
         "quoted transcript".into(),
+        card("fallback"),
     ));
     until(|| sends(&f).len() == 2).await;
     let sent = sends(&f);
     assert_eq!(sent[0]["delivery"], json!(["steer", "idle_start"]));
     assert_eq!(sent[1]["delivery"], "queue");
     assert_eq!(sent[1]["prompt"], sent[0]["prompt"]);
+    assert_ne!(sent[1]["send_id"], sent[0]["send_id"]);
+    let records = f.display.calls();
+    assert_eq!(records.len(), 2);
+    for (record, send) in records.iter().zip(&sent) {
+        assert_eq!(record.params["send_id"], send["send_id"]);
+        assert_eq!(record.params["body"], json!(card("fallback")));
+    }
     task.abort();
 }
 
@@ -848,6 +915,7 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
             f.request().call_id.clone(),
             "reader".into(),
             "quoted transcript".into(),
+            card("resend"),
         ));
         until(|| sends(&f).len() == 1).await;
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -863,7 +931,13 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
             .iter()
             .all(|send| send["delivery"] == json!(["steer", "idle_start"])
                 && send.get("yield").is_none()));
-        assert!(f.display.calls().is_empty());
+        let records: Vec<_> = f
+            .display
+            .calls()
+            .iter()
+            .map(|write| write.params["send_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(records, ids, "each send id has its card's record");
         f.runner.script("session.send", vec![receipt("pending")]);
         let start = tokio::time::Instant::now();
         handoffs::end(
@@ -871,6 +945,7 @@ async fn transcript_end_follows_pending_resend_run_failure_and_ninety_second_bou
             f.request().call_id,
             "reader".into(),
             "transcript".into(),
+            card("bound"),
         )
         .await;
         assert_eq!(

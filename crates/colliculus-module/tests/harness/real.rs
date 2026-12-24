@@ -104,7 +104,7 @@ fn services_with_options(
             context: context.clone(),
             runner: Arc::new(move |_| runner.client(std::time::Duration::from_secs(1))),
             leases: fixtures.inputs.clone(),
-            notice_display: Arc::new(colliculus_module::peers::fake::RunnerFake::new()),
+            notice_display: Arc::new(fixtures.display.clone()),
         }),
         stream_engines: inject.then(|| {
             facts
@@ -195,6 +195,13 @@ fn services_with_options(
         (_, Some(budget)) => colliculus_module::service::assemble_with_budget(inputs, budget),
     }
     .expect("real service assembly");
+    *fixtures.media_rules.write().unwrap() = Some(
+        services
+            .calls
+            .as_ref()
+            .expect("assembled calls")
+            .media_rules(),
+    );
     if let Some(adapters) = adapters {
         let calls = Arc::get_mut(services.calls.as_mut().expect("assembled calls"))
             .expect("calls not shared before handler startup");

@@ -1,4 +1,5 @@
 use super::*;
+use crate::realtime::notice::CallLine;
 use cortexkit_role_media::handoff::hand_off_message;
 
 const FRAMING: &str = "the voice call with the person has ended. The full call is quoted below, both sides, transcribed from speech. Lines marked voice front are what it said on your behalf, not the person's words. The person's requests already reached you as hand-offs; act on this only for a request the person made that never reached you.";
@@ -155,6 +156,23 @@ impl Transcript {
             })
             .collect();
         spoken.then(|| capped(&entries))
+    }
+
+    /// What both sides said, without lookups and hand-offs.
+    pub fn lines(&self) -> Vec<CallLine> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Person { text, .. } => Some((false, text)),
+                Entry::Front { text, .. } => Some((true, text)),
+                Entry::Ask { .. } | Entry::HandOff(_) => None,
+            })
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(voice, text)| CallLine {
+                voice,
+                text: text.clone(),
+            })
+            .collect()
     }
 }
 

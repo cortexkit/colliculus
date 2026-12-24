@@ -13,6 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "test-fakes")]
+#[path = "samples/call_card.rs"]
+mod call_card;
+#[cfg(feature = "test-fakes")]
 #[path = "samples/gemini_live.rs"]
 mod gemini_live;
 #[cfg(feature = "test-fakes")]
@@ -273,6 +276,7 @@ fn phone_voice_message_samples_match_the_contract() {
             "submit_input_too_large",
             "submit_missing_decision",
             "submit_ok_agent",
+            "submit_privacy_local_only",
             "submit_routing_refused",
             "upload_append_framed",
             "upload_append_json",
@@ -302,6 +306,7 @@ fn desktop_voice_message_samples_match_the_contract() {
             "submit_accepted",
             "submit_input_too_large",
             "submit_missing_decision",
+            "submit_privacy_local_only",
             "submit_routing_refused",
             "upload_append_framed",
             "upload_append_json",
@@ -432,6 +437,9 @@ fn check_voice_message_sample_contract(set: &str, expected: &[&str], accepted_ag
                             assert_eq!(refusal.detail.members["field"], "decision_id");
                         }
                         "submit_input_too_large" => assert_eq!(refusal.code, "input_too_large"),
+                        "submit_privacy_local_only" => {
+                            assert_eq!(refusal.code, "privacy_local_only");
+                        }
                         _ => panic!("unexpected submit tag"),
                     }
                 }

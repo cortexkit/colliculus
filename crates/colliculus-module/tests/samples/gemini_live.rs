@@ -32,7 +32,7 @@ use std::{
 
 const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
-const CALL: &str = "example-gemini-call";
+pub(super) const CALL: &str = "example-gemini-call";
 const MODEL: &str = "gemini-live-1";
 const DUPLEX: &str = "gemini-live-duplex-1";
 const TOKEN_REF: &str = "example-gemini-token-reference";
@@ -112,7 +112,7 @@ fn request_for(model: &str) -> TokenRequest {
     .with_protocols(vec![CallProtocol::GeminiLive])
 }
 
-async fn subject(budget: Option<Budget>, admission_ttl_ms: u64) -> Harness {
+pub(super) async fn subject(budget: Option<Budget>, admission_ttl_ms: u64) -> Harness {
     subject_for(MODEL, READER, budget, admission_ttl_ms).await
 }
 
@@ -188,11 +188,16 @@ async fn exchange_as(
     exchange_frame(tag, method, params, outcome)
 }
 
-async fn exchange(subject: &Harness, tag: &str, method: &str, params: Value) -> Exchange {
+pub(super) async fn exchange(
+    subject: &Harness,
+    tag: &str,
+    method: &str,
+    params: Value,
+) -> Exchange {
     exchange_as(subject, PRINCIPAL, tag, method, params).await
 }
 
-fn result(sample: &Exchange) -> Value {
+pub(super) fn result(sample: &Exchange) -> Value {
     assert!(
         sample.frame == "response",
         "{}: expected response, got refusal code {} ({})",
@@ -235,7 +240,7 @@ async fn attach(subject: &Harness, token: &TokenAnswer, tag: &str) -> Exchange {
     sample
 }
 
-async fn attach_setup(subject: &Harness) -> TokenAnswer {
+pub(super) async fn attach_setup(subject: &Harness) -> TokenAnswer {
     let (_, token) = mint(subject, "attach_mint_setup").await;
     attach(subject, &token, "attach_start_setup").await;
     token
@@ -277,7 +282,7 @@ fn report_body(
     json!({"seq":seq,"usage":usage,"transcript":transcript,"said":said})
 }
 
-fn report(
+pub(super) fn report(
     seq: u64,
     usage: Vec<Value>,
     transcript: Vec<TranscriptLine>,
@@ -288,7 +293,7 @@ fn report(
     body
 }
 
-async fn call_report(subject: &Harness, tag: &str, params: Value) -> Exchange {
+pub(super) async fn call_report(subject: &Harness, tag: &str, params: Value) -> Exchange {
     let sample = exchange(subject, tag, "realtime.call_report", params).await;
     let answer: CallReportAnswer = serde_json::from_value(result(&sample)).unwrap();
     assert_eq!(answer.acked_seq, sample.request["params"]["seq"]);
@@ -333,7 +338,7 @@ async fn assert_incomplete(subject: &Harness, expected: bool) {
     assert_eq!(incomplete, expected);
 }
 
-fn enable_handoff(subject: &Harness) {
+pub(super) fn enable_handoff(subject: &Harness) {
     use cortexkit_role_llm_runner::{
         capabilities,
         describe::{Major, RoleDescribe},
@@ -564,7 +569,7 @@ async fn report_and_delivery_failure() -> Vec<Exchange> {
     vec![acknowledgement, failed]
 }
 
-fn completed_report(seq: u64) -> Value {
+pub(super) fn completed_report(seq: u64) -> Value {
     report_body(
         seq,
         vec![json!({

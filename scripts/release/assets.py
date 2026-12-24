@@ -63,14 +63,10 @@ def archive_member(archive, target):
     return entries[0]
 
 
-def verify_target(args):
-    validate_revision(args.revision)
-    path = archive_path(args.directory, args.target)
-    # Run the extracted release bytes, including the effect of hardened runtime
-    # on macOS, not just the pre-signing build in target/release.
-    with ZipFile(path) as archive, tempfile.TemporaryDirectory() as scratch:
+def check_program(path, scratch, args):
+    with ZipFile(path) as archive:
         member = archive_member(archive, args.target)
-        executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
+        executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
         with archive.open(member) as source, executable.open("xb") as destination:
             shutil.copyfileobj(source, destination)
         executable.chmod(0o755)
@@ -82,6 +78,20 @@ def verify_target(args):
                 f"expected {BINARY} {args.version} {args.revision} followed by its marker and control"
             )
         print(f"{path.name}: {BINARY} {args.version} ({args.revision})")
+
+
+def verify_target(args):
+    validate_revision(args.revision)
+    path = archive_path(args.directory, args.target)
+    # Run the extracted release bytes, including the effect of hardened runtime
+    # on macOS, not just the pre-signing build in target/release.
+    scratch = Path(tempfile.mkdtemp())
+    try:
+        check_program(path, scratch, args)
+    finally:
+        # Windows can still hold a program for a moment after it ended, for example
+        # while it's scanned, and refuses to delete it. A leftover copy does no harm.
+        shutil.rmtree(scratch, ignore_errors=True)
     path.with_suffix(".zip.sha256").write_bytes(checksum(path))
 
 

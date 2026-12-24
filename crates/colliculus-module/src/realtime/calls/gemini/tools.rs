@@ -8,6 +8,10 @@ use tokio::time::Instant;
 
 const ASK_FAILED: &str = "Lookup failed. Offer to look into it properly instead.";
 
+/// Google puts this in front of a tool's name when a call came from its
+/// background reasoning (seen on 2026-12-24). It names the same tool.
+const THINKER_PREFIX: &str = "thinker:";
+
 type ResultSender = watch::Sender<Option<ToolCallAnswer>>;
 type ResultReceiver = watch::Receiver<Option<ToolCallAnswer>>;
 
@@ -87,9 +91,12 @@ impl Calls {
     pub(crate) async fn gemini_tool_call(
         self: &Arc<Self>,
         principal: &str,
-        request: ToolCallRequest,
+        mut request: ToolCallRequest,
     ) -> Result<ToolCallAnswer, Refusal> {
         let received = Instant::now();
+        if let Some(name) = request.name.as_str().strip_prefix(THINKER_PREFIX) {
+            request.name = WatchTool::new(name);
+        }
         let result = {
             // Share the commit lock so a late call cannot reserve a tool or emit an event.
             let attached = self.gemini_live.lock().unwrap();

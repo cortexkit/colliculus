@@ -73,6 +73,7 @@ impl Calls {
                 }
             }
             gemini_bound(&record)?;
+            self.check_repeat_privacy(binding.purpose, &record)?;
             let engine = self.gemini_engine(live_model(&record)?)?;
             let record = if binding.attached.is_some() {
                 self.renew_gemini_admission(&record).await?

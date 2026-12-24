@@ -243,11 +243,12 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
 
 pub(super) struct LiveFixture {
     pub(super) calls: Arc<Calls>,
-    lane: Lane,
+    pub(super) lane: Lane,
     pub(super) budget: Arc<BudgetFake>,
     clock: Arc<TestClock>,
     pub(super) vendor: Arc<Vendor>,
     pub(super) runner: RunnerFake,
+    pub(super) display: RunnerFake,
     pub(super) inputs: Arc<RecordingContextInputs>,
     pub(super) routing: RecordingRoutingPeer,
     pub(super) vault: Arc<RecordingVault>,
@@ -326,6 +327,7 @@ impl LiveFixture {
         let runner = RunnerFake::new();
         script_runner(&runner);
         let transport = runner.clone();
+        let display = RunnerFake::new();
         let mut calls = Calls::new(StreamInputs {
             store: store.clone(),
             clock: clock.clone(),
@@ -346,7 +348,7 @@ impl LiveFixture {
             context,
             leases: inputs.clone(),
             runner: Arc::new(move |_| transport.client(Duration::from_secs(2))),
-            notice_display: Arc::new(RunnerFake::new()),
+            notice_display: Arc::new(display.clone()),
         }))
         .with_budget(budget.client());
         let lane = Lane::new(std::num::NonZeroUsize::new(2).unwrap(), clock.clone());
@@ -378,6 +380,7 @@ impl LiveFixture {
             clock,
             vendor,
             runner,
+            display,
             inputs,
             routing,
             vault,

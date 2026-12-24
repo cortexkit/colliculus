@@ -126,6 +126,144 @@ fn transcripts(f: &LiveFixture) -> Vec<Value> {
         .collect()
 }
 
+/// The call card records written so far, each beside its send id.
+fn cards(f: &LiveFixture) -> Vec<(String, Value)> {
+    f.display
+        .calls()
+        .into_iter()
+        .filter(|call| call.params["body"]["view"] == "call:1")
+        .map(|call| {
+            assert_eq!(call.method, "display.write");
+            assert_eq!(call.params["kind"], "notice");
+            assert_eq!(call.params["session"], "invented-head");
+            (
+                call.params["send_id"].as_str().unwrap().to_owned(),
+                call.params["body"]["data"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_call_card_is_written_before_the_transcript_under_the_same_id() {
+    let f = joined().await;
+    f.runner.script(
+        "session.fork_ask",
+        vec![answer("The deploy is green."), answer("NEEDS_FONSO")],
+    );
+    // The hand-off is withdrawn once and arrives under its second id.
+    f.runner.script(
+        "session.send",
+        vec![
+            RunnerReply::Answer(json!({"state": "not_delivered", "reason": "withdrawn"})),
+            receipt("active"),
+            receipt("pending"),
+        ],
+    );
+    heard(&f, "is the deploy green", 0, 900);
+    delegation(&f, "item_q", 900);
+    until(|| sent(&f).len() == 1).await;
+    voice_said(&f, "It is green.", 1_000, 1_400);
+    heard(&f, " restart the build ", 2_000, 2_900);
+    delegation(&f, "item_h", 2_900);
+    until(|| {
+        sent(&f).contains(&thinking(
+            Some("item_h"),
+            "Passed on to Aster. Not done yet.",
+        ))
+    })
+    .await;
+
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    f.display.script(
+        "display.write",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec())),
+        }],
+    );
+    f.advance(65_000);
+    spawn_end(&f, Some(1_000)).await.unwrap();
+    entered.notified().await;
+    assert!(
+        transcripts(&f).is_empty(),
+        "the record precedes the message"
+    );
+    release.notify_one();
+    until(|| transcripts(&f).len() == 1).await;
+    let record = f.record().unwrap();
+    assert_eq!(
+        cards(&f),
+        [(
+            transcripts(&f)[0]["send_id"].as_str().unwrap().to_owned(),
+            json!({
+                "call_id": CALL,
+                "started_at_ms": record.usage.started_at_ms,
+                "duration_ms": 65_000,
+                "camera": true,
+                "lines": [
+                    {"who": "person", "text": "is the deploy green"},
+                    {"who": "fonso", "text": "It is green."},
+                    {"who": "person", "text": "restart the build"},
+                ],
+                "omitted_lines": 0,
+                "passed_on": [format!("{}-r2", hand_off_send_id(CALL, PRINCIPAL, 1))],
+            })
+        )]
+    );
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_or_slow_card_write_neither_stops_nor_shortens_the_transcript_send() {
+    for hangs in [false, true] {
+        let f = joined().await;
+        let refusal = RunnerReply::Refused(json!({"code": "module_warming"}));
+        f.display.script(
+            "display.write",
+            vec![if hangs {
+                RunnerReply::Held {
+                    entered: Arc::new(Notify::new()),
+                    release: Arc::new(Notify::new()),
+                    reply: Box::new(refusal),
+                }
+            } else {
+                refusal
+            }],
+        );
+        // The fallback for a refused delivery keeps the id and its one record.
+        f.runner.script(
+            "session.send",
+            vec![
+                RunnerReply::Refused(json!({"code": "invalid_params"})),
+                receipt("pending"),
+            ],
+        );
+        heard(&f, "restart the build", 1_000, 1_400);
+        spawn_end(&f, Some(0)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), until(|| transcripts(&f).len() == 2))
+            .await
+            .unwrap();
+        let cards = cards(&f);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].1["camera"], false);
+        f.torn_down().await;
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_without_a_word_leaves_neither_card_nor_message() {
+    let f = joined().await;
+    heard(&f, "  ", 0, 400);
+    spawn_end(&f, None).await.unwrap();
+    f.torn_down().await;
+    assert!(transcripts(&f).is_empty());
+    assert!(cards(&f).is_empty());
+    f.calls.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_transcript_reaches_a_busy_fonso_at_its_next_step_or_waits_when_refused() {
     let next_step = json!(["steer", "idle_start"]);
@@ -584,6 +722,12 @@ async fn after_a_restart_a_running_call_is_closed_and_ended_with_module_restarte
     let message = &transcripts(&f)[0];
     assert!(message.to_string().contains(LOST));
     assert!(!message.to_string().contains("this line is lost"));
+    // The card goes with the message, but the lines are gone.
+    let cards = cards(&f);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, message["send_id"]);
+    assert_eq!(cards[0].1["lines"], json!([]));
+    assert_eq!(cards[0].1["camera"], true);
     f.torn_down().await;
     f.calls.shutdown().await;
 }

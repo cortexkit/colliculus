@@ -298,7 +298,7 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
     );
     assert_eq!(
         pack.version,
-        "c17ad4464a016f75893ab76722a07ae30b3d7962f75ca777fe0df62c92200cd9"
+        "30a7c53035e05ab685066f0ac5eb2fc6d5ef868a20d4fcb0b4e66235fbcdb9d8"
     );
     assert_eq!(
         pack.version,
@@ -309,7 +309,17 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
         )
         .version
     );
-    assert_eq!(pack.privacy.len(), 2);
+    assert_eq!(pack.privacy.len(), 6);
+    for kind in [Kind::Image, Kind::Synthesize, Kind::Video, Kind::Realtime] {
+        assert_eq!(
+            pack.privacy[&kind],
+            cortexkit_role_media::bias::PrivacyRule::new(
+                cortexkit_role_media::bias::MediaPrivacy::RemoteAllowed,
+                false
+            ),
+            "{kind:?}"
+        );
+    }
     for kind in [Kind::Transcribe, Kind::StreamTranscribe] {
         let rule = &pack.privacy[&kind];
         assert_eq!(
@@ -326,7 +336,7 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
     };
     assert_eq!(
         front.version,
-        "210e2ba2b85209afc2c0c7b7aa5a560bdbd7ecaeab473c8dd47c1f562fd48b06"
+        "a3a5eba6362ef5893c88ee1676942d239a21b8589954d6a938eb1644101d9b63"
     );
     assert_eq!(front.privacy, pack.privacy);
     assert!(front.memories.is_empty());
@@ -365,6 +375,6 @@ fn privacy_version_keys_sort_by_utf16_not_rust_code_point_order() {
     );
     assert_eq!(
         pack.version,
-        "0f62d40d74b58f12d8e5fa1c5097e53a975d5136e1bf457ab202fe2fd840c50e"
+        "c422aa81fe915b7b2dc3121b0ec39b0c773dd3dd83c852c4f954626580d8abb6"
     );
 }

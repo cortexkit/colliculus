@@ -1,6 +1,6 @@
 # Phone dictation exchanges
 
-Set: `phone-dictation-v1.3`. Token success includes `connect_url`.
+Set: `phone-dictation-v1.4`. Token success includes `connect_url`.
 
 Each JSON file is one management exchange generated from the served handler.
 `request` is the

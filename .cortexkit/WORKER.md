@@ -31,6 +31,12 @@ can never disturb your local files, and serializing cargo matters only for
 local runs. If a remote run's result is lost (`outcome_unknown`), treat it as
 lost and run it again.
 
+The job takes its copy the moment you start it. Start it in a step after the
+edit, never in the same one: otherwise it may miss the edit and pass for the old
+code. Look for your new test's name in the output. Tracked files are read-only
+there; to generate samples, copy the tree to `$TMPDIR/src` and build it with
+`CARGO_TARGET_DIR=$TMPDIR/target`, never with the inherited target folder.
+
 ## Rules
 
 - The contract crates are normative: `cortexkit-role-media` and its

@@ -12,7 +12,7 @@ use std::{
 use colliculus_core::{
     clock::Clock,
     jobs::EngineBinding,
-    privacy::check_media,
+    privacy::MediaRules,
     realtime::{RealtimeStore, Record, Work},
     store::Store,
 };
@@ -69,6 +69,7 @@ pub struct Streams {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn StreamEngine>>,
     >,
     inputs: StreamInputs,
+    privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
@@ -129,6 +130,11 @@ impl Streams {
         self
     }
 
+    pub(crate) fn with_media_rules(mut self, rules: MediaRules) -> Self {
+        self.privacy = rules;
+        self
+    }
+
     pub(crate) fn with_adapters(
         mut self,
         adapters: Option<
@@ -151,6 +157,7 @@ impl Streams {
                 inputs.clock.clone(),
             ),
             store: RealtimeStore::new(inputs.store.clone()),
+            privacy: inputs.config.privacy.clone().into(),
             inputs,
             live: Mutex::default(),
             pending: Mutex::default(),
@@ -267,11 +274,8 @@ impl Streams {
         if live.contains_key(&key) || self.store.stream(principal, &request.stream_id)?.is_some() {
             return Err(permanent("stream_id_reuse"));
         }
-        check_media(
-            &self.inputs.config.privacy,
-            &Kind::StreamTranscribe,
-            binding.engine.local,
-        )?;
+        self.privacy
+            .check(&Kind::StreamTranscribe, binding.engine.local)?;
         let permit = lane.acquire()?;
         let state = Arc::new(Live {
             ready: AtomicBool::new(false),

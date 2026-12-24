@@ -8,11 +8,15 @@
 
 use super::{
     delegation::{self, Lookup},
+    end::EndTranscript,
     ending::{next_event, EndCause},
     lines::Lines,
     text, LiveCall, Outbound,
 };
-use crate::realtime::calls::{front, Calls, KeyUse};
+use crate::realtime::{
+    calls::{front, Calls, KeyUse},
+    notice::Conversation,
+};
 use colliculus_core::{
     context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS},
     realtime::{OpenaiLiveChange, Record, Work},
@@ -383,7 +387,18 @@ impl Driver {
                 },
             )
             .await;
-        let transcript = self.lines.message();
+        let transcript = self.lines.message().map(|message| {
+            let (lines, omitted) = self.lines.spoken();
+            let passed_on = live.passed_on.lock().unwrap().values().cloned().collect();
+            EndTranscript {
+                message,
+                conversation: Conversation {
+                    lines,
+                    omitted,
+                    passed_on,
+                },
+            }
+        });
         service
             .commit_openai_live_end(&record, &live.ending, &cause, settled, transcript)
             .await;

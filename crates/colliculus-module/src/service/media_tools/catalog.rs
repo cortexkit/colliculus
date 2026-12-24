@@ -1,10 +1,12 @@
 use std::fmt::Write;
 
 use cortexkit_role_tool_provider::{
+    call::{check_versioned_call, ToolCallRequest, VersionedSchemaPin},
     catalog::{
         schema_digest, select_direct, select_tools, serves_call_mode, CapabilityGuide, CatalogTool,
+        ToolVersion,
     },
-    errors::{invalid_request, CALL_MODE_UNSUPPORTED},
+    errors::{invalid_request, tool_major_changed, CALL_MODE_UNSUPPORTED},
     reply_custody::ExecutionMode,
 };
 use serde_json::{json, Map, Value};
@@ -16,6 +18,13 @@ pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
 // Prefrontal publishes the colliculus:media/v1 guide to Alfonso head sessions
 // as a knowhow entry with this id.
 const GUIDE_ID: &str = "tool-colliculus-media-v1";
+
+/// The version of the media tool's definition. A running chat takes a changed
+/// definition only when this is higher. Raise the minor for new wording, a new
+/// optional argument or a removed one. Raise the major when an argument that
+/// stays is renamed, becomes required, or changes its type or meaning; calls
+/// from chats that hold the old definition are then refused.
+const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
@@ -53,6 +62,26 @@ pub(in crate::service) fn check_mode(mode: &CallMode) -> Result<(), ErrorBody> {
     );
     refusal.detail = Some(json!({"tool": NAME, "mode": mode}));
     Err(refusal)
+}
+
+/// A runner names the definition its chat was given. Any definition of this
+/// major is served, because the arguments themselves are checked on every call.
+/// A runner without versions sends the older pin form, which is served as well.
+pub(in crate::service) fn check_pin(call: &ToolCallRequest) -> Result<(), ErrorBody> {
+    let Some(VersionedSchemaPin::Tp2(pin)) = check_versioned_call(call)? else {
+        return Ok(());
+    };
+    if pin.major == VERSION.major {
+        return Ok(());
+    }
+    Err(tool_major_changed(
+        NAME,
+        call.schema_pin.as_deref().unwrap_or_default(),
+        &tool()
+            .schema_pin()
+            .encode()
+            .expect("fixed tool name and digest"),
+    ))
 }
 
 pub(in crate::service) fn schema() -> Value {
@@ -97,6 +126,7 @@ fn tool() -> CatalogTool {
         1,
         schema,
     )
+    .with_version(VERSION)
     .with_description(description())
     .with_capabilities(vec![GUIDE_TAG.into()])
     .with_modes(vec![CallMode::Classic, CallMode::Codemode])
@@ -125,6 +155,26 @@ fn guide() -> CapabilityGuide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When this fails because the definition changed, raise `VERSION` too:
+    /// otherwise running chats keep the old definition.
+    #[test]
+    fn a_changed_definition_needs_a_new_version() {
+        use cortexkit_role_tool_provider::catalog::composition_digest;
+
+        let mut definition = serde_json::to_value(tool()).unwrap();
+        let version = definition.as_object_mut().unwrap().remove("version");
+        assert_eq!(
+            (
+                version.unwrap().as_str().unwrap(),
+                composition_digest(&definition).unwrap().as_str(),
+            ),
+            (
+                "1.0.0",
+                "3fde36f089a08cc69b24dfee6c4811dba7da15c6ac228cde49bfbc1ce82f47a5"
+            )
+        );
+    }
 
     #[test]
     fn schema_omits_transcription_kind_when_disabled() {

@@ -104,11 +104,18 @@ struct Caller {
 
 /// Management operations a code program or an automation may call. Both only read
 /// what the module declares. Everything else acts for the apps or a chat, and an
-/// automation or a program must never pass for either.
-const PROGRAM_OPERATIONS: &[&str] = &["role.describe", "colliculus.unpriced_engines"];
+/// automation or a program must never pass for either. The manifest lists the
+/// same names, so an automation can be checked before it's installed.
+pub(super) const PROGRAM_OPERATIONS: &[&str] = &["role.describe", "colliculus.unpriced_engines"];
 
 fn check_management_mode(mode: &CallMode, op: &str) -> Result<(), Refusal> {
-    if *mode == CallMode::Classic || PROGRAM_OPERATIONS.contains(&op) {
+    let admitted = match mode {
+        CallMode::Classic => true,
+        CallMode::Codemode | CallMode::Flow => PROGRAM_OPERATIONS.contains(&op),
+        // A newer daemon's mode may stand for a caller this build knows nothing about.
+        CallMode::Unknown(_) => false,
+    };
+    if admitted {
         return Ok(());
     }
     Err(Refusal::new(
@@ -445,6 +452,21 @@ impl Handler {
         body: &[u8],
     ) -> HandlerOutcome {
         self.test_unary(principal, scope, false, body).await
+    }
+
+    /// A test's tool-provider request enters the same dispatcher as an SDK call
+    /// on the tool route.
+    #[cfg(feature = "test-fakes")]
+    pub async fn tool_request_as(&self, principal: &str, body: &[u8]) -> HandlerOutcome {
+        let caller = Caller {
+            principal: principal.into(),
+            scope: None,
+            tool_route: true,
+            desktop_app: false,
+            call_mode: CallMode::Classic,
+        };
+        let cancelled = image_tool::Cancel::new(std::future::pending());
+        tool_request(self, &caller, body, true, cancelled).await
     }
 
     /// Exercise a local route marked by the daemon as the Alfonso desktop app.
@@ -1302,16 +1324,14 @@ async fn tool_request(
                 tool_reply(crate::realtime::notice::views(args)?)
             }
             name @ media_tools::NAME if enabled => {
-                use cortexkit_role_tool_provider::call::{
-                    check_call, check_fork_call, ToolCallRequest,
-                };
+                use cortexkit_role_tool_provider::call::{check_fork_call, ToolCallRequest};
                 media_tools::catalog::check_mode(&caller.call_mode)?;
                 let subject = Subject::admit(caller.scope.as_ref())?;
                 let envelope: Value = serde_json::from_slice(body)
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
                 let call: ToolCallRequest = serde_json::from_value(envelope.clone())
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
-                check_call(&call)?;
+                media_tools::catalog::check_pin(&call)?;
                 check_fork_call(&envelope, name, false, false)?;
                 let tools = handler
                     .0

@@ -8,14 +8,19 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use reqwest::Url;
 use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
 
-use crate::engine::{
-    stream::{StreamEngine, StreamEngineReport, StreamEngineRequest, StreamSession, StreamUpdate},
-    ClassifiedOutcome as Outcome, EngineFailure,
+use crate::{
+    engine::{
+        stream::{
+            StreamEngine, StreamEngineReport, StreamEngineRequest, StreamSession, StreamUpdate,
+        },
+        ClassifiedOutcome as Outcome, EngineFailure,
+    },
+    tls,
 };
 
 use super::{common, OpenAi};
@@ -135,7 +140,14 @@ impl StreamEngine for OpenAi {
             )
             .map_err(|_| failure(Outcome::Refused, None))?;
             handshake.headers_mut().insert(name, header);
-            let (mut socket, _) = connect_async(handshake).await.map_err(|error| {
+            let (mut socket, _) = connect_async_tls_with_config(
+                handshake,
+                None,
+                false,
+                Some(tls::websocket_connector()),
+            )
+            .await
+            .map_err(|error| {
                 tracing::warn!(
                     cause = %connect_cause(&error),
                     "realtime transcription connect failed"

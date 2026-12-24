@@ -79,10 +79,15 @@ async fn create_sends_the_google_body_and_the_vault_header() {
             parameters: json!({"type":"object"}),
         })
         .collect();
-    for (model, wire_model, name) in [
-        (LiveModel::Live1, "gemini-live-1", HEADER),
-        (LiveModel::Live1, "gemini-live-1", "x-invented-vault-header"),
-        (LiveModel::Duplex1, "gemini-live-duplex-1", HEADER),
+    for (model, wire_model, thinking, name) in [
+        (LiveModel::Live1, "gemini-live-1", "minimal", HEADER),
+        (
+            LiveModel::Live1,
+            "gemini-live-1",
+            "minimal",
+            "x-invented-vault-header",
+        ),
+        (LiveModel::Duplex1, "gemini-live-duplex-1", "low", HEADER),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path(interactions())).and(header(name, PLACEHOLDER))
@@ -94,7 +99,7 @@ async fn create_sends_the_google_body_and_the_vault_header() {
                     {"type":"function","name":"hand_off","description":"Invented function.","parameters":{"type":"object"}},
                     {"type":"function","name":"wait_for_user","description":"Invented function.","parameters":{"type":"object"}},
                 ],
-                "generation_config":{"thinking_level":"low","speech_config":[{"voice":"Charon"}]},
+                "generation_config":{"thinking_level":thinking,"speech_config":[{"voice":"Charon"}]},
                 "input":"Invented context.","input_mode":"silent"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ID,"model":wire_model,"status":"idle"})))

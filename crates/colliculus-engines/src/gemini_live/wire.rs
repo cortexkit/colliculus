@@ -213,7 +213,7 @@ impl GeminiLiveEngine for GeminiLive {
                 "system_instruction": request.system_instruction,
                 "tools": tools,
                 "generation_config": {
-                    "thinking_level": "low",
+                    "thinking_level": request.model.thinking_level(),
                     // A list with one entry per speaker; Google refuses a bare object.
                     "speech_config": [{"voice": request.voice}],
                 },
