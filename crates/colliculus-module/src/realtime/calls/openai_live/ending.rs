@@ -342,7 +342,8 @@ impl Calls {
             "GPT-Live call ended"
         );
         if first {
-            self.resume_openai_live_teardown(ended, transcript);
+            let started = live.as_ref().map(|live| live.started.clone());
+            self.resume_openai_live_teardown(ended, transcript, started);
         }
     }
 }

@@ -8,6 +8,7 @@ use super::{
     claims::{check_protocol, check_same_call, TokenInput},
     *,
 };
+use crate::realtime::observations::StartReport;
 use colliculus_core::{budget::LiveHold, realtime::OpenaiLiveBinding};
 use colliculus_engines::{
     openai_live::{LiveSender, OpenaiLiveEngine, MODEL},
@@ -43,6 +44,7 @@ pub(super) struct LiveCall {
     /// Becomes true when the call ends, before `session.close` is sent: from
     /// then on nothing is sent, retried or replaced on the connection.
     pub(super) stop: watch::Sender<bool>,
+    pub(super) started: StartReport,
     pub(super) call_id: String,
     pub(super) principal: String,
     pub(super) record_id: String,
@@ -88,6 +90,7 @@ impl LiveCall {
             permit: Mutex::new(Some(permit)),
             hold: Mutex::new(hold),
             stop: watch::channel(false).0,
+            started: StartReport::default(),
             call_id: record.usage.call_id.clone().unwrap_or_default(),
             principal: record.usage.principal.clone(),
             record_id: record.usage.record_id.clone(),

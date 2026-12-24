@@ -63,7 +63,9 @@ impl Calls {
                 } else {
                     record.clone()
                 };
-                service.release_gemini_and_end_forks(&current).await;
+                service
+                    .release_gemini_and_end_forks(&current, live.as_deref())
+                    .await;
             };
             let hold = async {
                 let _extending = match &live {
@@ -120,12 +122,12 @@ impl Calls {
         }
     }
 
-    async fn release_gemini_and_end_forks(&self, record: &Record) {
+    async fn release_gemini_and_end_forks(&self, record: &Record, live: Option<&GeminiLive>) {
         if !record.admission_released {
             // Retry under the original admission id. This returns after the
             // acknowledgement (or lease lapse) is durable, not just sent.
             Observations::new(&self.inputs)
-                .release_record(record, None)
+                .release_record(record, live.map(|live| &live.started))
                 .await;
         }
         if let Some(front) = &self.front {

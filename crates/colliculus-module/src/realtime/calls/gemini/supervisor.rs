@@ -1,5 +1,5 @@
 use super::{super::*, renewal::RenewalGate, reports::RelayReports, tools::ToolCalls};
-use crate::realtime::observations::Observations;
+use crate::realtime::observations::{Observations, StartReport};
 use colliculus_core::{
     budget::{self, LiveHold, MINUTE_MS},
     realtime::GeminiEnd,
@@ -19,6 +19,7 @@ pub(in crate::realtime::calls) struct GeminiLive {
     pub(super) handoffs: super::handoff::HandOffs,
     pub(in crate::realtime::calls) reports: Mutex<RelayReports>,
     stopped: watch::Sender<bool>,
+    pub(super) started: StartReport,
     pub(super) renewed: Notify,
     pub(super) renewing: RenewalGate,
     pub(super) extending: tokio::sync::Mutex<()>,
@@ -42,6 +43,7 @@ impl GeminiLive {
             handoffs: super::handoff::HandOffs::default(),
             reports: Mutex::default(),
             stopped: watch::channel(false).0,
+            started: StartReport::default(),
             renewed: Notify::new(),
             renewing,
             extending: tokio::sync::Mutex::new(()),
@@ -69,18 +71,11 @@ impl Calls {
         live: Arc<GeminiLive>,
         hold: Option<LiveHold>,
     ) {
-        let start = async {
-            let stopped = live.stopped.subscribe();
-            if !*stopped.borrow() {
-                Observations::new(&self.inputs)
-                    .start(&record, stopped)
-                    .await;
-            }
-        };
+        let observations = Observations::new(&self.inputs);
         tokio::join!(
             self.watch_gemini_lapse(&record, &live),
             self.watch_gemini_trust(&record, &live),
-            start,
+            observations.start(&record, live.started.clone()),
             self.extend_gemini_hold(&record, &live, hold)
         );
     }

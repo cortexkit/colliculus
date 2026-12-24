@@ -221,7 +221,7 @@ impl Calls {
             match written {
                 Ok(record) => Ok(record),
                 Err(error) => {
-                    self.release(&admission).await;
+                    self.release(admission);
                     if let Some(hold_id) = hold_id {
                         let _ = self.budget.release(&hold_id).await;
                     }

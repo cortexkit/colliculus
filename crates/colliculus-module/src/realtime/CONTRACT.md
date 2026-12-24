@@ -379,10 +379,26 @@ records are skipped because their admissions cannot be identified safely.
 Legacy records without the marker decode
 as not released. The marker is local lifecycle state, never usage-feed state.
 
-Stream `admission_started` observations also retry independently in the
+Stream and call `admission_started` observations also retry independently in the
 background, with a stable event id and the same retry interval. They stop on
-acknowledgement, `admission_valid_until_ms`, or acknowledged finish. Starts do
+acknowledgement, `admission_valid_until_ms`, or when the release begins. Starts do
 not survive restart because streams cannot resume; only their releases recover.
+
+Routing may answer any report `account_selection_unavailable` while it can't tell
+yet whether Colliculus may report (`cortexkit-role-routing-0.10.6`, §9.2). Such a
+report is kept and sent again under its event id after `retry_after_s`, or else
+after the retry interval, until the lease expires. The finish waits for a start,
+success or failure report that is kept this way; the release takes over a start
+that the background task still holds. A success or failure report that got no
+answer at all doesn't hold back the finish. A refusal that routing's contract calls
+permanent ends the repeating of that report, the finish included. After the lease
+expired, the finish is still owed its one try. An admission whose call could not be
+recorded is released the same way, but nothing remembers it over a restart.
+
+A job's kept reports are saved with its admission and go out before the finish in
+the same way, also after a restart (`colliculus-core/src/routing/service.rs`). The
+reports of a tool call's jobs go out in order through the call's own route
+(`src/routing/service.rs`).
 
 ## 11. Routing kinds and dual-kind engine resolution
 
