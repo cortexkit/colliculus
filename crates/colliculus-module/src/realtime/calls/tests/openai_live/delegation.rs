@@ -333,6 +333,59 @@ async fn quick_questions_run_one_at_a_time_in_arrival_order() {
     f.calls.shutdown().await;
 }
 
+/// The chat shows the person's words under the id of the message that
+/// follows. Failing to write them never holds the message back.
+#[tokio::test(start_paused = true)]
+async fn a_hand_off_writes_the_persons_words_first_and_is_sent_even_if_that_fails() {
+    enum Write {
+        Stored,
+        Refused,
+        Unanswered,
+    }
+    for write in [Write::Stored, Write::Refused, Write::Unanswered] {
+        let f = joined().await;
+        let release = Arc::new(Notify::new());
+        let reply = match write {
+            Write::Refused => RunnerReply::Refused(json!({"code": "module_warming"})),
+            Write::Stored | Write::Unanswered => RunnerReply::Held {
+                entered: Arc::new(Notify::new()),
+                release: release.clone(),
+                reply: Box::new(RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec())),
+            },
+        };
+        f.display.script("display.write", vec![reply]);
+        f.runner
+            .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        voice_said(&f, "Good morning.", 0, 500);
+        heard(&f, "please check the café build", 600, 1_600);
+        delegation(&f, "item_n", 1_600);
+        until(|| f.display.calls().len() == 1).await;
+        match write {
+            Write::Stored => {
+                assert!(runner_params(&f, "session.send").is_empty());
+                release.notify_one();
+            }
+            Write::Unanswered => assert!(runner_params(&f, "session.send").is_empty()),
+            Write::Refused => {}
+        }
+        until(|| sent(&f) == [thinking(Some("item_n"), PASSED)]).await;
+
+        let sends = runner_params(&f, "session.send");
+        assert_eq!(sends.len(), 1);
+        let notice = &f.display.calls()[0];
+        assert_eq!(notice.method, "display.write");
+        assert_eq!(notice.params["kind"], "notice");
+        assert_eq!(notice.params["send_id"], sends[0]["send_id"]);
+        assert_eq!(notice.params["body"]["view"], "hand_off:1");
+        assert_eq!(
+            notice.params["body"]["data"],
+            json!({"said": "please check the café build"})
+        );
+        f.calls.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn needs_fonso_hands_off_and_each_reply_is_said_on_the_same_request() {
     let f = joined().await;
