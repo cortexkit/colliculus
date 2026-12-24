@@ -389,7 +389,9 @@ fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
             .unwrap()
             .cleanup_pending
     );
-    f.live.remove_fork(&row.usage.record_id, &forks[0]).unwrap();
+    f.live
+        .remove_fork(&row.usage.record_id, &forks[0], 250)
+        .unwrap();
     let pending = f.live.recover(200).unwrap();
     assert_eq!(pending[0].forks, vec![forks[1].clone()]);
     f.live.clear_cleanup(&row.usage.record_id).unwrap();
@@ -400,7 +402,9 @@ fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
             .unwrap()
             .cleanup_pending
     );
-    f.live.remove_fork(&row.usage.record_id, &forks[1]).unwrap();
+    f.live
+        .remove_fork(&row.usage.record_id, &forks[1], 250)
+        .unwrap();
     f.live.clear_cleanup(&row.usage.record_id).unwrap();
     assert!(f.live.recover(300).unwrap().is_empty());
 }
@@ -1005,6 +1009,52 @@ fn openai_live_reservation_owns_its_call_id_and_is_left_to_the_module() {
 }
 
 #[test]
+fn a_running_call_keeps_every_fork_until_it_is_removed_and_an_ended_one_takes_no_more() {
+    let f = Fixture::new();
+    let other = ForkRecord {
+        fork_id: "invented-second-fork".into(),
+        ..live_fork()
+    };
+    let gemini = GeminiSetup {
+        agent_id: "invented-agent".into(),
+        purpose: cortexkit_role_media::realtime::RealtimePurpose::VoiceFront,
+        fork: live_fork(),
+        hold_id: None,
+    };
+    let gemini = f
+        .live
+        .begin_gemini(template("gemini", true), admission(), base(), gemini)
+        .unwrap();
+    for record in [gemini, reserve_live(&f, "live")] {
+        let id = &record.usage.record_id;
+        f.live.add_fork(id, other.clone(), 30).unwrap();
+        f.live.remove_fork(id, &live_fork(), 35).unwrap();
+        f.live.add_fork(id, live_fork(), 36).unwrap();
+        let ended = match record.work {
+            Work::Gemini(_) => f
+                .live
+                .end_pending_gemini(id, GeminiPendingEnd::CallEnded, None, 40)
+                .unwrap()
+                .unwrap(),
+            _ => {
+                let end = OpenaiLiveEnd::default();
+                f.live.end_openai_live(id, end, 40).unwrap().0
+            }
+        };
+        assert_eq!(ended.forks, [other.clone(), live_fork()]);
+        let refused = f.live.add_fork(id, live_fork(), 50).unwrap_err();
+        assert_eq!(refused.code, "call_id_reuse");
+        f.live.remove_fork(id, &live_fork(), 60).unwrap();
+        let pending = f.live.recover(70).unwrap();
+        let row = pending
+            .iter()
+            .find(|row| &row.usage.record_id == id)
+            .unwrap();
+        assert_eq!(row.forks, [other.clone()]);
+    }
+}
+
+#[test]
 fn openai_live_records_written_before_later_fields_still_decode() {
     let work: Work = serde_json::from_value(serde_json::json!({"OpenaiLive": {}})).unwrap();
     let Work::OpenaiLive(binding) = work else {
@@ -1116,7 +1166,7 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
     f.live
         .complete_openai_live_duty(&id, OpenaiLiveDuty::Transcript)
         .unwrap();
-    f.live.remove_fork(&id, &live_fork()).unwrap();
+    f.live.remove_fork(&id, &live_fork(), 30).unwrap();
     let row = f
         .live
         .openai_live_binding("alice", "live")

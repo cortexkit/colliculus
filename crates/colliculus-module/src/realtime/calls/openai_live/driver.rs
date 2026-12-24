@@ -247,7 +247,7 @@ impl Driver {
         outbox: mpsc::UnboundedSender<Outbound>,
         inbox: mpsc::UnboundedReceiver<Outbound>,
     ) -> Self {
-        let tail = live.fork.tail.clone();
+        let tail = live.fork.current().tail;
         let (session_id, delegations) = match &record.work {
             Work::OpenaiLive(binding) => (
                 binding
@@ -676,9 +676,10 @@ impl Driver {
         self.watch(WatchTool::Ask);
         self.asks += 1;
         let ask_id = format!("{}/{}", self.live.record_id, self.asks);
-        let fork = self.live.fork.clone();
+        let (service, live) = (self.service.clone(), self.live.clone());
         self.asking = Some(Box::pin(async move {
-            let lookup = delegation::lookup(&fork, &ask_id, &request.lines.join("\n")).await;
+            let words = request.lines.join("\n");
+            let lookup = delegation::lookup(&service, &live.fork, &ask_id, &words).await;
             (request, lookup)
         }));
     }
@@ -882,7 +883,7 @@ impl Driver {
         else {
             return;
         };
-        let head = self.live.fork.target.clone();
+        let head = self.live.fork.head().target;
         let agent = self.live.fork.agent.clone();
         let call_id = self.live.call_id.clone();
         let timeout = self.service.timeout();

@@ -3,7 +3,7 @@ use colliculus_core::realtime::{call_record_id, ForkRecord, OpenaiLiveSetup};
 use colliculus_engines::openai_live::MODEL;
 use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
 
-mod delegation;
+pub(super) mod delegation;
 mod end;
 mod privacy;
 mod samples;

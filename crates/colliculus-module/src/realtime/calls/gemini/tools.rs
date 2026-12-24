@@ -149,7 +149,7 @@ impl Calls {
                         &live,
                         deadline,
                         ASK_TIMEOUT_RESULT,
-                        ask(&live.fork, &id, &question),
+                        ask(&service, &live, deadline, &id, &question),
                     )
                     .await
                 }
@@ -185,18 +185,17 @@ async fn run(
     }
 }
 
-async fn ask(fork: &front::Fork, id: &str, question: &str) -> ToolCallAnswer {
-    let request = quick_question::quick_question(fork, id, question);
-    let reply = loop {
-        match fork.runner.fork_ask(request.clone()).await {
-            Err(error) if error.refusal_code() == Some("fork_busy") => {
-                // The outer deadline also bounds the sleep and every re-poll.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            reply => break reply,
-        }
-    };
-    if let Ok(mut reply) = reply {
+async fn ask(
+    service: &Arc<Calls>,
+    live: &GeminiLive,
+    deadline: Instant,
+    id: &str,
+    question: &str,
+) -> ToolCallAnswer {
+    let request = |fork: &front::Fork| quick_question::quick_question(fork, id, question);
+    // The outer deadline also bounds the wait for earlier questions, a new fork
+    // and every repeat.
+    if let Some(mut reply) = live.fork.ask(service, deadline, request).await {
         if matches!(
             reply.finish,
             ForkFinish::EndTurn

@@ -31,6 +31,7 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
+mod call_fork;
 mod claims;
 mod front;
 mod gemini;
@@ -70,6 +71,8 @@ pub struct Calls {
     openai_live: Mutex<HashMap<String, Arc<openai_live::LiveCall>>>,
     /// `openai_live` calls whose end is owned by a running task, by record id.
     openai_live_ends: Mutex<HashMap<String, Arc<openai_live::Ending>>>,
+    /// The finished turns that the forks of all calls look out for.
+    fork_turns: Mutex<Vec<std::sync::Weak<call_fork::Turns>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     #[cfg(all(test, feature = "test-fakes"))]
     gemini_adapter: Mutex<Option<Arc<dyn colliculus_engines::gemini_live::GeminiLiveEngine>>>,
@@ -126,6 +129,7 @@ impl Calls {
             gemini_live: Mutex::default(),
             openai_live: Mutex::default(),
             openai_live_ends: Mutex::default(),
+            fork_turns: Mutex::default(),
             tasks: Mutex::default(),
             #[cfg(all(test, feature = "test-fakes"))]
             gemini_adapter: Mutex::default(),

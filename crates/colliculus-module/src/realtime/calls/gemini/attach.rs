@@ -91,11 +91,12 @@ impl Calls {
         if let Some(hold) = &mut resources.hold {
             hold.admitted(&attached.admission.account.credential_id, now);
         }
+        let fork = call_fork::CallFork::new(id, &answer.call_id, resources.fork);
         let live = Arc::new(GeminiLive::new(
             resources.trust_id,
             resources.permit,
             answer.call_id.clone(),
-            resources.fork,
+            Arc::new(fork),
         ));
         live_calls.insert(id.clone(), live.clone());
         Ok((answer, Some((attached, live, resources.hold))))

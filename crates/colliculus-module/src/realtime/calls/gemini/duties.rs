@@ -126,25 +126,9 @@ impl Calls {
                 .release_record(record, None)
                 .await;
         }
-        if let Some(front) = &self.front {
-            for fork in &record.forks {
-                let runner = (front.runner)(&fork.target);
-                let ended = match tokio::time::timeout(
-                    self.timeout(),
-                    runner.fork_end(&fork.fork_id),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => true,
-                    // The runner may have accepted the end before a crash.
-                    Ok(Err(error)) => {
-                        matches!(error.kind(), "fork_ended" | "unknown_fork")
-                    }
-                    Err(_) => false,
-                };
-                if ended {
-                    self.complete_gemini_duty(record, GeminiDuty::Fork(fork));
-                }
+        for fork in &record.forks {
+            if self.end_recorded_fork(fork).await {
+                self.complete_gemini_duty(record, GeminiDuty::Fork(fork));
             }
         }
     }
