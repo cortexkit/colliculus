@@ -18,6 +18,7 @@ use cortexkit_role_media::bias::{MediaPrivacy, PrivacyRule};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+mod call_fork;
 mod gemini;
 mod openai_live;
 mod quick_question;
@@ -300,6 +301,39 @@ async fn serve(
     );
     handler.recover().await.unwrap();
     handler
+}
+/// The agent's head sessions in tests of a call that outlives one: the first is
+/// the one the fixtures start in.
+const HEADS: [&str; 2] = ["invented-head", "moved-head"];
+fn located(session: &str) -> Result<Value, crate::peers::PeerError> {
+    Ok(json!({"result": {
+        "runner_module": "invented-runner", "harness": "invented-harness",
+        "session": session, "residence_epoch": 1
+    }}))
+}
+/// Gives each of [`HEADS`] a runner of its own.
+fn two_heads(calls: &mut Arc<Calls>, runners: [&crate::peers::fake::RunnerFake; 2]) {
+    let runners = runners.map(Clone::clone);
+    let front = Arc::get_mut(calls).unwrap().front.as_mut().unwrap();
+    front.runner = Arc::new(move |head| {
+        let runner = HEADS.iter().position(|session| *session == head.session);
+        runners[runner.unwrap()].client(Duration::from_secs(30))
+    });
+}
+/// The parameters of each `method` a runner was called with.
+fn runner_calls(runner: &crate::peers::fake::RunnerFake, method: &str) -> Vec<Value> {
+    let calls = runner.calls().into_iter();
+    calls
+        .filter(|call| call.method == method)
+        .map(|call| call.params)
+        .collect()
+}
+/// The forks a runner was asked to do `method` with.
+fn fork_ids(runner: &crate::peers::fake::RunnerFake, method: &str) -> Vec<String> {
+    let calls = runner_calls(runner, method).into_iter();
+    calls
+        .map(|params| params["fork_id"].as_str().unwrap().to_owned())
+        .collect()
 }
 /// Set or remove the person's rule for a kind of media.
 fn choose(calls: &Calls, kind: Kind, media: Option<MediaPrivacy>) {

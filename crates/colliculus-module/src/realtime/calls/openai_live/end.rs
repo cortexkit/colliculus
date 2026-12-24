@@ -205,24 +205,11 @@ impl Calls {
     }
 
     async fn end_openai_live_forks(&self, record: &Record) {
-        let Some(front) = &self.front else {
-            return;
-        };
         for fork in &record.forks {
-            let runner = (front.runner)(&fork.target);
-            let ended =
-                match tokio::time::timeout(self.timeout(), runner.fork_end(&fork.fork_id)).await {
-                    Ok(Ok(_)) => true,
-                    // The runner may have accepted the end before a crash.
-                    Ok(Err(error)) => {
-                        matches!(error.kind(), "fork_ended" | "unknown_fork")
-                    }
-                    Err(_) => false,
-                };
-            if ended
+            if self.end_recorded_fork(fork).await
                 && self
                     .store
-                    .remove_fork(&record.usage.record_id, fork)
+                    .remove_fork(&record.usage.record_id, fork, self.now())
                     .is_err()
             {
                 tracing::warn!(

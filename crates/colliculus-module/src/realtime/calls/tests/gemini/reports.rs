@@ -12,7 +12,7 @@ use colliculus_core::store::Store;
 use serde_json::json;
 use subc_client_rs::HandlerOutcome;
 
-pub(super) async fn attach(f: &TokenFixture) {
+pub(in crate::realtime::calls::tests) async fn attach(f: &TokenFixture) {
     let pass = f.token(request()).await.unwrap();
     let interaction = pass.interaction_id.as_deref().unwrap();
     f.f.calls

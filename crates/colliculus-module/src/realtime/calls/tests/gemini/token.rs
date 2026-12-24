@@ -26,7 +26,7 @@ pub(super) const INTERACTION: &str = "fixture-interaction";
 pub(super) const EXTENDED_TTL: u64 = 120_000;
 pub(super) const NOW: u64 = 1_003;
 
-pub(super) struct Vendor {
+pub(in crate::realtime::calls::tests) struct Vendor {
     store: RealtimeStore,
     lane: Lane,
     routing: RecordingRoutingPeer,
@@ -45,7 +45,7 @@ pub(super) struct Vendor {
 }
 
 impl Vendor {
-    pub(super) fn row(&self) -> Record {
+    pub(in crate::realtime::calls::tests) fn row(&self) -> Record {
         self.store.gemini_binding(PRINCIPAL, CALL).unwrap().unwrap()
     }
 
@@ -157,16 +157,16 @@ impl GeminiLiveEngine for Vendor {
     }
 }
 
-pub(super) struct TokenFixture {
-    pub(super) f: LiveFixture,
+pub(in crate::realtime::calls::tests) struct TokenFixture {
+    pub(in crate::realtime::calls::tests) f: LiveFixture,
     pub(super) lane: Lane,
     pub(super) budget: Arc<BudgetFake>,
-    pub(super) vendor: Arc<Vendor>,
+    pub(in crate::realtime::calls::tests) vendor: Arc<Vendor>,
     runner: RunnerFake,
 }
 
 impl TokenFixture {
-    pub(super) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
+    pub(in crate::realtime::calls::tests) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
         let f = LiveFixture::new(Some(13), budget.client());
         Self::from_live(capacity, budget, f)
     }

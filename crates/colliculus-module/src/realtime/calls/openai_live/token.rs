@@ -187,7 +187,7 @@ impl Calls {
                         // Later notes carry only what is newer than the start.
                         let mut fork = fork.clone();
                         fork.tail = front::Tail {
-                            session: start.through_message.map(|_| fork.target.clone()),
+                            session: start.through_message.map(|_| fork.head.target.clone()),
                             through: start.through_message,
                             board_seq: start.board_seq,
                         };

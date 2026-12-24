@@ -1287,11 +1287,31 @@ impl RealtimeStore {
         })
     }
 
-    pub fn remove_fork(&self, record_id: &str, fork: &ForkRecord) -> Result<(), Refusal> {
+    /// Keep a fork that replaces the quick-question fork of a running call, before
+    /// it is asked anything, so the call's end and a restart end it too. An ended
+    /// call takes no more forks (`call_id_reuse`): its caller ends the new one.
+    pub fn add_fork(&self, record_id: &str, fork: ForkRecord, now_ms: u64) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            record.forks.push(fork);
+            save_at(tx, &mut record, now_ms)
+        })
+    }
+
+    /// Forget a fork the runner no longer has.
+    pub fn remove_fork(
+        &self,
+        record_id: &str,
+        fork: &ForkRecord,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             record.forks.retain(|entry| entry != fork);
-            save(tx, &record)
+            save_at(tx, &mut record, now_ms)
         })
     }
 }
@@ -1510,6 +1530,14 @@ fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
         return save_openai_live(tx, &mut record.clone());
     }
     write(tx, record)
+}
+
+/// Like [`save`], also for a Gemini call, whose writes need the time.
+fn save_at(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+    match record.work {
+        Work::Gemini(_) => save_gemini(tx, record, now_ms),
+        _ => save(tx, record),
+    }
 }
 
 /// An ended call keeps its cleanup mark until every teardown step is done,
