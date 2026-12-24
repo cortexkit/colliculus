@@ -75,13 +75,13 @@ jobs:
           for run in $runs; do
             # A green workflow can contain skipped jobs; all native jobs must pass.
             green=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion,jobs \
-              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS)", "Test (windows-arm64)", "Test (windows-x64)"]')
+              --jq '[select(.status == "completed" and .conclusion == "success") | .jobs[] | select(.conclusion == "success") | .name] | sort == ["Test (linux-arm64)", "Test (linux-x64)", "Test (macOS 15)", "Test (macOS)", "Test (windows-arm64)", "Test (windows-x64)"]')
             if [[ "$green" == true ]]; then
               echo "Verified push CI run $run for $REVISION"
               exit 0
             fi
           done
-          echo "::error::no ci.yml push run on main for $REVISION passed on all five release targets"
+          echo "::error::no ci.yml push run on main for $REVISION passed on all five release targets and on macOS 15"
           exit 1
 
   build:
@@ -251,9 +251,31 @@ jobs:
           path: target/release-assets/
           if-no-files-found: error
 
+  oldest-macos:
+    name: Run the macOS program on macOS 15
+    needs: [verify, build]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-darwin-arm64
+          path: target/release-assets
+
+      - name: Run the packaged program
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: python3 scripts/release/assets.py verify-target target/release-assets darwin-arm64 "$RELEASE_VERSION" "$RELEASE_REVISION"
+
   assemble:
     name: Verify all assets and generate the release manifest
-    needs: [verify, build]
+    needs: [verify, build, oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
