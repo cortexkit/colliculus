@@ -551,3 +551,166 @@ async fn stream_start_retries_without_blocking_audio_or_finish() {
         f.streams.shutdown().await;
     }
 }
+
+/// Routing can't tell yet whether we may report; `retry_after_s` is optional.
+fn later(retry_after_s: Option<u64>) -> Refusal {
+    crate::realtime::observations::fake::refused_by_routing(
+        "account_selection_unavailable",
+        retry_after_s.map_or(json!({}), |seconds| json!({"retry_after_s":seconds})),
+    )
+}
+
+fn never() -> Refusal {
+    crate::realtime::observations::fake::refused_by_routing("account_not_authorized", json!({}))
+}
+
+fn observed(f: &Fixture) -> Vec<Value> {
+    let calls = f.peers.calls.lock().unwrap();
+    let observed = calls.iter().filter(|(op, _)| op == "observe");
+    observed.map(|(_, value)| value.clone()).collect()
+}
+
+fn kinds(f: &Fixture) -> Vec<String> {
+    let observed = observed(f);
+    let kinds = observed.iter().map(|value| value["kind"].as_str().unwrap());
+    kinds.map(str::to_owned).collect()
+}
+
+async fn pass(clock: &TestClock, ms: u64) {
+    clock.0.fetch_add(ms, Ordering::SeqCst);
+    tick(ms).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_routing_cannot_take_yet_are_kept_and_arrive_in_order_once() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.peers
+        .start
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(later(Some(2)));
+    f.peers
+        .served
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(later(None));
+    f.peers
+        .finish
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(later(Some(1)));
+    let mut call = f.open().await;
+    turns().await;
+    // The stream ends, with its answer, before routing takes the start.
+    end(&f, &mut call).await;
+    pass(&clock, 1_999).await;
+    assert_eq!(
+        kinds(&f),
+        ["admission_started"],
+        "routing named two seconds"
+    );
+    assert!(!row(&f).admission_release_attempted);
+    pass(&clock, 1).await;
+    assert_eq!(
+        kinds(&f)[1..],
+        ["admission_started", "attempt"],
+        "the finish waits for the success report too"
+    );
+    pass(&clock, 99).await;
+    assert_eq!(
+        observed(&f).len(),
+        3,
+        "without a hint the usual wait applies"
+    );
+    pass(&clock, 1).await;
+    assert_eq!(kinds(&f)[3..], ["attempt", "run_finished"]);
+    pass(&clock, 999).await;
+    assert_eq!(observed(&f).len(), 5);
+    pass(&clock, 1).await;
+    let sent = observed(&f);
+    assert_eq!(sent.len(), 6, "what routing took is not sent again");
+    for (refused, taken) in [(0, 1), (2, 3), (4, 5)] {
+        assert_eq!(sent[refused], sent[taken], "one event id, one body");
+    }
+    for script in [&f.peers.start, &f.peers.served, &f.peers.finish] {
+        assert_eq!(script.acknowledged.load(Ordering::SeqCst), 1);
+    }
+    assert!(row(&f).admission_released && !row(&f).cleanup_pending);
+    pass(&clock, 60_000).await;
+    assert_eq!(observed(&f).len(), 6);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_report_routing_cannot_take_yet_survives_a_lost_retry() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers
+        .failure
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(later(None));
+    let mut call = f.open().await;
+    fail_billing(&f, &mut call).await;
+    f.peers.failure.timed_out.store(1, Ordering::SeqCst);
+    pass(&clock, 100).await;
+    assert_eq!(f.releases(), 0);
+    pass(&clock, 100).await;
+    pass(&clock, 100).await;
+    assert_eq!(
+        kinds(&f)[1..],
+        [
+            "credential_refused",
+            "credential_refused",
+            "credential_refused",
+            "run_finished"
+        ]
+    );
+    assert_eq!(f.peers.failure.acknowledged.load(Ordering::SeqCst), 1);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_refusal_ends_the_repeating_and_the_lease_bounds_it() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.peers.start.answers.lock().unwrap().push_back(never());
+    *f.peers.served.answers.lock().unwrap() = [later(None), never()].into();
+    f.peers.finish.answers.lock().unwrap().push_back(never());
+    let mut call = f.open().await;
+    turns().await;
+    pass(&clock, 1_000).await;
+    assert_eq!(kinds(&f), ["admission_started"]);
+    end(&f, &mut call).await;
+    pass(&clock, 100).await;
+    assert_eq!(kinds(&f)[1..], ["attempt", "attempt", "run_finished"]);
+    assert!(row(&f).admission_released);
+    pass(&clock, 60_000).await;
+    assert_eq!(observed(&f).len(), 4);
+    f.streams.shutdown().await;
+
+    // Routing never comes round: the finish still gets its one try.
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers.success.store(true, Ordering::SeqCst);
+    f.peers.lease.store(1_250, Ordering::SeqCst);
+    *f.peers.served.answers.lock().unwrap() = (0..20).map(|_| later(None)).collect();
+    let mut call = f.open().await;
+    end(&f, &mut call).await;
+    for _ in 0..10 {
+        pass(&clock, 50).await;
+    }
+    assert_eq!(
+        kinds(&f)[1..],
+        ["attempt", "attempt", "attempt", "run_finished"]
+    );
+    assert!(row(&f).admission_released);
+    f.streams.shutdown().await;
+}

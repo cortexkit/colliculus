@@ -196,7 +196,6 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             )
             .await
             .unwrap();
-        until(|| f.vendor.row().renewal_sequence == 1).await;
         let mut usage = probe(9).usage;
         if !completed {
             usage[0]["event_type"] = json!("interaction.status_update");
@@ -335,6 +334,13 @@ async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork()
         binding(&f.vendor.row()).end_reason,
         Some(GeminiPendingEnd::ModuleRestarted)
     );
+    for _ in 0..2 {
+        let answer = calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+            .unwrap();
+        assert_eq!(answer.failure.unwrap().code, "module_restarted");
+    }
     assert_eq!(
         calls
             .token(PRINCIPAL, request(), &f.lane)
@@ -372,10 +378,7 @@ async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_t
     let bound = f.vendor.row().admission.pin.admission_valid_until_ms;
     assert_eq!(bound, pass.expires_at_ms);
     f.f.clock.0.store(bound, Ordering::SeqCst);
-    assert_eq!(
-        f.token(request()).await.unwrap_err().code,
-        "admission_lapsed"
-    );
+    assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
     until(|| {
         let row = f.vendor.row();
         row.forks.is_empty()
@@ -410,7 +413,7 @@ async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_t
             .await
             .unwrap_err()
             .code,
-        "admission_lapsed"
+        "call_id_reuse"
     );
     calls.shutdown().await;
 }
@@ -460,7 +463,6 @@ async fn recover_terminal(receipt: Receipt) {
     let vendor = CleanupVendor::install(&f, false);
     f.token(request()).await.unwrap();
     super::reports::attach(&f).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
     assert_eq!(report(&f.f.calls, 1, probe(1).usage), 1);
     let before = f.vendor.row();
     let id = &before.usage.record_id;

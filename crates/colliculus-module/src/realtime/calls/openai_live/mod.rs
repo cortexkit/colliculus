@@ -5,9 +5,11 @@
 //! create, so a call id never gets a second vendor session.
 
 use super::{
+    call_fork::CallFork,
     claims::{check_protocol, check_same_call, TokenInput},
     *,
 };
+use crate::realtime::observations::StartReport;
 use colliculus_core::{budget::LiveHold, realtime::OpenaiLiveBinding};
 use colliculus_engines::{
     openai_live::{LiveSender, OpenaiLiveEngine, MODEL},
@@ -43,6 +45,7 @@ pub(super) struct LiveCall {
     /// Becomes true when the call ends, before `session.close` is sent: from
     /// then on nothing is sent, retried or replaced on the connection.
     pub(super) stop: watch::Sender<bool>,
+    pub(super) started: StartReport,
     pub(super) call_id: String,
     pub(super) principal: String,
     pub(super) record_id: String,
@@ -50,8 +53,7 @@ pub(super) struct LiveCall {
     /// passed on.
     pub(super) agent_name: String,
     /// The quick-question session, and the head session hand-offs go to.
-    /// Its tail says what the session started with.
-    pub(super) fork: front::Fork,
+    pub(super) fork: Arc<CallFork>,
     /// Set once the server connection is joined: work that finishes off the
     /// connection's task (hand-offs and their replies) sends appends here.
     pub(super) outbox: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Outbound>>>,
@@ -82,17 +84,20 @@ impl LiveCall {
         agent_name: String,
         record: &Record,
     ) -> Self {
+        let call_id = record.usage.call_id.clone().unwrap_or_default();
+        let fork = CallFork::new(&record.usage.record_id, &call_id, fork);
         Self {
             events: broadcast::channel(64).0,
             sender: Mutex::default(),
             permit: Mutex::new(Some(permit)),
             hold: Mutex::new(hold),
             stop: watch::channel(false).0,
-            call_id: record.usage.call_id.clone().unwrap_or_default(),
+            started: StartReport::default(),
+            call_id,
             principal: record.usage.principal.clone(),
             record_id: record.usage.record_id.clone(),
             agent_name,
-            fork,
+            fork: Arc::new(fork),
             outbox: Mutex::default(),
             replies: Mutex::default(),
             yield_refused: AtomicBool::new(false),

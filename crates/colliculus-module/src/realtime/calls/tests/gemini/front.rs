@@ -17,7 +17,7 @@ pub(super) const PRINCIPAL: &str = "reserved:callosum";
 pub(super) const AGENT: &str = "invented-agent";
 pub(super) const CALL: &str = "invented-call";
 
-pub(super) struct LiveFixture {
+pub(in crate::realtime::calls::tests) struct LiveFixture {
     pub calls: Arc<Calls>,
     pub inputs: Arc<RecordingContextInputs>,
     pub routing: RecordingRoutingPeer,

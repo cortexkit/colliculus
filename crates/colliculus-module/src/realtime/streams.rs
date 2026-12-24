@@ -39,6 +39,7 @@ use tokio::{
 
 use super::{
     audio::{invalid, Audio, Input},
+    observations::StartReport,
     permanent, Lane, Permit,
 };
 use crate::{
@@ -461,11 +462,11 @@ impl Streams {
         tasks.push(tokio::spawn(future));
     }
 
-    fn release_record(&self, record: Record, released: Option<watch::Sender<bool>>) {
+    fn release_record(&self, record: Record, started: Option<StartReport>) {
         let delivery = super::observations::Observations::new(&self.inputs);
         let store = RealtimeStore::new(self.inputs.store.clone());
         self.spawn(async move {
-            delivery.release_record(&record, released).await;
+            delivery.release_record(&record, started.as_ref()).await;
             let _ = store.clear_cleanup(&record.usage.record_id);
         });
     }
@@ -512,7 +513,7 @@ impl Streams {
         failure: Option<cortexkit_role_routing::observe::AccountObserveRequest>,
     ) {
         let delivery = super::observations::Observations::new(&self.inputs);
-        self.spawn(async move { delivery.release(&admission, failure.as_ref()).await });
+        self.spawn(async move { delivery.release(&admission, failure).await });
     }
 
     async fn answer(&self, principal: &str, answer: StreamAnswer) -> Result<StreamAnswer, Refusal> {

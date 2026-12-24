@@ -187,7 +187,7 @@ impl Calls {
                         // Later notes carry only what is newer than the start.
                         let mut fork = fork.clone();
                         fork.tail = front::Tail {
-                            session: start.through_message.map(|_| fork.target.clone()),
+                            session: start.through_message.map(|_| fork.head.target.clone()),
                             through: start.through_message,
                             board_seq: start.board_seq,
                         };
@@ -206,7 +206,7 @@ impl Calls {
             match written {
                 Ok(record) => Ok((record, start)),
                 Err(error) => {
-                    self.release(&admission).await;
+                    self.release(admission);
                     if let Some(hold_id) = hold_id {
                         let _ = self.budget.release(&hold_id).await;
                     }
@@ -363,13 +363,11 @@ impl Calls {
                 .events
                 .send(WatchEvent::new(WatchType::Started, call_id, now));
             // Routing learns that the admission's work started, as it does for
-            // every other call and stream. The call's end stops the retries.
-            let stopped = live.stop.subscribe();
-            if !*stopped.borrow() {
-                let observations = Observations::new(&self.inputs);
-                let record = attached.clone();
-                self.spawn(async move { observations.start(&record, stopped).await });
-            }
+            // every other call and stream. The call's release stops the retries.
+            let observations = Observations::new(&self.inputs);
+            let record = attached.clone();
+            let started = live.started.clone();
+            self.spawn(async move { observations.start(&record, started).await });
         }
         Ok(attached)
     }

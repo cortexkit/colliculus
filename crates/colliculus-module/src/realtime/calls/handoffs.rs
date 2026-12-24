@@ -128,16 +128,19 @@ pub(super) async fn send_transcript(
 async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcome {
     let message = hand_off_message(FRAMING, words);
     let notice = notice::from_words(words);
-    let (call_id, agent_id, yield_refused_flag, display) = match call {
+    let (service, fork) = match call {
+        DeliveryCall::Gemini(delivery) => delivery.fork(),
+        DeliveryCall::OpenaiLive(delivery) => delivery.fork(),
+    };
+    let agent_id = fork.agent.as_str();
+    let (call_id, yield_refused_flag, display) = match call {
         DeliveryCall::Gemini(delivery) => (
             delivery.call_id(),
-            delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
         ),
         DeliveryCall::OpenaiLive(delivery) => (
             delivery.call_id(),
-            delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
         ),
@@ -172,8 +175,10 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
         outcome
     };
     let mut delivery_resend_used = false;
-    // At most one ordinary delivery resend and one without yield.
-    'send: for attempt in 1..=3 {
+    let mut followed = false;
+    // At most one ordinary delivery resend, one without yield and one to the
+    // session the agent has moved to.
+    'send: for attempt in 1..=4 {
         let target = match call {
             DeliveryCall::Gemini(delivery) => delivery.target(),
             DeliveryCall::OpenaiLive(delivery) => delivery.target(),
@@ -232,7 +237,50 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
         let mut unknown = false;
         let mut receipt: Option<SendReply> = None;
         loop {
-            match tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await {
+            let sent = tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await;
+            // A session that is no longer the agent's head may refuse its messages.
+            // The new head then gets the words, unless an earlier try whose reply
+            // was lost has left them in the old one.
+            if let Ok(Err(error)) = &sent {
+                let without_yield = request_yield && !unknown && yield_refused(error);
+                if error.refusal_code().is_some()
+                    && !without_yield
+                    && !followed
+                    && fork.follow_head(service, &target.target).await
+                {
+                    let absent = !unknown
+                        || match tokio::time::timeout_at(deadline, target.runner.send_status(&id))
+                            .await
+                        {
+                            Ok(Ok(reply)) => {
+                                receipt = Some(reply);
+                                break;
+                            }
+                            Ok(Err(error)) => error.refusal_code() == Some(errors::UNKNOWN_SEND),
+                            Err(_) => false,
+                        };
+                    if absent {
+                        if !failed(&id, error.kind()) {
+                            return terminal(
+                                &id,
+                                &target.agent,
+                                Outcome::Unknown,
+                                "attempt_failure_not_saved",
+                            );
+                        }
+                        followed = true;
+                        tracing::info!(
+                            call_id,
+                            agent_id,
+                            send_id = id,
+                            code = error.kind(),
+                            "voice handoff follows the moved head"
+                        );
+                        continue 'send;
+                    }
+                }
+            }
+            match sent {
                 Ok(Ok(reply)) => {
                     receipt = Some(reply);
                     break;
@@ -257,7 +305,13 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     }
                     continue 'send;
                 }
-                Ok(Err(error)) if error.refusal_code() == Some("scope_owner_mismatch") => {}
+                // The permission to send can come back, and a session that is being
+                // moved has a new place soon.
+                Ok(Err(error))
+                    if matches!(
+                        error.refusal_code(),
+                        Some(errors::SCOPE_OWNER_MISMATCH | errors::SESSION_MOVING)
+                    ) => {}
                 Ok(Err(error)) if error.refusal_code().is_some() && !unknown => {
                     failed(&id, error.kind());
                     return terminal(&id, &target.agent, Outcome::Failed, error.kind());

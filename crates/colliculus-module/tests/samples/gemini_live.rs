@@ -416,7 +416,7 @@ async fn token_refusals() -> Vec<Exchange> {
     )
     .await;
     assert_eq!(admission.frame, "error");
-    assert_eq!(admission.answer["code"], "admission_lapsed");
+    assert_eq!(admission.answer["code"], "call_id_reuse");
     lapsed.shutdown().await.unwrap();
     vec![protocol, omitted, admission]
 }

@@ -1,4 +1,6 @@
-use super::{ObserveDelivery as AccountObserveAnswer, RoutingService};
+use super::{
+    report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal, RoutingService,
+};
 use crate::{
     clock::Clock,
     store::{Migration, Store},
@@ -62,6 +64,20 @@ struct Admission {
     lapsed: bool,
     #[serde(default)]
     served_at_ms: Option<u64>,
+    /// Reports that routing can't take yet, in the order they happened. The
+    /// finish waits for them while the pin is valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waiting: Vec<WaitingReport>,
+    /// When the first of them is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_due_ms: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WaitingReport {
+    request: AccountObserveRequest,
+    /// A report behind another one may not have been sent at all.
+    tried: bool,
 }
 
 impl Admission {
@@ -294,45 +310,172 @@ impl Routing {
             row.finish_due_ms = None;
             return self.save(row);
         }
-        row.finish_attempted = true;
-        row.finish_due_ms = now
-            .checked_add(self.renewal_retry_ms)
-            .filter(|due| *due < row.validity());
-        self.save(row)?;
-        self.observe_served(row).await;
-        if let Ok(answer) = self
-            .call_observe(row.finish.clone().ok_or_else(storage)?)
-            .await
-        {
-            row.run_finished_answered = true;
-            row.finish_answer = Some(answer);
-            row.finish_due_ms = None;
-            self.save(row)?;
-        }
-        Ok(())
+        self.send_finish(row).await.map(drop)
     }
 
-    async fn observe_served(&self, row: &Admission) {
+    /// Sends what belongs before the finish, then the finish itself. The outer
+    /// error is a storage failure; the inner one means that routing has not
+    /// taken the finish.
+    async fn send_finish(
+        &self,
+        row: &mut Admission,
+    ) -> Result<Result<AccountObserveAnswer, Refusal>, Refusal> {
+        if self.send_waiting(row).await? {
+            self.observe_served(row).await;
+        }
+        if let Some(due) = row
+            .waiting_due_ms
+            .filter(|_| self.clock.now_ms() < row.validity())
+        {
+            row.finish_due_ms = Some(due.min(row.validity()));
+            self.save(row)?;
+            return Ok(Err(unavailable()));
+        }
+        row.finish_attempted = true;
+        row.finish_due_ms = self.retry_due(row, None);
+        self.save(row)?;
+        let answer = self
+            .call_observe(row.finish.clone().ok_or_else(storage)?)
+            .await;
+        match &answer {
+            Ok(answer) => {
+                row.run_finished_answered = true;
+                row.finish_answer = Some(answer.clone());
+                row.finish_due_ms = None;
+                self.save(row)?;
+            }
+            Err(error) => {
+                if let ReportRefusal::Later(Some(wait)) = report_refusal(error) {
+                    row.finish_due_ms = self.retry_due(row, Some(wait));
+                    self.save(row)?;
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    fn retry_due(&self, row: &Admission, wait: Option<u64>) -> Option<u64> {
+        self.clock
+            .now_ms()
+            .checked_add(wait.unwrap_or(self.renewal_retry_ms))
+            .filter(|due| *due < row.validity())
+    }
+
+    /// Sends the waiting reports in their order, each under its own event id.
+    /// True when none is left. After the pin expired, one that was never sent
+    /// gets its one try and the others are dropped.
+    async fn send_waiting(&self, row: &mut Admission) -> Result<bool, Refusal> {
+        while let Some(report) = row.waiting.first().cloned() {
+            let now = self.clock.now_ms();
+            let expired = now >= row.validity();
+            if !expired && row.waiting_due_ms.is_some_and(|due| now < due) {
+                return Ok(false);
+            }
+            if !(expired && report.tried) {
+                let started = report.request.kind == ObserveKind::AdmissionStarted;
+                match self.call_observe(report.request).await {
+                    Ok(answer) if started => {
+                        row.admission_started_answered = true;
+                        row.start_answer = Some(answer);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let again = match report_refusal(&error) {
+                            ReportRefusal::Later(wait) => Some(wait),
+                            ReportRefusal::Unclear => Some(None),
+                            ReportRefusal::Final => None,
+                        };
+                        let valid = self.clock.now_ms() < row.validity();
+                        if let Some(wait) = again.filter(|_| valid) {
+                            row.waiting[0].tried = true;
+                            row.waiting_due_ms = Some(self.report_due(wait));
+                            self.save(row)?;
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            row.waiting.remove(0);
+            row.waiting_due_ms = None;
+            self.save(row)?;
+        }
+        Ok(true)
+    }
+
+    fn report_due(&self, wait: Option<u64>) -> u64 {
+        self.clock
+            .now_ms()
+            .saturating_add(wait.unwrap_or(self.renewal_retry_ms))
+    }
+
+    /// Sends a report that belongs before the finish. One that routing can't take
+    /// yet is kept with the admission and sent again by its timer, so the caller
+    /// goes on at once and nothing is lost over a restart.
+    async fn send_report(
+        &self,
+        row: &mut Admission,
+        request: AccountObserveRequest,
+    ) -> Result<AccountObserveAnswer, Refusal> {
+        let kept = AccountObserveAnswer::Published { duplicate: false };
+        if !row.waiting.is_empty() {
+            row.waiting.push(WaitingReport {
+                request,
+                tried: false,
+            });
+            self.save(row)?;
+            self.send_waiting(row).await?;
+            return Ok(kept);
+        }
+        let answer = self.call_observe(request.clone()).await;
+        if let Err(error) = &answer {
+            if let ReportRefusal::Later(wait) = report_refusal(error) {
+                if !row.finish_attempted && self.clock.now_ms() < row.validity() {
+                    row.waiting.push(WaitingReport {
+                        request,
+                        tried: true,
+                    });
+                    row.waiting_due_ms = Some(self.report_due(wait));
+                    self.save(row)?;
+                    return Ok(kept);
+                }
+            }
+        }
+        answer
+    }
+
+    /// Tells routing that the job was served. If routing can't take that yet, it
+    /// joins the waiting reports, and the finish waits for it too.
+    async fn observe_served(&self, row: &mut Admission) {
         let Some(at) = row.served_at_ms else {
             return;
         };
+        let served = super::served_observation(&row.answer, at);
         // Routing's describe may not have arrived yet, for example when this
         // module finished its own recovery before routing started. Ask for it
         // before the support check, so a served report is never skipped only
         // because the describe was missing. The describe and the report share
         // one bounded attempt, so a routing that never answers costs no more
         // time than the report alone did.
-        let _ = tokio::time::timeout(Duration::from_millis(self.renewal_retry_ms), async {
+        let refused = tokio::time::timeout(Duration::from_millis(self.renewal_retry_ms), async {
             self.peer.capability_groups().await;
-            if self.peer.supports_account_observe_success() {
-                // The success and finish share durable admission state. A lost
-                // answer may replay the fact, but never changes its event id.
-                let _ = self
-                    .call_observe(super::served_observation(&row.answer, at))
-                    .await;
+            if !self.peer.supports_account_observe_success() {
+                return None;
             }
+            // The success and finish share durable admission state. A lost
+            // answer may replay the fact, but never changes its event id.
+            self.call_observe(served.clone()).await.err()
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        if let Some(ReportRefusal::Later(wait)) = refused.as_ref().map(report_refusal) {
+            row.served_at_ms = None;
+            row.waiting.push(WaitingReport {
+                request: served,
+                tried: true,
+            });
+            row.waiting_due_ms = Some(self.report_due(wait));
+        }
     }
 
     async fn renew(&self, row: &mut Admission, now: u64) -> Result<(), Refusal> {
@@ -428,7 +571,8 @@ impl Routing {
                 } else {
                     vec![
                         Some((row.validity(), 0, id.clone())),
-                        row.renew_at_ms.map(|due| (due, 1, id)),
+                        row.renew_at_ms.map(|due| (due, 1, id.clone())),
+                        row.waiting_due_ms.map(|due| (due, 3, id)),
                     ]
                 }
             })
@@ -489,6 +633,9 @@ impl Routing {
                 self.deliver_finish(&mut row, now).await?;
             }
             1 => self.renew(&mut row, now).await?,
+            3 => {
+                self.send_waiting(&mut row).await?;
+            }
             _ => self.deliver_finish(&mut row, now).await?,
         }
         Ok(true)
@@ -583,6 +730,8 @@ impl RoutingService for Routing {
             finish_due_ms: None,
             lapsed: false,
             served_at_ms: None,
+            waiting: Vec::new(),
+            waiting_due_ms: None,
         };
         row.schedule();
         self.insert(&row)?;
@@ -623,23 +772,10 @@ impl RoutingService for Routing {
                 row.finish = Some(request);
                 row.renew_at_ms = None;
             }
-            let now = self.clock.now_ms();
-            row.finish_attempted = true;
-            row.finish_due_ms = now
-                .checked_add(self.renewal_retry_ms)
-                .filter(|due| *due < row.validity());
+            // A crash before the send leaves the finish to the timer.
+            row.finish_due_ms = Some(self.clock.now_ms());
             self.save(&row)?;
-            self.observe_served(&row).await;
-            let answer = self
-                .call_observe(row.finish.clone().ok_or_else(storage)?)
-                .await;
-            if let Ok(answer) = &answer {
-                row.run_finished_answered = true;
-                row.finish_answer = Some(answer.clone());
-                row.finish_due_ms = None;
-                self.save(&row)?;
-            }
-            return answer;
+            return self.send_finish(&mut row).await?;
         }
         if request.kind == ObserveKind::AdmissionStarted {
             if row.started {
@@ -651,13 +787,15 @@ impl RoutingService for Routing {
             row.started = true;
             row.schedule();
             self.save(&row)?;
-            let answer = self.call_observe(request).await;
-            row.admission_started_answered = answer.is_ok();
-            row.start_answer = answer.as_ref().ok().cloned();
-            self.save(&row)?;
+            let answer = self.send_report(&mut row, request).await;
+            if row.waiting.is_empty() {
+                row.admission_started_answered = answer.is_ok();
+                row.start_answer = answer.as_ref().ok().cloned();
+                self.save(&row)?;
+            }
             return answer;
         }
-        self.call_observe(request).await
+        self.send_report(&mut row, request).await
     }
 
     async fn startup(&self) -> Result<(), Refusal> {

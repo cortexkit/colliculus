@@ -18,11 +18,13 @@ impl Calls {
         self.spawn(async move {
             claim.wait().await;
             let result = service.attach_gemini(&record, request);
+            // A repeat may go on now: it doesn't wait for the start report.
+            drop(claim);
             match result {
                 Ok((answer, attached)) => {
                     let _ = send.send(Ok(answer));
                     if let Some((record, live, hold)) = attached {
-                        service.start_gemini_call(record, live, hold, claim).await;
+                        service.start_gemini_call(record, live, hold).await;
                     }
                 }
                 Err(error) => {
@@ -91,11 +93,13 @@ impl Calls {
         if let Some(hold) = &mut resources.hold {
             hold.admitted(&attached.admission.account.credential_id, now);
         }
+        let fork = call_fork::CallFork::new(id, &answer.call_id, resources.fork);
         let live = Arc::new(GeminiLive::new(
             resources.trust_id,
             resources.permit,
             answer.call_id.clone(),
-            resources.fork,
+            Arc::new(fork),
+            resources.renewing,
         ));
         live_calls.insert(id.clone(), live.clone());
         Ok((answer, Some((attached, live, resources.hold))))

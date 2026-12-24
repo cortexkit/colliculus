@@ -367,8 +367,9 @@ impl Streams {
         let mut started = record.clone();
         // Setup may have renewed while the vendor connection was pending.
         started.admission = admission.clone();
-        let (released, release_done) = watch::channel(false);
-        self.spawn(async move { delivery.start(&started, release_done).await });
+        let start = StartReport::default();
+        let start_report = start.clone();
+        self.spawn(async move { delivery.start(&started, start_report).await });
         let mut failure = self
             .read(
                 &mut run,
@@ -447,12 +448,12 @@ impl Streams {
             hold.release().await;
         }
         match written {
-            Ok(written) => self.release_record(written, Some(released)),
+            Ok(written) => self.release_record(written, Some(start)),
             Err(error) => {
                 let mut cleanup = record;
                 cleanup.admission = admission;
                 cleanup.admission_failure = run.routing_failure;
-                self.release_record(cleanup, Some(released));
+                self.release_record(cleanup, Some(start));
                 return Err(error);
             }
         }

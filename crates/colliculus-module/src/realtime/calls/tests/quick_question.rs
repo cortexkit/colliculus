@@ -2,7 +2,8 @@
 //! session's runner declares.
 
 use super::super::{
-    front::{Fork, Tail},
+    call_fork::Turns,
+    front::{Fork, Head, Tail},
     quick_question::quick_question,
 };
 use crate::peers::fake::{RunnerFake, RunnerReply};
@@ -13,7 +14,7 @@ use cortexkit_role_llm_runner::{
     PROVIDES, REQUIRED_OPS,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 async fn asked(effort: bool, tools: bool) -> Value {
     let mut groups = vec![capabilities::FORK_ANSWER];
@@ -49,18 +50,22 @@ async fn asked(effort: bool, tools: bool) -> Value {
         vec![RunnerReply::Answer(json!(description))],
     );
     let runner = runner.client(Duration::from_secs(2));
+    let target = colliculus_core::context::HeadSession {
+        runner_module: "invented-runner".into(),
+        harness: "invented-harness".into(),
+        session: "invented-session".into(),
+        residence_epoch: 1,
+    };
     let fork = Fork {
         id: "fork-1".into(),
-        target: colliculus_core::context::HeadSession {
-            runner_module: "invented-runner".into(),
-            harness: "invented-harness".into(),
-            session: "invented-session".into(),
-            residence_epoch: 1,
+        turns: Arc::new(Turns::new(target.clone())),
+        head: Head {
+            target,
+            description: runner.describe().await.unwrap(),
+            runner,
+            agent: "invented-agent".into(),
         },
-        description: runner.describe().await.unwrap(),
-        runner,
         tail: Tail::default(),
-        agent: "invented-agent".into(),
     };
     json!(quick_question(&fork, "ask-1", "question"))
 }

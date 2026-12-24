@@ -163,12 +163,12 @@ async fn pending_bound_ends_once_in_either_timer_order() {
         }
         assert_eq!(
             routed_token(&handler, request()).await.unwrap_err().code,
-            "admission_lapsed"
+            "call_id_reuse"
         );
         pending_cleaned(&f, GeminiPendingEnd::AdmissionLapsed).await;
         assert_eq!(
             routed_token(&handler, request()).await.unwrap_err().code,
-            "admission_lapsed"
+            "call_id_reuse"
         );
         assert_eq!(*vendor.cancel_windows.lock().unwrap(), [bound]);
         if expected_revokes == 1 {

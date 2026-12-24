@@ -26,7 +26,7 @@ pub(super) const INTERACTION: &str = "fixture-interaction";
 pub(super) const EXTENDED_TTL: u64 = 120_000;
 pub(super) const NOW: u64 = 1_003;
 
-pub(super) struct Vendor {
+pub(in crate::realtime::calls::tests) struct Vendor {
     store: RealtimeStore,
     lane: Lane,
     routing: RecordingRoutingPeer,
@@ -45,7 +45,7 @@ pub(super) struct Vendor {
 }
 
 impl Vendor {
-    pub(super) fn row(&self) -> Record {
+    pub(in crate::realtime::calls::tests) fn row(&self) -> Record {
         self.store.gemini_binding(PRINCIPAL, CALL).unwrap().unwrap()
     }
 
@@ -157,16 +157,16 @@ impl GeminiLiveEngine for Vendor {
     }
 }
 
-pub(super) struct TokenFixture {
-    pub(super) f: LiveFixture,
+pub(in crate::realtime::calls::tests) struct TokenFixture {
+    pub(in crate::realtime::calls::tests) f: LiveFixture,
     pub(super) lane: Lane,
     pub(super) budget: Arc<BudgetFake>,
-    pub(super) vendor: Arc<Vendor>,
+    pub(in crate::realtime::calls::tests) vendor: Arc<Vendor>,
     runner: RunnerFake,
 }
 
 impl TokenFixture {
-    pub(super) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
+    pub(in crate::realtime::calls::tests) fn new(capacity: usize, budget: Arc<BudgetFake>) -> Self {
         let f = LiveFixture::new(Some(13), budget.client());
         Self::from_live(capacity, budget, f)
     }
@@ -411,12 +411,8 @@ async fn gemini_real_route_refuses_lapsed_binding_before_and_after_the_tombstone
     f.f.clock.0.store(NOW + EXTENDED_TTL, Ordering::SeqCst);
     for _ in 0..2 {
         let error = routed_token(&handler, request()).await.unwrap_err();
-        assert_eq!(error.code, "admission_lapsed");
-        // The media contract lists this code as transient.
-        assert_eq!(
-            error.detail.class,
-            cortexkit_role_media::errors::RefusalClass::Transient
-        );
+        assert_eq!(error.code, "call_id_reuse");
+        assert_eq!(error.detail.class, RefusalClass::Permanent);
         assert_eq!(
             binding(&f.vendor.row()).end_reason,
             Some(GeminiPendingEnd::AdmissionLapsed)
@@ -457,7 +453,7 @@ async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision() 
         assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
         assert_eq!(f.forks("session.fork_prepare"), 1);
         assert_eq!(f.lane.in_use(), 1);
-        assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+        assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
         assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
         assert_eq!(binding(&f.vendor.row()).passes.len(), 2);
         f.f.calls.shutdown().await;
@@ -604,7 +600,7 @@ async fn gemini_malformed_mint_keeps_the_binding_for_a_matching_retry() {
     assert_eq!(binding(&f.vendor.row()).passes.len(), 1);
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     assert_eq!(f.lane.in_use(), 1);
-    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
     assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
     f.f.calls.shutdown().await;
 }

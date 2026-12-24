@@ -86,7 +86,8 @@ impl Calls {
                 close(sender.as_ref(), &ended).await;
             }
             // No server connection was read, so nothing was heard to send.
-            self.resume_openai_live_teardown(ended, None);
+            let started = live.map(|live| live.started.clone());
+            self.resume_openai_live_teardown(ended, None, started);
         }
         Ok(answer)
     }
@@ -100,6 +101,7 @@ impl Calls {
         self: &Arc<Self>,
         record: Record,
         transcript: Option<EndTranscript>,
+        started: Option<StartReport>,
     ) {
         let Work::OpenaiLive(binding) = &record.work else {
             return;
@@ -120,7 +122,7 @@ impl Calls {
             let release = async {
                 if !record.admission_released {
                     Observations::new(&service.inputs)
-                        .release_record(&record, None)
+                        .release_record(&record, started.as_ref())
                         .await;
                 }
                 service.end_openai_live_forks(&record).await;
@@ -203,24 +205,11 @@ impl Calls {
     }
 
     async fn end_openai_live_forks(&self, record: &Record) {
-        let Some(front) = &self.front else {
-            return;
-        };
         for fork in &record.forks {
-            let runner = (front.runner)(&fork.target);
-            let ended =
-                match tokio::time::timeout(self.timeout(), runner.fork_end(&fork.fork_id)).await {
-                    Ok(Ok(_)) => true,
-                    // The runner may have accepted the end before a crash.
-                    Ok(Err(error)) => {
-                        matches!(error.kind(), "fork_ended" | "unknown_fork")
-                    }
-                    Err(_) => false,
-                };
-            if ended
+            if self.end_recorded_fork(fork).await
                 && self
                     .store
-                    .remove_fork(&record.usage.record_id, fork)
+                    .remove_fork(&record.usage.record_id, fork, self.now())
                     .is_err()
             {
                 tracing::warn!(

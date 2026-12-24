@@ -38,6 +38,7 @@ pub(super) fn quick_question(fork: &front::Fork, id: &str, question: &str) -> Fo
     // Runners without the tools group refuse these members, so put the
     // framing inside the question when the runner cannot accept it separately.
     let tools = fork
+        .head
         .description
         .declares(cortexkit_role_llm_runner::capabilities::FORK_TOOLS);
     let mut request = if tools {
@@ -49,6 +50,7 @@ pub(super) fn quick_question(fork: &front::Fork, id: &str, question: &str) -> Fo
         ForkAskRequest::new(&fork.id, id, format!("{ASK_FRAMING}\n{question}"))
     };
     if fork
+        .head
         .description
         .declares(cortexkit_role_llm_runner::capabilities::FORK_EFFORT)
     {

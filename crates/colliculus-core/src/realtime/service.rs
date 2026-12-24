@@ -445,9 +445,6 @@ impl RealtimeStore {
                 return Err(refuse("call_id_reuse"));
             }
             let binding = gemini(record)?;
-            if binding.attached.is_none() {
-                return Err(invalid());
-            }
             binding.renewal_attempt = binding.renewal_attempt.checked_add(1).ok_or_else(storage)?;
             Ok(())
         })
@@ -544,7 +541,10 @@ impl RealtimeStore {
             record.terminal = true;
             record.usage.finished_at_ms = now_ms;
             record.admission_failure = observation;
-            let answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            let mut answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            if reason == GeminiPendingEnd::ModuleRestarted {
+                answer.failure = Some(restarted_call());
+            }
             remember_end(tx, &record.usage.principal, &answer, now_ms)?;
             save_gemini(tx, &mut record, now_ms)?;
             Ok(Some(record))
@@ -836,11 +836,7 @@ impl RealtimeStore {
                 GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
                     Some(failure)
                 }
-                GeminiEnd::Restart => Some(Failure::new(
-                    "module_restarted".into(),
-                    RefusalClass::Transient,
-                    "module restarted during call".into(),
-                )),
+                GeminiEnd::Restart => Some(restarted_call()),
             };
             let (measurements, incomplete) = read_usage(&binding.reports);
             let mut answer = CallEndedAnswer::new(
@@ -1039,8 +1035,7 @@ impl RealtimeStore {
         now_ms: u64,
     ) -> Result<Record, Refusal> {
         self.change_gemini(record_id, now_ms, |record| {
-            let binding = gemini(record)?;
-            if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+            if gemini(record)?.renewal_attempt != renewal_sequence {
                 return Err(invalid());
             }
             // A renewal already on the wire may advance the pin used for finish,
@@ -1292,13 +1287,42 @@ impl RealtimeStore {
         })
     }
 
-    pub fn remove_fork(&self, record_id: &str, fork: &ForkRecord) -> Result<(), Refusal> {
+    /// Keep a fork that replaces the quick-question fork of a running call, before
+    /// it is asked anything, so the call's end and a restart end it too. An ended
+    /// call takes no more forks (`call_id_reuse`): its caller ends the new one.
+    pub fn add_fork(&self, record_id: &str, fork: ForkRecord, now_ms: u64) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            if record.terminal {
+                return Err(refuse("call_id_reuse"));
+            }
+            record.forks.push(fork);
+            save_at(tx, &mut record, now_ms)
+        })
+    }
+
+    /// Forget a fork the runner no longer has.
+    pub fn remove_fork(
+        &self,
+        record_id: &str,
+        fork: &ForkRecord,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             record.forks.retain(|entry| entry != fork);
-            save(tx, &record)
+            save_at(tx, &mut record, now_ms)
         })
     }
+}
+
+/// What every ended answer of a call says that this module's restart ended.
+fn restarted_call() -> Failure {
+    Failure::new(
+        "module_restarted".into(),
+        RefusalClass::Transient,
+        "module restarted during call".into(),
+    )
 }
 
 fn new_record(
@@ -1506,6 +1530,14 @@ fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
         return save_openai_live(tx, &mut record.clone());
     }
     write(tx, record)
+}
+
+/// Like [`save`], also for a Gemini call, whose writes need the time.
+fn save_at(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+    match record.work {
+        Work::Gemini(_) => save_gemini(tx, record, now_ms),
+        _ => save(tx, record),
+    }
 }
 
 /// An ended call keeps its cleanup mark until every teardown step is done,

@@ -136,7 +136,6 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     let handler = f.handler(15_000).await;
     let pass = routed_token(&handler, request()).await.unwrap();
     let mut watch = attach(&f, &pass).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
     let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
     assert_eq!(lease, NOW + EXTENDED_TTL);
 
@@ -154,7 +153,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     tick(&f, NOW + 90_000).await;
     assert!(watch.events.try_recv().is_err());
     assert!(!f.vendor.row().terminal);
-    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
     let row = f.vendor.row();
     assert!(f
         .f
@@ -162,7 +161,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
         .store
         .apply_gemini_report(&row.usage.record_id, probe(9), f.f.calls.now())
         .unwrap());
-    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
 
     tick(&f, lease - 1).await;
     assert!(!f.vendor.row().terminal);
@@ -182,8 +181,7 @@ async fn gemini_repeats_rearm_the_lapse_timer_without_reattaching() {
     let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow(), allow()]));
     let mut pass = f.token(request()).await.unwrap();
     let mut watch = attach(&f, &pass).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
-    for sequence in 2..=8 {
+    for sequence in 1..=7 {
         let now = f.f.calls.now();
         tick(&f, now + (pass.expires_at_ms - now) / 2).await;
         pass = f.token(request()).await.unwrap();
@@ -211,7 +209,6 @@ async fn gemini_terminal_transaction_rolls_back_final_reports_answer_and_duties_
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let pass = f.token(request()).await.unwrap();
     let mut watch = attach(&f, &pass).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
     let row = f.vendor.row();
     let store = &f.f.calls.store;
     let mut initial = probe(1);
@@ -338,7 +335,7 @@ impl PeerTransport for LateRenewal {
         }
         if method == "route.account_for"
             && body["mode"] == "renew"
-            && body["admission_id"].as_str().unwrap().ends_with("/renew/2")
+            && body["admission_id"].as_str().unwrap().ends_with("/renew/1")
         {
             self.entered.notify_one();
             self.resume.notified().await;
@@ -374,10 +371,9 @@ async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal()
         let route = LateRenewal::install(&mut f, move_account);
         let pass = f.token(request()).await.unwrap();
         let mut watch = attach(&f, &pass).await;
-        until(|| f.vendor.row().renewal_sequence == 1).await;
+        until(|| route.start_attempts.lock().unwrap().len() == 2).await;
         {
             let attempts = route.start_attempts.lock().unwrap();
-            assert_eq!(attempts.len(), 2);
             assert_eq!(attempts[0], attempts[1]);
         }
         if spend {
@@ -467,7 +463,6 @@ async fn gemini_restart_commits_returned_attached_record_with_the_same_usage_rea
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let pass = f.token(request()).await.unwrap();
     attach(&f, &pass).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
     let row = f.vendor.row();
     let store = &f.f.calls.store;
     assert!(store
