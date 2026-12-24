@@ -226,6 +226,13 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
             .unwrap(),
         ToolCallAnswer::new(HAND_OFF_EMPTY_RESULT.into(), false)
     );
+    // Google's prefix names the same tool, also when the repeat comes without it.
+    for name in ["thinker:hand_off", "hand_off"] {
+        assert_eq!(
+            run(tool("prefixed", name, json!({}), 0)).await.unwrap(),
+            ToolCallAnswer::new(HAND_OFF_EMPTY_RESULT.into(), false)
+        );
+    }
     assert_eq!(
         run(tool("wait", "wait_for_user", json!({}), 99_999))
             .await
@@ -247,6 +254,7 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
         WatchTool::Ask,
         WatchTool::Ask,
         WatchTool::Ask,
+        WatchTool::HandOff,
         WatchTool::HandOff,
         WatchTool::HandOff,
     ] {

@@ -89,7 +89,7 @@ async fn create_sends_the_google_body_and_the_vault_header() {
                     {"type":"function","name":"hand_off","description":"Invented function.","parameters":{"type":"object"}},
                     {"type":"function","name":"wait_for_user","description":"Invented function.","parameters":{"type":"object"}},
                 ],
-                "generation_config":{"thinking_level":"low","speech_config":[{"voice":"Charon"}]},
+                "generation_config":{"thinking_level":"minimal","speech_config":[{"voice":"Charon"}]},
                 "input":"Invented context.","input_mode":"silent"
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ID,"model":"gemini-live-1","status":"idle"})))

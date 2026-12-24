@@ -213,7 +213,10 @@ impl GeminiLiveEngine for GeminiLive {
                 "system_instruction": request.system_instruction,
                 "tools": tools,
                 "generation_config": {
-                    "thinking_level": "low",
+                    // From "low" upwards Google adds background reasoning, which cost
+                    // three times as much in the same scripted call (2026-12-24) and
+                    // chose the tools no better.
+                    "thinking_level": "minimal",
                     // A list with one entry per speaker; Google refuses a bare object.
                     "speech_config": [{"voice": request.voice}],
                 },
