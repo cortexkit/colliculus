@@ -13,12 +13,8 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpStream, sync::Mutex};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, http::HeaderName, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio::{sync::Mutex, time::Instant};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderName, Message};
 use zeroize::Zeroizing;
 
 use super::{
@@ -28,10 +24,8 @@ use super::{
 use crate::{
     engine::{http::bounded_bytes, ClassifiedOutcome as Outcome, EngineCredential, EngineFailure},
     openai::{common, error_outcome},
-    tls,
+    tls::{self, Socket},
 };
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 // The answer SDP is the largest member of a create reply.
 const MAX_REPLY_BYTES: usize = SDP_MAX + 64 * 1024;
@@ -152,9 +146,9 @@ impl OpenaiLiveEngine for OpenaiLive {
             .json(&session_body(&request))
             .timeout(self.timeout)
             .send();
-        let response = send
-            .await
-            .map_err(|_| CreateError::Unknown(failure(Outcome::Unavailable)))?;
+        let response = send.await.map_err(|error| {
+            CreateError::Unknown(tls::no_connection(&error, failure(Outcome::Unavailable)))
+        })?;
         let status = response.status();
         if !status.is_success() {
             let hint = response
@@ -231,12 +225,9 @@ impl OpenaiLiveEngine for OpenaiLive {
         handshake
             .headers_mut()
             .insert(name, auth(request.credential)?);
-        let connect =
-            connect_async_tls_with_config(handshake, None, false, Some(tls::websocket_connector()));
-        let (socket, _) = tokio::time::timeout(self.timeout, connect)
+        let (socket, _) = tls::websocket(handshake, None, Some(Instant::now() + self.timeout))
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|error| tls::no_connection(&error, failure(Outcome::Unavailable)))?;
         let (sink, stream) = socket.split();
         Ok(Box::new(Connection {
             stream,

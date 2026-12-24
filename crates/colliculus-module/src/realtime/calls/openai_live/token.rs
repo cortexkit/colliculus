@@ -18,6 +18,10 @@ use cortexkit_role_media::usage::UsageCaller;
 pub(super) const JOIN_WINDOW: Duration = Duration::from_secs(5);
 const JOIN_FIRST_RETRY: Duration = Duration::from_millis(250);
 
+/// The refusal for the caller, and for the log the code of the last attempt if it's
+/// known why OpenAI wasn't reached.
+type JoinError = Box<(Refusal, Option<&'static str>)>;
+
 /// The catalog facts a call needs before anything is held.
 struct Target {
     provider: String,
@@ -277,10 +281,11 @@ impl Calls {
                 self.end_openai_live(record, end).await?;
                 return Err(refusal(outcome::failure(&error)));
             }
-            Err(CreateError::Unknown(_)) => {
+            Err(CreateError::Unknown(error)) => {
                 tracing::warn!(
                     call_id = request.call_id,
                     outcome = "unknown",
+                    reason = error.fault(),
                     "GPT-Live session create"
                 );
                 None
@@ -310,10 +315,12 @@ impl Calls {
                 &attached,
                 binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
             ),
-            Err(error) => {
+            Err(failed) => {
+                let (error, fault) = *failed;
                 tracing::warn!(
                     call_id = request.call_id,
                     outcome = "join_failed",
+                    reason = fault,
                     "GPT-Live server connection"
                 );
                 let mut end = failed_session();
@@ -379,7 +386,7 @@ impl Calls {
         engine: &Arc<dyn OpenaiLiveEngine>,
         session_id: &str,
         key_use: KeyUse<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), JoinError> {
         let connection = self
             .connect_openai_live(record, engine, session_id, JOIN_WINDOW, key_use)
             .await?;
@@ -392,7 +399,7 @@ impl Calls {
         let Some(live) = live else {
             // The call ended while joining; close the session it no longer owns.
             close(connection.sender().as_ref(), record).await;
-            return Err(permanent("call_id_reuse"));
+            return Err(Box::new((permanent("call_id_reuse"), None)));
         };
         let sender = connection.sender();
         *live.sender.lock().unwrap() = Some(sender.clone());
@@ -427,8 +434,10 @@ impl Calls {
         session_id: &str,
         window: Duration,
         key_use: KeyUse<'_>,
-    ) -> Result<Box<dyn LiveConnection>, Refusal> {
-        let url = join_url(&record.base_url, session_id).map_err(|_| unavailable())?;
+    ) -> Result<Box<dyn LiveConnection>, JoinError> {
+        let url =
+            join_url(&record.base_url, session_id).map_err(|_| Box::new((unavailable(), None)))?;
+        let mut fault = None;
         let deadline = tokio::time::Instant::now() + window;
         let mut backoff = JOIN_FIRST_RETRY;
         loop {
@@ -441,7 +450,10 @@ impl Calls {
                         session_id,
                     })
                     .await
-                    .map_err(|_| unavailable())
+                    .map_err(|error| {
+                        fault = error.fault();
+                        unavailable()
+                    })
             };
             match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(Ok(connection)) => return Ok(connection),
@@ -449,13 +461,14 @@ impl Calls {
                 Ok(Err(_))
                     if !matches!(key_use, KeyUse::Cleanup) && self.inputs.catalog.withdrawn() =>
                 {
-                    return Err(tokens::availability(crate::catalog::WITHDRAWN_REASON));
+                    let refusal = tokens::availability(crate::catalog::WITHDRAWN_REASON);
+                    return Err(Box::new((refusal, fault)));
                 }
                 Ok(Err(_)) if tokio::time::Instant::now() + backoff < deadline => {
                     tokio::time::sleep(backoff).await;
                     backoff = backoff.saturating_mul(2);
                 }
-                _ => return Err(unavailable()),
+                _ => return Err(Box::new((unavailable(), fault))),
             }
         }
     }

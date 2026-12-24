@@ -21,15 +21,8 @@ use futures_util::{
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::{
-    net::TcpStream,
-    sync::{watch, Mutex},
-};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio::sync::{watch, Mutex};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -40,7 +33,7 @@ use crate::{
         },
         ClassifiedOutcome as Outcome, EngineFailure,
     },
-    tls,
+    tls::{self, Socket},
 };
 
 use super::{common, error_outcome, OpenAi};
@@ -48,8 +41,6 @@ use super::{common, error_outcome, OpenAi};
 mod state;
 #[cfg(test)]
 mod tests;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub const DICTATION_SESSION: &str = r#"{"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}"#;
 pub const BINDING_UPDATE: &str = r#"{"type":"session.update","session":{"type":"realtime"}}"#;
@@ -224,10 +215,9 @@ impl RealtimeEngine for OpenAi {
             common::auth_header(&request.credential)
                 .map_err(|_| failure(Outcome::Refused, None))?,
         );
-        let (mut socket, _) =
-            connect_async_tls_with_config(handshake, None, false, Some(tls::websocket_connector()))
-                .await
-                .map_err(|_| mismatch(None))?;
+        let (mut socket, _) = tls::websocket(handshake, None, None)
+            .await
+            .map_err(|_| mismatch(None))?;
         let binding = if request.purpose == RealtimePurpose::VoiceFront {
             serde_json::json!({"event_id": next_event_id(), "type": "session.update", "session": {"type": "realtime"}}).to_string()
         } else {
