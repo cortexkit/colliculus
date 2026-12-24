@@ -32,6 +32,10 @@ jobs:
           - platform: macOS
             runner: macos-latest
             host: aarch64-apple-darwin
+          # The oldest version that CortexKit supports.
+          - platform: macOS 15
+            runner: macos-15
+            host: aarch64-apple-darwin
           - platform: windows-x64
             runner: windows-latest
             host: x86_64-pc-windows-msvc
