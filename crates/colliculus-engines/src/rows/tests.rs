@@ -318,7 +318,7 @@ fn live_transcription_row_pins_only_documented_facts() {
     assert_eq!(row.family, Family::Openai);
     assert!(!row.engine.local);
     assert_eq!(row.rate_keys, ["rate.input_audio.per_second"]);
-    // VENDOR.md items 3 and 5 document PCM and the 60-minute session cap,
+    // OpenAI items 3 and 5 of realtime/VENDOR.md document PCM and the 60-minute session cap,
     // but no total input-byte allowance, exhaustive language list or numeric bias limit.
     assert_eq!(row.engine.formats, ["audio/L16;rate=24000;channels=1"]);
     assert_eq!(

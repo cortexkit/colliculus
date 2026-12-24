@@ -31,23 +31,18 @@
 //!   Discovery records `run_ops` and `run_status`; this client offers the
 //!   operation only with both. Runtime admission policy belongs to the caller.
 //!   Without `run_ops` or a reply's `run_id`, follow only until delivered,
-//!   prepare the next fork on the next ask, and resend only retryable
+//!   and resend only retryable
 //!   `not_delivered`, never `host_refused` or an unobservable `handover_failed`
 //!   run end. A `host_refused` send is final regardless of its cause.
 //! * An in-flight same-`ask_id` retry is `fork_busy`, not an answer
-//!   (6417–6424). The call runtime must retry that already-sent id every 1 s
-//!   until its 45 s client deadline, then answer the tool as failed. There is
-//!   no runner cancellation or completion bound: `fork_end` lets an in-flight
-//!   ask finish and expiry waits for it (6433–6440). Only one ask is outstanding
-//!   **for colliculus** per call; the runner may finish an abandoned ask later.
-//!   A new ask refused busy after abandonment recovers as a gone fork: prepare
-//!   another fork, use the next ask id and end the old fork best effort without
-//!   waiting. An unexpected busy on a different id otherwise signals a client
-//!   bug: fail that tool and log codes only. These methods make one attempt;
-//!   the runtime owns serialization, retries and the 45 s deadline.
+//!   (6417–6424). The calls retry that already-sent id every 1 s until their
+//!   own deadline, then count the question as failed. There is no runner
+//!   cancellation or completion bound: `fork_end` lets an in-flight ask finish
+//!   and expiry waits for it (6433–6440). These methods make one attempt; the
+//!   calls own serialization, retries and the deadline.
 //! * Repeated `fork_end` succeeds; unknown, foreign or revoked forks return
 //!   `unknown_fork` (6433–6436). Lease removal revokes forks with `unknown_fork`
-//!   (6522–6526), which is in the gone-fork set. On an ask sent without
+//!   (6522–6526). On an ask sent without
 //!   `allowed_tools`, a `tool_call_refused` finish already ended the fork
 //!   (`fork_answer.no_tools`); do not send another end for it. An ask with a
 //!   tool list keeps the fork open on a refused tool call.
@@ -55,10 +50,8 @@
 //!   `fork_idle_s` comes from describe, where it is required exactly with
 //!   `fork_answer` (235–243), and is validated by `check_describe`.
 //!
-//! Media 0.1.9 `CONTRACT.md:460–468` orders reader, reuse and member checks
-//! before front availability and routing admission. Its 0.2.6 kit's
-//! `checks/stream_realtime.rs:1277–1395` checks both fork refusal reasons before
-//! routing; it does not pin their order against catalog, price or credentials.
+//! Media's `media.realtime.token` orders reader, reuse and member checks before
+//! front availability and routing admission.
 //! Reasons are open, so `no_head` is preserved rather than invented as a code.
 //!
 //! All operations except `fork_ask` have the configured vendor timeout. Ask
