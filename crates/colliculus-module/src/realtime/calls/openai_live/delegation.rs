@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     peers::{bus::wakes::Wake, PeerTransport},
-    realtime::calls::{front, handoffs, reply::VoiceReply, runtime, Calls},
+    realtime::calls::{
+        call_fork::CallFork, front, handoffs, quick_question::quick_question, reply::VoiceReply,
+        Calls,
+    },
 };
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
 use cortexkit_role_media::handoff::hand_off_send_id;
@@ -21,13 +24,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::{sync::mpsc::UnboundedSender, time::Instant};
 
 /// The quick copy's whole reply when the request needs the Fonso itself.
 const NEEDS_FONSO: &str = "NEEDS_FONSO";
 /// Added to the quick question's framing, so the copy answers or passes on.
 const NEEDS_FONSO_FRAMING: &str = "These are the person's own words on the call. Answer them for your voice to say, or reply with exactly NEEDS_FONSO if they ask you to do something or need more than a lookup.";
-/// The quick question's whole budget, busy retries included.
+/// The quick question's whole budget, a new copy and every retry included.
 const LOOKUP_WINDOW: Duration = Duration::from_secs(45);
 /// The longest answer kept from the quick copy.
 const ANSWER_MAX: usize = 16_384;
@@ -42,27 +45,26 @@ pub(super) enum Lookup {
 }
 
 /// Asks the quick-question copy about the person's words.
-pub(super) async fn lookup(fork: &front::Fork, ask_id: &str, words: &str) -> Lookup {
-    let (mut request, _) = runtime::quick_question(fork, ask_id, words);
-    match request.framing.as_mut() {
-        Some(framing) => {
-            framing.push('\n');
-            framing.push_str(NEEDS_FONSO_FRAMING);
-        }
-        None => request.question = format!("{NEEDS_FONSO_FRAMING}\n{}", request.question),
-    }
-    let reply = tokio::time::timeout(LOOKUP_WINDOW, async {
-        loop {
-            match fork.runner.fork_ask(request.clone()).await {
-                Err(error) if runtime::refusal_code(&error) == Some("fork_busy") => {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                reply => break reply,
+pub(super) async fn lookup(
+    service: &Arc<Calls>,
+    fork: &Arc<CallFork>,
+    ask_id: &str,
+    words: &str,
+) -> Lookup {
+    let request = |fork: &front::Fork| {
+        let mut request = quick_question(fork, ask_id, words);
+        match request.framing.as_mut() {
+            Some(framing) => {
+                framing.push('\n');
+                framing.push_str(NEEDS_FONSO_FRAMING);
             }
+            None => request.question = format!("{NEEDS_FONSO_FRAMING}\n{}", request.question),
         }
-    })
-    .await;
-    let Ok(Ok(reply)) = reply else {
+        request
+    };
+    let deadline = Instant::now() + LOOKUP_WINDOW;
+    let reply = tokio::time::timeout_at(deadline, fork.ask(service, deadline, request)).await;
+    let Ok(Some(reply)) = reply else {
         return Lookup::Failed;
     };
     if !matches!(
@@ -134,8 +136,8 @@ impl Delivery {
         &self.live.call_id
     }
 
-    pub(in crate::realtime::calls) fn agent_id(&self) -> &str {
-        &self.live.fork.agent
+    pub(in crate::realtime::calls) fn fork(&self) -> (&Calls, &CallFork) {
+        (&self.service, &self.live.fork)
     }
 
     pub(in crate::realtime::calls) fn yield_refused(&self) -> &AtomicBool {
@@ -149,8 +151,8 @@ impl Delivery {
             .map(|front| &front.notice_display)
     }
 
-    pub(in crate::realtime::calls) fn target(&self) -> Option<front::Fork> {
-        (!*self.live.stop.borrow()).then(|| self.live.fork.clone())
+    pub(in crate::realtime::calls) fn target(&self) -> Option<front::Head> {
+        (!*self.live.stop.borrow()).then(|| self.live.fork.head())
     }
 
     /// Registers each send id before it goes on the wire, since the Fonso
@@ -160,7 +162,7 @@ impl Delivery {
         &self,
         id: &str,
         original: &str,
-        target: &front::Fork,
+        target: &front::Head,
     ) {
         self.live.replies.lock().unwrap().sends.insert(
             id.to_owned(),
@@ -277,11 +279,17 @@ impl Calls {
         None
     }
 
-    /// A turn or board change of a GPT-Live call's agent: the call's
-    /// connection task reads what is new and sends it as a background note.
-    pub(in crate::realtime) fn openai_live_bus_wake(&self, wake: &Wake) {
+    /// A turn or board change of a call's agent. A finished turn makes every
+    /// call's quick-question fork of that session outdated. On a GPT-Live call the
+    /// connection task also reads what is new and sends it as a background note.
+    pub(crate) fn bus_wake(&self, wake: &Wake) {
+        // The voice holds no memories, so a memory change needs no read.
+        if matches!(wake, Wake::Memory | Wake::Catalog | Wake::CatalogTrust) {
+            return;
+        }
+        self.note_turn(wake);
         for live in self.openai_live.lock().unwrap().values() {
-            if *live.stop.borrow() || !wake.matches(&live.fork.agent, &live.fork.target) {
+            if *live.stop.borrow() || !wake.matches(&live.fork.agent, &live.fork.head().target) {
                 continue;
             }
             match wake {

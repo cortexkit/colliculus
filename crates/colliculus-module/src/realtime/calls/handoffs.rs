@@ -1,3 +1,6 @@
+//! Passes the person's words on to the agent during a call, and brings the
+//! ended call's record and transcript to it.
+
 use super::*;
 use crate::{
     peers::{
@@ -15,219 +18,27 @@ use cortexkit_role_llm_runner::{
     run::RunState,
     send::{Delivery, SendReply, SendRequest, REASON_HOST_REFUSED},
 };
-use cortexkit_role_media::handoff::{hand_off_message, hand_off_send_id};
+use cortexkit_role_media::handoff::hand_off_message;
 use cortexkit_role_tool_display::NoticeBody;
-use futures_util::{stream::FuturesUnordered, StreamExt};
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::atomic::Ordering::Relaxed,
-};
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::time::Instant;
 
 const FRAMING: &str = "The person is on a live call with your voice and hears your reply. Answer with say, reply_to this message, in one to three sentences, then carry on. These are their spoken words, transcribed. Talking something over is not approval for something hard to undo: ask first. If these words correct or cancel something they asked earlier on this call, follow the latest. Put links, commands and anything long in the chat, and keep the spoken answer short. If it will take more than a minute, first send a short say with a key saying what you're doing, then answer with the same key and done: true.";
 const ORDER: [Mode; 2] = [Mode::Steer, Mode::IdleStart];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum State {
-    Sending,
-    Pending,
-    Delivered,
-    Failed,
-    Unknown,
-}
 pub(super) enum Outcome {
     Clean,
     Unobservable,
     Failed,
     Unknown,
 }
-struct Window {
-    call: String,
-    opened: Vec<String>,
-    at: Instant,
-}
-struct Sent {
-    call: String,
-    items: Vec<String>,
-    state: watch::Receiver<State>,
-    /// The send id the runner accepted last: a resend goes out under a new one.
-    accepted: Arc<Mutex<Option<String>>>,
-    at: Instant,
-    answered: bool,
-}
-type Task = std::pin::Pin<Box<dyn std::future::Future<Output = (String, Outcome)> + Send>>;
-
-#[derive(Default)]
-pub(super) struct HandOffs {
-    windows: VecDeque<Window>,
-    claimed: HashSet<String>,
-    sent: Vec<Sent>,
-    next: u64,
-    changed: Arc<Notify>,
-    pub tasks: FuturesUnordered<Task>,
-}
-
-impl HandOffs {
-    pub fn dispatch(&mut self, call: String, transcript: &transcript::Transcript) {
-        self.windows.push_back(Window {
-            call,
-            opened: transcript.open(),
-            at: Instant::now(),
-        });
-    }
-
-    pub fn advance(
-        &mut self,
-        live: &Arc<Live>,
-        record: &Record,
-        transcript: &mut transcript::Transcript,
-    ) -> Vec<(String, &'static str)> {
-        let now = Instant::now();
-        let mut outputs = Vec::new();
-        // Resolve windows in tool-call order, even when an earlier item closes late.
-        while self.windows.front().is_some_and(|window| {
-            now.duration_since(window.at) >= Duration::from_secs(5)
-                || window
-                    .opened
-                    .iter()
-                    .all(|id| !transcript.open().contains(id))
-        }) {
-            let window = self.windows.pop_front().unwrap();
-            let turns = transcript.window(&self.claimed);
-            if turns.is_empty() {
-                outputs.push((window.call, "nothing new to pass on"));
-                continue;
-            }
-            self.next += 1;
-            let id = hand_off_send_id(
-                record.usage.call_id.as_deref().unwrap(),
-                &record.usage.principal,
-                self.next,
-            );
-            let (items, words): (Vec<_>, Vec<_>) = turns.into_iter().unzip();
-            let message = hand_off_message(FRAMING, &words);
-            let notice = notice::from_words(&words);
-            self.claimed.extend(items.iter().cloned());
-            let (state, receiver) = watch::channel(State::Sending);
-            let accepted = Arc::new(Mutex::new(None));
-            let state = Progress {
-                state,
-                accepted: accepted.clone(),
-                changed: self.changed.clone(),
-            };
-            let call = window.call.clone();
-            let live = live.clone();
-            self.tasks.push(Box::pin(async move {
-                (
-                    call,
-                    deliver(
-                        DeliveryCall::OpenAi(&live),
-                        id,
-                        message,
-                        VoiceSend::HandOff(&notice),
-                        Some(state),
-                    )
-                    .await,
-                )
-            }));
-            self.sent.push(Sent {
-                call: window.call,
-                items,
-                state: receiver,
-                accepted,
-                at: window.at,
-                answered: false,
-            });
-        }
-        for send in &mut self.sent {
-            if send.answered {
-                continue;
-            }
-            let state = *send.state.borrow();
-            let output = match state {
-                State::Pending | State::Delivered => Some("passed on"),
-                State::Failed => Some("could not pass it on"),
-                _ if now.duration_since(send.at) >= Duration::from_secs(10) => {
-                    Some("still passing it on")
-                }
-                _ => None,
-            };
-            if let Some(output) = output {
-                send.answered = true;
-                outputs.push((send.call.clone(), output));
-            }
-        }
-        outputs
-    }
-
-    pub fn finished(&mut self, call: &str, outcome: &Outcome) {
-        if matches!(outcome, Outcome::Failed) {
-            if let Some(send) = self.sent.iter().find(|send| send.call == call) {
-                for id in &send.items {
-                    self.claimed.remove(id);
-                }
-            }
-        }
-    }
-
-    /// The tool calls whose words reached the Fonso.
-    pub fn passed(&self) -> HashSet<String> {
-        self.delivered().map(|send| send.call.clone()).collect()
-    }
-
-    /// The send ids of the messages that carried those words, in order.
-    pub fn passed_on(&self) -> Vec<String> {
-        self.delivered()
-            .filter_map(|send| send.accepted.lock().unwrap().clone())
-            .collect()
-    }
-
-    fn delivered(&self) -> impl Iterator<Item = &Sent> {
-        self.sent
-            .iter()
-            .filter(|send| matches!(*send.state.borrow(), State::Pending | State::Delivered))
-    }
-
-    pub async fn next(&mut self) -> Option<(String, Outcome)> {
-        tokio::select! {
-            _ = self.changed.notified() => None,
-            result = self.tasks.next(), if !self.tasks.is_empty() => result,
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.tasks = FuturesUnordered::new();
-        self.windows.clear();
-    }
-}
-
-struct Progress {
-    state: watch::Sender<State>,
-    accepted: Arc<Mutex<Option<String>>>,
-    changed: Arc<Notify>,
-}
-impl Progress {
-    fn send_replace(&self, state: State) {
-        self.state.send_replace(state);
-        self.changed.notify_one();
-    }
-}
-
-fn code(error: &RunnerError) -> Option<&str> {
-    super::runtime::refusal_code(error)
-}
 
 fn yield_refused(error: &RunnerError) -> bool {
     let RunnerError::Peer(PeerError::Refused(refusal)) = error else {
         return false;
     };
-    code(error) == Some(errors::INVALID_PARAMS)
+    error.refusal_code() == Some(errors::INVALID_PARAMS)
         && errors::refused_field(errors::INVALID_PARAMS, refusal.get("detail")) == Some("yield")
-}
-
-enum VoiceSend<'a> {
-    HandOff(&'a NoticeBody),
-    EndTranscript(&'a NoticeBody),
 }
 
 /// Writes the display record of a message about to be sent, within its own
@@ -266,7 +77,6 @@ pub(super) async fn write_call_record(
 }
 
 enum DeliveryCall<'a> {
-    OpenAi(&'a Live),
     Gemini(&'a gemini::handoff::Delivery),
     OpenaiLive(&'a openai_live::Delivery),
 }
@@ -276,16 +86,7 @@ pub(super) async fn deliver_gemini(
     id: String,
     words: &[String],
 ) -> Outcome {
-    let message = hand_off_message(FRAMING, words);
-    let notice = notice::from_words(words);
-    deliver(
-        DeliveryCall::Gemini(delivery),
-        id,
-        message,
-        VoiceSend::HandOff(&notice),
-        None,
-    )
-    .await
+    deliver(DeliveryCall::Gemini(delivery), id, words).await
 }
 
 pub(super) async fn deliver_openai_live(
@@ -293,16 +94,7 @@ pub(super) async fn deliver_openai_live(
     id: String,
     words: &[String],
 ) -> Outcome {
-    let message = hand_off_message(FRAMING, words);
-    let notice = notice::from_words(words);
-    deliver(
-        DeliveryCall::OpenaiLive(delivery),
-        id,
-        message,
-        VoiceSend::HandOff(&notice),
-        None,
-    )
-    .await
+    deliver(DeliveryCall::OpenaiLive(delivery), id, words).await
 }
 
 /// At the running turn's next step; a new turn when the agent is idle.
@@ -324,7 +116,7 @@ pub(super) async fn send_transcript(
         .send(request().with_delivery_order(&next_step()))
         .await
     {
-        Err(error) if code(&error).is_some() => {
+        Err(error) if error.refusal_code().is_some() => {
             runner.send(request().with_delivery(Delivery::Queue)).await
         }
         answer => answer,
@@ -333,52 +125,32 @@ pub(super) async fn send_transcript(
 
 // Each outer iteration has a new send id and notice. Retries and polls
 // inside it keep the original client, prompt and delivery mode after relocation.
-async fn deliver(
-    call: DeliveryCall<'_>,
-    id: String,
-    message: String,
-    mode: VoiceSend<'_>,
-    progress: Option<Progress>,
-) -> Outcome {
-    let (call_id, agent_id, yield_refused_flag, display) = match call {
-        DeliveryCall::OpenAi(live) => (
-            live.log.call_id.as_str(),
-            live.log.agent_id.as_str(),
-            &live.yield_refused,
-            live.notice_display.as_ref(),
-        ),
+async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcome {
+    let message = hand_off_message(FRAMING, words);
+    let notice = notice::from_words(words);
+    let (service, fork) = match call {
+        DeliveryCall::Gemini(delivery) => delivery.fork(),
+        DeliveryCall::OpenaiLive(delivery) => delivery.fork(),
+    };
+    let agent_id = fork.agent.as_str();
+    let (call_id, yield_refused_flag, display) = match call {
         DeliveryCall::Gemini(delivery) => (
             delivery.call_id(),
-            delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
         ),
         DeliveryCall::OpenaiLive(delivery) => (
             delivery.call_id(),
-            delivery.agent_id(),
             delivery.yield_refused(),
             delivery.notice_display(),
         ),
     };
-    let state = |state| {
-        if let Some(progress) = &progress {
-            progress.send_replace(state);
-        }
-    };
-    let accepted = |id: &str, delivered: State| {
-        if let Some(progress) = &progress {
-            *progress.accepted.lock().unwrap() = Some(id.to_owned());
-        }
-        state(delivered);
-        match &call {
-            DeliveryCall::OpenAi(_) => {}
-            DeliveryCall::Gemini(delivery) => delivery.accepted(id),
-            DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id),
-        }
+    let accepted = |id: &str| match &call {
+        DeliveryCall::Gemini(delivery) => delivery.accepted(id),
+        DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id),
     };
     // Whether the failure could be recorded.
     let failed = |id: &str, reason: &str| match &call {
-        DeliveryCall::OpenAi(_) => true,
         DeliveryCall::Gemini(delivery) => delivery.attempt_failed(id, reason),
         DeliveryCall::OpenaiLive(delivery) => {
             delivery.attempt_failed();
@@ -403,18 +175,15 @@ async fn deliver(
         outcome
     };
     let mut delivery_resend_used = false;
-    let mut transcript_waits = false;
-    // At most one ordinary delivery resend and one fallback: a hand-off without
-    // yield, or a transcript that waits for the next turn.
-    'send: for attempt in 1..=3 {
-        state(State::Sending);
+    let mut followed = false;
+    // At most one ordinary delivery resend, one without yield and one to the
+    // session the agent has moved to.
+    'send: for attempt in 1..=4 {
         let target = match call {
-            DeliveryCall::OpenAi(live) => live.target.lock().unwrap().clone(),
             DeliveryCall::Gemini(delivery) => delivery.target(),
             DeliveryCall::OpenaiLive(delivery) => delivery.target(),
         };
         let Some(target) = target else {
-            state(State::Failed);
             return terminal(&id, agent_id, Outcome::Failed, "no_target");
         };
         let original = &id;
@@ -423,50 +192,32 @@ async fn deliver(
         } else {
             format!("{id}-r{attempt}")
         };
-        let request = SendRequest::new(&message, &id);
-        let request = match mode {
-            VoiceSend::HandOff(notice) => {
-                if !target.description.declares(capabilities::DELIVERY_ORDER)
-                    || !ORDER
-                        .iter()
-                        .all(|mode| target.description.delivery_order_modes.contains(mode))
-                {
-                    state(State::Failed);
-                    return terminal(
-                        &id,
-                        &target.agent,
-                        Outcome::Failed,
-                        "delivery_order_unsupported",
-                    );
-                }
-                if let Err(code) = write_notice(display, &target.target, &id, notice).await {
-                    tracing::warn!(code, "voice handoff notice write failed");
-                }
-                request.with_delivery_order(&next_step())
-            }
-            VoiceSend::EndTranscript(record) => {
-                write_call_record(display, &target.target, call_id, &id, record).await;
-                if transcript_waits {
-                    request.with_delivery(Delivery::Queue)
-                } else {
-                    request.with_delivery_order(&next_step())
-                }
-            }
-        };
+        if !target.description.declares(capabilities::DELIVERY_ORDER)
+            || !ORDER
+                .iter()
+                .all(|mode| target.description.delivery_order_modes.contains(mode))
+        {
+            return terminal(
+                &id,
+                &target.agent,
+                Outcome::Failed,
+                "delivery_order_unsupported",
+            );
+        }
+        if let Err(code) = write_notice(display, &target.target, &id, &notice).await {
+            tracing::warn!(code, "voice handoff notice write failed");
+        }
         tracing::info!(
             call_id,
             agent_id = target.agent,
             send_id = id,
             "voice handoff sent"
         );
-        if matches!(mode, VoiceSend::HandOff(_)) {
-            // The agent can see the hand-off before the runner's send receipt
-            // reaches us, so register the id before putting the send on the wire.
-            match call {
-                DeliveryCall::OpenAi(live) => {
-                    live.replies.lock().unwrap().sent(&id, original, &target);
-                }
-                DeliveryCall::Gemini(delivery) if !delivery.register(&id, &target) => {
+        // The agent can see the hand-off before the runner's send receipt
+        // reaches us, so register the id before putting the send on the wire.
+        match call {
+            DeliveryCall::Gemini(delivery) => {
+                if !delivery.register(&id, &target) {
                     return terminal(
                         &id,
                         &target.agent,
@@ -474,19 +225,62 @@ async fn deliver(
                         "attempt_not_registered",
                     );
                 }
-                DeliveryCall::Gemini(_) => {}
-                DeliveryCall::OpenaiLive(delivery) => delivery.register(&id, original, &target),
             }
+            DeliveryCall::OpenaiLive(delivery) => delivery.register(&id, original, &target),
         }
-        let request_yield = matches!(mode, VoiceSend::HandOff(_))
-            && target.description.declares(capabilities::NOTICE_YIELD)
+        let request_yield = target.description.declares(capabilities::NOTICE_YIELD)
             && !yield_refused_flag.load(Relaxed);
-        let request = request.with_yield(request_yield);
+        let request = SendRequest::new(&message, &id)
+            .with_delivery_order(&next_step())
+            .with_yield(request_yield);
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut unknown = false;
         let mut receipt: Option<SendReply> = None;
         loop {
-            match tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await {
+            let sent = tokio::time::timeout_at(deadline, target.runner.send(request.clone())).await;
+            // A session that is no longer the agent's head may refuse its messages.
+            // The new head then gets the words, unless an earlier try whose reply
+            // was lost has left them in the old one.
+            if let Ok(Err(error)) = &sent {
+                let without_yield = request_yield && !unknown && yield_refused(error);
+                if error.refusal_code().is_some()
+                    && !without_yield
+                    && !followed
+                    && fork.follow_head(service, &target.target).await
+                {
+                    let absent = !unknown
+                        || match tokio::time::timeout_at(deadline, target.runner.send_status(&id))
+                            .await
+                        {
+                            Ok(Ok(reply)) => {
+                                receipt = Some(reply);
+                                break;
+                            }
+                            Ok(Err(error)) => error.refusal_code() == Some(errors::UNKNOWN_SEND),
+                            Err(_) => false,
+                        };
+                    if absent {
+                        if !failed(&id, error.kind()) {
+                            return terminal(
+                                &id,
+                                &target.agent,
+                                Outcome::Unknown,
+                                "attempt_failure_not_saved",
+                            );
+                        }
+                        followed = true;
+                        tracing::info!(
+                            call_id,
+                            agent_id,
+                            send_id = id,
+                            code = error.kind(),
+                            "voice handoff follows the moved head"
+                        );
+                        continue 'send;
+                    }
+                }
+            }
+            match sent {
                 Ok(Ok(reply)) => {
                     receipt = Some(reply);
                     break;
@@ -511,35 +305,25 @@ async fn deliver(
                     }
                     continue 'send;
                 }
-                Ok(Err(error)) if code(&error) == Some("scope_owner_mismatch") => {}
+                // The permission to send can come back, and a session that is being
+                // moved has a new place soon.
                 Ok(Err(error))
-                    if code(&error).is_some()
-                        && !unknown
-                        && matches!(mode, VoiceSend::EndTranscript(_))
-                        && !transcript_waits =>
-                {
-                    transcript_waits = true;
-                    continue 'send;
+                    if matches!(
+                        error.refusal_code(),
+                        Some(errors::SCOPE_OWNER_MISMATCH | errors::SESSION_MOVING)
+                    ) => {}
+                Ok(Err(error)) if error.refusal_code().is_some() && !unknown => {
+                    failed(&id, error.kind());
+                    return terminal(&id, &target.agent, Outcome::Failed, error.kind());
                 }
-                Ok(Err(error)) if code(&error).is_some() && !unknown => {
-                    failed(&id, runtime::error_kind(&error));
-                    state(State::Failed);
-                    return terminal(
-                        &id,
-                        &target.agent,
-                        Outcome::Failed,
-                        runtime::error_kind(&error),
-                    );
-                }
-                Ok(Err(error)) if code(&error).is_some() => {
+                Ok(Err(error)) if error.refusal_code().is_some() => {
                     match tokio::time::timeout_at(deadline, target.runner.send_status(&id)).await {
                         Ok(Ok(reply)) => {
                             receipt = Some(reply);
                             break;
                         }
-                        Ok(Err(error)) if code(&error) == Some("unknown_send") => {
+                        Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                             failed(&id, "unknown_send");
-                            state(State::Failed);
                             return terminal(&id, &target.agent, Outcome::Failed, "unknown_send");
                         }
                         _ => {}
@@ -558,11 +342,6 @@ async fn deliver(
             }
         }
         let Some(mut receipt) = receipt else {
-            state(if unknown {
-                State::Unknown
-            } else {
-                State::Failed
-            });
             let outcome = if unknown {
                 Outcome::Unknown
             } else {
@@ -577,14 +356,12 @@ async fn deliver(
                 .as_ref()
                 .is_some_and(|delivery| delivery.r#as == "unknown")
             {
-                state(State::Unknown);
                 return terminal(&id, &target.agent, Outcome::Unknown, "delivery_unknown");
             }
             match receipt.state.as_str() {
                 "not_delivered" if receipt.reason.as_deref() == Some(REASON_HOST_REFUSED) => {
                     // A proven host refusal cannot succeed under a new send identity.
                     failed(&id, REASON_HOST_REFUSED);
-                    state(State::Failed);
                     return terminal(&id, &target.agent, Outcome::Failed, REASON_HOST_REFUSED);
                 }
                 "not_delivered" => {
@@ -601,7 +378,7 @@ async fn deliver(
                     break;
                 }
                 "active" | "finished" | "paused" => {
-                    accepted(&id, State::Delivered);
+                    accepted(&id);
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
                         return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
@@ -632,10 +409,9 @@ async fn deliver(
                     }
                 }
                 "pending" => {
-                    accepted(&id, State::Pending);
+                    accepted(&id);
                 }
                 _ => {
-                    state(State::Unknown);
                     return terminal(&id, &target.agent, Outcome::Unknown, &receipt.state);
                 }
             }
@@ -648,52 +424,6 @@ async fn deliver(
             break;
         }
         delivery_resend_used = true;
-        // Clear the earlier pending/delivered marker before starting the resend.
-        state(State::Sending);
     }
-    state(State::Failed);
     Outcome::Failed
-}
-
-/// Sends an ended call's transcript, with `record` for its card.
-pub(super) async fn end(
-    live: Arc<Live>,
-    call: String,
-    principal: String,
-    message: String,
-    record: NoticeBody,
-) {
-    let prefix = hand_off_send_id(&call, &principal, 0);
-    let prefix = prefix.rsplit_once('-').unwrap().0;
-    let send_id = format!("{prefix}-end");
-    let result = tokio::time::timeout(
-        Duration::from_secs(90),
-        deliver(
-            DeliveryCall::OpenAi(&live),
-            send_id.clone(),
-            message,
-            VoiceSend::EndTranscript(&record),
-            None,
-        ),
-    )
-    .await;
-    let outcome = match result {
-        Ok(Outcome::Clean) => "Clean",
-        Ok(Outcome::Unobservable) => "Unobservable",
-        Ok(Outcome::Unknown) | Err(_) => "Unknown",
-        Ok(Outcome::Failed) => "Failed",
-    };
-    tracing::info!(
-        call_id = call,
-        agent_id = live
-            .target
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|fork| fork.agent.as_str())
-            .unwrap_or_default(),
-        send_id,
-        outcome,
-        "voice transcript sent"
-    );
 }

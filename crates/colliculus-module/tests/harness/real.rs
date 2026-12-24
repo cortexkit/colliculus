@@ -1,6 +1,6 @@
 use super::*;
 use colliculus_core::budget::Budget;
-use colliculus_engines::engine::Engine as EngineAdapter;
+use colliculus_engines::{engine::Engine as EngineAdapter, gemini_live::LiveModel};
 use colliculus_module::{
     service::{assemble, assemble_with_usage_reader, AssemblyInputs},
     vault::ScopedVault,
@@ -40,41 +40,26 @@ fn services_with_options(
             )
         })
         .collect();
+    let compiled = colliculus_engines::rows::compiled_rows().unwrap();
     let (mut rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
     for row in &mut rows {
         if super::openai_live::is_live(&row.engine) {
             row.family = colliculus_engines::rows::Family::OpenaiLive;
-            row.transcription_model = None;
-            row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
         } else if super::gemini::is_live(&row.engine) {
             row.family = colliculus_engines::rows::Family::GeminiLive;
-            row.transcription_model = None;
-            row.rate_keys = colliculus_engines::rows::compiled_rows()
+        }
+        // The kit also declares the model under another kind; its one catalog entry
+        // needs the live call's prices either way.
+        if let Some(live) = LiveModel::from_name(&row.engine.model) {
+            row.rate_keys = compiled
+                .iter()
+                .find(|compiled| compiled.engine.model == live.name())
                 .unwrap()
-                .into_iter()
-                .find(|compiled| compiled.engine.model == row.engine.model)
-                .unwrap()
-                .rate_keys;
-            row.purposes = vec![cortexkit_role_media::realtime::RealtimePurpose::VoiceFront];
-        } else if row.engine.kind == cortexkit_role_media::describe::Kind::Realtime
-            && row.engine.provider == "fixture"
-        {
-            row.transcription_model = Some("companion-transcribe".into());
+                .rate_keys
+                .clone();
         }
     }
-    let mut priced_rows = rows.clone();
-    for row in rows
-        .iter()
-        .filter(|row| row.engine.kind == cortexkit_role_media::describe::Kind::Realtime)
-    {
-        if let Some(model) = &row.transcription_model {
-            let mut transcription = row.clone();
-            transcription.engine.model = model.clone();
-            transcription.rate_keys = vec!["rate.input_audio.per_second".into()];
-            priced_rows.push(transcription);
-        }
-    }
-    let bases: BTreeMap<_, _> = priced_rows
+    let bases: BTreeMap<_, _> = rows
         .iter()
         .map(|row| {
             (
@@ -85,11 +70,8 @@ fn services_with_options(
             )
         })
         .collect();
-    let catalog = colliculus_module::service::fake::synthetic_catalog(
-        fixtures.store.clone(),
-        &priced_rows,
-        &bases,
-    );
+    let catalog =
+        colliculus_module::service::fake::synthetic_catalog(fixtures.store.clone(), &rows, &bases);
     let context = Arc::new(colliculus_module::context::with_inputs(
         fixtures.inputs.clone(),
         clock.clone(),
@@ -122,30 +104,8 @@ fn services_with_options(
                         Arc::new(super::live::Adapter {
                             model: engine.model.clone(),
                             state: fixtures.live.clone(),
-                            fixtures: fixtures.clone(),
                         })
                             as Arc<dyn colliculus_engines::engine::stream::StreamEngine>,
-                    )
-                })
-                .collect()
-        }),
-        realtime_engines: inject.then(|| {
-            facts
-                .iter()
-                .filter(|engine| engine.kind == cortexkit_role_media::describe::Kind::Realtime)
-                .map(|engine| {
-                    (
-                        (
-                            engine.kind.clone(),
-                            engine.provider.clone(),
-                            engine.model.clone(),
-                        ),
-                        Arc::new(super::live::Adapter {
-                            model: engine.model.clone(),
-                            state: fixtures.live.clone(),
-                            fixtures: fixtures.clone(),
-                        })
-                            as Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>,
                     )
                 })
                 .collect()

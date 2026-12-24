@@ -34,6 +34,7 @@ struct Peer {
     silent_finish: AtomicBool,
     slow_finish: AtomicBool,
     silent_start: AtomicBool,
+    refused_start: Mutex<Option<Value>>,
     success: AtomicBool,
 }
 
@@ -86,6 +87,7 @@ impl RoutingService for Peer {
             ObserveKind::AdmissionStarted => self.silent_start.load(Ordering::Acquire),
             _ => false,
         };
+        let starts = request.kind == ObserveKind::AdmissionStarted;
         let answer = self
             .recording
             .call(
@@ -95,6 +97,11 @@ impl RoutingService for Peer {
             .map_err(|error| peer_error(error.refusal))?;
         if silent {
             return std::future::pending().await;
+        }
+        if starts {
+            if let Some(refusal) = self.refused_start.lock().unwrap().take() {
+                return Err(peer_error(Some(refusal)));
+            }
         }
         if self.slow_finish.load(Ordering::Acquire) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -969,6 +976,87 @@ async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_
     assert_eq!(facts[0], facts[2], "retry reuses the entire original fact");
     assert_eq!(facts[0]["event_id"], format!("{admission}/served"));
     assert!(f.row()["run_finished_answered"].as_bool().unwrap());
+}
+
+#[tokio::test]
+async fn a_report_routing_cannot_take_yet_waits_over_a_restart_and_goes_before_the_finish() {
+    let mut f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    let admission = format!("{id}/1");
+    let report = |suffix: &str, kind| {
+        AccountObserveRequest::new(format!("{admission}/{suffix}"), kind)
+            .with_admission_id(&admission)
+    };
+    *f.peer.refused_start.lock().unwrap() =
+        Some(json!({"code":"account_selection_unavailable","detail":{"retry_after_s":0}}));
+    let started = f
+        .routing
+        .account_observe(report("started", ObserveKind::AdmissionStarted))
+        .await;
+    assert_eq!(
+        started.unwrap(),
+        AccountObserveAnswer::Published { duplicate: false }
+    );
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(100));
+    // The admission stays usable while its start report waits.
+    f.routing.live_admission(&id).await.unwrap();
+    let finish = report("finished", ObserveKind::RunFinished);
+    assert!(f.routing.account_observe(finish).await.is_err());
+    f.jobs
+        .finish(
+            &id,
+            Err(Failure::new(
+                "fixture".into(),
+                RefusalClass::Transient,
+                "fixture".into(),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.peer.recording.calls().len(), 2);
+    f.restart().await;
+    assert_eq!(f.peer.recording.calls().len(), 2);
+    f.advance(100).await;
+    let calls = f.peer.recording.calls();
+    let ids: Vec<_> = calls[1..]
+        .iter()
+        .map(|(_, report)| report["event_id"].clone())
+        .collect();
+    let id = |suffix: &str| json!(format!("{admission}/{suffix}"));
+    assert_eq!(ids, [id("started"), id("started"), id("finished")]);
+    let row = f.row();
+    assert_eq!(row["admission_started_answered"], true);
+    assert_eq!(row["run_finished_answered"], true);
+    // Without a waiting report the state reads as before this field existed.
+    assert!(row.get("waiting").is_none() && row.get("waiting_due_ms").is_none());
+}
+
+#[test]
+fn a_refused_report_is_kept_dropped_or_left_to_the_sender() {
+    let refused = |code: &str, detail: Value| {
+        report_refusal(&peer_error(Some(json!({"code":code,"detail":detail}))))
+    };
+    for (seconds, wait) in [
+        (json!(4), Some(4_000)),
+        (json!(0), None),
+        (json!("4"), None),
+    ] {
+        assert_eq!(
+            refused(
+                "account_selection_unavailable",
+                json!({"retry_after_s":seconds})
+            ),
+            ReportRefusal::Later(wait)
+        );
+    }
+    for code in ["account_not_authorized", "invalid_request"] {
+        assert_eq!(refused(code, json!({})), ReportRefusal::Final);
+    }
+    assert_eq!(
+        refused("routing_not_ready", json!({})),
+        ReportRefusal::Unclear
+    );
+    assert_eq!(report_refusal(&peer_error(None)), ReportRefusal::Unclear);
 }
 
 const DAY_MS: u64 = 86_400_000;

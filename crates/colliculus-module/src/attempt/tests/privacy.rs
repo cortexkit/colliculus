@@ -92,7 +92,6 @@ async fn restart(
         AssemblyInputs {
             voice_front: None,
             stream_engines: None,
-            realtime_engines: None,
             store: f.store.clone(),
             clock: clock.clone(),
             routing: Arc::new(f.routing_fake.client()),

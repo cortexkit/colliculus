@@ -1,4 +1,4 @@
-//! Durable live-work state. Network reads, hangups and admission releases belong
+//! Durable live-work state. Network reads and admission releases belong
 //! to the caller; their completion must not delay the terminal transaction.
 
 use crate::store::Migration;
@@ -52,9 +52,13 @@ pub fn migrations() -> &'static [Migration] {
     ]
 }
 
-/// Only a confirmed attach may create this durable binding. The request's
-/// vendor_session_id names the vendor call; vendor_session_id below is the
-/// session id that the server-side binding check confirmed.
+/// The protocol of calls that earlier versions ran and this one doesn't: the
+/// phone dictated or talked over OpenAI's Realtime API. Their records stay in the
+/// store for up to 30 days.
+pub const RETIRED_PROTOCOL: &str = "openai_realtime";
+
+/// A recorded `realtime.call_started`: its request and answer, for repeats, and
+/// the vendor's session it attached.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallBinding {
     pub request: CallStartedRequest,
@@ -67,6 +71,10 @@ pub enum Work {
     Stream {
         started: bool,
     },
+    /// A call of [`RETIRED_PROTOCOL`], phone dictation included. This version only
+    /// reads such records: start-up ends one that was still running and publishes
+    /// its usage. The stored form must not change, because an older version may
+    /// open the store again.
     Call {
         binding: Box<CallBinding>,
         ended_answer: Option<CallEndedAnswer>,
@@ -441,12 +449,10 @@ pub struct GeminiSetup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub usage: UsageRecord,
-    #[serde(default)]
-    pub transcription_model: Option<String>,
+    /// Only on calls of the retired protocol: what the second model that wrote
+    /// down the person's words cost, published as a usage record of its own.
     #[serde(default)]
     pub transcription_usage: Option<UsageRecord>,
-    #[serde(default)]
-    pub response_totals: ResponseTotals,
     pub admission: AccountForAnswer,
     pub base_url: String,
     pub renewal_sequence: u64,
@@ -460,8 +466,7 @@ pub struct Record {
     #[serde(default)]
     pub admission_released: bool,
     /// A call is served once the vendor confirmed its attachment, unless it
-    /// ends with a vendor-reported error. Caller end, silence, clean EOF,
-    /// lease expiry and local runtime/storage errors do not undo that service.
+    /// ends with a vendor-reported error.
     /// Streams are served when their terminal usage is Done.
     #[serde(default)]
     pub admission_served: bool,
@@ -470,27 +475,6 @@ pub struct Record {
     pub admission_failure: Option<AccountObserveRequest>,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ResponseTotals {
-    pub input: ResponseSide,
-    pub output: ResponseSide,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ResponseSide {
-    pub total: Option<String>,
-    pub missing_total: bool,
-    pub degraded: bool,
-}
-
-pub struct ResponseReport<'a> {
-    pub measurements: &'a [cortexkit_role_media::usage::Measurement],
-    pub input_tokens: Option<&'a str>,
-    pub output_tokens: Option<&'a str>,
-    pub input_details: bool,
-    pub output_details: bool,
 }
 
 /// Principal is part of the identity because callers choose call ids in their own scope.

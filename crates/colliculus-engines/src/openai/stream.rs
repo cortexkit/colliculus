@@ -6,12 +6,8 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use reqwest::Url;
-use tokio::{net::TcpStream, time::Instant};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::{
     engine::{
@@ -20,7 +16,7 @@ use crate::{
         },
         ClassifiedOutcome as Outcome, EngineFailure,
     },
-    tls,
+    tls::{self, Socket},
 };
 
 use super::{common, OpenAi};
@@ -29,8 +25,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 pub(super) mod usage;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub const SESSION_MODEL: &str = "gpt-realtime-2.1";
 pub const SETUP: &str = r#"{"type":"session.update","session":{"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}}"#;
@@ -79,7 +73,7 @@ fn connect_failure(
 ) -> EngineFailure {
     use tokio_tungstenite::tungstenite::Error;
     let Error::Http(response) = error else {
-        return failure(Outcome::Unavailable, None);
+        return tls::no_connection(error, failure(Outcome::Unavailable, None));
     };
     let body = response
         .body()
@@ -128,6 +122,7 @@ impl StreamEngine for OpenAi {
         &self,
         request: StreamEngineRequest,
     ) -> Result<Box<dyn StreamSession>, EngineFailure> {
+        let deadline = Instant::now() + self.timeout;
         let open = async {
             let mut handshake = websocket_url(&request.base_url)?
                 .into_client_request()
@@ -140,20 +135,16 @@ impl StreamEngine for OpenAi {
             )
             .map_err(|_| failure(Outcome::Refused, None))?;
             handshake.headers_mut().insert(name, header);
-            let (mut socket, _) = connect_async_tls_with_config(
-                handshake,
-                None,
-                false,
-                Some(tls::websocket_connector()),
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    cause = %connect_cause(&error),
-                    "realtime transcription connect failed"
-                );
-                connect_failure(&error, &request.credential.invalid_key)
-            })?;
+            let (mut socket, _) = tls::websocket(handshake, None, Some(deadline))
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        cause = %connect_cause(&error),
+                        reason = tls::fault(&error).map(|fault| fault.as_str()),
+                        "realtime transcription connect failed"
+                    );
+                    connect_failure(&error, &request.credential.invalid_key)
+                })?;
             socket
                 .send(Message::text(SETUP))
                 .await
@@ -180,15 +171,13 @@ impl StreamEngine for OpenAi {
                 }
             }
         };
-        tokio::time::timeout(self.timeout, open)
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    timeout_ms = self.timeout.as_millis() as u64,
-                    "realtime transcription open timed out"
-                );
-                failure(Outcome::Unavailable, None)
-            })?
+        tokio::time::timeout_at(deadline, open).await.map_err(|_| {
+            tracing::warn!(
+                timeout_ms = self.timeout.as_millis() as u64,
+                "realtime transcription open timed out"
+            );
+            failure(Outcome::Unavailable, None)
+        })?
     }
 }
 

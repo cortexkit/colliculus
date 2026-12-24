@@ -73,7 +73,6 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_
         f.f.calls
             .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
             .unwrap();
-    until(|| f.vendor.row().renewal_sequence == 1).await;
 
     // While the check can't be made the call goes on, but gets no new pass.
     f.f.trust

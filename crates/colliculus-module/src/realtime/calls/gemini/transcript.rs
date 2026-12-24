@@ -95,7 +95,7 @@ impl Calls {
             // A previous process may have sent the transcript but not recorded completion.
             match timeout(self.timeout(), runner.send_status(send_id)).await {
                 Ok(Ok(_)) => return Ok("already_observed"),
-                Ok(Err(error)) if runtime::refusal_code(&error) == Some("unknown_send") => {
+                Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                     (runner, target.clone())
                 }
                 Ok(Err(_)) => return Ok("unobservable"),
@@ -118,8 +118,8 @@ impl Calls {
                 .as_ref()
                 .and_then(|cleanup| cleanup.transcript_target.as_ref())
                 .ok_or_else(storage)?;
-            let runner = match live {
-                Some(live) if live.fork.target == *target => live.fork.runner.clone(),
+            let runner = match live.map(|live| live.fork.head()) {
+                Some(head) if head.target == *target => head.runner,
                 _ => (front.runner)(target),
             };
             (runner, target.clone())
@@ -163,7 +163,7 @@ async fn reconcile_attempt(
                 attempt.accepted = true;
                 return;
             }
-            Ok(Err(error)) if runtime::refusal_code(&error) == Some("unknown_send") => {
+            Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                 if !attempt.accepted {
                     attempt.failure = Some("unknown_send".into());
                 }

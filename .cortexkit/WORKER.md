@@ -1,30 +1,36 @@
 # Working in colliculus
 
 colliculus is the CortexKit module for non-LLM AI work. The repository is
-private and has no GitHub CI, so these local gates are the only checks a
-change gets. Run every one before you commit, even where your brief says the
-full gates are left to the merge: the workspace is small, and this rule wins.
+public. For each commit on main, GitHub runs format, clippy and all tests on
+every release target, and the head releases only what passes there.
 
-## Gates
+## Checks
+
+Before you deliver:
 
 ```sh
 cargo fmt --all --check
-cargo build --locked
-cargo test --locked --all-features
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 scripts/check-cortexkit-layout.sh
 ```
 
-Run the same cargo gates on Linux too, on the remote build server (the bash tool's
-`runon: "linux,8c,12gb"` option, without `net` and with a `timeout` of at most
-one hour: such a job starts in seconds, a bigger one can wait 20 minutes). Don't run Windows gates yourself: the repository's
-GitHub CI runs fmt, clippy and the tests natively on Windows x64 and arm64 (and
-on every other release target) for each commit on main, and the head merges only
-what CI passes. If your change touches Windows-only code (`#[cfg(windows)]`, paths,
-processes, file permissions), say so in your report so the head watches that CI
-run.
-Run tests and clippy with `--all-features` everywhere, so the test-only fakes
-compile and run.
+here, and on the remote build server clippy for the crates you changed and the
+tests for what you changed, selected by a filter:
+
+```sh
+cargo clippy -p <crate> --all-targets --all-features --locked -- -D warnings
+cargo test -p <crate> --locked --all-features <filter>
+```
+
+Compile and test only there, never on the Mac: use the bash tool's
+`runon: "linux,4c,8gb"` without `net`, or `linux,8c,12gb` for a build of the
+whole workspace. The servers are shared and scarce. So don't run the whole suite
+unless your brief asks for it, don't repeat a green run, and don't run a red one
+again without a change. `cargo check` first saves the most when much has changed.
+Finish or cancel every job you started.
+
+Always pass `--all-features`, so the test-only fakes compile and run. If your
+change touches Windows-only code (`#[cfg(windows)]`, paths, processes, file
+permissions), say so in your report, so the head watches GitHub's Windows runs.
 
 A `runon` job works on its own copy of the source on the build server, so it
 can never disturb your local files, and serializing cargo matters only for

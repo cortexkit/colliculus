@@ -167,6 +167,23 @@ async fn duplex_gives_each_message_out_once_on_request_and_never_says_it() {
     assert_eq!(check(&f, "open").await, NO_ANSWER);
     assert_eq!(check(&f, "progress").await, progress);
 
+    // Google may put its prefix in front of the name. It's the same tool, and the
+    // same call when the phone repeats it without the prefix.
+    reply(&f, &first, "key-6", false, "By the way.");
+    let prefixed = tool(
+        &f.f.calls,
+        "prefixed",
+        "thinker:check_replies",
+        json!({}),
+        0,
+    )
+    .await;
+    assert_eq!(
+        prefixed,
+        ToolCallAnswer::new(answered("By the way."), false)
+    );
+    assert_eq!(check(&f, "prefixed").await, answered("By the way."));
+
     // One request is answered and one is open.
     let second = pass_on(&f, 2).await;
     let both = "Requests answered: 1. Requests without an answer yet: 1.";

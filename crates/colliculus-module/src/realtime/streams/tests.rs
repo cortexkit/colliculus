@@ -434,7 +434,7 @@ impl Fixture {
         *streams.adapter.lock().unwrap() = Some(adapter.clone());
         Self {
             streams,
-            lane: Lane::new(std::num::NonZeroUsize::new(1).unwrap(), clock),
+            lane: Lane::new(std::num::NonZeroUsize::new(1).unwrap()),
             peers,
             adapter,
             updates,

@@ -55,7 +55,7 @@ impl CleanupFixture {
     pub fn new() -> Self {
         let budget = BudgetFake::new([Verdict::allow_with_hold(HOLD, 200_000)]);
         let mut f = Fixture::with_budget(BASE, budget.client());
-        f.lane = Lane::new(1.try_into().unwrap(), f.peers.now.clone());
+        f.lane = Lane::new(1.try_into().unwrap());
         let runner = RunnerFake::new();
         runner.script(
             "session.fork_end",
@@ -228,7 +228,7 @@ async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
         .gemini_binding("other-reader", CALL)
         .unwrap()
         .is_none());
-    assert!(calls.store.call(PRINCIPAL, CALL).unwrap().is_none());
+    assert!(calls.store.retired_call(PRINCIPAL, CALL).unwrap().is_none());
     let known = f.interaction(&pending);
     mint(&f, &known, "a", 1_800, 2_000);
     f.f.set(1_800);
@@ -255,7 +255,14 @@ async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
     f.f.sql("CREATE TRIGGER fail_binding_end BEFORE UPDATE ON realtime_records BEGIN SELECT RAISE(FAIL, 'invented failure'); END;");
     let mut permit = Some(f.f.lane.acquire().unwrap());
     assert!(calls
-        .end_gemini_pending(id, GeminiPendingEnd::CallEnded, None, &mut permit, None)
+        .end_gemini_pending(
+            id,
+            GeminiPendingEnd::CallEnded,
+            None,
+            &mut permit,
+            None,
+            None
+        )
         .is_err());
     assert_eq!(f.f.lane.in_use(), 1);
     assert!(!f.row().terminal);
@@ -341,6 +348,7 @@ async fn gemini_late_create_keeps_original_end_anchor_and_does_not_reopen_duties
             GeminiPendingEnd::CallEnded,
             None,
             &mut None,
+            None,
             None,
         )
         .unwrap();

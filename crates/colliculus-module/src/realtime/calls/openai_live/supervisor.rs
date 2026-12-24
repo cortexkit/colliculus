@@ -117,7 +117,7 @@ impl Calls {
         let renewal = AccountForRequest::new(
             &record.admission.account.provider,
             &record.usage.model,
-            &record.usage.record_id,
+            tokens::admission_key(&original),
             format!("{original}/renew/{}", record.renewal_sequence),
         )
         .with_mode(AccountMode::Renew)

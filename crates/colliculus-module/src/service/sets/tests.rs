@@ -402,7 +402,6 @@ impl Fixture {
             AssemblyInputs {
                 voice_front: None,
                 stream_engines: None,
-                realtime_engines: None,
                 store: self.store.clone(),
                 clock: Arc::new(SystemClock),
                 routing: Arc::new(RoutingPeerFake::new(peer).client()),
@@ -567,7 +566,7 @@ async fn openai_platform_job_routes_to_its_key_but_uses_openai_catalog_privacy_a
 }
 
 #[tokio::test]
-async fn priced_stream_and_token_rows_are_declared_and_submit_refuses_the_model() {
+async fn priced_stream_row_is_declared_and_submit_refuses_the_model() {
     let rows: Vec<_> = compiled_rows()
         .unwrap()
         .into_iter()
@@ -579,7 +578,7 @@ async fn priced_stream_and_token_rows_are_declared_and_submit_refuses_the_model(
                 )
         })
         .collect();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     let mut entries = catalog_fixture(SEED);
     entries.push(CatalogEngine {
         provider: "openai".into(),
@@ -600,8 +599,7 @@ async fn priced_stream_and_token_rows_are_declared_and_submit_refuses_the_model(
             .collect::<Vec<_>>(),
         [
             (Kind::Transcribe, "gpt-transcribe"),
-            (Kind::StreamTranscribe, "gpt-live-transcribe"),
-            (Kind::Realtime, "gpt-live-transcribe")
+            (Kind::StreamTranscribe, "gpt-live-transcribe")
         ]
     );
     assert!(

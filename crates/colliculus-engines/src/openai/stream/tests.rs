@@ -121,6 +121,13 @@ async fn error(peer: &mut Peer, code: Option<&str>) {
     send(peer, json!({"type":"error","event_id":"event_fixture_error","error":{"type":"invalid_request_error","code":code,"message":"private vendor detail"}})).await;
 }
 
+/// Lets the client's time limit pass once it has got this far. A short real limit
+/// could already end the connection, and the peer would wait for it forever.
+async fn time_limit_passes() {
+    tokio::time::pause();
+    tokio::time::advance(BOUND).await;
+}
+
 async fn no_more_audio(mut peer: Peer) {
     match peer.next().await {
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {}
@@ -325,7 +332,8 @@ async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() 
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp = TcpStream::connect(listener.local_addr().unwrap())
+    let port = listener.local_addr().unwrap().port();
+    let tcp = cortexkit_tls::proxy::connect("ws", "127.0.0.1", port)
         .await
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
@@ -593,12 +601,10 @@ async fn billing_and_auth_http_refusals_classify_stream_upgrade_errors() {
 async fn setup_without_updated_is_bounded_even_after_created() {
     let (request, peer) = fixture(|mut peer| async move {
         send(&mut peer, json!({"type":"session.created","event_id":"event_created","session":{"id":"sess_fixture","type":"realtime"}})).await;
+        time_limit_passes().await;
         no_more_audio(peer).await;
     }).await;
-    let result = OpenAi::new()
-        .with_timeout(Duration::from_millis(30))
-        .open(request)
-        .await;
+    let result = OpenAi::new().with_timeout(BOUND).open(request).await;
     assert!(matches!(
         result,
         Err(EngineFailure::Classified {
@@ -785,11 +791,12 @@ async fn end_with_unclosed_item_is_bounded_and_keeps_prior_finals() {
             "input_audio_buffer.commit"
         );
         committed(&mut peer, "item_never_closes", Some("item_final")).await;
+        time_limit_passes().await;
         no_more_audio(peer).await;
     })
     .await;
     let mut session = OpenAi::new()
-        .with_timeout(Duration::from_millis(100))
+        .with_timeout(BOUND)
         .open(request)
         .await
         .unwrap();

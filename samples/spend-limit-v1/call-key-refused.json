@@ -10,7 +10,7 @@
         "scope": "overall",
         "spent_nanos": 4999900000
       },
-      "retry_after_ms": 1999999999000
+      "retry_after_ms": 1999999998997
     },
     "message": "The spending limit was reached."
   },
@@ -21,7 +21,11 @@
       "agent_id": "invented-agent",
       "call_id": "invented-call",
       "decision_id": "invented-decision",
-      "model": "gpt-realtime-2.1",
+      "model": "gpt-live-1.2",
+      "offer_sdp": "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n",
+      "protocols": [
+        "openai_live"
+      ],
       "purpose": "voice_front"
     }
   }

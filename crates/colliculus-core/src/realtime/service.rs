@@ -3,8 +3,8 @@ use super::{
     GeminiDuty, GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
     GeminiPendingEnd, GeminiReply, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer,
     OpenaiLiveAttach, OpenaiLiveBinding, OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd,
-    OpenaiLiveSetup, Record, ResponseReport, ResponseSide, TokenReferenceKey, Work,
-    OPENAI_LIVE_DELEGATIONS_MAX,
+    OpenaiLiveSetup, Record, TokenReferenceKey, Work, OPENAI_LIVE_DELEGATIONS_MAX,
+    RETIRED_PROTOCOL,
 };
 use crate::{
     retention::SweepTimer,
@@ -12,15 +12,15 @@ use crate::{
     usage::{insert_record_in_transaction, RETENTION_MS},
 };
 use cortexkit_role_media::{
-    errors::{Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED},
+    errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     handoff::hand_off_send_id,
     realtime::{
         CallEndedAnswer, CallProtocol, CallReportBody, CallStatus, RealtimePurpose,
         TranscriptSpeaker,
     },
     usage::{
-        check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measure,
-        Measurement, MeasurementRole, Source, Unit, UsageRecord, UsageStatus,
+        check_call_usage_records, check_usage_record, AuthMethod, ChargeBasis, Measurement,
+        UsageRecord, UsageStatus,
     },
 };
 use cortexkit_role_routing::{account::AccountForAnswer, observe::AccountObserveRequest};
@@ -115,70 +115,20 @@ impl RealtimeStore {
         })
     }
 
-    /// The caller must confirm the vendor binding before entering this method;
-    /// no durable call or token reference exists before that confirmation.
-    pub fn attach_call(
-        &self,
-        usage: UsageRecord,
-        admission: AccountForAnswer,
-        base_url: String,
-        binding: CallBinding,
-    ) -> Result<Record, Refusal> {
-        self.attach_call_with_forks(usage, admission, base_url, binding, Vec::new(), None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn attach_call_with_forks(
-        &self,
-        usage: UsageRecord,
-        admission: AccountForAnswer,
-        base_url: String,
-        binding: CallBinding,
-        forks: Vec<ForkRecord>,
-        transcription_model: Option<String>,
-    ) -> Result<Record, Refusal> {
-        if usage.call_id.as_deref() != Some(&binding.request.call_id)
-            || usage.stream_id.is_some()
-            || binding.answer.call_id != binding.request.call_id
-            || binding.answer.vendor_session_id != binding.request.vendor_session_id
-            || binding.vendor_session_id.is_empty()
-        {
-            return Err(invalid());
-        }
-        let mut record = new_record(
-            usage,
-            admission,
-            base_url,
-            Work::Call {
-                binding: Box::new(binding),
-                ended_answer: None,
-            },
-        )?;
-        record.forks = forks;
-        record.transcription_model = transcription_model;
-        self.transaction(|tx| {
-            if lookup(tx, "call", &record.usage.principal, work_id(&record))?.is_some()
-                || ended_answer(tx, &record.usage.principal, work_id(&record))?.is_some()
-            {
-                return Err(refuse("call_id_reuse"));
-            }
-            insert(tx, &record)?;
-            Ok(record)
-        })
-    }
-
     pub fn stream(&self, principal: &str, stream_id: &str) -> Result<Option<Record>, Refusal> {
         self.transaction(|tx| lookup(tx, "stream", principal, stream_id))
     }
 
-    pub fn call(&self, principal: &str, call_id: &str) -> Result<Option<Record>, Refusal> {
+    /// The record an earlier version kept of a call of the retired protocol.
+    pub fn retired_call(&self, principal: &str, call_id: &str) -> Result<Option<Record>, Refusal> {
         self.transaction(|tx| {
             Ok(lookup(tx, "call", principal, call_id)?
                 .filter(|record| matches!(record.work, Work::Call { .. })))
         })
     }
 
-    /// Reserve the same principal/call key as an OpenAI call before creating the interaction.
+    /// Reserve the principal/call key before creating the interaction, refusing any
+    /// call id already recorded or ended.
     pub fn begin_gemini(
         &self,
         usage: UsageRecord,
@@ -443,7 +393,7 @@ impl RealtimeStore {
         self.transaction(|tx| {
             Ok(
                 lookup(tx, "call", principal, call_id)?.and_then(|record| match record.work {
-                    Work::Call { .. } => Some(CallProtocol::OpenAiRealtime),
+                    Work::Call { .. } => Some(CallProtocol::new(RETIRED_PROTOCOL)),
                     Work::Gemini(_) => Some(CallProtocol::GeminiLive),
                     Work::OpenaiLive(_) => Some(CallProtocol::OpenAiLive),
                     Work::Stream { .. } => None,
@@ -497,9 +447,6 @@ impl RealtimeStore {
                 return Err(refuse("call_id_reuse"));
             }
             let binding = gemini(record)?;
-            if binding.attached.is_none() {
-                return Err(invalid());
-            }
             binding.renewal_attempt = binding.renewal_attempt.checked_add(1).ok_or_else(storage)?;
             Ok(())
         })
@@ -596,7 +543,10 @@ impl RealtimeStore {
             record.terminal = true;
             record.usage.finished_at_ms = now_ms;
             record.admission_failure = observation;
-            let answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            let mut answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            if reason == GeminiPendingEnd::ModuleRestarted {
+                answer.failure = Some(restarted_call());
+            }
             remember_end(tx, &record.usage.principal, &answer, now_ms)?;
             save_gemini(tx, &mut record, now_ms)?;
             Ok(Some(record))
@@ -984,11 +934,7 @@ impl RealtimeStore {
                 GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
                     Some(failure)
                 }
-                GeminiEnd::Restart => Some(Failure::new(
-                    "module_restarted".into(),
-                    RefusalClass::Transient,
-                    "module restarted during call".into(),
-                )),
+                GeminiEnd::Restart => Some(restarted_call()),
             };
             let (measurements, incomplete) = read_usage(&binding.reports);
             let mut answer = CallEndedAnswer::new(
@@ -1141,7 +1087,6 @@ impl RealtimeStore {
     }
 
     /// An owner that recovers during live work can first allow an extension.
-    /// Set the same match key on any existing companion record before either is published.
     pub fn record_budget_request_id(
         &self,
         record_id: &str,
@@ -1153,129 +1098,7 @@ impl RealtimeStore {
                 return Err(invalid());
             }
             record.usage.budget_request_id = Some(budget_id.into());
-            if let Some(usage) = &mut record.transcription_usage {
-                usage
-                    .budget_request_id
-                    .clone_from(&record.usage.budget_request_id);
-            }
             save(tx, &record)
-        })
-    }
-
-    /// Only billed transcription seconds belong to the companion model.
-    pub fn record_transcription_usage(
-        &self,
-        record_id: &str,
-        measurements: &[Measurement],
-    ) -> Result<Record, Refusal> {
-        self.transaction(|tx| {
-            let mut record = by_id(tx, record_id)?;
-            if record.terminal {
-                return Err(refuse("work_not_running"));
-            }
-            let model = record.transcription_model.as_ref().ok_or_else(invalid)?;
-            for measurement in measurements {
-                if measurement.role != MeasurementRole::InputAudio
-                    || measurement.unit != Unit::Second
-                    || measurement.measure != Measure::Billed
-                    || measurement.source != Source::VendorReply
-                {
-                    return Err(invalid());
-                }
-                check_usage_record(
-                    &record
-                        .usage
-                        .clone()
-                        .with_measurements(vec![measurement.clone()]),
-                )
-                .map_err(|_| invalid())?;
-            }
-            if record.transcription_usage.is_none()
-                && measurements
-                    .iter()
-                    .any(|m| m.quantity.chars().any(|c| matches!(c, '1'..='9')))
-            {
-                let mut usage = record.usage.clone();
-                usage.model = model.clone();
-                usage.record_id = super::call_record_id(
-                    &usage.principal,
-                    usage.call_id.as_deref().ok_or_else(invalid)?,
-                    &usage.provider,
-                    model,
-                );
-                usage.measurements.clear();
-                record.transcription_usage = Some(usage);
-            }
-            if let Some(usage) = &mut record.transcription_usage {
-                accumulate(usage, measurements)?;
-            }
-            save(tx, &record)?;
-            Ok(record)
-        })
-    }
-
-    /// Keep totals from every report so a later ambiguous report can unprice the whole side.
-    pub fn record_response_usage(
-        &self,
-        record_id: &str,
-        report: ResponseReport<'_>,
-    ) -> Result<Record, Refusal> {
-        self.transaction(|tx| {
-            let mut record = by_id(tx, record_id)?;
-            if record.terminal || !matches!(record.work, Work::Call { .. }) {
-                return Err(refuse("work_not_running"));
-            }
-            update_side(
-                &mut record.response_totals.input,
-                report.input_tokens,
-                report.input_details,
-            )?;
-            update_side(
-                &mut record.response_totals.output,
-                report.output_tokens,
-                report.output_details,
-            )?;
-            let measurements: Vec<_> = report
-                .measurements
-                .iter()
-                .filter(|m| {
-                    !(input_role(&m.role) && record.response_totals.input.degraded
-                        || output_role(&m.role) && record.response_totals.output.degraded)
-                })
-                .cloned()
-                .collect();
-            accumulate(&mut record.usage, &measurements)?;
-            for (side, role, matches) in [
-                (
-                    &record.response_totals.input,
-                    MeasurementRole::Input,
-                    input_role as fn(&MeasurementRole) -> bool,
-                ),
-                (
-                    &record.response_totals.output,
-                    MeasurementRole::Output,
-                    output_role,
-                ),
-            ] {
-                if side.degraded {
-                    record
-                        .usage
-                        .measurements
-                        .retain(|m| !(m.unit == Unit::Token && matches(&m.role)));
-                    if let Some(total) = side.total.as_ref().filter(|_| !side.missing_total) {
-                        record.usage.measurements.push(Measurement::new(
-                            role,
-                            Unit::Token,
-                            total.clone(),
-                            Measure::Observed,
-                            Source::VendorReply,
-                        ));
-                    }
-                }
-            }
-            check_usage_record(&record.usage).map_err(|_| invalid())?;
-            save(tx, &record)?;
-            Ok(record)
         })
     }
 
@@ -1310,8 +1133,7 @@ impl RealtimeStore {
         now_ms: u64,
     ) -> Result<Record, Refusal> {
         self.change_gemini(record_id, now_ms, |record| {
-            let binding = gemini(record)?;
-            if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+            if gemini(record)?.renewal_attempt != renewal_sequence {
                 return Err(invalid());
             }
             // A renewal already on the wire may advance the pin used for finish,
@@ -1401,71 +1223,30 @@ impl RealtimeStore {
         })
     }
 
-    /// Commit the answer, ended record, usage and cleanup mark together. An
-    /// unknown call creates only a tombstone, never a usage entry or cleanup.
+    /// Remember the end of a call id with no running call, so that no later token
+    /// or attach can use it. An ended call answers what it was first answered.
     pub fn end_call(
         &self,
         principal: &str,
         call_id: &str,
         now_ms: u64,
     ) -> Result<CallEndedAnswer, Refusal> {
-        self.end_call_with_outcome(principal, call_id, now_ms, false)
-    }
-
-    pub fn end_call_with_outcome(
-        &self,
-        principal: &str,
-        call_id: &str,
-        now_ms: u64,
-        served: bool,
-    ) -> Result<CallEndedAnswer, Refusal> {
-        self.end_call_with_observation(principal, call_id, now_ms, served, None)
-    }
-
-    pub fn end_call_with_observation(
-        &self,
-        principal: &str,
-        call_id: &str,
-        now_ms: u64,
-        served: bool,
-        observation: Option<AccountObserveRequest>,
-    ) -> Result<CallEndedAnswer, Refusal> {
-        self.end_call_with_failure(principal, call_id, now_ms, served, observation, None)
-    }
-
-    pub fn end_call_with_failure(
-        &self,
-        principal: &str,
-        call_id: &str,
-        now_ms: u64,
-        served: bool,
-        observation: Option<AccountObserveRequest>,
-        failure: Option<Failure>,
-    ) -> Result<CallEndedAnswer, Refusal> {
-        self.usage_transaction(|tx| {
-            let mut wrote_usage = false;
-            if let Some(mut record) = lookup(tx, "call", principal, call_id)? {
-                if matches!(record.work, Work::Gemini(_) | Work::OpenaiLive(_)) {
-                    return Err(invalid());
-                }
-                if !record.terminal {
-                    record.admission_served = served;
-                    record.admission_failure = observation;
-                    record.usage.failure = failure;
-                    wrote_usage = finish(tx, &mut record, now_ms)?;
-                }
+        self.transaction(|tx| {
+            // The module ends its running calls itself, with their usage.
+            if lookup(tx, "call", principal, call_id)?.is_some_and(|record| !record.terminal) {
+                return Err(invalid());
             }
             let answer = ended_answer(tx, principal, call_id)?
                 .unwrap_or_else(|| CallEndedAnswer::new(call_id.to_owned(), CallStatus::Ended));
             remember_end(tx, principal, &answer, now_ms)?;
-            Ok((answer, wrote_usage))
+            Ok(answer)
         })
     }
 
     /// Run after usage startup and before routing startup. The returned records
     /// require a bounded release attempt before admitting callers, with failed retries
-    /// in the background. Calls also require hangups after routing startup settles.
-    /// Keep their marks until both actions finish, even when hangup fails.
+    /// in the background. A call of the retired protocol ends here with the usage
+    /// recorded so far; its forks are ended once its admission is released.
     pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
         let cutoff = now_ms.saturating_sub(RETENTION_MS);
         self.usage_transaction(|tx| {
@@ -1538,8 +1319,8 @@ impl RealtimeStore {
         })
     }
 
-    /// Call only after the admission release and, for calls, the bounded hangup
-    /// attempt have ended. Never clear this mark merely to replay an answer.
+    /// Call only after the admission release has ended. Never clear this mark
+    /// merely to replay an answer.
     pub fn clear_cleanup(&self, record_id: &str) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
@@ -1604,27 +1385,42 @@ impl RealtimeStore {
         })
     }
 
-    /// Persist a new fork before sending it questions or beginning its cleanup.
-    pub fn add_fork(&self, record_id: &str, fork: ForkRecord) -> Result<(), Refusal> {
+    /// Keep a fork that replaces the quick-question fork of a running call, before
+    /// it is asked anything, so the call's end and a restart end it too. An ended
+    /// call takes no more forks (`call_id_reuse`): its caller ends the new one.
+    pub fn add_fork(&self, record_id: &str, fork: ForkRecord, now_ms: u64) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
-            if !record.forks.contains(&fork) {
-                record.forks.push(fork);
-            }
             if record.terminal {
-                record.cleanup_pending = true;
+                return Err(refuse("call_id_reuse"));
             }
-            save(tx, &record)
+            record.forks.push(fork);
+            save_at(tx, &mut record, now_ms)
         })
     }
 
-    pub fn remove_fork(&self, record_id: &str, fork: &ForkRecord) -> Result<(), Refusal> {
+    /// Forget a fork the runner no longer has.
+    pub fn remove_fork(
+        &self,
+        record_id: &str,
+        fork: &ForkRecord,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
         self.transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             record.forks.retain(|entry| entry != fork);
-            save(tx, &record)
+            save_at(tx, &mut record, now_ms)
         })
     }
+}
+
+/// What every ended answer of a call says that this module's restart ended.
+fn restarted_call() -> Failure {
+    Failure::new(
+        "module_restarted".into(),
+        RefusalClass::Transient,
+        "module restarted during call".into(),
+    )
 }
 
 fn new_record(
@@ -1650,9 +1446,7 @@ fn new_record(
     check_usage_record(&usage).map_err(|_| invalid())?;
     Ok(Record {
         usage,
-        transcription_model: None,
         transcription_usage: None,
-        response_totals: Default::default(),
         admission,
         base_url,
         renewal_sequence: 0,
@@ -1670,23 +1464,12 @@ fn new_record(
 fn finish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
     record.usage.finished_at_ms = now_ms;
     if let Work::Call { ended_answer, .. } = &mut record.work {
-        let mut answer = CallEndedAnswer::new(
+        let answer = CallEndedAnswer::new(
             record.usage.call_id.clone().ok_or_else(storage)?,
             CallStatus::Ended,
         );
-        answer.failure.clone_from(&record.usage.failure);
-        // The usage feed accepts a failed call only for a reached spending
-        // limit. Any other failure is told in the ended answer alone.
-        record.usage.failure = record
-            .usage
-            .failure
-            .take()
-            .filter(|failure| failure.code == SPEND_LIMIT_REACHED);
-        record.usage.status = if record.usage.failure.is_some() {
-            UsageStatus::Failed
-        } else {
-            UsageStatus::Ended
-        };
+        record.usage.failure = None;
+        record.usage.status = UsageStatus::Ended;
         remember_end(tx, &record.usage.principal, &answer, now_ms)?;
         *ended_answer = Some(answer);
     }
@@ -1723,40 +1506,6 @@ fn accumulate(usage: &mut UsageRecord, measurements: &[Measurement]) -> Result<(
         }
     }
     check_usage_record(usage).map_err(|_| invalid())
-}
-
-fn input_role(role: &MeasurementRole) -> bool {
-    matches!(
-        role,
-        MeasurementRole::Input
-            | MeasurementRole::InputAudio
-            | MeasurementRole::CacheRead
-            | MeasurementRole::CachedInputAudio
-    )
-}
-
-fn output_role(role: &MeasurementRole) -> bool {
-    matches!(role, MeasurementRole::Output | MeasurementRole::OutputAudio)
-}
-
-fn update_side(
-    side: &mut ResponseSide,
-    total: Option<&str>,
-    detailed: bool,
-) -> Result<(), Refusal> {
-    side.degraded |= !detailed;
-    if let Some(total) = total {
-        if !cortexkit_role_media::usage::decimal_is_valid(total) {
-            return Err(invalid());
-        }
-        side.total = Some(match &side.total {
-            Some(prior) => add_decimal(prior, total)?,
-            None => total.into(),
-        });
-    } else {
-        side.missing_total = true;
-    }
-    Ok(())
 }
 
 fn publish(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<bool, Refusal> {
@@ -1879,6 +1628,14 @@ fn save(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
         return save_openai_live(tx, &mut record.clone());
     }
     write(tx, record)
+}
+
+/// Like [`save`], also for a Gemini call, whose writes need the time.
+fn save_at(tx: &Transaction<'_>, record: &mut Record, now_ms: u64) -> Result<(), Refusal> {
+    match record.work {
+        Work::Gemini(_) => save_gemini(tx, record, now_ms),
+        _ => save(tx, record),
+    }
 }
 
 /// An ended call keeps its cleanup mark until every teardown step is done,

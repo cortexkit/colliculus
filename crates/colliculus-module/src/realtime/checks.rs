@@ -50,15 +50,12 @@ impl TokenChecks for DirectoryTokenChecks {
         }
     }
     async fn call_available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
-        // Gemini token dispatch interprets the binding's original end reason.
-        if (self.store.call(principal, call)?.is_some()
-            || self.store.call_ended_answer(principal, call)?.is_some())
-            && self.store.gemini_binding(principal, call)?.is_none()
+        if self.store.retired_call(principal, call)?.is_some()
+            || self.store.call_ended_answer(principal, call)?.is_some()
         {
-            Err(permanent("call_id_reuse"))
-        } else {
-            Ok(())
+            return Err(permanent("call_id_reuse"));
         }
+        Ok(())
     }
     async fn members(&self, agent: &str) -> Result<(), Refusal> {
         let names = self.directory.registered_names().await.map_err(|_| {

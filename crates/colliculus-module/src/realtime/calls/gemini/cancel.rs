@@ -35,6 +35,7 @@ impl Calls {
             };
             let until = cancel.window_start_ms.saturating_add(WINDOW_MS);
             let now = self.now();
+            let mut fault = None;
             let code = if now >= until {
                 "window_elapsed"
             } else if now < cancel.next_attempt_at_ms {
@@ -42,10 +43,17 @@ impl Calls {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 continue;
             } else {
-                self.cancel_gemini_attempt(&record, interaction_id, engine, until - now, until)
-                    .await
+                self.cancel_gemini_attempt(
+                    &record,
+                    interaction_id,
+                    engine,
+                    until - now,
+                    until,
+                    &mut fault,
+                )
+                .await
             };
-            tracing::info!(code, "Gemini interaction cancel");
+            tracing::info!(code, reason = fault, "Gemini interaction cancel");
             if code != "busy" {
                 self.complete_gemini_duty(&record, GeminiDuty::Cancel);
                 return;
@@ -76,6 +84,7 @@ impl Calls {
         engine: &dyn GeminiLiveEngine,
         remaining_ms: u64,
         until: u64,
+        fault: &mut Option<&'static str>,
     ) -> &'static str {
         let bound = self.timeout().min(Duration::from_millis(remaining_ms));
         let attempt = async {
@@ -106,7 +115,10 @@ impl Calls {
             {
                 Ok(CancelOutcome::Cancelled) => "cancelled",
                 Ok(CancelOutcome::Busy) => "busy",
-                Err(_) => "cancel_failed",
+                Err(error) => {
+                    *fault = error.fault();
+                    "cancel_failed"
+                }
             }
         };
         tokio::time::timeout(bound, attempt)

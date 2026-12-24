@@ -66,17 +66,6 @@
       "provider": "openai"
     },
     {
-      "formats": [
-        "audio/L16;rate=24000;channels=1"
-      ],
-      "kind": "realtime",
-      "latency_class": "realtime",
-      "local": false,
-      "max_duration_ms": 3600000,
-      "model": "gpt-live-transcribe",
-      "provider": "openai"
-    },
-    {
       "bias_limit": {
         "max": 100,
         "unit": "phrase"

@@ -40,6 +40,11 @@ impl Rpc {
         self.reply.send(Err(PeerError::Refused(body))).unwrap();
     }
 
+    fn later(self, retry_after_s: Option<u64>) {
+        let body = json!({"code":"account_selection_unavailable","detail":{"retry_after_s":retry_after_s}});
+        self.reply.send(Err(PeerError::Refused(body))).unwrap();
+    }
+
     fn accepted(self) {
         self.answer(&AccountObserveAnswer {
             observation: Observation {
@@ -558,5 +563,72 @@ async fn dropping_the_last_handle_does_not_keep_an_unused_pin_alive() {
         .await
         .unwrap()
         .unwrap();
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finish_waits_for_the_reports_that_routing_cannot_take_yet() {
+    let observe = |handle: &ScopedRoutingHandle, suffix: &str, kind| {
+        let handle = handle.clone();
+        let report =
+            AccountObserveRequest::new(format!("job/{suffix}"), kind).with_admission_id("job");
+        tokio::spawn(async move { handle.account_observe(report).await })
+    };
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 10_000, 10_000).await;
+    let started = observe(&handle, "started", ObserveKind::AdmissionStarted);
+    h.next("route.account_observe").await.later(Some(1));
+    assert!(started.await.unwrap().is_err());
+    // The job goes on at once, and so does its end.
+    let failed = observe(&handle, "backoff", ObserveKind::TransientBackoff);
+    assert_eq!(
+        failed.await.unwrap().unwrap(),
+        ObserveDelivery::Published { duplicate: false }
+    );
+    let released = handle.enqueue_release(finish("job")).unwrap();
+    tick(999).await;
+    h.no_requests();
+    tick(1).await;
+    for (event, answer) in [
+        ("job/started", "taken"),
+        ("job/backoff", "later"),
+        ("job/backoff", "lost"),
+        ("job/backoff", "taken"),
+        ("job/finished", "taken"),
+    ] {
+        let rpc = h.next("route.account_observe").await;
+        assert_eq!(rpc.params["event_id"], event);
+        h.no_requests();
+        match answer {
+            "later" => rpc.later(None),
+            "lost" => rpc.reply.send(Err(PeerError::Unavailable)).unwrap(),
+            _ => {
+                rpc.accepted();
+                continue;
+            }
+        }
+        tick(RETRY_MS).await;
+    }
+    released.await.unwrap();
+    closed_promptly(&handle).await;
+    h.no_requests();
+
+    // The pin expires first: the finish still gets its one try.
+    let mut h = Harness::new();
+    let handle = h.handle();
+    h.grant(&handle, "job", 100, 100).await;
+    let started = observe(&handle, "started", ObserveKind::AdmissionStarted);
+    h.next("route.account_observe").await.later(Some(60));
+    assert!(started.await.unwrap().is_err());
+    let released = handle.enqueue_release(finish("job")).unwrap();
+    tick(99).await;
+    h.no_requests();
+    tick(1).await;
+    let rpc = h.next("route.account_observe").await;
+    assert_eq!(rpc.params["event_id"], "job/finished");
+    rpc.accepted();
+    released.await.unwrap();
+    closed_promptly(&handle).await;
     h.no_requests();
 }

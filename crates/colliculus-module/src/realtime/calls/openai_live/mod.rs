@@ -4,7 +4,12 @@
 //! WebRTC answer. One record per (principal, call_id) is reserved before the
 //! create, so a call id never gets a second vendor session.
 
-use super::{claims::protocol_unsupported, *};
+use super::{
+    call_fork::CallFork,
+    claims::{check_protocol, check_same_call, TokenInput},
+    *,
+};
+use crate::realtime::observations::StartReport;
 use colliculus_core::{budget::LiveHold, realtime::OpenaiLiveBinding};
 use colliculus_engines::{
     openai_live::{LiveSender, OpenaiLiveEngine, MODEL},
@@ -40,6 +45,7 @@ pub(super) struct LiveCall {
     /// Becomes true when the call ends, before `session.close` is sent: from
     /// then on nothing is sent, retried or replaced on the connection.
     pub(super) stop: watch::Sender<bool>,
+    pub(super) started: StartReport,
     pub(super) call_id: String,
     pub(super) principal: String,
     pub(super) record_id: String,
@@ -47,8 +53,7 @@ pub(super) struct LiveCall {
     /// passed on.
     pub(super) agent_name: String,
     /// The quick-question session, and the head session hand-offs go to.
-    /// Its tail says what the session started with.
-    pub(super) fork: front::Fork,
+    pub(super) fork: Arc<CallFork>,
     /// Set once the server connection is joined: work that finishes off the
     /// connection's task (hand-offs and their replies) sends appends here.
     pub(super) outbox: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Outbound>>>,
@@ -79,17 +84,20 @@ impl LiveCall {
         agent_name: String,
         record: &Record,
     ) -> Self {
+        let call_id = record.usage.call_id.clone().unwrap_or_default();
+        let fork = CallFork::new(&record.usage.record_id, &call_id, fork);
         Self {
             events: broadcast::channel(64).0,
             sender: Mutex::default(),
             permit: Mutex::new(Some(permit)),
             hold: Mutex::new(hold),
             stop: watch::channel(false).0,
-            call_id: record.usage.call_id.clone().unwrap_or_default(),
+            started: StartReport::default(),
+            call_id,
             principal: record.usage.principal.clone(),
             record_id: record.usage.record_id.clone(),
             agent_name,
-            fork,
+            fork: Arc::new(fork),
             outbox: Mutex::default(),
             replies: Mutex::default(),
             yield_refused: AtomicBool::new(false),
@@ -115,33 +123,20 @@ pub(super) enum Outbound {
 }
 
 impl Calls {
-    /// A request, of any model, for a call id already recorded as
-    /// `openai_live`. Protocol and member refusals end nothing; any other
-    /// offer than the recorded one ends the call.
+    /// A request for a call id already recorded as `openai_live`. Only another
+    /// offer than the recorded one ends the call; every other refusal ends nothing.
     pub(super) async fn repeat_openai_live(
         self: &Arc<Self>,
         record: &Record,
-        request: &TokenRequest,
+        input: &TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
+        let request = &input.request;
         let binding = binding(record)?;
-        if !request.offers_protocol(&CallProtocol::OpenAiLive) {
-            return Err(protocol_unsupported(
-                &CallProtocol::OpenAiLive,
-                &request.model,
-            ));
-        }
-        for (matches, field) in [
-            (request.model == binding.model, "model"),
-            (request.agent_id == binding.agent_id, "agent_id"),
-            (request.purpose == binding.purpose, "purpose"),
-        ] {
-            if !matches {
-                return Err(super::super::audio::invalid(field));
-            }
-        }
         if record.terminal {
             return Err(permanent("call_id_reuse"));
         }
+        check_same_call(record, &binding.agent_id, &binding.purpose, request)?;
+        check_protocol(request, &CallProtocol::OpenAiLive)?;
         if request.offer_sdp.as_deref().map(offer_digest).as_ref() != Some(&binding.offer_sha256) {
             // There is no renegotiation: a new offer means the phone lost the
             // call's media connection, so the call and its session end.
@@ -149,9 +144,9 @@ impl Calls {
                 .await?;
             return Err(permanent("call_id_reuse"));
         }
-        self.check_repeat_privacy(binding.purpose, record)?;
+        self.check_repeat_privacy(record)?;
         match binding.attached.as_ref() {
-            Some(attached) => answer(record, attached),
+            Some(attached) => answer(record, attached, input.ttl_ms.ok_or_else(storage)?),
             // Only a record left by a stopped module is reserved without a
             // running create; startup recovery ends it.
             None => Err(unavailable()),
@@ -176,18 +171,24 @@ impl Calls {
     }
 }
 
-/// The phone's answer: the recorded vendor answer and session id, valid as
-/// long as the call's admission lease.
+/// The phone's answer: the recorded vendor answer and session id. They are for
+/// connecting this call, so they expire like any other key, at the latest with the
+/// call's admission lease. A call that is connected goes on.
 fn answer(
     record: &Record,
     attached: &colliculus_core::realtime::OpenaiLiveAttach,
+    ttl_ms: u64,
 ) -> Result<TokenAnswer, Refusal> {
     let (Some(session_id), Some(answer_sdp)) = (&attached.vendor_session_id, &attached.answer)
     else {
         return Err(unavailable());
     };
     Ok(TokenAnswer::openai_live(
-        record.admission.pin.lease_valid_until_ms,
+        record
+            .usage
+            .started_at_ms
+            .saturating_add(ttl_ms)
+            .min(record.admission.pin.lease_valid_until_ms),
         record.admission.account.provider.clone(),
         record.usage.model.clone(),
         answer_sdp.expose().into(),

@@ -397,7 +397,7 @@ async fn token_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
     assert_eq!(token.token, SAMPLE_PASS);
     assert_eq!(token.connect_url.as_deref(), Some(SAMPLE_CONNECT_URL));
     assert_eq!(token.interaction_id.as_deref(), Some(SAMPLE_INTERACTION));
-    assert_eq!(token.protocol, Some(CallProtocol::GeminiLive));
+    assert_eq!(token.protocol, CallProtocol::GeminiLive);
     ids.push((token.token_ref.clone(), TOKEN_REF.into()));
     let started = attach(&subject, &token, "call_started_ok").await;
     subject.shutdown().await.unwrap();
@@ -407,7 +407,7 @@ async fn token_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
 async fn token_refusals() -> Vec<Exchange> {
     let unsupported = subject(None, 60_000).await;
     let mut refused = request();
-    refused.protocols = Some(vec![CallProtocol::OpenAiRealtime]);
+    refused.protocols = Some(vec![CallProtocol::OpenAiLive]);
     let protocol = exchange(
         &unsupported,
         "token_protocol_unsupported",
@@ -417,8 +417,7 @@ async fn token_refusals() -> Vec<Exchange> {
     .await;
     assert_eq!(protocol.frame, "error");
     assert_eq!(protocol.answer["code"], "protocol_unsupported");
-    // An older phone omits `protocols`; that offers only the default OpenAI
-    // protocol, so a Gemini selection is refused before anything is created.
+    // Leaving out `protocols` offers none, so nothing is created either.
     let mut omitted = request();
     omitted.protocols = None;
     let omitted = exchange(
@@ -444,7 +443,7 @@ async fn token_refusals() -> Vec<Exchange> {
     )
     .await;
     assert_eq!(admission.frame, "error");
-    assert_eq!(admission.answer["code"], "admission_lapsed");
+    assert_eq!(admission.answer["code"], "call_id_reuse");
     lapsed.shutdown().await.unwrap();
     vec![protocol, omitted, admission]
 }
@@ -736,7 +735,7 @@ async fn duplex_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
     enable_handoff(&subject);
     let (token_sample, token) = mint_for(&subject, "duplex_token_ok", DUPLEX).await;
     assert_eq!(token.model, DUPLEX);
-    assert_eq!(token.protocol, Some(CallProtocol::GeminiLive));
+    assert_eq!(token.protocol, CallProtocol::GeminiLive);
     ids.push((token.token_ref.clone(), TOKEN_REF.into()));
     attach(&subject, &token, "duplex_start_setup").await;
     subject.open_watch(PRINCIPAL, CALL).await.unwrap();

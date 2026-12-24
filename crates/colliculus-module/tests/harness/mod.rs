@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use colliculus_core::{budget::Budget, clock::Clock, privacy::MediaRules, store::Store};
-use colliculus_engines::engine::fake::ScriptedEngine;
+use colliculus_engines::{engine::fake::ScriptedEngine, gemini_live::LiveModel};
 use colliculus_module::{
     config::Config,
     describe::EngineCatalog,
@@ -102,6 +102,8 @@ pub struct Harness {
     instance: tokio::sync::Mutex<Handler>,
     /// The running handler already admits the kit's orchestrator.
     orchestrated: Mutex<bool>,
+    /// The model the kit runs its call cases on over `gemini_live`, if any.
+    gemini_model: Option<LiveModel>,
 }
 
 /// The orchestrator module whose voice replies the kit pushes.
@@ -187,6 +189,7 @@ impl Harness {
             factory,
             instance: tokio::sync::Mutex::new(handler),
             orchestrated: Mutex::new(false),
+            gemini_model: Some(LiveModel::Live1),
         })
     }
 
@@ -212,7 +215,6 @@ impl Harness {
             colliculus_module::realtime::Lane::new(
                 std::num::NonZeroUsize::new(fixtures.config.read().unwrap().realtime_concurrency)
                     .unwrap(),
-                Arc::new(fixtures.clock.clone()),
             ),
             Arc::new(
                 colliculus_module::realtime::DirectoryTokenChecks::new(
@@ -270,15 +272,13 @@ impl Harness {
             HandlerOutcome::Response(bytes) => {
                 let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
                 if request.method == "realtime.token" {
-                    let token: cortexkit_role_media::realtime::TokenAnswer =
-                        serde_json::from_value(reply["result"].clone()).map_err(setup_error)?;
-                    // Gemini and GPT-Live answers carry no client secret.
-                    if token.interaction_id.is_none()
-                        && token.protocol
-                            != Some(cortexkit_role_media::realtime::CallProtocol::OpenAiLive)
-                    {
-                        self.fixtures.live.token(&token);
-                    }
+                    self.fixtures
+                        .live
+                        .called
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if request.method == "realtime.call_ended" {
+                    self.settle_calls().await;
                 }
                 Ok(reply)
             }
@@ -298,6 +298,14 @@ impl Harness {
         }
     }
 
+    /// Lets what an ended call still sends to its peers get there. The module never
+    /// makes a caller wait for it, but the kit counts it at once.
+    async fn settle_calls(&self) {
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub async fn shutdown(&self) -> SubjectResult<()> {
         self.instance
             .lock()
@@ -308,14 +316,31 @@ impl Harness {
     }
 }
 
-/// A fresh runtime enables Tokio time without replacing the kit's wall-clock polling.
 pub fn run_case(name: &str) -> Outcome {
+    run_case_on(name, Some(LiveModel::Live1))
+}
+
+/// The kit takes one model for each protocol, so Gemini Live Duplex gets a run
+/// of its own in place of Live 1.
+pub fn run_case_on_duplex(name: &str) -> Outcome {
+    run_case_on(name, Some(LiveModel::Duplex1))
+}
+
+/// The kit runs a call case on `gemini_live` first and stops at the first
+/// failure, so this reaches the `openai_live` half of a case that fails there.
+pub fn run_case_on_gpt_live(name: &str) -> Outcome {
+    run_case_on(name, None)
+}
+
+/// A fresh runtime enables Tokio time without replacing the kit's wall-clock polling.
+fn run_case_on(name: &str, gemini_model: Option<LiveModel>) -> Outcome {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("conformance runtime")
         .block_on(async {
-            let subject = Harness::new().await.expect("conformance subject");
+            let mut subject = Harness::new().await.expect("conformance subject");
+            subject.gemini_model = gemini_model;
             let outcome = kit_run_case(&subject, name).await;
             subject.shutdown().await.expect("conformance shutdown");
             outcome
@@ -495,12 +520,15 @@ impl MediaSubject for Harness {
         Ok(events)
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::new()
+        let capabilities = Capabilities::new()
             .with_jobs_survive_restart(true)
             .with_retries_transient(false)
             .with_has_speech_check(false)
-            .with_gemini_live_model("gemini-live-1")
-            .with_openai_live_model("gpt-live-1.2")
+            .with_openai_live_model("gpt-live-1.2");
+        match self.gemini_model {
+            Some(model) => capabilities.with_gemini_live_model(model.name()),
+            None => capabilities,
+        }
     }
 
     async fn configure_engines(&self, engines: Vec<Engine>) -> SubjectResult<()> {
@@ -672,6 +700,7 @@ impl MediaSubject for Harness {
         instance.shutdown().await.map_err(setup_error)?;
         *instance = Self::start(&self.fixtures, &self.factory).await?;
         *self.orchestrated.lock().unwrap() = false;
+        self.settle_calls().await;
         Ok(())
     }
 
@@ -706,6 +735,7 @@ impl MediaSubject for Harness {
             remaining -= delta;
         }
         tokio::time::resume();
+        self.settle_calls().await;
         result
     }
 

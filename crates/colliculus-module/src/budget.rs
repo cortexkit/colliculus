@@ -13,7 +13,6 @@ use colliculus_engines::rows::{
     reservation::{
         image_tokens, GEMINI_TRANSCRIBE_TOKENS_PER_SECOND, GEMINI_TTS_CHARS_PER_SECOND,
         GEMINI_TTS_CHARS_PER_TOKEN, GEMINI_TTS_OUTPUT_TOKENS_PER_SECOND,
-        GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE,
     },
     EngineRow,
 };
@@ -493,26 +492,6 @@ impl BatchEstimator for CatalogService {
 
 pub fn dictation_minute(entry: &CatalogEntry) -> Option<u64> {
     estimate(entry, INPUT_AUDIO_SECONDS, 60, 1)
-}
-
-pub fn voice_minute(entry: &CatalogEntry, transcription: &CatalogEntry) -> Option<u64> {
-    add(
-        estimate(transcription, INPUT_AUDIO_SECONDS, 60, 1),
-        add(
-            estimate(
-                entry,
-                INPUT_AUDIO,
-                GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE.0,
-                1,
-            ),
-            estimate(
-                entry,
-                OUTPUT_AUDIO,
-                GPT_REALTIME_2_1_AUDIO_TOKENS_PER_MINUTE.1,
-                1,
-            ),
-        ),
-    )
 }
 
 pub fn live_minute(entry: &CatalogEntry) -> Option<u64> {

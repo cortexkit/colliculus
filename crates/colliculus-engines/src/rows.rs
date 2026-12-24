@@ -13,7 +13,6 @@ use cortexkit_role_media::{
     bias::BiasTerm,
     describe::{Engine as Fact, Kind},
     jobs::JobInput,
-    realtime::RealtimePurpose,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -187,10 +186,6 @@ pub struct EngineRow {
     pub path: String,
     pub rate_keys: Vec<String>,
     #[serde(default)]
-    pub purposes: Vec<cortexkit_role_media::realtime::RealtimePurpose>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcription_model: Option<String>,
-    #[serde(default)]
     pub knobs: FamilyKnobs,
 }
 
@@ -246,18 +241,6 @@ impl EngineRow {
         }
     }
 
-    /// Phone calls mint and observe sessions rather than submitting finite jobs.
-    pub fn realtime_adapter(
-        &self,
-        timeout: Duration,
-    ) -> Option<Arc<dyn crate::engine::realtime::RealtimeEngine>> {
-        if self.family == Family::Openai && self.engine.kind == Kind::Realtime {
-            Some(Arc::new(OpenAi::new().with_timeout(timeout)))
-        } else {
-            None
-        }
-    }
-
     /// The phone opens the media connection; this adapter manages the interaction and its passes.
     pub fn gemini_live_adapter(
         &self,
@@ -288,52 +271,27 @@ pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
     }
     let mut keys = BTreeSet::new();
     for row in &rows {
-        if row.engine.kind == Kind::Realtime && row.purposes.is_empty() {
-            return Err("realtime engine has no purposes".into());
-        }
         if row.family == Family::GeminiLive
-            && (row.purposes != [RealtimePurpose::VoiceFront]
-                || row.engine.provider != "google"
+            && (row.engine.provider != "google"
                 || crate::gemini_live::LiveModel::from_name(&row.engine.model).is_none()
                 || row.engine.local
                 || row.path != "interactions")
         {
-            return Err(
-                "Gemini Live is a remote Google Live 1 or Live Duplex 1 voice-front engine".into(),
-            );
+            return Err("Gemini Live is a remote Google Live 1 or Live Duplex 1 engine".into());
         }
         if row.family == Family::OpenaiLive
-            && (row.purposes != [RealtimePurpose::VoiceFront]
-                || row.engine.provider != "openai"
+            && (row.engine.provider != "openai"
                 || row.engine.model != crate::openai_live::MODEL
                 || row.engine.local
                 || row.path != crate::openai_live::PATH)
         {
-            return Err(
-                "GPT-Live is a remote OpenAI GPT-Live 1.2 voice-front engine on live/sessions"
-                    .into(),
-            );
-        }
-        // Live sessions transcribe both sides themselves, so neither needs a
-        // separate transcription model.
-        let needs_transcription = !matches!(row.family, Family::GeminiLive | Family::OpenaiLive)
-            && row.engine.kind == Kind::Realtime
-            && row.purposes.contains(&RealtimePurpose::VoiceFront);
-        if needs_transcription != row.transcription_model.is_some()
-            || row
-                .transcription_model
-                .as_ref()
-                .is_some_and(|model| model.trim().is_empty())
-        {
-            return Err(
-                "transcription model is required only for voice-front realtime rows".into(),
-            );
+            return Err("GPT-Live is a remote OpenAI GPT-Live 1.2 engine on live/sessions".into());
         }
         if !matches!(
             (row.family, &row.engine.kind),
             (
                 Family::Openai,
-                Kind::Transcribe | Kind::Image | Kind::StreamTranscribe | Kind::Realtime
+                Kind::Transcribe | Kind::Image | Kind::StreamTranscribe
             ) | (
                 Family::Gemini,
                 Kind::Transcribe | Kind::Synthesize | Kind::Image
@@ -408,14 +366,7 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
             family: Family::Openai,
             path: "fake".into(),
             rate_keys: vec!["rate.input_audio.per_second".into()],
-            purposes: if fact.kind == Kind::Realtime {
-                vec![RealtimePurpose::Dictation, RealtimePurpose::VoiceFront]
-            } else {
-                vec![]
-            },
             knobs: FamilyKnobs::default(),
-            transcription_model: (fact.kind == Kind::Realtime)
-                .then(|| "gpt-live-transcribe".into()),
         })
         .collect();
     let bases: BTreeMap<_, _> = rows

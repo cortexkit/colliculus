@@ -473,9 +473,11 @@ impl AttemptRunner {
                     tracing::warn!(job_id, status, "vendor cancel failed")
                 }
                 Ok(Err(CancelError::Refused)) => tracing::warn!(job_id, "vendor cancel refused"),
-                Ok(Err(CancelError::Unavailable)) => {
-                    tracing::warn!(job_id, "vendor cancel unavailable")
-                }
+                Ok(Err(CancelError::Unavailable(fault))) => tracing::warn!(
+                    job_id,
+                    reason = fault.map(|fault| fault.as_str()),
+                    "vendor cancel unavailable"
+                ),
                 Err(_) => tracing::warn!(job_id, "vendor cancel timed out"),
             }
         });

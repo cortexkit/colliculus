@@ -1,8 +1,8 @@
 use super::super::{
-    claims::{protocol_unsupported, TokenInput},
+    claims::{check_protocol, check_same_call, TokenInput},
     *,
 };
-use super::front::LiveFront;
+use super::{front::LiveFront, renewal::RenewalGate};
 use colliculus_core::{
     budget::LiveHold,
     realtime::{call_record_id, GeminiBinding, GeminiPass, GeminiPendingEnd, GeminiSetup},
@@ -14,6 +14,7 @@ use colliculus_engines::{
     rows::Family,
 };
 use cortexkit_role_media::usage::UsageCaller;
+use cortexkit_role_routing::account::AccountPin;
 
 pub(in crate::realtime::calls) struct PendingResources {
     /// The trust period the call's vendor address was read in.
@@ -22,82 +23,61 @@ pub(in crate::realtime::calls) struct PendingResources {
     // Extension still needs the live hold's request, but release belongs to the record.
     pub(super) hold: Option<LiveHold>,
     pub(super) fork: front::Fork,
+    pub(super) renewing: RenewalGate,
 }
 
 impl Calls {
-    /// Runs while holding the call's claim.
-    pub(in crate::realtime::calls) async fn issue_gemini(
+    /// A first request for this call id. Runs while holding the call's claim.
+    pub(in crate::realtime::calls) async fn fresh_gemini(
         self: &Arc<Self>,
         principal: &str,
-        input: TokenInput,
+        model: LiveModel,
+        input: &TokenInput,
+    ) -> Result<TokenAnswer, Refusal> {
+        check_protocol(&input.request, &CallProtocol::GeminiLive)?;
+        let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
+        let engine = self.gemini_engine(model)?;
+        let (record, front) = self.begin_gemini_token(principal, model, input).await?;
+        self.watch_gemini_pending(&record, engine.clone());
+        let record = self
+            .create_gemini_interaction(&record, &engine, &front)
+            .await?;
+        self.mint_gemini_pass(&record, &engine, &input.request, ttl_ms)
+            .await
+    }
+
+    /// A request for a recorded call, before or after `call_started`. It renews the
+    /// call's one admission, which nothing else does, and mints another pass for
+    /// the same interaction. Runs while holding the call's claim.
+    pub(in crate::realtime::calls) async fn repeat_gemini(
+        self: &Arc<Self>,
+        record: Record,
+        input: &TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         let request = &input.request;
-        let offers_gemini = request.offers_protocol(&CallProtocol::GeminiLive);
-        let model = LiveModel::from_name(&request.model);
-        if model.is_some() && !offers_gemini {
-            return Err(protocol_unsupported(
-                &CallProtocol::GeminiLive,
-                &request.model,
-            ));
+        let bound = binding(&record)?;
+        if record.terminal {
+            return Err(permanent("call_id_reuse"));
         }
-        let known = self.store.gemini_binding(principal, &request.call_id)?;
-        if known.is_none() && model.is_none() {
-            // A claimant can refuse before reserving a binding. Only then may a
-            // request for another protocol proceed without a Gemini binding.
-            return self
-                .issue_openai_token(
-                    principal,
-                    input.request,
-                    &input.lane,
-                    input.device,
-                    input.attribution,
-                )
-                .await;
+        let engine = live_model(&record).and_then(|model| self.gemini_engine(model));
+        if let (None, Ok(engine)) = (&bound.attached, &engine) {
+            // The timer that ends a lapsed call may be late. This request came
+            // after the lapse all the same, so it names a call that has ended.
+            self.check_gemini_pending(&record, engine)
+                .map_err(|error| {
+                    if error.code == "admission_lapsed" {
+                        permanent("call_id_reuse")
+                    } else {
+                        error
+                    }
+                })?;
         }
-        if !offers_gemini {
-            return Err(protocol_unsupported(
-                &CallProtocol::GeminiLive,
-                &request.model,
-            ));
-        }
+        check_same_call(&record, &bound.agent_id, &bound.purpose, request)?;
+        check_protocol(request, &CallProtocol::GeminiLive)?;
+        self.check_repeat_privacy(&record)?;
         let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
-        let (record, engine) = if let Some(record) = known {
-            let binding = binding(&record)?;
-            for (matches, field) in [
-                (request.model == record.usage.model, "model"),
-                (request.agent_id == binding.agent_id, "agent_id"),
-                (request.purpose == binding.purpose, "purpose"),
-            ] {
-                if !matches {
-                    return Err(super::super::super::audio::invalid(field));
-                }
-            }
-            gemini_bound(&record)?;
-            self.check_repeat_privacy(binding.purpose, &record)?;
-            let engine = self.gemini_engine(live_model(&record)?)?;
-            let record = if binding.attached.is_some() {
-                self.renew_gemini_admission(&record).await?
-            } else {
-                self.check_gemini_pending(&record, &engine)?;
-                record
-            };
-            (record, engine)
-        } else {
-            self.available(principal, &request.call_id)?;
-            self.check_purpose_model(request)?;
-            if request.purpose != RealtimePurpose::VoiceFront {
-                return Err(unsupported("model"));
-            }
-            let model = model.ok_or_else(|| unsupported("model"))?;
-            let engine = self.gemini_engine(model)?;
-            let (record, front) = self.begin_gemini_token(principal, model, &input).await?;
-            self.watch_gemini_pending(&record, engine.clone());
-            (
-                self.create_gemini_interaction(&record, &engine, &front)
-                    .await?,
-                engine,
-            )
-        };
+        let engine = engine?;
+        let record = self.renew_gemini_admission(&record, &engine).await?;
         self.mint_gemini_pass(&record, &engine, request, ttl_ms)
             .await
     }
@@ -137,7 +117,7 @@ impl Calls {
             .iter()
             .find(|row| row.family == Family::GeminiLive && row.engine.model == model.name())
             .ok_or_else(|| unsupported("model"))?;
-        self.check_privacy(request.purpose, row.engine.local)?;
+        self.check_privacy(row.engine.local)?;
         let provider = &row.engine.provider;
         let declared = self
             .inputs
@@ -184,11 +164,12 @@ impl Calls {
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, provider, model.name());
+            let (conversation, admission_id) = tokens::admission_ids(principal, &request.call_id);
             let route = AccountForRequest::new(
                 declared.account_provider,
                 model.name(),
-                &record_id,
-                format!("{record_id}/t/{}", uuid::Uuid::new_v4().simple()),
+                conversation,
+                admission_id,
             )
             .with_decision_id(&request.decision_id)
             .with_hold_wait_max_s(0);
@@ -220,7 +201,7 @@ impl Calls {
             let hold_id = hold.as_mut().and_then(LiveHold::take_hold_id);
             let setup = GeminiSetup {
                 agent_id: request.agent_id.clone(),
-                purpose: request.purpose,
+                purpose: request.purpose.clone(),
                 fork: fork.record(),
                 hold_id: hold_id.clone(),
             };
@@ -236,6 +217,7 @@ impl Calls {
                                 permit: Some(permit),
                                 hold: hold.take(),
                                 fork: fork.clone(),
+                                renewing: RenewalGate::default(),
                             },
                         );
                         (record, front)
@@ -244,7 +226,7 @@ impl Calls {
             match written {
                 Ok(record) => Ok(record),
                 Err(error) => {
-                    self.release(&admission).await;
+                    self.release(admission);
                     if let Some(hold_id) = hold_id {
                         let _ = self.budget.release(&hold_id).await;
                     }
@@ -412,9 +394,9 @@ impl Calls {
             expires_at_ms,
             record.admission.account.provider.clone(),
             record.usage.model.clone(),
+            CallProtocol::GeminiLive,
         )
         .with_connect_url(minted.connect_url.expose().into())
-        .with_protocol(CallProtocol::GeminiLive)
         .with_interaction_id(interaction_id.into()))
     }
 
@@ -461,7 +443,7 @@ impl Calls {
             .flatten()
     }
 
-    fn check_gemini_spend_bound(
+    pub(super) fn check_gemini_spend_bound(
         self: &Arc<Self>,
         record: &Record,
         engine: &Arc<dyn GeminiLiveEngine>,
@@ -486,9 +468,9 @@ impl Calls {
         let bound = pending_bound(&current)?;
         if self.now() >= bound {
             self.finish_gemini_setup(
-                &current,
+                &current.usage.record_id,
                 &mut pending,
-                engine,
+                Some(engine.clone()),
                 GeminiPendingEnd::AdmissionLapsed,
                 None,
             )?;
@@ -508,19 +490,22 @@ impl Calls {
         let mut pending = self.gemini_pending.lock().unwrap();
         let current = self.current_gemini(record)?;
         let bound = pending_bound(&current)?;
-        if self.now() >= bound {
-            self.finish_gemini_setup(
-                &current,
-                &mut pending,
-                engine,
+        let (reason, error) = if self.now() >= bound {
+            (
                 GeminiPendingEnd::AdmissionLapsed,
-                evidence,
-            )?;
-            Err(crate::realtime::admission_lapsed())
+                crate::realtime::admission_lapsed(),
+            )
         } else {
-            self.finish_gemini_setup(&current, &mut pending, engine, reason, evidence)?;
-            Err(error)
-        }
+            (reason, error)
+        };
+        self.finish_gemini_setup(
+            &current.usage.record_id,
+            &mut pending,
+            Some(engine.clone()),
+            reason,
+            evidence,
+        )?;
+        Err(error)
     }
 
     pub(super) fn current_gemini(&self, record: &Record) -> Result<Record, Refusal> {
@@ -532,32 +517,39 @@ impl Calls {
             .ok_or_else(storage)
     }
 
-    fn finish_gemini_setup(
+    /// Ends a call that was never attached. The caller holds the map's lock, which
+    /// attach and expiry take too, so only one of them gets the resources.
+    pub(super) fn finish_gemini_setup(
         self: &Arc<Self>,
-        record: &Record,
+        id: &str,
         pending: &mut HashMap<String, PendingResources>,
-        engine: &Arc<dyn GeminiLiveEngine>,
+        engine: Option<Arc<dyn GeminiLiveEngine>>,
         reason: GeminiPendingEnd,
         evidence: Option<AccountObserveRequest>,
     ) -> Result<(), Refusal> {
-        let id = &record.usage.record_id;
-        let permit = pending.get_mut(id).map(|p| &mut p.permit);
+        let mut resources = pending.get_mut(id);
+        let renewing = resources.as_ref().map(|held| held.renewing.clone());
         self.end_gemini_pending(
             id,
             reason,
             evidence,
-            permit.unwrap_or(&mut None),
-            Some(engine.clone()),
+            resources
+                .as_mut()
+                .map_or(&mut None, |held| &mut held.permit),
+            renewing,
+            engine,
         )?;
         pending.remove(id);
         Ok(())
     }
 
+    /// Ends the call when its admission lapses before `call_started`. Each repeat
+    /// can move that moment, so the bound is read again whenever it is reached.
     fn watch_gemini_pending(self: &Arc<Self>, record: &Record, engine: Arc<dyn GeminiLiveEngine>) {
         let record = record.clone();
         let service = self.clone();
         self.spawn(async move {
-            let bound = record.admission.pin.admission_valid_until_ms;
+            let mut bound = record.admission.pin.admission_valid_until_ms;
             loop {
                 if !service
                     .gemini_pending
@@ -567,20 +559,18 @@ impl Calls {
                 {
                     return;
                 }
-                let wait = bound.saturating_sub(service.now());
-                if wait == 0 {
+                if service.now() >= bound {
                     match service.check_gemini_pending(&record, &engine) {
-                        Ok(_) => {}
+                        Ok(renewed) => bound = renewed,
                         Err(error) if error.code == "storage_unavailable" => {}
                         Err(_) => return,
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(if wait == 0 {
-                    1_000
-                } else {
-                    wait.min(1_000)
-                }))
-                .await;
+                let wait = match bound.saturating_sub(service.now()) {
+                    0 => 1_000,
+                    left => left.min(1_000),
+                };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
             }
         });
     }
@@ -606,21 +596,27 @@ fn pending_bound(record: &Record) -> Result<u64, Refusal> {
     Ok(bound)
 }
 
+/// When the call's permission ends, from routing's latest answer. A request that
+/// is being answered while the call ends learns whether a lapse ended it.
 pub(super) fn gemini_bound(record: &Record) -> Result<u64, Refusal> {
-    let binding = binding(record)?;
     if record.terminal {
         return Err(
-            if binding.end_reason == Some(GeminiPendingEnd::AdmissionLapsed) {
+            if binding(record)?.end_reason == Some(GeminiPendingEnd::AdmissionLapsed) {
                 crate::realtime::admission_lapsed()
             } else {
                 permanent("call_id_reuse")
             },
         );
     }
-    Ok(if binding.attached.is_some() {
-        record.admission.pin.lease_valid_until_ms
+    pin_bound(record, &record.admission.pin)
+}
+
+/// Routing names two times: one for work that has not started, one for running work.
+pub(super) fn pin_bound(record: &Record, pin: &AccountPin) -> Result<u64, Refusal> {
+    Ok(if binding(record)?.attached.is_some() {
+        pin.lease_valid_until_ms
     } else {
-        record.admission.pin.admission_valid_until_ms
+        pin.admission_valid_until_ms
     })
 }
 

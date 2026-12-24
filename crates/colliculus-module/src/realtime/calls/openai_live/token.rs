@@ -3,10 +3,11 @@
 //! routing admission, the reserved record, the vendor create, the attach
 //! commit and the join of the server connection.
 
-use super::super::claims::{protocol_unsupported, TokenInput};
+use super::super::claims::{check_protocol, TokenInput};
 use super::{
     answer, binding, context::LiveStart, driver, ending::failure_of, offer_digest, LiveCall, *,
 };
+use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{call_record_id, OpenaiLiveAnswer, OpenaiLiveEnd, OpenaiLiveSetup};
 use colliculus_engines::openai_live::{
     create_url, join_url, CreateError, CreateRequest, JoinRequest, LiveConnection,
@@ -17,6 +18,10 @@ use cortexkit_role_media::usage::UsageCaller;
 /// before the call is given up (OpenAI's sideband guide: retry briefly).
 pub(super) const JOIN_WINDOW: Duration = Duration::from_secs(5);
 const JOIN_FIRST_RETRY: Duration = Duration::from_millis(250);
+
+/// The refusal for the caller, and for the log the code of the last attempt if it's
+/// known why OpenAI wasn't reached.
+type JoinError = Box<(Refusal, Option<&'static str>)>;
 
 /// The catalog facts a call needs before anything is held.
 struct Target {
@@ -36,40 +41,35 @@ impl Calls {
         input: &TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         let request = &input.request;
-        self.available(principal, &request.call_id)?;
-        // The token handler skips this check for requests routed by call, so
-        // a fresh request repeats it here, as Gemini's first request does.
-        self.check_purpose_model(request)?;
-        if request.purpose != RealtimePurpose::VoiceFront {
-            return Err(unsupported("model"));
-        }
-        if !request.offers_protocol(&CallProtocol::OpenAiLive) {
-            return Err(protocol_unsupported(
-                &CallProtocol::OpenAiLive,
-                &request.model,
-            ));
-        }
+        check_protocol(request, &CallProtocol::OpenAiLive)?;
         // A missing or malformed offer holds nothing and leaves the call id free.
         request
             .check_offer_sdp()
             .map_err(|_| cortexkit_role_media::errors::offer_sdp_invalid())?;
+        let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
         let engine = self.openai_live_engine()?;
-        let target = self.openai_live_target(request.purpose)?;
+        let target = self.openai_live_target()?;
         let (record, start) = self.begin_openai_live(principal, input, &target).await?;
-        self.create_openai_live(&record, &engine, &start, request, target.trust_id)
-            .await
+        let attached = self
+            .create_openai_live(&record, &engine, &start, request, target.trust_id)
+            .await?;
+        answer(
+            &attached,
+            binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
+            ttl_ms,
+        )
     }
 
     /// Row, the person's privacy choice, catalog entry, prices and declared
     /// credential binding.
-    fn openai_live_target(&self, purpose: RealtimePurpose) -> Result<Target, Refusal> {
+    fn openai_live_target(&self) -> Result<Target, Refusal> {
         let row = self
             .inputs
             .rows
             .iter()
             .find(|row| row.family == Family::OpenaiLive && row.engine.model == MODEL)
             .ok_or_else(|| unsupported("model"))?;
-        self.check_privacy(purpose, row.engine.local)?;
+        self.check_privacy(row.engine.local)?;
         let provider = row.engine.provider.clone();
         let declared = self
             .inputs
@@ -121,7 +121,6 @@ impl Calls {
             .reserve_token_budget(
                 principal,
                 request,
-                false,
                 &input.attribution,
                 crate::budget::gpt_live_minute(&target.entry),
             )
@@ -142,14 +141,11 @@ impl Calls {
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, &target.provider, MODEL);
-            let route = AccountForRequest::new(
-                &target.account_provider,
-                MODEL,
-                &record_id,
-                format!("{record_id}/t/{}", uuid::Uuid::new_v4().simple()),
-            )
-            .with_decision_id(&request.decision_id)
-            .with_hold_wait_max_s(0);
+            let (conversation, admission_id) = tokens::admission_ids(principal, &request.call_id);
+            let route =
+                AccountForRequest::new(&target.account_provider, MODEL, conversation, admission_id)
+                    .with_decision_id(&request.decision_id)
+                    .with_hold_wait_max_s(0);
             let admission =
                 tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
                     .await
@@ -178,7 +174,7 @@ impl Calls {
             let hold_id = hold.as_mut().and_then(LiveHold::take_hold_id);
             let setup = OpenaiLiveSetup {
                 agent_id: request.agent_id.clone(),
-                purpose: request.purpose,
+                purpose: request.purpose.clone(),
                 offer_sha256: offer_digest(request.offer_sdp.as_deref().unwrap_or_default()),
                 fork: fork.record(),
                 hold_id: hold_id.clone(),
@@ -191,7 +187,7 @@ impl Calls {
                         // Later notes carry only what is newer than the start.
                         let mut fork = fork.clone();
                         fork.tail = front::Tail {
-                            session: start.through_message.map(|_| fork.target.clone()),
+                            session: start.through_message.map(|_| fork.head.target.clone()),
                             through: start.through_message,
                             board_seq: start.board_seq,
                         };
@@ -210,7 +206,7 @@ impl Calls {
             match written {
                 Ok(record) => Ok((record, start)),
                 Err(error) => {
-                    self.release(&admission).await;
+                    self.release(admission);
                     if let Some(hold_id) = hold_id {
                         let _ = self.budget.release(&hold_id).await;
                     }
@@ -235,7 +231,7 @@ impl Calls {
         start: &LiveStart,
         request: &TokenRequest,
         trust_id: Option<String>,
-    ) -> Result<TokenAnswer, Refusal> {
+    ) -> Result<Record, Refusal> {
         let key_use = KeyUse::Send(trust_id.as_deref());
         let offer_sdp = request.offer_sdp.as_deref().unwrap_or_default();
         let url = create_url(&record.base_url).map_err(|_| unavailable())?;
@@ -277,10 +273,11 @@ impl Calls {
                 self.end_openai_live(record, end).await?;
                 return Err(refusal(outcome::failure(&error)));
             }
-            Err(CreateError::Unknown(_)) => {
+            Err(CreateError::Unknown(error)) => {
                 tracing::warn!(
                     call_id = request.call_id,
                     outcome = "unknown",
+                    reason = error.fault(),
                     "GPT-Live session create"
                 );
                 None
@@ -306,14 +303,13 @@ impl Calls {
             .join_openai_live(&attached, engine, &session_id, key_use)
             .await
         {
-            Ok(()) => answer(
-                &attached,
-                binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
-            ),
-            Err(error) => {
+            Ok(()) => Ok(attached),
+            Err(failed) => {
+                let (error, fault) = *failed;
                 tracing::warn!(
                     call_id = request.call_id,
                     outcome = "join_failed",
+                    reason = fault,
                     "GPT-Live server connection"
                 );
                 let mut end = failed_session();
@@ -366,6 +362,12 @@ impl Calls {
             let _ = live
                 .events
                 .send(WatchEvent::new(WatchType::Started, call_id, now));
+            // Routing learns that the admission's work started, as it does for
+            // every other call and stream. The call's release stops the retries.
+            let observations = Observations::new(&self.inputs);
+            let record = attached.clone();
+            let started = live.started.clone();
+            self.spawn(async move { observations.start(&record, started).await });
         }
         Ok(attached)
     }
@@ -379,7 +381,7 @@ impl Calls {
         engine: &Arc<dyn OpenaiLiveEngine>,
         session_id: &str,
         key_use: KeyUse<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), JoinError> {
         let connection = self
             .connect_openai_live(record, engine, session_id, JOIN_WINDOW, key_use)
             .await?;
@@ -392,7 +394,7 @@ impl Calls {
         let Some(live) = live else {
             // The call ended while joining; close the session it no longer owns.
             close(connection.sender().as_ref(), record).await;
-            return Err(permanent("call_id_reuse"));
+            return Err(Box::new((permanent("call_id_reuse"), None)));
         };
         let sender = connection.sender();
         *live.sender.lock().unwrap() = Some(sender.clone());
@@ -427,8 +429,10 @@ impl Calls {
         session_id: &str,
         window: Duration,
         key_use: KeyUse<'_>,
-    ) -> Result<Box<dyn LiveConnection>, Refusal> {
-        let url = join_url(&record.base_url, session_id).map_err(|_| unavailable())?;
+    ) -> Result<Box<dyn LiveConnection>, JoinError> {
+        let url =
+            join_url(&record.base_url, session_id).map_err(|_| Box::new((unavailable(), None)))?;
+        let mut fault = None;
         let deadline = tokio::time::Instant::now() + window;
         let mut backoff = JOIN_FIRST_RETRY;
         loop {
@@ -441,7 +445,10 @@ impl Calls {
                         session_id,
                     })
                     .await
-                    .map_err(|_| unavailable())
+                    .map_err(|error| {
+                        fault = error.fault();
+                        unavailable()
+                    })
             };
             match tokio::time::timeout_at(deadline, attempt).await {
                 Ok(Ok(connection)) => return Ok(connection),
@@ -449,13 +456,14 @@ impl Calls {
                 Ok(Err(_))
                     if !matches!(key_use, KeyUse::Cleanup) && self.inputs.catalog.withdrawn() =>
                 {
-                    return Err(tokens::availability(crate::catalog::WITHDRAWN_REASON));
+                    let refusal = tokens::availability(crate::catalog::WITHDRAWN_REASON);
+                    return Err(Box::new((refusal, fault)));
                 }
                 Ok(Err(_)) if tokio::time::Instant::now() + backoff < deadline => {
                     tokio::time::sleep(backoff).await;
                     backoff = backoff.saturating_mul(2);
                 }
-                _ => return Err(unavailable()),
+                _ => return Err(Box::new((unavailable(), fault))),
             }
         }
     }

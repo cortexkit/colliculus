@@ -5,12 +5,10 @@ use colliculus_module::{peers::fake::VaultReply, vault::ScopedCredential};
 use cortexkit_claustrum_client::ResolvedCredential;
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
-    realtime::{RealtimePurpose, TokenRequest},
     streams::{StreamAnswer, StreamRequest},
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
-use wiremock::MockServer;
 
 fn local_vendor(subject: &Harness, base: &str) {
     apply(
@@ -95,21 +93,14 @@ async fn production_assembly_without_vendor_injection_uses_openai() {
     .await
     .unwrap();
     subject
-        .configure_engines(
-            [Kind::StreamTranscribe, Kind::Realtime]
-                .into_iter()
-                .map(|kind| {
-                    Engine::new(
-                        kind,
-                        "openai".into(),
-                        "gpt-live-transcribe".into(),
-                        false,
-                        vec!["audio/L16;rate=24000;channels=1".into()],
-                        LatencyClass::Realtime,
-                    )
-                })
-                .collect(),
-        )
+        .configure_engines(vec![Engine::new(
+            Kind::StreamTranscribe,
+            "openai".into(),
+            "gpt-live-transcribe".into(),
+            false,
+            vec!["audio/L16;rate=24000;channels=1".into()],
+            LatencyClass::Realtime,
+        )])
         .await
         .unwrap();
     subject
@@ -124,33 +115,10 @@ async fn production_assembly_without_vendor_injection_uses_openai() {
     let routing = RecordingRoutingPeer::new();
     routing.set_admission_ttl_ms(60_000);
     subject
-        .configure_peers(routing.clone(), RecordingVendor::new())
+        .configure_peers(routing, RecordingVendor::new())
         .await
         .unwrap();
-    let http = MockServer::start().await;
-    local_vendor(&subject, &http.uri());
     let handler = subject.handler().await;
-    let request = TokenRequest::new(
-        "invented-call".into(),
-        "agent".into(),
-        RealtimePurpose::Dictation,
-        "gpt-live-transcribe".into(),
-        "invented-decision".into(),
-    );
-    let reply = handler
-        .request_as(
-            "alice",
-            &serde_json::to_vec(&json!({"method":"realtime.token","params":request})).unwrap(),
-        )
-        .await;
-    // A realtime token must give its client an HTTPS connect URL. The computer
-    // transcription stream opens its own socket, so it can use the loopback WebSocket below.
-    assert!(
-        matches!(reply, HandlerOutcome::ErrorWithDetail { code, .. } if code == "engine_unavailable")
-    );
-    assert!(http.received_requests().await.unwrap().is_empty());
-    assert!(routing.calls().is_empty());
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     local_vendor(
         &subject,

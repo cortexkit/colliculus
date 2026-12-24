@@ -51,8 +51,6 @@ pub struct AssemblyInputs {
     /// Vendor-only overrides for in-process conformance; startup always supplies None.
     pub stream_engines:
         Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::stream::StreamEngine>>>,
-    pub realtime_engines:
-        Option<BTreeMap<EngineKey, Arc<dyn colliculus_engines::engine::realtime::RealtimeEngine>>>,
     /// Session-bound core and runner peers for the voice front.
     pub voice_front: Option<crate::realtime::VoiceFrontInputs>,
     pub rows: Vec<EngineRow>,
@@ -129,7 +127,6 @@ fn assemble_services(
         context,
         engines,
         stream_engines,
-        realtime_engines,
         rows,
         catalog,
         facts: _,
@@ -151,8 +148,7 @@ fn assemble_services(
     })?
     .with_media_rules(media_rules.clone())
     .with_budget(budget.clone())
-    .with_adapters(realtime_engines);
-    let calls = calls.with_voice_front(voice_front);
+    .with_voice_front(voice_front);
     let calls = Arc::new(calls);
     let streams = Arc::new(
         crate::realtime::Streams::new(crate::realtime::StreamInputs {

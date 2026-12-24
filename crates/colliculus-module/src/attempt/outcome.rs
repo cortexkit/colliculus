@@ -70,6 +70,13 @@ pub(crate) fn refusal(value: Refusal) -> Failure {
 pub(crate) fn failure(error: &EngineFailure) -> Failure {
     match error {
         EngineFailure::Passthrough(failure) => failure.clone(),
+        // `add_fault` gives the reason to the log.
+        EngineFailure::NoConnection(_) => failure(&EngineFailure::Classified {
+            outcome: ClassifiedOutcome::Unavailable,
+            message: String::new(),
+            provider_code: None,
+            retry_after_ms: None,
+        }),
         EngineFailure::Classified {
             outcome,
             provider_code,
@@ -134,6 +141,14 @@ pub(crate) fn failure(error: &EngineFailure) -> Failure {
             }
             failure
         }
+    }
+}
+
+/// Adds to a refusal that is only logged whose fault it was that the provider wasn't
+/// reached, if it's known. The caller's answer never says it.
+pub(crate) fn add_fault(logged: &mut Refusal, error: &EngineFailure) {
+    if let Some(fault) = error.fault() {
+        logged.detail.members.insert("reason".into(), fault.into());
     }
 }
 

@@ -53,18 +53,20 @@ impl Calls {
             let current = self.current_gemini(&record)?;
             if binding(&current)?.attached.is_none() {
                 let id = &current.usage.record_id;
-                let resources = pending.get_mut(id);
-                self.end_gemini_pending(
+                self.finish_gemini_setup(
                     id,
-                    GeminiPendingEnd::CallEnded,
-                    None,
-                    resources.map_or(&mut None, |resources| &mut resources.permit),
+                    &mut pending,
                     live_model(&current)
                         .and_then(|model| self.gemini_engine(model))
                         .ok(),
+                    GeminiPendingEnd::CallEnded,
+                    None,
                 )?;
-                pending.remove(id);
-                return Ok(CallEndedAnswer::new(request.call_id, CallStatus::Ended));
+                // The stored answer says so when a restart had ended the call.
+                return self
+                    .store
+                    .call_ended_answer(&current.usage.principal, &request.call_id)?
+                    .ok_or_else(storage);
             }
         }
         self.commit_gemini_end(&record, GeminiEnd::Phone(&request))?
@@ -102,7 +104,8 @@ impl Calls {
                 live.finish(&answer, committed.usage.finished_at_ms);
             }
             drop(attached);
-            self.resume_gemini_duties_with_live(committed, engine, live);
+            let renewing = live.as_ref().map(|live| live.renewing.clone());
+            self.resume_ended_gemini_duties(committed, engine, live, renewing);
         }
         Ok(Some(answer))
     }

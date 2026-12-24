@@ -19,6 +19,7 @@ use crate::{
         EngineCredential, EngineFailure,
     },
     openai::common,
+    tls,
 };
 
 const MAX_REPLY_BYTES: usize = 256 * 1024;
@@ -59,6 +60,20 @@ pub(super) fn status_failure(status: StatusCode) -> EngineFailure {
 
 fn definite_refusal(status: StatusCode) -> bool {
     status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT
+}
+
+/// Logs why Google wasn't reached, if it's known: the caller of the module only
+/// hears that the provider is unavailable.
+fn not_sent(request: &'static str, error: &reqwest::Error) -> EngineFailure {
+    let failure = tls::no_connection(error, failure(Outcome::Unavailable));
+    if let Some(reason) = failure.fault() {
+        tracing::warn!(
+            request,
+            reason,
+            "Google wasn't reached for a Gemini Live request"
+        );
+    }
+    failure
 }
 
 /// Logs which field Google objected to, since the status alone says nothing
@@ -222,7 +237,7 @@ impl GeminiLiveEngine for GeminiLive {
             }))
             .send()
             .await
-            .map_err(|_| CreateError::Unknown(failure(Outcome::Unavailable)))?;
+            .map_err(|error| CreateError::Unknown(not_sent("create", &error)))?;
         let status = response.status();
         if definite_refusal(status) {
             log_refusal("create", response).await;
@@ -279,7 +294,7 @@ impl GeminiLiveEngine for GeminiLive {
             .json(&json!({"expire_time": expire_time.to_rfc3339_opts(SecondsFormat::Secs, true)}))
             .send()
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|error| not_sent("mint", &error))?;
         let status = response.status();
         if !status.is_success() {
             log_refusal("mint", response).await;
@@ -339,7 +354,7 @@ impl GeminiLiveEngine for GeminiLive {
             // Transport diagnostics must not print the revoke suffix in the path.
             .with_subscriber(tracing::subscriber::NoSubscriber::default())
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|error| tls::no_connection(&error, failure(Outcome::Unavailable)))?;
         match response.status() {
             status if status.is_success() => Ok(()),
             // Cleanup can resume after Google accepted a revoke but before it was recorded.

@@ -35,8 +35,8 @@ The set covers:
   the camera time in `video_ms`. Generation checks their usage records: billed
   `input_video` seconds and a complete record with it, no `input_video` and an
   incomplete record without it.
-- `call_ended_video_other_protocol`: `video_ms` on an `openai_realtime` call
-  is refused `invalid_params` naming `video_ms`.
+- `call_ended_video_other_protocol`: `video_ms` on a `gemini_live` call is
+  refused `invalid_params` naming `video_ms`.
 - `watch_started`, `watch_tool_call_ask` and `watch_ended`: the watch events
   of one call. The `tool_call` follows the vendor's request for help
   (`session.delegation.created`) about the person's words, delivered on the

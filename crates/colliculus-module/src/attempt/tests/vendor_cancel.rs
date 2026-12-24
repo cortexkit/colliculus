@@ -1,10 +1,12 @@
 use super::*;
-use colliculus_engines::engine::{CancelError, CancelSlot};
+use crate::logging::tests::{in_fresh_process, Capture};
+use colliculus_engines::engine::{CancelError, CancelSlot, Fault};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::sync::Notify;
+use tracing_subscriber::prelude::*;
 use wiremock::{
     matchers::{method, path},
     Mock, MockServer, ResponseTemplate,
@@ -72,7 +74,7 @@ impl Engine for QueuedEngine {
                 .put(url)
                 .send()
                 .await
-                .map_err(|_| CancelError::Unavailable)?;
+                .map_err(|_| CancelError::Unavailable(None))?;
             assert_eq!(response.status().as_u16(), 202);
             got_reply.store(true, Ordering::SeqCst);
             Ok(())
@@ -194,4 +196,59 @@ async fn both_job_deadline_and_vendor_timeout_queue_a_vendor_cancel() {
         f.services.jobs.shutdown().await.unwrap();
         assert!(engine.got_reply.load(Ordering::SeqCst));
     }
+}
+
+/// Leaves a cancel behind whose connection fails at the proxy.
+#[derive(Default)]
+struct UnreachableEngine(Notify);
+
+#[async_trait]
+impl Engine for UnreachableEngine {
+    async fn decoded_duration_ms(&self, _: &EngineRequest) -> Result<u64, Refusal> {
+        Ok(1_000)
+    }
+
+    async fn run_with_cancel(
+        &self,
+        _: EngineRequest,
+        slot: &CancelSlot,
+    ) -> Result<EngineReport, Refusal> {
+        slot.register(async { Err(CancelError::Unavailable(Some(Fault::ProxyUnreachable))) });
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_vendor_cancel_logs_whose_fault_it_was() {
+    if !in_fresh_process(
+        "attempt::tests::vendor_cancel::a_failed_vendor_cancel_logs_whose_fault_it_was",
+    ) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let engine = Arc::new(UnreachableEngine::default());
+    let f = Fixture::new(engine.clone(), "openai", false, Config::default()).await;
+    let id = f.submit().await;
+    tokio::time::timeout(Duration::from_secs(3), engine.0.notified())
+        .await
+        .unwrap();
+    f.services
+        .jobs
+        .cancel("alice", CancelRequest::new(id.clone()))
+        .await
+        .unwrap();
+    f.services.jobs.shutdown().await.unwrap();
+    let lines = capture.0.lock().unwrap();
+    let line = lines
+        .iter()
+        .find(|line| {
+            line.get("message")
+                .is_some_and(|text| text == "vendor cancel unavailable")
+        })
+        .expect("the failed cancel is logged");
+    assert_eq!(line["job_id"], id);
+    assert_eq!(line["reason"], "proxy_unreachable");
 }

@@ -278,7 +278,6 @@ impl Bootstrap {
         let lane = crate::realtime::Lane::new(
             std::num::NonZeroUsize::new(config.realtime_concurrency)
                 .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
-            clock.clone(),
         );
         let budget = crate::budget::with_consumer(consumer.clone(), options.clone());
         let (services, image_lane) = super::assembly::assemble_with_image_lane(
@@ -307,7 +306,6 @@ impl Bootstrap {
                     }),
                 }),
                 stream_engines: None,
-                realtime_engines: None,
                 store: store.clone(),
                 clock: clock.clone(),
                 routing: routing.clone(),

@@ -35,8 +35,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
 
       - name: Test the release scripts
         run: |
@@ -49,7 +49,7 @@ jobs:
         run: |
           revision=$(git rev-parse HEAD)
           [[ "$revision" == "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 \
+          version=$(cargo +1.100.1 metadata --locked --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "colliculus-module"))')
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the ck-colliculus crate version $version"
@@ -117,7 +117,9 @@ jobs:
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       RUST_TARGET: ${{ matrix.host }}
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.host }}
+      # A fixed version, so a Rust release can't change or stop ours. CI builds with
+      # the newest one; raise this when that has been green for a while.
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.host }}
     defaults:
       run:
         shell: bash
@@ -306,7 +308,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
-            --title "Colliculus $GITHUB_REF_NAME" --generate-notes
+            --title "Voice and Media (Colliculus) ${GITHUB_REF_NAME#v}" --generate-notes
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)

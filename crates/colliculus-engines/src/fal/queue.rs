@@ -54,7 +54,10 @@ impl Fal {
         if let Some(body) = body {
             builder = builder.json(body);
         }
-        builder.send().await.map_err(|_| CancelError::Unavailable)
+        builder
+            .send()
+            .await
+            .map_err(|error| CancelError::Unavailable(crate::tls::fault(&error)))
     }
 
     async fn queue_reply(

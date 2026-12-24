@@ -201,7 +201,6 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             )
             .await
             .unwrap();
-        until(|| f.vendor.row().renewal_sequence == 1).await;
         let (report, billed) = probe_for(model, 9);
         let mut usage = report.usage;
         if !completed {
@@ -221,11 +220,6 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
 
         let calls = restart(&f, &vendor);
         calls.recover().await.unwrap();
-        assert!(
-            calls.recovery.lock().unwrap().is_empty(),
-            "Gemini must not queue an OpenAI hangup"
-        );
-        calls.settled();
         let committed = f.vendor.row();
         assert!(
             committed.terminal,
@@ -258,6 +252,22 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
         let cleaned = f.vendor.row();
         assert_eq!(binding(&cleaned).ended_answer.as_ref(), Some(answer));
         assert_terminal_replay(&calls, &cleaned).await;
+        // The ended call can neither be attached again nor get another pass.
+        let mut other = start(&pass, pass.interaction_id.as_deref().unwrap());
+        other.token_ref = "invented-other-reference".into();
+        assert_eq!(
+            calls.started(PRINCIPAL, other).await.unwrap_err().code,
+            "call_id_reuse"
+        );
+        assert_eq!(
+            calls
+                .token(PRINCIPAL, request(), &f.lane)
+                .await
+                .unwrap_err()
+                .code,
+            "call_id_reuse"
+        );
+        assert_eq!(f.usage_count(), 1);
         calls.shutdown().await;
     }
 }
@@ -338,6 +348,13 @@ async fn gemini_startup_ends_pending_binding_with_recorded_credential_and_fork_o
         binding(&f.vendor.row()).end_reason,
         Some(GeminiPendingEnd::ModuleRestarted)
     );
+    for _ in 0..2 {
+        let answer = calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+            .unwrap();
+        assert_eq!(answer.failure.unwrap().code, "module_restarted");
+    }
     assert_eq!(
         calls
             .token(PRINCIPAL, request_for(model), &f.lane)
@@ -385,7 +402,7 @@ async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_t
     f.f.clock.0.store(bound, Ordering::SeqCst);
     assert_eq!(
         f.token(request_for(model)).await.unwrap_err().code,
-        "admission_lapsed"
+        "call_id_reuse"
     );
     until(|| {
         let row = f.vendor.row();
@@ -421,7 +438,7 @@ async fn gemini_startup_resumes_busy_cancel_without_releasing_a_lapsed_binding_t
             .await
             .unwrap_err()
             .code,
-        "admission_lapsed"
+        "call_id_reuse"
     );
     calls.shutdown().await;
 }
@@ -471,7 +488,6 @@ async fn recover_terminal(receipt: Receipt) {
     let vendor = CleanupVendor::install(&f, false);
     f.token(request()).await.unwrap();
     super::reports::attach(&f).await;
-    until(|| f.vendor.row().renewal_sequence == 1).await;
     assert_eq!(report(&f.f.calls, 1, probe(1).usage), 1);
     let before = f.vendor.row();
     let id = &before.usage.record_id;

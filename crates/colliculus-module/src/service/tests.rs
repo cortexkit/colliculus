@@ -53,7 +53,6 @@ async fn queued_cancel_finishes_admission_before_answer_and_never_renews_or_reco
     let services = assemble(AssemblyInputs {
         voice_front: None,
         stream_engines: None,
-        realtime_engines: None,
         store,
         clock: Arc::new(PeerClock(peer.clone())),
         routing: Arc::new(RoutingPeerFake::new(peer.clone()).client()),
@@ -634,10 +633,6 @@ fn expected_consumer_slot() -> Value {
         json!({"name": "colliculus.agent.video", "kind": "video", "selectors": ["colliculus"]}),
         json!({"name": "colliculus.agent.speech", "kind": "synthesize", "selectors": ["colliculus"]}),
         json!({"name": "colliculus.agent.transcription", "kind": "transcribe", "selectors": ["colliculus"]}),
-        // Each token consumer is held to its own engine, so routing can't hand
-        // dictation the voice model or the reverse; both are kind `realtime`.
-        json!({"name": "colliculus.dictation_token", "kind": "realtime", "selectors": ["callosum"],
-            "ladder": ["openai-platform/gpt-live-transcribe", "openai/gpt-live-transcribe"]}),
         json!({"name": "colliculus.voice_front_token", "kind": "realtime", "selectors": ["callosum"],
             "ladder": ["openai-platform/gpt-live-1.2", "openai/gpt-live-1.2"]}),
     ]})
@@ -723,7 +718,7 @@ fn expected_gemini_consumer_slot(model: &str) -> Value {
 }
 
 /// With GPT-Live in the inventory, the voice-front ladder still follows the
-/// call model alone, and the dictation ladder never changes.
+/// call model alone.
 #[test]
 fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
     use colliculus_engines::rows::compiled_rows;
@@ -780,7 +775,7 @@ fn an_unset_call_model_declares_the_gpt_live_voice_front_ladder() {
             voice["ladder"],
             json!(["openai-platform/gpt-live-1.2", "openai/gpt-live-1.2"])
         );
-        assert!(!declared.to_string().contains("gpt-realtime-2.1"));
+        assert!(!declared.to_string().contains("dictation"));
     }
 }
 

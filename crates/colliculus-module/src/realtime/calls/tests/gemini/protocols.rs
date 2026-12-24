@@ -30,14 +30,12 @@ async fn fresh_gpt_live_request_holds_admits_and_creates_nothing() {
     assert_eq!(error.code, "protocol_unsupported");
     assert_eq!(error.detail.members["protocol"], "openai_live");
     assert_eq!(error.detail.members["model"], LIVE_MODEL);
-    // The handler skips its purpose check for requests routed by call, so the
-    // GPT-Live path refuses another purpose with that check's own refusal.
     let mut dictation = live_request(vec![CallProtocol::OpenAiLive]);
-    dictation.purpose = RealtimePurpose::Dictation;
+    dictation.purpose = RealtimePurpose::new("dictation");
     let error = routed_token(&handler, dictation).await.unwrap_err();
     assert_eq!(
         (error.code.as_str(), field(&error)),
-        ("unsupported", "model")
+        ("unsupported", "purpose")
     );
     // An offered request without a usable offer is refused before anything
     // is held; with one, this fixture has no GPT-Live engine row, so the
@@ -73,21 +71,15 @@ async fn gemini_call_turns_away_gpt_live_requests_and_video_time() {
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     let handler = f.handler(60_000).await;
     routed_token(&handler, request()).await.unwrap();
-    let error = routed_token(&handler, live_request(vec![CallProtocol::OpenAiLive]))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "protocol_unsupported");
-    assert_eq!(error.detail.members["protocol"], "gemini_live");
-    let error = routed_token(
-        &handler,
-        live_request(vec![CallProtocol::OpenAiLive, CallProtocol::GeminiLive]),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "model")
-    );
+    for offered in [
+        vec![CallProtocol::OpenAiLive],
+        vec![CallProtocol::OpenAiLive, CallProtocol::GeminiLive],
+    ] {
+        let error = routed_token(&handler, live_request(offered))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "call_id_reuse");
+    }
     assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
     assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
@@ -136,11 +128,7 @@ async fn concurrent_gemini_and_gpt_live_first_requests_create_once() {
     f.vendor.create_release.notify_one();
     let (first, live) = tokio::join!(first, live);
     first.unwrap();
-    let error = live.unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "model")
-    );
+    assert_eq!(live.unwrap_err().code, "call_id_reuse");
     assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     f.f.calls.shutdown().await;

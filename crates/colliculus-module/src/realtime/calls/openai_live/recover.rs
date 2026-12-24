@@ -19,7 +19,7 @@ impl Calls {
         record: Record,
     ) -> Result<(), Refusal> {
         if record.terminal {
-            self.resume_openai_live_teardown(record, Some(EndTranscript::lost()));
+            self.resume_openai_live_teardown(record, Some(EndTranscript::lost()), None);
             return Ok(());
         }
         let attached = binding(&record)?.attached.clone();
@@ -40,7 +40,7 @@ impl Calls {
                 .store
                 .end_openai_live(&record.usage.record_id, end, now)?;
             if first {
-                self.resume_openai_live_teardown(ended, None);
+                self.resume_openai_live_teardown(ended, None, None);
             }
             return Ok(());
         };

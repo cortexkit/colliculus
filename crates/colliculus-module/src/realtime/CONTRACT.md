@@ -1,11 +1,11 @@
 # Realtime contract facts
 
-Registry sources inspected: `cortexkit-role-media-0.1.11`,
-`cortexkit-role-media-conformance-0.2.8`, `cortexkit-role-routing-0.7.28`
-and `subc-client-rs-0.38.5`; for `media.privacy.enforced` and the kit cases,
-`cortexkit-role-media-0.2.3` and `cortexkit-role-media-conformance-0.2.20`. Paths below are relative to those unpacked
-registry crate directories, not to a source checkout. Owner resolutions are
-explicitly distinguished from registry facts.
+Registry sources inspected: `cortexkit-role-media-0.3.0`,
+`cortexkit-role-media-conformance-0.3.0`, `cortexkit-role-routing-0.10.7`
+and `subc-client-rs-0.38.5`. An entry that names an older version was read there
+and still holds. Paths below are relative to those unpacked registry crate
+directories, not to a source checkout. Owner resolutions are explicitly
+distinguished from registry facts.
 
 **Transport is supported.** Media 0.1.9 uses an open `media.stream_transcribe`
 request and ordinary, individually answered `media.stream_audio` requests,
@@ -15,27 +15,47 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Sources: `cortexkit-role-media-conformance-0.2.20/src/checks.rs` (`CASES` and
-`STREAM_REALTIME_CASES`), `src/checks/gemini_live.rs`,
-`src/checks/openai_live.rs` and `src/checks/privacy.rs`. All cases run through the production assembly
-with vendor, core and runner boundaries scripted. The harness declares the
-`openai_live` model `gpt-live-1.2` so the kit's `openai_live` cases run; its
-GPT-Live sessions are created on, and closed at, the kit's `RecordingVendor`.
-No case is expected to fail: every kit case must pass. The kit test keeps an
-expected-failure list in the code equal to the entries listed here (there are
-none) and fails if a listed case passes, so a case may only be listed here
-with what it needs while its path is not built yet.
+Sources: `cortexkit-role-media-conformance-0.3.0/src/checks.rs` (`CASES` and
+`STREAM_REALTIME_CASES`), `src/checks/live_calls.rs`,
+`src/checks/gemini_live.rs`, `src/checks/openai_live.rs` and
+`src/checks/privacy.rs`. All cases run through the production assembly with
+vendor, core and runner boundaries scripted. The harness declares the
+`gemini_live` model `gemini-live-1` and the `openai_live` model `gpt-live-1.2`,
+so the kit runs every call case on both protocols; the GPT-Live sessions are
+created on, and closed at, the kit's `RecordingVendor`. The kit takes one model
+per protocol, so the stream and realtime cases run a second time with
+`gemini-live-duplex-1` in place of `gemini-live-1`, with the same outcomes.
+The kit test keeps an expected-failure list in the code equal to the entries
+listed here and fails if a listed case passes, so an entry goes as soon as its
+reason does:
+
+- `call_usage_per_billed_model`: the kit scripts token counts and a second billed
+  model for the `openai_live` call. GPT-Live reports only seconds and bills one
+  model, and the contract asks for a companion record only when a second model
+  billed something. It passes on `gemini_live`.
+- `call_usage_duplicate_model`: the same, for the same steps.
+- `stream_realtime_admission_lifecycle`: this kit wants a new admission for every
+  `gemini_live` token request. Colliculus makes one per call and renews it on every
+  repeat, as media contract 0.3.1 says, because the interaction belongs to the first
+  account's key. The stream and `openai_live` parts pass on their own.
+- `call_end_writes_one_record`: after a restart the ended answer carries the
+  failure `module_restarted`, on both protocols. This kit expects none; media
+  contract 0.3.1 asks for it.
+- `ended_call_never_reattaches`: the same answer, for the same steps.
+- `call_ended_unrecorded`: ending a `gemini_live` call that never attached sends
+  `run_finished` for its admission. This kit expects no routing request; media
+  contract 0.3.1 allows one. It passes on `openai_live`.
 
 `NotApplicable` is never an expected failure.
-Kit 0.2.6 adds `stream_audio_before_open`, `stream_audio_open_grace` and
-`stream_audio_ended_no_grace`; `stream_audio_invalid_data` also checks invalid
-base64 and oversize retries against exact cumulative limits. All four run
-through the production stream service, with only the vendor boundary scripted.
+`stream_audio_before_open`, `stream_audio_open_grace` and
+`stream_audio_ended_no_grace` check the open grace; `stream_audio_invalid_data`
+also checks invalid base64 and oversize retries against exact cumulative limits.
+All four run through the production stream service, with only the vendor boundary scripted.
 
 ## 2. Kit hooks and vendor seam
 
-Sources: `cortexkit-role-media-conformance-0.2.7/src/subject.rs:118-308` and
-`src/peers.rs:97-137`.
+Sources: `cortexkit-role-media-conformance-0.3.0/src/subject.rs` and
+`src/peers.rs`.
 
 The available `MediaSubject` hooks are:
 
@@ -63,32 +83,35 @@ The available `MediaSubject` hooks are:
 body, and records `closed`; restart closes without an answer. `ScriptStep`
 includes `Partial`, `Final`, `Failure`, `Pause`, `Output` and `Progress`;
 `Script` supplies measurements, vendor request id, decoded duration and speech
-check. `RecordingVendor::open_session(session, token_ref, usage)` supplies the
-synthetic binding/usage; `session` reads it back. `push_tool_call` and
-`take_tool_calls` supply watch notifications. Adapter-hook errors must not
-become wire refusals.
-
-The new hooks have default unsupported implementations. They describe the
-available seam, not a claim that the production assembly
-already connects the recording peer to a live engine.
+check. `RecordingVendor::create_live_session(offer_sdp)` opens a GPT-Live
+session, `script_live_usage` sets what the vendor reports for it,
+`close_live_session` closes it and `live_sessions` reads them all back.
+Adapter-hook errors must not become wire refusals.
 
 ## 3. Voice-front readiness
 
-Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:23-53,462-488` and
-`src/realtime.rs:1-18`; `cortexkit-role-media-conformance-0.2.7/src/subject.rs:196-204`.
+Source: `cortexkit-role-media-0.3.0/CONTRACT.md` (`media.realtime.token`).
 
-Media defines closed purposes `voice_front` and `dictation`, and permanent
-`front_unavailable {reason}` with an open reason string. Production declares
-`voice-front/v1`. After reader, reuse, member, purpose/model, catalog, price
-and credential checks, voice-front tokens locate the head and describe its
-runner. No head gives `no_head`, missing `fork_answer` gives `fork_unsupported`,
-as does a prepare the runner refuses with `fork_unsupported` (a head that can't
-fork in its current state), and any other refused prepare gives `fork_refused`.
-A transport, timeout or failure to
-build the agent's front context pack is transient `vendor_unavailable` with a
-5,000 ms retry hint. A failed or refused summary, chunk-line or board read only
-leaves that part out of the pack. None holds
-a lane slot or admission. Dictation skips the core and runner readiness work.
+The only purpose is `voice_front`; purposes are open strings, and any other one,
+`dictation` included, is a permanent `unsupported {field: "purpose"}` where the
+members are checked. Refusals before readiness come in the order of entry 5.
+After catalog, price and credential checks a token request locates the head and
+describes its runner. No head gives `front_unavailable {reason: "no_head"}`,
+missing `fork_answer` gives `fork_unsupported`, as does a prepare the runner
+refuses with `fork_unsupported` (a head that can't fork in its current state),
+and any other refused prepare gives `fork_refused`. A transport, timeout or
+failure to build the agent's front context pack is transient
+`vendor_unavailable` with a 5,000 ms retry hint. A failed or refused summary,
+chunk-line or board read only leaves that part out of the pack. None holds a lane
+slot or admission.
+
+During a call, on both protocols, `calls/call_fork.rs` replaces the fork before
+the next question once the agent has finished a turn or its head has moved. It
+also replaces it when a question is refused with `fork_ended`, `unknown_fork` or
+`fork_base_unavailable`: those are all the refusals that mean this fork answers
+no new question (`cortexkit-role-llm-runner-0.10.14/CONTRACT.md`, section 9.20).
+Every fork is on the call's record before it is asked. If
+no new one can be prepared, the old one answers.
 
 ## 4. SDK transport and watch wire shape
 
@@ -193,23 +216,27 @@ the audio cap is on decoded data, not its base64 representation.
   seq may be retried with valid data. This is distinct from crossing a
   cumulative engine limit, which ends the stream (entry 9).
 - Token: admit owner/context readers first, otherwise `unknown_agent` without
-  any read/admission; then `call_id_reuse`; then members (decision required,
-  unsupported model names `model`); then purpose/model compatibility, the
-  protocol and, on `openai_live`, the offer; then `privacy_local_only` when the
-  person keeps this kind of media on their devices (`stream_transcribe` for
-  dictation, `realtime` for calls), without consuming the call id; then catalog,
-  all row prices (including the row's transcription model), credential and
-  voice-front readiness (entry 3); then lane capacity, admission and mint.
-  A repeat passes the same privacy check on every protocol, before a recorded
-  `openai_live` answer is returned or a `gemini_live` pass is renewed. The
-  refused repeat ends nothing: the running call goes on (`media.privacy.enforced`).
+  any read/admission; then `call_id_reuse` for an ended call; then members
+  (decision required, an unknown purpose names `purpose`, an unsupported model
+  names `model`); then, on a repeat for a recorded call, another `model`,
+  `agent_id` or `purpose` is a permanent `call_id_reuse` and the call goes on;
+  then the protocol (an absent or empty `protocols` offers none) and, on
+  `openai_live`, the offer; then `privacy_local_only` when the person keeps calls
+  on their devices, without consuming the call id; then catalog, all row prices,
+  credential and voice-front readiness (entry 3); then lane capacity, admission
+  and the vendor create. A repeat passes the same privacy check on every
+  protocol, before a recorded `openai_live` answer is returned or a `gemini_live`
+  pass is renewed. The refused repeat ends nothing: the running call goes on
+  (`media.privacy.enforced`).
 - Packs: `context.for_agent` names all six kinds, with `remote_allowed` and
   `bias_remote: false` for a kind the person set no rule for. Pack and refusal
   read the rule through one function, because apps read a missing kind as
   `local_only`.
 - Attach: first replay equal recorded requests, otherwise recorded/ended calls
-  give `call_id_reuse`; then authenticate and check call/principal/expiry;
-  then confirm vendor binding. Entry 6 gives the outcomes.
+  give `call_id_reuse`; then authenticate and check call/principal/expiry
+  (`token_call_mismatch`); then the vendor's id must be the recorded one
+  (`vendor_call_mismatch`). Only `gemini_live` has `call_started`; an
+  `openai_live` call is attached by the vendor create.
 - End: idempotent ended answer; unknown calls write/release nothing but are
   remembered ended, preventing a token/attach for at least 3,600 seconds.
 - Watch: admit only the recorded call's principal; otherwise `unknown_call`.
@@ -218,117 +245,47 @@ the audio cap is on decoded data, not its base64 representation.
 contract does not fix its relative position among other validation failures or
 explicitly list it in Realtime. The owner's lane policy applies it to streams
 and tokens: take a slot after validation and voice-front runner work, **before
-admission, store write or vendor mint**. No slot is held across a runner call;
-if the lane is full after prepare, the token's fork is ended. Attach consumes its token's
-existing in-memory slot; entry 6 gives the restart refusal. No total order of unrelated
-submit-equivalent validations is specified by this registry version.
+admission, store write or vendor create**. No slot is held across a runner call;
+if the lane is full after prepare, the token's fork is ended. No total order of
+unrelated submit-equivalent validations is specified by this registry version.
 
-## 6. Token lifetime and attach ordering
+## 6. Record ids, admission keys and token references
 
-Source: `cortexkit-role-media-0.1.10/CONTRACT.md:462-506`.
+Source: `cortexkit-role-media-0.3.0/CONTRACT.md` (`media.admission.keys`,
+`media.realtime.token_ref`, `media.usage.attempt`).
 
-The reference carries authenticated call/principal/agent/purpose/provider/model/
-decision, expiry, token fingerprint and admission/account/credential pin facts.
-Expiry is no later than issue plus the described `token_max_ttl_ms` **and** no
-later than admission validity. The registry does not set a numeric TTL; the
-owner selects `token_max_ttl_ms = 60,000`. Each repeat mints a new token,
-reference and admission, keeps older tokens valid until expiry, and is not
-mutation-replay cached. Every voice-front repeat prepares its own fork, named
-by its own reference; attach uses that reference's fork. A never-attached fork
-is ended best effort at token expiry once no in-time attach is binding. The
-contract says the token request "stores nothing".
-Unattached tokens write no usage. Served token replies and the phone-dictation
-samples include media 0.1.9's optional `connect_url`, now accepted by the phone
-reader (`media.realtime.token`, `CONTRACT.md:462-469`). It is the WebRTC offer
-address from the same catalog base used to mint the key: `<base>/realtime/calls`
-for OpenAI. The member is omitted unless the URL is HTTPS with a host and at
-most 2,048 bytes.
+**Owner reading:** the record id of an attached call includes `(principal,
+call_id, provider, model)`. Call ids are principal-scoped, while record ids must
+never identify different content. Including the principal preserves both rules
+without a cross-principal refusal or revealing another caller's call id.
+Colliculus hashes the canonical JSON object with these four keys using SHA-256
+and the `call:` prefix. Reuse checks remain principal-scoped. Two principals may
+use the same call id, with distinct records stable across feed redelivery.
 
-**Owner resolution of the persistence conflict:** no durable record of an
-unattached token is permitted, including non-secret lifecycle bookkeeping.
-Its lane slot, expiry timer, minted session id, base, credential id and admission
-are in memory only. On expiry, once no in-time attach is waiting or running,
-the timer frees the slot and forgets the token, without `run_finished`:
-unattached admissions lapse at routing (`cortexkit-role-media-0.1.10/CONTRACT.md:497`).
-After restart no unattached tokens or their
-slots are restored; their unrenewed admissions lapse at routing on their own.
-Under recorded supplied ruling 3 item 2, binding compares the mint's held
-session id with `session.updated` from a no-op `session.update` on the
-server-side connection (VENDOR.md item 1). After restart that held id is gone:
-even a still-valid reference is refused `vendor_call_mismatch` with no slot,
-connection, hangup or record. This supersedes the earlier restart-attach
-exception. Durable state begins at attach:
-recorded calls, admissions, vendor session, recorded answers and the
-reference-authentication key survive restart. This replaces the earlier
-durable-unattached-token recovery requirement; the minted vendor client secret
-is never stored.
+The routing admission is keyed differently: its `conversation_key` is `call:`
+plus the hash of `{call_id, principal}` alone, its id adds `/t/` and 32 random
+hex characters, and every renewal repeats that key.
 
-Attach order is:
+A `gemini_live` token reference carries authenticated call, principal, agent,
+purpose, provider, model, decision, interaction id, expiry and admission/account
+pin facts. The key that authenticates it survives restart. An `openai_live`
+answer has neither a token nor a reference.
 
-1. Replay an equal recorded request unchanged, even after expiry, without
-   reattaching. A differing request for an already recorded/ended call gives
-   `call_id_reuse`; a token does not create a second call.
-2. Unauthenticated, wrong-call, wrong-principal or expired refs give
-   `token_call_mismatch`. Thus an attach arriving after reference expiry uses
-   that code, not `vendor_call_mismatch`.
-3. Confirm the vendor session was opened with the token fingerprint;
-   otherwise `vendor_call_mismatch`. The owner-selected proof is session-id
-   equality as above; a different id closes only colliculus's connection and
-   sends no hangup, because that is not colliculus's call.
-4. Success records principal, answer and the original token admission, sends
-   started, and renews it. The contract names **no refusal ordered after the
-   binding check**. A failed terminal store write is the campaign's test path
-   for a post-confirmation failure, not another listed contract refusal.
+## 7. Records of the retired call protocol
 
-A refusal records, observes and releases nothing. Entry 12 records the owner's
-replacement of the fixed attach grace; the expiry judgment occurs on arrival,
-and an in-time binding check cannot outlive admission validity.
-
-**Owner reading of media 0.1.10:303:** attached-call record ids include
-`(principal, call_id, provider, model)`. Call ids are principal-scoped (:488),
-while record ids must never identify different content (:303-304). Including
-principal preserves both rules without a cross-principal refusal or revealing
-another caller's call id. Colliculus hashes the canonical JSON object with
-these four keys using SHA-256 and the existing `call:` prefix. Token and attach
-reuse checks remain principal-scoped; no new refusal follows binding. Two
-principals may attach the same call id, with distinct records stable across
-feed redelivery. Kit 0.2.7's `calls_scoped_by_principal` uses dictation; its new
-voice usage cases compare distinctness and stability, not exact id bytes.
-
-## 7. Realtime refusal codes and sample boundary
-
-Source: `cortexkit-role-media-0.1.10/CONTRACT.md:462-519` (Realtime), with shared
-`invalid_params {field}` in `CONTRACT.md:23-29`.
-
-Realtime explicitly names these token refusals: `unknown_agent`,
-`call_id_reuse`, `unsupported {field: "model"}` and permanent
-`front_unavailable {reason}` (open reason; entry 3 lists readiness outcomes).
-Member validation additionally uses the shared `invalid_params` rule
-(including missing `decision_id`).
-Its admission can return `routing_refused` under Routing admissions; Realtime
-does not enumerate the job path's catalog, credential, vault or storage codes.
-
-Realtime explicitly names these attach refusals: `call_id_reuse`,
-`token_call_mismatch` and `vendor_call_mismatch`. Expired references are covered
-by `token_call_mismatch`; recorded equal requests replay instead of refusing.
-Watch uses `unknown_call` and has open event types `started`, `tool_call`,
-`ended`.
-
-For the owner's phone sample policy, the resulting tags are `token_ok`,
-`token_unknown_agent`, `token_call_id_reuse`, `token_unsupported`,
-`token_privacy_local_only`, `token_realtime_lane_full`, `token_front_unavailable` (only the refused
-`voice_front` request), `token_vendor_unavailable`, `call_started_ok`,
-`call_started_call_id_reuse`, `call_started_token_call_mismatch`,
-`call_started_vendor_call_mismatch`, `call_ended_ok`, `watch_started`,
-`watch_ended`. Tool-call watch events belong to the deferred voice front and
-are not generated by the served dictation handler. `routing_refused` comes from
-the shared `route.account_for` admission path, not the explicit Realtime token list, and gets no additional
-sample. This is a fixed illustrative set, not an exhaustive set of provider
-refusals. Every example must use invented values.
+Earlier versions ran calls over `openai_realtime`, phone dictation included.
+`media.sqlite` can hold their records for 30 days after they ended. This version
+opens no such call and has no code that reaches their vendor session; it only
+reads the records. Start-up ends an unfinished one with the usage recorded so
+far, releases its admission and ends its quick-question forks. Reading usage and
+pruning treat the records like any other call's, and a watch or a repeated end
+gets the recorded answer. The store's schema is unchanged, so the previous
+version can still open it. `test-vectors/retired-calls-v1` holds rows that the
+previous version wrote.
 
 ## 8. Describe and token bias
 
-Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:55-110,462-480` and
+Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:55-110` and
 `src/describe.rs:5-45,54-146`, `src/realtime.rs:9-18`.
 
 An engine serving tokens is **kind `realtime`**, remote, with informative
@@ -338,8 +295,7 @@ group `realtime`, which covers tokens, attaches, endings and watch, and positive
 `usage_feed`. Streams require `stream_transcribe` and `jobs`; do not advertise
 either new group until its operations are implemented.
 
-`TokenRequest` has only `call_id`, `agent_id`, `purpose`, `model` and
-`decision_id`, rejects unknown fields, and **does not carry bias**. The optional
+`TokenRequest` rejects unknown fields and **does not carry bias**. The optional
 bias of `StreamRequest` is not a token member. Engine `bias_limit` does not
 authorize adding that member to a token request.
 
@@ -398,19 +354,15 @@ redelivery, `principal` equal to the caller, and exactly the corresponding
 `stream_id` or `call_id` (no job id). They carry `decision_id` exactly when
 admission carried it, provider/model, charge basis, times, terminal status,
 selectors and measurements. Different attempts have different record ids.
-Every started remote job, stream and dictation call writes one immutable record after stop;
+Every started remote job, stream and attached call writes one immutable record after stop;
 unattached tokens and refused/unstarted work write none. Contract admission
 keys (`stream:`/`call:` hashes) are not a prescribed usage-record-id format.
 
-Voice-front calls always write the routed model's ended record, even with no
-measurements, plus one companion record only for positive billed transcription
-seconds (`media.usage.attempt`, :287-297). The realtime row's
-`transcription_model` supplies the companion model, its price check and the
-vendor session's input transcription model. Both records share the admission's
-decision id and credential ref. `check_call_usage_records` (:268-289 of
-`src/usage.rs`) validates distinct provider/model pairs, and the feed accepts an
-empty ended record. Finish and recovery publish both records atomically with
-the ended answer, retaining already reported spend across restart.
+An attached call always writes the routed model's ended record, even with no
+measurements. Neither call model bills a second model, so a call has exactly one
+record; `media.usage.attempt` asks for a companion record only when a second
+model billed something. Finish and recovery publish the record atomically with the
+ended answer, retaining already reported spend across restart.
 
 Stream and call `run_finished` releases retry in tracked background tasks until
 routing acknowledges them or retries expire at `lease_valid_until_ms`. Attempts
@@ -437,39 +389,26 @@ records are skipped because their admissions cannot be identified safely.
 Legacy records without the marker decode
 as not released. The marker is local lifecycle state, never usage-feed state.
 
-Stream `admission_started` observations also retry independently in the
+Stream and call `admission_started` observations also retry independently in the
 background, with a stable event id and the same retry interval. They stop on
-acknowledgement, `admission_valid_until_ms`, or acknowledged finish. Starts do
+acknowledgement, `admission_valid_until_ms`, or when the release begins. Starts do
 not survive restart because streams cannot resume; only their releases recover.
 
-Detailed response reports become the six billed vendor-reply token roles.
-Cached counts are subtracted only when their attribution is exact. Without
-cached-kind details, a cached total can be split only when it is zero or one
-input kind is zero or absent, forcing all cached tokens into the other kind.
-Otherwise the report lacks usable input details and degrades the call's input
-side to observed totals. A cached count exceeding its kind's input tokens is
-also contradictory and degrades input rather than being clamped. Ambiguous
-and contradictory cache diagnostics contain counts only. Allocating a mixed
-cached total by kind would guess which prices apply.
-Images and cached images are dropped with count-only diagnostics. Missing roles
-stay absent; reported and derived zeroes are retained. Transcription events,
-not units alone, select the companion record; token-typed transcription usage
-is dropped, and zero seconds do not create a companion.
+Routing may answer any report `account_selection_unavailable` while it can't tell
+yet whether Colliculus may report (`cortexkit-role-routing-0.10.6`, §9.2). Such a
+report is kept and sent again under its event id after `retry_after_s`, or else
+after the retry interval, until the lease expires. The finish waits for a start,
+success or failure report that is kept this way; the release takes over a start
+that the background task still holds. A success or failure report that got no
+answer at all doesn't hold back the finish. A refusal that routing's contract calls
+permanent ends the repeating of that report, the finish included. After the lease
+expired, the finish is still owed its one try. An admission whose call could not be
+recorded is released the same way, but nothing remembers it over a restart.
 
-**Owner policy replacing the spec's billed totals fallback:** a missing detail
-object degrades that side of the whole call, independently for input and output.
-Detailed input reports are billed in four roles and detailed output in two
-roles only while every report on that side has details. After degradation,
-all billed roles on that side are removed and replaced with one observed
-`vendor_reply` measurement under `input` or `output`, summing that side's total
-from every report, including the detailed ones. If any report omitted that
-total, the degraded side has no measurement at all: a partial sum would imply
-complete usage. Totals are never reconstructed from details. The accumulated
-totals, missing-total flags and degradation flags are durable across restart.
-Vendor totals can contain audio and cached tokens, so applying text prices
-would misprice the report. ASTRO permits only one measurement per (role, unit),
-regardless of measure, so billed and observed versions of one role cannot
-coexist. Totals-only and omitted-total diagnostics contain counts only.
+A job's kept reports are saved with its admission and go out before the finish in
+the same way, also after a restart (`colliculus-core/src/routing/service.rs`). The
+reports of a tool call's jobs go out in order through the call's own route
+(`src/routing/service.rs`).
 
 ## 11. Routing kinds and dual-kind engine resolution
 
@@ -486,69 +425,28 @@ likewise says streams match stream_transcribe and tokens match realtime.
 
 The shipped OpenAI declarations distinguish stream and token work:
 
-| kind | provider | model | purpose |
+| kind | provider | model | work |
 | --- | --- | --- | --- |
 | `stream_transcribe` | `openai` | `gpt-live-transcribe` | computer transcription stream |
-| `realtime` | `openai` | `gpt-live-transcribe` | dictation token/call |
-| `realtime` | `openai` | `gpt-live-1.2` | voice-front token/call |
+| `realtime` | `openai` | `gpt-live-1.2` | call over `openai_live` |
+| `realtime` | `google` | `gemini-live-1` | call over `gemini_live` |
+| `realtime` | `google` | `gemini-live-duplex-1` | call over `gemini_live` |
 
-The first two price against the same Fusiform row's `rate.input_audio.per_second`.
-The voice-front row declares `rate.input_audio.per_second` and
-`rate.input_video.per_second`, and names no transcription model. No compiled row
-uses the `openai_realtime` voice front: `gpt-realtime-2.1` is not offered for
-calls. That code path stays because the media conformance kit drives a voice
-front over it with a test engine.
+The transcription row is priced by `rate.input_audio.per_second`. The GPT-Live
+row declares `rate.input_audio.per_second` and `rate.input_video.per_second`.
 Realtime formats are informative call audio. Identity/duplicate checks use
-`(kind, provider, model)`, so these are distinct engines. The token consumer
-names are `colliculus.dictation_token` and `colliculus.voice_front_token`, both
-kind `realtime`, with `callosum` as selector. Colliculus checks row purposes
-itself because routing filters by kind, not purpose. The focused routing
-test in `tests/contract_facts.rs` proves exact-kind filtering and accepts the
-dual-kind declarations. `EngineRow::key` and `EngineKey` use
-`(kind, provider, model)`, so both transcription paths coexist without collision.
+`(kind, provider, model)`, so one model could serve both kinds. The routing
+consumer for calls is `colliculus.voice_front_token`, kind `realtime`, with
+`callosum` as selector. The focused routing test in `tests/contract_facts.rs`
+proves exact-kind filtering and accepts dual-kind declarations.
 
-## 12. Unattached admission validity and attach deadline
+## 12. Gemini Live calls
 
-Sources: `cortexkit-role-media-0.1.10/CONTRACT.md:247-264,462-497`;
-`cortexkit-role-routing-0.7.28/CONTRACT.md:1137-1144,1216-1232` and
-`src/account.rs:309-335`;
-`cortexkit-role-media-conformance-0.2.7/src/peers.rs:43-46,86-93`.
-
-**Stop check: failed for the fixed 10-second grace; owner replaced that policy.**
-Unattached token admissions are never renewed. A never-started pin lasts only
-until the routing answer's `admission_valid_until_ms`; after started, the
-running lease uses `lease_valid_until_ms`. Routing's contract gives no fixed
-minimum admission duration. The kit peer defaults to **1,000 ms**, can be
-configured shorter or longer, and independently checks token expiry against
-admission validity. A fixed 60-second token plus 10-second grace is therefore
-not guaranteed. `tests/contract_facts.rs` pins the peer's default and a changed
-TTL; it does not assume a deployment's routing duration.
-
-Owner replacement, superseding a fixed attach grace:
-
-- Token expiry is `min(issue + token_max_ttl_ms, admission_valid_until_ms)`;
-  do not renew an unattached admission.
-- Judge expiry once, at `realtime.call_started` arrival. An in-time arrival
-  holds its token's lane slot and admission while binding runs.
-- The shared binding deadline is the token admission's own
-  `admission_valid_until_ms`, **never later**. There is no fixed grace.
-  The time between token expiry and admission validity is the available grace,
-  possibly zero. Waiting behind another attach and credential reads consume
-  that same bound.
-- Binding confirmed before validity ends attaches, records, sends started,
-  and renews like running work. Otherwise refuse `vendor_call_mismatch`, send
-  one hangup for that vendor call, and free slot/admission once, recording and
-  observing nothing for the refused attach.
-- Replacement tests confirm before validity (attaches), after validity
-  (refused, one hangup/release), and immediately under the kit's 1,000 ms
-  admission (attaches). They do not require an admission to outlive its pin.
-
-## 13. Gemini Live voice front
-
-Sources: `cortexkit-role-media-0.2.1/CONTRACT.md` (Realtime) and
-`cortexkit-role-routing-0.9.1/CONTRACT.md` (admission validity and renewal).
-The following protocol-specific rules are for `gemini_live` only; the OpenAI
-and dictation rules above are unchanged.
+Sources: `cortexkit-role-media-0.3.1/CONTRACT.md` (Realtime and Routing
+admissions) and `cortexkit-role-routing-0.10.7/CONTRACT.md` (admission validity
+and renewal). The build still pins media 0.3.0, whose text asked for a new
+admission per repeat; its types and messages are the same.
+The following rules are for `gemini_live` only.
 
 **One durable binding.** The phone must offer `gemini_live` on token requests,
 including matching repeats. A refused protocol writes nothing and holds no
@@ -562,46 +460,58 @@ expiry before returning that pass. The pass and `connect_url` are never stored
 or logged. Revoke suffixes are secret, kept only to finish cleanup, and dropped
 when revoked or when expired at the next write or end commit.
 
-A matching repeat mints a fresh pass for the same interaction and reuses the
-original admission, budget hold, quick-question fork and lane slot. Changing
-agent, model or purpose is refused. The first `decision_id` still owns the hold
+A matching repeat renews the call's one admission, mints a fresh pass for the same
+interaction and reuses the budget hold, quick-question fork and lane slot. Changing
+agent, model or purpose is refused `call_id_reuse` and the call goes on. A repeat's
+own `decision_id` is only checked for its length: the first one still owns the hold
 and usage. If a reply was lost to the caller but Colliculus knows the interaction
 id, the repeat reuses it. If Colliculus itself lost the create reply and cannot
 know the id, it ends the binding and refuses later requests with `call_id_reuse`
 rather than risking a second paid interaction. A mint failure after a known
 create does not require another create.
 
-**Attach and pass bounds.** Before attach, matching repeats do not renew;
-the bound is `admission_valid_until_ms`. `call_started` takes an authentic,
-unexpired reference for the binding and requires `vendor_session_id` equal to
-`interaction_id`. It turns the binding into the call record, sends started on
-the original admission and renews once. After attach, the bound is
-`lease_valid_until_ms`; matching repeats renew that admission once before mint
-and persist the new pin. A failed renewal leaves the old bound in force; it
-does not end the call on its own. Reports and tool calls never renew.
+**Renewal, attach and pass bounds.** Only a repeat of `realtime.token` renews the
+call's admission, once each, before and after `call_started`; `call_started`,
+reports, tool calls and timers never do. The renewal uses mode renew, the pin of
+routing's latest answer, no `decision_id`, and the id `<admission_id>/renew/<n>`
+counted from 1. The number is stored before the request goes out, so a refused or
+unanswered renewal uses it up. The bound is `admission_valid_until_ms` of the
+latest answer before attach and `lease_valid_until_ms` after it, never a fixed
+time.
+
+If routing refuses the renewal, answers another account or credential, or doesn't
+answer in time, the repeat gets `routing_refused` and no pass, and the call goes on
+with the permission it had. The refusal carries `routing_code` and the class of that
+code when routing gave one, and is transient otherwise. A call that ends while a
+renewal is on its way releases its admission after the reply.
+
+`call_started` takes an authentic, unexpired reference for the binding and requires
+`vendor_session_id` equal to `interaction_id`. It turns the binding into the call
+record and sends started on the original admission in the background.
 
 The answer's `expires_at_ms` is the exact millisecond minimum of issue time
 plus `token_max_ttl_ms` and the current bound. Only Google's `expire_time`
 rounds up to the next whole second; keep that vendor expiry for cleanup, so a
 pass still usable during the fractional-second gap can be revoked. Do not start
 minting at or after the exact bound (`admission_lapsed`). Pass expiry limits
-connects, not an already open call. The kit's `gemini_live_ended_unchanged`
-fixture gives the attach renewal a 500 ms lease and advances 501 ms to cross it.
+connects, not an already open call.
 
 **Live 1 pricing.** The budget hold and its extensions are priced from the
-`google/gemini-live-1` row alone. Neither the voice-front pack nor usage needs
-a companion transcription model or price row.
+`google/gemini-live-1` row alone.
 
 **Two models.** `google/gemini-live-1` and `google/gemini-live-duplex-1` share
 everything in this section except what is named here. `LiveModel` in the
 engines crate decides each difference. The model is fixed when the binding is
-created; a repeat that names the other one is refused with field `model`.
+created; a repeat that names the other one is refused `call_id_reuse`, like any
+other model.
 Google takes nothing into a running Duplex call except tool results
 (`media.realtime.say` names this case), so on Duplex:
 
 - No `say` is ever sent. `voice_front.reply` stores the message in the
-  binding's `replies`, in arrival order, under the hand-off it answers. A final
-  answer removes that hand-off's progress notes the voice hasn't been given.
+  binding's `replies`, in arrival order, under the hand-off it answers, whichever
+  of its sends the message names: a hand-off that followed the agent to another
+  session went out again under a new id. A final answer removes that hand-off's
+  progress notes the voice hasn't been given.
 - The voice has the extra tool `check_replies`, without arguments. It is
   answered under the commit lock, so a message can't arrive and the call can't
   end meanwhile. It gives out held messages oldest first, whole, as many as fit
@@ -672,15 +582,17 @@ by sequence and position, otherwise sum `usage_update` deltas. Only applied
 reports count, and without completed totals usage is incomplete.
 
 **End and recovery.** An end while pending commits its reason and cleanup
-duties, answers `ended` and writes no usage. An expiry-driven pending end keeps
-refusing token repeats with `admission_lapsed`; other ends give `call_id_reuse`.
+duties, answers `ended` and writes no usage. A lapse before `call_started` is such
+an end, without a failure. Later token requests get `call_id_reuse`; only a
+request that was being answered when the admission lapsed gets `admission_lapsed`.
 For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
 has a separate cancel duty with a persisted retry-window anchor. Attached
 teardown sends the transcript, ends the voice-front lease and purges stored
 text when the transcript step finishes, regardless of its outcome. Restart
-ends nonterminal bindings and calls in the module; for committed ends, it
+ends nonterminal bindings and calls in the module, and every ended answer of such
+a call carries the failure `module_restarted`; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 
@@ -697,7 +609,7 @@ lines are purged at teardown, and `openai_live` never stores any.
 
 Sources: `tokio-tungstenite-0.28.0/Cargo.toml:55-95`,
 `src/tls.rs:70-134`; `reqwest-0.12.28/src/async_impl/client.rs:641-681`;
-`cortexkit-tls-0.1.0/README.md`.
+`cortexkit-tls-0.1.1/README.md`.
 
 The engines crate uses `tokio-tungstenite` with defaults disabled and only
 `connect` and `__rustls-tls` enabled, and reqwest with
@@ -706,10 +618,11 @@ plain `connect_async` to a `wss://` address, or a client built without TLS
 settings, refuses every server. `colliculus-engines/src/tls.rs` supplies the
 settings of every connection to a provider from `cortexkit-tls`: the built-in
 webpki roots decide first, and the computer's own certificate list is asked only
-when they don't know the issuer. The connection to the local daemon doesn't use
-them. The HTTP upgrade request is caller-built through `IntoClientRequest` and
-its mutable headers before `connect_async_tls_with_config`, which gets the
-connector from `tls::websocket_connector`.
+when they don't know the issuer. The same module asks for the proxy that is set
+on the computer for each new connection, and a failing proxy fails the
+connection. The connection to the local daemon uses none of this. The HTTP
+upgrade request is caller-built through `IntoClientRequest` and its mutable
+headers before `tls::websocket`, the only way to open a WebSocket to a provider.
 `colliculus-engines/tests/websocket.rs` verifies custom headers on a loopback
 upgrade and a two-way message exchange, without contacting a vendor. The
 dependency adds no production live-engine advertisement or SDK wire shim.

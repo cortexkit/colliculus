@@ -1,0 +1,714 @@
+{
+  "realtime_records": [
+    {
+      "body": {
+        "admission": {
+          "account": {
+            "account_id": "invented-account",
+            "credential_id": "invented-credential",
+            "method": "api_key",
+            "provider": "openai"
+          },
+          "admission": {
+            "id": "call:6d3315405989ee530416016f03d9b1ce8e86594be3987fe2dd09958874f030f5/t/2a40f2213a2346f2b63f32798e5fdb71",
+            "state": "active"
+          },
+          "pin": {
+            "admission_valid_until_ms": 71000,
+            "affinity_expires_at_ms": 999999999,
+            "generation": 1,
+            "id": "invented-pin",
+            "lease_valid_until_ms": 999999999,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "headroom",
+            "decision_id": "invented-decision",
+            "policy_version": "1",
+            "quota_age_band": "fresh"
+          }
+        },
+        "admission_release_attempted": true,
+        "admission_released": true,
+        "admission_served": true,
+        "base_url": "https://127.0.0.1/v1",
+        "cleanup_pending": true,
+        "forks": [
+          {
+            "fork_id": "fork-1",
+            "target": {
+              "harness": "invented-harness",
+              "residence_epoch": 1,
+              "runner_module": "invented-runner",
+              "session": "invented-head"
+            }
+          }
+        ],
+        "renewal_sequence": 0,
+        "response_totals": {
+          "input": {
+            "degraded": false,
+            "missing_total": false,
+            "total": "6"
+          },
+          "output": {
+            "degraded": false,
+            "missing_total": false,
+            "total": "5"
+          }
+        },
+        "terminal": true,
+        "transcription_model": "gpt-live-transcribe",
+        "transcription_usage": {
+          "auth_method": "api_key",
+          "call_id": "ended-voice-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 61000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "7.5",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "second"
+            }
+          ],
+          "model": "gpt-live-transcribe",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:3f56b2bd84e4cb856e1aa67c92517b701e7b6a294ba89803625f5696ddae613d",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "ended"
+        },
+        "usage": {
+          "auth_method": "api_key",
+          "call_id": "ended-voice-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 61000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "0",
+              "role": "input",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "3",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "2",
+              "role": "cache_read",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "1",
+              "role": "cached_input_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "0",
+              "role": "output",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "5",
+              "role": "output_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            }
+          ],
+          "model": "gpt-realtime-2.1",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:3fab876f3353b1a212829ccc711f976606b6adf1ecd1b087130bf9c91238c31b",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "ended"
+        },
+        "work": {
+          "Call": {
+            "binding": {
+              "answer": {
+                "call_id": "ended-voice-call",
+                "vendor_session_id": "vendor-ended-voice-call"
+              },
+              "request": {
+                "call_id": "ended-voice-call",
+                "token_ref": "example-token-reference-1",
+                "vendor_session_id": "vendor-ended-voice-call"
+              },
+              "vendor_session_id": "invented-session"
+            },
+            "ended_answer": {
+              "call_id": "ended-voice-call",
+              "status": "ended"
+            }
+          }
+        }
+      },
+      "kind": "call",
+      "principal": "reserved:callosum",
+      "record_id": "call:3fab876f3353b1a212829ccc711f976606b6adf1ecd1b087130bf9c91238c31b",
+      "work_id": "ended-voice-call"
+    },
+    {
+      "body": {
+        "admission": {
+          "account": {
+            "account_id": "invented-account",
+            "credential_id": "invented-credential",
+            "method": "api_key",
+            "provider": "openai"
+          },
+          "admission": {
+            "id": "call:99423160451a0d94a2695d4361b77b805c83831332c5b11c5f4d9014b4d950ab/t/337a3301cf7244c391dfae5ca9282c6e",
+            "state": "active"
+          },
+          "pin": {
+            "admission_valid_until_ms": 71000,
+            "affinity_expires_at_ms": 999999999,
+            "generation": 1,
+            "id": "invented-pin",
+            "lease_valid_until_ms": 999999999,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "headroom",
+            "decision_id": "invented-decision",
+            "policy_version": "1",
+            "quota_age_band": "fresh"
+          }
+        },
+        "admission_release_attempted": false,
+        "admission_released": false,
+        "admission_served": false,
+        "base_url": "https://127.0.0.1/v1",
+        "cleanup_pending": false,
+        "forks": [
+          {
+            "fork_id": "fork-2",
+            "target": {
+              "harness": "invented-harness",
+              "residence_epoch": 1,
+              "runner_module": "invented-runner",
+              "session": "invented-head"
+            }
+          }
+        ],
+        "renewal_sequence": 0,
+        "response_totals": {
+          "input": {
+            "degraded": false,
+            "missing_total": false,
+            "total": "6"
+          },
+          "output": {
+            "degraded": false,
+            "missing_total": false,
+            "total": "5"
+          }
+        },
+        "terminal": false,
+        "transcription_model": "gpt-live-transcribe",
+        "transcription_usage": {
+          "auth_method": "api_key",
+          "call_id": "open-voice-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 1000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "7.5",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "second"
+            }
+          ],
+          "model": "gpt-live-transcribe",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:04cf642f424e6c814b9e38969f95645734c9a5b5e9d0a5b58d971ce6930e9dc4",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "cancelled"
+        },
+        "usage": {
+          "auth_method": "api_key",
+          "call_id": "open-voice-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 1000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "0",
+              "role": "input",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "3",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "2",
+              "role": "cache_read",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "1",
+              "role": "cached_input_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "0",
+              "role": "output",
+              "source": "vendor_reply",
+              "unit": "token"
+            },
+            {
+              "measure": "billed",
+              "quantity": "5",
+              "role": "output_audio",
+              "source": "vendor_reply",
+              "unit": "token"
+            }
+          ],
+          "model": "gpt-realtime-2.1",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:1074906e4398f61c893397ec19f2020b03eaa340c7e0b1be6bf8b7694a600f56",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "cancelled"
+        },
+        "work": {
+          "Call": {
+            "binding": {
+              "answer": {
+                "call_id": "open-voice-call",
+                "vendor_session_id": "vendor-open-voice-call"
+              },
+              "request": {
+                "call_id": "open-voice-call",
+                "token_ref": "example-token-reference-2",
+                "vendor_session_id": "vendor-open-voice-call"
+              },
+              "vendor_session_id": "invented-session"
+            },
+            "ended_answer": null
+          }
+        }
+      },
+      "kind": "call",
+      "principal": "reserved:callosum",
+      "record_id": "call:1074906e4398f61c893397ec19f2020b03eaa340c7e0b1be6bf8b7694a600f56",
+      "work_id": "open-voice-call"
+    },
+    {
+      "body": {
+        "admission": {
+          "account": {
+            "account_id": "invented-account",
+            "credential_id": "invented-credential",
+            "method": "api_key",
+            "provider": "openai"
+          },
+          "admission": {
+            "id": "call:1a021107f30595c9405ec5c622b3ac268b21190aa3c6961167aefe35f64a484a/t/daf63372c5a64487bad50a5b6e13cd0d",
+            "state": "active"
+          },
+          "pin": {
+            "admission_valid_until_ms": 71000,
+            "affinity_expires_at_ms": 999999999,
+            "generation": 1,
+            "id": "invented-pin",
+            "lease_valid_until_ms": 999999999,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "headroom",
+            "decision_id": "invented-decision",
+            "policy_version": "1",
+            "quota_age_band": "fresh"
+          }
+        },
+        "admission_release_attempted": true,
+        "admission_released": true,
+        "admission_served": true,
+        "base_url": "https://127.0.0.1/v1",
+        "cleanup_pending": false,
+        "forks": [],
+        "renewal_sequence": 0,
+        "response_totals": {
+          "input": {
+            "degraded": false,
+            "missing_total": false,
+            "total": null
+          },
+          "output": {
+            "degraded": false,
+            "missing_total": false,
+            "total": null
+          }
+        },
+        "terminal": true,
+        "transcription_model": null,
+        "transcription_usage": null,
+        "usage": {
+          "auth_method": "api_key",
+          "call_id": "ended-dictation-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 61000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "12.5",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "second"
+            }
+          ],
+          "model": "gpt-live-transcribe",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:b63cbf6c63927441ff53e636d7ef13dec6994f9ed7d99aa09a36bd62633bccb3",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "ended"
+        },
+        "work": {
+          "Call": {
+            "binding": {
+              "answer": {
+                "call_id": "ended-dictation-call",
+                "vendor_session_id": "vendor-ended-dictation-call"
+              },
+              "request": {
+                "call_id": "ended-dictation-call",
+                "token_ref": "example-token-reference-3",
+                "vendor_session_id": "vendor-ended-dictation-call"
+              },
+              "vendor_session_id": "invented-session"
+            },
+            "ended_answer": {
+              "call_id": "ended-dictation-call",
+              "status": "ended"
+            }
+          }
+        }
+      },
+      "kind": "call",
+      "principal": "reserved:callosum",
+      "record_id": "call:b63cbf6c63927441ff53e636d7ef13dec6994f9ed7d99aa09a36bd62633bccb3",
+      "work_id": "ended-dictation-call"
+    },
+    {
+      "body": {
+        "admission": {
+          "account": {
+            "account_id": "invented-account",
+            "credential_id": "invented-credential",
+            "method": "api_key",
+            "provider": "openai"
+          },
+          "admission": {
+            "id": "call:64bbdeddc8a294631a9a6f995e47fa006cd1259a334de94a2d3c82b988e221c1/t/06e0209bf3a74eb3a93072548c7108ef",
+            "state": "active"
+          },
+          "pin": {
+            "admission_valid_until_ms": 71000,
+            "affinity_expires_at_ms": 999999999,
+            "generation": 1,
+            "id": "invented-pin",
+            "lease_valid_until_ms": 999999999,
+            "mode": "admit"
+          },
+          "reason": {
+            "code": "headroom",
+            "decision_id": "invented-decision",
+            "policy_version": "1",
+            "quota_age_band": "fresh"
+          }
+        },
+        "admission_release_attempted": false,
+        "admission_released": false,
+        "admission_served": false,
+        "base_url": "https://127.0.0.1/v1",
+        "cleanup_pending": false,
+        "forks": [],
+        "renewal_sequence": 0,
+        "response_totals": {
+          "input": {
+            "degraded": false,
+            "missing_total": false,
+            "total": null
+          },
+          "output": {
+            "degraded": false,
+            "missing_total": false,
+            "total": null
+          }
+        },
+        "terminal": false,
+        "transcription_model": null,
+        "transcription_usage": null,
+        "usage": {
+          "auth_method": "api_key",
+          "call_id": "open-dictation-call",
+          "caller": {
+            "agent_id": "invented-agent",
+            "device": null
+          },
+          "charge_basis": "vendor",
+          "credential_ref": "invented-credential",
+          "decision_id": "invented-decision",
+          "finished_at_ms": 1000,
+          "measurements": [
+            {
+              "measure": "billed",
+              "quantity": "12.5",
+              "role": "input_audio",
+              "source": "vendor_reply",
+              "unit": "second"
+            }
+          ],
+          "model": "gpt-live-transcribe",
+          "principal": "reserved:callosum",
+          "provider": "openai",
+          "record_id": "call:359ad6198cccfa2b6e4401f3bb41bde0c1d3b83304ccbd871fcb7f8c1f24e8e5",
+          "selectors": {},
+          "started_at_ms": 1000,
+          "status": "cancelled"
+        },
+        "work": {
+          "Call": {
+            "binding": {
+              "answer": {
+                "call_id": "open-dictation-call",
+                "vendor_session_id": "vendor-open-dictation-call"
+              },
+              "request": {
+                "call_id": "open-dictation-call",
+                "token_ref": "example-token-reference-4",
+                "vendor_session_id": "vendor-open-dictation-call"
+              },
+              "vendor_session_id": "invented-session"
+            },
+            "ended_answer": null
+          }
+        }
+      },
+      "kind": "call",
+      "principal": "reserved:callosum",
+      "record_id": "call:359ad6198cccfa2b6e4401f3bb41bde0c1d3b83304ccbd871fcb7f8c1f24e8e5",
+      "work_id": "open-dictation-call"
+    }
+  ],
+  "realtime_ended_calls": [
+    {
+      "answer": {
+        "call_id": "ended-voice-call",
+        "status": "ended"
+      },
+      "call_id": "ended-voice-call",
+      "ended_at_ms": 61000,
+      "principal": "reserved:callosum"
+    },
+    {
+      "answer": {
+        "call_id": "ended-dictation-call",
+        "status": "ended"
+      },
+      "call_id": "ended-dictation-call",
+      "ended_at_ms": 61000,
+      "principal": "reserved:callosum"
+    }
+  ],
+  "usage_entries": [
+    {
+      "bytes": {
+        "auth_method": "api_key",
+        "call_id": "ended-voice-call",
+        "caller": {
+          "agent_id": "invented-agent",
+          "device": null
+        },
+        "charge_basis": "vendor",
+        "credential_ref": "invented-credential",
+        "decision_id": "invented-decision",
+        "finished_at_ms": 61000,
+        "measurements": [
+          {
+            "measure": "billed",
+            "quantity": "0",
+            "role": "input",
+            "source": "vendor_reply",
+            "unit": "token"
+          },
+          {
+            "measure": "billed",
+            "quantity": "3",
+            "role": "input_audio",
+            "source": "vendor_reply",
+            "unit": "token"
+          },
+          {
+            "measure": "billed",
+            "quantity": "2",
+            "role": "cache_read",
+            "source": "vendor_reply",
+            "unit": "token"
+          },
+          {
+            "measure": "billed",
+            "quantity": "1",
+            "role": "cached_input_audio",
+            "source": "vendor_reply",
+            "unit": "token"
+          },
+          {
+            "measure": "billed",
+            "quantity": "0",
+            "role": "output",
+            "source": "vendor_reply",
+            "unit": "token"
+          },
+          {
+            "measure": "billed",
+            "quantity": "5",
+            "role": "output_audio",
+            "source": "vendor_reply",
+            "unit": "token"
+          }
+        ],
+        "model": "gpt-realtime-2.1",
+        "principal": "reserved:callosum",
+        "provider": "openai",
+        "record_id": "call:3fab876f3353b1a212829ccc711f976606b6adf1ecd1b087130bf9c91238c31b",
+        "selectors": {},
+        "started_at_ms": 1000,
+        "status": "ended"
+      },
+      "record_id": "call:3fab876f3353b1a212829ccc711f976606b6adf1ecd1b087130bf9c91238c31b",
+      "seq": 1,
+      "written_at_ms": 61000
+    },
+    {
+      "bytes": {
+        "auth_method": "api_key",
+        "call_id": "ended-voice-call",
+        "caller": {
+          "agent_id": "invented-agent",
+          "device": null
+        },
+        "charge_basis": "vendor",
+        "credential_ref": "invented-credential",
+        "decision_id": "invented-decision",
+        "finished_at_ms": 61000,
+        "measurements": [
+          {
+            "measure": "billed",
+            "quantity": "7.5",
+            "role": "input_audio",
+            "source": "vendor_reply",
+            "unit": "second"
+          }
+        ],
+        "model": "gpt-live-transcribe",
+        "principal": "reserved:callosum",
+        "provider": "openai",
+        "record_id": "call:3f56b2bd84e4cb856e1aa67c92517b701e7b6a294ba89803625f5696ddae613d",
+        "selectors": {},
+        "started_at_ms": 1000,
+        "status": "ended"
+      },
+      "record_id": "call:3f56b2bd84e4cb856e1aa67c92517b701e7b6a294ba89803625f5696ddae613d",
+      "seq": 2,
+      "written_at_ms": 61000
+    },
+    {
+      "bytes": {
+        "auth_method": "api_key",
+        "call_id": "ended-dictation-call",
+        "caller": {
+          "agent_id": "invented-agent",
+          "device": null
+        },
+        "charge_basis": "vendor",
+        "credential_ref": "invented-credential",
+        "decision_id": "invented-decision",
+        "finished_at_ms": 61000,
+        "measurements": [
+          {
+            "measure": "billed",
+            "quantity": "12.5",
+            "role": "input_audio",
+            "source": "vendor_reply",
+            "unit": "second"
+          }
+        ],
+        "model": "gpt-live-transcribe",
+        "principal": "reserved:callosum",
+        "provider": "openai",
+        "record_id": "call:b63cbf6c63927441ff53e636d7ef13dec6994f9ed7d99aa09a36bd62633bccb3",
+        "selectors": {},
+        "started_at_ms": 1000,
+        "status": "ended"
+      },
+      "record_id": "call:b63cbf6c63927441ff53e636d7ef13dec6994f9ed7d99aa09a36bd62633bccb3",
+      "seq": 3,
+      "written_at_ms": 61000
+    }
+  ]
+}

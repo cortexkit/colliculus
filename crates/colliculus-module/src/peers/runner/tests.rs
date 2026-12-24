@@ -510,3 +510,57 @@ fn large_prompts_and_end_retry_ids_have_no_role_wire_limit() {
         next.rsplit_once('-').unwrap().0
     );
 }
+
+/// Recorded by Model Runner: a message waits while the credential vault restarts,
+/// and isn't delivered when the vault stays away.
+#[tokio::test]
+async fn a_message_that_waits_for_the_credential_vault_reads() {
+    macro_rules! recorded {
+        ($name:literal) => {{
+            let text = include_str!(concat!(
+                "../../../test-vectors/broca-vault-wait-v1/",
+                $name,
+                ".json"
+            ));
+            let mut body: Value = serde_json::from_str(text).unwrap();
+            RunnerReply::Answer(body["result"].take())
+        }};
+    }
+    let fake = RunnerFake::new();
+    fake.script(
+        "session.send",
+        vec![
+            recorded!("waiting.session_send"),
+            recorded!("ended.session_send"),
+        ],
+    );
+    fake.script(
+        "session.send_status",
+        vec![
+            recorded!("waiting.session_send_status"),
+            recorded!("ended.session_send_status"),
+        ],
+    );
+    fake.script("run.status", vec![recorded!("ended.run_status")]);
+    let client = fake.client(Duration::from_secs(2));
+    let send = || SendRequest::new("invented words", "invented-send");
+
+    // Waiting counts as accepted: the message is in the session's queue.
+    assert_eq!(client.send(send()).await.unwrap().state, "pending");
+    let waiting = client.send_status("invented-send").await.unwrap();
+    assert_eq!(waiting.state, "pending");
+
+    let ended = client.send(send()).await.unwrap();
+    assert_eq!(ended.state, "not_delivered");
+    let ended = client.send_status("invented-send").await.unwrap();
+    assert_eq!(ended.state, "not_delivered");
+    assert_eq!(
+        ended.reason.as_deref(),
+        Some("credential_vault_unavailable")
+    );
+    let run = client
+        .run_status(&run_description(), ended.run_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(run.error.unwrap().class, "credential_vault_unavailable");
+}

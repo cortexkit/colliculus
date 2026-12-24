@@ -187,15 +187,15 @@ impl Delivery {
         &self.live.call_id
     }
 
-    pub(in crate::realtime::calls) fn agent_id(&self) -> &str {
-        &self.live.fork.agent
+    pub(in crate::realtime::calls) fn fork(&self) -> (&Calls, &call_fork::CallFork) {
+        (&self.service, &self.live.fork)
     }
 
-    pub(in crate::realtime::calls) fn target(&self) -> Option<front::Fork> {
+    pub(in crate::realtime::calls) fn target(&self) -> Option<front::Head> {
         let attached = self.service.gemini_live.lock().unwrap();
         attached
             .contains_key(&self.record_id)
-            .then(|| self.live.fork.clone())
+            .then(|| self.live.fork.head())
     }
 
     pub(in crate::realtime::calls) fn yield_refused(&self) -> &AtomicBool {
@@ -209,7 +209,7 @@ impl Delivery {
             .map(|front| &front.notice_display)
     }
 
-    pub(in crate::realtime::calls) fn register(&self, id: &str, target: &front::Fork) -> bool {
+    pub(in crate::realtime::calls) fn register(&self, id: &str, target: &front::Head) -> bool {
         let attached = self.service.gemini_live.lock().unwrap();
         if !attached.contains_key(&self.record_id) || *self.live.handoffs.frozen.borrow() {
             return false;

@@ -159,7 +159,6 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         ("openai", "transcribe"),
         ("openai", "image"),
         ("openai", "stream_transcribe"),
-        ("openai", "realtime"),
         ("gemini", "transcribe"),
         ("gemini", "synthesize"),
         ("gemini", "image"),
@@ -176,15 +175,16 @@ fn row_validation_accepts_only_supported_family_kind_pairs() {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);
         row["kind"] = json!(kind);
-        if kind == "realtime" {
-            row["purposes"] = json!(["dictation"]);
-        }
         assert!(
             parse_rows(&[&json!([row]).to_string()]).is_ok(),
             "rejected {family}/{kind}"
         );
     }
-    for (family, kind) in [("elevenlabs", "image"), ("openai", "video")] {
+    for (family, kind) in [
+        ("elevenlabs", "image"),
+        ("openai", "video"),
+        ("openai", "realtime"),
+    ] {
         let mut row = source_row("openai", "gpt-transcribe");
         row["family"] = json!(family);
         row["kind"] = json!(kind);
@@ -301,73 +301,40 @@ fn assert_batch_coverage(rows: &[EngineRow], seed: &Value, batch: &Value) {
 }
 
 #[test]
-fn live_transcription_rows_are_distinct_and_pin_only_documented_facts() {
+fn live_transcription_row_pins_only_documented_facts() {
     let rows = compiled_rows().unwrap();
-    let live: Vec<_> = rows
-        .iter()
-        .filter(|row| matches!(row.engine.kind, Kind::StreamTranscribe | Kind::Realtime))
-        .filter(|row| row.engine.model == "gpt-live-transcribe")
-        .collect();
-    assert_eq!(
-        live.iter().map(|row| row.key()).collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            (
-                Kind::StreamTranscribe,
-                "openai".into(),
-                "gpt-live-transcribe".into()
-            ),
-            (
-                Kind::Realtime,
-                "openai".into(),
-                "gpt-live-transcribe".into()
-            ),
-        ])
-    );
-    assert_eq!(live.len(), 2);
     assert!(rows
         .iter()
         .all(|row| row.engine.model != "gemini-3.5-transcribe-live"));
-    for row in &live {
-        assert_eq!(row.family, Family::Openai);
-        assert!(!row.engine.local);
-        assert_eq!(row.rate_keys, ["rate.input_audio.per_second"]);
-        // VENDOR.md items 6 and 8 document PCM and the 60-minute session cap,
-        // but no total input-byte allowance, exhaustive language list or numeric bias limit.
-        assert_eq!(row.engine.formats, ["audio/L16;rate=24000;channels=1"]);
-        assert_eq!(
-            row.engine.latency_class,
-            cortexkit_role_media::describe::LatencyClass::Realtime
-        );
-        assert_eq!(row.engine.max_duration_ms, Some(3_600_000));
-        assert_eq!(row.engine.max_input_bytes, None);
-        assert_eq!(row.engine.languages, None);
-        assert_eq!(row.engine.bias_limit, None);
-        assert_eq!(
-            row.path,
-            if row.engine.kind == Kind::StreamTranscribe {
-                "realtime"
-            } else {
-                "realtime/client_secrets"
-            }
-        );
-        let duplicate = serde_json::to_string(&vec![(*row).clone(), (*row).clone()]).unwrap();
-        assert_eq!(
-            parse_rows(&[&duplicate]).unwrap_err(),
-            "duplicate kind, provider and model"
-        );
-    }
-    let bases: BTreeMap<EngineKey, String> = live
+    let live: Vec<_> = rows
         .iter()
-        .enumerate()
-        .map(|(index, row)| (row.key(), format!("http://127.0.0.1/kind-{index}")))
+        .filter(|row| row.engine.model == "gpt-live-transcribe")
         .collect();
-    assert_eq!(bases.len(), 2);
-    for (index, row) in live.iter().enumerate() {
-        assert_eq!(
-            bases.base(&row.engine.kind, "openai", "gpt-live-transcribe"),
-            Some(format!("http://127.0.0.1/kind-{index}"))
-        );
-    }
+    let [row] = live.as_slice() else {
+        panic!("expected one live transcription row")
+    };
+    assert_eq!(row.engine.kind, Kind::StreamTranscribe);
+    assert_eq!(row.engine.provider, "openai");
+    assert_eq!(row.family, Family::Openai);
+    assert!(!row.engine.local);
+    assert_eq!(row.rate_keys, ["rate.input_audio.per_second"]);
+    // OpenAI items 3 and 5 of realtime/VENDOR.md document PCM and the 60-minute session cap,
+    // but no total input-byte allowance, exhaustive language list or numeric bias limit.
+    assert_eq!(row.engine.formats, ["audio/L16;rate=24000;channels=1"]);
+    assert_eq!(
+        row.engine.latency_class,
+        cortexkit_role_media::describe::LatencyClass::Realtime
+    );
+    assert_eq!(row.engine.max_duration_ms, Some(3_600_000));
+    assert_eq!(row.engine.max_input_bytes, None);
+    assert_eq!(row.engine.languages, None);
+    assert_eq!(row.engine.bias_limit, None);
+    assert_eq!(row.path, "realtime");
+    let duplicate = serde_json::to_string(&vec![(*row).clone(), (*row).clone()]).unwrap();
+    assert_eq!(
+        parse_rows(&[&duplicate]).unwrap_err(),
+        "duplicate kind, provider and model"
+    );
 }
 
 #[test]
@@ -460,39 +427,16 @@ fn reverse_check_rejects_duplicate_batch_fixture_entries() {
     assert_batch_coverage(&[row], &serde_json::from_str(SEED).unwrap(), &batch);
 }
 #[test]
-fn realtime_rows_require_explicit_purposes() {
-    let rows = super::compiled_rows().unwrap();
-    let row = rows
-        .iter()
-        .find(|row| row.engine.kind == Kind::Realtime)
-        .unwrap();
-    assert_eq!(
-        row.purposes,
-        vec![cortexkit_role_media::realtime::RealtimePurpose::Dictation]
-    );
-    let mut value = serde_json::to_value(row).unwrap();
-    value.as_object_mut().unwrap().remove("purposes");
-    assert_eq!(
-        super::parse_rows(&[&serde_json::to_string(&vec![value.clone()]).unwrap()]).unwrap_err(),
-        "realtime engine has no purposes"
-    );
-    value["purposes"] = serde_json::json!([]);
-    assert!(super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()]).is_err());
-}
-
-#[test]
-fn compiled_voice_front_rows_are_gemini_live_and_gpt_live_only() {
-    let mut voice_front: Vec<_> = compiled_rows()
+fn compiled_live_call_rows_are_gemini_live_and_gpt_live_only() {
+    let mut calls: Vec<_> = compiled_rows()
         .unwrap()
         .into_iter()
-        .filter(|row| row.purposes.contains(&RealtimePurpose::VoiceFront))
+        .filter(|row| row.engine.kind == Kind::Realtime)
         .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
         .collect();
-    voice_front.sort();
-    // `gpt-realtime-2.1` is only the session model of a dictation; no call may
-    // be offered on it.
+    calls.sort();
     assert_eq!(
-        voice_front,
+        calls,
         [
             "google/gemini-live-1",
             "google/gemini-live-duplex-1",
@@ -516,7 +460,6 @@ fn duplex_row_shares_the_live_adapter_and_names_every_rate_it_is_billed_by() {
         )
     );
     assert_eq!(duplex.family, live_1.family);
-    assert_eq!(duplex.purposes, live_1.purposes);
     assert_eq!(duplex.path, live_1.path);
     assert_eq!(
         duplex.rate_keys,
@@ -532,7 +475,7 @@ fn duplex_row_shares_the_live_adapter_and_names_every_rate_it_is_billed_by() {
     // The recorded test calls show no session limit for this model.
     assert_eq!(duplex.engine.max_duration_ms, None);
     assert!(duplex.gemini_live_adapter(Duration::from_secs(1)).is_some());
-    assert!(duplex.realtime_adapter(Duration::from_secs(1)).is_none());
+    assert!(duplex.openai_live_adapter(Duration::from_secs(1)).is_none());
 
     let mut unknown = serde_json::to_value(duplex).unwrap();
     unknown["model"] = json!("gemini-live-invented");
@@ -540,7 +483,7 @@ fn duplex_row_shares_the_live_adapter_and_names_every_rate_it_is_billed_by() {
 }
 
 #[test]
-fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
+fn live_1_row_uses_its_own_adapter() {
     let rows = parse_rows(&[GEMINI_LIVE_ROWS]).unwrap();
     let row = &rows[0];
     assert_eq!(
@@ -548,9 +491,7 @@ fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
         (Kind::Realtime, "google".into(), "gemini-live-1".into())
     );
     assert_eq!(row.family, Family::GeminiLive);
-    assert_eq!(row.purposes, [RealtimePurpose::VoiceFront]);
     assert!(!row.engine.local);
-    assert_eq!(row.transcription_model, None);
     assert_eq!(
         row.rate_keys,
         [
@@ -564,15 +505,10 @@ fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
         request_url(seed_wire_api("google").unwrap(), row),
         "https://generativelanguage.googleapis.com/v1beta/interactions"
     );
-    assert!(row.realtime_adapter(Duration::from_secs(1)).is_none());
     assert!(row.gemini_live_adapter(Duration::from_secs(1)).is_some());
+    assert!(row.openai_live_adapter(Duration::from_secs(1)).is_none());
 
-    for (field, invalid) in [
-        ("purposes", json!(["dictation"])),
-        ("transcription_model", json!("invented-transcription-model")),
-        ("provider", json!("openai")),
-        ("local", json!(true)),
-    ] {
+    for (field, invalid) in [("provider", json!("openai")), ("local", json!(true))] {
         let mut row = serde_json::to_value(row).unwrap();
         row[field] = invalid;
         assert!(parse_rows(&[&json!([row]).to_string()]).is_err());
@@ -580,7 +516,7 @@ fn live_1_row_uses_its_own_adapter_and_needs_no_transcription_model() {
 }
 
 #[test]
-fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_model() {
+fn gpt_live_row_is_a_remote_openai_session() {
     let rows = parse_rows(&[OPENAI_LIVE_ROWS]).unwrap();
     let [row] = rows.as_slice() else {
         panic!("expected one GPT-Live row")
@@ -591,9 +527,7 @@ fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_mod
     );
     assert_eq!(row.family, Family::OpenaiLive);
     assert_eq!(serde_json::to_value(row).unwrap()["family"], "openai_live");
-    assert_eq!(row.purposes, [RealtimePurpose::VoiceFront]);
     assert!(!row.engine.local);
-    assert_eq!(row.transcription_model, None);
     assert_eq!(
         row.rate_keys,
         ["rate.input_audio.per_second", "rate.input_video.per_second"]
@@ -603,8 +537,8 @@ fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_mod
         request_url(seed_wire_api("openai").unwrap(), row),
         "https://api.openai.com/v1/live/sessions"
     );
-    // Today's client-secret path and the Gemini path must never pick it up.
-    assert!(row.realtime_adapter(Duration::from_secs(1)).is_none());
+    // The Gemini path must never pick it up.
+    assert!(row.openai_live_adapter(Duration::from_secs(1)).is_some());
     assert!(row.gemini_live_adapter(Duration::from_secs(1)).is_none());
 
     let compiled = compiled_rows().unwrap();
@@ -618,9 +552,6 @@ fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_mod
     );
 
     for (field, invalid) in [
-        ("purposes", json!(["dictation"])),
-        ("purposes", json!(["voice_front", "dictation"])),
-        ("transcription_model", json!("gpt-live-transcribe")),
         ("provider", json!("openai-platform")),
         ("model", json!("gpt-realtime-2.1")),
         ("path", json!("realtime/client_secrets")),
@@ -634,47 +565,4 @@ fn gpt_live_row_is_a_remote_openai_voice_front_session_without_transcription_mod
             "accepted {field} {invalid}"
         );
     }
-}
-
-#[test]
-fn transcription_model_is_required_exactly_for_voice_front_rows() {
-    let rows = super::compiled_rows().unwrap();
-    let dictation = rows
-        .iter()
-        .find(|row| row.engine.kind == Kind::Realtime)
-        .unwrap();
-    let mut value = serde_json::to_value(dictation).unwrap();
-    let parse = |value: &serde_json::Value| {
-        super::parse_rows(&[&serde_json::to_string(&vec![value]).unwrap()])
-    };
-    assert!(parse(&value).is_ok());
-    value["transcription_model"] = serde_json::json!("invented-transcription-model");
-    assert!(
-        parse(&value).is_err(),
-        "dictation cannot carry a transcription model"
-    );
-    value["purposes"] = serde_json::json!(["voice_front"]);
-    assert_eq!(
-        parse(&value).unwrap()[0].transcription_model.as_deref(),
-        Some("invented-transcription-model")
-    );
-    for model in [
-        serde_json::Value::Null,
-        serde_json::json!(""),
-        serde_json::json!("  "),
-    ] {
-        value["transcription_model"] = model;
-        assert!(
-            parse(&value).is_err(),
-            "voice front requires a nonempty transcription model"
-        );
-    }
-    value.as_object_mut().unwrap().remove("transcription_model");
-    assert!(parse(&value).is_err());
-    value["transcription_model"] = serde_json::json!("invented-transcription-model");
-    value["kind"] = serde_json::json!("transcribe");
-    assert!(
-        parse(&value).is_err(),
-        "non-realtime rows cannot carry a transcription model"
-    );
 }

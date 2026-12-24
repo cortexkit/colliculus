@@ -8,10 +8,6 @@ use tokio::time::Instant;
 
 const ASK_FAILED: &str = "Lookup failed. Offer to look into it properly instead.";
 
-/// Google puts this in front of a tool's name when a call came from its
-/// background reasoning (seen on 2026-12-24). It names the same tool.
-const THINKER_PREFIX: &str = "thinker:";
-
 type ResultSender = watch::Sender<Option<ToolCallAnswer>>;
 type ResultReceiver = watch::Receiver<Option<ToolCallAnswer>>;
 
@@ -58,11 +54,8 @@ impl Tool {
                 .ok()
                 .filter(|ask| !ask.question.is_empty())
                 .map_or(Self::Invalid, |ask| Self::Ask(ask.question)),
-            WatchTool::HandOff
-                if serde_json::from_value::<Empty>(request.arguments.clone()).is_ok() =>
-            {
-                Self::HandOff
-            }
+            // It passes on what the person said, whatever arguments the voice adds.
+            WatchTool::HandOff => Self::HandOff,
             _ if model == LiveModel::Duplex1
                 && request.name.as_str() == replies::CHECK_REPLIES
                 && serde_json::from_value::<Empty>(request.arguments.clone()).is_ok() =>
@@ -94,9 +87,9 @@ impl Calls {
         mut request: ToolCallRequest,
     ) -> Result<ToolCallAnswer, Refusal> {
         let received = Instant::now();
-        if let Some(name) = request.name.as_str().strip_prefix(THINKER_PREFIX) {
-            request.name = WatchTool::new(name);
-        }
+        // From here on the name is the tool's own, so the watch event and the
+        // comparison of a repeat never see the vendor's prefix.
+        request.name = request.tool();
         let result = {
             // Share the commit lock so a late call cannot reserve a tool or emit an event.
             let attached = self.gemini_live.lock().unwrap();
@@ -172,7 +165,7 @@ impl Calls {
                         &live,
                         deadline,
                         ASK_TIMEOUT_RESULT,
-                        ask(&live.fork, &id, &question),
+                        ask(&service, &live, deadline, &id, &question),
                     )
                     .await
                 }
@@ -208,18 +201,17 @@ async fn run(
     }
 }
 
-async fn ask(fork: &front::Fork, id: &str, question: &str) -> ToolCallAnswer {
-    let (request, _) = runtime::quick_question(fork, id, question);
-    let reply = loop {
-        match fork.runner.fork_ask(request.clone()).await {
-            Err(error) if runtime::refusal_code(&error) == Some("fork_busy") => {
-                // The outer deadline also bounds the sleep and every re-poll.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            reply => break reply,
-        }
-    };
-    if let Ok(mut reply) = reply {
+async fn ask(
+    service: &Arc<Calls>,
+    live: &GeminiLive,
+    deadline: Instant,
+    id: &str,
+    question: &str,
+) -> ToolCallAnswer {
+    let request = |fork: &front::Fork| quick_question::quick_question(fork, id, question);
+    // The outer deadline also bounds the wait for earlier questions, a new fork
+    // and every repeat.
+    if let Some(mut reply) = live.fork.ask(service, deadline, request).await {
         if matches!(
             reply.finish,
             ForkFinish::EndTurn
