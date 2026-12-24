@@ -1,6 +1,6 @@
 # Desktop voice-message exchanges
 
-Set: `desktop-voice-message-v1`.
+Set: `desktop-voice-message-v1.1`.
 
 Each JSON file is one generated management exchange. `request` is the body the
 desktop app sends, with the contract's qualified `method` and its `params`.
@@ -41,6 +41,7 @@ vendor is contacted.
   `upload_append_framed`: append its bytes in either supported form;
   `upload_status`: inspect the open upload; `upload_commit`: commit it.
 - `context_full`: the agent's real bias pack, built from invented fleet names.
+  Its `privacy` names all six kinds of media, those without a setting included.
   `context_refused_plain_direct`: the identical request without the desktop
   app mark gets a refusal, although the route principal is still `direct`.
 - `submit_accepted`: submit the committed audio with the stated `agent_id` and

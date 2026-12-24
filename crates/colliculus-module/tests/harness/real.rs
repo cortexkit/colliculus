@@ -192,6 +192,13 @@ fn services_with_options(
         (_, Some(budget)) => colliculus_module::service::assemble_with_budget(inputs, budget),
     }
     .expect("real service assembly");
+    *fixtures.media_rules.write().unwrap() = Some(
+        services
+            .calls
+            .as_ref()
+            .expect("assembled calls")
+            .media_rules(),
+    );
     if let Some(adapters) = adapters {
         let calls = Arc::get_mut(services.calls.as_mut().expect("assembled calls"))
             .expect("calls not shared before handler startup");

@@ -104,3 +104,25 @@ async fn a_key_without_a_rule_or_for_a_local_engine_is_issued() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_repeat_after_the_choice_was_tightened_gets_no_new_key() {
+    for kind in [Kind::StreamTranscribe, Kind::Realtime] {
+        let (fixture, _) = fixture(kind.clone(), Some(MediaPrivacy::LocalOnly));
+        let request = request(&fixture, &kind);
+        let repeat = || fixture.token("reader", request.clone());
+        stays_on_devices(&repeat().await.unwrap_err());
+        // The refused call id still works once the person allows cloud engines.
+        choose(&fixture.f.calls, kind.clone(), None);
+        repeat().await.unwrap();
+        let admitted = fixture.f.peers.admissions.lock().unwrap().len();
+        choose(&fixture.f.calls, kind, Some(MediaPrivacy::LocalOnly));
+        stays_on_devices(&repeat().await.unwrap_err());
+        assert_eq!(fixture.f.peers.admissions.lock().unwrap().len(), admitted);
+        assert_eq!(fixture.adapter.sessions.lock().unwrap().len(), 1);
+        // The key issued before keeps its slot until it expires.
+        assert_eq!(fixture.f.lane.in_use(), 1);
+        assert_eq!(fixture.f.calls.tokens.lock().unwrap().len(), 1);
+        fixture.f.calls.shutdown().await;
+    }
+}

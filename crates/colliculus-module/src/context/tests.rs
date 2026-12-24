@@ -176,6 +176,68 @@ async fn stream_transcribe_privacy_is_served_from_empty_and_explicit_configs() {
     }
 }
 
+/// Apps read a missing kind as "keep local", so a pack must say for every kind
+/// what the module would do with a request for a cloud engine.
+#[tokio::test]
+async fn packs_name_every_kind_with_the_rule_the_module_enforces() {
+    use serde_json::json;
+    for kind in [
+        Kind::Transcribe,
+        Kind::StreamTranscribe,
+        Kind::Synthesize,
+        Kind::Image,
+        Kind::Video,
+        Kind::Realtime,
+    ] {
+        let speech = matches!(kind, Kind::Transcribe | Kind::StreamTranscribe);
+        for (setting, media) in [
+            (None, MediaPrivacy::RemoteAllowed),
+            (Some("remote_allowed"), MediaPrivacy::RemoteAllowed),
+            (Some("local_only"), MediaPrivacy::LocalOnly),
+        ] {
+            let document = setting.map_or_else(
+                || json!({}),
+                |setting| {
+                    let mut rule = json!({"media": setting});
+                    if speech {
+                        rule["bias_remote"] = json!(true);
+                    }
+                    json!({"privacy": {(kind.as_str()): rule}})
+                },
+            );
+            let config = crate::config::Config::from_document(&document).unwrap();
+            let enforced = colliculus_core::privacy::MediaRules::from(config.privacy.clone());
+            let fake = RecordingContextInputs::new();
+            directory(&fake, 2);
+            let service = with_inputs(Arc::new(fake), Arc::new(FixedClock), &config);
+            for purpose in [PackPurpose::Bias, PackPurpose::Front] {
+                let answer = service
+                    .for_agent(
+                        "reserved:callosum",
+                        ContextRequest::new("agent".into(), purpose),
+                    )
+                    .await
+                    .unwrap();
+                let privacy = match answer {
+                    ContextAnswer::Bias(pack) => pack.privacy,
+                    ContextAnswer::Front(pack) => pack.privacy,
+                    answer => panic!("expected full pack, got {answer:?}"),
+                };
+                assert_eq!(privacy.len(), 6, "{document}: {purpose:?}");
+                assert_eq!(privacy[&kind].media, media, "{document}: {purpose:?}");
+                assert_eq!(privacy[&kind].bias_remote, speech, "{document}");
+                for (kind, rule) in &privacy {
+                    assert_eq!(
+                        enforced.check(kind, false).is_err(),
+                        rule.media == MediaPrivacy::LocalOnly,
+                        "{document}: {purpose:?}, {kind:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn each_build_locates_the_current_session_and_reads_exact_magic_context_params() {
     let fake = RecordingContextInputs::new();
@@ -202,7 +264,11 @@ async fn each_build_locates_the_current_session_and_reads_exact_magic_context_pa
         serde_json::to_value(&first.privacy).unwrap(),
         json!({
             "transcribe": {"media": "remote_allowed", "bias_remote": true},
-            "stream_transcribe": {"media": "remote_allowed", "bias_remote": true}
+            "stream_transcribe": {"media": "remote_allowed", "bias_remote": true},
+            "synthesize": {"media": "remote_allowed", "bias_remote": false},
+            "image": {"media": "remote_allowed", "bias_remote": false},
+            "video": {"media": "remote_allowed", "bias_remote": false},
+            "realtime": {"media": "remote_allowed", "bias_remote": false}
         })
     );
     let calls = fake.calls();

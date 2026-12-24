@@ -243,7 +243,7 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
 
 pub(super) struct LiveFixture {
     pub(super) calls: Arc<Calls>,
-    lane: Lane,
+    pub(super) lane: Lane,
     pub(super) budget: Arc<BudgetFake>,
     clock: Arc<TestClock>,
     pub(super) vendor: Arc<Vendor>,

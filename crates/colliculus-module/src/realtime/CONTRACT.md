@@ -2,7 +2,8 @@
 
 Registry sources inspected: `cortexkit-role-media-0.1.11`,
 `cortexkit-role-media-conformance-0.2.8`, `cortexkit-role-routing-0.7.28`
-and `subc-client-rs-0.38.5`. Paths below are relative to those unpacked
+and `subc-client-rs-0.38.5`; for `media.privacy.enforced` and the kit cases,
+`cortexkit-role-media-0.2.3` and `cortexkit-role-media-conformance-0.2.20`. Paths below are relative to those unpacked
 registry crate directories, not to a source checkout. Owner resolutions are
 explicitly distinguished from registry facts.
 
@@ -14,9 +15,9 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Sources: `cortexkit-role-media-conformance-0.2.19/src/checks.rs` (`CASES` and
-`STREAM_REALTIME_CASES`), `src/checks/gemini_live.rs` and
-`src/checks/openai_live.rs`. All cases run through the production assembly
+Sources: `cortexkit-role-media-conformance-0.2.20/src/checks.rs` (`CASES` and
+`STREAM_REALTIME_CASES`), `src/checks/gemini_live.rs`,
+`src/checks/openai_live.rs` and `src/checks/privacy.rs`. All cases run through the production assembly
 with vendor, core and runner boundaries scripted. The harness declares the
 `openai_live` model `gpt-live-1.2` so the kit's `openai_live` cases run; its
 GPT-Live sessions are created on, and closed at, the kit's `RecordingVendor`.
@@ -46,6 +47,9 @@ The available `MediaSubject` hooks are:
   forwarded to the engine, in consumption order, excluding refused frames;
 - `configure_voice_front(agent_id, unavailable_reason)` configures fork
   readiness (`None`, `fork_unsupported` or `fork_refused`);
+- `configure_media_rule(kind, rule)` (0.2.20) sets the person's media rule in
+  the running services, which share one set of rules; a restart would end the
+  call that the kit expects to keep running;
 - `refuse_next_stream(code)`, allowing only `realtime_lane_full` as a
   pre-acceptance refusal, not an engine failure;
 - `open_watch(principal, call_id)` and nonblocking
@@ -153,7 +157,8 @@ the audio cap is on decoded data, not its base64 representation.
   id and decision rules; a refused first frame is ERROR, opens/writes nothing
   and remembers no id. Accepted ids survive restart for at least 3,600 seconds;
   repeats give `stream_id_reuse`. Then `privacy_local_only` when the person
-  keeps live dictation on their devices, before the lane slot and admission.
+  keeps live dictation on their devices, before the lane slot and admission
+  (`media.privacy.enforced`).
 - Audio: `{stream_id, seq, data}` or `{stream_id, seq, end: true}`; seq begins
   at zero. At most eight requests may await replies. Buffer/reorder within
   next-expected seq through next-expected seq + 7; duplicates, repeats or an outside-window
@@ -189,11 +194,19 @@ the audio cap is on decoded data, not its base64 representation.
   cumulative engine limit, which ends the stream (entry 9).
 - Token: admit owner/context readers first, otherwise `unknown_agent` without
   any read/admission; then `call_id_reuse`; then members (decision required,
-  unsupported model names `model`); then purpose/model compatibility, then
-  `privacy_local_only` when the person keeps this kind of media on their
-  devices (`stream_transcribe` for dictation, `realtime` for calls), catalog,
+  unsupported model names `model`); then purpose/model compatibility, the
+  protocol and, on `openai_live`, the offer; then `privacy_local_only` when the
+  person keeps this kind of media on their devices (`stream_transcribe` for
+  dictation, `realtime` for calls), without consuming the call id; then catalog,
   all row prices (including the row's transcription model), credential and
   voice-front readiness (entry 3); then lane capacity, admission and mint.
+  A repeat passes the same privacy check on every protocol, before a recorded
+  `openai_live` answer is returned or a `gemini_live` pass is renewed. The
+  refused repeat ends nothing: the running call goes on (`media.privacy.enforced`).
+- Packs: `context.for_agent` names all six kinds, with `remote_allowed` and
+  `bias_remote: false` for a kind the person set no rule for. Pack and refusal
+  read the rule through one function, because apps read a missing kind as
+  `local_only`.
 - Attach: first replay equal recorded requests, otherwise recorded/ended calls
   give `call_id_reuse`; then authenticate and check call/principal/expiry;
   then confirm vendor binding. Entry 6 gives the outcomes.

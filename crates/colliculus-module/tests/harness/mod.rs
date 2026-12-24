@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use colliculus_core::{budget::Budget, clock::Clock, store::Store};
+use colliculus_core::{budget::Budget, clock::Clock, privacy::MediaRules, store::Store};
 use colliculus_engines::engine::fake::ScriptedEngine;
 use colliculus_module::{
     config::Config,
@@ -16,7 +16,11 @@ use colliculus_module::{
     peers::fake::{RecordingContextInputs, RecordingVault, RoutingPeerFake},
     service::{migrate, Handler, Services},
 };
-use cortexkit_role_media::{describe::Engine, errors::Refusal};
+use cortexkit_role_media::{
+    bias::{MediaPrivacy, PrivacyRule},
+    describe::{Engine, Kind},
+    errors::Refusal,
+};
 use cortexkit_role_media_conformance::{
     checks::{run_case as kit_run_case, Outcome},
     peers::{RecordingRoutingPeer, RecordingVendor},
@@ -69,6 +73,8 @@ pub struct Fixtures {
     pub directory: Arc<tempfile::TempDir>,
     pub store: Arc<Mutex<Store>>,
     pub config: Arc<RwLock<Config>>,
+    /// The running services' rules, once the real assembly has run.
+    pub media_rules: Arc<RwLock<Option<MediaRules>>>,
     usage_reader: Arc<RwLock<Option<String>>>,
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
@@ -146,6 +152,7 @@ impl Harness {
             directory,
             store: Arc::new(Mutex::new(store)),
             config: Arc::new(RwLock::new(Config::default())),
+            media_rules: Arc::default(),
             usage_reader: Arc::default(),
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
@@ -579,6 +586,24 @@ impl MediaSubject for Harness {
             .write()
             .unwrap()
             .insert((agent_id.into(), purpose.into()), pack);
+        Ok(())
+    }
+
+    /// Changes the rules the running services enforce. A restart would not do:
+    /// it ends a running call, and the kit checks that the rule alone doesn't.
+    async fn configure_media_rule(&self, kind: Kind, rule: MediaPrivacy) -> SubjectResult<()> {
+        let rules = self.fixtures.media_rules.read().unwrap().clone();
+        let rules = rules
+            .ok_or_else(|| SubjectError::new("only the real assembly enforces media rules"))?;
+        let rule = PrivacyRule::new(rule, false);
+        // Keep the choice for the next instance, as the settings file does.
+        self.fixtures
+            .config
+            .write()
+            .unwrap()
+            .privacy
+            .insert(kind.clone(), rule.clone());
+        rules.set(kind, Some(rule));
         Ok(())
     }
 

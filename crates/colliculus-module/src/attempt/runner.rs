@@ -17,7 +17,7 @@ use colliculus_core::{
     clock::Clock,
     jobs::{normalize_tool_image, JobOrigin, JobRunner, RunJob, ToolJobTask},
     objects::ObjectService,
-    privacy::check_media,
+    privacy::MediaRules,
     routing::RoutingService,
     usage::UsageService,
 };
@@ -367,6 +367,7 @@ pub struct AttemptRunner {
     engines: BTreeMap<EngineKey, Arc<dyn Engine>>,
     rows: BTreeMap<EngineKey, EngineRow>,
     catalog: Arc<CatalogService>,
+    privacy: MediaRules,
     config: Config,
     /// Routing's capability groups from the describe this instance holds;
     /// `None` until one has arrived, which is not the same as routing lacking
@@ -396,6 +397,7 @@ impl AttemptRunner {
             engines,
             rows: rows.into_iter().map(|row| (row.key(), row)).collect(),
             catalog,
+            privacy: config.privacy.clone().into(),
             config,
             groups: Arc::default(),
             pending: Mutex::default(),
@@ -406,6 +408,11 @@ impl AttemptRunner {
             cancel_slots: Mutex::default(),
             cancel_tasks: Mutex::new(JoinSet::new()),
         }
+    }
+
+    pub(crate) fn with_media_rules(mut self, rules: MediaRules) -> Self {
+        self.privacy = rules;
+        self
     }
 
     pub fn set_routing_groups(&self, groups: Vec<String>) {
@@ -1006,7 +1013,8 @@ impl AttemptRunner {
         // Evaluation jobs ignore it, because the operator starts them by hand on
         // their own recordings to compare cloud engines.
         if job.origin != Some(JobOrigin::OperatorEval) {
-            check_media(&self.config.privacy, &job.request.kind, job.engine.local)
+            self.privacy
+                .check(&job.request.kind, job.engine.local)
                 .map_err(outcome::refusal)?;
         }
         let routing = self.routing(tool.as_ref());
