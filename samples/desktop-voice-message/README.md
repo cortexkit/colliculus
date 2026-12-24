@@ -64,6 +64,8 @@ vendor is contacted.
   `submit_routing_refused`: the fake router refuses an unknown decision;
   `submit_input_too_large`: a real committed 53-byte object exceeds the fixture
   engine's 52-byte limit. Production limits come from the selected engine.
+- `submit_privacy_local_only`: the person set voice messages to "Keep on my
+  devices", and the chosen engine runs at a provider. Nothing was sent.
 
 ## Regeneration and drift checks
 

@@ -546,7 +546,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
         .unwrap()
         .peer()
         .refuse_next(json!({"code":"unknown_decision","detail":{}}));
-    let mut refused = submit(audio, "example-phone-message-2");
+    let mut refused = submit(audio.clone(), "example-phone-message-2");
     refused["decision_id"] = json!("example-unknown-decision");
     let refused = exchange(
         &subject,
@@ -565,6 +565,20 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
     exchanges.push(exchange(&subject, "submit_input_too_large", "media.submit", submit(json!({
         "mime":"audio/wav","bytes":oversized.len(),"sha256":format!("{:x}",Sha256::digest(&oversized)),"object_id":long_id
     }), "example-phone-message-4"), None).await);
+    subject
+        .configure_media_rule(Kind::Transcribe, MediaPrivacy::LocalOnly)
+        .await
+        .unwrap();
+    exchanges.push(
+        exchange(
+            &subject,
+            "submit_privacy_local_only",
+            "media.submit",
+            submit(audio, "example-phone-message-5"),
+            None,
+        )
+        .await,
+    );
 
     subject.shutdown().await.unwrap();
     let framed_subject = self::subject().await;
