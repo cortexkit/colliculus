@@ -209,7 +209,6 @@ impl Harness {
             colliculus_module::realtime::Lane::new(
                 std::num::NonZeroUsize::new(fixtures.config.read().unwrap().realtime_concurrency)
                     .unwrap(),
-                Arc::new(fixtures.clock.clone()),
             ),
             Arc::new(
                 colliculus_module::realtime::DirectoryTokenChecks::new(
@@ -267,15 +266,13 @@ impl Harness {
             HandlerOutcome::Response(bytes) => {
                 let reply: Value = serde_json::from_slice(&bytes).map_err(setup_error)?;
                 if request.method == "realtime.token" {
-                    let token: cortexkit_role_media::realtime::TokenAnswer =
-                        serde_json::from_value(reply["result"].clone()).map_err(setup_error)?;
-                    // Gemini and GPT-Live answers carry no client secret.
-                    if token.interaction_id.is_none()
-                        && token.protocol
-                            != Some(cortexkit_role_media::realtime::CallProtocol::OpenAiLive)
-                    {
-                        self.fixtures.live.token(&token);
-                    }
+                    self.fixtures
+                        .live
+                        .called
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if request.method == "realtime.call_ended" {
+                    self.settle_calls().await;
                 }
                 Ok(reply)
             }
@@ -292,6 +289,14 @@ impl Harness {
             HandlerOutcome::Streamed => {
                 Err(SubjectError::new("unary request unexpectedly streamed"))
             }
+        }
+    }
+
+    /// Lets what an ended call still sends to its peers get there. The module never
+    /// makes a caller wait for it, but the kit counts it at once.
+    async fn settle_calls(&self) {
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -669,6 +674,7 @@ impl MediaSubject for Harness {
         instance.shutdown().await.map_err(setup_error)?;
         *instance = Self::start(&self.fixtures, &self.factory).await?;
         *self.orchestrated.lock().unwrap() = false;
+        self.settle_calls().await;
         Ok(())
     }
 
@@ -703,6 +709,7 @@ impl MediaSubject for Harness {
             remaining -= delta;
         }
         tokio::time::resume();
+        self.settle_calls().await;
         result
     }
 

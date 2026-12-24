@@ -37,7 +37,6 @@ impl LiveFixture {
             .into_iter()
             .find(|row| row.engine.provider == "google" && row.engine.model == MODEL)
             .unwrap();
-        assert!(row.transcription_model.is_none());
 
         crate::service::migrate(&mut store).unwrap();
         let rates = [

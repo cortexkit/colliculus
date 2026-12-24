@@ -50,6 +50,10 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
         "vendor_call_mismatch"
     );
     assert_eq!(f.vendor.row(), pending);
+    // Passes that never attached start and release nothing, the expired one
+    // included.
+    assert_eq!(count_route(&f.f.routing, "admission_started"), 0);
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
 
     let started = start(&b, INTERACTION);
     let answer = calls.started(PRINCIPAL, started.clone()).await.unwrap();
@@ -68,6 +72,34 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
     f.f.clock.0.store(b.expires_at_ms, Ordering::SeqCst);
     assert_eq!(calls.started(PRINCIPAL, started).await.unwrap(), answer);
     assert_eq!(f.usage_count(), 0);
+
+    // One start and one release for the whole call, both on its admission.
+    calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f.vendor.row().admission_released {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let observed: Vec<_> =
+        f.f.routing
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "route.account_observe")
+            .map(|(_, body)| body)
+            .collect();
+    for kind in ["admission_started", "run_finished"] {
+        let sent: Vec<_> = observed.iter().filter(|body| body["kind"] == kind).collect();
+        assert_eq!(sent.len(), 1, "{kind}");
+        assert_eq!(
+            sent[0]["admission_id"],
+            pending.admission.admission.id.as_str()
+        );
+    }
     calls.shutdown().await;
 }
 

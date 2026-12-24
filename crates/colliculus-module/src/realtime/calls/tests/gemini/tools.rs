@@ -233,6 +233,18 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
             ToolCallAnswer::new(HAND_OFF_EMPTY_RESULT.into(), false)
         );
     }
+    // It takes no arguments, and any the voice adds change nothing.
+    assert_eq!(
+        run(tool(
+            "extra",
+            "hand_off",
+            json!({"question":"What changed?"}),
+            0
+        ))
+        .await
+        .unwrap(),
+        ToolCallAnswer::new(HAND_OFF_EMPTY_RESULT.into(), false)
+    );
     assert_eq!(
         run(tool("wait", "wait_for_user", json!({}), 99_999))
             .await
@@ -241,7 +253,6 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
     );
     for (id, name, args) in [
         ("bad-ask", "ask", json!({"question":17})),
-        ("bad-hand-off", "hand_off", json!({"text":"bad"})),
         ("unknown", "invented", json!({})),
     ] {
         assert_eq!(
@@ -254,6 +265,7 @@ async fn gemini_tool_facts_distinguish_bad_arguments_failure_and_timeout() {
         WatchTool::Ask,
         WatchTool::Ask,
         WatchTool::Ask,
+        WatchTool::HandOff,
         WatchTool::HandOff,
         WatchTool::HandOff,
         WatchTool::HandOff,

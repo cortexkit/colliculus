@@ -3,7 +3,6 @@ use std::{
     time::Duration,
 };
 
-use cortexkit_role_media::realtime::RealtimePurpose;
 use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair};
 use rustls::{
     crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer, server::Acceptor, CipherSuite, NamedGroup,
@@ -20,7 +19,6 @@ use tokio_tungstenite::{connect_async, connect_async_tls_with_config};
 use super::{http_client, websocket_connector};
 use crate::{
     engine::{
-        realtime::{AttachRequest, RealtimeEngine},
         stream::{StreamEngine, StreamEngineRequest},
         AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyRule,
     },
@@ -320,16 +318,6 @@ async fn every_way_to_a_provider_asks_the_computers_list() {
         })
         .await;
     assert!(server.accepted().await, "OpenAI dictation");
-    let _ = openai
-        .attach(AttachRequest {
-            base_url: base.clone(),
-            credential: credential(),
-            call_id: "invented-call".into(),
-            expected_session_id: "invented-session".into(),
-            purpose: RealtimePurpose::Dictation,
-        })
-        .await;
-    assert!(server.accepted().await, "OpenAI call");
 
     let live = OpenaiLive::new(TIMEOUT);
     let _ = live

@@ -21,10 +21,8 @@ own sentence from the reason; the English `message` is not for display.
 | --- | --- |
 | `call-key-withdrawn.json` | A `realtime.token` request refused before a vendor key is read. |
 | `call-key-unchecked.json` | The same request when trust can't be checked. |
-| `openai-call-ended.json` | The `realtime.watch` `ended` event and the idempotent ended answer of a call on OpenAI's realtime model. |
-| `gpt-live-call-ended.json` | The same for a GPT-Live call. |
+| `gpt-live-call-ended.json` | The `realtime.watch` `ended` event and the idempotent ended answer of a GPT-Live call. |
 | `gemini-call-ended.json` | The `ended` event of a Gemini Live call. |
-| `phone-dictation-ended.json` | The `ended` event of phone dictation. The phone keeps its text. |
 | `computer-dictation-ended.json` | Computer dictation's terminal answer, with the final text already heard. |
 | `voice-message-withdrawn.json` | A `media.submit` request refused. |
 | `voice-message-unchecked.json` | The same request when trust can't be checked. |

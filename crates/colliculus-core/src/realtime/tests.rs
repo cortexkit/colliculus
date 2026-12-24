@@ -48,10 +48,47 @@ impl Fixture {
         }
     }
 
+    /// A running call of the retired protocol.
     fn call(&self, id: &str) -> Record {
-        self.live
-            .attach_call(template(id, true), admission(), base(), binding(id))
+        self.call_with(id, |_| {})
+    }
+
+    /// The row an earlier version wrote for a call of the retired protocol, with
+    /// members this version no longer reads.
+    fn call_with(&self, id: &str, change: impl FnOnce(&mut serde_json::Value)) -> Record {
+        let side = serde_json::json!({"total": null, "missing_total": false, "degraded": false});
+        let mut body = serde_json::json!({
+            "usage": template(id, true),
+            "transcription_model": "invented-transcription-model",
+            "transcription_usage": null,
+            "response_totals": {"input": side, "output": side},
+            "admission": admission(),
+            "base_url": base(),
+            "renewal_sequence": 0,
+            "work": {"Call": {"binding": binding(id), "ended_answer": null}},
+            "terminal": false,
+            "cleanup_pending": false,
+            "admission_release_attempted": false,
+            "admission_released": false,
+            "admission_served": false,
+            "forks": [],
+        });
+        change(&mut body);
+        self.db
+            .lock()
             .unwrap()
+            .connection()
+            .execute(
+                "INSERT INTO realtime_records(kind,principal,work_id,record_id,body)
+                 VALUES ('call','alice',?1,?2,?3)",
+                params![
+                    id,
+                    body["usage"]["record_id"].as_str(),
+                    serde_json::to_vec(&body).unwrap()
+                ],
+            )
+            .unwrap();
+        self.live.retired_call("alice", id).unwrap().unwrap()
     }
 
     fn entries(&self) -> Vec<(i64, UsageRecord)> {
@@ -75,20 +112,16 @@ fn base() -> String {
     "http://127.0.0.1:8123/v1".into()
 }
 
-fn voice(f: &Fixture) -> Record {
-    let mut usage = template("voice", true);
-    usage.model = "invented-voice-model".into();
-    usage.record_id = call_record_id(&usage.principal, "voice", &usage.provider, &usage.model);
-    f.live
-        .attach_call_with_forks(
-            usage,
-            admission(),
-            base(),
-            binding("voice"),
-            vec![],
-            Some("invented-transcription-model".into()),
-        )
-        .unwrap()
+/// A call that talked: it also paid a second model that wrote down the words.
+fn voice(f: &Fixture, measurements: &[Measurement], transcribed: &str) -> Record {
+    let mut companion = template("companion", true).with_measurements(vec![seconds(transcribed)]);
+    companion.call_id = Some("voice".into());
+    companion.model = "invented-transcription-model".into();
+    f.call_with("voice", |body| {
+        body["usage"]["model"] = "invented-voice-model".into();
+        body["usage"]["measurements"] = serde_json::to_value(measurements).unwrap();
+        body["transcription_usage"] = serde_json::to_value(companion).unwrap();
+    })
 }
 
 #[test]
@@ -199,7 +232,10 @@ fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
         .mark_admission_released(&call.usage.record_id)
         .unwrap();
     let reopened = RealtimeStore::new(f.db.clone());
-    let stored = reopened.call("alice", "release-marker").unwrap().unwrap();
+    let stored = reopened
+        .retired_call("alice", "release-marker")
+        .unwrap()
+        .unwrap();
     assert!(stored.admission_released);
     assert!(stored.admission_release_attempted);
     assert_eq!(stored.usage, call.usage);
@@ -209,7 +245,7 @@ fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
         .unwrap();
     assert!(
         reopened
-            .call("alice", "release-marker")
+            .retired_call("alice", "release-marker")
             .unwrap()
             .unwrap()
             .admission_released
@@ -219,30 +255,30 @@ fn call_release_marker_is_durable_and_legacy_records_default_to_unreleased() {
 #[test]
 fn companion_feed_failure_rolls_back_both_records_and_ended_answer() {
     let f = Fixture::new();
-    let call = voice(&f);
-    f.live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("2.5")])
-        .unwrap();
+    let call = voice(&f, &[], "2.5");
     f.db.lock().unwrap().connection().execute_batch(
         "CREATE TRIGGER fail_companion AFTER INSERT ON usage_entries WHEN json_extract(NEW.bytes, '$.model') = 'invented-transcription-model' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
     ).unwrap();
-    assert_eq!(
-        f.live.end_call("alice", "voice", 20).unwrap_err().code,
-        "storage_unavailable"
-    );
+    assert_eq!(f.live.recover(20).unwrap_err().code, "storage_unavailable");
     assert!(f.entries().is_empty());
     assert!(f
         .live
         .call_ended_answer("alice", "voice")
         .unwrap()
         .is_none());
-    assert!(!f.live.call("alice", "voice").unwrap().unwrap().terminal);
+    assert!(
+        !f.live
+            .retired_call("alice", "voice")
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
     f.db.lock()
         .unwrap()
         .connection()
         .execute_batch("DROP TRIGGER fail_companion")
         .unwrap();
-    f.live.end_call("alice", "voice", 21).unwrap();
+    f.live.recover(21).unwrap();
     let entries = f.entries();
     assert_eq!(entries.len(), 2);
     for (_, usage) in &entries {
@@ -259,30 +295,19 @@ fn companion_feed_failure_rolls_back_both_records_and_ended_answer() {
 #[test]
 fn restart_publishes_both_models_and_repairs_missing_companion_without_changing_bytes() {
     let f = Fixture::new();
-    let call = voice(&f);
-    f.live
-        .record_usage(
-            &call.usage.record_id,
-            &[Measurement::new(
-                MeasurementRole::Input,
-                Unit::Token,
-                "7".into(),
-                Measure::Billed,
-                Source::VendorReply,
-            )],
-        )
-        .unwrap();
-    f.live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("1.20")])
-        .unwrap();
-    f.live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("2.003")])
-        .unwrap();
+    let billed = Measurement::new(
+        MeasurementRole::Input,
+        Unit::Token,
+        "7".into(),
+        Measure::Billed,
+        Source::VendorReply,
+    );
+    voice(&f, std::slice::from_ref(&billed), "3.203");
     assert!(f.entries().is_empty());
     RealtimeStore::new(f.db.clone()).recover(100).unwrap();
     let before = f.entries();
     assert_eq!(before.len(), 2);
-    assert_eq!(before[0].1.measurements.len(), 1);
+    assert_eq!(before[0].1.measurements, vec![billed]);
     assert_eq!(before[1].1.measurements, vec![seconds("3.203")]);
     assert!(f
         .live
@@ -309,8 +334,8 @@ async fn restart_does_not_republish_pruned_calls_or_streams() {
     let path = directory.path().join("media.sqlite");
     let f = Fixture::open(Store::open(&path).unwrap());
     f.call("old-call");
+    f.live.recover(20).unwrap();
     f.stream("old-stream", true);
-    f.live.end_call("alice", "old-call", 20).unwrap();
     f.live
         .finish_stream("alice", "old-stream", UsageStatus::Done, None, 21)
         .unwrap();
@@ -328,141 +353,8 @@ async fn restart_does_not_republish_pruned_calls_or_streams() {
 }
 
 #[test]
-fn transcription_record_needs_positive_billed_seconds_and_invalid_deltas_are_atomic() {
-    let f = Fixture::new();
-    let call = voice(&f);
-    f.live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("0.000")])
-        .unwrap();
-    assert!(f
-        .live
-        .call("alice", "voice")
-        .unwrap()
-        .unwrap()
-        .transcription_usage
-        .is_none());
-    let mut observed = seconds("2");
-    observed.measure = Measure::Observed;
-    assert!(f
-        .live
-        .record_transcription_usage(&call.usage.record_id, &[observed])
-        .is_err());
-    f.live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("1.25")])
-        .unwrap();
-    let before = f.live.call("alice", "voice").unwrap().unwrap();
-    assert!(f
-        .live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("-1")])
-        .is_err());
-    assert_eq!(f.live.call("alice", "voice").unwrap().unwrap(), before);
-    f.live.end_call("alice", "voice", 10).unwrap();
-    assert!(f
-        .live
-        .record_transcription_usage(&call.usage.record_id, &[seconds("1")])
-        .is_err());
-}
-
-#[test]
-fn response_side_degradation_and_total_history_survive_store_recreation() {
-    let f = Fixture::new();
-    let call = voice(&f);
-    let billed = [
-        Measurement::new(
-            MeasurementRole::InputAudio,
-            Unit::Token,
-            "6".into(),
-            Measure::Billed,
-            Source::VendorReply,
-        ),
-        Measurement::new(
-            MeasurementRole::OutputAudio,
-            Unit::Token,
-            "5".into(),
-            Measure::Billed,
-            Source::VendorReply,
-        ),
-    ];
-    f.live
-        .record_response_usage(
-            &call.usage.record_id,
-            ResponseReport {
-                measurements: &billed,
-                input_tokens: Some("6"),
-                output_tokens: Some("5"),
-                input_details: true,
-                output_details: true,
-            },
-        )
-        .unwrap();
-    let recreated = RealtimeStore::new(f.db.clone());
-    recreated
-        .record_response_usage(
-            &call.usage.record_id,
-            ResponseReport {
-                measurements: &[],
-                input_tokens: Some("8"),
-                output_tokens: Some("7"),
-                input_details: false,
-                output_details: false,
-            },
-        )
-        .unwrap();
-    recreated.recover(50).unwrap();
-    let records = f.entries();
-    assert_eq!(records.len(), 1);
-    assert_eq!(
-        records[0].1.measurements,
-        vec![
-            Measurement::new(
-                MeasurementRole::Input,
-                Unit::Token,
-                "14".into(),
-                Measure::Observed,
-                Source::VendorReply
-            ),
-            Measurement::new(
-                MeasurementRole::Output,
-                Unit::Token,
-                "12".into(),
-                Measure::Observed,
-                Source::VendorReply
-            )
-        ]
-    );
-    assert!(recreated
-        .record_response_usage(
-            &call.usage.record_id,
-            ResponseReport {
-                measurements: &[],
-                input_tokens: Some("1"),
-                output_tokens: Some("1"),
-                input_details: true,
-                output_details: true
-            }
-        )
-        .is_err());
-}
-
-#[test]
 fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
     let f = Fixture::new();
-    let row = f.call("fork-call");
-    let mut legacy = serde_json::to_value(&row).unwrap();
-    legacy.as_object_mut().unwrap().remove("forks");
-    legacy.as_object_mut().unwrap().remove("response_totals");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("transcription_model");
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("transcription_usage");
-    assert!(serde_json::from_value::<Record>(legacy)
-        .unwrap()
-        .forks
-        .is_empty());
     let forks: Vec<_> = ["runner-a", "runner-b"]
         .into_iter()
         .map(|runner| ForkRecord {
@@ -475,14 +367,24 @@ fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
             },
         })
         .collect();
-    for fork in &forks {
-        f.live.add_fork(&row.usage.record_id, fork.clone()).unwrap();
-    }
-    f.live.end_call("alice", "fork-call", 100).unwrap();
+    let row = f.call_with("fork-call", |body| {
+        body["forks"] = serde_json::to_value(&forks).unwrap();
+    });
+    let mut legacy = serde_json::to_value(&row).unwrap();
+    legacy.as_object_mut().unwrap().remove("forks");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("transcription_usage");
+    assert!(serde_json::from_value::<Record>(legacy)
+        .unwrap()
+        .forks
+        .is_empty());
+    f.live.recover(100).unwrap();
     f.live.clear_cleanup(&row.usage.record_id).unwrap();
     assert!(
         f.live
-            .call("alice", "fork-call")
+            .retired_call("alice", "fork-call")
             .unwrap()
             .unwrap()
             .cleanup_pending
@@ -493,7 +395,7 @@ fn legacy_records_default_forks_and_cleanup_waits_for_every_target() {
     f.live.clear_cleanup(&row.usage.record_id).unwrap();
     assert!(
         f.live
-            .call("alice", "fork-call")
+            .retired_call("alice", "fork-call")
             .unwrap()
             .unwrap()
             .cleanup_pending
@@ -579,17 +481,17 @@ fn seconds(quantity: &str) -> Measurement {
 #[test]
 fn terminal_call_usage_and_cleanup_mark_are_one_transaction() {
     let f = Fixture::new();
-    let attached = f.call("call");
+    f.call("call");
     f.live
-        .record_usage(&attached.usage.record_id, &[seconds("2.5")])
+        .record_usage("record-call", &[seconds("2.5")])
         .unwrap();
     f.db.lock().unwrap().connection().execute_batch(
         "CREATE TRIGGER fail_usage AFTER INSERT ON usage_entries BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
     ).unwrap();
-    let error = f.live.end_call("alice", "call", 20).unwrap_err();
+    let error = f.live.recover(20).unwrap_err();
     assert_eq!(error.code, "storage_unavailable");
     assert_eq!(error.detail.class, RefusalClass::Transient);
-    let still_attached = f.live.call("alice", "call").unwrap().unwrap();
+    let still_attached = f.live.retired_call("alice", "call").unwrap().unwrap();
     assert!(!still_attached.terminal);
     assert!(!still_attached.cleanup_pending);
     assert!(f.live.call_ended_answer("alice", "call").unwrap().is_none());
@@ -599,9 +501,10 @@ fn terminal_call_usage_and_cleanup_mark_are_one_transaction() {
         .connection()
         .execute_batch("DROP TRIGGER fail_usage")
         .unwrap();
-    let answer = f.live.end_call("alice", "call", 21).unwrap();
+    f.live.recover(21).unwrap();
+    let answer = f.live.end_call("alice", "call", 25).unwrap();
     assert_eq!(answer.status, CallStatus::Ended);
-    let ended = f.live.call("alice", "call").unwrap().unwrap();
+    let ended = f.live.retired_call("alice", "call").unwrap().unwrap();
     assert!(ended.terminal && ended.cleanup_pending);
     assert_eq!(ended.usage.status, UsageStatus::Ended);
     assert_eq!(ended.usage.finished_at_ms, 21);
@@ -667,7 +570,7 @@ fn restart_ends_streams_from_persisted_reports_not_audio_or_elapsed_time() {
 #[test]
 fn vendor_report_deltas_sum_exactly_and_preserve_observed_dimensions() {
     let f = Fixture::new();
-    f.call("call");
+    f.stream("stream", true);
     let observed = Measurement::new(
         MeasurementRole::Input,
         Unit::Token,
@@ -676,42 +579,44 @@ fn vendor_report_deltas_sum_exactly_and_preserve_observed_dimensions() {
         Source::VendorReply,
     );
     f.live
-        .record_usage("record-call", &[seconds("1.20"), observed.clone()])
+        .record_usage("record-stream", &[seconds("1.20"), observed.clone()])
         .unwrap();
     f.live
-        .record_usage("record-call", &[seconds("2.003")])
+        .record_usage("record-stream", &[seconds("2.003")])
         .unwrap();
-    let persisted = f.live.call("alice", "call").unwrap().unwrap();
+    let persisted = f.live.stream("alice", "stream").unwrap().unwrap();
     assert_eq!(
         persisted.usage.measurements,
         vec![seconds("3.203"), observed.clone()]
     );
     assert!(f.entries().is_empty());
-    f.live.end_call("alice", "call", 900_000).unwrap();
+    f.live
+        .finish_stream("alice", "stream", UsageStatus::Done, None, 900_000)
+        .unwrap();
     assert_eq!(
         f.entries()[0].1.measurements,
         vec![seconds("3.203"), observed]
     );
     assert!(f
         .live
-        .record_usage("record-call", &[seconds("10")])
+        .record_usage("record-stream", &[seconds("10")])
         .is_err());
 }
 
 #[test]
 fn malformed_or_overflowing_report_leaves_prior_totals_unchanged() {
     let f = Fixture::new();
-    f.call("call");
+    f.stream("stream", true);
     f.live
-        .record_usage("record-call", &[seconds("9223372036854775807")])
+        .record_usage("record-stream", &[seconds("9223372036854775807")])
         .unwrap();
-    let before = f.live.call("alice", "call").unwrap().unwrap();
+    let before = f.live.stream("alice", "stream").unwrap().unwrap();
     for invalid in ["1", "-1", "01", "0.0000000001"] {
         assert!(f
             .live
-            .record_usage("record-call", &[seconds(invalid)])
+            .record_usage("record-stream", &[seconds(invalid)])
             .is_err());
-        assert_eq!(f.live.call("alice", "call").unwrap().unwrap(), before);
+        assert_eq!(f.live.stream("alice", "stream").unwrap().unwrap(), before);
     }
 }
 
@@ -764,7 +669,7 @@ fn cleanup_survives_repeated_stops_and_replays_do_not_clear_it() {
     {
         let f = Fixture::open(Store::open(&path).unwrap());
         f.call("call");
-        f.live.end_call("alice", "call", 20).unwrap();
+        f.live.recover(20).unwrap();
     }
     for now in [30, 40] {
         let f = Fixture::open(Store::open(&path).unwrap());
@@ -783,7 +688,7 @@ fn cleanup_survives_repeated_stops_and_replays_do_not_clear_it() {
         );
         assert!(
             f.live
-                .call("alice", "call")
+                .retired_call("alice", "call")
                 .unwrap()
                 .unwrap()
                 .cleanup_pending
@@ -808,20 +713,20 @@ fn unknown_end_is_scoped_tombstone_without_usage_admission_or_cleanup() {
     let f = Fixture::new();
     let answer = f.live.end_call("bob", "call", 10).unwrap();
     assert_eq!(answer, f.live.end_call("bob", "call", 99).unwrap());
-    assert!(f.live.call("bob", "call").unwrap().is_none());
+    assert!(f.live.retired_call("bob", "call").unwrap().is_none());
     assert!(f.entries().is_empty());
     assert!(f.live.recover(100).unwrap().is_empty());
     let mut other = template("call", true);
     other.principal = "bob".into();
     assert_eq!(
         f.live
-            .attach_call(other, admission(), base(), binding("call"))
+            .begin_openai_live(other, admission(), base(), openai_live_setup())
             .unwrap_err()
             .code,
         "call_id_reuse"
     );
     f.call("call");
-    assert!(f.live.call("alice", "call").unwrap().is_some());
+    assert!(f.live.retired_call("alice", "call").unwrap().is_some());
     assert!(f.live.call_ended_answer("alice", "call").unwrap().is_none());
 }
 
@@ -855,7 +760,7 @@ fn confirmed_binding_and_key_survive_without_any_unattached_token_record() {
     }
     let f = Fixture::open(Store::open(&path).unwrap());
     assert!(key.as_bytes() == f.live.token_reference_key(&random()).unwrap().as_bytes());
-    let record = f.live.call("alice", "call").unwrap().unwrap();
+    let record = f.live.retired_call("alice", "call").unwrap().unwrap();
     assert_eq!(
         record.work,
         Work::Call {
@@ -865,10 +770,10 @@ fn confirmed_binding_and_key_survive_without_any_unattached_token_record() {
     );
     let stored = serde_json::to_value(&record).unwrap();
     assert!(stored.get("token").is_none());
-    assert!(f.live.call("bob", "call").unwrap().is_none());
-    f.live.end_call("alice", "call", 20).unwrap();
+    assert!(f.live.retired_call("bob", "call").unwrap().is_none());
+    f.live.recover(20).unwrap();
     assert_eq!(
-        f.live.call("alice", "call").unwrap().unwrap().work,
+        f.live.retired_call("alice", "call").unwrap().unwrap().work,
         Work::Call {
             binding: Box::new(binding("call")),
             ended_answer: Some(CallEndedAnswer::new("call".into(), CallStatus::Ended))
@@ -914,16 +819,16 @@ fn refused_setup_is_discarded_but_started_streams_and_scopes_are_retained() {
 #[test]
 fn renewal_preserves_original_admission_and_pinned_base() {
     let f = Fixture::new();
-    f.call("call");
+    f.stream("stream", true);
     let mut renewed = admission();
     renewed.pin.generation = 2;
     renewed.pin.lease_valid_until_ms = 30_000;
     f.live
-        .update_admission("record-call", renewed.clone(), 1)
+        .update_admission("record-stream", renewed.clone(), 1)
         .unwrap();
     assert!(f
         .live
-        .update_admission("record-call", renewed.clone(), 1)
+        .update_admission("record-stream", renewed.clone(), 1)
         .is_err());
     let pending = f.live.recover(80).unwrap();
     assert_eq!(pending[0].admission, renewed);
@@ -993,7 +898,7 @@ fn realtime_records_name_their_api_key_payment_whatever_the_caller_set() {
     let stream = f.live.begin_stream(stream, admission(), base()).unwrap();
     let call = f
         .live
-        .attach_call(call, admission(), base(), binding("auth-call"))
+        .begin_openai_live(call, admission(), base(), openai_live_setup())
         .unwrap();
     assert_eq!(stream.usage.auth_method, Some(AuthMethod::ApiKey));
     assert_eq!(call.usage.auth_method, Some(AuthMethod::ApiKey));
@@ -1047,9 +952,9 @@ fn openai_live_reservation_owns_its_call_id_and_is_left_to_the_module() {
         .openai_live_binding("alice", "live")
         .unwrap()
         .is_some());
-    assert!(f.live.call("alice", "live").unwrap().is_none());
+    assert!(f.live.retired_call("alice", "live").unwrap().is_none());
     assert!(f.live.gemini_binding("alice", "live").unwrap().is_none());
-    // The same key can't be reserved again or attached as another protocol.
+    // The same key can't be reserved again, by another protocol either.
     assert_eq!(
         f.live
             .begin_openai_live(usage, admission(), base(), openai_live_setup())
@@ -1059,12 +964,22 @@ fn openai_live_reservation_owns_its_call_id_and_is_left_to_the_module() {
     );
     assert_eq!(
         f.live
-            .attach_call(template("live", true), admission(), base(), binding("live"))
+            .begin_gemini(
+                template("live", true),
+                admission(),
+                base(),
+                GeminiSetup {
+                    agent_id: "invented-agent".into(),
+                    purpose: RealtimePurpose::VoiceFront,
+                    fork: live_fork(),
+                    hold_id: None,
+                }
+            )
             .unwrap_err()
             .code,
         "call_id_reuse"
     );
-    // Only the module may end it: the OpenAI end path refuses and writes nothing.
+    // Only the module may end it: the end of an unknown call refuses and writes nothing.
     assert_eq!(
         f.live.end_call("alice", "live", 20).unwrap_err().code,
         "invalid_usage_record"
@@ -1079,7 +994,7 @@ fn openai_live_reservation_owns_its_call_id_and_is_left_to_the_module() {
     assert_eq!(f.live.call_protocol("alice", "gone").unwrap(), None);
     // Only voice-front reservations are accepted.
     let mut dictation = openai_live_setup();
-    dictation.purpose = RealtimePurpose::Dictation;
+    dictation.purpose = RealtimePurpose::new("dictation");
     assert_eq!(
         f.live
             .begin_openai_live(template("other", true), admission(), base(), dictation)

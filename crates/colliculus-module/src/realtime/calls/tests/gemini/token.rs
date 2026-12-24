@@ -2,10 +2,8 @@ use super::super::*;
 use super::{binding::binding, front::*};
 use crate::{
     budget::tests::{limit, Fake as BudgetFake},
-    describe::EngineCatalog,
-    peers::fake::{RoutingPeerFake, RunnerFake, RunnerReply},
-    realtime::DirectoryTokenChecks,
-    service::{assemble, AssemblyInputs, Handler},
+    peers::fake::{RunnerFake, RunnerReply},
+    service::Handler,
 };
 use colliculus_core::realtime::GeminiPendingEnd;
 use colliculus_engines::{
@@ -69,7 +67,6 @@ impl GeminiLiveEngine for Vendor {
         assert_eq!(row.usage.decision_id.as_deref(), Some("invented-decision"));
         assert!(row.usage.budget_request_id.is_some());
         assert_eq!(row.usage.model, "gemini-live-1");
-        assert!(row.transcription_model.is_none());
         assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
         assert_eq!(row.forks[0].target.session, "invented-head");
         assert_eq!(binding(&row).hold_id.as_deref(), Some(HOLD));
@@ -175,7 +172,7 @@ impl TokenFixture {
     }
 
     pub(super) fn from_live(capacity: usize, budget: Arc<BudgetFake>, mut f: LiveFixture) -> Self {
-        let lane = Lane::new(capacity.try_into().unwrap(), f.clock.clone());
+        let lane = Lane::new(capacity.try_into().unwrap());
         f.clock.0.store(NOW, Ordering::SeqCst);
         f.routing.advance_clock(NOW);
         f.routing.set_admission_ttl_ms(EXTENDED_TTL);
@@ -272,44 +269,14 @@ impl TokenFixture {
     }
 
     pub(super) async fn handler(&self, ttl_ms: u64) -> Handler {
-        let i = &self.f.calls.inputs;
-        let front = self.f.calls.front.as_ref().unwrap();
-        let context = front.context.clone();
-        let facts: Vec<_> = i.rows.iter().map(|row| row.engine.clone()).collect();
-        let mut services = assemble(AssemblyInputs {
-            store: i.store.clone(),
-            clock: i.clock.clone(),
-            routing: Arc::new(RoutingPeerFake::new(self.f.routing.clone()).client()),
-            vault: i.vault.clone(),
-            inventory: Default::default(),
-            context,
-            engines: Default::default(),
-            stream_engines: None,
-            realtime_engines: None,
-            voice_front: None,
-            rows: i.rows.clone(),
-            catalog: i.catalog.clone(),
-            facts: facts.clone(),
-            config: i.config.clone(),
-        })
-        .unwrap();
-        services.calls = Some(self.f.calls.clone());
-        let mut catalog = EngineCatalog::from_engines(facts);
-        catalog.facts.token_max_ttl_ms = Some(ttl_ms);
-        let handler = Handler::with_realtime(
-            services,
-            catalog,
-            self.lane.clone(),
-            Arc::new(
-                DirectoryTokenChecks::new(
-                    front.directory.clone(),
-                    RealtimeStore::new(i.store.clone()),
-                )
-                .with_test_readers(vec![PRINCIPAL.into()]),
-            ),
-        );
-        handler.recover().await.unwrap();
-        handler
+        serve(
+            &self.f.calls,
+            &self.f.routing,
+            &self.lane,
+            PRINCIPAL,
+            ttl_ms,
+        )
+        .await
     }
 
     pub(super) fn forks(&self, method: &str) -> usize {
@@ -378,7 +345,7 @@ pub(super) fn allow() -> Verdict {
 async fn gemini_protocol_refusal_leaves_no_setup_or_vendor_work() {
     let f = TokenFixture::new(1, Arc::new(BudgetFake::default()));
     let handler = f.handler(60_000).await;
-    for offered in [None, Some(vec![CallProtocol::OpenAiRealtime])] {
+    for offered in [None, Some(vec![]), Some(vec![CallProtocol::OpenAiLive])] {
         let mut token = request();
         token.protocols = offered;
         assert_eq!(
@@ -407,7 +374,7 @@ async fn gemini_pass_uses_described_ttl_or_admission_bound_and_persists_vendor_e
         let answer = routed_token(&f.handler(ttl).await, request())
             .await
             .unwrap();
-        assert_eq!(answer.protocol, Some(CallProtocol::GeminiLive));
+        assert_eq!(answer.protocol, CallProtocol::GeminiLive);
         assert_eq!(answer.interaction_id.as_deref(), Some(INTERACTION));
         assert_eq!(answer.expires_at_ms, phone);
         assert_eq!(
@@ -434,31 +401,6 @@ async fn gemini_pass_uses_described_ttl_or_admission_bound_and_persists_vendor_e
         );
         f.f.calls.shutdown().await;
     }
-}
-
-#[tokio::test]
-async fn gemini_real_route_repeat_validates_purpose_before_engine_eligibility() {
-    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
-    let handler = f.handler(60_000).await;
-    routed_token(&handler, request()).await.unwrap();
-    let mut changed = request();
-    changed.purpose = RealtimePurpose::Dictation;
-    let error = routed_token(&handler, changed).await.unwrap_err();
-    assert_eq!(error.code, "invalid_params");
-    assert_eq!(error.detail.members["field"], "purpose");
-    let mut changed = request();
-    changed.model = "gpt-realtime-2.1".into();
-    let error = routed_token(&handler, changed.clone()).await.unwrap_err();
-    assert_eq!(error.code, "invalid_params");
-    assert_eq!(error.detail.members["field"], "model");
-    changed.protocols = None;
-    assert_eq!(
-        routed_token(&handler, changed).await.unwrap_err().code,
-        "protocol_unsupported"
-    );
-    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
-    assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
-    f.f.calls.shutdown().await;
 }
 
 #[tokio::test]

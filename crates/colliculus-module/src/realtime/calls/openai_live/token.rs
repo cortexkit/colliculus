@@ -3,7 +3,7 @@
 //! routing admission, the reserved record, the vendor create, the attach
 //! commit and the join of the server connection.
 
-use super::super::claims::{protocol_unsupported, TokenInput};
+use super::super::claims::{check_protocol, TokenInput};
 use super::{
     answer, binding, context::LiveStart, driver, ending::failure_of, offer_digest, LiveCall, *,
 };
@@ -36,40 +36,35 @@ impl Calls {
         input: &TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         let request = &input.request;
-        self.available(principal, &request.call_id)?;
-        // The token handler skips this check for requests routed by call, so
-        // a fresh request repeats it here, as Gemini's first request does.
-        self.check_purpose_model(request)?;
-        if request.purpose != RealtimePurpose::VoiceFront {
-            return Err(unsupported("model"));
-        }
-        if !request.offers_protocol(&CallProtocol::OpenAiLive) {
-            return Err(protocol_unsupported(
-                &CallProtocol::OpenAiLive,
-                &request.model,
-            ));
-        }
+        check_protocol(request, &CallProtocol::OpenAiLive)?;
         // A missing or malformed offer holds nothing and leaves the call id free.
         request
             .check_offer_sdp()
             .map_err(|_| cortexkit_role_media::errors::offer_sdp_invalid())?;
+        let ttl_ms = input.ttl_ms.ok_or_else(storage)?;
         let engine = self.openai_live_engine()?;
-        let target = self.openai_live_target(request.purpose)?;
+        let target = self.openai_live_target()?;
         let (record, start) = self.begin_openai_live(principal, input, &target).await?;
-        self.create_openai_live(&record, &engine, &start, request, target.trust_id)
-            .await
+        let attached = self
+            .create_openai_live(&record, &engine, &start, request, target.trust_id)
+            .await?;
+        answer(
+            &attached,
+            binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
+            ttl_ms,
+        )
     }
 
     /// Row, the person's privacy choice, catalog entry, prices and declared
     /// credential binding.
-    fn openai_live_target(&self, purpose: RealtimePurpose) -> Result<Target, Refusal> {
+    fn openai_live_target(&self) -> Result<Target, Refusal> {
         let row = self
             .inputs
             .rows
             .iter()
             .find(|row| row.family == Family::OpenaiLive && row.engine.model == MODEL)
             .ok_or_else(|| unsupported("model"))?;
-        self.check_privacy(purpose, row.engine.local)?;
+        self.check_privacy(row.engine.local)?;
         let provider = row.engine.provider.clone();
         let declared = self
             .inputs
@@ -121,7 +116,6 @@ impl Calls {
             .reserve_token_budget(
                 principal,
                 request,
-                false,
                 &input.attribution,
                 crate::budget::gpt_live_minute(&target.entry),
             )
@@ -178,7 +172,7 @@ impl Calls {
             let hold_id = hold.as_mut().and_then(LiveHold::take_hold_id);
             let setup = OpenaiLiveSetup {
                 agent_id: request.agent_id.clone(),
-                purpose: request.purpose,
+                purpose: request.purpose.clone(),
                 offer_sha256: offer_digest(request.offer_sdp.as_deref().unwrap_or_default()),
                 fork: fork.record(),
                 hold_id: hold_id.clone(),
@@ -235,7 +229,7 @@ impl Calls {
         start: &LiveStart,
         request: &TokenRequest,
         trust_id: Option<String>,
-    ) -> Result<TokenAnswer, Refusal> {
+    ) -> Result<Record, Refusal> {
         let key_use = KeyUse::Send(trust_id.as_deref());
         let offer_sdp = request.offer_sdp.as_deref().unwrap_or_default();
         let url = create_url(&record.base_url).map_err(|_| unavailable())?;
@@ -306,10 +300,7 @@ impl Calls {
             .join_openai_live(&attached, engine, &session_id, key_use)
             .await
         {
-            Ok(()) => answer(
-                &attached,
-                binding(&attached)?.attached.as_ref().ok_or_else(storage)?,
-            ),
+            Ok(()) => Ok(attached),
             Err(error) => {
                 tracing::warn!(
                     call_id = request.call_id,

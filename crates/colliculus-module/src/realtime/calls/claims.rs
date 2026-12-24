@@ -1,8 +1,6 @@
-//! One claim per (principal, call_id) serves every protocol whose vendor call
-//! Voice and Media creates itself (`gemini_live` and `openai_live`). Token
-//! requests for such a call wait on its claim and then pick their path from the
-//! call already recorded, so two requests for one call id never both create a
-//! vendor call, whatever model each one names.
+//! One claim per (principal, call_id). Token requests for a call wait on its
+//! claim and then pick their path from the call already recorded, so two requests
+//! for one call id never both create a vendor call, whatever model each one names.
 
 use super::*;
 use colliculus_core::budget::Attribution;
@@ -63,29 +61,6 @@ impl Calls {
         }
     }
 
-    /// Whether a token request goes through the claim rather than today's
-    /// unclaimed OpenAI Realtime path. A call already claimed or recorded as
-    /// `gemini_live` or `openai_live` keeps its own protocol's path whatever
-    /// model the request names; only a call with neither is routed by model.
-    pub(crate) fn routes_by_call(
-        &self,
-        principal: &str,
-        request: &TokenRequest,
-    ) -> Result<bool, Refusal> {
-        Ok(request.model == gemini_live::MODEL
-            || request.model == openai_live::MODEL
-            || self
-                .claims
-                .0
-                .lock()
-                .unwrap()
-                .contains_key(&(principal.into(), request.call_id.clone()))
-            || matches!(
-                self.store.call_protocol(principal, &request.call_id)?,
-                Some(CallProtocol::GeminiLive | CallProtocol::OpenAiLive)
-            ))
-    }
-
     pub(super) async fn claimed_token(
         self: &Arc<Self>,
         principal: &str,
@@ -113,28 +88,49 @@ impl Calls {
             .store
             .openai_live_binding(principal, &request.call_id)?
         {
-            return self.repeat_openai_live(&record, request).await;
+            return self.repeat_openai_live(&record, &input).await;
         }
-        if request.model == openai_live::MODEL
-            && self
-                .store
-                .gemini_binding(principal, &request.call_id)?
-                .is_none()
-        {
-            return self.fresh_openai_live(principal, &input).await;
+        if let Some(record) = self.store.gemini_binding(principal, &request.call_id)? {
+            return self.repeat_gemini(record, &input).await;
         }
-        // Gemini serves its own calls and model, and hands any other request
-        // without a Gemini call to today's OpenAI Realtime path.
-        self.issue_gemini(principal, input).await
+        self.available(principal, &request.call_id)?;
+        match request.model.as_str() {
+            gemini_live::MODEL => self.fresh_gemini(principal, &input).await,
+            openai_live::MODEL => self.fresh_openai_live(principal, &input).await,
+            _ => Err(unsupported("model")),
+        }
     }
 }
 
-pub(super) fn protocol_unsupported(protocol: &CallProtocol, model: &str) -> Refusal {
+/// A repeat asks for the recorded call only when it names the same model, agent
+/// and purpose. The vendor call already runs with those, so any other request is
+/// refused and the call goes on.
+pub(super) fn check_same_call(
+    record: &Record,
+    agent_id: &str,
+    purpose: &RealtimePurpose,
+    request: &TokenRequest,
+) -> Result<(), Refusal> {
+    if request.model != record.usage.model
+        || request.agent_id != agent_id
+        || request.purpose != *purpose
+    {
+        return Err(permanent("call_id_reuse"));
+    }
+    Ok(())
+}
+
+/// The protocol is the model's; a request that doesn't offer it holds nothing.
+pub(super) fn check_protocol(
+    request: &TokenRequest,
+    protocol: &CallProtocol,
+) -> Result<(), Refusal> {
+    if request.offers_protocol(protocol) {
+        return Ok(());
+    }
     let mut error = permanent("protocol_unsupported");
-    error
-        .detail
-        .members
-        .insert("protocol".into(), protocol.as_str().into());
-    error.detail.members.insert("model".into(), model.into());
-    error
+    let members = &mut error.detail.members;
+    members.insert("protocol".into(), protocol.as_str().into());
+    members.insert("model".into(), request.model.as_str().into());
+    Err(error)
 }

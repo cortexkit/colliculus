@@ -52,9 +52,9 @@ impl Fixture {
 async fn ended_calls_and_streams_go_thirty_days_after_their_end() {
     let f = Fixture::new();
     let call = f.call("call");
-    let stream = f.stream("stream", true);
+    f.live.recover(100).unwrap();
     f.call("running");
-    f.live.end_call("alice", "call", 100).unwrap();
+    let stream = f.stream("stream", true);
     f.live
         .finish_stream("alice", "stream", UsageStatus::Done, None, 200)
         .unwrap();
@@ -72,7 +72,13 @@ async fn ended_calls_and_streams_go_thirty_days_after_their_end() {
     assert_eq!(f.rows(), (2, 0));
     assert_eq!(f.live.next_timer_ms().unwrap(), Some(200 + RETENTION_MS));
     f.live.fire_timer(200 + RETENTION_MS).await.unwrap();
-    assert!(!f.live.call("alice", "running").unwrap().unwrap().terminal);
+    assert!(
+        !f.live
+            .retired_call("alice", "running")
+            .unwrap()
+            .unwrap()
+            .terminal
+    );
     assert_eq!(f.rows(), (1, 0));
     assert_eq!(f.live.next_timer_ms().unwrap(), None);
     assert_eq!(f.entries(), entries);
@@ -82,7 +88,7 @@ async fn ended_calls_and_streams_go_thirty_days_after_their_end() {
 async fn a_call_waits_for_its_clean_up_and_keeps_its_ended_mark_until_then() {
     let f = Fixture::new();
     let call = f.call("call");
-    f.live.end_call("alice", "call", 0).unwrap();
+    f.live.recover(0).unwrap();
     f.live.fire_timer(RETENTION_MS).await.unwrap();
     assert_eq!(f.rows(), (1, 1));
     assert_eq!(
@@ -115,7 +121,7 @@ async fn a_stream_waits_for_its_unacknowledged_finish_report() {
 async fn a_record_waits_while_recovery_would_still_write_its_usage_entry() {
     let f = Fixture::new();
     let call = f.call("call");
-    f.live.end_call("alice", "call", 0).unwrap();
+    f.live.recover(0).unwrap();
     f.released(&call);
     f.db.lock()
         .unwrap()
@@ -185,7 +191,7 @@ async fn an_unreadable_old_stream_goes_and_an_unreadable_call_stays() {
         .finish_stream("alice", "stream", UsageStatus::Done, None, 0)
         .unwrap();
     let call = f.call("call");
-    f.live.end_call("alice", "call", 0).unwrap();
+    f.live.recover(0).unwrap();
     for record in [&stream, &call] {
         f.edit(record, |body| {
             body.as_object_mut().unwrap().remove("admission");

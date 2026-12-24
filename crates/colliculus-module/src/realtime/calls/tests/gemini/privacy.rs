@@ -24,7 +24,7 @@ async fn a_gemini_call_kept_on_the_devices_is_refused_before_anything_happens() 
     let mut unoffered = request();
     unoffered.protocols = None;
     let mut dictation = request();
-    dictation.purpose = RealtimePurpose::Dictation;
+    dictation.purpose = RealtimePurpose::new("dictation");
     let mut stranger = request();
     stranger.agent_id = "another-agent".into();
     for (request, expected) in [
@@ -90,7 +90,7 @@ async fn a_gemini_repeat_after_the_choice_was_tightened_gets_no_pass_and_ends_no
         other_agent.agent_id = "another-agent".into();
         assert_eq!(
             f.token(other_agent).await.unwrap_err().code,
-            "invalid_params"
+            "call_id_reuse"
         );
         assert_eq!(f.vendor.row(), row);
         assert!(!row.terminal);

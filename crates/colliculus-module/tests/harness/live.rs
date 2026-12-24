@@ -1,12 +1,8 @@
 //! Scripted vendor boundaries; admission, validation, records and replies remain real.
 
 use super::*;
-use colliculus_engines::engine::{realtime::*, stream::*, ClassifiedOutcome, EngineFailure};
-use cortexkit_role_media::{
-    realtime::TokenAnswer,
-    streams::{Segment, StreamEvent},
-    usage::Measurement,
-};
+use colliculus_engines::engine::{stream::*, ClassifiedOutcome, EngineFailure};
+use cortexkit_role_media::streams::{Segment, StreamEvent};
 use cortexkit_role_media_conformance::subject::{ScriptStep, StreamObservation};
 use std::collections::VecDeque;
 use tokio::sync::Notify;
@@ -27,15 +23,15 @@ pub struct Vendor {
     pub watches: Mutex<BTreeMap<Key, colliculus_module::realtime::CallWatch>>,
     pub held: Mutex<BTreeSet<String>>,
     changed: Notify,
-    minted: Mutex<BTreeMap<String, String>>,
-    references: Mutex<BTreeMap<String, String>>,
+    /// A live call was opened, so its timers need the clock moved in small steps.
+    pub called: std::sync::atomic::AtomicBool,
     pub refuse: Mutex<bool>,
 }
 
 impl Vendor {
     pub async fn has_work(&self) -> bool {
         !self.streams.lock().await.is_empty()
-            || !self.minted.lock().unwrap().is_empty()
+            || self.called.load(std::sync::atomic::Ordering::Relaxed)
             || !self.watches.lock().unwrap().is_empty()
     }
     pub fn script(&self, model: &str, script: Script) {
@@ -75,19 +71,6 @@ impl Vendor {
     pub fn release(&self, model: &str) {
         self.held.lock().unwrap().remove(model);
         self.changed.notify_waiters();
-    }
-    pub fn token(&self, token: &TokenAnswer) {
-        let session = self
-            .minted
-            .lock()
-            .unwrap()
-            .get(&token.token)
-            .cloned()
-            .expect("minted secret");
-        self.references
-            .lock()
-            .unwrap()
-            .insert(token.token_ref.clone(), session);
     }
     pub fn audio(&self, principal: &str, id: &str) -> Vec<Vec<u8>> {
         self.audio
@@ -136,7 +119,6 @@ impl Vendor {
 pub struct Adapter {
     pub model: String,
     pub state: Arc<Vendor>,
-    pub fixtures: Fixtures,
 }
 
 fn failed(code: ClassifiedOutcome) -> EngineFailure {
@@ -279,129 +261,5 @@ impl StreamSession for Session {
     }
     fn report(&self) -> StreamEngineReport {
         self.report.clone()
-    }
-}
-
-#[async_trait]
-impl RealtimeEngine for Adapter {
-    async fn mint(&self, request: MintRequest) -> Result<Minted, EngineFailure> {
-        let script = self
-            .state
-            .scripts
-            .lock()
-            .unwrap()
-            .get_mut(&self.model)
-            .and_then(VecDeque::pop_front);
-        if let Some(script) = script {
-            return match script.steps.as_slice() {
-                [ScriptStep::Pause] => std::future::pending().await,
-                [ScriptStep::Failure(value)] => Err(EngineFailure::Passthrough(
-                    serde_json::from_value(value.clone()).expect("script mint failure"),
-                )),
-                _ => Err(failed(ClassifiedOutcome::MalformedReply)),
-            };
-        }
-        let secret = format!("invented-secret-{}", uuid::Uuid::new_v4());
-        let session = format!("invented-session-{}", uuid::Uuid::new_v4());
-        self.state
-            .minted
-            .lock()
-            .unwrap()
-            .insert(secret.clone(), session.clone());
-        Ok(Minted {
-            secret: ClientSecret::new(secret),
-            session_id: session,
-            expires_at: self.fixtures.clock.now_ms() / 1000 + request.expires_after_s,
-        })
-    }
-    async fn attach(&self, request: AttachRequest) -> Result<Box<dyn CallSession>, EngineFailure> {
-        let vendor = self.fixtures.vendor.read().unwrap().clone();
-        let (reference, usage) = vendor
-            .session(&request.call_id)
-            .ok_or_else(|| failed(ClassifiedOutcome::Refused))?;
-        if self.state.references.lock().unwrap().get(&reference)
-            != Some(&request.expected_session_id)
-        {
-            return Err(failed(ClassifiedOutcome::Refused));
-        }
-        let (measurements, transcription): (Vec<Measurement>, Vec<Measurement>) =
-            if let Some(models) = usage.get("models").and_then(Value::as_array) {
-                let routed = models
-                    .iter()
-                    .find(|model| model["model"] == self.model)
-                    .unwrap();
-                let companion = models
-                    .iter()
-                    .find(|model| model["model"] != self.model)
-                    .unwrap();
-                (
-                    serde_json::from_value(routed["measurements"].clone()).unwrap(),
-                    serde_json::from_value(companion["measurements"].clone()).unwrap(),
-                )
-            } else {
-                (
-                    serde_json::from_value(usage).expect("recording vendor measurements"),
-                    vec![],
-                )
-            };
-        let mut updates = VecDeque::from([CallUpdate::Usage(measurements.clone())]);
-        if request.purpose == cortexkit_role_media::realtime::RealtimePurpose::VoiceFront {
-            updates.push_back(CallUpdate::TranscriptionUsage(transcription));
-        }
-        Ok(Box::new(Call {
-            report: CallReport {
-                measurements: measurements.clone(),
-                ..CallReport::default()
-            },
-            updates,
-            vendor,
-            session: request.call_id,
-        }))
-    }
-    async fn hangup(&self, _: HangupRequest) -> Result<(), EngineFailure> {
-        Ok(())
-    }
-}
-
-struct Call {
-    report: CallReport,
-    updates: VecDeque<CallUpdate>,
-    vendor: RecordingVendor,
-    session: String,
-}
-#[async_trait]
-impl CallSession for Call {
-    fn sender(&self) -> Arc<dyn colliculus_engines::engine::realtime::CallSender> {
-        Arc::new(Sender)
-    }
-    async fn next_update(&mut self) -> Option<CallUpdate> {
-        if let Some(update) = self.updates.pop_front() {
-            return Some(update);
-        }
-        loop {
-            if self.vendor.take_tool_calls(&self.session) > 0 {
-                return Some(CallUpdate::FunctionCall(FunctionCall {
-                    response_id: "invented-response".into(),
-                    call_id: "invented-tool-call".into(),
-                    name: "ask".into(),
-                    arguments: "{\"question\":\"Invented question\"}".into(),
-                }));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    }
-    fn report(&self) -> CallReport {
-        self.report.clone()
-    }
-    async fn hangup(&mut self) -> Result<(), EngineFailure> {
-        Ok(())
-    }
-}
-
-struct Sender;
-#[async_trait]
-impl CallSender for Sender {
-    async fn send(&self, _: ClientEvent) -> Result<String, EngineFailure> {
-        Ok(format!("invented-event-{}", uuid::Uuid::new_v4()))
     }
 }

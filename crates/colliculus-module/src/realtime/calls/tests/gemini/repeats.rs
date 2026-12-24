@@ -174,30 +174,36 @@ async fn gemini_repeat_identity_and_protocol_are_checked_before_available() {
         let routing = f.f.routing.calls();
         let mints = f.vendor.mint_lifetimes.lock().unwrap().len();
         assert_eq!(f.lane.in_use(), 1);
-        let mut changed = request();
-        changed.model = "gpt-realtime-2.1".into();
-        changed.protocols = Some(vec![CallProtocol::OpenAiRealtime]);
-        assert_eq!(
-            routed_token(&handler, changed.clone())
-                .await
-                .unwrap_err()
-                .code,
-            "protocol_unsupported"
-        );
-        changed.protocols = request().protocols;
-        let model_error = routed_token(&handler, changed).await.unwrap_err();
-        assert_eq!(model_error.code, "invalid_params");
-        assert_eq!(model_error.detail.members["field"], "model");
-        let mut changed = request();
-        changed.purpose = RealtimePurpose::Dictation;
-        let purpose_error = routed_token(&handler, changed).await.unwrap_err();
-        assert_eq!(purpose_error.code, "invalid_params");
-        assert_eq!(purpose_error.detail.members["field"], "purpose");
+        // Another model, agent or purpose is not a repeat of this call, whatever
+        // protocols the request offers.
+        for offered in [
+            request().protocols,
+            Some(vec![CallProtocol::OpenAiLive]),
+            Some(vec![]),
+        ] {
+            for model in ["gpt-live-1.2", "invented-model"] {
+                let mut changed = request();
+                changed.model = model.into();
+                changed.protocols = offered.clone();
+                let error = routed_token(&handler, changed).await.unwrap_err();
+                assert_eq!(error.code, "call_id_reuse", "{model}");
+                assert_eq!(error.detail.class, RefusalClass::Permanent);
+            }
+        }
         let mut changed = request();
         changed.agent_id = "invented-other-agent".into();
-        let agent_error = f.token(changed).await.unwrap_err();
-        assert_eq!(agent_error.code, "invalid_params");
-        assert_eq!(agent_error.detail.members["field"], "agent_id");
+        assert_eq!(f.token(changed).await.unwrap_err().code, "call_id_reuse");
+        let mut changed = request();
+        changed.purpose = RealtimePurpose::new("dictation");
+        let error = routed_token(&handler, changed).await.unwrap_err();
+        assert_eq!(error.code, "unsupported");
+        assert_eq!(error.detail.members["field"], "purpose");
+        let mut changed = request();
+        changed.protocols = Some(vec![CallProtocol::OpenAiLive]);
+        assert_eq!(
+            routed_token(&handler, changed).await.unwrap_err().code,
+            "protocol_unsupported"
+        );
         assert_eq!(f.vendor.row(), row);
         assert_eq!(f.f.routing.calls(), routing);
         assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), mints);

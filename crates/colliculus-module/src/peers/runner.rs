@@ -108,6 +108,27 @@ impl fmt::Debug for RunnerError {
     }
 }
 
+impl RunnerError {
+    /// The runner's own refusal code, if it answered with one.
+    pub fn refusal_code(&self) -> Option<&str> {
+        match self {
+            Self::Peer(PeerError::Refused(value)) => value.get("code").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+
+    /// A short name for logs: the refusal code, or how the request failed.
+    pub fn kind(&self) -> &str {
+        self.refusal_code().unwrap_or(match self {
+            Self::Peer(PeerError::Unavailable) => "transport_unavailable",
+            Self::Peer(PeerError::InvalidReply) => "invalid_reply",
+            Self::Peer(PeerError::Refused(_)) => "runner_refused",
+            Self::Timeout => "timeout",
+            Self::Undeclared => "undeclared",
+        })
+    }
+}
+
 /// Retains all discovery groups, including unknown future ones.
 #[derive(Clone, Debug)]
 pub struct RunnerDescription {

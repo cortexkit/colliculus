@@ -6,7 +6,8 @@ use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
 mod delegation;
 mod end;
 mod privacy;
-mod token;
+mod samples;
+pub(super) mod token;
 
 const BASE: &str = "https://127.0.0.1/v1";
 const CALL: &str = "invented-call";
@@ -73,9 +74,8 @@ fn field(error: &Refusal) -> &str {
     error.detail.members["field"].as_str().unwrap()
 }
 
-/// Nothing was minted, admitted, read from the vault or held for a call slot.
+/// Nothing was admitted, read from the vault or held for a call slot.
 fn nothing_spent(f: &Fixture) {
-    assert!(f.adapter.lifetimes.lock().unwrap().is_empty());
     assert!(f.peers.admissions.lock().unwrap().is_empty());
     assert_eq!(f.peers.reads.load(Ordering::SeqCst), 0);
     assert_eq!(f.lane.in_use(), 0);
@@ -87,44 +87,27 @@ async fn live_call_keeps_every_later_request_on_its_own_path() {
     reserve(&f);
     let token = |request| f.calls.token("reader", request, &f.lane);
 
-    let mut realtime = f.request();
-    let error = token(realtime.clone()).await.unwrap_err();
-    assert_eq!(error.code, "protocol_unsupported");
-    assert_eq!(error.detail.members["protocol"], "openai_live");
-    assert_eq!(error.detail.members["model"], "gpt-live-transcribe");
-    realtime.protocols = Some(vec![CallProtocol::OpenAiLive, CallProtocol::OpenAiRealtime]);
-    let error = token(realtime).await.unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "model")
-    );
-
-    let mut gemini = live_request();
-    gemini.model = colliculus_engines::gemini_live::MODEL.into();
+    // Another model, agent or purpose is not a repeat of this call, whatever
+    // protocols the request offers.
+    let mut other_model = live_request();
+    other_model.model = colliculus_engines::gemini_live::MODEL.into();
+    let mut gemini = other_model.clone();
     gemini.protocols = Some(vec![CallProtocol::GeminiLive]);
-    let error = token(gemini.clone()).await.unwrap_err();
-    assert_eq!(error.code, "protocol_unsupported");
-    assert_eq!(error.detail.members["protocol"], "openai_live");
-    gemini.protocols = Some(vec![CallProtocol::GeminiLive, CallProtocol::OpenAiLive]);
-    let error = token(gemini).await.unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "model")
-    );
-
+    let mut unknown_model = live_request();
+    unknown_model.model = "invented-model".into();
     let mut other_agent = live_request();
     other_agent.agent_id = "other-agent".into();
-    let error = token(other_agent).await.unwrap_err();
-    assert_eq!(
-        (error.code.as_str(), field(&error)),
-        ("invalid_params", "agent_id")
-    );
+    for request in [other_model, gemini, unknown_model, other_agent] {
+        let error = token(request).await.unwrap_err();
+        assert_eq!(error.code, "call_id_reuse");
+        assert_eq!(error.detail.class, RefusalClass::Permanent);
+    }
     let mut dictation = live_request();
-    dictation.purpose = RealtimePurpose::Dictation;
+    dictation.purpose = RealtimePurpose::new("dictation");
     let error = token(dictation).await.unwrap_err();
     assert_eq!(
         (error.code.as_str(), field(&error)),
-        ("invalid_params", "purpose")
+        ("unsupported", "purpose")
     );
     let mut unoffered = live_request();
     unoffered.protocols = None;
@@ -167,7 +150,6 @@ async fn live_call_keeps_every_later_request_on_its_own_path() {
         .call_ended_answer("reader", CALL)
         .unwrap()
         .is_some());
-    assert!(f.adapter.lifetimes.lock().unwrap().is_empty());
     assert!(f.peers.admissions.lock().unwrap().is_empty());
     assert_eq!(f.peers.reads.load(Ordering::SeqCst), 0);
 }
@@ -247,40 +229,6 @@ async fn live_call_refuses_call_started_relays_and_foreign_end_members() {
 }
 
 #[tokio::test]
-async fn openai_realtime_call_refuses_gpt_live_and_end_members_without_ending() {
-    let f = Fixture::new();
-    f.attach().await;
-    let error = f
-        .calls
-        .token("reader", live_request(), &f.lane)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "call_id_reuse");
-    assert_eq!(f.adapter.lifetimes.lock().unwrap().len(), 1);
-    for (request, member) in [
-        (f.end().with_final_report(FinalReport::new(vec![])), "final"),
-        (f.end().with_video_ms(1_000), "video_ms"),
-    ] {
-        let error = f.calls.ended("reader", request).await.unwrap_err();
-        assert_eq!(
-            (error.code.as_str(), field(&error)),
-            ("invalid_params", member)
-        );
-        assert!(!f.row().terminal);
-        assert!(f
-            .calls
-            .store
-            .call_ended_answer("reader", CALL)
-            .unwrap()
-            .is_none());
-    }
-    assert_eq!(
-        f.calls.ended("reader", f.end()).await.unwrap().status,
-        CallStatus::Ended
-    );
-}
-
-#[tokio::test]
 async fn unknown_call_end_keeps_final_unknown_and_ignores_video_time() {
     let f = Fixture::new();
     let error = f
@@ -328,7 +276,7 @@ fn end_members_follow_the_recorded_protocol() {
     let video = |ms| CallEndedRequest::new(CALL.into()).with_video_ms(ms);
     let live = CallProtocol::OpenAiLive;
     let gemini = CallProtocol::GeminiLive;
-    let realtime = CallProtocol::OpenAiRealtime;
+    let retired = CallProtocol::new("openai_realtime");
     let refused = |protocol: Option<&CallProtocol>, request: &CallEndedRequest| {
         check_end_members(protocol, request).err().map(|error| {
             match error.detail.members.get("field") {
@@ -346,13 +294,13 @@ fn end_members_follow_the_recorded_protocol() {
             Some("invalid_params:video_ms"),
         ),
         (Some(&live), report(), Some("invalid_params:final")),
-        (Some(&realtime), report(), Some("invalid_params:final")),
-        (Some(&realtime), video(0), Some("invalid_params:video_ms")),
+        (Some(&retired), report(), Some("invalid_params:final")),
+        (Some(&retired), video(0), Some("invalid_params:video_ms")),
         (Some(&gemini), video(0), Some("invalid_params:video_ms")),
         (Some(&gemini), report(), None),
         (None, report(), Some("unknown_call")),
         (None, video(VIDEO_MS_MAX + 1), None),
-        (Some(&realtime), CallEndedRequest::new(CALL.into()), None),
+        (Some(&retired), CallEndedRequest::new(CALL.into()), None),
     ] {
         assert_eq!(
             refused(protocol, &request).as_deref(),

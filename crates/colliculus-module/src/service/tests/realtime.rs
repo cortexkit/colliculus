@@ -37,7 +37,7 @@ impl TokenChecks for Recording {
 
 fn fixture(limit: usize) -> (Handler, Lane, Arc<Recording>) {
     let recording = Arc::new(Recording::default());
-    let lane = Lane::new(NonZeroUsize::new(limit).unwrap(), Arc::new(SystemClock));
+    let lane = Lane::new(NonZeroUsize::new(limit).unwrap());
     let handler = Handler::with_realtime(
         Services {
             calls: None,
@@ -106,12 +106,22 @@ async fn token_engine_kind_mismatch_logs_reason_and_ids() {
             clock: clock.clone(),
         },
         EngineCatalog::from_engines(vec![row.engine]),
-        Lane::new(NonZeroUsize::new(1).unwrap(), clock),
+        Lane::new(NonZeroUsize::new(1).unwrap()),
         recording.clone(),
     );
     handler.recover().await.unwrap();
+    // Start-up asks routing to describe itself in the background; let that pass.
+    while !recording
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|call| call == "routing.describe")
+    {
+        tokio::task::yield_now().await;
+    }
     recording.calls.lock().unwrap().clear();
-    let mut params = token("dictation");
+    let mut params = token("voice_front");
     params["model"] = json!(model);
     let body = serde_json::to_vec(&json!({"method":"realtime.token", "params":params})).unwrap();
     let capture = crate::logging::tests::Capture::default();
@@ -197,7 +207,7 @@ async fn full_lane_refuses_stream_and_token_before_any_effect_and_health_names_c
     );
     for (op, params) in [
         ("media.stream_transcribe", stream.clone()),
-        ("realtime.token", token("dictation")),
+        ("realtime.token", token("voice_front")),
     ] {
         let refusal = handler
             .dispatch("owner", op, params, None)
@@ -225,7 +235,7 @@ async fn full_lane_refuses_stream_and_token_before_any_effect_and_health_names_c
         .contains("realtime lane in-use 0 limit 1"));
     for (op, params) in [
         ("media.stream_transcribe", stream),
-        ("realtime.token", token("dictation")),
+        ("realtime.token", token("voice_front")),
     ] {
         assert_eq!(
             handler
@@ -310,13 +320,57 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
     drop(held);
     assert_eq!(
         handler
-            .dispatch("owner", "realtime.token", token("dictation"), None)
+            .dispatch("owner", "realtime.token", token("voice_front"), None)
             .await
             .unwrap_err()
             .code,
         "unsupported"
     );
     assert_eq!(lane.in_use(), 0);
+}
+
+/// The purpose is one of the members, so it is refused before the agent's own
+/// members are read, and a full lane is never reached.
+#[tokio::test]
+async fn unknown_purposes_are_refused_with_the_members() {
+    let (handler, lane, recording) = fixture(1);
+    let _full = lane.acquire().unwrap();
+    for purpose in ["dictation", "future_purpose"] {
+        for (principal, call, expected, checks) in [
+            (
+                "stranger",
+                "recorded",
+                "unknown_agent",
+                vec!["token.authorize"],
+            ),
+            (
+                "owner",
+                "recorded",
+                "call_id_reuse",
+                vec!["token.authorize", "token.reuse"],
+            ),
+            (
+                "owner",
+                "invented-call",
+                "unsupported",
+                vec!["token.authorize", "token.reuse"],
+            ),
+        ] {
+            recording.calls.lock().unwrap().clear();
+            let mut params = token(purpose);
+            params["call_id"] = json!(call);
+            let refusal = handler
+                .dispatch(principal, "realtime.token", params, None)
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.code, expected);
+            assert_eq!(refusal.detail.class, RefusalClass::Permanent);
+            if expected == "unsupported" {
+                assert_eq!(refusal.detail.members["field"], "purpose");
+            }
+            assert_eq!(*recording.calls.lock().unwrap(), checks);
+        }
+    }
 }
 
 #[test]
@@ -380,7 +434,7 @@ fn served_manifest_pins_eight_operations_and_realtime_limits() {
         &["consumer_declarations"],
     )
     .unwrap();
-    assert_eq!(declared.consumers.len(), 7);
+    assert_eq!(declared.consumers.len(), 6);
     let current = manifest().unwrap();
     assert_eq!(
         json!(current.role_declarations["routing/v1"]),

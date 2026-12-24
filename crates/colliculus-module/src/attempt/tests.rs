@@ -149,7 +149,6 @@ impl Fixture {
             AssemblyInputs {
                 voice_front: None,
                 stream_engines: None,
-                realtime_engines: None,
                 store: store.clone(),
                 clock,
                 routing: Arc::new(client(routing.clone())),
@@ -619,7 +618,6 @@ async fn recovered_undeclared_engine_uses_the_same_pre_admission_refusals() {
         let restarted = assemble(AssemblyInputs {
             voice_front: None,
             stream_engines: None,
-            realtime_engines: None,
             store: fixture.store.clone(),
             clock: clock.clone(),
             routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),
@@ -1946,7 +1944,6 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
     let restarted = assemble(AssemblyInputs {
         voice_front: None,
         stream_engines: None,
-        realtime_engines: None,
         store: fixture.store.clone(),
         clock: clock.clone(),
         routing: Arc::new(RoutingPeerFake::new(fixture.peer.clone()).client()),

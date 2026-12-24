@@ -108,7 +108,7 @@ mod tests {
                 "invented-call".into(),
                 "invented-agent".into(),
                 RealtimePurpose::VoiceFront,
-                "gpt-realtime-2.1".into(),
+                "invented-model".into(),
                 "invented-decision".into(),
             ),
             provider: "openai".into(),

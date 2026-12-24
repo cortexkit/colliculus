@@ -3,7 +3,6 @@
     "provider": "google",
     "model": "gemini-live-1",
     "kind": "realtime",
-    "purposes": ["voice_front"],
     "family": "gemini_live",
     "path": "interactions",
     "local": false,

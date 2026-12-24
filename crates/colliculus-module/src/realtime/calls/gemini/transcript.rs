@@ -95,7 +95,7 @@ impl Calls {
             // A previous process may have sent the transcript but not recorded completion.
             match timeout(self.timeout(), runner.send_status(send_id)).await {
                 Ok(Ok(_)) => return Ok("already_observed"),
-                Ok(Err(error)) if runtime::refusal_code(&error) == Some("unknown_send") => {
+                Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                     (runner, target.clone())
                 }
                 Ok(Err(_)) => return Ok("unobservable"),
@@ -163,7 +163,7 @@ async fn reconcile_attempt(
                 attempt.accepted = true;
                 return;
             }
-            Ok(Err(error)) if runtime::refusal_code(&error) == Some("unknown_send") => {
+            Ok(Err(error)) if error.refusal_code() == Some("unknown_send") => {
                 if !attempt.accepted {
                     attempt.failure = Some("unknown_send".into());
                 }

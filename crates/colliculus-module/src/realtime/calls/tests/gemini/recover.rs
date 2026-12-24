@@ -215,11 +215,6 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
 
         let calls = restart(&f, &vendor);
         calls.recover().await.unwrap();
-        assert!(
-            calls.recovery.lock().unwrap().is_empty(),
-            "Gemini must not queue an OpenAI hangup"
-        );
-        calls.settled();
         let committed = f.vendor.row();
         assert!(
             committed.terminal,

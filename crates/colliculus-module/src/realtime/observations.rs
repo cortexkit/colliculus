@@ -158,22 +158,6 @@ impl Observations {
         }
     }
 
-    pub(super) async fn release_failed_setup(
-        &self,
-        admission: &AccountForAnswer,
-        failure: &AccountObserveRequest,
-    ) {
-        let valid_until = admission.pin.lease_valid_until_ms;
-        let finish = Self::request(
-            admission,
-            ObserveKind::RunFinished,
-            "finished",
-            self.inputs.clock.now_ms(),
-        );
-        self.attempt_failure(failure, valid_until, true).await;
-        self.attempt(&finish, valid_until, true).await;
-    }
-
     pub(super) async fn start(
         &self,
         record: &Record,
