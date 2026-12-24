@@ -1302,16 +1302,14 @@ async fn tool_request(
                 tool_reply(crate::realtime::notice::views(args)?)
             }
             name @ media_tools::NAME if enabled => {
-                use cortexkit_role_tool_provider::call::{
-                    check_call, check_fork_call, ToolCallRequest,
-                };
+                use cortexkit_role_tool_provider::call::{check_fork_call, ToolCallRequest};
                 media_tools::catalog::check_mode(&caller.call_mode)?;
                 let subject = Subject::admit(caller.scope.as_ref())?;
                 let envelope: Value = serde_json::from_slice(body)
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
                 let call: ToolCallRequest = serde_json::from_value(envelope.clone())
                     .map_err(|_| invalid_request("request", "expected a tool call"))?;
-                check_call(&call)?;
+                media_tools::catalog::check_pin(&call)?;
                 check_fork_call(&envelope, name, false, false)?;
                 let tools = handler
                     .0

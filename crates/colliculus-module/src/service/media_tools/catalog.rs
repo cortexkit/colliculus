@@ -1,10 +1,12 @@
 use std::fmt::Write;
 
 use cortexkit_role_tool_provider::{
+    call::{check_versioned_call, ToolCallRequest, VersionedSchemaPin},
     catalog::{
         schema_digest, select_direct, select_tools, serves_call_mode, CapabilityGuide, CatalogTool,
+        ToolVersion,
     },
-    errors::{invalid_request, CALL_MODE_UNSUPPORTED},
+    errors::{invalid_request, tool_major_changed, CALL_MODE_UNSUPPORTED},
     reply_custody::ExecutionMode,
 };
 use serde_json::{json, Map, Value};
@@ -16,6 +18,9 @@ pub(in crate::service) const GUIDE_TAG: &str = "colliculus:media/v1";
 // Prefrontal publishes the colliculus:media/v1 guide to Alfonso head sessions
 // as a knowhow entry with this id.
 const GUIDE_ID: &str = "tool-colliculus-media-v1";
+
+/// The version of the media tool's definition.
+const VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 
 pub(in crate::service) type Guides = std::collections::BTreeMap<String, CapabilityGuide>;
 
@@ -53,6 +58,24 @@ pub(in crate::service) fn check_mode(mode: &CallMode) -> Result<(), ErrorBody> {
     );
     refusal.detail = Some(json!({"tool": NAME, "mode": mode}));
     Err(refusal)
+}
+
+/// A runner names the definition its chat was given. Any definition of this
+/// major is served, because the arguments themselves are checked on every call.
+/// A runner without versions sends the older pin form, which is served as well.
+pub(in crate::service) fn check_pin(call: &ToolCallRequest) -> Result<(), ErrorBody> {
+    let Some(VersionedSchemaPin::Tp2(pin)) = check_versioned_call(call)? else {
+        return Ok(());
+    };
+    if pin.major == VERSION.major {
+        return Ok(());
+    }
+    let current = tool().with_version(VERSION).schema_pin();
+    Err(tool_major_changed(
+        NAME,
+        call.schema_pin.as_deref().unwrap_or_default(),
+        &current.encode().expect("fixed tool name and digest"),
+    ))
 }
 
 pub(in crate::service) fn schema() -> Value {

@@ -703,6 +703,14 @@ impl Fixture {
         name: &str,
         arguments: Value,
     ) -> (Option<String>, Value) {
+        self.send(
+            scope,
+            json!({"name":name,"arguments":arguments, "agent_id":"untrusted"}),
+        )
+        .await
+    }
+
+    async fn send(&self, scope: Option<ScopeStamp>, body: Value) -> (Option<String>, Value) {
         let caller = Caller {
             principal: "direct".into(),
             call_mode: subc_protocol::call_mode::derive_call_mode(scope.as_ref()),
@@ -710,9 +718,7 @@ impl Fixture {
             tool_route: true,
             desktop_app: false,
         };
-        let body =
-            serde_json::to_vec(&json!({"name":name,"arguments":arguments, "agent_id":"untrusted"}))
-                .unwrap();
+        let body = serde_json::to_vec(&body).unwrap();
         match tool_request(
             &self.handler,
             &caller,
@@ -885,6 +891,47 @@ async fn pinned_catalog_lists_one_media_tool_and_serves_the_guide_without_direct
         let (error, detail) = f.head("tool.catalog", json!({"params":params})).await;
         assert_eq!(error.as_deref(), Some("invalid_request"));
         assert_eq!(detail["field"], field);
+    }
+}
+
+/// Chats keep the definition they were given, so calls name older and newer
+/// ones, and runners from before tool versions use the older pin form.
+#[tokio::test]
+async fn calls_run_for_every_definition_of_the_current_major() {
+    const CURRENT: &str = "dad1cfe71d93fae84f991950aa97d0da9952b51e757187f739a1255c1ae56ad5";
+    let f = Fixture::new(true, false, false, vec![]);
+    let send = |pin: Option<String>| {
+        let mut body = json!({"name":"media","arguments":{"action":"status","task_id":"unknown"}});
+        if let Some(pin) = pin {
+            body["schema_pin"] = json!(pin);
+        }
+        f.send(Some(stamp("fixture-alfonso", false)), body)
+    };
+    let unpinned = send(None).await;
+    let other = "0".repeat(64);
+    for pin in [
+        format!("tp1:media:{CURRENT}:1"),
+        format!("tp1:media:{other}:1"),
+        format!("tp2:media:{CURRENT}:1"),
+        format!("tp2:media:{other}:1"),
+    ] {
+        assert_eq!(send(Some(pin.clone())).await, unpinned, "{pin}");
+    }
+
+    let expected = format!("tp2:media:{CURRENT}:2");
+    let (error, detail) = send(Some(expected.clone())).await;
+    assert_eq!(error.as_deref(), Some("tool_major_changed"));
+    assert_eq!(
+        detail,
+        json!({"tool":"media", "expected":expected, "current":format!("tp2:media:{CURRENT}:1")})
+    );
+    for pin in [
+        format!("tp2:media:{CURRENT}:01"),
+        format!("tp2:generate_image:{CURRENT}:1"),
+    ] {
+        let (error, detail) = send(Some(pin)).await;
+        assert_eq!(error.as_deref(), Some("invalid_request"));
+        assert_eq!(detail["field"], "schema_pin");
     }
 }
 
