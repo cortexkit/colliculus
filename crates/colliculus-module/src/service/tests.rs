@@ -497,7 +497,10 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
     // Calls made inside a Basal flow (an automation acting for an agent) must
     // not reach colliculus until its handler refuses them on every other
     // operation.
-    assert!(manifest.flow_operations.is_none());
+    assert_eq!(
+        manifest.flow_operations.unwrap(),
+        ["role.describe", "colliculus.unpriced_engines"]
+    );
 }
 
 #[test]
@@ -506,7 +509,6 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
     let object = manifest.as_object_mut().unwrap();
     // Provenance describes the build, not which engines are available at startup.
     assert!(object.remove("provenance").is_some());
-    assert_eq!(object.remove("flow_operations"), None);
     let mut operations = vec![];
     for (kind, names) in [
         (
@@ -615,7 +617,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "realtime.call_report":{"max_bytes":262_144},
                 "realtime.call_ended":{"max_bytes":1_048_576}
             },
-            "operation_delivery":{"realtime.watch":"watch"}
+            "operation_delivery":{"realtime.watch":"watch"},
+            "flow_operations":["role.describe", "colliculus.unpriced_engines"]
         })
     );
 }

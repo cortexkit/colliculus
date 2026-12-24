@@ -104,11 +104,18 @@ struct Caller {
 
 /// Management operations a code program or an automation may call. Both only read
 /// what the module declares. Everything else acts for the apps or a chat, and an
-/// automation or a program must never pass for either.
-const PROGRAM_OPERATIONS: &[&str] = &["role.describe", "colliculus.unpriced_engines"];
+/// automation or a program must never pass for either. The manifest lists the
+/// same names, so an automation can be checked before it's installed.
+pub(super) const PROGRAM_OPERATIONS: &[&str] = &["role.describe", "colliculus.unpriced_engines"];
 
 fn check_management_mode(mode: &CallMode, op: &str) -> Result<(), Refusal> {
-    if *mode == CallMode::Classic || PROGRAM_OPERATIONS.contains(&op) {
+    let admitted = match mode {
+        CallMode::Classic => true,
+        CallMode::Codemode | CallMode::Flow => PROGRAM_OPERATIONS.contains(&op),
+        // A newer daemon's mode may stand for a caller this build knows nothing about.
+        CallMode::Unknown(_) => false,
+    };
+    if admitted {
         return Ok(());
     }
     Err(Refusal::new(

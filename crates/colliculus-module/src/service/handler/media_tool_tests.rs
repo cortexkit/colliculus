@@ -2035,13 +2035,10 @@ fn only_reads_of_the_module_are_open_to_programs_and_automations() {
     use super::super::manifest::{MODULE_MUTATIONS, MUTATIONS, OPERATOR_QUERIES, QUERIES};
 
     let operations = [MUTATIONS, QUERIES, MODULE_MUTATIONS, OPERATOR_QUERIES].concat();
-    let modes = [
-        CallMode::Codemode,
-        CallMode::Flow,
-        CallMode::Unknown("future".into()),
-    ];
+    let modes = [CallMode::Codemode, CallMode::Flow];
     for op in operations {
         assert!(check_management_mode(&CallMode::Classic, op).is_ok());
+        assert!(check_management_mode(&CallMode::Unknown("future".into()), op).is_err());
         let open = matches!(op, "role.describe" | "colliculus.unpriced_engines");
         for mode in &modes {
             assert_eq!(check_management_mode(mode, op).is_ok(), open, "{op}");
