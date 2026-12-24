@@ -1,7 +1,7 @@
 # Realtime contract facts
 
-Registry sources inspected: `cortexkit-role-media-0.3.0`,
-`cortexkit-role-media-conformance-0.3.0`, `cortexkit-role-routing-0.10.7`
+Registry sources inspected: `cortexkit-role-media-0.3.1`,
+`cortexkit-role-media-conformance-0.3.2`, `cortexkit-role-routing-0.10.8`
 and `subc-client-rs-0.38.5`. An entry that names an older version was read there
 and still holds. Paths below are relative to those unpacked registry crate
 directories, not to a source checkout. Owner resolutions are explicitly
@@ -15,7 +15,7 @@ advertise streams or tokens before their implementations can serve them.
 
 ## 1. Expected kit failures
 
-Sources: `cortexkit-role-media-conformance-0.3.0/src/checks.rs` (`CASES` and
+Sources: `cortexkit-role-media-conformance-0.3.2/src/checks.rs` (`CASES` and
 `STREAM_REALTIME_CASES`), `src/checks/live_calls.rs`,
 `src/checks/gemini_live.rs`, `src/checks/openai_live.rs` and
 `src/checks/privacy.rs`. All cases run through the production assembly with
@@ -23,26 +23,10 @@ vendor, core and runner boundaries scripted. The harness declares the
 `gemini_live` model `gemini-live-1` and the `openai_live` model `gpt-live-1.2`,
 so the kit runs every call case on both protocols; the GPT-Live sessions are
 created on, and closed at, the kit's `RecordingVendor`.
-The kit test keeps an expected-failure list in the code equal to the entries
-listed here and fails if a listed case passes, so an entry goes as soon as its
-reason does:
-
-- `call_usage_per_billed_model`: the kit scripts token counts and a second billed
-  model for the `openai_live` call. GPT-Live reports only seconds and bills one
-  model, and the contract asks for a companion record only when a second model
-  billed something. It passes on `gemini_live`.
-- `call_usage_duplicate_model`: the same, for the same steps.
-- `stream_realtime_admission_lifecycle`: this kit wants a new admission for every
-  `gemini_live` token request. Colliculus makes one per call and renews it on every
-  repeat, as media contract 0.3.1 says, because the interaction belongs to the first
-  account's key. The stream and `openai_live` parts pass on their own.
-- `call_end_writes_one_record`: after a restart the ended answer carries the
-  failure `module_restarted`, on both protocols. This kit expects none; media
-  contract 0.3.1 asks for it.
-- `ended_call_never_reattaches`: the same answer, for the same steps.
-- `call_ended_unrecorded`: ending a `gemini_live` call that never attached sends
-  `run_finished` for its admission. This kit expects no routing request; media
-  contract 0.3.1 allows one. It passes on `openai_live`.
+No case fails. The kit test keeps an expected-failure list in the code equal to
+the entries listed in this section, each written as a list item with the case's
+name and the reason, and fails if a listed case passes. So an entry goes as soon
+as its reason does.
 
 `NotApplicable` is never an expected failure.
 `stream_audio_before_open`, `stream_audio_open_grace` and
@@ -52,7 +36,7 @@ All four run through the production stream service, with only the vendor boundar
 
 ## 2. Kit hooks and vendor seam
 
-Sources: `cortexkit-role-media-conformance-0.3.0/src/subject.rs` and
+Sources: `cortexkit-role-media-conformance-0.3.2/src/subject.rs` and
 `src/peers.rs`.
 
 The available `MediaSubject` hooks are:
@@ -88,7 +72,7 @@ Adapter-hook errors must not become wire refusals.
 
 ## 3. Voice-front readiness
 
-Source: `cortexkit-role-media-0.3.0/CONTRACT.md` (`media.realtime.token`).
+Source: `cortexkit-role-media-0.3.1/CONTRACT.md` (`media.realtime.token`).
 
 The only purpose is `voice_front`; purposes are open strings, and any other one,
 `dictation` included, is a permanent `unsupported {field: "purpose"}` where the
@@ -249,7 +233,7 @@ unrelated submit-equivalent validations is specified by this registry version.
 
 ## 6. Record ids, admission keys and token references
 
-Source: `cortexkit-role-media-0.3.0/CONTRACT.md` (`media.admission.keys`,
+Source: `cortexkit-role-media-0.3.1/CONTRACT.md` (`media.admission.keys`,
 `media.realtime.token_ref`, `media.usage.attempt`).
 
 **Owner reading:** the record id of an attached call includes `(principal,
@@ -393,7 +377,7 @@ acknowledgement, `admission_valid_until_ms`, or when the release begins. Starts 
 not survive restart because streams cannot resume; only their releases recover.
 
 Routing may answer any report `account_selection_unavailable` while it can't tell
-yet whether Colliculus may report (`cortexkit-role-routing-0.10.6`, §9.2). Such a
+yet whether Colliculus may report (`cortexkit-role-routing-0.10.8`, §9.2). Such a
 report is kept and sent again under its event id after `retry_after_s`, or else
 after the retry interval, until the lease expires. The finish waits for a start,
 success or failure report that is kept this way; the release takes over a start
@@ -440,9 +424,8 @@ proves exact-kind filtering and accepts dual-kind declarations.
 ## 12. Gemini Live calls
 
 Sources: `cortexkit-role-media-0.3.1/CONTRACT.md` (Realtime and Routing
-admissions) and `cortexkit-role-routing-0.10.7/CONTRACT.md` (admission validity
-and renewal). The build still pins media 0.3.0, whose text asked for a new
-admission per repeat; its types and messages are the same.
+admissions) and `cortexkit-role-routing-0.10.8/CONTRACT.md` (admission validity
+and renewal).
 The following rules are for `gemini_live` only.
 
 **One durable binding.** The phone must offer `gemini_live` on token requests,

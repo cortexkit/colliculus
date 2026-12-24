@@ -297,10 +297,9 @@ async fn a_proxy_that_doesnt_answer_is_never_bypassed() {
     let error = request.send().await.unwrap_err();
     assert_eq!(fault(&error), Some(Fault::ProxyUnreachable), "{error:?}");
 
-    // Connections to 127.0.0.1 never take a proxy. The short form 127.1 means the same
-    // address to the system, but it's taken for a name, so it does take the proxy. A
-    // WebSocket that went around the proxy would reach the server here.
-    let handshake = format!("ws://127.1:{port}/").into_client_request().unwrap();
+    // A WebSocket that went around the proxy would fail for another reason: no name
+    // server knows this name.
+    let handshake = "ws://provider.example/".into_client_request().unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     let opened = websocket(handshake, None, Some(deadline)).await;
     let error = opened.map(|_| ()).unwrap_err();
