@@ -17,7 +17,9 @@ impl Calls {
                 if let Some(front) = &service.front {
                     let _ = (front.runner)(&fork.target).fork_end(&fork.fork_id).await;
                 }
-                let _ = service.store.remove_fork(&record.usage.record_id, fork);
+                let _ = service
+                    .store
+                    .remove_fork(&record.usage.record_id, fork, service.now());
             }
             let _ = service.store.clear_cleanup(&record.usage.record_id);
         });

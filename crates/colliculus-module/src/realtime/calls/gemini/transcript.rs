@@ -118,8 +118,8 @@ impl Calls {
                 .as_ref()
                 .and_then(|cleanup| cleanup.transcript_target.as_ref())
                 .ok_or_else(storage)?;
-            let runner = match live {
-                Some(live) if live.fork.target == *target => live.fork.runner.clone(),
+            let runner = match live.map(|live| live.fork.head()) {
+                Some(head) if head.target == *target => head.runner,
                 _ => (front.runner)(target),
             };
             (runner, target.clone())

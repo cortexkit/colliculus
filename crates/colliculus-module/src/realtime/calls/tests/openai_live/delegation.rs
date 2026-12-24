@@ -17,15 +17,16 @@ use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 use cortexkit_role_media::handoff::hand_off_send_id;
 
 const NOTHING_NEW: &str = "Nothing new to pass on.";
-const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
+pub(in crate::realtime::calls::tests) const LOOKUP_FAILED: &str =
+    "I couldn't look that up just now.";
 const REPLY_IN_CHAT: &str = "The reply is in the chat.";
-const PASSED: &str = "Passed on to Aster. Not done yet.";
+pub(in crate::realtime::calls::tests) const PASSED: &str = "Passed on to Aster. Not done yet.";
 const NOT_PASSED: &str = "I couldn't pass that on just now.";
 const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
 const HEADER: &str = "[your full self, since the call started]";
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Sent {
+pub(in crate::realtime::calls::tests) enum Sent {
     Thinking(Option<String>, String),
     Commentary(Option<String>, String),
     Close,
@@ -40,7 +41,10 @@ pub(super) fn commentary(id: &str, text: &str) -> Sent {
 }
 
 pub(super) async fn joined() -> LiveFixture {
-    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    join(LiveFixture::new(BudgetFake::new([allow()]))).await
+}
+
+pub(in crate::realtime::calls::tests) async fn join(f: LiveFixture) -> LiveFixture {
     f.token(request(Some(OFFER))).await.unwrap();
     f
 }
@@ -76,7 +80,12 @@ fn connection(f: &LiveFixture) -> tokio::sync::mpsc::UnboundedSender<LiveEvent> 
     f.vendor.live_events.lock().unwrap().clone().unwrap()
 }
 
-pub(super) fn heard(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64) {
+pub(in crate::realtime::calls::tests) fn heard(
+    f: &LiveFixture,
+    text: &str,
+    start_ms: u64,
+    end_ms: u64,
+) {
     send_event(
         f,
         json!({"type": "session.input_transcript.delta", "event_id": "invented-in",
@@ -92,7 +101,7 @@ pub(super) fn voice_said(f: &LiveFixture, text: &str, start_ms: u64, end_ms: u64
     );
 }
 
-pub(super) fn delegation(f: &LiveFixture, id: &str, offset_ms: u64) {
+pub(in crate::realtime::calls::tests) fn delegation(f: &LiveFixture, id: &str, offset_ms: u64) {
     send_event(
         f,
         json!({"type": "session.delegation.created", "event_id": "invented-delegation",
@@ -112,7 +121,7 @@ pub(super) fn reject(f: &LiveFixture, index: usize) {
     );
 }
 
-pub(super) fn sent(f: &LiveFixture) -> Vec<Sent> {
+pub(in crate::realtime::calls::tests) fn sent(f: &LiveFixture) -> Vec<Sent> {
     f.vendor
         .commands
         .lock()
@@ -132,13 +141,13 @@ pub(super) fn sent(f: &LiveFixture) -> Vec<Sent> {
         .collect()
 }
 
-pub(super) fn answer(text: &str) -> RunnerReply {
+pub(in crate::realtime::calls::tests) fn answer(text: &str) -> RunnerReply {
     RunnerReply::Answer(
         json!({"answer": text, "finish": "end_turn", "usage": {"steps": 0, "unreported_steps": 0}}),
     )
 }
 
-pub(super) fn receipt(state: &str) -> RunnerReply {
+pub(in crate::realtime::calls::tests) fn receipt(state: &str) -> RunnerReply {
     RunnerReply::Answer(json!({"state": state, "run_id": "invented-run"}))
 }
 
@@ -199,7 +208,7 @@ fn recent(text: &str, through: u64) -> Vec<Result<Value, crate::peers::PeerError
     }}))]
 }
 
-fn turn_wake() -> Wake {
+pub(in crate::realtime::calls::tests) fn turn_wake() -> Wake {
     Wake::Turn(session_ref(&SessionIdentity {
         runner: "invented-runner",
         harness: "invented-harness",

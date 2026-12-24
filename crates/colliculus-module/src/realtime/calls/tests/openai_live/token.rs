@@ -41,7 +41,8 @@ pub(super) const HOLD: &str = "fixture-hold";
 const BASE: &str = "https://api.openai.com/v1";
 const HEADER: &str = "X-Fixture-Live";
 // Offers and answers use documentation address ranges only.
-pub(super) const OFFER: &str = "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n";
+pub(in crate::realtime::calls::tests) const OFFER: &str =
+    "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n";
 const OTHER_OFFER: &str = "v=0\r\no=- 5 6 IN IP4 192.0.2.11\r\ns=-\r\n";
 const ANSWER: &str = "v=0\r\no=- 3 4 IN IP4 198.51.100.7\r\ns=-\r\n";
 pub(super) const SESSION: &str = "live_invented";
@@ -247,9 +248,9 @@ pub(in crate::realtime::calls::tests) struct LiveFixture {
     pub(super) budget: Arc<BudgetFake>,
     clock: Arc<TestClock>,
     pub(super) vendor: Arc<Vendor>,
-    pub(super) runner: RunnerFake,
+    pub(in crate::realtime::calls::tests) runner: RunnerFake,
     pub(super) display: RunnerFake,
-    pub(super) inputs: Arc<RecordingContextInputs>,
+    pub(in crate::realtime::calls::tests) inputs: Arc<RecordingContextInputs>,
     pub(in crate::realtime::calls::tests) routing: RecordingRoutingPeer,
     pub(super) vault: Arc<RecordingVault>,
     pub(super) trust: Arc<crate::catalog::fake::ScriptedTrust>,
@@ -389,11 +390,14 @@ impl LiveFixture {
         }
     }
 
-    pub(super) async fn token(&self, request: TokenRequest) -> Result<TokenAnswer, Refusal> {
+    pub(in crate::realtime::calls::tests) async fn token(
+        &self,
+        request: TokenRequest,
+    ) -> Result<TokenAnswer, Refusal> {
         self.calls.token(PRINCIPAL, request, &self.lane).await
     }
 
-    pub(super) fn record(&self) -> Option<Record> {
+    pub(in crate::realtime::calls::tests) fn record(&self) -> Option<Record> {
         self.calls
             .store
             .openai_live_binding(PRINCIPAL, CALL)
@@ -526,7 +530,7 @@ fn script_context(inputs: &RecordingContextInputs) {
     );
 }
 
-fn script_runner(runner: &RunnerFake) {
+pub(in crate::realtime::calls::tests) fn script_runner(runner: &RunnerFake) {
     // Quick questions, and hand-offs with the delivery order a voice call asks for.
     let groups = [
         "fork_answer",
@@ -573,7 +577,7 @@ fn script_runner(runner: &RunnerFake) {
     );
 }
 
-pub(super) fn request(offer: Option<&str>) -> TokenRequest {
+pub(in crate::realtime::calls::tests) fn request(offer: Option<&str>) -> TokenRequest {
     let request = TokenRequest::new(
         CALL.into(),
         AGENT.into(),

@@ -1,9 +1,9 @@
 //! What a live call needs from its agent's head session: a fork for quick
 //! questions, the context the voice starts with, and the head-reader lease.
 
-use super::*;
+use super::{call_fork::Turns, *};
 use crate::peers::{
-    runner::{RunnerClient, RunnerError},
+    runner::{RunnerClient, RunnerDescription, RunnerError},
     PeerError,
 };
 use colliculus_core::context::{ContextInputs, ContextService, HeadSession};
@@ -21,16 +21,24 @@ pub struct VoiceFrontInputs {
     pub notice_display: Arc<dyn crate::peers::PeerTransport>,
 }
 
+/// An agent's head session and the runner that serves it.
+#[derive(Clone)]
+pub(super) struct Head {
+    pub target: HeadSession,
+    // The client is bound to the target, even if the agent's head later moves.
+    pub runner: RunnerClient,
+    pub description: RunnerDescription,
+    pub agent: String,
+}
+
 #[derive(Clone)]
 pub(super) struct Fork {
     pub id: String,
-    pub target: HeadSession,
-    // The client is bound to the target at prepare, even if the head later moves.
-    pub runner: RunnerClient,
-    pub description: crate::peers::runner::RunnerDescription,
+    /// The session it was prepared in.
+    pub head: Head,
     /// What the call's instructions hold, so later reads append only what is newer.
     pub tail: Tail,
-    pub agent: String,
+    pub turns: Arc<Turns>,
 }
 
 /// How far the voice's context reaches into its agent's session and board.
@@ -47,7 +55,7 @@ impl Fork {
     pub fn record(&self) -> ForkRecord {
         ForkRecord {
             fork_id: self.id.clone(),
-            target: self.target.clone(),
+            target: self.head.target.clone(),
         }
     }
 }
@@ -83,49 +91,87 @@ impl Calls {
         }
     }
 
-    pub(super) async fn prepare_fork(&self, agent: &str) -> Result<Fork, Refusal> {
+    pub(super) async fn locate_head(&self, agent: &str) -> Result<HeadSession, Refusal> {
         let inputs = self
             .front
             .as_ref()
             .ok_or_else(|| front_unavailable("no_head"))?;
-        let head = tokio::time::timeout(self.timeout(), inputs.directory.locate_head(agent))
+        tokio::time::timeout(self.timeout(), inputs.directory.locate_head(agent))
             .await
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?
+            .ok_or_else(|| front_unavailable("no_head"))
+    }
+
+    pub(super) async fn describe_head(
+        &self,
+        agent: &str,
+        target: HeadSession,
+    ) -> Result<Head, Refusal> {
+        let inputs = self
+            .front
+            .as_ref()
             .ok_or_else(|| front_unavailable("no_head"))?;
-        let runner = (inputs.runner)(&head);
+        let runner = (inputs.runner)(&target);
         let description = runner.describe().await.map_err(|_| unavailable())?;
-        if !description.declares(cortexkit_role_llm_runner::capabilities::FORK_ANSWER) {
-            return Err(front_unavailable("fork_unsupported"));
-        }
-        let prepared = runner.fork_prepare().await.map_err(|error| match error {
-            RunnerError::Peer(PeerError::Refused(_)) => {
-                let code = error.refusal_code().unwrap_or("");
-                // The caller only sees the reason; keep the runner's own code in the
-                // log, since it is what says why the head can't be forked.
-                tracing::warn!(
-                    agent_id = agent,
-                    runner_code = code,
-                    "voice fork prepare refused by the runner"
-                );
-                // A head that declares forks may still be unable to fork in its
-                // current state; the runner then says `fork_unsupported`. Pass that
-                // on, so the person isn't told to wait for a reply that won't help.
-                front_unavailable(if code == "fork_unsupported" {
-                    "fork_unsupported"
-                } else {
-                    "fork_refused"
-                })
-            }
-            _ => unavailable(),
-        })?;
-        Ok(Fork {
-            id: prepared.fork_id,
-            target: head,
+        Ok(Head {
+            target,
             runner,
             description,
-            tail: Tail::default(),
             agent: agent.to_owned(),
+        })
+    }
+
+    pub(super) async fn prepare_fork(&self, agent: &str) -> Result<Fork, Refusal> {
+        let target = self.locate_head(agent).await?;
+        self.prepare_fork_at(agent, target).await
+    }
+
+    pub(super) async fn prepare_fork_at(
+        &self,
+        agent: &str,
+        target: HeadSession,
+    ) -> Result<Fork, Refusal> {
+        let head = self.describe_head(agent, target).await?;
+        if !head
+            .description
+            .declares(cortexkit_role_llm_runner::capabilities::FORK_ANSWER)
+        {
+            return Err(front_unavailable("fork_unsupported"));
+        }
+        // Watched from before the runner takes its copy, so a turn that ends
+        // meanwhile counts as newer than the fork.
+        let turns = self.watch_turns(&head.target);
+        let prepared = head
+            .runner
+            .fork_prepare()
+            .await
+            .map_err(|error| match error {
+                RunnerError::Peer(PeerError::Refused(_)) => {
+                    let code = error.refusal_code().unwrap_or("");
+                    // The caller only sees the reason; keep the runner's own code in the
+                    // log, since it is what says why the head can't be forked.
+                    tracing::warn!(
+                        agent_id = agent,
+                        runner_code = code,
+                        "voice fork prepare refused by the runner"
+                    );
+                    // A head that declares forks may still be unable to fork in its
+                    // current state; the runner then says `fork_unsupported`. Pass that
+                    // on, so the person isn't told to wait for a reply that won't help.
+                    front_unavailable(if code == "fork_unsupported" {
+                        "fork_unsupported"
+                    } else {
+                        "fork_refused"
+                    })
+                }
+                _ => unavailable(),
+            })?;
+        Ok(Fork {
+            id: prepared.fork_id,
+            head,
+            tail: Tail::default(),
+            turns,
         })
     }
 
@@ -159,9 +205,9 @@ impl Calls {
 
     pub(super) async fn end_fork(&self, fork: Option<Fork>) {
         if let Some(fork) = fork {
-            let result = fork.runner.fork_end(&fork.id).await;
+            let result = fork.head.runner.fork_end(&fork.id).await;
             tracing::info!(
-                agent_id = fork.agent,
+                agent_id = fork.head.agent,
                 fork_id = fork.id,
                 outcome = result
                     .as_ref()
@@ -170,6 +216,20 @@ impl Calls {
                     .unwrap_or("ended"),
                 "voice fork end"
             );
+        }
+    }
+
+    /// Ends a fork from a call's record. True once the runner no longer has it.
+    pub(super) async fn end_recorded_fork(&self, fork: &ForkRecord) -> bool {
+        let Some(front) = &self.front else {
+            return false;
+        };
+        let runner = (front.runner)(&fork.target);
+        match tokio::time::timeout(self.timeout(), runner.fork_end(&fork.fork_id)).await {
+            Ok(Ok(_)) => true,
+            // The runner may have accepted the end before a crash.
+            Ok(Err(error)) => matches!(error.kind(), "fork_ended" | "unknown_fork"),
+            Err(_) => false,
         }
     }
 }
