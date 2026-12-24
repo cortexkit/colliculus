@@ -355,6 +355,7 @@ async fn every_way_to_a_provider_asks_the_computers_list() {
     let gemini = GeminiLive::new(TIMEOUT);
     let _ = gemini
         .create(gemini_live::CreateRequest {
+            model: gemini_live::LiveModel::Live1,
             base_url: &base,
             credential: &key,
             voice: "invented-voice",

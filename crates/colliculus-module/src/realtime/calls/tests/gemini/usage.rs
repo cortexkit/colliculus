@@ -404,7 +404,9 @@ fn duplex_does_not_take_a_total_without_seconds_for_the_end_total() {
 #[test]
 fn duplex_tells_the_camera_by_its_seconds() {
     for (with_camera, expected) in [(json!(69), Some(true)), (json!(0), Some(false))] {
-        let ended = duplex("interaction.completed", json!(19), with_camera);
+        let mut ended = duplex("interaction.completed", json!(19), with_camera);
+        let kinds = &mut ended["usage"]["input_tokens_by_modality"];
+        kinds.as_array_mut().unwrap().pop();
         assert_eq!(camera(&[report(1, vec![ended])]), expected);
     }
 }
