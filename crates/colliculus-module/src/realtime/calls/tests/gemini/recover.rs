@@ -247,6 +247,22 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
         let cleaned = f.vendor.row();
         assert_eq!(binding(&cleaned).ended_answer.as_ref(), Some(answer));
         assert_terminal_replay(&calls, &cleaned).await;
+        // The ended call can neither be attached again nor get another pass.
+        let mut other = start(&pass, pass.interaction_id.as_deref().unwrap());
+        other.token_ref = "invented-other-reference".into();
+        assert_eq!(
+            calls.started(PRINCIPAL, other).await.unwrap_err().code,
+            "call_id_reuse"
+        );
+        assert_eq!(
+            calls
+                .token(PRINCIPAL, request(), &f.lane)
+                .await
+                .unwrap_err()
+                .code,
+            "call_id_reuse"
+        );
+        assert_eq!(f.usage_count(), 1);
         calls.shutdown().await;
     }
 }

@@ -102,6 +102,24 @@ impl Calls {
     }
 }
 
+/// The key and the id a call's admission is asked under. The key names the
+/// call only by its principal and `call_id`, never by its model, so routing
+/// sees one conversation per call.
+pub(super) fn admission_ids(principal: &str, call_id: &str) -> (String, String) {
+    // These fixed ASCII keys sort canonically; serde_json escapes every value.
+    let identity = serde_json::json!({"call_id": call_id, "principal": principal});
+    let key = format!("call:{:x}", Sha256::digest(identity.to_string()));
+    let id = format!("{key}/t/{}", uuid::Uuid::new_v4().simple());
+    (key, id)
+}
+
+/// The key a renewal repeats: the one its admission was asked under.
+pub(super) fn admission_key(admission_id: &str) -> &str {
+    admission_id
+        .split_once("/t/")
+        .map_or(admission_id, |(key, _)| key)
+}
+
 pub(super) fn availability(reason: &str) -> Refusal {
     crate::catalog::unavailable(reason)
 }

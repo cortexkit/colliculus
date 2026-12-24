@@ -663,6 +663,34 @@ async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     assert!(!debug.contains("192.0.2.10") && !debug.contains("198.51.100.7"));
     assert_eq!(f.lane.in_use(), 1);
 
+    // Routing knows the call by the caller and the call id alone.
+    let asked = f.routing.calls();
+    let (_, asked) = asked
+        .iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap();
+    let identity = format!(r#"{{"call_id":"{CALL}","principal":"{PRINCIPAL}"}}"#);
+    let key = format!("call:{:x}", Sha256::digest(identity));
+    assert_eq!(asked["conversation_key"], key.as_str());
+    let admission_id = asked["admission_id"].as_str().unwrap();
+    assert!(admission_id.starts_with(&format!("{key}/t/")));
+    assert_eq!(admission_id.len(), 104);
+
+    // Routing learns once that the admission's work started.
+    until(|| f.routes("admission_started") == 1).await;
+    let started = f
+        .routing
+        .calls()
+        .into_iter()
+        .find(|(_, body)| body["kind"] == "admission_started")
+        .unwrap()
+        .1;
+    assert_eq!(
+        started["admission_id"],
+        record.admission.admission.id.as_str()
+    );
+    assert_eq!(started["run_id"], CALL);
+
     let watch = f
         .calls
         .watch(PRINCIPAL, WatchRequest::new(CALL.into()))

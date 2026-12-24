@@ -11,6 +11,12 @@ pub(super) fn start(pass: &TokenAnswer, interaction: &str) -> CallStartedRequest
     CallStartedRequest::new(CALL.into(), pass.token_ref.clone(), interaction.into())
 }
 
+/// Routing knows a call by the caller and the call id alone.
+pub(super) fn conversation_key() -> String {
+    let identity = format!(r#"{{"call_id":"{CALL}","principal":"{PRINCIPAL}"}}"#);
+    format!("call:{:x}", Sha256::digest(identity))
+}
+
 #[tokio::test]
 async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once() {
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
@@ -30,6 +36,17 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     assert_eq!(f.forks("session.fork_prepare"), 1);
     let pending = f.vendor.row();
+    let asked = f.f.routing.calls();
+    let (_, asked) = asked
+        .iter()
+        .find(|(method, _)| method == "route.account_for")
+        .unwrap();
+    assert_eq!(asked["conversation_key"], conversation_key().as_str());
+    assert!(pending
+        .admission
+        .admission
+        .id
+        .starts_with(&format!("{}/t/", conversation_key())));
     assert_eq!(binding(&pending).passes.len(), 1);
     assert_eq!(binding(&pending).hold_id.as_deref(), Some(HOLD));
     let calls = &f.f.calls;

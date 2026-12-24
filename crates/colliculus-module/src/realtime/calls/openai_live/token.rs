@@ -7,6 +7,7 @@ use super::super::claims::{check_protocol, TokenInput};
 use super::{
     answer, binding, context::LiveStart, driver, ending::failure_of, offer_digest, LiveCall, *,
 };
+use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{call_record_id, OpenaiLiveAnswer, OpenaiLiveEnd, OpenaiLiveSetup};
 use colliculus_engines::openai_live::{
     create_url, join_url, CreateError, CreateRequest, JoinRequest, LiveConnection,
@@ -136,11 +137,13 @@ impl Calls {
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, &target.provider, MODEL);
+            let (conversation, admission_id) =
+                tokens::admission_ids(principal, &request.call_id);
             let route = AccountForRequest::new(
                 &target.account_provider,
                 MODEL,
-                &record_id,
-                format!("{record_id}/t/{}", uuid::Uuid::new_v4().simple()),
+                conversation,
+                admission_id,
             )
             .with_decision_id(&request.decision_id)
             .with_hold_wait_max_s(0);
@@ -357,6 +360,14 @@ impl Calls {
             let _ = live
                 .events
                 .send(WatchEvent::new(WatchType::Started, call_id, now));
+            // Routing learns that the admission's work started, as it does for
+            // every other call and stream. The call's end stops the retries.
+            let stopped = live.stop.subscribe();
+            if !*stopped.borrow() {
+                let observations = Observations::new(&self.inputs);
+                let record = attached.clone();
+                self.spawn(async move { observations.start(&record, stopped).await });
+            }
         }
         Ok(attached)
     }

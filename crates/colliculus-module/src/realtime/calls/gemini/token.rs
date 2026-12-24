@@ -146,11 +146,13 @@ impl Calls {
             .map_err(|_| unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, provider, MODEL);
+            let (conversation, admission_id) =
+                tokens::admission_ids(principal, &request.call_id);
             let route = AccountForRequest::new(
                 declared.account_provider,
                 MODEL,
-                &record_id,
-                format!("{record_id}/t/{}", uuid::Uuid::new_v4().simple()),
+                conversation,
+                admission_id,
             )
             .with_decision_id(&request.decision_id)
             .with_hold_wait_max_s(0);

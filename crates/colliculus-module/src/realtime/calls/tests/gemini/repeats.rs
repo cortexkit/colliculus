@@ -1,6 +1,6 @@
 use super::{
     super::*,
-    attach::start,
+    attach::{conversation_key, start},
     binding::binding,
     front::{request, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, INTERACTION, NOW},
@@ -81,6 +81,7 @@ impl Route {
             renew["admission_id"],
             format!("{}/renew/{sequence}", previous.admission.id)
         );
+        assert_eq!(renew["conversation_key"], conversation_key().as_str());
         assert_eq!(renew["provider"], "google");
         assert_eq!(renew["mode"], "renew");
         assert_eq!(
