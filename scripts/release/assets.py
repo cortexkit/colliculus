@@ -20,6 +20,9 @@ TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 PAGE = "module-colliculus.md"
 # License texts of everything in the ZIP, written by the shared release step.
 NOTICES = "THIRD-PARTY-NOTICES.md"
+# On macOS the program and its notices are inside an app, so that macOS can show
+# people this name. The shared release step makes, signs and checks the app.
+MACOS_APP = "Voice and Media.app"
 # The databases `ck upgrade` copies before an update, so that its undo can put
 # back a program that couldn't read a newer one. The number is how many
 # migrations the program has; a Rust test keeps the two together.
@@ -32,6 +35,15 @@ def archive_path(directory, target):
 
 def member_name(target):
     return f"{BINARY}.exe" if target.startswith("windows-") else BINARY
+
+
+def program_path(target):
+    name = member_name(target)
+    return f"{MACOS_APP}/Contents/MacOS/{name}" if target.startswith("darwin-") else name
+
+
+def notices_path(target):
+    return f"{MACOS_APP}/Contents/Resources/{NOTICES}" if target.startswith("darwin-") else NOTICES
 
 
 def pack(args):
@@ -51,24 +63,33 @@ def checksum(path):
 
 
 def archive_member(archive, target):
-    expected = member_name(target)
-    entries = archive.infolist()
-    names = [entry.filename for entry in entries]
-    if names != [expected, NOTICES] or not all(entry.file_size for entry in entries):
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} and {NOTICES} at the ZIP root")
+    expected, notices = program_path(target), notices_path(target)
+    names = archive.namelist()
+    if target.startswith("darwin-"):
+        fits = all(name.startswith(f"{MACOS_APP}/") for name in names) and {expected, notices} <= set(names)
+    else:
+        fits = names == [expected, notices]
+    if not fits or not all(archive.getinfo(name).file_size for name in (expected, notices)):
+        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} and {notices}")
+    member = archive.getinfo(expected)
     if not target.startswith("windows-"):
-        mode = entries[0].external_attr >> 16
+        mode = member.external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
             raise ValueError(f"{archive.filename}: {expected} must be a regular executable")
-    return entries[0]
+    return member
 
 
 def check_program(path, scratch, args):
     with ZipFile(path) as archive:
         member = archive_member(archive, args.target)
-        executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
-        with archive.open(member) as source, executable.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
+        if args.target.startswith("darwin-"):
+            # macOS ends a program that was copied out of its app.
+            archive.extractall(scratch)
+            executable = scratch / member.filename
+        else:
+            executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
+            with archive.open(member) as source, executable.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
         executable.chmod(0o755)
         version = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
         fields = version.split()
@@ -160,7 +181,7 @@ def main():
     packaging = commands.add_parser("pack")
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
-    packaging.add_argument("target", choices=TARGETS)
+    packaging.add_argument("target", choices=[target for target in TARGETS if not target.startswith("darwin-")])
     packaging.add_argument("--notices", type=Path, required=True, help="license texts to add as " + NOTICES)
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)

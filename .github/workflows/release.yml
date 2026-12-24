@@ -197,20 +197,47 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the App Store Connect key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
-          unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET" \
-            target/THIRD-PARTY-NOTICES.md
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
+
+      - name: Make, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        id: app
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          module-id: colliculus
+          program: target/release/ck-colliculus
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the finished macOS ZIP
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          mode: check
+          module-id: colliculus
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+
+      - name: Take over the macOS ZIP
+        if: runner.os == 'macOS'
+        env:
+          ARCHIVE: ${{ steps.app.outputs.archive }}
+        run: |
+          mkdir -p target/release-assets
+          cp "$ARCHIVE" target/release-assets/
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -232,6 +259,8 @@ jobs:
             --notices target/THIRD-PARTY-NOTICES.md
 
       - name: Check the license texts in the finished ZIP
+        # The macOS check above has compared them already.
+        if: runner.os != 'macOS'
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           mode: check
