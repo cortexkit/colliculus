@@ -32,7 +32,7 @@ fn check(name: &str) {
                         queue_full_retry_ms: config.queue_full_retry_ms,
                         interactive_max_s: config.interactive_max_s,
                         provider_rate_per_min: config.provider_rate_per_min.clone(),
-                        privacy: config.privacy.clone(),
+                        privacy: config.privacy.clone().into(),
                     },
                     services.objects.clone(),
                     services.routing.clone(),

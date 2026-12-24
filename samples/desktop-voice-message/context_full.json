@@ -3,12 +3,28 @@
     "result": {
       "built_at_ms": 0,
       "privacy": {
+        "image": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
+        "realtime": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
         "stream_transcribe": {
           "bias_remote": true,
           "media": "remote_allowed"
         },
+        "synthesize": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
         "transcribe": {
           "bias_remote": true,
+          "media": "remote_allowed"
+        },
+        "video": {
+          "bias_remote": false,
           "media": "remote_allowed"
         }
       },
@@ -22,7 +38,7 @@
           "weight": 0.4
         }
       ],
-      "version": "daa409851309dbf981c376fb808f3868ee941c4a146ed2f26d8de8696ea395a7"
+      "version": "884191b47d555fc372b49a99c684bbb05d4115b3673345e75641ff6a95b7281f"
     }
   },
   "frame": "response",

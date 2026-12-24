@@ -354,10 +354,7 @@ impl MediaTools {
     }
 
     pub(super) fn privacy(&self, kind: MediaKind) -> MediaPrivacy {
-        self.config
-            .privacy
-            .get(&kind.kind())
-            .map_or(MediaPrivacy::RemoteAllowed, |rule| rule.media)
+        colliculus_core::privacy::rule_for(&self.config.privacy, &kind.kind()).media
     }
 
     /// The engine of this module that serves a choice routing listed.

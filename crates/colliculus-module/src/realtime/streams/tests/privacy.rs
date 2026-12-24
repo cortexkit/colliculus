@@ -8,22 +8,22 @@ use cortexkit_role_media::bias::{MediaPrivacy, PrivacyRule};
 fn fixture(media: Option<MediaPrivacy>) -> (Fixture, Arc<Fake>) {
     let fake = Fake::new([Verdict::allow_with_hold("privacy-hold", 500_000)]);
     let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
-    let mut f = Fixture::with_budget(clock, fake.client());
-    let privacy = &mut Arc::get_mut(&mut f.streams).unwrap().inputs.config.privacy;
-    privacy.remove(&Kind::StreamTranscribe);
-    if let Some(media) = media {
-        privacy.insert(Kind::StreamTranscribe, PrivacyRule::new(media, true));
-    }
+    let f = Fixture::with_budget(clock, fake.client());
+    let rules = &f.streams.privacy;
+    rules.set(
+        Kind::StreamTranscribe,
+        media.map(|media| PrivacyRule::new(media, true)),
+    );
     // Voice messages have a rule of their own, which must not decide here.
-    privacy.insert(
+    rules.set(
         Kind::Transcribe,
-        PrivacyRule::new(
+        Some(PrivacyRule::new(
             match media {
                 Some(MediaPrivacy::LocalOnly) => MediaPrivacy::RemoteAllowed,
                 _ => MediaPrivacy::LocalOnly,
             },
             true,
-        ),
+        )),
     );
     (f, fake)
 }
@@ -49,7 +49,7 @@ async fn dictation_kept_on_the_devices_is_refused_before_anything_happens() {
     assert_eq!(
         serde_json::to_value(refused(f.request())).unwrap(),
         json!({"code":"privacy_local_only",
-            "message":"this media must stay on the person's devices",
+            "message":"Your privacy settings keep this on your devices, so it was not sent to an online service",
             "detail":{"class":"permanent"}})
     );
     assert_eq!(early.await.unwrap_err().code, "stream_closed");
@@ -71,21 +71,16 @@ async fn dictation_kept_on_the_devices_is_refused_before_anything_happens() {
 
 #[tokio::test(start_paused = true)]
 async fn a_finished_stream_id_is_still_refused_as_reused() {
-    let (mut f, _) = fixture(None);
+    let (f, _) = fixture(None);
     let mut call = f.open().await;
     f.finish();
     (&mut call.answer).await.unwrap().unwrap();
     f.streams.shutdown().await;
     drop(call);
-    Arc::get_mut(&mut f.streams)
-        .unwrap()
-        .inputs
-        .config
-        .privacy
-        .insert(
-            Kind::StreamTranscribe,
-            PrivacyRule::new(MediaPrivacy::LocalOnly, true),
-        );
+    f.streams.privacy.set(
+        Kind::StreamTranscribe,
+        Some(PrivacyRule::new(MediaPrivacy::LocalOnly, true)),
+    );
     let error = f.streams.open("direct", f.request(), &f.lane).err();
     assert_eq!(error.unwrap().code, "stream_id_reuse");
 }

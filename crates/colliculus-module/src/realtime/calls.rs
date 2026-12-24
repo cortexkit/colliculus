@@ -7,7 +7,7 @@ use crate::{
     vault::effective_key,
 };
 use colliculus_core::{
-    privacy::check_media,
+    privacy::MediaRules,
     realtime::{CallBinding, ForkRecord, RealtimeStore, Record, TokenReferenceKey, Work},
 };
 use colliculus_engines::engine::{
@@ -64,6 +64,7 @@ pub struct Calls {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn RealtimeEngine>>,
     >,
     inputs: StreamInputs,
+    privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
     front: Option<VoiceFrontInputs>,
     store: RealtimeStore,
@@ -228,6 +229,7 @@ impl Calls {
             #[cfg(feature = "test-fakes")]
             openai_live_injected: None,
             injected: None,
+            privacy: inputs.config.privacy.clone().into(),
             inputs,
             budget: Default::default(),
             front: None,
@@ -276,6 +278,18 @@ impl Calls {
         self
     }
 
+    pub(crate) fn with_media_rules(mut self, rules: MediaRules) -> Self {
+        self.privacy = rules;
+        self
+    }
+
+    /// The rules this module's jobs, streams and calls share, so the conformance
+    /// kit can change them while a job waits or a call runs.
+    #[cfg(feature = "test-fakes")]
+    pub fn media_rules(&self) -> MediaRules {
+        self.privacy.clone()
+    }
+
     pub(crate) fn with_budget(mut self, budget: colliculus_core::budget::Budget) -> Self {
         self.budget = budget;
         self
@@ -293,14 +307,31 @@ impl Calls {
         Ok(())
     }
 
-    /// Every protocol runs this before a new call or dictation holds anything.
-    /// A call that is already running keeps its own path and isn't checked again.
+    /// Every protocol runs this for each token request, before a new call or
+    /// dictation holds anything and before a repeat gets its recorded answer or a
+    /// new pass. It only refuses the request: a running call goes on.
     fn check_privacy(&self, purpose: RealtimePurpose, local: bool) -> Result<(), Refusal> {
         let kind = match purpose {
             RealtimePurpose::Dictation => Kind::StreamTranscribe,
             _ => Kind::Realtime,
         };
-        check_media(&self.inputs.config.privacy, &kind, local)
+        self.privacy.check(&kind, local)
+    }
+
+    /// The privacy check for a repeat, which finds its engine by the recorded
+    /// call. An engine this version no longer has counts as remote.
+    fn check_repeat_privacy(
+        &self,
+        purpose: RealtimePurpose,
+        record: &Record,
+    ) -> Result<(), Refusal> {
+        let local = self.inputs.rows.iter().any(|row| {
+            row.engine.kind == Kind::Realtime
+                && row.engine.provider == record.usage.provider
+                && row.engine.model == record.usage.model
+                && row.engine.local
+        });
+        self.check_privacy(purpose, local)
     }
 
     pub(crate) fn describe_token_log(&self, log: &mut crate::logging::RequestLog) {

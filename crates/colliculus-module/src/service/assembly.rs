@@ -13,6 +13,7 @@ use colliculus_core::{
     context::ContextService,
     jobs::{EngineBinding, JobRunner, JobService, Jobs, LaneOptions},
     objects::Objects,
+    privacy::MediaRules,
     routing::{AdmissionState, AdmissionWork, Routing, RoutingService},
     store::Store,
     usage::{Usage, UsageReaderPresence},
@@ -135,6 +136,7 @@ fn assemble_services(
         config,
         ..
     } = inputs;
+    let media_rules = MediaRules::from(config.privacy.clone());
     let objects = Arc::new(Objects::new(store.clone(), clock.clone()));
     let usage = Arc::new(usage.with_clock(clock.clone()));
     let calls = crate::realtime::Calls::new(crate::realtime::StreamInputs {
@@ -147,6 +149,7 @@ fn assemble_services(
         rows: rows.clone(),
         config: config.clone(),
     })?
+    .with_media_rules(media_rules.clone())
     .with_budget(budget.clone())
     .with_adapters(realtime_engines);
     let calls = calls.with_voice_front(voice_front);
@@ -162,6 +165,7 @@ fn assemble_services(
             rows: rows.clone(),
             config: config.clone(),
         })
+        .with_media_rules(media_rules.clone())
         .with_budget(budget.clone())
         .with_adapters(stream_engines),
     );
@@ -171,20 +175,23 @@ fn assemble_services(
         upstream.clone(),
         config.renewal_retry_ms,
     ));
-    let runner = Arc::new(AttemptRunner::new(
-        RunnerServices {
-            clock: clock.clone(),
-            objects: objects.clone(),
-            routing: routing.clone(),
-            usage: usage.clone(),
-            vault,
-            inventory,
-        },
-        engines,
-        rows,
-        catalog.clone(),
-        config.clone(),
-    ));
+    let runner = Arc::new(
+        AttemptRunner::new(
+            RunnerServices {
+                clock: clock.clone(),
+                objects: objects.clone(),
+                routing: routing.clone(),
+                usage: usage.clone(),
+                vault,
+                inventory,
+            },
+            engines,
+            rows,
+            catalog.clone(),
+            config.clone(),
+        )
+        .with_media_rules(media_rules.clone()),
+    );
     let lane = super::image_tool::Lane {
         jobs: Arc::new(
             Jobs::with_shared_engines(
@@ -197,7 +204,7 @@ fn assemble_services(
                     queue_full_retry_ms: config.queue_full_retry_ms,
                     interactive_max_s: config.interactive_max_s,
                     provider_rate_per_min: config.provider_rate_per_min,
-                    privacy: config.privacy,
+                    privacy: media_rules,
                 },
                 objects.clone(),
                 routing.clone(),

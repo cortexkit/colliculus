@@ -499,9 +499,6 @@ impl FrontFixture {
         choices: impl IntoIterator<Item = (Kind, Option<MediaPrivacy>)>,
     ) -> Self {
         let mut f = Fixture::with_base("https://127.0.0.1/v1");
-        for (kind, media) in choices {
-            choose(&mut f.calls, kind, media);
-        }
         let inputs = &f.calls.inputs;
         let mut rows = inputs.rows.clone();
         let mut voice = rows[0].clone();
@@ -605,6 +602,9 @@ impl FrontFixture {
         )
         .unwrap();
         f.calls = services.calls.as_ref().unwrap().clone();
+        for (kind, media) in choices {
+            choose(&f.calls, kind, media);
+        }
         let handler = crate::service::Handler::with_realtime(
             services,
             Default::default(),

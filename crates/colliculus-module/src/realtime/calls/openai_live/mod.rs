@@ -146,6 +146,7 @@ impl Calls {
                 .await?;
             return Err(permanent("call_id_reuse"));
         }
+        self.check_repeat_privacy(binding.purpose, record)?;
         match binding.attached.as_ref() {
             Some(attached) => answer(record, attached),
             // Only a record left by a stopped module is reserved without a

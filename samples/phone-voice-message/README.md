@@ -1,6 +1,6 @@
 # Phone voice-message exchanges
 
-Set: `phone-voice-message-v3`.
+Set: `phone-voice-message-v3.1`.
 
 Each JSON file is one generated management exchange. `request` is the
 Callosum body, with the contract's qualified `method` and its `params`.
@@ -29,7 +29,8 @@ No vendor is contacted.
 - `upload_begin`: open a WAV upload; `upload_append_json` and
   `upload_append_framed`: append its bytes in either supported form;
   `upload_status`: inspect the open upload; `upload_commit`: commit it.
-- `context_full`: the agent's real bias pack, built from invented fleet names;
+- `context_full`: the agent's real bias pack, built from invented fleet names.
+  Its `privacy` names all six kinds of media, those without a setting included;
   `context_unchanged`: request the same pack with its `if_version`.
 - `submit_accepted`: submit the committed audio with `input.bias.terms` copied
   from `context_full.terms` as-is: the same `{text, weight}` terms in pack order.
