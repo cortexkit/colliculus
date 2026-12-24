@@ -514,8 +514,8 @@ Google takes nothing into a running Duplex call except tool results
 A build that knows only Live 1 opens a store with a Duplex call. It ignores
 `replies`, which matter only while the call runs, and ends an unfinished call like
 any other. But it reads that call's usage by the rule for Live 1, so the usage
-record names sound tokens where Google bills seconds. Records of calls that ended
-before keep their seconds.
+record names sound tokens where Google bills seconds. A Duplex call that had
+already ended when that build opened the store keeps its record with the seconds.
 
 **Duplex pricing and usage.** Google bills sound and picture by the second, and
 only text and thoughts by the token. The end total and running totals carry
