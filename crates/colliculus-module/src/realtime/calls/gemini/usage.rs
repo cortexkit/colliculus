@@ -116,7 +116,55 @@ pub(in crate::realtime::calls) fn read(reports: &[CallReportBody]) -> (Vec<Measu
     (measurements, incomplete)
 }
 
+/// Whether the camera was on, or `None` when the reports don't say. Counted
+/// pictures prove that it was. That it was not needs the vendor's final
+/// total, split by kind, with nothing in it but text and sound.
+pub(in crate::realtime::calls) fn camera(reports: &[CallReportBody]) -> Option<bool> {
+    let mut total = None;
+    for report in reports {
+        for event in &report.usage {
+            let completed = match event["event_type"].as_str() {
+                Some("interaction.completed") => true,
+                Some("interaction.status_update" | "usage_update") => false,
+                _ => continue,
+            };
+            let Some(usage) = event.get("usage") else {
+                continue;
+            };
+            let pictures = Usage::deserialize(usage)
+                .ok()
+                .and_then(|usage| usage.pictures());
+            if pictures == Some(true) {
+                return pictures;
+            }
+            if completed && total.is_none_or(|(seq, _)| report.seq >= seq) {
+                total = Some((report.seq, pictures));
+            }
+        }
+    }
+    total.and_then(|(_, pictures)| pictures)
+}
+
 impl Usage {
+    /// Whether pictures were sent in, or `None` when these counts leave it open.
+    fn pictures(&self) -> Option<bool> {
+        let input = self.input_tokens_by_modality.as_ref();
+        let sent = |kinds: &[&str]| {
+            input
+                .into_iter()
+                .chain(&self.cached_tokens_by_modality)
+                .flatten()
+                .any(|count| count.tokens > 0 && kinds.contains(&count.modality.as_str()))
+        };
+        if sent(&["image", "video"]) {
+            return Some(true);
+        }
+        let known = |count: &Modality| {
+            count.tokens == 0 || matches!(count.modality.as_str(), "text" | "audio")
+        };
+        (input?.iter().all(known) && self.total_audio_video_seconds.is_none()).then_some(false)
+    }
+
     fn counts(self, dropped: &mut Dropped) -> [u64; ROLES.len()] {
         let input = split(
             self.input_tokens_by_modality,

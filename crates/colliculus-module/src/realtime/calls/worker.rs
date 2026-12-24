@@ -1,4 +1,5 @@
 use super::*;
+use crate::realtime::notice;
 use colliculus_core::budget::{self, LiveHold};
 use colliculus_engines::engine::realtime::ClientEvent;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
@@ -349,13 +350,23 @@ impl Calls {
                 .as_ref()
                 .map(|fork| fork.agent.clone());
             let message = runtime.transcript.message(&runtime.handoffs.passed());
+            // This protocol reports nothing about a camera.
+            let card = notice::from_call(
+                &record.usage,
+                None,
+                &notice::Conversation {
+                    lines: runtime.transcript.lines(),
+                    omitted: 0,
+                    passed_on: runtime.handoffs.passed_on(),
+                },
+            );
             let live = live.clone();
             let call = call.clone();
             let principal = record.usage.principal.clone();
             let service = self.clone();
             self.spawn(async move {
                 if let Some(message) = message {
-                    handoffs::end(live, call.clone(), principal, message).await;
+                    handoffs::end(live, call.clone(), principal, message, card).await;
                 }
                 if let Some(agent) = record_agent {
                     service.end_lease(&agent, &call).await;

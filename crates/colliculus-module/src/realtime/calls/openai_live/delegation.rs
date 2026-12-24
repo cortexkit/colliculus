@@ -105,6 +105,7 @@ pub(super) fn hand_off(
         live: live.clone(),
         outbox: outbox.clone(),
         delegation_id: request.id,
+        number,
         accepted: AtomicBool::new(false),
     };
     service.spawn(async move {
@@ -123,6 +124,8 @@ pub(in crate::realtime::calls) struct Delivery {
     live: Arc<LiveCall>,
     outbox: UnboundedSender<Outbound>,
     delegation_id: String,
+    /// The hand-off's place among this call's.
+    number: u64,
     accepted: AtomicBool,
 }
 
@@ -170,9 +173,14 @@ impl Delivery {
         );
     }
 
-    /// The runner accepted the send: the voice may now say it was passed on,
-    /// and the request holds off the end for silence until it is answered.
-    pub(in crate::realtime::calls) fn accepted(&self) {
+    /// The runner accepted the send `id`: the voice may now say it was passed
+    /// on, and the request holds off the end for silence until it is answered.
+    pub(in crate::realtime::calls) fn accepted(&self, id: &str) {
+        self.live
+            .passed_on
+            .lock()
+            .unwrap()
+            .insert(self.number, id.to_owned());
         if !self.accepted.swap(true, Ordering::AcqRel) {
             self.live
                 .unanswered
@@ -184,6 +192,11 @@ impl Delivery {
                 format!("Passed on to {}. Not done yet.", self.live.agent_name),
             );
         }
+    }
+
+    /// The send accepted last did not reach the Fonso after all.
+    pub(in crate::realtime::calls) fn attempt_failed(&self) {
+        self.live.passed_on.lock().unwrap().remove(&self.number);
     }
 
     fn finished(&self, outcome: handoffs::Outcome) {

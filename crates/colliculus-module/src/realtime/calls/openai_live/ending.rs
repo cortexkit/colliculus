@@ -4,7 +4,7 @@
 //! Voice and Media ended the call itself (the two waits run together). Then
 //! one committed end with its usage record, and the teardown.
 
-use super::{binding, token::close, *};
+use super::{binding, end::EndTranscript, token::close, *};
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveEnd, OpenaiLiveUsage};
 use colliculus_engines::openai_live::{LiveConnection, LiveEvent, LiveUsage};
 use cortexkit_role_media::{
@@ -277,7 +277,7 @@ impl Calls {
         ending: &Ending,
         cause: &EndCause,
         (closed, detached_ms): (Option<Option<LiveUsage>>, u64),
-        transcript: Option<String>,
+        transcript: Option<EndTranscript>,
     ) {
         let id = &record.usage.record_id;
         let call_id = record.usage.call_id.as_deref().unwrap_or_default();
