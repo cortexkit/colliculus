@@ -39,9 +39,11 @@ enum Renewal {
     Forward,
     Hold,
     Refuse,
+    RefuseForGood,
     Timeout,
     Transport,
     MoveAccount,
+    MoveCredential,
 }
 
 struct Route {
@@ -49,7 +51,6 @@ struct Route {
     store: RealtimeStore,
     start: Option<Gate>,
     held_renewal: Gate,
-    unanswered: Notify,
     script: Mutex<VecDeque<Renewal>>,
     renewals: Mutex<Vec<Value>>,
 }
@@ -65,7 +66,6 @@ impl Route {
             store: RealtimeStore::new(f.f.calls.inputs.store.clone()),
             start: held_start.then(Gate::default),
             held_renewal: Gate::default(),
-            unanswered: Notify::new(),
             script: Mutex::new(script.into()),
             renewals: Mutex::default(),
         });
@@ -120,12 +120,14 @@ impl PeerTransport for Route {
                         json!({"code":"account_hold","message":"fixture hold","detail":{"until_ms":2000}}),
                     ))
                 }
-                Renewal::Timeout => {
-                    self.unanswered.notify_one();
-                    return std::future::pending().await;
+                Renewal::RefuseForGood => {
+                    return Err(PeerError::Refused(
+                        json!({"code":"account_not_authorized","message":"fixture refusal","detail":{}}),
+                    ))
                 }
+                Renewal::Timeout => return std::future::pending().await,
                 Renewal::Transport => return Err(PeerError::Unavailable),
-                Renewal::MoveAccount => {
+                Renewal::MoveAccount | Renewal::MoveCredential => {
                     let mut admission = self
                         .store
                         .gemini_binding(PRINCIPAL, CALL)
@@ -133,7 +135,12 @@ impl PeerTransport for Route {
                         .unwrap()
                         .admission;
                     admission.admission.id = body["admission_id"].as_str().unwrap().into();
-                    admission.account.account_id = "invented-other-account".into();
+                    let account = &mut admission.account;
+                    if matches!(step, Renewal::MoveAccount) {
+                        account.account_id = "invented-other-account".into();
+                    } else {
+                        account.credential_id = "invented-other-credential".into();
+                    }
                     admission.pin.generation += 1;
                     return cortexkit_role_routing::wire::reply_body(&admission)
                         .map_err(|_| PeerError::InvalidReply);
@@ -151,10 +158,29 @@ impl PeerTransport for Route {
     }
 }
 
-fn assert_unavailable(error: Refusal) {
-    assert_eq!(error.code, "vendor_unavailable");
-    assert_eq!(error.detail.class, RefusalClass::Transient);
-    assert_eq!(error.detail.retry_after_ms, Some(5_000));
+async fn attach(f: &TokenFixture, pass: &TokenAnswer) {
+    f.f.calls
+        .started(PRINCIPAL, start(pass, INTERACTION))
+        .await
+        .unwrap();
+}
+
+/// A repeat that routing did not grant says so, with routing's code if it gave one.
+fn assert_not_renewed(error: Refusal, step: Renewal) {
+    use RefusalClass::{Permanent, Transient};
+    let (class, code, retry) = match step {
+        // Routing names the time 2000 for its hold.
+        Renewal::Refuse => (Transient, Some("account_hold"), Some(2_000 - NOW)),
+        Renewal::RefuseForGood => (Permanent, Some("account_not_authorized"), None),
+        _ => (Transient, None, Some(5_000)),
+    };
+    assert_eq!(error.code, "routing_refused");
+    assert_eq!(error.detail.class, class);
+    assert_eq!(error.detail.retry_after_ms, retry);
+    assert_eq!(
+        error.detail.members.get("routing_code"),
+        code.map(Value::from).as_ref()
+    );
 }
 
 #[tokio::test]
@@ -168,8 +194,7 @@ async fn gemini_repeat_identity_and_protocol_are_checked_before_available() {
                 .started(PRINCIPAL, start(&first, INTERACTION))
                 .await
                 .unwrap();
-            // A successful repeat waits for the start observation and first renewal.
-            routed_token(&handler, request()).await.unwrap();
+            until(|| count_route(&f.f.routing, "admission_started") == 1).await;
         }
         let row = f.vendor.row();
         let routing = f.f.routing.calls();
@@ -205,9 +230,20 @@ async fn gemini_repeat_identity_and_protocol_are_checked_before_available() {
             routed_token(&handler, changed).await.unwrap_err().code,
             "protocol_unsupported"
         );
+        let mut changed = request();
+        changed.decision_id = "é".repeat(257);
+        let error = routed_token(&handler, changed).await.unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail.members["field"], "decision_id");
         assert_eq!(f.vendor.row(), row);
         assert_eq!(f.f.routing.calls(), routing);
         assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), mints);
+        // A repeat's own decision is only checked for its length.
+        let mut later = request();
+        later.decision_id = "é".repeat(256);
+        let again = routed_token(&handler, later).await.unwrap();
+        let reference = Reference::decode(&again.token_ref, &f.f.calls.key).unwrap();
+        assert_eq!(reference.request.decision_id, request().decision_id);
     }
     assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
@@ -216,143 +252,195 @@ async fn gemini_repeat_identity_and_protocol_are_checked_before_available() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn start_answer_precedes_held_observation_and_repeat_uses_the_second_ordinal() {
-    for (first, succeeds) in [(Renewal::Forward, true), (Renewal::Refuse, false)] {
+async fn call_started_renews_nothing_and_its_report_holds_up_no_repeat() {
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let route = Route::install(&mut f, true, VecDeque::new());
+    let pass = f.token(request()).await.unwrap();
+    let initial = f.vendor.row().admission;
+    attach(&f, &pass).await;
+    let gate = route.start.as_ref().unwrap();
+    gate.wait_until_held().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(route.renewals.lock().unwrap().is_empty());
+
+    f.f.routing.set_admission_ttl_ms(30_000);
+    let second = f.token(request()).await.unwrap();
+    route.check(1, &initial);
+    let renewed = f.vendor.row();
+    assert_eq!(renewed.renewal_sequence, 1);
+    assert_eq!(renewed.admission.admission.id, initial.admission.id);
+    // A running call goes by the lease, not by the time given to work that waits.
+    assert_eq!(renewed.admission.pin.admission_valid_until_ms, NOW + 20_000);
+    assert_eq!(renewed.admission.pin.lease_valid_until_ms, NOW + 30_000);
+    assert_eq!(second.expires_at_ms, NOW + 30_000);
+    assert_eq!(second.interaction_id, pass.interaction_id);
+    assert_eq!(count_route(&f.f.routing, "admission_started"), 0);
+    gate.release.notify_one();
+    until(|| count_route(&f.f.routing, "admission_started") == 1).await;
+    assert_eq!(route.renewals.lock().unwrap().len(), 1);
+    assert_eq!(f.lane.in_use(), 1);
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewals_not_granted_give_no_pass_and_leave_the_call_as_it_was() {
+    let steps = [
+        Renewal::Refuse,
+        Renewal::RefuseForGood,
+        Renewal::Timeout,
+        Renewal::Transport,
+        Renewal::MoveAccount,
+        Renewal::MoveCredential,
+    ];
+    for attached in [false, true] {
         let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
-        let route = Route::install(&mut f, true, [first, Renewal::Hold]);
+        let route = Route::install(&mut f, false, steps);
         let pass = f.token(request()).await.unwrap();
-        let initial = f.vendor.row().admission;
-        let answer =
-            f.f.calls
-                .started(PRINCIPAL, start(&pass, INTERACTION))
-                .await
-                .unwrap();
-        assert_eq!(answer.vendor_session_id, INTERACTION);
-        let gate = route.start.as_ref().unwrap();
-        gate.wait_until_held().await;
-        assert_eq!(f.vendor.row().renewal_sequence, 0);
-        assert!(route.renewals.lock().unwrap().is_empty());
+        if attached {
+            attach(&f, &pass).await;
+        }
+        let before = f.vendor.row();
+        for (sequence, step) in (1..).zip(steps) {
+            assert_not_renewed(f.token(request()).await.unwrap_err(), step);
+            route.check(sequence, &before.admission);
+            let row = f.vendor.row();
+            assert_eq!(row.renewal_sequence, 0);
+            assert_eq!(row.admission, before.admission);
+            assert_eq!(row.admission_served, attached);
+            assert!(!row.terminal);
+            assert_eq!(binding(&row).passes.len(), 1);
+            assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
+        }
+        tokio::time::advance(f.f.calls.timeout() * 2).await;
+        assert_eq!(route.renewals.lock().unwrap().len(), steps.len());
+        let next = f.token(request()).await.unwrap();
+        assert_eq!(next.interaction_id, pass.interaction_id);
+        route.check(7, &before.admission);
+        let row = f.vendor.row();
+        assert_eq!(row.renewal_sequence, 7);
+        assert_ne!(
+            row.admission.pin.generation,
+            before.admission.pin.generation
+        );
+        assert_eq!(row.admission.admission.id, before.admission.admission.id);
+        assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 2);
+        assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
+        f.f.calls.shutdown().await;
+    }
+}
 
-        let mut repeat = Box::pin(f.token(request()));
-        assert!(futures_util::poll!(&mut repeat).is_pending());
-        tokio::task::yield_now().await;
-        assert!(route.renewals.lock().unwrap().is_empty());
-        gate.release.notify_one();
+#[tokio::test]
+async fn concurrent_repeats_wait_and_use_successive_renewal_ids_and_pins() {
+    for attached in [false, true] {
+        let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        let route = Route::install(&mut f, false, [Renewal::Hold]);
+        let pass = f.token(request()).await.unwrap();
+        if attached {
+            attach(&f, &pass).await;
+        }
+        let initial = f.vendor.row();
+        let mut a = Box::pin(f.token(request()));
+        assert!(futures_util::poll!(&mut a).is_pending());
         route.held_renewal.wait_until_held().await;
-        route.check(1, &initial);
-        let after_start = f.vendor.row();
-        route.check(2, &after_start.admission);
-        assert_eq!(after_start.renewal_sequence, u64::from(succeeds));
-        assert_eq!(after_start.admission == initial, !succeeds);
-        assert_eq!(count_route(&f.f.routing, "admission_started"), 1);
-        assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
-
-        f.f.routing.set_admission_ttl_ms(30_000);
+        route.check(1, &initial.admission);
+        let mut b = Box::pin(f.token(request()));
+        assert!(futures_util::poll!(&mut b).is_pending());
+        tokio::task::yield_now().await;
+        assert_eq!(route.renewals.lock().unwrap().len(), 1);
+        // The old pass expires while renewal is in flight, not during reservation or mint.
+        let now = pass.expires_at_ms.div_ceil(1_000) * 1_000;
+        f.f.clock.0.store(now, Ordering::SeqCst);
+        f.f.routing.advance_clock(now - NOW);
+        f.vendor.hold_mint.store(true, Ordering::SeqCst);
         route.held_renewal.release.notify_one();
-        let second = repeat.await.unwrap();
+        wait_for(&f.vendor.mint_entered).await;
         let renewed = f.vendor.row();
-        assert_eq!(renewed.renewal_sequence, 2);
-        assert_eq!(renewed.admission.admission.id, initial.admission.id);
-        assert_eq!(renewed.admission.pin.admission_valid_until_ms, NOW + 20_000);
-        assert_eq!(renewed.admission.pin.lease_valid_until_ms, NOW + 30_000);
-        assert_eq!(second.expires_at_ms, NOW + 30_000);
-        assert_eq!(second.interaction_id, pass.interaction_id);
+        assert_eq!(renewed.renewal_sequence, 1);
+        assert!(binding(&renewed).passes.is_empty());
+        f.vendor.hold_mint.store(false, Ordering::SeqCst);
+        f.vendor.mint_release.notify_one();
+        let (a, b) = tokio::join!(a, b);
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert!(a.token_ref != b.token_ref);
+        let a_pin = Reference::decode(&a.token_ref, &f.f.calls.key)
+            .unwrap()
+            .admission;
+        route.check(2, &a_pin);
+        assert_eq!(route.renewals.lock().unwrap().len(), 2);
+        assert_eq!(f.vendor.row().renewal_sequence, 2);
         assert_eq!(f.lane.in_use(), 1);
+        assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
+        assert_eq!(f.forks("session.fork_prepare"), 1);
         assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
         f.f.calls.shutdown().await;
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn failed_renewals_keep_the_pin_and_later_success_does_not_reuse_an_id() {
-    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
-    let route = Route::install(
-        &mut f,
-        false,
-        [
-            Renewal::Timeout,
-            Renewal::Refuse,
-            Renewal::Timeout,
-            Renewal::Transport,
-            Renewal::MoveAccount,
-        ],
-    );
-    let pass = f.token(request()).await.unwrap();
-    let initial = f.vendor.row().admission;
-    let start = start(&pass, INTERACTION);
-    let answer = f.f.calls.started(PRINCIPAL, start.clone()).await.unwrap();
-    wait_for(&route.unanswered).await;
-    assert_eq!(f.f.calls.started(PRINCIPAL, start).await.unwrap(), answer);
-    route.check(1, &initial);
-    assert_eq!(f.vendor.row().admission, initial);
+fn set_clock(f: &TokenFixture, now: u64) {
+    f.f.routing.advance_clock(now - f.f.calls.now());
+    f.f.clock.0.store(now, Ordering::SeqCst);
+}
 
-    for sequence in 2..=5 {
-        assert_unavailable(f.token(request()).await.unwrap_err());
-        route.check(sequence, &initial);
-        let attached = f.vendor.row();
-        assert_eq!(attached.renewal_sequence, 0);
-        assert_eq!(attached.admission, initial);
-        assert!(attached.admission_served && !attached.terminal);
-        assert_eq!(binding(&attached).passes.len(), 1);
-        assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
+#[tokio::test(start_paused = true)]
+async fn repeats_alone_keep_a_call_that_has_not_started_until_the_latest_bound() {
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let route = Route::install(&mut f, false, VecDeque::new());
+    f.f.routing.set_admission_ttl_ms(60_000);
+    f.token(request()).await.unwrap();
+    for repeat in 1..=4 {
+        set_clock(&f, NOW + repeat * 45_000);
+        f.token(request()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let row = f.vendor.row();
+        assert!(!row.terminal);
+        // The fixture's routing gives waiting work ten seconds less than running work.
+        assert_eq!(
+            row.admission.pin.admission_valid_until_ms,
+            f.f.calls.now() + 50_000
+        );
     }
-    tokio::time::advance(f.f.calls.timeout() * 2).await;
-    assert_eq!(route.renewals.lock().unwrap().len(), 5);
-    let next = f.token(request()).await.unwrap();
-    assert_eq!(next.interaction_id, pass.interaction_id);
-    route.check(6, &initial);
-    let attached = f.vendor.row();
-    assert_eq!(attached.renewal_sequence, 6);
-    assert_ne!(attached.admission.pin.generation, initial.pin.generation);
-    assert_eq!(attached.admission.admission.id, initial.admission.id);
-    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 2);
+    let bound = f.vendor.row().admission.pin.admission_valid_until_ms;
+    set_clock(&f, bound - 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!f.vendor.row().terminal);
+    set_clock(&f, bound);
+    until(|| !f.vendor.row().cleanup_pending).await;
+    assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+    assert_eq!(route.renewals.lock().unwrap().len(), 4);
+    let answer = f.f.calls.store.call_ended_answer(PRINCIPAL, CALL).unwrap();
+    assert!(answer.unwrap().failure.is_none());
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
+    assert_eq!(f.usage_count(), 0);
     f.f.calls.shutdown().await;
 }
 
 #[tokio::test]
-async fn concurrent_repeats_wait_and_use_successive_renewal_ids_and_pins() {
+async fn ending_an_unstarted_call_releases_it_only_after_a_sent_renewal() {
     let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
-    let route = Route::install(&mut f, false, [Renewal::Forward, Renewal::Hold]);
-    let pass = f.token(request()).await.unwrap();
-    f.f.calls
-        .started(PRINCIPAL, start(&pass, INTERACTION))
-        .await
-        .unwrap();
-    let mut a = Box::pin(f.token(request()));
-    assert!(futures_util::poll!(&mut a).is_pending());
+    let route = Route::install(&mut f, false, [Renewal::Hold]);
+    f.token(request()).await.unwrap();
+    let initial = f.vendor.row().admission;
+    let mut repeat = Box::pin(f.token(request()));
+    assert!(futures_util::poll!(&mut repeat).is_pending());
     route.held_renewal.wait_until_held().await;
-    let after_start = f.vendor.row();
-    assert_eq!(after_start.renewal_sequence, 1);
-    route.check(2, &after_start.admission);
-    let mut b = Box::pin(f.token(request()));
-    assert!(futures_util::poll!(&mut b).is_pending());
-    tokio::task::yield_now().await;
-    assert_eq!(route.renewals.lock().unwrap().len(), 2);
-    // The old pass expires while renewal is in flight, not during reservation or mint.
-    let now = pass.expires_at_ms.div_ceil(1_000) * 1_000;
-    f.f.clock.0.store(now, Ordering::SeqCst);
-    f.f.routing.advance_clock(now - NOW);
-    f.vendor.hold_mint.store(true, Ordering::SeqCst);
+    let ended =
+        f.f.calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+            .unwrap();
+    assert!(ended.failure.is_none());
+    assert_eq!(f.lane.in_use(), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 0);
     route.held_renewal.release.notify_one();
-    wait_for(&f.vendor.mint_entered).await;
-    let renewed = f.vendor.row();
-    assert_eq!(renewed.renewal_sequence, 2);
-    assert!(binding(&renewed).passes.is_empty());
-    f.vendor.hold_mint.store(false, Ordering::SeqCst);
-    f.vendor.mint_release.notify_one();
-    let (a, b) = tokio::join!(a, b);
-    let a = a.unwrap();
-    let b = b.unwrap();
-    assert!(a.token_ref != b.token_ref);
-    let a_pin = Reference::decode(&a.token_ref, &f.f.calls.key)
-        .unwrap()
-        .admission;
-    route.check(3, &a_pin);
-    assert_eq!(route.renewals.lock().unwrap().len(), 3);
-    assert_eq!(f.vendor.row().renewal_sequence, 3);
-    assert_eq!(f.lane.in_use(), 1);
-    assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
-    assert_eq!(f.forks("session.fork_prepare"), 1);
-    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(repeat.await.unwrap_err().code, "call_id_reuse");
+    until(|| !f.vendor.row().cleanup_pending).await;
+    assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
+    let released = f.vendor.row().admission;
+    assert_eq!(released.admission.id, initial.admission.id);
+    assert_ne!(released.pin.generation, initial.pin.generation);
+    assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
     f.f.calls.shutdown().await;
 }

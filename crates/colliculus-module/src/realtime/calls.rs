@@ -43,7 +43,6 @@ mod retired;
 mod tokens;
 mod transcript;
 pub use front::VoiceFrontInputs;
-pub(super) use gemini::gemini_open;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
 use reference::Reference;

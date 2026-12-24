@@ -27,6 +27,9 @@ pub struct Connections {
     events: Mutex<BTreeMap<String, mpsc::UnboundedSender<LiveEvent>>>,
     /// Standby milliseconds `session.closed` reports; zero when unset.
     paused_ms: Mutex<BTreeMap<String, u64>>,
+    /// When each session was created, on the harness clock. A session belongs to
+    /// the vendor, so a restarted module can still join it.
+    created: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Connections {
@@ -103,8 +106,6 @@ pub struct Adapter {
     vendor: Arc<RwLock<RecordingVendor>>,
     clock: PeerClock,
     connections: Arc<Connections>,
-    /// When each session was created, on the harness clock.
-    created: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Adapter {
@@ -113,7 +114,6 @@ impl Adapter {
             vendor: fixtures.vendor.clone(),
             clock: fixtures.clock.clone(),
             connections: fixtures.openai_live.clone(),
-            created: Mutex::default(),
         }
     }
 }
@@ -134,7 +134,8 @@ impl OpenaiLiveEngine for Adapter {
         let (session_id, answer) = vendor
             .create_live_session(request.offer_sdp)
             .map_err(|_| CreateError::Refused(unavailable()))?;
-        self.created
+        self.connections
+            .created
             .lock()
             .unwrap()
             .insert(session_id.clone(), self.clock.now_ms());
@@ -149,6 +150,7 @@ impl OpenaiLiveEngine for Adapter {
         request: JoinRequest<'_>,
     ) -> Result<Box<dyn LiveConnection>, EngineFailure> {
         let started = *self
+            .connections
             .created
             .lock()
             .unwrap()

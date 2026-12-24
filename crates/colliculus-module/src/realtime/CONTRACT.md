@@ -32,23 +32,17 @@ reason does:
   model, and the contract asks for a companion record only when a second model
   billed something. It passes on `gemini_live`.
 - `call_usage_duplicate_model`: the same, for the same steps.
-- `stream_realtime_admission_lifecycle`: the contract wants a new admission for
-  every `gemini_live` token request and no renewal by the provider. Colliculus
-  keeps one admission per call and renews it, because the interaction belongs to
-  the first account's key and a new admission may name another account. The
-  stream and `openai_live` parts pass on their own.
-- `realtime_token_uses_requested_model`: the same renewal, which carries no
-  decision, is the last admission the kit sees on `gemini_live`. It passes on
-  `openai_live`.
+- `stream_realtime_admission_lifecycle`: this kit wants a new admission for every
+  `gemini_live` token request. Colliculus makes one per call and renews it on every
+  repeat, as media contract 0.3.1 says, because the interaction belongs to the first
+  account's key. The stream and `openai_live` parts pass on their own.
 - `call_end_writes_one_record`: after a restart the ended answer carries the
-  failure `module_restarted`, on both protocols. The kit expects none; the
-  contract says that an answer carries the failure when the provider ended the
-  call itself.
+  failure `module_restarted`, on both protocols. This kit expects none; media
+  contract 0.3.1 asks for it.
 - `ended_call_never_reattaches`: the same answer, for the same steps.
 - `call_ended_unrecorded`: ending a `gemini_live` call that never attached sends
-  `run_finished` for its admission. The kit expects no routing request; the
-  contract both releases never-started work once and lets unattached admissions
-  lapse. It passes on `openai_live`.
+  `run_finished` for its admission. This kit expects no routing request; media
+  contract 0.3.1 allows one. It passes on `openai_live`.
 
 `NotApplicable` is never an expected failure.
 `stream_audio_before_open`, `stream_audio_open_grace` and
@@ -421,8 +415,10 @@ proves exact-kind filtering and accepts dual-kind declarations.
 
 ## 12. Gemini Live calls
 
-Sources: `cortexkit-role-media-0.2.1/CONTRACT.md` (Realtime) and
-`cortexkit-role-routing-0.9.1/CONTRACT.md` (admission validity and renewal).
+Sources: `cortexkit-role-media-0.3.1/CONTRACT.md` (Realtime and Routing
+admissions) and `cortexkit-role-routing-0.10.7/CONTRACT.md` (admission validity
+and renewal). The build still pins media 0.3.0, whose text asked for a new
+admission per repeat; its types and messages are the same.
 The following rules are for `gemini_live` only.
 
 **One durable binding.** The phone must offer `gemini_live` on token requests,
@@ -437,31 +433,41 @@ expiry before returning that pass. The pass and `connect_url` are never stored
 or logged. Revoke suffixes are secret, kept only to finish cleanup, and dropped
 when revoked or when expired at the next write or end commit.
 
-A matching repeat mints a fresh pass for the same interaction and reuses the
-original admission, budget hold, quick-question fork and lane slot. Changing
-agent, model or purpose is refused `call_id_reuse` and the call goes on. The first `decision_id` still owns the hold
+A matching repeat renews the call's one admission, mints a fresh pass for the same
+interaction and reuses the budget hold, quick-question fork and lane slot. Changing
+agent, model or purpose is refused `call_id_reuse` and the call goes on. A repeat's
+own `decision_id` is only checked for its length: the first one still owns the hold
 and usage. If a reply was lost to the caller but Colliculus knows the interaction
 id, the repeat reuses it. If Colliculus itself lost the create reply and cannot
 know the id, it ends the binding and refuses later requests with `call_id_reuse`
 rather than risking a second paid interaction. A mint failure after a known
 create does not require another create.
 
-**Attach and pass bounds.** Before attach, matching repeats do not renew;
-the bound is `admission_valid_until_ms`. `call_started` takes an authentic,
-unexpired reference for the binding and requires `vendor_session_id` equal to
-`interaction_id`. It turns the binding into the call record, sends started on
-the original admission and renews once. After attach, the bound is
-`lease_valid_until_ms`; matching repeats renew that admission once before mint
-and persist the new pin. A failed renewal leaves the old bound in force; it
-does not end the call on its own. Reports and tool calls never renew.
+**Renewal, attach and pass bounds.** Only a repeat of `realtime.token` renews the
+call's admission, once each, before and after `call_started`; `call_started`,
+reports, tool calls and timers never do. The renewal uses mode renew, the pin of
+routing's latest answer, no `decision_id`, and the id `<admission_id>/renew/<n>`
+counted from 1. The number is stored before the request goes out, so a refused or
+unanswered renewal uses it up. The bound is `admission_valid_until_ms` of the
+latest answer before attach and `lease_valid_until_ms` after it, never a fixed
+time.
+
+If routing refuses the renewal, answers another account or credential, or doesn't
+answer in time, the repeat gets `routing_refused` and no pass, and the call goes on
+with the permission it had. The refusal carries `routing_code` and the class of that
+code when routing gave one, and is transient otherwise. A call that ends while a
+renewal is on its way releases its admission after the reply.
+
+`call_started` takes an authentic, unexpired reference for the binding and requires
+`vendor_session_id` equal to `interaction_id`. It turns the binding into the call
+record and sends started on the original admission in the background.
 
 The answer's `expires_at_ms` is the exact millisecond minimum of issue time
 plus `token_max_ttl_ms` and the current bound. Only Google's `expire_time`
 rounds up to the next whole second; keep that vendor expiry for cleanup, so a
 pass still usable during the fractional-second gap can be revoked. Do not start
 minting at or after the exact bound (`admission_lapsed`). Pass expiry limits
-connects, not an already open call. The kit's `gemini_live_ended_unchanged`
-fixture gives the attach renewal a 500 ms lease and advances 501 ms to cross it.
+connects, not an already open call.
 
 **Live 1 pricing.** The budget hold and its extensions are priced from the
 `google/gemini-live-1` row alone.
@@ -492,15 +498,17 @@ by sequence and position, otherwise sum `usage_update` deltas. Only applied
 reports count, and without completed totals usage is incomplete.
 
 **End and recovery.** An end while pending commits its reason and cleanup
-duties, answers `ended` and writes no usage. An expiry-driven pending end keeps
-refusing token repeats with `admission_lapsed`; other ends give `call_id_reuse`.
+duties, answers `ended` and writes no usage. A lapse before `call_started` is such
+an end, without a failure. Later token requests get `call_id_reuse`; only a
+request that was being answered when the admission lapsed gets `admission_lapsed`.
 For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
 has a separate cancel duty with a persisted retry-window anchor. Attached
 teardown sends the transcript, ends the voice-front lease and purges stored
 text when the transcript step finishes, regardless of its outcome. Restart
-ends nonterminal bindings and calls in the module; for committed ends, it
+ends nonterminal bindings and calls in the module, and every ended answer of such
+a call carries the failure `module_restarted`; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 

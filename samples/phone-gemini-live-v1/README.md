@@ -14,14 +14,19 @@ with `example-gemini-token-reference`. No real pass, revoke suffix or
 connection address appears in these files.
 
 The set covers token success, `protocol_unsupported` (a list
-without `gemini_live`, and a request with `protocols` omitted) and
-`admission_lapsed`;
-attach; report acknowledgement; answered, timed-out, failed, accepted, empty
+without `gemini_live`, and a request with `protocols` omitted) and a token
+request after the call's admission lapsed without a `call_started`: that call
+has ended, so the answer is permanent `call_id_reuse`, and the phone starts a new
+call; attach; report acknowledgement; answered, timed-out, failed, accepted, empty
 and unknown tool results; `say` and ordinary or spend-limit `ended` watch
 events; and final versus incomplete call endings. The incomplete ending is
 checked against its real usage record during generation. `frame: response`
 holds the result envelope, `error` the bare refusal, and `stream_data` the event
 body.
+
+No sample shows `admission_lapsed`. A token request still gets it, as a
+transient refusal, when the call has not started and its admission lapses while
+that same request is being answered.
 
 Regenerate after an intentional handler change:
 

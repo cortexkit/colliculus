@@ -1,4 +1,4 @@
-use super::{calls::gemini_open, permanent, TokenChecks};
+use super::{permanent, TokenChecks};
 use async_trait::async_trait;
 use colliculus_core::{
     context::{ContextInputs, CONTEXT_READERS},
@@ -50,10 +50,6 @@ impl TokenChecks for DirectoryTokenChecks {
         }
     }
     async fn call_available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
-        if let Some(record) = self.store.gemini_binding(principal, call)? {
-            // Its end reason decides the refusal.
-            return gemini_open(&record);
-        }
         if self.store.retired_call(principal, call)?.is_some()
             || self.store.call_ended_answer(principal, call)?.is_some()
         {

@@ -32,7 +32,7 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once(
     assert_eq!(b.interaction_id.as_deref(), Some(INTERACTION));
     assert!(a.token_ref != b.token_ref);
     assert_eq!(f.lane.in_use(), 1);
-    assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
+    assert_eq!(count_route(&f.f.routing, "route.account_for"), 2);
     assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     assert_eq!(f.forks("session.fork_prepare"), 1);
     let pending = f.vendor.row();
@@ -186,7 +186,12 @@ async fn attach_with_repeat_reference_preserves_first_decision_after_reopening_s
     let second = f.token(repeat).await.unwrap();
     assert!(first.token_ref != second.token_ref);
     let before_attach = f.vendor.row();
-    assert_eq!(before_attach.admission, first_row.admission);
+    assert_eq!(
+        before_attach.admission.admission,
+        first_row.admission.admission
+    );
+    assert_eq!(before_attach.admission.account, first_row.admission.account);
+    assert_eq!(before_attach.renewal_sequence, 1);
     {
         let verdicts = f.budget.requests.lock().unwrap();
         assert_eq!(verdicts.len(), 1);

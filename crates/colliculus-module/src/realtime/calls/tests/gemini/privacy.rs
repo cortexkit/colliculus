@@ -4,7 +4,7 @@ use super::{
     super::*,
     attach::start,
     front::{request, PRINCIPAL},
-    token::{allow, routed_token, TokenFixture, INTERACTION},
+    token::{allow, count_route, routed_token, TokenFixture, INTERACTION},
 };
 use crate::budget::tests::Fake as BudgetFake;
 
@@ -77,8 +77,8 @@ async fn a_gemini_repeat_after_the_choice_was_tightened_gets_no_pass_and_ends_no
                 .started(PRINCIPAL, start(&pass, INTERACTION))
                 .await
                 .unwrap();
-            // A successful repeat waits for the start observation and first renewal.
             f.token(request()).await.unwrap();
+            until(|| count_route(&f.f.routing, "admission_started") == 1).await;
         }
         choose(&f.f.calls, Kind::Realtime, Some(MediaPrivacy::LocalOnly));
         let row = f.vendor.row();

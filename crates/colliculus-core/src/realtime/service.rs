@@ -445,9 +445,6 @@ impl RealtimeStore {
                 return Err(refuse("call_id_reuse"));
             }
             let binding = gemini(record)?;
-            if binding.attached.is_none() {
-                return Err(invalid());
-            }
             binding.renewal_attempt = binding.renewal_attempt.checked_add(1).ok_or_else(storage)?;
             Ok(())
         })
@@ -544,7 +541,10 @@ impl RealtimeStore {
             record.terminal = true;
             record.usage.finished_at_ms = now_ms;
             record.admission_failure = observation;
-            let answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            let mut answer = CallEndedAnswer::new(work_id(&record).to_owned(), CallStatus::Ended);
+            if reason == GeminiPendingEnd::ModuleRestarted {
+                answer.failure = Some(restarted_call());
+            }
             remember_end(tx, &record.usage.principal, &answer, now_ms)?;
             save_gemini(tx, &mut record, now_ms)?;
             Ok(Some(record))
@@ -836,11 +836,7 @@ impl RealtimeStore {
                 GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
                     Some(failure)
                 }
-                GeminiEnd::Restart => Some(Failure::new(
-                    "module_restarted".into(),
-                    RefusalClass::Transient,
-                    "module restarted during call".into(),
-                )),
+                GeminiEnd::Restart => Some(restarted_call()),
             };
             let (measurements, incomplete) = read_usage(&binding.reports);
             let mut answer = CallEndedAnswer::new(
@@ -1039,8 +1035,7 @@ impl RealtimeStore {
         now_ms: u64,
     ) -> Result<Record, Refusal> {
         self.change_gemini(record_id, now_ms, |record| {
-            let binding = gemini(record)?;
-            if binding.attached.is_none() || binding.renewal_attempt != renewal_sequence {
+            if gemini(record)?.renewal_attempt != renewal_sequence {
                 return Err(invalid());
             }
             // A renewal already on the wire may advance the pin used for finish,
@@ -1299,6 +1294,15 @@ impl RealtimeStore {
             save(tx, &record)
         })
     }
+}
+
+/// What every ended answer of a call says that this module's restart ended.
+fn restarted_call() -> Failure {
+    Failure::new(
+        "module_restarted".into(),
+        RefusalClass::Transient,
+        "module restarted during call".into(),
+    )
 }
 
 fn new_record(

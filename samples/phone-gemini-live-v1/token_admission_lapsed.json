@@ -15,10 +15,10 @@
   },
   "frame": "error",
   "answer": {
-    "code": "admission_lapsed",
+    "code": "call_id_reuse",
     "detail": {
-      "class": "transient"
+      "class": "permanent"
     },
-    "message": "admission lapsed"
+    "message": "call id reuse"
   }
 }
