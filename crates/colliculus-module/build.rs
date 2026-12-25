@@ -1,3 +1,4 @@
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use std::{path::PathBuf, process::Command};
 
 fn git(args: &[&str]) -> Option<String> {
@@ -15,6 +16,13 @@ fn watch_git_path(name: &str) {
 }
 
 fn main() {
+    // On Windows, people see this name instead of the file's, for example when the
+    // firewall asks.
+    embed(&Program {
+        file: "ck-colliculus",
+        description: module_name("colliculus"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     for name in ["HEAD", "packed-refs", "index"] {
         watch_git_path(name);
     }
