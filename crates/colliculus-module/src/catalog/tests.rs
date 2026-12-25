@@ -255,6 +255,55 @@ fn fusiforms_served_media_rows_price_every_key_their_compiled_rows_need() {
     }
 }
 
+/// With the running catalog's own replies, not with invented prices: a call model
+/// isn't offered when one of its rates counts as unpriced.
+#[test]
+fn every_call_model_is_priced_by_the_running_catalog() {
+    let rows = colliculus_engines::rows::compiled_rows().unwrap();
+    let replies = [
+        (
+            "google/gemini-live-1",
+            &include_bytes!(
+                "../../test-vectors/fusiform-call-models-v1/google--gemini-live-1.json"
+            )[..],
+        ),
+        (
+            "google/gemini-live-duplex-1",
+            &include_bytes!(
+                "../../test-vectors/fusiform-call-models-v1/google--gemini-live-duplex-1.json"
+            )[..],
+        ),
+        (
+            "openai/gpt-live-1.2",
+            &include_bytes!("../../test-vectors/fusiform-call-models-v1/openai--gpt-live-1.2.json")
+                [..],
+        ),
+    ];
+    for row in rows.iter().filter(|row| row.engine.kind == Kind::Realtime) {
+        let (provider, model) = (&row.engine.provider, &row.engine.model);
+        let name = format!("{provider}/{model}");
+        let (_, reply) = replies
+            .iter()
+            .find(|(replied, _)| *replied == name)
+            .unwrap_or_else(|| panic!("{name}: no recorded reply"));
+        let CatalogValue::Entry(entry) = super::decode(reply, provider, model, &row.rate_keys)
+            .unwrap()
+            .value
+        else {
+            panic!("{name}: expected entry")
+        };
+        for key in &row.rate_keys {
+            assert!(entry.is_priced(key), "{name}: {key} not priced");
+        }
+        let minute = match model.as_str() {
+            "gemini-live-1" => crate::budget::live_minute(&entry),
+            "gemini-live-duplex-1" => crate::budget::duplex_minute(&entry),
+            _ => crate::budget::gpt_live_minute(&entry),
+        };
+        assert!(minute.is_some_and(|nanos| nanos > 0), "{name}: {minute:?}");
+    }
+}
+
 #[tokio::test]
 async fn decommissioned_fact_survives_restart_and_omission_restores_live_entry() {
     let directory = tempfile::tempdir().unwrap();
@@ -360,7 +409,7 @@ async fn omitted_timestamps_inherit_and_missing_facts_are_authoritative_entries(
 }
 
 #[tokio::test]
-async fn stated_zero_is_priced_but_billed_as_and_absent_rates_are_not() {
+async fn stated_zero_is_priced_but_absent_rates_and_references_to_them_are_not() {
     for (state, expected) in [
         (json!({"state":"stated_zero"}), "stated_zero"),
         (json!({"state":"billed_as","key":"rate.input"}), "billed_as"),

@@ -1,0 +1,102 @@
+{
+  "catalog_version": 1798186671236,
+  "fact_overrides": [
+    {
+      "established_at_ms": 1797552000000,
+      "established_by": "fusiform",
+      "fact_key": "rate.standby.per_second",
+      "model": "openai/gpt-live-1.2",
+      "model_id": "gpt-live-1.2",
+      "notes": "Served as $0.02 per 60 seconds, the same shape as the row's rate.input_audio.per_second. OpenAI names WebRTC sessions for the standby rate. No rounding rule or minimum is stated.",
+      "provider_id": "openai",
+      "quote": "\"| Standby | $0.02 | minute |\" \"The lower standby rate applies to WebRTC sessions while inference is paused.\"",
+      "reason": "OpenAI states a lower standby price per minute for a live session while inference is paused. models.dev publishes only the active audio and video minute prices, so the standby price is added here. Paused seconds are billed at this rate instead of the active rate, never on top of it.",
+      "replaces": null,
+      "review_by_ms": 1802736000000,
+      "source_ref": "https://developers.openai.com/api/docs/models/gpt-live-1.2 (accessed 2026-12-18)",
+      "value": {
+        "currency": "USD",
+        "exponent": 9,
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 20000000
+      }
+    }
+  ],
+  "models": {
+    "openai/gpt-live-1.2": {
+      "capability.attachment": true,
+      "capability.input_modalities": [
+        "audio",
+        "text",
+        "video"
+      ],
+      "capability.output_modalities": [
+        "audio",
+        "text"
+      ],
+      "capability.reasoning": false,
+      "capability.reasoning_options": null,
+      "capability.temperature": false,
+      "capability.tool_call": true,
+      "existence": "present",
+      "limit.context": null,
+      "limit.output": null,
+      "model.canonical_id": "openai/gpt-live-1.2",
+      "model.family": "gpt-live",
+      "model.lineage": "gpt",
+      "model.name": "GPT-Live 1.2",
+      "model.open_weights": false,
+      "model.release_date": "2026-12-18",
+      "model.status": null,
+      "model.type": "realtime",
+      "provider.name": "OpenAI",
+      "rate.input_audio.per_second": {
+        "currency": "USD",
+        "exponent": 9,
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 50000000
+      },
+      "rate.input_video.per_second": {
+        "currency": "USD",
+        "exponent": 9,
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 20000000
+      },
+      "rate.standby.per_second": {
+        "currency": "USD",
+        "exponent": 9,
+        "per": 60,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "stated"
+        },
+        "units": 20000000
+      },
+      "wire.api": {
+        "from": "model",
+        "value": "https://api.openai.com/v1"
+      },
+      "wire.npm": {
+        "from": "model",
+        "value": "@ai-sdk/openai"
+      }
+    }
+  },
+  "resolved_at_ms": 1798186919883,
+  "source": "models.dev",
+  "trust_id": "9c6f704d51d4d55ff259d3313a40b837"
+}

@@ -1,0 +1,182 @@
+{
+  "catalog_version": 1798186671236,
+  "fact_overrides": [
+    {
+      "established_at_ms": 1795564800000,
+      "established_by": "fusiform",
+      "fact_key": "rate.reasoning",
+      "model": "google/gemini-live-1",
+      "model_id": "*",
+      "provider_id": "google",
+      "quote": "Gemini Developer API pricing: \"Output price (including thinking tokens)\". Gemini thinking: \"When thinking is turned on, response pricing is the sum of output tokens and thinking tokens.\"",
+      "reason": "Google includes thinking tokens in its Gemini output price.",
+      "replaces": null,
+      "review_by_ms": 1800748800000,
+      "source_ref": "https://ai.google.dev/gemini-api/docs/pricing; https://ai.google.dev/gemini-api/docs/thinking#pricing (accessed 2026-11-25)",
+      "value": {
+        "key": "rate.output",
+        "state": "billed_as"
+      }
+    }
+  ],
+  "models": {
+    "google/gemini-live-1": {
+      "capability.attachment": true,
+      "capability.input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "capability.output_modalities": [
+        "audio",
+        "text"
+      ],
+      "capability.reasoning": true,
+      "capability.reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ],
+      "capability.structured_output": false,
+      "capability.temperature": true,
+      "capability.tool_call": true,
+      "existence": "present",
+      "limit.audio_tokens_per_second": 32,
+      "limit.context": 131072,
+      "limit.output": 65536,
+      "limit.temperature_max": 2.0,
+      "limit.temperature_min": 0.0,
+      "model.canonical_id": "google/gemini-live-1",
+      "model.family": "gemini-live",
+      "model.lineage": "gemini",
+      "model.name": "Gemini Live 1",
+      "model.open_weights": false,
+      "model.release_date": "2026-12-16",
+      "model.status": null,
+      "model.type": "realtime",
+      "provider.name": "Google",
+      "rate.cache_read": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 37500000
+      },
+      "rate.cached_input_audio": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 150000000
+      },
+      "rate.cached_input_image": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 50000000
+      },
+      "rate.cached_input_video": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 50000000
+      },
+      "rate.input": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 750000000
+      },
+      "rate.input_audio": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 3000000000
+      },
+      "rate.input_image": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 1000000000
+      },
+      "rate.input_video": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 1000000000
+      },
+      "rate.output": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 4500000000
+      },
+      "rate.output_audio": {
+        "currency": "USD",
+        "exponent": 9,
+        "state": "priced",
+        "unit_provenance": {
+          "kind": "assumed_by_policy",
+          "policy": "models-dev-usd-v1"
+        },
+        "units": 12000000000
+      },
+      "rate.reasoning": {
+        "key": "rate.output",
+        "state": "billed_as"
+      },
+      "wire.api": {
+        "from": "model",
+        "value": "https://generativelanguage.googleapis.com/v1beta"
+      },
+      "wire.npm": {
+        "from": "model",
+        "value": "@ai-sdk/google"
+      }
+    }
+  },
+  "resolved_at_ms": 1798186919851,
+  "source": "models.dev",
+  "trust_id": "9c6f704d51d4d55ff259d3313a40b837"
+}

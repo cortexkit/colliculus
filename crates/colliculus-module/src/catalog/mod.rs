@@ -199,6 +199,47 @@ fn result_payload(mut body: Value) -> Value {
         .unwrap_or(body)
 }
 
+/// What one rate key says.
+enum RateFact {
+    /// Its state, and the price if it's one that estimates can use.
+    Own(&'static str, Option<catalog::Rate>),
+    /// Billed at the rate under this key.
+    At(String),
+}
+
+fn rate_fact(key: &str, fact: &Value) -> Result<RateFact, CatalogError> {
+    let rate: RateValue =
+        serde_json::from_value(fact.clone()).map_err(|_| CatalogError::InvalidReply)?;
+    Ok(match rate {
+        RateValue::Priced {
+            amount,
+            per,
+            inherited_from,
+            ..
+        } => {
+            // A borrowed list price is not the price of this route.
+            // Unit rates carry `per`; bare token rates are per million.
+            let per = per.or_else(|| (!key.contains(".per_")).then_some(1_000_000));
+            let rate = match (u64::try_from(amount.units), per.filter(|per| *per > 0)) {
+                (Ok(units), Some(per))
+                    if inherited_from.is_none() && amount.currency.as_str() == "USD" =>
+                {
+                    Some(catalog::Rate {
+                        units,
+                        exponent: amount.exponent,
+                        per,
+                    })
+                }
+                _ => None,
+            };
+            RateFact::Own("priced", rate)
+        }
+        RateValue::StatedZero { .. } => RateFact::Own("stated_zero", None),
+        RateValue::Unpriced { .. } => RateFact::Own("unpriced", None),
+        RateValue::BilledAs { key } => RateFact::At(key),
+    })
+}
+
 fn decode(
     bytes: &[u8],
     provider: &str,
@@ -263,39 +304,21 @@ fn decode(
                     || (key == "rate.output_video.per_second"
                         && rate_keys.iter().any(|key| key == "rate.output_video"))
                 {
-                    let rate: RateValue = serde_json::from_value(fact.clone())
-                        .map_err(|_| CatalogError::InvalidReply)?;
-                    let state = match rate {
-                        RateValue::Priced {
-                            amount,
-                            per,
-                            inherited_from,
-                            ..
-                        } => {
-                            // A borrowed list price is not the price of this route.
-                            // Unit rates carry `per`; bare token rates are per million.
-                            if inherited_from.is_none() && amount.currency.as_str() == "USD" {
-                                let per =
-                                    per.or_else(|| (!key.contains(".per_")).then_some(1_000_000));
-                                if let (Ok(units), Some(per)) =
-                                    (u64::try_from(amount.units), per.filter(|per| *per > 0))
-                                {
-                                    pricing.usd.insert(
-                                        key.clone(),
-                                        catalog::Rate {
-                                            units,
-                                            exponent: amount.exponent,
-                                            per,
-                                        },
-                                    );
-                                }
-                            }
-                            "priced"
-                        }
-                        RateValue::StatedZero { .. } => "stated_zero",
-                        RateValue::Unpriced { .. } => "unpriced",
-                        RateValue::BilledAs { .. } => "billed_as",
+                    // Thinking, for example, can be billed at the output rate. The
+                    // price then stands under that other key.
+                    let (state, rate) = match rate_fact(key, fact)? {
+                        RateFact::At(target) => match facts.get(&target) {
+                            Some(fact) => match rate_fact(&target, fact)? {
+                                RateFact::Own(state, rate) => (state, rate),
+                                RateFact::At(_) => ("billed_as", None),
+                            },
+                            None => ("billed_as", None),
+                        },
+                        RateFact::Own(state, rate) => (state, rate),
                     };
+                    if let Some(rate) = rate {
+                        pricing.usd.insert(key.clone(), rate);
+                    }
                     price_states.insert(key.clone(), state.into());
                 }
             }
