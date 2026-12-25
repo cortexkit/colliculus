@@ -1501,13 +1501,15 @@ impl Daemon {
         self.command(mode).spawn().unwrap()
     }
 
+    /// Starts a child with a registration connection and without a launch nonce,
+    /// as the daemon does while Settings protection is on.
     #[cfg(unix)]
-    async fn inherited_module(&self) -> (tokio::net::UnixStream, Child) {
+    fn spawn_with_channel(&self, mode: &str) -> (tokio::net::UnixStream, Child) {
         use std::os::{fd::OwnedFd, unix::fs::MetadataExt};
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let file = std::fs::File::from(OwnedFd::from(client));
         let inode = file.metadata().unwrap().ino();
-        let mut command = self.command("plain");
+        let mut command = self.command(mode);
         command
             .env("SUBC_REGISTRATION_FD", format!("0:{inode}"))
             .env("SUBC_DAEMON_PID", std::process::id().to_string())
@@ -1518,7 +1520,12 @@ impl Daemon {
         let child = command.spawn().unwrap();
         drop(command);
         server.set_nonblocking(true).unwrap();
-        let mut stream = tokio::net::UnixStream::from_std(server).unwrap();
+        (tokio::net::UnixStream::from_std(server).unwrap(), child)
+    }
+
+    #[cfg(unix)]
+    async fn inherited_module(&self) -> (tokio::net::UnixStream, Child) {
+        let (mut stream, child) = self.spawn_with_channel("plain");
         assert_eq!(self.authenticate(&mut stream).await, "client");
         let hello = read_frame(&mut stream).await;
         assert_eq!(hello.header.ty, FrameType::Hello);
@@ -1630,7 +1637,6 @@ async fn accept_without_vault(daemon: &Daemon) -> TcpStream {
 async fn supervised_startup_refuses_a_daemon_without_config_gate() {
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("real-no-gate").await;
-    let _consumer = accept_without_vault(&daemon).await;
     let _module = daemon.module().await;
     exit_success(&mut child).await;
 }
@@ -1643,7 +1649,6 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
 
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("real").await;
-    let mut consumer = accept_without_vault(&daemon).await;
     let (mut module, _) = daemon.accept().await;
     let hello = read_frame(&mut module).await;
     let hello_body: Value = serde_json::from_slice(&hello.body).unwrap();
@@ -1664,6 +1669,7 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     subc_protocol::manifest::validate_hello_role_declarations(&hello_body).unwrap();
     cortexkit_role_media::describe::check_describe_value(&expected).unwrap();
     write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
+    let mut consumer = accept_without_vault(&daemon).await;
     let declare = read_frame(&mut module).await;
     let declaration: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
     let schema = Schema::new(declaration.schema).unwrap();
@@ -1796,6 +1802,108 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         .is_file());
     drop(module);
     exit_success(&mut child).await;
+}
+
+/// The settings arrive while the module still connects to the others. When that
+/// fails, waiting for it must not keep the module alive.
+#[tokio::test]
+async fn supervised_startup_stops_when_the_other_modules_cant_be_reached() {
+    use subc_client_rs::config::{
+        ConfigDeclareRequest, ConfigGetReply, ConfigStatus, ConfigView, Schema,
+    };
+
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("real").await;
+    let (mut module, _) = daemon.accept().await;
+    let hello = read_frame(&mut module).await;
+    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
+    let declare = read_frame(&mut module).await;
+    let declaration: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
+    let settings = Schema::new(declaration.schema).unwrap().defaults();
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        declare.header.corr,
+        json!({"op":"config.declare"}),
+    )
+    .await;
+    let get = read_frame(&mut module).await;
+    let view = ConfigView::new(
+        1,
+        settings,
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        get.header.corr,
+        json!(ConfigGetReply::new(Some(view), None)),
+    )
+    .await;
+    // The second connection opens, but nobody answers on it.
+    let status = timeout(Duration::from_secs(30), child.wait()).await;
+    assert!(!status.expect("the module must stop").unwrap().success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervised_startup_needs_no_launch_nonce_beside_the_registration_channel() {
+    use subc_protocol::claim::{Claim, ClaimMintReply, ClaimPresentReply};
+
+    let daemon = Daemon::new().await;
+    let (mut module, mut child) = daemon.spawn_with_channel("real");
+    assert_eq!(daemon.authenticate(&mut module).await, "client");
+    let hello = read_frame(&mut module).await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let body: Value = serde_json::from_slice(&hello.body).unwrap();
+    assert!(body.get("launch_nonce").is_none());
+    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
+
+    // The connection to the other modules proves itself with a claim that is
+    // minted over the registration channel.
+    let (mut consumer, _) = daemon.accept().await;
+    let claim = uuid::Uuid::new_v4().to_string();
+    let mint = timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_frame(&mut module).await;
+            let body: Value = serde_json::from_slice(&frame.body).unwrap();
+            if body["op"] == "claim.mint" {
+                assert_eq!(body["purpose"], "self");
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    write_frame(
+        &mut module,
+        FrameType::Response,
+        0,
+        mint.header.corr,
+        json!(ClaimMintReply::new(Claim::new(&claim), 1)),
+    )
+    .await;
+    let present = read_frame(&mut consumer).await;
+    let body: Value = serde_json::from_slice(&present.body).unwrap();
+    assert_eq!(body["op"], "claim.present");
+    assert_eq!(body["claim"], claim);
+    write_frame(
+        &mut consumer,
+        FrameType::Response,
+        0,
+        present.header.corr,
+        json!(ClaimPresentReply::new()),
+    )
+    .await;
+    let open = read_frame(&mut consumer).await;
+    let body: Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["target"]["module_id"], "claustrum");
+    assert!(body.get("consumer_identity").is_none());
+    child.kill().await.unwrap();
 }
 
 async fn bind(stream: &mut TcpStream) {

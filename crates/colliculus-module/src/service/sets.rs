@@ -188,6 +188,23 @@ impl EngineSets {
         Ok(EngineCatalog::from_engines(facts))
     }
 
+    /// Declares what [`Self::initialize`] found, for a module that registered without
+    /// engines. What the daemon hasn't accepted doesn't count as declared, so
+    /// [`Self::run`] tries it again.
+    pub async fn declare(&self) -> Result<EngineCatalog, Refusal> {
+        self.declared
+            .write()
+            .map_err(|_| internal_error("declared facts unavailable"))?
+            .clear();
+        self.recompute().await?;
+        let declared = self
+            .declared
+            .read()
+            .map_err(|_| internal_error("declared facts unavailable"))?;
+        let facts = declared.iter().map(EngineBinding::declaration).collect();
+        Ok(EngineCatalog::from_engines(facts))
+    }
+
     pub fn declared(&self) -> Arc<RwLock<Vec<EngineBinding>>> {
         self.declared.clone()
     }
@@ -453,7 +470,11 @@ impl EngineSets {
                         self.refresh_for_trust(&current);
                     }
                     _ = hourly.tick() => self.refresh_all(),
-                    _ = unread.tick() => self.refresh_unread(),
+                    _ = unread.tick() => {
+                        self.refresh_unread();
+                        // Declares again what the daemon didn't confirm.
+                        self.recompute().await?;
+                    }
                 }
             }
         };

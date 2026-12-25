@@ -31,6 +31,7 @@ use subc_client_rs::{
     BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandle, ModuleHandler,
     ModuleStopHandle, RequestCtx, RouteBindRequest, RouteHandle, ServeOptions,
 };
+use tokio::sync::watch;
 
 fn connection_path() -> Result<PathBuf, Refusal> {
     let mut args = std::env::args_os().skip(1);
@@ -54,11 +55,14 @@ pub(super) fn launch_call_options() -> Result<CallOptions, Refusal> {
     if module_id.is_empty() {
         return Err(internal_error("empty launch module id"));
     }
-    // Read and cache the launch nonce before connecting; the SDK uses it for
-    // the module handshake and binds peer consumers without per-call identities.
-    subc_client_rs::launch_nonce()
-        .map_err(|_| internal_error("launch identity unavailable"))?
-        .ok_or_else(|| internal_error("launch identity absent"))?;
+    // The daemon starts a module with an inherited registration connection, with a
+    // launch nonce, or with both. The SDK proves every connection by itself from
+    // either one. Reading the nonce also caches it and closes its descriptor.
+    let nonce = subc_client_rs::launch_nonce()
+        .map_err(|_| internal_error("launch identity unavailable"))?;
+    if nonce.is_none() && !subc_os::registration_channel::supervised() {
+        return Err(internal_error("launch identity absent"));
+    }
     Ok(CallOptions::default())
 }
 
@@ -134,12 +138,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         .map_err(|_| internal_error("could not migrate legacy settings"))?;
     let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
-    let consumer = Arc::new(
-        SubcConsumer::connect(&connection_path()?, ConsumerOptions::default())
-            .await
-            .map_err(|_| internal_error("consumer connection unavailable"))?,
-    );
-    let bus = Arc::new(crate::peers::bus::BusSession::starting_at(started_ms));
+    let connection = connection_path()?;
     let path = store_path()?;
     secure_store_path(&path).map_err(|_| internal_error("data directory unavailable"))?;
     if let Some(Err(error)) = path.parent().map(write_backup_catalog) {
@@ -147,39 +146,13 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     }
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
-    let vault = Arc::new(ScopedVault::with_consumer(
-        consumer.clone(),
-        options.clone(),
-    ));
-    let store = Arc::new(Mutex::new(store));
-    let catalog = Arc::new(
-        CatalogService::new(
-            store.clone(),
-            Arc::new(CatalogClient::with_consumer(
-                consumer.clone(),
-                options.clone(),
-            )),
-            Arc::new(TrustReader::with_consumer(
-                &shared_data_dir()?,
-                consumer.clone(),
-                options.clone(),
-            )),
-        )
-        .with_rows(&rows),
-    );
-    let publisher = Arc::new(LivePublisher::default());
-    let sets = Arc::new(EngineSets::new(
-        rows.clone(),
-        vault.clone(),
-        catalog.clone(),
-        publisher.clone(),
-    ));
-    // Engine declarations depend on inventory and pricing, not on settings.
-    let declared = sets.initialize().await?;
-    // The daemon supplies its validated settings view after HELLO, so the
-    // bootstrap registration uses the default call model.
+    // Which engines can run depends on the vault's keys and on prices, and both can
+    // be read only after registration: until then the daemon can't tell whose
+    // connection asks. So registration names no engine, and they are declared as
+    // soon as they are known. The settings arrive later as well, so the default
+    // call model stands in for the chosen one.
     let manifest = manifest_for(
-        &declared,
+        &EngineCatalog::from_engines(Vec::new()),
         super::IMAGE_TOOLS_ENABLED,
         config::DEFAULT_CALL_MODEL,
     )?;
@@ -188,27 +161,32 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let module = ManagedHandler(Arc::new(Registration {
         config_home,
         module_id,
-        boot: Bootstrap {
-            consumer: consumer.clone(),
-            options,
-            bus: bus.clone(),
-            store,
-            rows,
-            vault,
-            catalog,
-            sets,
-            declared,
-            publisher,
-        },
+        boot: watch::Sender::new(None),
         handle: OnceLock::new(),
         applied: Applied::default(),
     }));
-    let result = tokio::select! {
-        result = serve_managed(manifest, module) => result,
-        _ = super::bus::connect(bus, consumer.clone(), &SystemClock) => Ok(()),
+    let launch = Launch {
+        connection,
+        options,
+        bus: Arc::new(crate::peers::bus::BusSession::starting_at(started_ms)),
+        store: Arc::new(Mutex::new(store)),
+        rows,
     };
-    consumer.close().await;
+    let result = serve_managed(manifest, module.clone(), launch).await;
+    let boot = module.0.boot.borrow().clone();
+    if let Some(Ok(boot)) = boot {
+        boot.consumer.close().await;
+    }
     result
+}
+
+/// What is ready before the module registers.
+struct Launch {
+    connection: PathBuf,
+    options: CallOptions,
+    bus: Arc<crate::peers::bus::BusSession>,
+    store: Arc<Mutex<Store>>,
+    rows: Vec<EngineRow>,
 }
 
 struct Bootstrap {
@@ -230,6 +208,65 @@ struct Running {
 }
 
 impl Bootstrap {
+    /// Connects to the other modules, reads which engines can run and declares them.
+    /// The caller keeps polling the module's own connection meanwhile: the daemon's
+    /// proof for this one comes over it.
+    async fn connect(launch: Launch, handle: &ModuleHandle) -> Result<Self, Refusal> {
+        let Launch {
+            connection,
+            options,
+            bus,
+            store,
+            rows,
+        } = launch;
+        let consumer = Arc::new(
+            SubcConsumer::connect(&connection, ConsumerOptions::default())
+                .await
+                .map_err(|_| internal_error("consumer connection unavailable"))?,
+        );
+        let vault = Arc::new(ScopedVault::with_consumer(
+            consumer.clone(),
+            options.clone(),
+        ));
+        let catalog = Arc::new(
+            CatalogService::new(
+                store.clone(),
+                Arc::new(CatalogClient::with_consumer(
+                    consumer.clone(),
+                    options.clone(),
+                )),
+                Arc::new(TrustReader::with_consumer(
+                    &shared_data_dir()?,
+                    consumer.clone(),
+                    options.clone(),
+                )),
+            )
+            .with_rows(&rows),
+        );
+        let publisher = Arc::new(LivePublisher::default());
+        let sets = Arc::new(EngineSets::new(
+            rows.clone(),
+            vault.clone(),
+            catalog.clone(),
+            publisher.clone(),
+        ));
+        sets.set_module_handle(handle.clone());
+        sets.initialize().await?;
+        let declared = sets.declare().await?;
+        Ok(Self {
+            consumer,
+            options,
+            bus,
+            store,
+            rows,
+            vault,
+            catalog,
+            sets,
+            declared,
+            publisher,
+        })
+    }
+
     fn assemble(&self, config: Config, handle: &ModuleHandle) -> Result<Running, Refusal> {
         let Self {
             consumer,
@@ -363,9 +400,20 @@ impl Bootstrap {
 struct Registration {
     config_home: PathBuf,
     module_id: String,
-    boot: Bootstrap,
+    boot: watch::Sender<Option<Result<Arc<Bootstrap>, String>>>,
     handle: OnceLock<ModuleHandle>,
     applied: Applied<Running>,
+}
+
+impl Registration {
+    /// Waits for the connections to the other modules. If they can't be made, the
+    /// module stops, and the error keeps nothing waiting for them.
+    async fn boot(&self) -> Result<Arc<Bootstrap>, String> {
+        let mut boot = self.boot.subscribe();
+        let ready = boot.wait_for(Option::is_some).await;
+        let ready = ready.expect("the sender belongs to this registration");
+        ready.clone().expect("waited until it was there")
+    }
 }
 
 // The daemon sends the settings view only after registration. Until it arrives
@@ -388,18 +436,13 @@ impl ModuleHandler for ManagedHandler {
             .applied
             .apply(view, |config| async move {
                 let handle = self.0.handle.get().ok_or("missing module handle")?;
-                let running = self
-                    .0
-                    .boot
+                let boot = self.0.boot().await?;
+                let running = boot
                     .assemble(config, handle)
                     .map_err(|error| error.message)?;
                 running
                     .handler
-                    .recover_managed(
-                        handle.clone(),
-                        &self.0.boot.publisher,
-                        &self.0.boot.declared,
-                    )
+                    .recover_managed(handle.clone(), &boot.publisher, &boot.declared)
                     .await
                     .map_err(|error| error.message)?;
                 Ok(running)
@@ -465,6 +508,7 @@ fn connection_failed(error: subc_client_rs::SubcModuleError) -> Refusal {
 async fn serve_managed(
     manifest: subc_protocol::manifest::ModuleManifest,
     module: ManagedHandler,
+    launch: Launch,
 ) -> Result<(), Refusal> {
     let _signals = Signals::install().map_err(|_| internal_error("signal registration failed"))?;
     let stop = ModuleStopHandle::new();
@@ -483,22 +527,17 @@ async fn serve_managed(
             "daemon is missing config.gate; upgrade the CortexKit daemon",
         ));
     }
-    let _ = module.0.handle.set(handle);
+    let _ = module.0.handle.set(handle.clone());
     let result = tokio::select! {
         result = &mut serving => result.map_err(connection_failed),
         result = async {
-            let running = module.0.applied.wait().await;
-            let refresh = async {
-                let mut tick = tokio::time::interval(Duration::from_secs(60));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tick.tick().await;
-                    running.routing.refresh_capabilities().await;
-                }
-            };
+            let boot = Bootstrap::connect(launch, &handle).await.map(Arc::new);
+            let known = boot.as_ref().map(Arc::clone).map_err(|error| error.message.clone());
+            module.0.boot.send_replace(Some(known));
+            let boot = boot?;
             tokio::select! {
-                result = running.handler.drive() => result,
-                _ = refresh => Ok(()),
+                result = drive(&module.0) => result,
+                () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => Ok(()),
             }
         } => {
             stop.stop();
@@ -511,6 +550,22 @@ async fn serve_managed(
         None => Ok(()),
     };
     result.and(drained)
+}
+
+async fn drive(registration: &Registration) -> Result<(), Refusal> {
+    let running = registration.applied.wait().await;
+    let refresh = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            running.routing.refresh_capabilities().await;
+        }
+    };
+    tokio::select! {
+        result = running.handler.drive() => result,
+        () = refresh => Ok(()),
+    }
 }
 
 pub async fn serve(handler: Handler) -> Result<(), Refusal> {

@@ -1045,6 +1045,34 @@ async fn rejected_or_failed_update_keeps_facts_and_retries_next_recompute() {
     assert_eq!(f.publisher.calls.lock().unwrap().len(), 2);
 }
 
+/// Registration names no engine, so the first set must reach the daemon afterwards,
+/// also when it doesn't confirm it at once.
+#[tokio::test(start_paused = true)]
+async fn engines_found_at_startup_are_declared_and_an_unconfirmed_set_is_tried_again() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    let found = f.sets.initialize().await.unwrap().facts.engines;
+    assert!(!found.is_empty());
+    let declared = f.sets.declare().await.unwrap().facts.engines;
+    assert_eq!(declared, found);
+    f.publisher.wait_for(&found).await;
+
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    f.sets.initialize().await.unwrap();
+    *f.publisher.result.lock().unwrap() = PublishResult::Retry;
+    assert!(f.sets.declare().await.unwrap().facts.engines.is_empty());
+    let sets = f.sets.clone();
+    let run = tokio::spawn(async move { sets.run().await });
+    settle().await;
+    *f.publisher.result.lock().unwrap() = PublishResult::Accepted;
+    assert!(f.sets.declared().read().unwrap().is_empty());
+    tokio::time::advance(UNREAD_RETRY).await;
+    settle().await;
+    assert_eq!(f.sets.declared().read().unwrap().len(), found.len());
+    run.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_catalog_still_warming_up_is_retried_before_the_hourly_refresh() {
     // A fresh install starts before the catalog has applied its first release,
