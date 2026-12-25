@@ -129,8 +129,48 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(self.pack().returncode, 0)
         self.assertNotEqual(self.verify().returncode, 0)
 
+    def mac_app(self, *left_out):
+        """A ZIP laid out like the one from the shared step that makes the macOS app."""
+        self.archive.parent.mkdir(exist_ok=True)
+        path = self.archive.parent / "ck-colliculus-darwin-arm64.zip"
+        contents = "Voice and Media.app/Contents"
+        with ZipFile(path, "w") as archive:
+            for name, source in {
+                "MacOS/ck-colliculus": self.root / "ck-colliculus",
+                "Resources/THIRD-PARTY-NOTICES.md": self.notices,
+                "Info.plist": self.notices,
+            }.items():
+                if name not in left_out:
+                    archive.write(source, arcname=f"{contents}/{name}")
+        return path
+
+    def test_mac_program_is_started_inside_its_app(self):
+        # A stand-in for macOS, which ends a program that was copied out of its app.
+        executable(self.root / "ck-colliculus", f"""[ -f "$(dirname "$0")/../Info.plist" ] || exit 9
+echo 'ck-colliculus {VERSION} {REVISION} marker control'
+""")
+        path = self.mac_app()
+        result = self.assets("verify-target", path.parent, "darwin-arm64", VERSION, REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(path.with_suffix(".zip.sha256").read_text(), f"{digest}  {path.name}\n")
+
+    def test_mac_zip_without_app_or_license_texts_is_refused(self):
+        def verify():
+            return self.assets("verify-target", self.archive.parent, "darwin-arm64", VERSION, REVISION)
+
+        path = self.mac_app("Resources/THIRD-PARTY-NOTICES.md")
+        self.assertIn("THIRD-PARTY-NOTICES.md", verify().stderr)
+        with ZipFile(path, "w") as archive:
+            archive.write(self.root / "ck-colliculus", arcname="ck-colliculus")
+            archive.write(self.notices, arcname="THIRD-PARTY-NOTICES.md")
+        self.assertIn("Voice and Media.app", verify().stderr)
+
     def test_release_manifest_names_the_database(self):
-        for target in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
+        archive = self.mac_app()
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+        for target in ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
             name = "ck-colliculus.exe" if target.startswith("windows-") else "ck-colliculus"
             executable(self.root / name, "true\n")
             packed = self.assets("pack", self.root, self.archive.parent, target, "--notices", self.notices)
