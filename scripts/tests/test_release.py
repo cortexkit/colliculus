@@ -15,6 +15,8 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "1.2.3"
+CORE = "0.25.37"
+PAGE = ROOT / "docs/module/colliculus.md"
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
 
@@ -99,9 +101,10 @@ class ArchiveTest(unittest.TestCase):
         self.notices.write_text("license texts\n", encoding="utf-8")
         self.archive = self.root / "assets/ck-colliculus-linux-x64.zip"
 
-    def assets(self, *arguments):
+    def assets(self, *arguments, **env):
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts/release/assets.py"), *map(str, arguments)],
+            env=dict(os.environ, **{"COLLICULUS_REQUIRES_CORE": CORE, **env}),
             capture_output=True, text=True, check=False,
         )
 
@@ -166,25 +169,82 @@ echo 'ck-colliculus {VERSION} {REVISION} marker control'
             archive.write(self.notices, arcname="THIRD-PARTY-NOTICES.md")
         self.assertIn("Voice and Media.app", verify().stderr)
 
-    def test_release_manifest_names_the_database(self):
+    def release(self):
+        """A finished release folder, as a run started by hand leaves it."""
         archive = self.mac_app()
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+        self.write_checksum(archive)
         for target in ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
             name = "ck-colliculus.exe" if target.startswith("windows-") else "ck-colliculus"
             executable(self.root / name, "true\n")
             packed = self.assets("pack", self.root, self.archive.parent, target, "--notices", self.notices)
             self.assertEqual(packed.returncode, 0, packed.stderr)
-            archive = self.archive.parent / f"ck-colliculus-{target}.zip"
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+            self.write_checksum(self.archive.parent / f"ck-colliculus-{target}.zip")
         output = self.root / "release"
-        page = ROOT / "docs/module/colliculus.md"
-        result = self.assets("assemble", self.archive.parent, output, REVISION, "--page", page, "--dry-run")
+        result = self.assets("assemble", self.archive.parent, output, REVISION, "--page", PAGE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        manifest = json.loads((output / "release-manifest.json").read_text())
+        return output
+
+    def write_checksum(self, path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n")
+
+    def test_release_manifest_names_the_database_and_the_oldest_core(self):
+        manifest = json.loads((self.release() / "release-manifest.json").read_text())
         self.assertEqual(list(manifest["stores"]), ["media.sqlite"])
         self.assertGreaterEqual(manifest["stores"]["media.sqlite"], 17)
+        self.assertEqual(manifest["requires_core"], CORE)
+
+    def test_a_tag_accepts_only_the_finished_folder_of_its_commit(self):
+        release = self.release()
+
+        def check(revision=REVISION, page=PAGE):
+            return self.assets("check-release", release, revision, "--page", page)
+
+        self.assertEqual(check().returncode, 0, check().stderr)
+        self.assertIn("isn't the manifest", check(revision="f" * 40).stderr)
+        self.assertIn("differs from", check(page=ROOT / "README.md").stderr)
+
+        archive = release / "ck-colliculus-linux-x64.zip"
+        tested = archive.read_bytes()
+        with ZipFile(archive, "a") as changed:
+            changed.comment = b"another build"
+        self.assertIn("checksum does not match", check().stderr)
+        archive.write_bytes(tested)
+        (release / "notes.txt").write_text("left over\n")
+        self.assertIn("notes.txt", check().stderr)
+
+    def ask_for_tested_run(self, runs):
+        """Asks for the tested run while GitHub knows these runs with packages."""
+        answers = self.root / "answers"
+        shutil.rmtree(answers, ignore_errors=True)
+        answers.mkdir()
+        artifacts = [
+            {"expired": run.get("expired", False),
+             "workflow_run": {"id": number, "head_sha": run.get("commit", REVISION)}}
+            for number, run in runs.items()
+        ]
+        (answers / "artifacts").write_text(json.dumps({"artifacts": artifacts}))
+        for number, run in runs.items():
+            (answers / str(number)).write_text(json.dumps({
+                "event": run.get("event", "workflow_dispatch"),
+                "conclusion": run.get("conclusion", "success"),
+                "path": ".github/workflows/release.yml@refs/heads/main",
+            }))
+        tools = self.root / "bin"
+        tools.mkdir(exist_ok=True)
+        executable(tools / "gh", f'''name="${{2##*/}}"
+cat "{answers}/${{name%%\\?*}}"
+''')
+        path = f"{tools}:{os.environ['PATH']}"
+        return self.assets("tested-run", REVISION, PATH=path, GITHUB_REPOSITORY="cortexkit/colliculus")
+
+    def test_a_tag_takes_the_one_run_that_was_tested(self):
+        result = self.ask_for_tested_run({
+            1: {"commit": "f" * 40}, 2: {"expired": True}, 3: {"event": "push"}, 4: {"conclusion": "failure"}, 5: {},
+        })
+        self.assertEqual((result.returncode, result.stdout), (0, "5\n"), result.stderr)
+        self.assertIn("no finished run", self.ask_for_tested_run({1: {"commit": "f" * 40}}).stderr)
+        self.assertIn("runs [5, 6]", self.ask_for_tested_run({5: {}, 6: {}}).stderr)
 
 
 if __name__ == "__main__":

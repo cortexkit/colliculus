@@ -1,9 +1,8 @@
 # Colliculus (Voice and Media)
 
-> [!WARNING]
-> **Alpha.** Colliculus is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** Voice and Media is part of the CortexKit alpha, which is open to everybody. It works, but expect rough edges and changes between versions.
+>
+> **Install:** it comes with CortexKit. On macOS and Linux: `curl -fsSL https://cortexkit.io/install | bash`. On Windows, in PowerShell: `irm https://cortexkit.io/install/win | iex`.
 
 colliculus is the CortexKit module for AI work that isn't a language model
 conversation:
