@@ -77,3 +77,9 @@ cortexkit-role-media-conformance.workspace = true
 subc-config.workspace = true
 tokio-tungstenite.workspace = true
 wiremock.workspace = true
+
+[build-dependencies]
+cortexkit-windows-program-info = "=0.1.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "=0.1.0"

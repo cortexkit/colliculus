@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Write,
     path::Path,
     process::{Command, Output},
 };
@@ -58,7 +59,13 @@ fn provenance_rebuilds_after_commit_unstaged_edit_and_revert() {
     )
     .unwrap();
     fs::write(module.join("Cargo.toml"), "[package]\nname = \"provenance-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"ck-colliculus\"\npath = \"src/main.rs\"\n").unwrap();
-    fs::copy(source.join("build.rs"), module.join("build.rs")).unwrap();
+    fs::copy(source.join("build/provenance.rs"), module.join("build.rs")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(module.join("build.rs"))
+        .unwrap()
+        .write_all(b"\nfn main() { stamp(); }\n")
+        .unwrap();
     fs::copy(
         source.join("src/version/mod.rs"),
         module.join("src/version/mod.rs"),
