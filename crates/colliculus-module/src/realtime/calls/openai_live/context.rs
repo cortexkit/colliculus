@@ -12,6 +12,9 @@ pub(super) const INSTRUCTIONS_MAX: u64 = 16_384;
 /// OpenAI's limit on a session's opening `input`, in tokens.
 pub(super) const INPUT_MAX: u64 = 8_192;
 
+/// What the newest summaries keep of the instructions even beside a huge board.
+const SUMMARIES_MIN: u64 = 6_000;
+
 pub(super) struct LiveStart {
     pub instructions: String,
     /// The recent conversation for the opening input; empty when there is none.
@@ -125,9 +128,17 @@ fn instructions(prompt: &str, summaries: Option<&[String]>, board: Option<&str>)
 }
 
 /// Drops summaries oldest first, then cuts the board; the prompt is never cut.
+/// A board so large that it would leave the summaries less than `SUMMARIES_MIN`
+/// is cut before that.
 fn fit_instructions(prompt: &str, summaries: Option<&[String]>, board: Option<&str>) -> String {
     let mut summaries = summaries.map(<[String]>::to_vec);
+    let kept = tokens(&summaries.as_deref().unwrap_or_default().join("\n\n")).min(SUMMARIES_MIN);
+    let fixed = tokens(&instructions(prompt, None, Some("")));
+    let beside = INSTRUCTIONS_MAX.saturating_sub(fixed + kept);
+    let short_board = board.map(|board| cut_end(board, beside));
     loop {
+        let none_left = summaries.as_ref().is_none_or(Vec::is_empty);
+        let board = if none_left { board } else { short_board };
         let text = instructions(prompt, summaries.as_deref(), board);
         if tokens(&text) <= INSTRUCTIONS_MAX {
             return text;
@@ -280,6 +291,21 @@ mod tests {
         assert!(instructions.contains("Board item number 0"));
         assert!(!instructions.contains("Board item number 3999"));
         assert!(instructions.ends_with("words"));
+    }
+
+    #[test]
+    fn a_huge_board_leaves_the_summaries_their_room() {
+        let summaries = ["oldest", "older", "newer", "newest"];
+        let texts = summaries.map(|tag| format!("{tag} {}", "step ".repeat(1_400)));
+        assert!(tokens(&texts.join("\n\n")) < SUMMARIES_MIN);
+        let (instructions, _) = start("Aster", &pack(texts.to_vec(), "", 4_000));
+        assert!(tokens(&instructions) <= INSTRUCTIONS_MAX);
+        assert!(instructions.starts_with(&prompt("Aster")));
+        for tag in summaries {
+            assert!(instructions.contains(&format!("{tag} step")), "{tag}");
+        }
+        assert!(instructions.contains("Board item number 0"));
+        assert!(!instructions.contains("Board item number 3999"));
     }
 
     #[test]

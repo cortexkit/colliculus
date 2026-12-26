@@ -27,12 +27,12 @@ pub(super) fn document() -> Value {
                         "Voice messages and Fonso transcripts",
                         "Controls privacy for voice messages and audio a Fonso transcribes.",
                         "Choose whether voice message audio or audio a Fonso transcribes can go to a cloud engine or stays on your devices.",
-                        "Send the names of your Fonsos, projects and modules with a voice message, so the cloud engine spells them right.",
+                        "Send the names of your Fonsos, projects and modules with a voice message or audio a Fonso transcribes, so the cloud engine spells them right.",
                     ), SafetyLines {
                         media_loose: "Voice messages and Fonso transcripts can use cloud speech engines",
                         media_tight: "Audio for voice messages and Fonso transcripts stays on your devices",
-                        names_loose: "Fonso names go with voice messages for better transcripts",
-                        names_tight: "Fonso names never go with voice messages",
+                        names_loose: "Fonso names go with voice messages and Fonso transcripts for better spelling",
+                        names_tight: "Fonso names never go with voice messages or Fonso transcripts",
                     }),
                     "stream_transcribe": with_safety_levels(speech_privacy_rule(
                         "Live dictation",

@@ -64,8 +64,7 @@ pub(crate) fn quote(
     if engine.local {
         return Ok(None);
     }
-    // Unlike voice messages, tool transcription never sends name-list terms.
-    let selectors = job_price_selectors(engine, input, &[]);
+    let selectors = job_price_selectors(engine, input);
     let entry = entry
         .filter(|entry| !entry.decommissioned)
         .ok_or(PriceUnknown)?;

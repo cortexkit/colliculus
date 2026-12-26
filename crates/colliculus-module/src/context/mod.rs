@@ -3,7 +3,7 @@
 pub use colliculus_core::context::{ContextService, StubContext};
 use colliculus_core::{
     clock::Clock,
-    context::{ContextConfig, PackContextService},
+    context::{ContextConfig, PackContextService, FRONT_SUMMARY_TOKENS},
     store::Migration,
 };
 use std::sync::Arc;
@@ -15,6 +15,11 @@ mod usage_reader;
 pub use clients::SubcContextInputs;
 pub use inputs::DirectoryInputs;
 pub(crate) use usage_reader::UsageReaderCatalog;
+
+/// All that GPT-Live's instructions can hold. OpenAI bills a call by its minutes,
+/// so there is no reason to ask for less. The call leaves out the oldest summaries
+/// that don't fit beside its prompt and the board.
+const GPT_LIVE_SUMMARY_TOKENS: u64 = 16_384;
 
 /// Build live context clients on the module's existing consumer. The caller passes
 /// `service::lifecycle::launch_call_options()` unchanged so peer calls retain the
@@ -56,6 +61,11 @@ pub fn with_directory(
         ContextConfig {
             privacy: config.privacy.clone(),
             pack_max_bytes: config.pack_max_bytes,
+            front_summary_tokens: if config.call_model == crate::config::GPT_LIVE_CALL_MODEL {
+                GPT_LIVE_SUMMARY_TOKENS
+            } else {
+                FRONT_SUMMARY_TOKENS
+            },
         },
     )
 }

@@ -1195,6 +1195,7 @@ mod tests {
                         Arc::new(CatalogClient::new(self.peer.clone())),
                         crate::catalog::fake::ScriptedTrust::verified(),
                     )),
+                    context: Arc::new(colliculus_core::context::StubContext),
                 },
                 Arc::new(self.peer.clone()),
             )

@@ -7,6 +7,7 @@ use std::{
 use colliculus_core::{
     budget::{Budget, Unanswered},
     clock::Clock,
+    context::ContextService,
     jobs::EngineBinding,
     store::Store,
 };
@@ -143,6 +144,7 @@ pub(in crate::service) struct MediaTools {
     pub(super) budget: Budget,
     pub(super) bindings: Arc<RwLock<Vec<EngineBinding>>>,
     pub(super) catalog: Arc<CatalogService>,
+    pub(super) context: Arc<dyn ContextService>,
     pub(super) peers: Arc<dyn Peers>,
     pub(super) synced: tokio::sync::Mutex<bool>,
     pub(super) next_sync_at_ms: Mutex<Option<u64>>,
@@ -164,6 +166,7 @@ pub(in crate::service) struct Inputs {
     pub budget: Budget,
     pub bindings: Arc<RwLock<Vec<EngineBinding>>>,
     pub catalog: Arc<CatalogService>,
+    pub context: Arc<dyn ContextService>,
 }
 
 enum Action {
@@ -274,6 +277,7 @@ impl MediaTools {
             budget: inputs.budget,
             bindings: inputs.bindings,
             catalog: inputs.catalog,
+            context: inputs.context,
             peers,
             synced: Default::default(),
             next_sync_at_ms: Default::default(),

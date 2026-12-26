@@ -525,7 +525,7 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
             "board:agent:invented-call",
             "locate:agent",
             "recent:first:10000",
-            "summaries:first:4096:newest4",
+            "summaries:first:8192:newest4",
         ]
     );
     // Without a call there is no lease to admit a board read.

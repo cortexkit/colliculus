@@ -29,6 +29,9 @@ pub(crate) struct Model {
     durations_s: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voices: Option<Vec<String>>,
+    /// The kinds of file that a transcription model reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formats: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     typical_output: Option<TypicalOutput>,
     #[serde(flatten)]
@@ -89,6 +92,9 @@ pub(crate) fn list(
                 } else {
                     None
                 },
+                formats: row
+                    .filter(|_| *kind == Kind::Transcribe)
+                    .map(|row| row.engine.formats.clone()),
                 typical_output,
                 quote,
             })

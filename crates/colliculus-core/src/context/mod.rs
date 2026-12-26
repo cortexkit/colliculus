@@ -23,7 +23,7 @@ mod tests;
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
 use cortexkit_role_media::{
-    bias::{ContextAnswer, ContextRequest, PackPurpose},
+    bias::{BiasTerm, ContextAnswer, ContextRequest, PackPurpose},
     errors::Refusal,
 };
 
@@ -60,6 +60,12 @@ pub trait ContextService: Send + Sync {
         _request: ContextRequest,
     ) -> Result<ContextAnswer, Refusal> {
         Err(not_implemented("context.for_agent"))
+    }
+    /// The spelling hints for work that this module does for an agent, best first:
+    /// the terms that `for_agent` gives an app for a voice message to it. No
+    /// reader is admitted, because nothing leaves this module here.
+    async fn spelling_hints(&self, _agent_id: &str) -> Result<Vec<BiasTerm>, Refusal> {
+        Err(not_implemented("context.spelling_hints"))
     }
     /// The voice front's pack for one live call. The call's id is what admits
     /// the board read, so a pack asked for without one has no board. `agent` is
