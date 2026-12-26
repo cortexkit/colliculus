@@ -1,12 +1,14 @@
 use super::{version, FrontParts, MagicContext, RegisteredNames};
 use crate::privacy::served_rules;
+use aho_corasick::AhoCorasick;
 use cortexkit_role_media::{
     bias::{BiasPack, BiasTerm, ContextAnswer, FrontPack, MediaPrivacy, Privacy, PrivacyRule},
     describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
     MESSAGE_MAX,
 };
-use std::collections::BTreeMap;
+use serde::Serialize;
+use std::{collections::BTreeMap, ops::Range};
 
 /// The voice front pack's own byte cap. `pack_max_bytes` sizes speech-bias
 /// packs; a front pack is sized by its token budgets instead (summaries, chunk
@@ -42,14 +44,6 @@ pub struct ContextBuilder {
     pub(super) config: ContextConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Rank {
-    tier: u8,
-    appearance: (usize, usize),
-    folded: String,
-    text: String,
-}
-
 impl ContextBuilder {
     pub fn new(config: ContextConfig) -> Self {
         Self { config }
@@ -67,49 +61,30 @@ impl ContextBuilder {
             .iter()
             .find(|agent| agent.agent_id == agent_id)
             .ok_or_else(unknown_agent)?;
-        let summaries: Vec<_> = magic
+        let summaries = magic
             .summaries
             .iter()
-            .flat_map(|summary| [&summary.title, &summary.text])
+            .flat_map(|summary| [&summary.title, &summary.text]);
+        let texts: Vec<_> = summaries
+            .chain(&magic.memories)
             .map(|text| text.to_lowercase())
             .collect();
-        let texts: Vec<_> = summaries
-            .iter()
-            .cloned()
-            .chain(magic.memories.iter().map(|text| text.to_lowercase()))
-            .collect();
-        let mut ranked = BTreeMap::<String, Rank>::new();
+        let memories_from = magic.summaries.len() * 2;
+
+        // Names that differ only in case make one term. A local name's spelling
+        // wins, then the spelling that sorts first.
+        let mut spellings = BTreeMap::<String, (bool, String)>::new();
         let mut add = |text: &str, local: bool| {
             if text.is_empty() || text.chars().count() > 256 {
                 return;
             }
-            let folded = text.to_lowercase();
-            let appearance = texts.iter().enumerate().find_map(|(index, text)| {
-                first_appearance(text, &folded).map(|offset| (index, offset))
-            });
-            let tier = if local {
-                1
-            } else {
-                match appearance {
-                    Some((index, _)) if index < summaries.len() => 2,
-                    Some(_) => 3,
-                    None => 4,
-                }
-            };
-            let rank = Rank {
-                tier,
-                appearance: appearance.unwrap_or((usize::MAX, usize::MAX)),
-                folded: folded.clone(),
-                text: text.into(),
-            };
-            ranked
-                .entry(folded)
-                .and_modify(|kept| {
-                    if rank < *kept {
-                        *kept = rank.clone();
-                    }
-                })
-                .or_insert(rank);
+            let spelling = (!local, text.to_owned());
+            let kept = spellings
+                .entry(text.to_lowercase())
+                .or_insert_with(|| spelling.clone());
+            if spelling < *kept {
+                *kept = spelling;
+            }
         };
         for other in &names.agents {
             add(&other.display_name, other.agent_id == agent_id);
@@ -125,28 +100,49 @@ impl ContextBuilder {
         for module in &names.module_ids {
             add(module, false);
         }
-        let mut ranked: Vec<_> = ranked.into_values().collect();
-        ranked.sort();
-        let terms = ranked
-            .into_iter()
-            .map(|rank| BiasTerm::new(rank.text, tier_weight(rank.tier)))
+
+        let appearances = first_appearances(spellings.keys(), &texts)?;
+        let mut ranked: Vec<_> = spellings
+            .into_values()
+            .zip(appearances)
+            .map(|((foreign, text), appearance)| {
+                let tier = match appearance {
+                    _ if !foreign => 1,
+                    Some((index, _)) if index < memories_from => 2,
+                    Some(_) => 3,
+                    None => 4,
+                };
+                (tier, appearance.unwrap_or((usize::MAX, usize::MAX)), text)
+            })
             .collect();
+        // The sort is stable, so names that rank the same stay in the
+        // lowercase order they came in.
+        ranked.sort_by_key(|(tier, appearance, _)| (*tier, *appearance));
+
+        // Versions all have the same length, so the size of the answer is known
+        // before its version is.
         let mut pack = BiasPack::new(
-            String::new(),
-            terms,
+            "0".repeat(version::LEN),
+            vec![],
             built_at_ms,
             served_rules(&self.config.privacy),
         );
-        loop {
-            pack.version = version::bias(&pack);
-            let answer = ContextAnswer::Bias(pack.clone());
-            if self.fits(&answer)? {
-                return Ok(answer);
-            }
-            if pack.terms.pop().is_none() {
-                return Err(pack_too_large());
-            }
+        let limit = self.config.pack_max_bytes.min(MESSAGE_MAX);
+        let mut bytes = encoded_len(&pack)?;
+        if bytes > limit {
+            return Err(pack_too_large());
         }
+        for (tier, _, text) in ranked {
+            let term = BiasTerm::new(text, tier_weight(tier));
+            let comma = usize::from(!pack.terms.is_empty());
+            bytes += comma + encoded_len(&term)?;
+            if bytes > limit {
+                break;
+            }
+            pack.terms.push(term);
+        }
+        pack.version = version::bias(&pack);
+        Ok(ContextAnswer::Bias(pack))
     }
 
     /// The voice front's pack. Each part already missing from `parts` stays out;
@@ -190,33 +186,47 @@ impl ContextBuilder {
     }
 
     pub(super) fn fits(&self, answer: &ContextAnswer) -> Result<bool, Refusal> {
-        let bytes = serde_json::to_vec(answer).map_err(|_| internal_error())?;
         let limit = match answer {
             ContextAnswer::Front(_) => FRONT_PACK_MAX_BYTES,
             _ => self.config.pack_max_bytes.min(MESSAGE_MAX),
         };
-        Ok(bytes.len() <= limit)
+        Ok(encoded_len(answer)? <= limit)
     }
 }
 
-fn first_appearance(text: &str, name: &str) -> Option<usize> {
-    // Check every character boundary so overlapping, punctuation-bearing names
-    // cannot hide a later whole-word match behind an earlier partial match.
-    text.char_indices()
-        .enumerate()
-        .find_map(|(offset, (start, _))| {
-            let tail = &text[start..];
-            (tail.starts_with(name)
-                && !text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_alphanumeric)
-                && !tail[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric))
-            .then_some(offset)
-        })
+fn encoded_len(value: &impl Serialize) -> Result<usize, Refusal> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| internal_error())
+}
+
+/// For each name, the first text that has it as a whole word and the place in it.
+fn first_appearances<'a>(
+    names: impl Iterator<Item = &'a String>,
+    texts: &[String],
+) -> Result<Vec<Option<(usize, usize)>>, Refusal> {
+    let finder = AhoCorasick::new(names).map_err(|_| internal_error())?;
+    let mut appearances = vec![None; finder.patterns_len()];
+    for (index, text) in texts.iter().enumerate() {
+        // Overlapping matches are needed: names contain each other, and a match
+        // inside a longer word must not hide a whole word that begins in it.
+        for found in finder.find_overlapping_iter(text) {
+            let appearance = &mut appearances[found.pattern().as_usize()];
+            if appearance.is_none() && is_whole_word(text, found.range()) {
+                *appearance = Some((index, found.start()));
+            }
+        }
+    }
+    Ok(appearances)
+}
+
+fn is_whole_word(text: &str, found: Range<usize>) -> bool {
+    let before = text[..found.start].chars().next_back();
+    let after = text[found.end..].chars().next();
+    ![before, after]
+        .into_iter()
+        .flatten()
+        .any(char::is_alphanumeric)
 }
 
 fn tier_weight(tier: u8) -> f64 {

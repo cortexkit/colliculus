@@ -463,6 +463,7 @@ dependencies = [
 name = "colliculus-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "atomicwrites",
  "base64 0.22.1",

@@ -5,6 +5,7 @@ use cortexkit_role_media::{
 };
 
 mod front;
+mod ranking;
 mod service;
 
 fn names() -> RegisteredNames {
