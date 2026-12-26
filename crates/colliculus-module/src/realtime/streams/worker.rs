@@ -23,6 +23,7 @@ pub(super) struct Run {
     pub next_segment: u64,
     pub key: (String, String),
     pub request: StreamRequest,
+    pub bias_applied: Option<BiasApplied>,
     pub binding: EngineBinding,
     pub base: String,
     /// The trust period `base` was read in.
@@ -437,7 +438,11 @@ impl Streams {
             &run.key.0,
             match failure {
                 Some(failure) => StreamAnswer::Failure(StreamFailure::new(run.segments, failure)),
-                None => StreamAnswer::Success(StreamSuccess::new(run.segments, false)),
+                None => {
+                    let mut answer = StreamSuccess::new(run.segments, false);
+                    answer.bias_applied = run.bias_applied;
+                    StreamAnswer::Success(answer)
+                }
             },
         )
         .await

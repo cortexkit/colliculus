@@ -27,7 +27,7 @@ use colliculus_engines::engine::{
 };
 use colliculus_engines::rows::{request_url, EngineKey, EngineRow};
 use cortexkit_role_media::{
-    bias::{privacy_for, trim_bias, BiasApplied, Privacy},
+    bias::{drop_bias, privacy_for, trim_bias, BiasApplied, Privacy},
     describe::Engine as EngineFacts,
     errors::{Failure, Refusal, RefusalClass},
     jobs::{JobInput, JobOutput},
@@ -1636,11 +1636,11 @@ fn choose_names(
     if engine.local && engine.bias_limit.is_none() {
         let bias = input.bias.as_mut()?;
         bias.prompt = None;
-        return Some(BiasApplied::new(0, bias.terms.len(), false));
+        return Some(drop_bias(bias));
     }
     let bias = input.bias.take()?;
     if !engine.local && !privacy_for(privacy, &request.request.kind).bias_remote {
-        return Some(BiasApplied::new(0, bias.terms.len(), false));
+        return Some(drop_bias(&bias));
     }
     let max = engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
     let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
