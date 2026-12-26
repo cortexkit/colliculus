@@ -977,6 +977,8 @@ mod tests {
         good_opens: usize,
         decisions: usize,
         releases: Vec<String>,
+        /// The hold that Spending Tracker allows with, if it answers.
+        hold: Option<&'static str>,
         artifacts: usize,
     }
     struct Peer {
@@ -1084,10 +1086,12 @@ mod tests {
         async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
             panic!("unexpected lane verdict")
         }
-        async fn media_verdict(&self, _: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+        async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
             let mut script = self.script.lock().unwrap();
-            script.calls.push(("budget.verdict".into(), Value::Null));
-            Err(Unanswered::Unavailable)
+            let id = json!(request.request_id);
+            script.calls.push(("budget.verdict".into(), id));
+            let hold = script.hold.ok_or(Unanswered::Unavailable)?;
+            Ok(VerdictReply::new(Verdict::allow_with_hold(hold, 1_000_000)))
         }
         async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
             self.script.lock().unwrap().releases.push(request.hold_id);
@@ -1531,9 +1535,35 @@ mod tests {
         (f, tools)
     }
 
+    /// What Spending Tracker is asked about an order.
+    fn asks_first(task: &mut Task) {
+        task.priced = true;
+        let spend = MediaSpend::new(
+            MediaKind::Image.budget_kind(),
+            MediaUse::Alfonso,
+            "fixture",
+            "example",
+            "1 image",
+        );
+        task.verdict_request = Some(
+            VerdictRequest::new(&task.id, cortexkit_role_budget::Kind::Media, 10)
+                .with_max_cost_nanos(10)
+                .with_agent_id("fixture-agent")
+                .with_media(spend),
+        );
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn an_older_copy_of_the_store_ends_its_open_work_and_a_restart_goes_on_with_it() {
-        for case in ["restart", "copy", "copy twice", "copy and a stop", "raised"] {
+    async fn an_older_copy_of_the_store_ends_its_open_work_and_a_start_or_an_update_goes_on() {
+        for case in [
+            "restart",
+            "raised",
+            "copy",
+            "copy twice",
+            "copy and a stop",
+            "raised and put back",
+            "first public version",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("media.sqlite");
             let backup = dir.path().join("backup.sqlite");
@@ -1553,38 +1583,36 @@ mod tests {
             let accepted = f.seed(&tools, 2);
             let mut asked = f.seed(&tools, 1);
             asked.status = Status::WaitingApproval;
-            asked.priced = true;
-            let spend = MediaSpend::new(
-                MediaKind::Image.budget_kind(),
-                MediaUse::Alfonso,
-                "fixture",
-                "example",
-                "1 image",
-            );
-            asked.verdict_request = Some(
-                VerdictRequest::new(&asked.id, cortexkit_role_budget::Kind::Media, 10)
-                    .with_max_cost_nanos(10)
-                    .with_agent_id("fixture-agent")
-                    .with_media(spend),
-            );
+            asks_first(&mut asked);
             asked.next_reask_at_ms = Some(0);
             tools.save_task(&mut asked).unwrap();
             drop((f, tools));
+            let as_an_older_version_left_it = |sql: &str| {
+                let store = Store::open(&path).unwrap();
+                store.connection().execute_batch(sql).unwrap();
+            };
+            if case.starts_with("raised") {
+                as_an_older_version_left_it(
+                    "DROP INDEX media_tasks_due;
+                     ALTER TABLE media_tasks DROP COLUMN due_at_ms;
+                     DELETE FROM colliculus_migrations
+                         WHERE module='media_tasks' AND version=2;",
+                );
+            }
             std::fs::copy(&path, &backup).unwrap();
 
-            if case == "raised" {
-                // As the version before left it.
-                Store::open(&path)
-                    .unwrap()
-                    .connection()
-                    .execute_batch(
-                        "DROP INDEX media_tasks_due;
-                         ALTER TABLE media_tasks DROP COLUMN due_at_ms;
-                         DELETE FROM colliculus_migrations
-                             WHERE module='media_tasks' AND version=2;",
-                    )
-                    .unwrap();
-            } else if case != "restart" {
+            if case == "first public version" {
+                as_an_older_version_left_it(
+                    "DROP TABLE engine_trials;
+                     ALTER TABLE usage_feed_identity DROP COLUMN paid_attempts;
+                     ALTER TABLE usage_feed_identity DROP COLUMN unfinished_void;
+                     DELETE FROM colliculus_migrations WHERE module='usage' AND version>4;",
+                );
+            } else if case == "raised and put back" {
+                // Nothing is paid or recorded between the update and its undoing.
+                drop(started(&path).await);
+                std::fs::copy(&backup, &path).unwrap();
+            } else if case.starts_with("copy") {
                 // Paid work leaves a record, and the record leaves a mark beside
                 // the store. Then the copy takes the store's place.
                 let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
@@ -1613,10 +1641,10 @@ mod tests {
             f.tick(&tools, 1).await;
             let accepted = tools.tasks.get(&accepted.id).unwrap().unwrap();
             let asked = tools.tasks.get(&asked.id).unwrap().unwrap();
-            if case == "restart" {
-                assert_eq!(status.status, JobStatus::Queued);
-                assert_eq!(accepted.status, Status::Running);
-                assert_eq!(asked.status, Status::WaitingApproval);
+            if matches!(case, "restart" | "raised") {
+                assert_eq!(status.status, JobStatus::Queued, "{case}");
+                assert_eq!(accepted.status, Status::Running, "{case}");
+                assert_eq!(asked.status, Status::WaitingApproval, "{case}");
                 assert_eq!(f.calls("budget.verdict").len(), 1);
                 assert_eq!(f.calls(ROUTE_SELECT).len(), 1);
                 continue;
@@ -1625,7 +1653,7 @@ mod tests {
             assert_eq!(status.failure.unwrap().code, "module_restarted");
             for task in [&accepted, &asked] {
                 assert_eq!(task.status, Status::Failed, "{case}");
-                let code = if case == "raised" {
+                let code = if case == "first public version" {
                     // Nothing of it was sent, and no other copy worked on it.
                     Code::NotStarted
                 } else {
@@ -1648,17 +1676,55 @@ mod tests {
         }
     }
 
-    /// What a start finds after an update, or after an older copy was put back.
-    fn mark_void(path: &std::path::Path) {
+    /// What a start finds in an older copy of the store.
+    const COPY: i64 = 1;
+    /// What it finds after the update from the first public version.
+    const FIRST_UPDATE: i64 = 2;
+
+    fn mark_void(path: &std::path::Path, void: i64) {
         Store::open(path)
             .unwrap()
             .connection()
-            .execute("UPDATE usage_feed_identity SET unfinished_void=1", [])
+            .execute("UPDATE usage_feed_identity SET unfinished_void=?1", [void])
             .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_update_delivers_what_is_finished_and_ends_only_the_rest() {
+    async fn an_order_without_an_answer_is_asked_about_again_and_its_hold_is_released() {
+        for (void, status) in [
+            (COPY, Status::Checking),
+            (COPY, Status::Unresolved),
+            (FIRST_UPDATE, Status::Checking),
+            (FIRST_UPDATE, Status::Unresolved),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("media.sqlite");
+            let (f, tools) = started(&path).await;
+            let mut order = f.seed(&tools, 1);
+            asks_first(&mut order);
+            order.status = status;
+            order.open_attempted = false;
+            order.visible_at_ms = None;
+            order.run.next_cleanup_at_ms = Some(10);
+            order.run.reconcile_until_ms = Some(1_000);
+            tools.save_task(&mut order).unwrap();
+            drop((f, tools));
+            mark_void(&path, void);
+
+            let (f, tools) = started(&path).await;
+            let kept = tools.tasks.get(&order.id).unwrap().unwrap();
+            assert!(kept.status == status, "the start ended it");
+            f.peer.script.lock().unwrap().hold = Some("forgotten-hold");
+            f.tick(&tools, 10).await;
+            assert_eq!(f.calls("budget.verdict"), [json!(order.id)]);
+            assert_eq!(f.peer.script.lock().unwrap().releases, ["forgotten-hold"]);
+            assert!(tools.tasks.get(&order.id).unwrap().is_none());
+            assert!(f.calls(ROUTE_SELECT).is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_older_copy_delivers_what_is_finished_and_ends_only_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("media.sqlite");
         let (f, tools) = started(&path).await;
@@ -1678,7 +1744,7 @@ mod tests {
         cancelled.run.cancel_decided = true;
         tools.save_task(&mut cancelled).unwrap();
         drop((f, tools));
-        mark_void(&path);
+        mark_void(&path, COPY);
 
         let (f, tools) = started(&path).await;
         f.tick(&tools, 2).await;
@@ -1729,7 +1795,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_start_goes_on_with_the_accepted_job_and_an_update_ends_only_what_never_began() {
+    async fn a_start_goes_on_with_the_accepted_job_and_the_first_update_ends_what_never_began() {
         for updated in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("media.sqlite");
@@ -1748,11 +1814,7 @@ mod tests {
             let job = accepted_by_the_provider(&f, ids[0]);
             drop((f, tools));
             if updated {
-                Store::open(&path)
-                    .unwrap()
-                    .connection()
-                    .execute("UPDATE usage_feed_identity SET unfinished_void=2", [])
-                    .unwrap();
+                mark_void(&path, FIRST_UPDATE);
             }
 
             let (f, tools) = started(&path).await;

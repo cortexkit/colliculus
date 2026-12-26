@@ -243,6 +243,12 @@ impl ObjectService for Recording {
 
 #[async_trait]
 impl JobService for Recording {
+    fn health(&self) -> colliculus_core::jobs::LaneHealth {
+        colliculus_core::jobs::LaneHealth {
+            queued: 2,
+            running: 1,
+        }
+    }
     async fn startup(&self) -> Result<(), Refusal> {
         self.call("jobs.startup")
     }
@@ -862,6 +868,9 @@ async fn health_reports_a_stale_usage_witness_without_removing_readiness() {
     *recording.feed_witness_stale.lock().unwrap() = false;
     let health = handler.health().await;
     assert_eq!(health.metrics.unwrap()["feed_witness_stale"], false);
+    // What an update would cut off now.
+    let detail = health.detail.unwrap();
+    assert!(detail.contains("; jobs waiting 2 running 1"), "{detail}");
 }
 
 #[tokio::test]
