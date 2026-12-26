@@ -1262,8 +1262,8 @@ impl Fixture {
         serde_json::from_str(&state).unwrap()
     }
 
-    /// Rewrites the saved record of an admission, as a clock or an older
-    /// version would have left it.
+    /// Changes the saved record of an admission, so that a test can put two
+    /// of them into states that end up due at the same time.
     fn rewrite(&self, admission: &str, change: impl FnOnce(&mut Value)) {
         let store = self.store.lock().unwrap();
         let state: String = store
