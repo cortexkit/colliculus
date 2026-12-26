@@ -98,6 +98,32 @@ fn room_and_shutdown_are_checked_after_a_recording_is_measured() {
     });
 }
 
+#[test]
+fn a_third_recording_waits_without_holding_up_the_lane_or_its_end() {
+    run(async {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let busy = Busy::new();
+        let submit = |id| Box::pin(f.jobs.submit("alice", request(id, Kind::Transcribe, 10)));
+        let mut second = submit("second");
+        let mut third = submit("third");
+        // The first caller leaves, but its recording still waits to be measured.
+        let mut first = submit("first");
+        pending(first.as_mut()).await;
+        drop(first);
+        pending(second.as_mut()).await;
+        assert_eq!(f.jobs.0.measuring.available_permits(), 0);
+        pending(third.as_mut()).await;
+        f.submit("image", Kind::Image, 0).await;
+
+        f.jobs.shutdown().await.unwrap();
+        // No recording has been measured yet, so only the end of the lane can have
+        // ended this wait.
+        assert_eq!(third.await.unwrap_err().code, "lane_paused");
+        busy.end().await;
+        assert_eq!(second.await.unwrap_err().code, "lane_paused");
+    });
+}
+
 /// Take a place in the queue without measuring a recording.
 fn seed_queued(f: &Fixture, id: &str) {
     f.store
