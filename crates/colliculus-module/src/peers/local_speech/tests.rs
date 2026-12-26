@@ -437,6 +437,47 @@ async fn parakeet_gets_no_names_and_the_result_says_that_they_were_left_out() {
     assert_eq!(output.bias_applied, None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn parakeet_repairs_only_display_text_without_sending_names_to_the_model() {
+    let f = Fixture::new(LocalSpeechModel::Parakeet).await;
+    let heard = json!({"text":"Fuzziform follows Carlosum.","no_speech":false,"words":[
+        {"text":"Fuzziform","start_ms":0,"end_ms":200},
+        {"text":"follows","start_ms":200,"end_ms":500},
+        {"text":"Carlosum","start_ms":500,"end_ms":900}
+    ]});
+    f.fake
+        .script([LocalJob::Done(heard.clone()), LocalJob::Done(heard.clone())]);
+    let bias = Bias::new(
+        ["Fusiform", "Callosum"]
+            .map(|text| cortexkit_role_media::bias::BiasTerm::new(text.into(), 1.0))
+            .to_vec(),
+    );
+    let id = f
+        .submit(PARAKEET, recording().with_bias(bias.clone()))
+        .await;
+    assert_eq!(f.ended(&id).await.status, JobStatus::Done);
+    let output = f.result(&id).await;
+    assert_eq!(output.text, "Fusiform follows Callosum.");
+    assert_eq!(json!(output.words), heard["words"]);
+    assert_eq!(
+        output.bias_applied,
+        Some(cortexkit_role_media::bias::BiasApplied::new(0, 2, false))
+    );
+
+    let qwen = f.submit(QWEN, recording().with_bias(bias)).await;
+    assert_eq!(f.ended(&qwen).await.status, JobStatus::Done);
+    assert_eq!(f.result(&qwen).await.text, "Fuzziform follows Carlosum.");
+    let submits = f.fake.calls("media.submit");
+    assert!(submits[0]["input"].get("bias").is_none());
+    assert_eq!(
+        submits[1]["input"]["bias"]["terms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 /// The failure of a job in `media.status`.
 fn failure(code: &str, class: &str, detail: Value) -> LocalJob {
     let mut failure = json!({"code":code,"class":class,"message":code});

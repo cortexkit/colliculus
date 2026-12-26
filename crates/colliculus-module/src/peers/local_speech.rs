@@ -41,6 +41,8 @@ use tokio::{
     time::{sleep, Instant},
 };
 
+mod repair;
+
 /// The provider that the media contract gives every engine on the computer itself.
 const PROVIDER: &str = "local";
 /// A changed model is signalled at once. Asking this often as well also finds a change
@@ -151,6 +153,14 @@ impl LocalSpeech {
         if before != Some(settings) {
             self.changed.send_replace(());
         }
+    }
+
+    pub(crate) fn order(&self) -> Option<VoiceMessageOrder> {
+        self.state
+            .lock()
+            .unwrap()
+            .settings
+            .map(|settings| settings.order)
     }
 
     pub(crate) fn look_again(&self) {
@@ -512,6 +522,9 @@ impl LocalEngine {
         if !matches!(self.speech.peer.presence().await, Ok(Presence::Running)) {
             return Err(unavailable(Unavailable::Gone));
         }
+        let repair_names = (self.model == LocalSpeechModel::Parakeet)
+            .then_some(input.bias)
+            .flatten();
         let audio = MediaValue::new(
             input.audio.mime,
             request.media.len() as u64,
@@ -530,7 +543,21 @@ impl LocalEngine {
         let mut first_refusal = None;
         loop {
             let wait = match job.run(cancel).await {
-                Ok(output) => return Ok(output),
+                Ok(mut output) => {
+                    if let (Some(bias), JobOutput::Transcribe(result)) =
+                        (&repair_names, &mut output)
+                    {
+                        if let std::borrow::Cow::Owned(text) = repair::repair(
+                            &result.text,
+                            bias.terms.iter().map(|term| term.text.as_str()),
+                        ) {
+                            // Word timings describe what the recognizer heard. A repaired
+                            // spelling can span a different number of display words.
+                            result.text = text;
+                        }
+                    }
+                    return Ok(output);
+                }
                 Err(Trouble::Over(failure)) => return Err(*failure),
                 Err(Trouble::Lost) => return Err(unavailable(Unavailable::Gone)),
                 Err(Trouble::Passing(wait)) => wait,
