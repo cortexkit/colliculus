@@ -2,7 +2,7 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::errors::Refusal;
+use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest},
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
@@ -10,6 +10,10 @@ use cortexkit_role_routing::{
     refusals::{retry_class, RetryClass},
 };
 use tokio::sync::oneshot;
+
+/// How long routing may take to answer a report, and how long after an
+/// unanswered try the report is sent again.
+pub const REPORT_WAIT_MS: u64 = 5_000;
 
 pub fn migrations() -> &'static [Migration] {
     service::MIGRATIONS
@@ -103,6 +107,24 @@ pub trait ScopedRouting: RoutingService {
         &self,
         request: AccountObserveRequest,
     ) -> Result<oneshot::Receiver<()>, Refusal>;
+}
+
+/// Takes a renewal only if it extends the hold on the account chosen at
+/// admission. The cost is recorded for that account and its key is what the
+/// job reads, so an answer that names another account, key or pin counts as a
+/// refusal without a reason.
+pub fn check_renewal(
+    held: &AccountForAnswer,
+    renewed: AccountForAnswer,
+) -> Result<AccountForAnswer, Refusal> {
+    if renewed.account == held.account && renewed.pin.id == held.pin.id {
+        return Ok(renewed);
+    }
+    Err(Refusal::new(
+        "routing_refused".into(),
+        "routing renewed another account".into(),
+        RefusalDetail::new(RefusalClass::Transient),
+    ))
 }
 
 #[derive(Default)]

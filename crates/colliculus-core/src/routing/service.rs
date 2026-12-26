@@ -1,9 +1,10 @@
 use super::{
-    report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal, RoutingService,
+    check_renewal, report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal,
+    RoutingService, REPORT_WAIT_MS,
 };
 use crate::{
     clock::Clock,
-    store::{Migration, Store},
+    store::{read_optional_u64, Migration, Store},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::errors::{
@@ -14,7 +15,7 @@ use cortexkit_role_routing::{
     engine_measurements::{EngineEvalRequest, EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
 };
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, OptionalExtension, ToSql, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -22,11 +23,34 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
-pub(super) const MIGRATIONS: &[Migration] = &[Migration {
-    module: "routing",
-    version: 1,
-    sql: include_str!("schema.sql"),
-}];
+pub(super) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        module: "routing",
+        version: 1,
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        module: "routing",
+        version: 2,
+        sql: include_str!("due.sql"),
+    },
+];
+
+/// How long routing may take to answer a request for an admission, the first
+/// or a renewal. The setting paces renewals only: a short wait between them
+/// must not refuse a job whose first answer is merely slow.
+pub(super) const ADMISSION_ANSWER: Duration = Duration::from_secs(5);
+
+const BY_ADMISSION: &str = "SELECT state FROM routing_admissions WHERE admission_id = ?1";
+const BY_JOB: &str = "SELECT state FROM routing_admissions WHERE job_id = ?1";
+const OPEN: &str = "SELECT admission_id, job_id FROM routing_admissions
+    WHERE released = 0 ORDER BY admission_id";
+const NEXT_DUE_MS: &str = "SELECT CAST(min(due_ms) AS INTEGER) FROM routing_admissions";
+/// All admissions due at the earliest time, if that time has come.
+const DUE: &str = "SELECT state FROM routing_admissions
+    WHERE due_ms = (SELECT min(due_ms) FROM routing_admissions) AND due_ms <= ?1";
+#[cfg(test)]
+pub(super) const QUERIES: [&str; 5] = [BY_ADMISSION, BY_JOB, OPEN, NEXT_DUE_MS, DUE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionState {
@@ -111,6 +135,22 @@ impl Admission {
         // Leave its lapse armed rather than spinning at the same clock tick.
         self.renew_at_ms = (validity.saturating_sub(now) > 1).then(|| now + (validity - now) / 2);
     }
+    /// When something is next due, and what: 0 expiry, 1 renewal, 2 finish,
+    /// 3 waiting reports. Several due at the same time go in that order. The
+    /// `due_ms` column holds the same time.
+    fn due(&self) -> Option<(u64, u8)> {
+        if self.released() {
+            return self.finish_due_ms.map(|due| (due, 2));
+        }
+        [
+            Some((self.validity(), 0)),
+            self.renew_at_ms.map(|due| (due, 1)),
+            self.waiting_due_ms.map(|due| (due, 3)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
     fn lapse_failure(&self) -> Failure {
         if let Some(code) = &self.last_routing_code {
             Failure::new(
@@ -174,21 +214,42 @@ impl Routing {
         self.work.get().and_then(Weak::upgrade).ok_or_else(storage)
     }
 
-    fn rows(&self) -> Result<Vec<Admission>, Refusal> {
+    fn read(&self, query: &str, key: impl ToSql) -> Result<Vec<Admission>, Refusal> {
         let store = self.store.lock().map_err(|_| storage())?;
         let mut statement = store
             .connection()
-            .prepare("SELECT state FROM routing_admissions ORDER BY admission_id")
+            .prepare_cached(query)
             .map_err(|_| storage())?;
-        let values = statement
-            .query_map([], |row| row.get::<_, String>(0))
+        let states = statement
+            .query_map([key], |row| row.get::<_, String>(0))
             .map_err(|_| storage())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| storage())?;
-        values
-            .into_iter()
-            .map(|value| serde_json::from_str(&value).map_err(|_| storage()))
+        drop(statement);
+        drop(store);
+        states
+            .iter()
+            .map(|state| serde_json::from_str(state).map_err(|_| storage()))
             .collect()
+    }
+
+    fn admission(&self, admission_id: &str) -> Result<Option<Admission>, Refusal> {
+        Ok(self.read(BY_ADMISSION, admission_id)?.pop())
+    }
+
+    /// The admission and job ids of every admission that isn't released.
+    fn open(&self) -> Result<Vec<(String, String)>, Refusal> {
+        let store = self.store.lock().map_err(|_| storage())?;
+        let mut statement = store
+            .connection()
+            .prepare_cached(OPEN)
+            .map_err(|_| storage())?;
+        let open = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| storage())?
+            .collect::<Result<_, _>>()
+            .map_err(|_| storage())?;
+        Ok(open)
     }
 
     fn insert(&self, admission: &Admission) -> Result<(), Refusal> {
@@ -235,9 +296,8 @@ impl Routing {
         }
         let _gate = self.gate.lock().await;
         let row = self
-            .rows()?
-            .into_iter()
-            .find(|row| row.request.conversation_key == job_id)
+            .read(BY_JOB, job_id)?
+            .pop()
             .ok_or_else(|| refusal("admission_lapsed", RefusalClass::Transient))?;
         if row.lapsed || row.released() || self.clock.now_ms() >= row.validity() {
             let failure = row.lapse_failure();
@@ -253,26 +313,24 @@ impl Routing {
     }
 
     async fn call_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
-        tokio::time::timeout(
-            Duration::from_millis(self.renewal_retry_ms),
-            self.peer.account_for(request),
-        )
-        .await
-        .unwrap_or_else(|_| Err(unavailable()))
-        .map_err(|mut error| {
-            if error.code == "routing_refused" {
-                if let Some(until) = ["until_ms", "reset_at_ms"].iter().find_map(|key| {
-                    error
-                        .detail
-                        .members
-                        .get(*key)
-                        .and_then(|value| value.as_u64())
-                }) {
-                    error.detail.retry_after_ms = Some(until.saturating_sub(self.clock.now_ms()));
+        tokio::time::timeout(ADMISSION_ANSWER, self.peer.account_for(request))
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+            .map_err(|mut error| {
+                if error.code == "routing_refused" {
+                    if let Some(until) = ["until_ms", "reset_at_ms"].iter().find_map(|key| {
+                        error
+                            .detail
+                            .members
+                            .get(*key)
+                            .and_then(|value| value.as_u64())
+                    }) {
+                        error.detail.retry_after_ms =
+                            Some(until.saturating_sub(self.clock.now_ms()));
+                    }
                 }
-            }
-            error
-        })
+                error
+            })
     }
 
     async fn call_observe(
@@ -280,7 +338,7 @@ impl Routing {
         request: AccountObserveRequest,
     ) -> Result<AccountObserveAnswer, Refusal> {
         tokio::time::timeout(
-            Duration::from_millis(self.renewal_retry_ms),
+            Duration::from_millis(REPORT_WAIT_MS),
             self.peer.account_observe(request),
         )
         .await
@@ -357,7 +415,7 @@ impl Routing {
     fn retry_due(&self, row: &Admission, wait: Option<u64>) -> Option<u64> {
         self.clock
             .now_ms()
-            .checked_add(wait.unwrap_or(self.renewal_retry_ms))
+            .checked_add(wait.unwrap_or(REPORT_WAIT_MS))
             .filter(|due| *due < row.validity())
     }
 
@@ -405,7 +463,7 @@ impl Routing {
     fn report_due(&self, wait: Option<u64>) -> u64 {
         self.clock
             .now_ms()
-            .saturating_add(wait.unwrap_or(self.renewal_retry_ms))
+            .saturating_add(wait.unwrap_or(REPORT_WAIT_MS))
     }
 
     /// Sends a report that belongs before the finish. One that routing can't take
@@ -456,7 +514,7 @@ impl Routing {
         // because the describe was missing. The describe and the report share
         // one bounded attempt, so a routing that never answers costs no more
         // time than the report alone did.
-        let refused = tokio::time::timeout(Duration::from_millis(self.renewal_retry_ms), async {
+        let refused = tokio::time::timeout(Duration::from_millis(REPORT_WAIT_MS), async {
             self.peer.capability_groups().await;
             if !self.peer.supports_account_observe_success() {
                 return None;
@@ -495,7 +553,11 @@ impl Routing {
             .filter(|due| *due < row.validity());
         row.renewal_retry_at_ms = now.checked_add(self.renewal_retry_ms);
         self.save(row)?;
-        match self.call_for(request).await {
+        let renewed = self
+            .call_for(request)
+            .await
+            .and_then(|answer| check_renewal(&row.answer, answer));
+        match renewed {
             Ok(mut answer) if self.clock.now_ms() < row.validity() => {
                 answer.admission.id = row.request.admission_id.clone();
                 row.answer = answer;
@@ -534,62 +596,52 @@ impl Routing {
 
     async fn reconcile(&self, startup: bool) -> Result<(), Refusal> {
         let work = self.work()?;
-        for row in self.rows()? {
-            if row.released() {
-                continue;
-            }
+        for (admission_id, job_id) in self.open()? {
             // Jobs may await routing while accepting work. Never hold the
             // coordinator mutex while calling into the job owner.
-            let state = work.admission_state(&row.request.conversation_key).await?;
-            let _gate = self.gate.lock().await;
-            let Some(mut row) = self
-                .rows()?
-                .into_iter()
-                .find(|current| current.request.admission_id == row.request.admission_id)
-            else {
-                // Deleted with its job, so another caller already released it.
-                continue;
-            };
-            if row.released() {
+            let state = work.admission_state(&job_id).await?;
+            if state != AdmissionState::Terminal && !(startup && state == AdmissionState::Missing) {
                 continue;
             }
-            if state == AdmissionState::Terminal || (startup && state == AdmissionState::Missing) {
+            let _gate = self.gate.lock().await;
+            // Another caller may have released it meanwhile, or deleted it with
+            // its job.
+            if let Some(mut row) = self.admission(&admission_id)?.filter(|row| !row.released()) {
                 self.release(&mut row, self.clock.now_ms())?;
             }
         }
         Ok(())
     }
 
-    fn timer(&self) -> Result<Option<(u64, u8, String)>, Refusal> {
+    fn next_due_ms(&self) -> Result<Option<u64>, Refusal> {
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .prepare_cached(NEXT_DUE_MS)
+            .and_then(|mut statement| statement.query_row([], |row| read_optional_u64(row, 0)))
+            .map_err(|_| storage())
+    }
+
+    /// The admission to act on first at `now`, and what is due for it.
+    fn next_due(&self, now: u64) -> Result<Option<(u8, Admission)>, Refusal> {
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
         Ok(self
-            .rows()?
+            .read(DUE, now)?
             .into_iter()
-            .flat_map(|row| {
-                let id = row.request.admission_id.clone();
-                if row.released() {
-                    vec![row.finish_due_ms.map(|due| (due, 2, id))]
-                } else {
-                    vec![
-                        Some((row.validity(), 0, id.clone())),
-                        row.renew_at_ms.map(|due| (due, 1, id.clone())),
-                        row.waiting_due_ms.map(|due| (due, 3, id)),
-                    ]
-                }
+            .filter_map(|row| {
+                let (due, kind) = row.due()?;
+                Some(((due, kind, row.request.admission_id.clone()), row))
             })
-            .flatten()
-            .min())
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|((_, kind, _), row)| (kind, row)))
     }
 
     async fn fire(&self, now: u64) -> Result<bool, Refusal> {
         let gate = self.gate.lock().await;
-        let Some((_, kind, id)) = self.timer()?.filter(|(due, _, _)| *due <= now) else {
+        let Some((kind, mut row)) = self.next_due(now)? else {
             return Ok(false);
         };
-        let mut row = self
-            .rows()?
-            .into_iter()
-            .find(|row| row.request.admission_id == id)
-            .ok_or_else(storage)?;
         // Downtime can leave an old renewal timer ahead of an already expired
         // pin. Expiry wins: renewing now would revive work using a stale decision.
         let kind = if !row.released() && now >= row.validity() {
@@ -616,19 +668,16 @@ impl Routing {
                         .await?;
                 }
                 let _gate = self.gate.lock().await;
-                let current = self
-                    .rows()?
-                    .into_iter()
-                    .find(|current| current.request.admission_id == row.request.admission_id);
-                let Some(current) = current else {
+                // Another lapse callback or the completing attempt may already
+                // have released the admission while the job transition ran, or
+                // it was deleted with its job.
+                let Some(current) = self
+                    .admission(&row.request.admission_id)?
+                    .filter(|row| !row.released())
+                else {
                     return Ok(true);
                 };
                 row = current;
-                // Another lapse callback or the completing attempt may already
-                // have released the admission while the job transition ran.
-                if row.released() {
-                    return Ok(true);
-                }
                 self.release(&mut row, now)?;
                 self.deliver_finish(&mut row, now).await?;
             }
@@ -658,11 +707,7 @@ impl RoutingService for Routing {
             return Err(unavailable());
         }
         let _gate = self.gate.lock().await;
-        let mut row = self
-            .rows()?
-            .into_iter()
-            .find(|row| row.request.admission_id == admission_id)
-            .ok_or_else(storage)?;
+        let mut row = self.admission(admission_id)?.ok_or_else(storage)?;
         row.served_at_ms.get_or_insert_with(|| self.clock.now_ms());
         self.save(&row)
     }
@@ -697,11 +742,7 @@ impl RoutingService for Routing {
             return Err(refusal("invalid_params", RefusalClass::Permanent));
         }
         request.hold_wait_max_s = Some(0);
-        if let Some(row) = self
-            .rows()?
-            .into_iter()
-            .find(|row| row.request.admission_id == request.admission_id)
-        {
+        if let Some(row) = self.admission(&request.admission_id)? {
             if !row.request.same_body(&request)
                 || row.released()
                 || row.lapsed
@@ -747,11 +788,8 @@ impl RoutingService for Routing {
             return Err(unavailable());
         }
         let _gate = self.gate.lock().await;
-        let mut row = self
-            .rows()?
-            .into_iter()
-            .find(|row| request.admission_id.as_ref() == Some(&row.request.admission_id))
-            .ok_or_else(storage)?;
+        let admission_id = request.admission_id.as_deref().ok_or_else(storage)?;
+        let mut row = self.admission(admission_id)?.ok_or_else(storage)?;
         if request.kind == ObserveKind::RunFinished {
             if row.run_finished_answered {
                 return row.finish_answer.ok_or_else(storage);
@@ -822,7 +860,7 @@ impl RoutingService for Routing {
             return Ok(None);
         }
         let _gate = self.gate.lock().await;
-        Ok(self.timer()?.map(|(due, _, _)| due))
+        self.next_due_ms()
     }
     async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
         let stopped = self.lease()?;
