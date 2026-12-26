@@ -734,9 +734,9 @@ async fn expired_objects_go_in_batches_and_take_nothing_else_along() {
 async fn a_batch_of_large_objects_ends_before_its_row_limit() {
     let f = Fixture::new();
     f.complete().await;
-    let large = vec![0; BATCH_BYTES as usize / 4 + 1];
+    f.now(1);
+    let large = vec![0_u8; BATCH_BYTES as usize / 4 + 1];
     for _ in 0..5 {
-        f.now(1);
         f.store_bytes(&large, StoredFor::Input).await;
     }
     f.service.fire_timer(RETENTION_MS + 1).await.unwrap();
