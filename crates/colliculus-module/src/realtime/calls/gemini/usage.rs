@@ -158,6 +158,31 @@ fn read_with(
     (seconds.chain(tokens).collect(), incomplete)
 }
 
+/// How much longer than the call the phone may have been connected to Google: it
+/// connects a moment before it can report the call as started.
+const CONNECTED_EARLIER_MS: u64 = 5_000;
+
+/// The seconds come from Google, but through the phone, and a wrong number would
+/// reach a spending limit too early. Nobody is connected for longer than the call
+/// lasted, so more than that is cut and the record marked incomplete.
+pub(super) fn cap_seconds(
+    (mut measurements, mut incomplete): (Vec<Measurement>, bool),
+    call_ms: u64,
+) -> (Vec<Measurement>, bool) {
+    let most = call_ms
+        .saturating_add(CONNECTED_EARLIER_MS)
+        .saturating_mul(1_000_000);
+    for measurement in &mut measurements {
+        if measurement.unit == Unit::Second
+            && decimal_nanos(&measurement.quantity).is_none_or(|nanos| nanos > most)
+        {
+            measurement.quantity = seconds(most);
+            incomplete = true;
+        }
+    }
+    (measurements, incomplete)
+}
+
 /// Whether the camera was on, or `None` when the reports don't say. Counted
 /// pictures prove that it was. That it was not needs the vendor's final
 /// total, split by kind, with nothing in it but text and sound.
@@ -365,8 +390,13 @@ fn nanos(seconds: Option<serde_json::Number>) -> Option<u64> {
     let value = seconds.as_f64().filter(|value| *value >= 0.0)?;
     // Printing gives the shortest decimal that reads back as the same number,
     // which is the one Google sent, and never an exponent.
-    let decimal = value.to_string();
-    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    decimal_nanos(&value.to_string())
+}
+
+/// A plain decimal count of seconds as nanoseconds. Digits after the ninth decimal
+/// are dropped; `None` if it's no such number or too large.
+fn decimal_nanos(decimal: &str) -> Option<u64> {
+    let (whole, fraction) = decimal.split_once('.').unwrap_or((decimal, ""));
     let fraction = &fraction[..fraction.len().min(9)];
     whole
         .parse::<u64>()

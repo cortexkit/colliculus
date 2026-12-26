@@ -5,6 +5,7 @@ use colliculus_core::{
     realtime::GeminiEnd,
 };
 use colliculus_engines::gemini_live::LiveModel;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// How often a running call looks for a withdrawn catalog.
 const TRUST_CHECK: Duration = Duration::from_secs(1);
@@ -13,6 +14,12 @@ const TRUST_CHECK: Duration = Duration::from_secs(1);
 /// write of the store again. The store is our own, so this has nothing to do
 /// with how often routing may be asked to renew a permission.
 pub(in crate::realtime::calls) const STORE_RETRY: Duration = Duration::from_secs(1);
+
+/// How long nothing may happen on a call before this computer ends it. The phone
+/// ends a silent call after a minute; this is for a phone that doesn't. Even while
+/// people talk, minutes can pass before the phone reports a finished line, so this
+/// waits much longer.
+const SILENCE_MS: u64 = 300_000;
 
 pub(in crate::realtime::calls) struct GeminiLive {
     pub(super) model: LiveModel,
@@ -30,6 +37,7 @@ pub(in crate::realtime::calls) struct GeminiLive {
     pub(super) renewed: Notify,
     pub(super) renewing: RenewalGate,
     pub(super) extending: tokio::sync::Mutex<()>,
+    active_at_ms: AtomicU64,
 }
 
 impl GeminiLive {
@@ -40,6 +48,7 @@ impl GeminiLive {
         call_id: String,
         fork: Arc<call_fork::CallFork>,
         renewing: RenewalGate,
+        now_ms: u64,
     ) -> Self {
         Self {
             model,
@@ -56,7 +65,13 @@ impl GeminiLive {
             renewed: Notify::new(),
             renewing,
             extending: tokio::sync::Mutex::new(()),
+            active_at_ms: AtomicU64::new(now_ms),
         }
+    }
+
+    /// Something was said, or the voice or the agent did something.
+    pub(super) fn active(&self, now_ms: u64) {
+        self.active_at_ms.store(now_ms, Relaxed);
     }
 
     pub(super) fn finish(&self, answer: &CallEndedAnswer, at_ms: u64) {
@@ -84,6 +99,7 @@ impl Calls {
         tokio::join!(
             self.watch_gemini_lapse(&record, &live),
             self.watch_gemini_trust(&record, &live),
+            self.watch_gemini_silence(&record, &live),
             observations.start(&record, live.started.clone()),
             self.extend_gemini_hold(&record, &live, hold)
         );
@@ -130,6 +146,29 @@ impl Calls {
                     .commit_gemini_end(record, GeminiEnd::CatalogWithdrawn(failure))
                     .is_ok()
                 {
+                    return;
+                }
+                delay = STORE_RETRY;
+            }
+            tokio::select! {
+                biased;
+                _ = live.stopped() => return,
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+    }
+
+    async fn watch_gemini_silence(self: &Arc<Self>, record: &Record, live: &GeminiLive) {
+        loop {
+            let until = live.active_at_ms.load(Relaxed).saturating_add(SILENCE_MS);
+            let mut delay = Duration::from_millis(until.saturating_sub(self.now()));
+            if delay.is_zero() {
+                if self.commit_gemini_end(record, GeminiEnd::Silence).is_ok() {
+                    tracing::info!(
+                        call_id = live.call_id,
+                        code = "silence",
+                        "Gemini call ended"
+                    );
                     return;
                 }
                 delay = STORE_RETRY;

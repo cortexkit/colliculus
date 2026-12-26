@@ -2,7 +2,7 @@ use super::super::{
     claims::{check_protocol, check_same_call, TokenInput},
     *,
 };
-use super::{front::LiveFront, renewal::RenewalGate};
+use super::{front::LiveFront, renewal::RenewalGate, STORE_RETRY};
 use colliculus_core::{
     budget::LiveHold,
     realtime::{call_record_id, GeminiBinding, GeminiPass, GeminiPendingEnd, GeminiSetup},
@@ -15,6 +15,9 @@ use colliculus_engines::{
 };
 use cortexkit_role_media::usage::UsageCaller;
 use cortexkit_role_routing::account::AccountPin;
+
+/// How often a call that hasn't started looks at its bound.
+const PENDING_CHECK: Duration = Duration::from_secs(1);
 
 pub(in crate::realtime::calls) struct PendingResources {
     /// The trust period the call's vendor address was read in.
@@ -368,8 +371,14 @@ impl Calls {
         if written.as_ref().map_or(true, |r| r.terminal) {
             let pass = GeminiPass::new(minted.revoke_id.expose(), minted.vendor_expires_at_ms)
                 .ok_or_else(storage)?;
-            self.revoke_gemini_pass(record, interaction_id, engine.as_ref(), &pass)
-                .await;
+            let (service, record, engine) = (self.clone(), record.clone(), engine.clone());
+            let interaction_id = interaction_id.to_owned();
+            // The phone's answer doesn't wait for a revoke that may need several tries.
+            self.spawn(async move {
+                service
+                    .revoke_gemini_pass(&record, &interaction_id, engine.as_ref(), &pass)
+                    .await;
+            });
         }
         self.check_gemini_spend_bound(&written?, engine)?;
         let expires_at_ms = minted.expires_at_ms;
@@ -545,13 +554,13 @@ impl Calls {
         Ok(())
     }
 
-    /// Ends the call when its admission lapses before `call_started`. Each repeat
-    /// can move that moment, so the bound is read again whenever it is reached.
+    /// Ends the call when its admission lapses, or its time to start runs out,
+    /// before `call_started`. A repeat puts the first moment off and the first pass
+    /// sets the second, so the bound is read again each time.
     fn watch_gemini_pending(self: &Arc<Self>, record: &Record, engine: Arc<dyn GeminiLiveEngine>) {
         let record = record.clone();
         let service = self.clone();
         self.spawn(async move {
-            let mut bound = record.admission.pin.admission_valid_until_ms;
             loop {
                 if !service
                     .gemini_pending
@@ -561,18 +570,12 @@ impl Calls {
                 {
                     return;
                 }
-                if service.now() >= bound {
-                    match service.check_gemini_pending(&record, &engine) {
-                        Ok(renewed) => bound = renewed,
-                        Err(error) if error.code == "storage_unavailable" => {}
-                        Err(_) => return,
-                    }
-                }
-                let wait = match bound.saturating_sub(service.now()) {
-                    0 => 1_000,
-                    left => left.min(1_000),
+                let wait = match service.check_gemini_pending(&record, &engine) {
+                    Ok(bound) => Duration::from_millis(bound.saturating_sub(service.now())),
+                    Err(error) if error.code == "storage_unavailable" => STORE_RETRY,
+                    Err(_) => return,
                 };
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                tokio::time::sleep(wait.min(PENDING_CHECK)).await;
             }
         });
     }
@@ -598,8 +601,9 @@ fn pending_bound(record: &Record) -> Result<u64, Refusal> {
     Ok(bound)
 }
 
-/// When the call's permission ends, from routing's latest answer. A request that
-/// is being answered while the call ends learns whether a lapse ended it.
+/// When the call ends unless its permission is renewed or, before `call_started`,
+/// the call starts. A request that is being answered while the call ends learns
+/// whether a lapse ended it.
 pub(super) fn gemini_bound(record: &Record) -> Result<u64, Refusal> {
     if record.terminal {
         return Err(
@@ -615,10 +619,11 @@ pub(super) fn gemini_bound(record: &Record) -> Result<u64, Refusal> {
 
 /// Routing names two times: one for work that has not started, one for running work.
 pub(super) fn pin_bound(record: &Record, pin: &AccountPin) -> Result<u64, Refusal> {
-    Ok(if binding(record)?.attached.is_some() {
+    let binding = binding(record)?;
+    Ok(if binding.attached.is_some() {
         pin.lease_valid_until_ms
     } else {
-        pin.admission_valid_until_ms
+        binding.unstarted_until_ms(pin.admission_valid_until_ms)
     })
 }
 

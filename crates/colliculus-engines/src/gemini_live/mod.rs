@@ -3,10 +3,10 @@
 use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
-use cortexkit_role_media::{realtime::CallReportBody, usage::Measurement};
+use cortexkit_role_media::{errors::RefusalClass, realtime::CallReportBody, usage::Measurement};
 use reqwest::Client;
 
-use crate::engine::{realtime::VoiceTool, EngineCredential, EngineFailure};
+use crate::engine::{realtime::VoiceTool, ClassifiedOutcome, EngineCredential, EngineFailure};
 
 mod cancel;
 mod wire;
@@ -238,9 +238,26 @@ pub trait GeminiLiveEngine: Send + Sync {
         request: InteractionRequest<'_>,
         revoke_id: &RevokeId,
     ) -> Result<(), EngineFailure>;
-    /// A single attempt. Only `Busy` permits a later retry; any error ends the duty.
+    /// A single attempt. After `Busy`, and after an error that isn't Google's
+    /// refusal ([`is_refusal`]), the caller tries again later.
     async fn cancel(&self, request: InteractionRequest<'_>)
         -> Result<CancelOutcome, EngineFailure>;
+}
+
+/// Whether Google clearly refused a request. A timeout, a lost connection, a rate
+/// limit or trouble on Google's side is no refusal: the same request may succeed
+/// later.
+pub fn is_refusal(failure: &EngineFailure) -> bool {
+    match failure {
+        EngineFailure::Classified { outcome, .. } => matches!(
+            outcome,
+            ClassifiedOutcome::Refused
+                | ClassifiedOutcome::CredentialInvalid
+                | ClassifiedOutcome::Billing
+        ),
+        EngineFailure::NoConnection(_) => false,
+        EngineFailure::Passthrough(failure) => failure.class == RefusalClass::Permanent,
+    }
 }
 
 pub type UsageReader = fn(&[CallReportBody]) -> (Vec<Measurement>, bool);

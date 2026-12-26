@@ -125,6 +125,7 @@ impl Calls {
         if !(1..=256).contains(&request.tool_call_id.len()) {
             return Err(super::super::super::audio::invalid("tool_call_id"));
         }
+        live.active(self.now());
         let tool = Tool::parse(live.model, &request);
         let deadline =
             received + Duration::from_millis(15_000_u64.saturating_sub(request.elapsed_ms));

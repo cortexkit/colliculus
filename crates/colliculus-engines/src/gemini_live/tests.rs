@@ -285,6 +285,56 @@ async fn mint_revokes_a_reply_with_any_other_expiry_by_suffix_only() {
 }
 
 #[tokio::test]
+async fn stopping_and_revoking_fail_for_good_only_after_a_clear_refusal() {
+    for (status, refused) in [
+        (400, true),
+        (401, true),
+        (403, true),
+        (408, false),
+        (429, false),
+        (500, false),
+        (503, false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{}/live", interactions())))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (base, credential) = (base(&server), credential(HEADER));
+        let engine = GeminiLive::new(TIMEOUT);
+        let error = engine
+            .cancel(interaction(&base, &credential))
+            .await
+            .unwrap_err();
+        assert_eq!(is_refusal(&error), refused, "cancel {status}");
+        let revoke_id = RevokeId::from_suffix(&suffix()).unwrap();
+        let error = engine
+            .revoke(interaction(&base, &credential), &revoke_id)
+            .await
+            .unwrap_err();
+        assert_eq!(is_refusal(&error), refused, "revoke {status}");
+    }
+
+    // Nobody listens there any more.
+    let base = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1beta/", listener.local_addr().unwrap())
+    };
+    let error = GeminiLive::new(TIMEOUT)
+        .cancel(interaction(&base, &credential(HEADER)))
+        .await
+        .unwrap_err();
+    assert!(!is_refusal(&error));
+}
+
+#[tokio::test]
 async fn elapsed_admission_and_disallowed_host_send_nothing() {
     let server = MockServer::start().await;
     let base = base(&server);

@@ -153,6 +153,7 @@ impl RealtimeStore {
                 hold_id: setup.hold_id,
                 interaction_id: None,
                 passes: Vec::new(),
+                first_pass_at_ms: None,
                 attached: None,
                 renewal_attempt: 0,
                 end_reason: None,
@@ -427,10 +428,11 @@ impl RealtimeStore {
             if record.terminal {
                 return Err(refuse("call_id_reuse"));
             }
-            if now_ms >= record.admission.pin.admission_valid_until_ms {
+            let admitted_until_ms = record.admission.pin.admission_valid_until_ms;
+            let binding = gemini(record)?;
+            if now_ms >= binding.unstarted_until_ms(admitted_until_ms) {
                 return Err(refuse("token_call_mismatch"));
             }
-            let binding = gemini(record)?;
             if binding.attached.is_some() {
                 return Err(refuse("call_id_reuse"));
             }
@@ -516,6 +518,7 @@ impl RealtimeStore {
             if !binding.passes.contains(&pass) {
                 binding.passes.push(pass);
             }
+            binding.first_pass_at_ms.get_or_insert(now_ms);
             Ok(())
         })
     }
@@ -861,7 +864,10 @@ impl RealtimeStore {
                 let reached = replies.peek().is_some();
                 if replies.any(|reply| reply.is_final) {
                     check.answered += 1;
-                } else if reached || send.frozen_state() == GeminiHandOffState::Passed {
+                } else if reached
+                    || (send.state != GeminiHandOffState::Unconfirmed
+                        && send.frozen_state() == GeminiHandOffState::Passed)
+                {
                     check.open += 1;
                 } else if send.frozen_state() != GeminiHandOffState::Failed {
                     check.unconfirmed += 1;
@@ -949,17 +955,19 @@ impl RealtimeStore {
 
     /// The caller that commits owns teardown. A lapse may lose to a renewal;
     /// a phone end never reapplies final reports after the first commit.
+    /// `read_usage` gets the applied reports and how long the call lasted.
     pub fn end_attached_gemini(
         &self,
         record_id: &str,
         cause: GeminiEnd<'_>,
         now_ms: u64,
-        read_usage: impl FnOnce(&[CallReportBody]) -> (Vec<Measurement>, bool),
+        read_usage: impl FnOnce(&[CallReportBody], u64) -> (Vec<Measurement>, bool),
     ) -> Result<Option<(Record, bool)>, Refusal> {
         self.usage_transaction(|tx| {
             let mut record = by_id(tx, record_id)?;
             let terminal = record.terminal;
             let bound = record.admission.pin.lease_valid_until_ms;
+            let call_ms = now_ms.saturating_sub(record.usage.started_at_ms);
             let binding = gemini(&mut record)?;
             if binding.attached.is_none() {
                 return Err(invalid());
@@ -991,9 +999,10 @@ impl RealtimeStore {
                 GeminiEnd::Lapse(failure)
                 | GeminiEnd::SpendLimit(failure)
                 | GeminiEnd::CatalogWithdrawn(failure) => Some(failure),
+                GeminiEnd::Silence => None,
                 GeminiEnd::Restart => Some(restarted_call()),
             };
-            let (measurements, incomplete) = read_usage(&binding.reports);
+            let (measurements, incomplete) = read_usage(&binding.reports, call_ms);
             let mut answer = CallEndedAnswer::new(
                 binding
                     .attached

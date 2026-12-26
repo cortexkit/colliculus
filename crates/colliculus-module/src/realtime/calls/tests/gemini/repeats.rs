@@ -9,6 +9,7 @@ use crate::{
     budget::tests::Fake as BudgetFake,
     peers::{fake::RoutingPeerFake, PeerError, PeerTransport, RoutingClient},
 };
+use colliculus_core::realtime::GeminiPendingEnd;
 use colliculus_engines::gemini_live::LiveModel;
 use std::collections::VecDeque;
 
@@ -395,18 +396,16 @@ async fn repeats_alone_keep_a_call_that_has_not_started_until_the_latest_bound()
     let route = Route::install(&mut f, false, VecDeque::new());
     f.f.routing.set_admission_ttl_ms(60_000);
     f.token(request()).await.unwrap();
-    for repeat in 1..=4 {
-        set_clock(&f, NOW + repeat * 45_000);
-        f.token(request()).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let row = f.vendor.row();
-        assert!(!row.terminal);
-        // The fixture's routing gives waiting work ten seconds less than running work.
-        assert_eq!(
-            row.admission.pin.admission_valid_until_ms,
-            f.f.calls.now() + 50_000
-        );
-    }
+    set_clock(&f, NOW + 45_000);
+    f.token(request()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let row = f.vendor.row();
+    assert!(!row.terminal);
+    // The fixture's routing gives waiting work ten seconds less than running work.
+    assert_eq!(
+        row.admission.pin.admission_valid_until_ms,
+        f.f.calls.now() + 50_000
+    );
     let bound = f.vendor.row().admission.pin.admission_valid_until_ms;
     set_clock(&f, bound - 1);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -414,12 +413,51 @@ async fn repeats_alone_keep_a_call_that_has_not_started_until_the_latest_bound()
     set_clock(&f, bound);
     until(|| !f.vendor.row().cleanup_pending).await;
     assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
-    assert_eq!(route.renewals.lock().unwrap().len(), 4);
+    assert_eq!(route.renewals.lock().unwrap().len(), 1);
     let answer = f.f.calls.store.call_ended_answer(PRINCIPAL, CALL).unwrap();
     assert!(answer.unwrap().failure.is_none());
     assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
     assert_eq!(f.usage_count(), 0);
     f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_repeat_keeps_a_call_that_never_starts_past_two_minutes() {
+    const LIMIT: u64 = 120_000;
+    for starts in [false, true] {
+        let mut f = TokenFixture::new(1, BudgetFake::new([allow(), allow()]));
+        Route::install(&mut f, false, VecDeque::new());
+        f.f.routing.set_admission_ttl_ms(60_000);
+        let mut pass = f.token(request()).await.unwrap();
+        for at in [45_000, 90_000, LIMIT - 1_000] {
+            set_clock(&f, NOW + at);
+            pass = f.token(request()).await.unwrap();
+        }
+        assert_eq!(pass.expires_at_ms, NOW + LIMIT);
+        if starts {
+            attach(&f, &pass).await;
+        }
+        set_clock(&f, NOW + LIMIT - 1);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!f.vendor.row().terminal);
+
+        set_clock(&f, NOW + LIMIT);
+        if starts {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            f.token(request()).await.unwrap();
+            assert!(!f.vendor.row().terminal);
+        } else {
+            until(|| !f.vendor.row().cleanup_pending && f.vendor.row().terminal).await;
+            assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+            assert_eq!(
+                binding(&f.vendor.row()).end_reason,
+                Some(GeminiPendingEnd::AdmissionLapsed)
+            );
+            assert_eq!(f.lane.in_use(), 0);
+            assert_eq!(f.usage_count(), 0);
+        }
+        f.f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test]

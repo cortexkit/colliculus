@@ -461,6 +461,53 @@ async fn gemini_handoff_commit_allows_the_outstanding_receipt_but_prevents_a_new
 }
 
 #[tokio::test(start_paused = true)]
+async fn gemini_says_when_nobody_can_tell_whether_a_request_it_passed_on_arrived() {
+    const DOUBT: &str = "[your full self may not have got the request you passed on; the person \
+                         didn't say this and hasn't heard it: tell them now]\n\
+                         Delivery not confirmed.";
+    for model in LiveModel::ALL {
+        let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
+        let runner = runner(&mut f, vec![], true);
+        attach(&f).await;
+        let calls = &f.f.calls;
+        let mut events = calls
+            .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
+            .unwrap()
+            .events;
+        person_line(&f);
+        // The runner takes the request, and later doesn't know what became of it.
+        runner.script("session.send", vec![receipt("pending")]);
+        let lost = json!({"state":"active","delivered":{"as":"unknown"}});
+        runner.script("session.send_status", vec![RunnerReply::Answer(lost)]);
+        assert!(!tool(calls, "first", 0).await.is_error);
+        assert_eq!(events.recv().await.unwrap().tool, Some(WatchTool::HandOff));
+        until(|| handoffs(&f)[0].state == State::Unconfirmed).await;
+        if model == LiveModel::Duplex1 {
+            let request = ToolCallRequest::new(
+                CALL.into(),
+                "check".into(),
+                WatchTool::new("check_replies"),
+                json!({}),
+                0,
+            );
+            assert_eq!(
+                calls
+                    .gemini_tool_call(PRINCIPAL, request)
+                    .await
+                    .unwrap()
+                    .result,
+                "No answer yet. It isn't confirmed that the request was passed on."
+            );
+            assert!(events.try_recv().is_err());
+        } else {
+            assert_eq!(events.recv().await.unwrap().text.as_deref(), Some(DOUBT));
+        }
+        assert_eq!(sends(&runner).len(), 1, "it must not arrive twice");
+        calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn gemini_takes_back_a_request_that_never_got_in() {
     const NO_ROOM: &str = "It didn't reach your full self, because your account has no room \
                            right now. The person can ask again later.";
