@@ -695,6 +695,8 @@ async fn a_call_that_ends_after_the_credit_ran_out_says_so_and_tells_routing_onc
         vendor_error(&f, code);
         // What the person says into the silence doesn't show that the voice works.
         heard(&f, "are you there", 500, 900);
+        // A lost connection drops the events that nobody has read yet.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         match end {
             End::Closed(reason) => vendor_closed(&f, reason, final_usage("12")),
             End::Lost => {
