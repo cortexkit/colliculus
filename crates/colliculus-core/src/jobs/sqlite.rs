@@ -1519,7 +1519,7 @@ impl Jobs {
                 .request(request_id.clone(), estimate, request.decision_id.clone())
                 .with_key(budget.only_key(&engine.provider, &binding.account_provider));
             question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
-            let verdict = budget.check(asked).await;
+            let verdict = budget.check_again(asked, had_pending).await;
             if let Ok(Approval::Allowed(Some(hold))) = &verdict {
                 reservation = Some(budget.reservation(Some(hold.clone())));
             }
@@ -1529,7 +1529,9 @@ impl Jobs {
                 if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some())
                 {
                     key.remember(&store, Some(&id), &request_id, estimate, now)?;
-                } else if had_pending {
+                } else if had_pending
+                    && !matches!(verdict, Err(budget::CheckRefusal::CardUnanswered))
+                {
                     // A resolved card has been used. A later refusal must not
                     // tie the caller to the old decision after the period resets.
                     key.forget(&store)?;

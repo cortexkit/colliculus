@@ -381,6 +381,7 @@ async fn gemini_transferred_hold_extends_without_releasing_on_its_own() {
         LiveHold::start(
             &budget,
             Attribution::default().request(id.into(), Some(10), None),
+            false,
         )
     };
     let mut hold = reserve("durable-request").await.unwrap();

@@ -28,9 +28,9 @@ pub(super) struct PendingBudget {
 
 impl PendingBudget {
     /// The estimate to repeat the question with. The Spending Tracker refuses a
-    /// repeat whose estimate was added, removed or changed, and work proceeds
-    /// unchecked after such a refusal, past the open card. So the first
-    /// question's estimate is used again, whatever the price is now.
+    /// repeat whose estimate was added, removed or changed, and the approval
+    /// could then never be used. So the first question's estimate is used again,
+    /// whatever the price is now.
     ///
     /// A negative value marks a row written by a build that didn't record the
     /// estimate. Those builds always sent one, and sent 0 when they knew no
@@ -143,12 +143,12 @@ impl<'a> PendingKey<'a> {
             request.request_id = pending.request_id;
         }
         let (id, estimate) = (request.request_id.clone(), request.estimate);
-        let verdict = LiveHold::start(budget, request).await;
+        let verdict = LiveHold::start(budget, request, had_pending).await;
         let store = store.lock().map_err(|_| storage())?;
         let now = clock.now_ms();
         if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {
             self.remember(&store, None, &id, estimate, now)?;
-        } else if had_pending {
+        } else if had_pending && !matches!(verdict, Err(budget::CheckRefusal::CardUnanswered)) {
             self.forget(&store)?;
         }
         verdict

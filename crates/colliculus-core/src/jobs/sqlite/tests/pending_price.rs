@@ -14,10 +14,14 @@ struct OpenCard {
     asked: Mutex<Vec<(String, Option<u64>)>>,
     price: Mutex<Option<u64>>,
     approved: AtomicBool,
+    silent: AtomicBool,
 }
 
 impl OpenCard {
     fn answer(&self, id: String, estimate: Option<u64>) -> Result<Verdict, budget::Unanswered> {
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(budget::Unanswered::Unavailable);
+        }
         let mut asked = self.asked.lock().unwrap();
         let first = asked.iter().find(|(first, _)| *first == id).cloned();
         asked.push((id, estimate));
@@ -103,6 +107,33 @@ async fn assert_blocked(jobs: &Jobs) {
     let error = jobs.submit("alice", job()).await.unwrap_err();
     assert_eq!(error.code, "spend_limit_reached");
     assert_eq!(error.detail.members["card_id"], "fixture-card");
+}
+
+#[tokio::test]
+async fn silence_after_an_open_card_approves_nothing_and_the_approval_still_counts() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sqlite");
+    let owner = Arc::new(OpenCard::default());
+    let jobs = started(&f, open(&path), &owner);
+    // Nothing was ever refused, so the job goes on to routing, which refuses it.
+    owner.silent.store(true, Ordering::SeqCst);
+    let error = jobs.submit("alice", job()).await.unwrap_err();
+    assert_eq!(error.code, "routing_refused");
+
+    owner.silent.store(false, Ordering::SeqCst);
+    assert_blocked(&jobs).await;
+    owner.silent.store(true, Ordering::SeqCst);
+    let error = jobs.submit("alice", job()).await.unwrap_err();
+    assert_eq!(error.code, "spend_check_unavailable");
+    assert_eq!(error.detail.class, RefusalClass::Transient);
+
+    owner.silent.store(false, Ordering::SeqCst);
+    owner.approved.store(true, Ordering::SeqCst);
+    let error = jobs.submit("alice", job()).await.unwrap_err();
+    assert_eq!(error.code, "routing_refused");
+    // The same question each time it was heard, so the approval of its card counts.
+    assert_eq!(owner.estimates().len(), 2);
 }
 
 #[tokio::test]

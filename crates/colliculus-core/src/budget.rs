@@ -42,9 +42,16 @@ const UNSYNCED_RETRY_MS: u64 = 60_000;
 #[derive(Debug)]
 pub enum CheckRefusal {
     Limit(Box<SpendLimitReached>),
+    /// The owner said earlier that this waits for a person's approval, and now it
+    /// doesn't answer.
+    CardUnanswered,
     UnexpectedMediaVerdict,
 }
 
+const CARD_UNANSWERED: &str = "spend_check_unavailable";
+const CARD_UNANSWERED_MESSAGE: &str =
+    "This waits for your approval, and Spending Tracker isn't answering right now. Try again in a moment.";
+const CARD_RETRY_MS: u64 = 5_000;
 const UNEXPECTED_VERDICT: &str = "budget_unexpected_media_verdict";
 const UNEXPECTED_VERDICT_MESSAGE: &str =
     "The Spending Tracker returned a verdict for a different kind of request.";
@@ -302,6 +309,20 @@ impl Budget {
         result
     }
 
+    /// `check` for a question that may have been asked before. Work goes on without an
+    /// answer to a first question. But if the last answer was an open approval card,
+    /// silence doesn't approve it.
+    pub(crate) async fn check_again(
+        &self,
+        check: SpendCheck,
+        card_open: bool,
+    ) -> Result<Approval, CheckRefusal> {
+        match self.check(check).await? {
+            Approval::Unavailable if card_open => Err(CheckRefusal::CardUnanswered),
+            approval => Ok(approval),
+        }
+    }
+
     pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
@@ -475,12 +496,22 @@ fn retry_after_ms(limit: &SpendLimit, now_ms: u64) -> u64 {
 
 /// The answer to a request that was not started.
 pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
-    let CheckRefusal::Limit(limit) = error else {
-        return Refusal::new(
-            UNEXPECTED_VERDICT.into(),
-            UNEXPECTED_VERDICT_MESSAGE.into(),
-            RefusalDetail::new(RefusalClass::Permanent),
-        );
+    let limit = match error {
+        CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::CardUnanswered => {
+            return Refusal::new(
+                CARD_UNANSWERED.into(),
+                CARD_UNANSWERED_MESSAGE.into(),
+                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CARD_RETRY_MS),
+            );
+        }
+        CheckRefusal::UnexpectedMediaVerdict => {
+            return Refusal::new(
+                UNEXPECTED_VERDICT.into(),
+                UNEXPECTED_VERDICT_MESSAGE.into(),
+                RefusalDetail::new(RefusalClass::Permanent),
+            );
+        }
     };
     let mut detail = RefusalDetail::new(RefusalClass::Transient)
         .with_retry_after_ms(retry_after_ms(&limit.limit, now_ms));
@@ -507,12 +538,22 @@ pub fn unstarted_failure(error: &CheckRefusal, now_ms: u64) -> Failure {
 }
 
 fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
-    let CheckRefusal::Limit(limit) = error else {
-        return Failure::new(
-            UNEXPECTED_VERDICT.into(),
-            RefusalClass::Permanent,
-            UNEXPECTED_VERDICT_MESSAGE.into(),
-        );
+    let limit = match error {
+        CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::CardUnanswered => {
+            return Failure::new(
+                CARD_UNANSWERED.into(),
+                RefusalClass::Transient,
+                CARD_UNANSWERED_MESSAGE.into(),
+            );
+        }
+        CheckRefusal::UnexpectedMediaVerdict => {
+            return Failure::new(
+                UNEXPECTED_VERDICT.into(),
+                RefusalClass::Permanent,
+                UNEXPECTED_VERDICT_MESSAGE.into(),
+            );
+        }
     };
     let SpendLimitReached { limit, card_id, .. } = &**limit;
     let mut detail = spend_limit_failure_detail(limit, card_id.as_deref());
@@ -546,8 +587,13 @@ pub struct LiveHold {
 }
 
 impl LiveHold {
-    pub async fn start(budget: &Budget, request: SpendCheck) -> Result<Self, CheckRefusal> {
-        let (approved, hold_id) = match budget.check(request.clone()).await? {
+    /// `card_open` if the last answer to this question was an open approval card.
+    pub async fn start(
+        budget: &Budget,
+        request: SpendCheck,
+        card_open: bool,
+    ) -> Result<Self, CheckRefusal> {
+        let (approved, hold_id) = match budget.check_again(request.clone(), card_open).await? {
             Approval::Allowed(hold) => (true, hold),
             Approval::Unavailable | Approval::Unsupported => (false, None),
         };
