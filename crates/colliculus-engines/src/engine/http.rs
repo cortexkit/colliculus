@@ -14,8 +14,9 @@ use serde_json::Value;
 // is refused, so that a broken or endless reply can't use up the memory of the
 // process. Media inside JSON is base64, a third larger than the file itself.
 pub(crate) const ERROR_BYTES: usize = 64 * 1024;
-/// Transcripts, tickets, job states and other text.
-pub(crate) const TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Transcripts, tickets, job states and other text. A transcript may come with
+/// the time of every word of a recording of many hours.
+pub(crate) const TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const SPEECH_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const VIDEO_JSON_BYTES: usize = 256 * 1024 * 1024;
