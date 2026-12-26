@@ -9,6 +9,11 @@ use colliculus_engines::gemini_live::LiveModel;
 /// How often a running call looks for a withdrawn catalog.
 const TRUST_CHECK: Duration = Duration::from_secs(1);
 
+/// How long a call of either model waits before it tries a failed read or
+/// write of the store again. The store is our own, so this has nothing to do
+/// with how often routing may be asked to renew a permission.
+pub(in crate::realtime::calls) const STORE_RETRY: Duration = Duration::from_secs(1);
+
 pub(in crate::realtime::calls) struct GeminiLive {
     pub(super) model: LiveModel,
     /// The trust period the call's vendor address was read in.
@@ -98,18 +103,18 @@ impl Calls {
                         match self.commit_gemini_end(&current, GeminiEnd::Lapse) {
                             Ok(Some(_)) => return,
                             Ok(None) => continue, // A renewal won the race with the timer.
-                            Err(_) => self.gemini_end_retry_ms(),
+                            Err(_) => STORE_RETRY,
                         }
                     } else {
-                        remaining
+                        Duration::from_millis(remaining)
                     }
                 }
-                Err(_) => self.gemini_end_retry_ms(),
+                Err(_) => STORE_RETRY,
             };
             tokio::select! {
                 _ = live.stopped() => return,
                 _ = live.renewed.notified() => {},
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
+                _ = tokio::time::sleep(delay) => {},
             }
         }
     }
@@ -125,7 +130,7 @@ impl Calls {
                 {
                     return;
                 }
-                delay = Duration::from_millis(self.gemini_end_retry_ms());
+                delay = STORE_RETRY;
             }
             tokio::select! {
                 biased;
@@ -197,16 +202,12 @@ impl Calls {
                     {
                         tokio::select! {
                             _ = live.stopped() => return,
-                            _ = tokio::time::sleep(Duration::from_millis(self.gemini_end_retry_ms())) => {},
+                            _ = tokio::time::sleep(STORE_RETRY) => {},
                         }
                     }
                     return;
                 }
             }
         }
-    }
-
-    fn gemini_end_retry_ms(&self) -> u64 {
-        self.inputs.config.renewal_retry_ms.max(1)
     }
 }

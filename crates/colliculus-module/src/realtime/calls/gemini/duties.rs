@@ -1,5 +1,5 @@
 use super::super::{Calls, KeyUse};
-use super::{renewal::RenewalGate, GeminiLive};
+use super::{renewal::RenewalGate, GeminiLive, STORE_RETRY};
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
 use colliculus_engines::gemini_live::{GeminiLiveEngine, InteractionRequest, RevokeId};
@@ -55,10 +55,7 @@ impl Calls {
                         if let Ok(current) = service.current_gemini(&record) {
                             break current;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            service.inputs.config.renewal_retry_ms.max(1),
-                        ))
-                        .await;
+                        tokio::time::sleep(STORE_RETRY).await;
                     }
                 } else {
                     record.clone()

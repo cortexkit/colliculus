@@ -300,6 +300,29 @@ async fn gemini_terminal_transaction_rolls_back_final_reports_answer_and_duties_
     f.f.calls.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn gemini_lapse_that_was_not_saved_is_saved_a_second_later_whatever_the_renewal_wait_is() {
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow(), allow()]));
+    let calls = Arc::get_mut(&mut f.f.calls).unwrap();
+    calls.inputs.config.renewal_retry_ms = 600_000;
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    let sql = |statement| {
+        let store = f.f.calls.inputs.store.lock().unwrap();
+        store.connection().execute_batch(statement).unwrap();
+    };
+    sql("CREATE TRIGGER fail_end BEFORE INSERT ON usage_entries BEGIN SELECT RAISE(ABORT, 'invented failure'); END;");
+    tick(&f, f.vendor.row().admission.pin.lease_valid_until_ms).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!f.vendor.row().terminal);
+    assert_eq!(f.lane.in_use(), 1);
+    sql("DROP TRIGGER fail_end");
+    // `closed` stops waiting long before the renewal wait would end.
+    closed(&mut watch).await;
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}
+
 struct LateRenewal {
     delegate: RoutingPeerFake,
     store: RealtimeStore,

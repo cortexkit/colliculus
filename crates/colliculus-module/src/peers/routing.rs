@@ -139,7 +139,6 @@ pub trait RoutingPeer: RoutingService {
 pub struct RoutingClient {
     transport: Arc<dyn PeerTransport>,
     bus: Option<Arc<BusSession>>,
-    publish_budget: Duration,
     describe: Arc<tokio::sync::Mutex<()>>,
     cached: Arc<Mutex<(Option<Instant>, Option<RoleDescribe>)>>,
 }
@@ -149,7 +148,6 @@ impl RoutingClient {
         Self {
             transport,
             bus: None,
-            publish_budget: OBSERVATION_PUBLISH_CAP,
             describe: Default::default(),
             cached: Default::default(),
         }
@@ -165,12 +163,6 @@ impl RoutingClient {
                 .is_some_and(|d| d.serves(ROUTE_FACT_STREAM)),
         );
         self.bus = Some(bus);
-        self
-    }
-
-    pub fn with_observation_timeout(mut self, renewal_retry_ms: u64) -> Self {
-        self.publish_budget =
-            OBSERVATION_PUBLISH_CAP.min(Duration::from_millis((renewal_retry_ms / 4).max(1)));
         self
     }
 
@@ -279,7 +271,12 @@ impl RoutingService for RoutingClient {
         if let Some(bus) = &self.bus {
             if publish_only {
                 if let Ok(duplicate) = bus
-                    .publish_with_budget("route_fact", &request.event_id, body, self.publish_budget)
+                    .publish_with_budget(
+                        "route_fact",
+                        &request.event_id,
+                        body,
+                        OBSERVATION_PUBLISH_CAP,
+                    )
                     .await
                 {
                     return Ok(ObserveDelivery::Published { duplicate });

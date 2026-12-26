@@ -263,19 +263,16 @@ mod bus {
     #[tokio::test(start_paused = true)]
     async fn hung_publish_leaves_attempt_time_for_the_direct_fallback() {
         let (client, transport, fake, bus) = fixture(Some(true));
-        let client = client.with_observation_timeout(100);
         client.role_describe().await.unwrap();
         fake.hung.store(true, Ordering::Release);
-        let start = Instant::now();
         let result = tokio::time::timeout(
-            Duration::from_millis(100),
+            Duration::from_millis(colliculus_core::routing::REPORT_WAIT_MS),
             client.account_observe(observation()),
         )
         .await
         .unwrap()
         .unwrap();
         assert!(matches!(result, ObserveDelivery::Applied(_)));
-        assert_eq!(start.elapsed(), Duration::from_millis(25));
         assert_eq!(
             transport.calls.lock().unwrap()[1].0,
             "route.account_observe"

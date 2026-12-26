@@ -85,7 +85,7 @@ pub(super) fn document() -> Value {
             "queue_full_retry_ms": integer(5000, 0, "Retry wait when queue is full", "Set how long callers are told to wait when the queue is full, in milliseconds."),
             "interactive_max_s": integer(120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
             "vendor_timeout_s": integer(300, 0, "Provider timeout", "Set how long a provider request may take, in seconds."),
-            "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon to retry a refused permission renewal for a long job, in milliseconds."),
+            "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250."),
             "pack_max_bytes": integer(65536, 0, "Spelling hints size limit", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
         },
     });

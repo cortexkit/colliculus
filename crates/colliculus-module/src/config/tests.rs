@@ -726,3 +726,13 @@ fn migration_leaves_invalid_toml_alone() {
         assert!(!legacy.with_file_name("config.toml.migrated").exists());
     }
 }
+
+#[test]
+fn a_saved_renewal_wait_below_the_floor_stays_valid_and_counts_as_the_floor() {
+    for (saved, used) in [(0, 250), (249, 250), (250, 250), (60_000, 60_000)] {
+        let config = validate_document(&json!({"renewal_retry_ms": saved}), MODULE).unwrap();
+        assert_eq!(config.renewal_retry_ms, used, "{saved}");
+    }
+    let config = validate_document(&json!({}), MODULE).unwrap();
+    assert_eq!(config.renewal_retry_ms, 5000);
+}

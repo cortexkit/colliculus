@@ -287,8 +287,7 @@ impl Bootstrap {
                     options.clone(),
                 ),
             ))
-            .with_bus(bus.clone())
-            .with_observation_timeout(config.renewal_retry_ms),
+            .with_bus(bus.clone()),
         );
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let timeout = Duration::from_secs(config.vendor_timeout_s);
