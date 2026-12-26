@@ -291,6 +291,28 @@ async fn operator_admission_refuses_agents_callosum_and_unverified_before_paths(
     fixture.handler.shutdown().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn evaluations_start_only_while_routing_offers_them() {
+    let fixture = Fixture::new(true).await;
+    // Let the describe asked for at startup land while evaluations are offered.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    fixture.routing.declare_engine_measurements(false);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(
+        fixture
+            .call("direct", "colliculus.eval_start", fixture.start_params())
+            .await
+            .unwrap_err(),
+        "not_implemented"
+    );
+    fixture.routing.declare_engine_measurements(true);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    fixture.start().await;
+    fixture.handler.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn evaluation_does_not_list_live_transcription_even_if_declared() {
     let live: Vec<_> = colliculus_engines::rows::compiled_rows()

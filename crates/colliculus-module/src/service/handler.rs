@@ -72,9 +72,6 @@ struct State {
     media_tools: OnceLock<Arc<MediaTools>>,
     ready: AtomicBool,
     recovery_started: AtomicBool,
-    /// Learned from routing's describe after startup, in the background; unset
-    /// until routing has answered one.
-    routing_groups: OnceLock<Vec<String>>,
     describe_task: Mutex<Option<tokio::task::AbortHandle>>,
     principals: Mutex<HashMap<RouteHandle, Caller>>,
     orchestrator_catalog: OnceLock<Arc<dyn CapabilityDirectory>>,
@@ -260,7 +257,6 @@ impl Handler {
             media_tools: OnceLock::new(),
             ready: AtomicBool::new(false),
             recovery_started: AtomicBool::new(false),
-            routing_groups: OnceLock::new(),
             describe_task: Mutex::default(),
             principals: Mutex::default(),
             orchestrator_catalog: OnceLock::new(),
@@ -399,10 +395,6 @@ impl Handler {
             }
         }
         Ok(())
-    }
-
-    pub fn routing_groups(&self) -> Option<&[String]> {
-        self.0.routing_groups.get().map(Vec::as_slice)
     }
 
     #[cfg(feature = "test-fakes")]
@@ -828,16 +820,13 @@ impl Handler {
                 .map_err(|code| internal_error(code.message()))?;
         }
         self.0.ready.store(true, Ordering::Release);
-        tracing::info!(
-            routing_described = self.routing_groups().is_some(),
-            "startup recovery complete"
-        );
+        tracing::info!("startup recovery complete");
         Ok(())
     }
 
-    /// Asks routing for its describe until it answers, then keeps its groups
-    /// for this handler and, through the routing peer, for the attempt runner.
-    /// The task holds only a weak reference, so it ends with the handler.
+    /// Asks routing for its describe until it answers. The routing peer keeps
+    /// the answer and its own refresh keeps it current from then on. The task
+    /// holds only a weak reference, so it ends with the handler.
     fn learn_routing_in_background(&self) {
         let state = Arc::downgrade(&self.0);
         let task = tokio::spawn(async move {
@@ -850,8 +839,7 @@ impl Handler {
                 };
                 attempts += 1;
                 let wait_ms = match state.services.routing.role_describe().await {
-                    Ok(describe) => {
-                        let _ = state.routing_groups.set(describe.capabilities);
+                    Ok(_) => {
                         tracing::info!(
                             attempts,
                             waited_ms = started.elapsed().as_millis() as u64,
@@ -885,21 +873,6 @@ impl Handler {
             }
         });
         *self.0.describe_task.lock().unwrap() = Some(task.abort_handle());
-    }
-
-    /// The routing groups held, or routing's describe asked for now when the
-    /// background one has not landed: an unknown group list must not read as
-    /// routing lacking a group.
-    async fn known_routing_groups(&self) -> Result<Vec<String>, Refusal> {
-        if let Some(groups) = self.routing_groups() {
-            return Ok(groups.to_vec());
-        }
-        let describe = self.0.services.routing.role_describe().await?;
-        Ok(self
-            .0
-            .routing_groups
-            .get_or_init(|| describe.capabilities)
-            .clone())
     }
 
     #[cfg(test)]
@@ -1053,11 +1026,14 @@ impl Handler {
                     let request: crate::eval::StatusRequestEval = decode(params)?;
                     encode(self.0.evaluator.status(&request.run_id)?)
                 } else {
-                    if !self
-                        .known_routing_groups()
+                    // The peer answers from the describe it holds, and asks
+                    // routing when it holds none: an unknown group list must
+                    // not read as routing lacking a group.
+                    if !services
+                        .routing
+                        .role_describe()
                         .await?
-                        .iter()
-                        .any(|group| group == "engine_evals")
+                        .serves("engine_evals")
                     {
                         return Err(crate::eval::refusal("not_implemented"));
                     }

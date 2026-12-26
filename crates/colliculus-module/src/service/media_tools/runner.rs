@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     jobs::{EngineBinding, JobService, Jobs, ToolCall, ToolSubmission, TOOL_PRINCIPAL},
     objects::ObjectService,
-    routing::AdmissionWork,
+    routing::{AdmissionWork, RoutingService},
 };
 use cortexkit_role_media::{
     bias::MediaPrivacy,
@@ -32,7 +32,10 @@ use super::{
     store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
     MediaKind,
 };
-use crate::{peers::PeerError, routing::ScopedRoutingHandle};
+use crate::{
+    peers::{PeerError, RoutingClient},
+    routing::ScopedRoutingHandle,
+};
 use tokio::time::timeout_at;
 
 const POLL_JOB_MS: u64 = 100;
@@ -479,7 +482,25 @@ impl MediaTools {
                 }
             },
         };
-        let peer = self.reopen(task, "striatum").await?;
+        // The reports of a paid job go over this route alone, so this route is
+        // asked which of them routing takes. That is done before the job starts,
+        // because its finish must not wait for the answer. Without one the job
+        // still runs and sends only the reports that every routing takes.
+        let paid = task.priced;
+        let (peer, groups) = self
+            .scoped(task, "striatum", |peer, deadline| async move {
+                let groups = if paid {
+                    let routing = RoutingClient::new(peer.clone());
+                    timeout_at(deadline, routing.capability_groups())
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                Ok((peer, groups))
+            })
+            .await?;
         let checked = if self.clock.now_ms() >= deadline {
             Err(Code::DeadlineExceeded)
         } else {
@@ -500,7 +521,7 @@ impl MediaTools {
             self.clock.clone(),
             Some(Arc::downgrade(&work)),
             self.config.renewal_retry_ms,
-            None,
+            groups,
         );
         let client_id = task.positions()[index].client_job_id;
         let call = ToolCall::new(client_id.to_string(), Arc::new(router))

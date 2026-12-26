@@ -105,6 +105,8 @@ struct Fake {
     without_wake: AtomicBool,
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
+    takes_served: AtomicBool,
+    observed: Mutex<Vec<Value>>,
     choices: Mutex<Option<Vec<MediaEngineChoice>>>,
     trust: Arc<crate::catalog::fake::ScriptedTrust>,
     block_open: AtomicBool,
@@ -317,6 +319,9 @@ impl PeerTransport for Fake {
                 if !self.without_choices.load(Ordering::SeqCst) {
                     describe = describe.with_capability("media_choices");
                 }
+                if self.takes_served.load(Ordering::SeqCst) {
+                    describe = describe.with_capability("account_observe_success");
+                }
                 return Ok(reply_body(&describe).unwrap());
             }
             "route.media_choices" => {
@@ -355,6 +360,7 @@ impl PeerTransport for Fake {
                 return Ok(reply_body(&fixture_admission(params)).unwrap());
             }
             "route.account_observe" => {
+                self.observed.lock().unwrap().push(params);
                 return Ok(reply_body(&json!({"observation":{
                     "id":"fixture-release","duplicate":false,"bound":true,"effects":[]
                 }}))
@@ -613,6 +619,8 @@ impl Fixture {
             without_wake: AtomicBool::new(false),
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
+            takes_served: AtomicBool::new(false),
+            observed: Default::default(),
             choices: Mutex::default(),
             trust: crate::catalog::fake::ScriptedTrust::verified(),
             block_open: AtomicBool::new(false),
