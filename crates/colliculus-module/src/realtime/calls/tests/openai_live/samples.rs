@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::{
-    delegation::{answer, commentary, delegation, heard, receipt, sent, watch},
+    delegation::{answer, commentary, delegation, heard, progressed, receipt, sent, watch},
     token::{allow, request, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL},
 };
 use crate::budget::tests::{
@@ -251,7 +251,12 @@ async fn prefrontal_samples_replay_exact_handler_replies() {
     replies(&handler, &request, &duplicate).await;
     until(|| sent(&f).len() == 2).await;
     let text = request["params"]["text"].as_str().unwrap();
-    assert_eq!(sent(&f)[1], commentary("item_h", text));
+    // The recorded answer has something to look at.
+    let rest = "The rest of the answer is in the chat; say so briefly.";
+    assert_eq!(
+        sent(&f)[1],
+        commentary("item_h", &format!("{text}\n{rest}"))
+    );
     f.calls.shutdown().await;
 }
 
@@ -261,14 +266,16 @@ async fn prefrontal_samples_replay_exact_handler_replies() {
 async fn prefrontal_keyed_samples_speak_progress_then_answer() {
     let (f, handler) = passed_on().await;
     let mut spoken = Vec::new();
-    for name in ["keyed-progress", "keyed-done"] {
+    for (name, progress) in [("keyed-progress", true), ("keyed-done", false)] {
         let sample = prefrontal("prefrontal-voice-handoff-v1.1", name);
         let request = addressed(&sample);
         replies(&handler, &request, &sample).await;
-        spoken.push(commentary(
-            "item_h",
-            request["params"]["text"].as_str().unwrap(),
-        ));
+        let text = request["params"]["text"].as_str().unwrap();
+        spoken.push(if progress {
+            commentary("item_h", &progressed(text))
+        } else {
+            commentary("item_h", text)
+        });
         until(|| sent(&f).len() == 1 + spoken.len()).await;
     }
     assert_eq!(sent(&f)[1..], spoken);

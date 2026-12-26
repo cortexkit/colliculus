@@ -567,12 +567,11 @@ async fn a_message_that_waits_for_the_credential_vault_reads() {
 
 #[tokio::test]
 async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
-    let run = |class: &str, code: &str, routing_code: Option<&str>| {
-        let mut error = json!({"class": class, "message": "invented", "provider_code": code});
-        if let Some(routing_code) = routing_code {
-            error["routing_code"] = json!(routing_code);
-        }
-        Some(json!({"state": "error", "error": error}))
+    let run = |class: &str| {
+        Some(
+            json!({"state": "error", "error": {"class": class, "message": "invented",
+            "provider_code": "account_pool_exhausted"}}),
+        )
     };
     let not = |reason: &str| Arrival::NotArrived(reason.into());
     let failed = json!({"state": "finished", "reason": "error", "run_id": "run-one"});
@@ -617,31 +616,10 @@ async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
             Arrival::Unknown,
         ),
         (json!({"state": "invented"}), None, Arrival::Unknown),
-        (
-            failed.clone(),
-            run("invented", "account_limit_exhausted", Some("account_hold")),
-            not("routing_refused"),
-        ),
-        (
-            failed.clone(),
-            run("invented", "account_selection_final", Some("no_route")),
-            not("routing_refused"),
-        ),
-        (
-            failed.clone(),
-            run("invented", "concurrency_full", None),
-            not("routing_refused"),
-        ),
-        (
-            failed.clone(),
-            run("account_pool_exhausted", "provider_error", None),
-            not("routing_refused"),
-        ),
-        (
-            failed.clone(),
-            run("invented", "provider_error", None),
-            not("run_failed"),
-        ),
+        // The run's class decides, not its code.
+        (failed.clone(), run("transient"), not("routing_refused")),
+        (failed.clone(), run("permanent"), not("run_failed")),
+        (failed.clone(), run("auth_required"), not("run_failed")),
         (failed.clone(), None, not("run_failed")),
         (
             json!({"state": "finished", "reason": "error"}),

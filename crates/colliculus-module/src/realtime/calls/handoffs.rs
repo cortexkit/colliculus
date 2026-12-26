@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     peers::{
-        runner::{Arrival, RunnerClient, RunnerError},
+        runner::{Arrival, RunnerClient, RunnerError, RUN_FAILED},
         PeerError,
     },
     realtime::notice,
@@ -30,8 +30,11 @@ pub(super) enum Outcome {
     Clean,
     Unobservable,
     Failed,
-    /// Routing had no account for it.
-    NoRoom,
+    /// It ended before it got in, and would again at once. `no_room` when the
+    /// agent's account is the reason.
+    NotReached {
+        no_room: bool,
+    },
     Unknown,
 }
 
@@ -165,7 +168,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             Outcome::Unobservable => "Unobservable",
             Outcome::Unknown => "Unknown",
             Outcome::Failed => "Failed",
-            Outcome::NoRoom => "NoRoom",
+            Outcome::NotReached { .. } => "NotReached",
         };
         tracing::info!(
             call_id,
@@ -366,8 +369,10 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     let saved = failed(&id, &reason);
                     match reason.as_str() {
                         // The same account would be refused again at once.
-                        REASON_ROUTING_REFUSED => {
-                            return terminal(&id, &target.agent, Outcome::NoRoom, &reason);
+                        REASON_ROUTING_REFUSED | RUN_FAILED => {
+                            let no_room = reason == REASON_ROUTING_REFUSED;
+                            let outcome = Outcome::NotReached { no_room };
+                            return terminal(&id, &target.agent, outcome, &reason);
                         }
                         // A proven host refusal cannot succeed under a new send identity.
                         REASON_HOST_REFUSED => {

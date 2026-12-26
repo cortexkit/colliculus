@@ -18,8 +18,10 @@ const PASSED: &str = "Passed on. The answer will be read out on this call when i
 const PASSED_ON_REQUEST: &str =
     "Passed on. The person can ask for the answer at any time, and it will also be in the chat.";
 const FAILED: &str = "Delivery failed.";
-/// What became of a request that routing had no account for, in the words the
-/// call's instructions use for its agent.
+/// What became of a request whose run ended before it got in, in the words the
+/// call's instructions use for the agent.
+const NOT_REACHED: &str = "It didn't reach your full self. It's in the notes of this call, which your full self gets as soon as it can work again.";
+/// The same when the agent's account is the reason.
 const NO_ROOM: &str = "It didn't reach your full self, because your account has no room right now. It's in the notes of this call, which your full self gets as soon as it can work again.";
 /// Corrects an earlier "Passed on".
 const NOT_THROUGH: &str = "It didn't reach your full self after all, so nothing was started.";
@@ -242,10 +244,12 @@ impl Delivery {
         {
             return false;
         }
-        self.live.reports.lock().unwrap().reply_targets.insert(
+        let mut reports = self.live.reports.lock().unwrap();
+        reports.reply_targets.insert(
             id.into(),
             (target.agent.clone(), target.target.session.clone()),
         );
+        reports.requests.insert(id.into(), self.send_id.clone());
         true
     }
 
@@ -300,7 +304,7 @@ impl Delivery {
             Outcome::Clean | Outcome::Unobservable => Passed,
             Outcome::Unknown if self.accepted.load(Relaxed) => Passed,
             Outcome::Unknown => Unconfirmed,
-            Outcome::Failed | Outcome::NoRoom => Failed,
+            Outcome::Failed | Outcome::NotReached { .. } => Failed,
         };
         if (state != Passed || !self.saved_acceptance.load(Relaxed))
             && self
@@ -319,11 +323,14 @@ impl Delivery {
         match state {
             Passed => self.passed(),
             Failed => {
-                let no_room = matches!(outcome, Outcome::NoRoom);
+                let (result, correction) = match outcome {
+                    Outcome::NotReached { no_room: true } => (NO_ROOM, NO_ROOM),
+                    Outcome::NotReached { no_room: false } => (NOT_REACHED, NOT_REACHED),
+                    _ => (FAILED, NOT_THROUGH),
+                };
                 if self.result.borrow().is_none() {
-                    self.answer(if no_room { NO_ROOM } else { FAILED }, true);
+                    self.answer(result, true);
                 } else {
-                    let correction = if no_room { NO_ROOM } else { NOT_THROUGH };
                     self.service
                         .correct_gemini_voice(&self.record_id, &self.send_id, correction);
                 }

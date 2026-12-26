@@ -64,7 +64,6 @@ use colliculus_core::context::HeadSession;
 use cortexkit_role_llm_runner::{
     capabilities,
     describe::check_describe,
-    errors,
     fork_answer::{
         ForkAskReply, ForkAskRequest, ForkEndReply, ForkEndRequest, ForkPrepareReply,
         ForkPrepareRequest,
@@ -141,15 +140,9 @@ impl RunnerDescription {
     }
 }
 
-/// What a run's error says when routing gave the message no account: routing's
-/// own codes, and the code the runner turns most of them into.
-const ROUTING_REFUSALS: [&str; 5] = [
-    "account_pool_exhausted",
-    "account_hold",
-    "no_route",
-    errors::CONCURRENCY_FULL,
-    errors::ACCOUNT_LIMIT_EXHAUSTED,
-];
+/// Why a message didn't arrive when its run ended before the message got in and
+/// waiting alone may not help: a person may have to sign in again first.
+pub const RUN_FAILED: &str = "run_failed";
 
 /// Whether a message reached the agent's session, as the runner's answer to its
 /// send, or to a later question about it, tells.
@@ -308,11 +301,11 @@ impl RunnerClient {
             // Older runners report a message whose account was refused like this.
             // A message that did arrive says how in `delivered`.
             states::FINISHED if reply.reason.as_deref() == Some("error") => {
-                let refused = self.routing_refused(reply.run_id.as_deref(), description);
-                let reason = if refused.await {
+                let transient = self.failed_for_now(reply.run_id.as_deref(), description);
+                let reason = if transient.await {
                     REASON_ROUTING_REFUSED
                 } else {
-                    "run_failed"
+                    RUN_FAILED
                 };
                 Arrival::NotArrived(reason.into())
             }
@@ -321,9 +314,9 @@ impl RunnerClient {
         }
     }
 
-    /// Whether the run ended because routing gave it no account. False when the
+    /// Whether the run ended for a reason that passes by itself. False when the
     /// runner can't say.
-    async fn routing_refused(
+    async fn failed_for_now(
         &self,
         run_id: Option<&str>,
         description: Option<&RunnerDescription>,
@@ -338,17 +331,7 @@ impl RunnerClient {
                 Err(error) => Err(error),
             },
         };
-        let Ok(Some(error)) = status.map(|run| run.error) else {
-            return false;
-        };
-        [
-            Some(&error.class),
-            Some(&error.provider_code),
-            error.routing_code.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|code| ROUTING_REFUSALS.contains(&code.as_str()))
+        status.is_ok_and(|run| run.error.is_some_and(|error| error.class == "transient"))
     }
 }
 

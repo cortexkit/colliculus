@@ -9,17 +9,28 @@ const SAY_MAX_BYTES: usize = 16_384;
 pub(in crate::realtime::calls) struct RelayReports {
     /// Accept a reply only from the agent and session that received its send attempt.
     pub(in crate::realtime::calls) reply_targets: HashMap<String, (String, String)>,
+    /// The hand-off each send attempt belongs to, by the attempt's own id.
+    pub(in crate::realtime::calls) requests: HashMap<String, String>,
     seen_replies: HashSet<(String, String)>,
+    /// The hand-offs whose final answer came.
+    answered: HashSet<String>,
     said: HashSet<String>,
-    pending: VecDeque<WatchEvent>,
+    pending: VecDeque<Say>,
     next_say: u64,
+}
+
+/// Something for the voice that the phone hasn't reported as said.
+struct Say {
+    event: WatchEvent,
+    /// The hand-off that this is only a progress note on.
+    progress_on: Option<String>,
 }
 
 impl RelayReports {
     fn acknowledge(&mut self, said: Vec<String>) {
         self.said.extend(said);
-        self.pending.retain(|event| {
-            event
+        self.pending.retain(|say| {
+            say.event
                 .say_id
                 .as_ref()
                 .is_none_or(|id| !self.said.contains(id))
@@ -27,19 +38,22 @@ impl RelayReports {
     }
 
     pub(super) fn replay(&self) -> Vec<WatchEvent> {
-        self.pending.iter().cloned().collect()
+        self.pending.iter().map(|say| say.event.clone()).collect()
     }
 
     /// Has the phone give `text` to the voice, again after a reconnect until the
     /// phone reports that it did.
-    fn say(&mut self, live: &GeminiLive, at_ms: u64, text: String) {
+    fn say(&mut self, live: &GeminiLive, at_ms: u64, text: String, progress_on: Option<String>) {
         self.next_say += 1;
         let id = format!("say-{}", self.next_say);
         if self.said.contains(&id) {
             return;
         }
         let event = WatchEvent::new(WatchType::Say, live.call_id.clone(), at_ms).with_say(id, text);
-        self.pending.push_back(event.clone());
+        self.pending.push_back(Say {
+            event: event.clone(),
+            progress_on,
+        });
         let _ = live.events.send(event);
     }
 
@@ -92,6 +106,16 @@ impl Calls {
             if reports.seen_replies.contains(&seen) {
                 return Some(received("duplicate", Some(&live.call_id), None));
             }
+            let request = reports.requests.get(&reply.send_id);
+            let request = request.unwrap_or(&reply.send_id).clone();
+            if !reply.is_final() && reports.answered.contains(&request) {
+                reports.seen_replies.insert(seen);
+                return Some(received(
+                    "accepted",
+                    Some(&live.call_id),
+                    Some("already_answered"),
+                ));
+            }
             if live.model == LiveModel::Duplex1 {
                 // Nothing can be sent into this call, so the message waits for
                 // the voice's next check. One that can't be saved isn't marked
@@ -104,10 +128,24 @@ impl Calls {
                     ));
                 }
                 reports.seen_replies.insert(seen);
+                if reply.is_final() {
+                    reports.answered.insert(request);
+                }
                 return Some(received("accepted", Some(&live.call_id), None));
             }
             reports.seen_replies.insert(seen);
-            reports.say(live, self.now(), reply.gemini_text(SAY_MAX_BYTES));
+            // A phone that reconnects shouldn't hear what is out of date.
+            reports
+                .pending
+                .retain(|say| say.progress_on.as_ref() != Some(&request));
+            let progress_on = if reply.is_final() {
+                reports.answered.insert(request);
+                None
+            } else {
+                Some(request)
+            };
+            let text = reply.gemini_text(SAY_MAX_BYTES);
+            reports.say(live, self.now(), text, progress_on);
             return Some(received("accepted", Some(&live.call_id), None));
         }
         None
@@ -135,6 +173,6 @@ impl Calls {
             return;
         }
         let mut reports = live.reports.lock().unwrap();
-        reports.say(live, self.now(), text);
+        reports.say(live, self.now(), text, None);
     }
 }

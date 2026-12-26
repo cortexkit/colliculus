@@ -38,9 +38,15 @@ const ANSWER_MAX: usize = 16_384;
 pub(super) const NOT_PASSED: &str = "I couldn't pass that on just now.";
 pub(super) const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
 
-/// Said when routing had no account for a request, also after "Passed on".
-fn no_room(agent: &str) -> String {
-    format!("That request didn't reach {agent}, because its account has no room right now. It's in the notes of this call, which {agent} gets as soon as it can work again.")
+/// Said when a request's run ended before the request got in, also after
+/// "Passed on".
+fn not_reached(agent: &str, no_room: bool) -> String {
+    let why = if no_room {
+        ", because its account has no room right now"
+    } else {
+        ""
+    };
+    format!("That request didn't reach {agent}{why}. It's in the notes of this call, which {agent} gets as soon as it can work again.")
 }
 
 pub(super) enum Lookup {
@@ -216,7 +222,7 @@ impl Delivery {
 
     fn finished(&self, outcome: handoffs::Outcome) {
         match outcome {
-            handoffs::Outcome::Failed | handoffs::Outcome::NoRoom => {
+            handoffs::Outcome::Failed | handoffs::Outcome::NotReached { .. } => {
                 self.mark(Mark::NotPassed);
                 // A failed delivery holds nothing, even after an acceptance.
                 self.live
@@ -224,8 +230,8 @@ impl Delivery {
                     .lock()
                     .unwrap()
                     .remove(&self.delegation_id);
-                if matches!(outcome, handoffs::Outcome::NoRoom) {
-                    self.append(true, no_room(&self.live.agent_name));
+                if let handoffs::Outcome::NotReached { no_room } = outcome {
+                    self.append(true, not_reached(&self.live.agent_name, no_room));
                 } else {
                     self.append(true, NOT_PASSED);
                 }
@@ -261,6 +267,24 @@ pub(in crate::realtime::calls) struct HandOffReplies {
     sends: HashMap<String, SentHandOff>,
     /// (original send id, reply key) pairs already said.
     seen: HashSet<(String, String)>,
+    /// How many replies each hand-off got, by its original send id.
+    count: HashMap<String, u64>,
+    /// The hand-offs whose final answer came, by their original send ids.
+    answered: HashSet<String>,
+}
+
+/// A progress note: the hand-off it is about and its position among that
+/// hand-off's replies.
+pub(in crate::realtime::calls) struct Progress {
+    original: String,
+    number: u64,
+}
+
+impl HandOffReplies {
+    /// Whether a newer reply came for the same hand-off.
+    pub(super) fn is_out_of_date(&self, note: &Progress) -> bool {
+        self.count.get(&note.original) != Some(&note.number)
+    }
 }
 
 struct SentHandOff {
@@ -272,7 +296,8 @@ struct SentHandOff {
 
 impl Calls {
     /// A `voice_front.reply` for a GPT-Live hand-off, matched by its send id
-    /// and the head it was sent to. Progress and final replies are both said.
+    /// and the head it was sent to. Progress and final replies are both said, but
+    /// no progress after the final one.
     pub(in crate::realtime::calls) fn openai_live_voice_reply(
         &self,
         reply: &VoiceReply,
@@ -288,17 +313,36 @@ impl Calls {
                 continue;
             }
             let (original, delegation_id) = (send.original.clone(), send.delegation_id.clone());
-            if !replies.seen.insert((original, reply.call_key.clone())) {
+            if !replies
+                .seen
+                .insert((original.clone(), reply.call_key.clone()))
+            {
                 return Some(received("duplicate", Some(&live.call_id), None));
             }
-            // A final reply answers the request; a progress note does not.
-            if reply.is_final() {
-                live.unanswered.lock().unwrap().remove(&delegation_id);
+            if !reply.is_final() && replies.answered.contains(&original) {
+                return Some(received(
+                    "accepted",
+                    Some(&live.call_id),
+                    Some("already_answered"),
+                ));
             }
+            let count = replies.count.entry(original.clone()).or_default();
+            *count += 1;
+            let number = *count;
+            // A final reply answers the request; a progress note does not.
+            let progress = if reply.is_final() {
+                live.unanswered.lock().unwrap().remove(&delegation_id);
+                replies.answered.insert(original);
+                None
+            } else {
+                Some(Progress { original, number })
+            };
             if let Some(outbox) = live.outbox.lock().unwrap().as_ref() {
                 let _ = outbox.send(Outbound::Reply {
                     delegation_id,
                     text: reply.text.clone(),
+                    said: reply.gpt_live_text(),
+                    progress,
                 });
             }
             return Some(received("accepted", Some(&live.call_id), None));

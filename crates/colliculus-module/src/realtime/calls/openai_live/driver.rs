@@ -734,12 +734,19 @@ impl Driver {
             Outbound::Reply {
                 delegation_id,
                 text,
+                said,
+                progress,
             } => {
-                let said = text::normalized(&text);
-                if !said.is_empty() {
-                    self.spoken.push(said);
+                if progress
+                    .is_some_and(|note| self.live.replies.lock().unwrap().is_out_of_date(&note))
+                {
+                    return;
                 }
-                for piece in text::split(&text) {
+                let text = text::normalized(&text);
+                if !text.is_empty() {
+                    self.spoken.push(text);
+                }
+                for piece in text::split(&said) {
                     self.send(Append {
                         commentary: true,
                         delegation_id: Some(delegation_id.clone()),
