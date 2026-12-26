@@ -83,6 +83,9 @@ fn services_with_options(
     let runner = fixtures.runner.clone();
     let inputs = AssemblyInputs {
         voice_front: Some(colliculus_module::realtime::VoiceFrontInputs {
+            call_delivery: fixtures.call_delivery.read().unwrap().clone().map(|peer| {
+                peer as Arc<dyn colliculus_module::peers::voice_call_delivery::CallDeliveryPeer>
+            }),
             directory: Arc::new(colliculus_module::context::DirectoryInputs::new(
                 fixtures.inputs.clone(),
             )),

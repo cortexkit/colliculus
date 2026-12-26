@@ -43,7 +43,8 @@ impl Calls {
             record
         } else {
             let mut handoffs = bound.handoffs.clone();
-            // Once the message comes too late, nobody needs its marks any more.
+            // After the direct-send window we may no longer ask the runner
+            // for status. Keep the marks supported by the recorded evidence.
             if live.is_none() && self.now() < end_message::until_ms(&record.usage) {
                 // The recovery budget is fresh, however long the module was away.
                 let deadline = Instant::now() + self.timeout().min(end_message::REQUESTS_MAX);

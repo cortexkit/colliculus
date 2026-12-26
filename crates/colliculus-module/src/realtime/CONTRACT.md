@@ -640,17 +640,34 @@ has a separate cancel duty with a persisted retry-window anchor. Success or a cl
 refusal by Google settles a cancel or a revoke. After anything else, such as `busy`,
 a timeout, a lost connection, a 429 or 5xx, or a key that can't be read now, it is
 tried again 30 seconds later: a cancel until its window of an hour has passed, a
-revoke until the pass has expired by itself. Attached
-teardown brings the message about the call to the agent, then ends the voice-front
-lease. Restart
+revoke until the pass has expired by itself. Attached teardown brings the message
+about the call to the agent and ends the voice-front lease. Restart
 ends nonterminal bindings and calls in the module, and every ended answer of such
 a call carries the failure `module_restarted`; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 
 **The message about a call.** For both protocols it is a duty of the call's
-record (`Record::end_message`), and only the end of the voice-front lease waits
-for it. The lease is the call's permission to send into the agent's session and to
+record (`Record::end_message`). When you hang up, your Fonso gets the conversation
+as soon as it can work again. With an older Agent Coordination or Chat Views,
+it only gets the conversation if it can work when you hang up.
+
+Colliculus hands the message to Agent Coordination with `voice.call_deliver`
+when the verified `agent-orchestrator/v1` owner declares `voice-call-delivery/v1`
+and the verified notice display owner declares `voice-call-wake/v1`. A running
+older peer selects the direct route. A stopped peer or an unreadable catalog
+keeps the message queued. Once queued, Colliculus does not send it directly.
+It tries to write the card before ending the lease, under `vf-<64 hex digits>-card`,
+and includes a `notice_record` with writer `colliculus` only if the write succeeded.
+If the peers are ready, the handover starts before ending the lease. Neither an
+open handover nor its retries hold the lease. Every try uses one `-end` send id,
+the recorded end time and the same text and card pointer. Acknowledgement,
+including a duplicate acknowledgement, and terminal refusals delete the saved
+words. Other outcomes retry after increasing pauses from five seconds up to
+30 minutes, across restarts, for 24 hours after the call. Colliculus does not ask
+about delivery after acceptance or change the card's `passed_on` list.
+
+**Direct delivery.** The lease is the call's permission to send into the agent's session and to
 ask about that. Only the person's app grants it, never again for an ended call, and
 it lapses two minutes after the app last renewed it. So the message has at most 90
 seconds after the call's end. `Arrival` in `peers/runner.rs` says whether a message,
@@ -667,9 +684,8 @@ lease ends; a message that isn't known to have arrived leaves one log line with 
 reason's code. After a restart the same goes on for what is left of the 90 seconds,
 and after them the texts are deleted unsent. The lease is ended by the call's own
 id, so a newer call with the same agent keeps its lease.
-`Calls::bring_to_agent` is the one place that decides how the message gets there.
-An older build ignores the member; it repeats the first send under the same id or
-asks about it, and deletes the member with its next write.
+The saved delivery choice survives restart. Builds that predate `Record::end_message`
+can still read the call row, but do not resume coordinated handovers.
 
 **Deletion.** `realtime_records` and `realtime_ended_calls` rows are deleted 30
 days after the end. A record stays while it runs, while its clean-up mark is set

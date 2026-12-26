@@ -141,6 +141,7 @@ impl LiveFixture {
         })
         .unwrap()
         .with_voice_front(Some(VoiceFrontInputs {
+            call_delivery: None,
             directory,
             context,
             leases: inputs.clone(),

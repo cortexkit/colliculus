@@ -1,8 +1,10 @@
 use crate::peers::{
     local_speech::{LocalSpeechPeer, Presence},
+    voice_call_delivery::{self as call_delivery, CallDeliveryPeer},
     PeerError, PeerTransport, SubcPeerTransport,
 };
 use async_trait::async_trait;
+use cortexkit_role_tool_display::NOTICE_RECORD_DISPLAY_CAPABILITY;
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex},
@@ -197,8 +199,6 @@ impl NoticeDisplayTransport {
 #[async_trait]
 impl PeerTransport for NoticeDisplayTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
-        use cortexkit_role_tool_display::NOTICE_RECORD_DISPLAY_CAPABILITY;
-
         let catalog = self
             .consumer
             .catalog_list()
@@ -206,13 +206,8 @@ impl PeerTransport for NoticeDisplayTransport {
             .map_err(|_| PeerError::Unavailable)?;
         // A notice belongs at the only live display server. A cached route could
         // otherwise keep writing to the old server while two advertise the role.
-        let mut providers = catalog.modules.into_iter().filter(|entry| {
-            entry.is_running() && declares(entry, NOTICE_RECORD_DISPLAY_CAPABILITY)
-        });
-        let provider = providers.next().ok_or(PeerError::Unavailable)?;
-        if !provider.nonce_verified || providers.next().is_some() {
-            return Err(PeerError::Unavailable);
-        }
+        let provider = live_owner(&catalog.modules, NOTICE_RECORD_DISPLAY_CAPABILITY)?
+            .ok_or(PeerError::Unavailable)?;
         SubcPeerTransport::tool(
             self.consumer.clone(),
             &provider.module_id,
@@ -221,6 +216,78 @@ impl PeerTransport for NoticeDisplayTransport {
         )
         .call(method, params)
         .await
+    }
+}
+
+/// No provider is different from one that cannot serve yet.
+fn live_owner<'a>(
+    entries: &'a [CatalogEntry],
+    capability: &str,
+) -> Result<Option<&'a CatalogEntry>, PeerError> {
+    let mut installed = entries.iter().filter(|entry| declares(entry, capability));
+    let Some(first) = installed.next() else {
+        return Ok(None);
+    };
+    let mut running = std::iter::once(first)
+        .chain(installed)
+        .filter(|entry| entry.is_running());
+    match (running.next(), running.next()) {
+        (Some(entry), None) if entry.nonce_verified => Ok(Some(entry)),
+        _ => Err(PeerError::Unavailable),
+    }
+}
+
+fn call_delivery_route(entries: &[CatalogEntry]) -> call_delivery::Route {
+    use call_delivery::Route;
+    let head = live_owner(entries, HEAD_CAPABILITY);
+    let display = live_owner(entries, NOTICE_RECORD_DISPLAY_CAPABILITY);
+    if matches!(head, Ok(Some(entry)) if !declares(entry, call_delivery::DELIVERY))
+        || matches!(display, Ok(Some(entry)) if !declares(entry, call_delivery::WAKE))
+    {
+        return Route::Direct;
+    }
+    match (head, display) {
+        (Ok(Some(head)), Ok(Some(_))) => Route::Coordinate(head.module_id.clone()),
+        (Err(_), _) | (_, Err(_)) => Route::Wait,
+        _ => Route::Direct,
+    }
+}
+
+pub(super) struct VoiceCallDeliveryTransport {
+    catalog: DaemonCatalog,
+    route: ManagementRoute,
+}
+
+impl VoiceCallDeliveryTransport {
+    pub(super) fn new(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        Self {
+            catalog: DaemonCatalog(consumer.clone()),
+            route: ManagementRoute {
+                consumer,
+                identity: BindIdentity::new("colliculus", "voice-call-delivery"),
+                options: route_options(options),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl CallDeliveryPeer for VoiceCallDeliveryTransport {
+    async fn discover(&self) -> call_delivery::Route {
+        match self.catalog.entries().await {
+            Ok(entries) => call_delivery_route(&entries),
+            Err(_) => call_delivery::Route::Wait,
+        }
+    }
+
+    async fn deliver(&self, module_id: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        self.route
+            .call(module_id, call_delivery::METHOD, params)
+            .await
+            .map_err(|error| match error {
+                RouteError::Open(_) => PeerError::Unavailable,
+                RouteError::Final(error) => error,
+            })
     }
 }
 
@@ -609,6 +676,56 @@ mod tests {
                 ROUTING_CAPABILITY
             ),
             ["striatum"]
+        );
+    }
+
+    #[test]
+    fn finished_calls_require_both_capabilities_on_the_verified_owners() {
+        use subc_client_rs::CatalogState;
+
+        let module = |id, provides: &[&str]| {
+            let mut entry = CatalogEntry::new(id, vec![], vec![]).with_capabilities(Some(
+                CapabilityDeclarations {
+                    provides: provides.iter().map(|value| value.to_string()).collect(),
+                    requires: vec![],
+                    must_never_reach: vec![],
+                },
+            ));
+            entry.nonce_verified = true;
+            entry
+        };
+        let owner = module("coordination", &[HEAD_CAPABILITY, call_delivery::DELIVERY]);
+        let display = module(
+            "views",
+            &[NOTICE_RECORD_DISPLAY_CAPABILITY, call_delivery::WAKE],
+        );
+        let legacy_owner = module("owner", &[HEAD_CAPABILITY]);
+        let legacy_display = module("old-views", &[NOTICE_RECORD_DISPLAY_CAPABILITY]);
+        let decoy = module("decoy", &[call_delivery::DELIVERY, call_delivery::WAKE]);
+        assert_eq!(call_delivery_route(&[]), call_delivery::Route::Direct);
+        assert_eq!(
+            call_delivery_route(&[owner.clone(), display.clone()]),
+            call_delivery::Route::Coordinate("coordination".into())
+        );
+        assert_eq!(
+            call_delivery_route(&[legacy_owner, display.clone(), decoy.clone()]),
+            call_delivery::Route::Direct
+        );
+        assert_eq!(
+            call_delivery_route(&[owner.clone(), legacy_display, decoy]),
+            call_delivery::Route::Direct
+        );
+        let mut stopped = display.clone();
+        stopped.state = Some(CatalogState::Starting);
+        let mut unverified = owner.clone();
+        unverified.nonce_verified = false;
+        assert_eq!(
+            call_delivery_route(&[owner, stopped]),
+            call_delivery::Route::Wait
+        );
+        assert_eq!(
+            call_delivery_route(&[unverified, display]),
+            call_delivery::Route::Wait
         );
     }
 

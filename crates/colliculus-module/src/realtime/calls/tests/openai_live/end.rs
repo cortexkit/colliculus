@@ -27,6 +27,8 @@ use cortexkit_role_media::{
     usage::{Measure, Source, UsageRecord},
 };
 
+mod coordination;
+
 const MISSED: &str =
     "Part of the conversation was missed. If the caller asked for something, ask them to say it again.";
 const LOST: &str = "The call transcript was lost when Voice and Media restarted.";

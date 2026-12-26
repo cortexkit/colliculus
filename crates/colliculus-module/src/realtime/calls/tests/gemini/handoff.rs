@@ -508,6 +508,32 @@ async fn gemini_says_when_nobody_can_tell_whether_a_request_it_passed_on_arrived
 }
 
 #[tokio::test(start_paused = true)]
+async fn gemini_tells_the_voice_when_the_call_notes_will_carry_a_failed_request() {
+    use crate::peers::{fake::CallDeliveryFake, voice_call_delivery::Route};
+
+    let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    let runner = runner(&mut f, vec![], true);
+    let delivery = CallDeliveryFake::new(Route::Coordinate("example-coordination".into()));
+    Arc::get_mut(&mut f.f.calls)
+        .unwrap()
+        .front
+        .as_mut()
+        .unwrap()
+        .call_delivery = Some(Arc::new(delivery));
+    attach(&f).await;
+    person_line(&f);
+    runner.script(
+        "session.send",
+        vec![RunnerReply::Answer(json!({
+            "state": "not_delivered", "reason": "routing_refused"
+        }))],
+    );
+    fact(tool(&f.f.calls, "first", 0).await,
+        "That request didn't reach Aster yet. It's in the notes of this call, which Aster gets as soon as it can work again.", true);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn gemini_takes_back_a_request_that_never_got_in() {
     const NO_ROOM: &str = "It didn't reach your full self, because your account has no room \
                            right now. The person can ask again later.";

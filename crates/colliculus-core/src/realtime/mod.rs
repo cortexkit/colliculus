@@ -218,8 +218,8 @@ pub struct OpenaiLiveEnd {
     pub message: Option<EndMessage>,
 }
 
-/// The message that brings an ended call to its agent, kept while it is under way
-/// in the first minute and a half after the call. Its texts are deleted with it.
+/// The message that brings an ended call to its agent. Its texts are deleted
+/// once the recipient takes ownership or delivery can no longer be tried.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndMessage {
     pub text: String,
@@ -227,8 +227,28 @@ pub struct EndMessage {
     pub card: serde_json::Value,
     /// Every send tried so far, newest last.
     pub sends: Vec<EndSend>,
-    /// From when on nobody tries any more.
+    /// From when on direct delivery is no longer tried.
     pub until_ms: u64,
+    #[serde(default)]
+    pub delivery: EndDelivery,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndDelivery {
+    #[default]
+    Undecided,
+    Direct,
+    Coordinated(EndCoordination),
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EndCoordination {
+    /// The outcome of the card write, fixed before the first handover. The
+    /// presence of the card pointer is part of the idempotent request.
+    pub card_written: bool,
+    pub next_at_ms: u64,
+    pub attempts: u32,
 }
 
 /// One send of an [`EndMessage`], recorded before it goes out.

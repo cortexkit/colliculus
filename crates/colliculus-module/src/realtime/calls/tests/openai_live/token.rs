@@ -258,6 +258,19 @@ pub(in crate::realtime::calls::tests) struct LiveFixture {
 }
 
 impl LiveFixture {
+    pub(super) fn with_call_delivery(
+        mut self,
+        peer: Arc<crate::peers::fake::CallDeliveryFake>,
+    ) -> Self {
+        Arc::get_mut(&mut self.calls)
+            .unwrap()
+            .front
+            .as_mut()
+            .unwrap()
+            .call_delivery = Some(peer);
+        self
+    }
+
     pub(in crate::realtime::calls::tests) fn new(budget: Arc<BudgetFake>) -> Self {
         let mut store = Store::in_memory().unwrap();
         crate::service::migrate(&mut store).unwrap();
@@ -345,6 +358,7 @@ impl LiveFixture {
         })
         .unwrap()
         .with_voice_front(Some(VoiceFrontInputs {
+            call_delivery: None,
             directory,
             context,
             leases: inputs.clone(),

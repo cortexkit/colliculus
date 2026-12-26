@@ -20,6 +20,7 @@ use cortexkit_role_routing::account::AccountPin;
 const PENDING_CHECK: Duration = Duration::from_secs(1);
 
 pub(in crate::realtime::calls) struct PendingResources {
+    pub(super) agent_name: String,
     /// The trust period the call's vendor address was read in.
     pub(super) trust_id: Option<String>,
     pub(super) permit: Option<Permit>,
@@ -218,6 +219,7 @@ impl Calls {
                         pending.insert(
                             record.usage.record_id.clone(),
                             PendingResources {
+                                agent_name: front.agent_name.clone(),
                                 trust_id,
                                 permit: Some(permit),
                                 hold: hold.take(),

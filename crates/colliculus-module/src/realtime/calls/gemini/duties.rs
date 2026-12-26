@@ -96,7 +96,7 @@ impl Calls {
         });
     }
 
-    /// Brings the call's message to its agent, then ends the lease that allowed it.
+    /// Brings the call's message to its agent and ends the call's lease.
     async fn finish_gemini_voice(&self, record: &Record, live: Option<Arc<GeminiLive>>) {
         let Work::Gemini(binding) = &record.work else {
             return;
@@ -108,7 +108,10 @@ impl Calls {
             let message = self.gemini_end_message(record, live.as_deref()).await;
             drop(live);
             match message {
-                Ok(Some(message)) => self.finish_end_message(record, message).await,
+                Ok(Some(message)) => {
+                    self.finish_end_message(record, message).await;
+                    return;
+                }
                 // Nobody said anything.
                 Ok(None) => self.delete_end_message(record).await,
                 Err(_) => {
@@ -122,11 +125,7 @@ impl Calls {
         } else if cleanup.purge_pending {
             self.complete_gemini_duty(record, GeminiDuty::Purge);
         }
-        if cleanup.lease_end_pending {
-            let call_id = record.usage.call_id.as_deref().unwrap_or_default();
-            self.end_lease(&binding.agent_id, call_id).await;
-            self.complete_gemini_duty(record, GeminiDuty::LeaseEnd);
-        }
+        self.finish_end_lease(record).await;
     }
 
     async fn release_gemini_and_end_forks(&self, record: &Record, live: Option<&GeminiLive>) {

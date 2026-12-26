@@ -174,7 +174,14 @@ pub(super) async fn run(
                 delivery.answer(HAND_OFF_TIMEOUT_RESULT, true);
                 deadline_elapsed = true;
             }
-            _ = &mut guarded => return,
+            failed = &mut guarded => {
+                if let Some((result, correction)) = failed {
+                    // Catalog I/O must not hold the lock that freezes the final
+                    // hand-off states for the transcript.
+                    delivery.say_failed(result, correction).await;
+                }
+                return;
+            }
         }
     }
 }
@@ -299,7 +306,7 @@ impl Delivery {
         result.is_ok()
     }
 
-    fn finish(&self, outcome: Outcome) {
+    fn finish(&self, outcome: Outcome) -> Option<(&'static str, &'static str)> {
         use GeminiHandOffState::{Failed, Passed, Unconfirmed};
         let state = match outcome {
             // Only the run after a message that arrived can be unobservable.
@@ -325,17 +332,11 @@ impl Delivery {
         match state {
             Passed => self.passed(),
             Failed => {
-                let (result, correction) = match outcome {
+                return Some(match outcome {
                     Outcome::NotReached { no_room: true } => (NO_ROOM, NO_ROOM),
                     Outcome::NotReached { no_room: false } => (NOT_REACHED, NOT_REACHED),
                     _ => (FAILED, NOT_THROUGH),
-                };
-                if self.result.borrow().is_none() {
-                    self.answer(result, true);
-                } else {
-                    self.service
-                        .correct_gemini_voice(&self.record_id, &self.send_id, correction);
-                }
+                });
             }
             Unconfirmed => {
                 let result = self.result.borrow().clone();
@@ -348,6 +349,23 @@ impl Delivery {
                 }
             }
             GeminiHandOffState::Sending => unreachable!(),
+        }
+        None
+    }
+
+    async fn say_failed(&self, result: &str, correction: &str) {
+        let deferred = self
+            .service
+            .deferred_call_words(&self.live.agent_name)
+            .await;
+        if self.result.borrow().is_none() {
+            self.answer(deferred.as_deref().unwrap_or(result), true);
+        } else {
+            self.service.correct_gemini_voice(
+                &self.record_id,
+                &self.send_id,
+                deferred.as_deref().unwrap_or(correction),
+            );
         }
     }
 

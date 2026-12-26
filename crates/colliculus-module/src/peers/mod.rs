@@ -12,6 +12,7 @@ pub use inputs::ContextInputs;
 pub(crate) use inputs::UsageCatalogInputs;
 pub mod local_speech;
 pub mod runner;
+pub mod voice_call_delivery;
 
 #[cfg(feature = "test-fakes")]
 pub mod fake;
