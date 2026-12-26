@@ -148,11 +148,11 @@ impl ContextInputs for SubcContextInputs {
     async fn catalog_list(&self) -> Result<Value, PeerError> {
         let catalog = self
             .consumer
-            .catalog_list()
+            .catalog_snapshot(None)
             .await
             .map_err(|_| PeerError::Unavailable)?;
         Ok(
-            json!({"modules": catalog.modules.into_iter().map(|module| json!({
+            json!({"catalog_complete": catalog.catalog_complete, "modules": catalog.modules.into_iter().map(|module| json!({
             "module_id": module.module_id, "nonce_verified": module.nonce_verified,
         })).collect::<Vec<_>>() }),
         )

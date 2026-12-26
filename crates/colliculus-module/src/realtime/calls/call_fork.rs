@@ -11,8 +11,8 @@ use super::{
 use crate::peers::{bus::wakes::Wake, runner::RunnerError, PeerError};
 use colliculus_core::context::HeadSession;
 use cortexkit_role_llm_runner::{
-    errors::{FORK_BASE_UNAVAILABLE, FORK_BUSY, FORK_ENDED, UNKNOWN_FORK},
-    fork_answer::{ForkAskReply, ForkAskRequest},
+    errors::{FORK_ACCOUNT_HELD, FORK_BASE_UNAVAILABLE, FORK_BUSY, FORK_ENDED, UNKNOWN_FORK},
+    fork_answer::{ForkAccountHeldDetail, ForkAskReply, ForkAskRequest},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -252,6 +252,20 @@ fn gone(error: &RunnerError) -> Option<&'static str> {
         .find(|gone| *gone == code)
 }
 
+fn held_retry_at(error: &RunnerError, deadline: Instant) -> Option<Instant> {
+    let RunnerError::Peer(PeerError::Refused(body)) = error else {
+        return None;
+    };
+    let detail: ForkAccountHeldDetail = serde_json::from_value(body.get("detail")?.clone()).ok()?;
+    let delay = detail
+        .retry_after_secs
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .or_else(|| detail.retry_after_s.map(Duration::from_secs))?;
+    Instant::now()
+        .checked_add(delay)
+        .filter(|at| *at < deadline)
+}
+
 /// Sends the question until the runner answers or refuses it. The runner answers
 /// a repeat of an ask id from its record, so a lost reply is asked for again with
 /// the very same request; another one under that id would be refused.
@@ -271,6 +285,16 @@ async fn ask_until_answered(
             .unwrap_or(Err(RunnerError::Timeout));
         match reply {
             Err(error) if error.refusal_code() == Some(FORK_BUSY) => {}
+            Err(error) if error.refusal_code() == Some(FORK_ACCOUNT_HELD) => {
+                // A hold reaches no model. Keep the same ask, but only when
+                // there is a known time to try again within the call's wait.
+                let Some(at) = held_retry_at(&error, deadline) else {
+                    return Err(error);
+                };
+                patience = deadline;
+                tokio::time::sleep_until(at).await;
+                continue;
+            }
             Ok(_) | Err(RunnerError::Peer(PeerError::Refused(_))) => return reply,
             Err(_) => {
                 lost += 1;

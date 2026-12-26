@@ -32,7 +32,7 @@ codes! {
     PrivacyLocalOnly => ("privacy_local_only", "This media must stay on your devices.", false),
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
     InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
-    SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker is installed but didn't answer, so this request couldn't be checked. Try again later. If the person has switched it off, they have to switch it on or remove it.", true),
+    SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker didn't answer, so this request couldn't be checked. Try again later. If the person has switched it off, they have to switch it on or remove it.", true),
     SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),
     KeyLimitReached => ("key_limit_reached", "The spending limit for the provider key that would pay for this was reached. Ask the person to raise it in Spending Tracker, or choose a model of another provider.", false),
     SpendUnsynced => ("spend_totals_unsynced", budget::UNSYNCED_SENTENCE, true),

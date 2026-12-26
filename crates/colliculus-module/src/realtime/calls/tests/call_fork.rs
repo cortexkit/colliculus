@@ -283,6 +283,34 @@ async fn a_question_after_the_runner_ended_the_fork_is_asked_once_more_in_a_new_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_held_question_reuses_its_ask_only_when_the_hold_fits_its_deadline() {
+    for (detail, retries) in [
+        (json!({"retry_after_s": 1}), true),
+        (json!({"retry_after_secs": 0.5}), true),
+        (json!({"retry_after_s": 3600}), false),
+        (json!({"retry_after_secs": -1}), false),
+        (json!({}), false),
+    ] {
+        let call = Call::start(false).await;
+        let held = RunnerReply::Refused(json!({"code": "fork_account_held", "detail": detail}));
+        call.old
+            .script("session.fork_ask", vec![held, answer("It is green.")]);
+        let result = call.ask(1).await;
+        let requests = runner_calls(&call.old, "session.fork_ask");
+        if retries {
+            assert_eq!(result, Ok("It is green.".into()), "{detail}");
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], requests[1]);
+        } else {
+            assert_eq!(result, FAILED, "{detail}");
+            assert_eq!(requests.len(), 1);
+        }
+        assert_eq!(prepares(&call.old), 1);
+        call.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_question_after_a_finished_turn_asks_a_new_fork_and_ends_the_old_one() {
     for gemini in [false, true] {
         let call = Call::start(gemini).await;
@@ -469,9 +497,13 @@ async fn moving(gemini: bool, old_sends: Vec<RunnerReply>) -> Call {
 #[tokio::test(start_paused = true)]
 async fn a_hand_off_the_old_session_refuses_is_sent_once_to_the_new_one() {
     for gemini in [false, true] {
-        for code in ["scope_owner_mismatch", "session_held_elsewhere"] {
-            let call = moving(gemini, vec![refused(code)]).await;
-            assert!(call.hand_off(&call.old).await, "{code}");
+        for reply in [
+            refused("scope_owner_mismatch"),
+            refused("session_held_elsewhere"),
+            RunnerReply::Answer(json!({"state": "not_delivered", "reason": "session_moved"})),
+        ] {
+            let call = moving(gemini, vec![reply]).await;
+            assert!(call.hand_off(&call.old).await);
             let (old, new) = (sends(&call.old), sends(&call.moved));
             assert_eq!((old.len(), new.len()), (1, 1));
             let id = hand_off_send_id(CALL, PRINCIPAL, 1);

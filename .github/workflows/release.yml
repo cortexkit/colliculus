@@ -22,7 +22,7 @@ concurrency:
 
 env:
   # Set to the oldest public core that accepts Colliculus's registration.
-  COLLICULUS_REQUIRES_CORE: '0.25.37'
+  COLLICULUS_REQUIRES_CORE: '0.25.47'
 
 jobs:
   verify:

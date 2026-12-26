@@ -135,6 +135,21 @@ async fn the_tracker_counts_as_not_installed_only_if_no_list_has_it() {
 }
 
 #[tokio::test]
+async fn an_incomplete_catalog_cannot_enable_untracked_spending() {
+    let catalog = Ok(json!({"modules": [], "catalog_complete": false}));
+    let supervisor = Ok(json!({"modules": []}));
+    assert_eq!(
+        order_without_a_provider(catalog, supervisor).await,
+        Unanswered::Unavailable
+    );
+    let catalog = Ok(json!({"modules": [], "catalog_complete": true}));
+    assert_eq!(
+        order_without_a_provider(catalog, Err(PeerError::Unavailable)).await,
+        Unanswered::NotInstalled
+    );
+}
+
+#[tokio::test]
 async fn estimates_recorded_deepgram_variants() {
     let row = row("deepgram", "nova-3", Kind::Transcribe);
     let catalog = catalog(&row, reply!("deepgram--nova-3.json")).await;

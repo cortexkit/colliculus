@@ -575,6 +575,8 @@ async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
     };
     let not = |reason: &str| Arrival::NotArrived(reason.into());
     let failed = json!({"state": "finished", "reason": "error", "run_id": "run-one"});
+    let start_refused =
+        json!({"state": "not_delivered", "reason": "start_refused", "run_id": "run-one"});
     for (reply, run, expected) in [
         (json!({"state": "active"}), None, Arrival::Arrived),
         (json!({"state": "paused"}), None, Arrival::Arrived),
@@ -621,6 +623,39 @@ async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
         (failed.clone(), run("permanent"), not("run_failed")),
         (failed.clone(), run("auth_required"), not("run_failed")),
         (failed.clone(), None, not("run_failed")),
+        (
+            start_refused.clone(),
+            run("transient"),
+            not("routing_refused"),
+        ),
+        (start_refused.clone(), run("permanent"), not("run_failed")),
+        (
+            start_refused.clone(),
+            run("auth_required"),
+            not("run_failed"),
+        ),
+        (start_refused.clone(), run("invented"), not("run_failed")),
+        (start_refused, None, not("run_failed")),
+        (
+            json!({"state": "not_delivered", "reason": "start_refused"}),
+            None,
+            not("run_failed"),
+        ),
+        (
+            json!({"state": "not_delivered", "reason": "credential_vault_unavailable", "run_id": "run-one"}),
+            None,
+            not("credential_vault_unavailable"),
+        ),
+        (
+            json!({"state": "not_delivered", "reason": "spend_limit_reached", "run_id": "run-one"}),
+            None,
+            not("spend_limit_reached"),
+        ),
+        (
+            json!({"state": "not_delivered", "reason": "session_moved"}),
+            None,
+            not("session_moved"),
+        ),
         (
             json!({"state": "finished", "reason": "error"}),
             None,

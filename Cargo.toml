@@ -11,26 +11,26 @@ repository = "https://github.com/cortexkit/colliculus"
 [workspace.dependencies]
 async-trait = "0.1"
 base64 = "0.22"
-cortexkit-agent-identity = "0.1"
+cortexkit-agent-identity = "0.2"
 cortexkit-project-identity = "0.1"
-cortexkit-log = "=0.3.10"
+cortexkit-log = "=0.3.11"
 cortexkit-store-types = "=0.2.3"
-cortexkit-bus-client = "=0.5.4"
-cortexkit-bus-naming = "=0.4.5"
+cortexkit-bus-client = "=0.7.4"
+cortexkit-bus-naming = "=0.5.34"
 async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-agent-orchestrator = "=0.3.0"
 cortexkit-role-budget = "=0.1.10"
 # Only the o200k vocabulary, which is always built in.
-cortexkit-tokens = { version = "=0.2.1", default-features = false }
+cortexkit-tokens = { version = "=0.2.2", default-features = false }
 cortexkit-role-media = "=0.3.1"
 cortexkit-role-media-conformance = "=0.3.2"
-cortexkit-role-routing = "=0.10.8"
-cortexkit-role-llm-runner = "=0.10.14"
-cortexkit-role-llm-runner-conformance = "=0.19.13"
-cortexkit-role-tool-display = "=0.1.17"
-cortexkit-role-tool-provider = "=0.15.33"
-cortexkit-tls = { version = "=0.1.3", features = ["tokio"] }
-cortexkit-claustrum-client = "=0.21.0"
+cortexkit-role-routing = "=0.10.12"
+cortexkit-role-llm-runner = "=0.10.83"
+cortexkit-role-llm-runner-conformance = "=0.19.88"
+cortexkit-role-tool-display = "=0.1.19"
+cortexkit-role-tool-provider = "=0.15.45"
+cortexkit-tls = { version = "=0.1.4", features = ["tokio"] }
+cortexkit-claustrum-client = "=0.25.0"
 # The default feature turns on serde_json's arbitrary precision for the whole
 # build, which stops untagged types from reading fractions; prices and trust
 # work without it.
@@ -47,10 +47,10 @@ serde_json = "1"
 serde_path_to_error = "0.1"
 sha2 = "0.10"
 signal-hook = "0.3"
-subc-client-rs = "=0.49.2"
-subc-config = "=0.2.0"
-subc-jsonc = "=0.1.5"
-subc-protocol = "=0.40.0"
+subc-client-rs = "=0.52.32"
+subc-config = "=0.2.18"
+subc-jsonc = "=0.1.7"
+subc-protocol = "=0.40.15"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "aiff", "pcm", "mp3", "isomp4", "aac", "flac", "ogg", "mkv"] }
 tempfile = "3"
 thiserror = "2"

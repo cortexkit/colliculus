@@ -16,7 +16,7 @@ use crate::peers::{
 use colliculus_core::realtime::{EndDelivery, EndMessage, EndSend, GeminiDuty, OpenaiLiveDuty};
 use cortexkit_role_llm_runner::{
     errors,
-    send::{REASON_HOST_REFUSED, REASON_ROUTING_REFUSED},
+    send::{REASON_HOST_REFUSED, REASON_ROUTING_REFUSED, REASON_SESSION_MOVED},
 };
 use cortexkit_role_media::handoff::hand_off_send_id;
 use cortexkit_role_tool_display::NoticeBody;
@@ -106,7 +106,9 @@ fn not_arrived(reason: String) -> Step {
     match reason.as_str() {
         // The host would refuse the same words again, and an account without room
         // or sign-in stays so for longer than there is time.
-        REASON_HOST_REFUSED | REASON_ROUTING_REFUSED | RUN_FAILED => Step::Over(reason),
+        REASON_HOST_REFUSED | REASON_ROUTING_REFUSED | RUN_FAILED | errors::SPEND_LIMIT_REACHED => {
+            Step::Over(reason)
+        }
         _ => Step::NotArrived(reason),
     }
 }
@@ -240,6 +242,12 @@ impl Calls {
         let Ok(Some(target)) = front.directory.locate_head(agent_id(record)).await else {
             return Step::Waiting("no_head");
         };
+        // The directory may still report the old head while the move settles.
+        if message.sends.last().is_some_and(|send| {
+            send.failure.as_deref() == Some(REASON_SESSION_MOVED) && send.target == target
+        }) {
+            return Step::Waiting(REASON_SESSION_MOVED);
+        }
         let send = EndSend {
             send_id: end_send_id(record, message.sends.len() + 1),
             target,

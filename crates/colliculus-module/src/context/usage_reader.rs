@@ -13,16 +13,20 @@ pub(crate) struct UsageReaderCatalog(pub(crate) Arc<dyn UsageCatalogInputs>);
 #[async_trait]
 impl UsageReaderPresence for UsageReaderCatalog {
     async fn is_installed(&self, module_id: &str) -> Option<bool> {
-        if lists_module(self.0.catalog_list().await.ok()?, module_id)? {
+        let catalog = self.0.catalog_list().await.ok()?;
+        if lists_module(&catalog, module_id)? {
             return Some(true);
         }
-        // Not every daemon's catalog lists stopped modules. The supervisor always
-        // lists them, disabled ones too, so only a miss in both proves absence.
-        lists_module(self.0.supervisor_list().await.ok()?, module_id)
+        match catalog.get("catalog_complete").and_then(Value::as_bool) {
+            Some(true) => Some(false),
+            Some(false) => None,
+            // Older catalogs could omit stopped modules; the supervisor lists them.
+            None => lists_module(&self.0.supervisor_list().await.ok()?, module_id),
+        }
     }
 }
 
-fn lists_module(reply: Value, module_id: &str) -> Option<bool> {
+fn lists_module(reply: &Value, module_id: &str) -> Option<bool> {
     #[derive(Deserialize)]
     struct ModuleList {
         modules: Vec<Module>,
@@ -33,7 +37,7 @@ fn lists_module(reply: Value, module_id: &str) -> Option<bool> {
         module_id: String,
     }
 
-    let reply: ModuleList = serde_json::from_value(reply).ok()?;
+    let reply = ModuleList::deserialize(reply).ok()?;
     let mut ids = HashSet::new();
     for module in &reply.modules {
         let id = module.module_id.as_str();

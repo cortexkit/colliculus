@@ -1176,6 +1176,23 @@ async fn a_message_the_account_has_no_room_for_is_not_sent_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_moved_end_message_is_not_repeated_to_the_stale_head() {
+    let f = joined().await;
+    let moved = RunnerReply::Answer(json!({"state": "not_delivered", "reason": "session_moved"}));
+    hung_up(&f, vec![receipt("pending"), receipt("active")]).await;
+    f.runner.script("session.send_status", vec![moved]);
+
+    later(&f, 5_000).await;
+    assert_eq!(asked(&f), 1);
+    later(&f, 5_000).await;
+    assert_eq!(messages(&f).len(), 1);
+    under_way(&f);
+    later(&f, DAY).await;
+    finished(&f);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_message_that_a_restarting_host_dropped_is_sent_once_more_under_a_new_id() {
     for dropped_again in [false, true] {
         for restart in [false, true] {
