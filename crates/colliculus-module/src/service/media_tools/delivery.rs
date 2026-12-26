@@ -109,7 +109,8 @@ fn finish_params(task: &Task) -> FinishParams {
         let mut summary = format!("{code}: {message}");
         let ids = task.artifact_ids();
         if !ids.is_empty() {
-            // These exist and are paid for. The Fonso must not order them again.
+            // These exist and are paid for. The agent that reads this must know,
+            // or it orders them again.
             summary.push_str(&format!(" Already made: {}", ids.join(", ")));
         }
         FinishParams::new(instance(), &task.id, Outcome::Failed, summary)

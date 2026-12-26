@@ -62,8 +62,9 @@ impl ToolSubmission {
 const UNSENT: &str = "unsent";
 
 /// Say in a tool job's failure that nothing of it was sent to a provider. The
-/// media task then makes the job again, so only the place that knows it for sure
-/// may call this. An error's code never says it.
+/// media task then submits a new job for the same output. If the first one was
+/// sent after all, the person pays twice, so only code that knows for sure that
+/// nothing was sent may call this. A failure's code is no proof of that.
 pub fn mark_unsent(failure: &mut Failure) {
     failure
         .detail
