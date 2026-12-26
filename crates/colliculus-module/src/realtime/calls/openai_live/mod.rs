@@ -121,8 +121,9 @@ pub(super) enum Outbound {
     /// The Fonso's reply to a hand-off, said as commentary on its request.
     Reply {
         delegation_id: String,
-        /// The Fonso's own words, and how the voice gets them.
+        /// The Fonso's own words.
         text: String,
+        /// The same words as the voice gets them, with their label or pointer.
         said: String,
         /// Set on a progress note, which a newer reply replaces while this one
         /// still waits to be said.

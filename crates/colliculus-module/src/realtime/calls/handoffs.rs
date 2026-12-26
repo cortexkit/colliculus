@@ -30,8 +30,9 @@ pub(super) enum Outcome {
     Clean,
     Unobservable,
     Failed,
-    /// It ended before it got in, and would again at once. `no_room` when the
-    /// agent's account is the reason.
+    /// The runner ended the message before the agent's session had it, and would
+    /// end a repeat right after it in the same way. `no_room` when the reason is
+    /// that the agent's account has no room.
     NotReached {
         no_room: bool,
     },

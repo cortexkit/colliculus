@@ -314,8 +314,8 @@ impl RunnerClient {
         }
     }
 
-    /// Whether the run ended for a reason that passes by itself. False when the
-    /// runner can't say.
+    /// Whether the run ended with a transient error. False when the runner can't
+    /// say.
     async fn failed_for_now(
         &self,
         run_id: Option<&str>,
