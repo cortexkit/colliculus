@@ -246,6 +246,9 @@ impl JobService for ManagedJobs {
     fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
         self.jobs.check_privacy(kind, local)
     }
+    fn allows_names(&self, kind: &Kind) -> bool {
+        self.jobs.allows_names(kind)
+    }
     fn health(&self) -> colliculus_core::jobs::LaneHealth {
         self.jobs.health()
     }

@@ -1658,6 +1658,10 @@ impl JobService for Jobs {
         self.0.options.privacy.check(kind, local)
     }
 
+    fn allows_names(&self, kind: &Kind) -> bool {
+        self.0.options.privacy.allows_names(kind)
+    }
+
     fn health(&self) -> LaneHealth {
         LaneHealth {
             queued: self.0.health.queued.load(Ordering::Acquire),

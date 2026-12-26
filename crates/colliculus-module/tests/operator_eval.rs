@@ -2,18 +2,22 @@
 //! the real daemon's colliculus and waits for it to finish. Every clip is a real admitted
 //! job, so it spends money and writes usage records like any other job.
 //!
-//! `cargo test --locked -p colliculus-module --test operator_eval run_eval -- --ignored --nocapture`
+//! `cargo test --locked -p colliculus-module --features operator-eval --test operator_eval run_eval -- --ignored --nocapture`
+//!
+//! The running module must be built with the same feature. Released programs aren't,
+//! and answer `unknown_operation`.
 //!
 //! Run it as the local operator, with no module identity: leave
 //! `SUBC_MODULE_ID` and `SUBC_LAUNCH_NONCE` unset, so the daemon admits the
 //! connection as a direct local client. colliculus admits evaluation calls
-//! only from that operator. Required environment:
+//! only from such a client. Required environment:
 //! - `COLLICULUS_EVAL_CONNECTION`: the real daemon's connection.json path.
 //! - `COLLICULUS_EVAL_SET`: absolute path of the reference set folder
 //!   (phrases.tsv, audio/pNN-VOICE.wav, and bias.txt when bias is on).
 //! - `COLLICULUS_EVAL_OUTPUT`: absolute path of a new TSV; it must not exist.
 //!
-//! Optional: `COLLICULUS_EVAL_BIAS=on` sends the set's bias terms;
+//! Optional: `COLLICULUS_EVAL_BIAS=on` sends the set's bias terms, which needs
+//! the setting `/privacy/transcribe/bias_remote`;
 //! `COLLICULUS_EVAL_PUBLISH_AS=<set id>` publishes each engine's score to
 //! routing under that id (refused together with bias). Without it nothing is
 //! published, which is what a one-off measurement wants.

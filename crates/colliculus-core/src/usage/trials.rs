@@ -1,7 +1,9 @@
 //! Switches off an engine whose replies this version can't read. Some engines
 //! were built from their provider's documents alone. If those are wrong, every
-//! job costs money and brings nothing, so the first unreadable reply is the last
-//! one that is paid for, until another build of Voice and Media runs.
+//! job costs money and brings nothing. So after the first unreadable reply no new
+//! job goes to the engine, until another build of Voice and Media runs. Jobs that
+//! are already under way there are still paid for. Calls and dictation don't switch
+//! an engine off, and an engine that ever gave a result stays on.
 
 use crate::store::StoreResult;
 use cortexkit_role_media::{

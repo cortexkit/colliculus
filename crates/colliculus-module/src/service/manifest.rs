@@ -40,8 +40,16 @@ pub const QUERIES: &[&str] = &[
 ];
 
 // Module management operations are deliberately outside the media role contract.
-pub const MODULE_MUTATIONS: &[&str] = &["colliculus.eval_start", "voice_front.reply"];
-pub const OPERATOR_QUERIES: &[&str] = &["colliculus.eval_status", "colliculus.unpriced_engines"];
+pub const MODULE_MUTATIONS: &[&str] = &[
+    #[cfg(feature = "operator-eval")]
+    "colliculus.eval_start",
+    "voice_front.reply",
+];
+pub const OPERATOR_QUERIES: &[&str] = &[
+    #[cfg(feature = "operator-eval")]
+    "colliculus.eval_status",
+    "colliculus.unpriced_engines",
+];
 
 fn manifest_tools() -> Vec<Tool> {
     vec![Tool {

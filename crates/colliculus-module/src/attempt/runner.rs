@@ -13,8 +13,8 @@ use colliculus_core::{
     catalog::CatalogValue,
     clock::Clock,
     jobs::{
-        deadline_exceeded, mark_unsent, normalize_tool_image, Attempt, JobOrigin, JobRunner,
-        Progress, RunJob, ToolJobTask, VendorWork,
+        deadline_exceeded, mark_unsent, normalize_tool_image, Attempt, JobRunner, Progress, RunJob,
+        ToolJobTask, VendorWork,
     },
     objects::ObjectService,
     privacy::MediaRules,
@@ -1331,11 +1331,8 @@ impl AttemptRunner {
             return None;
         };
         let bias = input.bias.take()?;
-        // Operator evaluation compares runs with and without names, so it can send
-        // bias independently of the feature's privacy rule.
-        let allowed = job.origin == Some(JobOrigin::OperatorEval)
-            || job.engine.local
-            || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
+        let allowed =
+            job.engine.local || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
         if !allowed {
             return Some(BiasApplied::new(0, bias.terms.len(), false));
         }

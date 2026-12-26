@@ -122,6 +122,10 @@ impl Evaluator {
         if request.bias && request.publish_as.is_some() {
             return Err(refusal("eval_invalid_params"));
         }
+        // Without the names both runs of the comparison would be the same, and paid for.
+        if request.bias && !services.jobs.allows_names(&Kind::Transcribe) {
+            return Err(refusal("eval_names_not_allowed"));
+        }
         let options = RunOptions {
             bias: if request.bias {
                 Some(read_bias(&request.set_dir)?)
