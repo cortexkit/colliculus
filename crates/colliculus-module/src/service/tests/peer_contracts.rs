@@ -80,7 +80,10 @@ fn spending_tracker_media_decoder_preserves_filed_approval_ids() {
 #[test]
 fn routing_media_choices_served_replies_project_into_the_listing() {
     use crate::service::media_tools::models::list;
-    use cortexkit_role_media::{bias::MediaPrivacy, describe::Kind};
+    use cortexkit_role_media::{
+        bias::MediaPrivacy,
+        describe::{Engine, Kind, LatencyClass},
+    };
 
     for (file, kind, listed) in [
         (
@@ -119,7 +122,16 @@ fn routing_media_choices_served_replies_project_into_the_listing() {
             &answer,
             &kind,
             MediaPrivacy::RemoteAllowed,
-            |choice| Some(choice.provider.clone()),
+            |choice| {
+                Some(Engine::new(
+                    kind.clone(),
+                    choice.provider.clone(),
+                    choice.model.clone(),
+                    choice.local,
+                    vec![],
+                    LatencyClass::Batch,
+                ))
+            },
             |_, _| None,
         );
         if kind != Kind::Synthesize {
