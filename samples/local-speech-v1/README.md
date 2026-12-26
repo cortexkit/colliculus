@@ -26,15 +26,15 @@ a provider and the short lists of formats and languages are examples.
 Each other file is one exchange: `request` is the body sent, `frame` names the reply
 frame and `answer` is its body as on the wire.
 
-- `result_done.json`: a finished voice message. `words` is empty, because these models
-  give no times for the words.
+- `result_done.json`: a finished voice message. `words` is empty: an engine on the
+  computer may give no times for the words.
 - `result_no_speech.json`: nobody spoke in the recording. This is not a failure.
 - `status_language_not_supported.json`: the model noticed a language it doesn't know.
   `detail.language` names it. Only the models that notice this can end this way.
 - `status_model_not_installed.json`: the model was removed after it was chosen. The other
   values of `detail.reason` for `engine_unavailable` on a local engine are
-  `local_engine_busy` and `local_engine_unavailable`; both can come with class
-  `transient`.
+  `local_engine_busy`, which always passes, and `local_engine_unavailable`, which
+  passes if its class is `transient`.
 
 After any failure in this set, an app can ask AI Model Routing once more without this
 engine.
