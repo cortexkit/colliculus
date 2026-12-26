@@ -6,7 +6,7 @@
     "family": "revai",
     "path": "jobs",
     "local": false,
-    "formats": ["audio/wav", "audio/mpeg", "audio/aac", "audio/ogg", "video/mpeg", "audio/amr", "audio/mp4", "video/mp4", "audio/flac"],
+    "formats": ["audio/wav", "audio/mpeg", "audio/aac", "audio/ogg", "audio/mp4", "video/mp4", "audio/flac"],
     "languages": [
       "auto", "en/es", "af", "ar", "hy", "az", "be", "bs", "bg", "ca", "hr", "cs", "da", "nl", "en", "en-gb", "en-us",
       "et", "fa", "fi", "fr", "gl", "de", "el", "he", "hi", "hu", "is", "id", "it", "ja", "kn", "kk", "ko", "lv", "lt",

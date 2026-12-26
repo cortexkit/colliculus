@@ -272,8 +272,6 @@
         "audio/m4a",
         "audio/l16",
         "audio/opus",
-        "audio/alaw",
-        "audio/mulaw",
         "audio/webm"
       ],
       "kind": "transcribe",

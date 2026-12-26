@@ -139,8 +139,6 @@ fn production_facts_pass_the_contract_checker() {
             "audio/m4a",
             "audio/l16",
             "audio/opus",
-            "audio/alaw",
-            "audio/mulaw",
             "audio/webm"
         ]
     );
