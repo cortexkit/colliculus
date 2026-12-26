@@ -1,6 +1,7 @@
 #![cfg(feature = "test-fakes")]
 
 mod harness;
+mod harness_checks;
 
 use std::collections::BTreeSet;
 

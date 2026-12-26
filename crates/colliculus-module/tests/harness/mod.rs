@@ -37,9 +37,7 @@ pub mod gemini;
 mod inputs;
 mod live;
 pub mod openai_live;
-mod real;
-#[cfg(test)]
-mod tests;
+pub(super) mod real;
 
 pub use inputs::HarnessInputs;
 
@@ -75,7 +73,7 @@ pub struct Fixtures {
     pub config: Arc<RwLock<Config>>,
     /// The running services' rules, once the real assembly has run.
     pub media_rules: Arc<RwLock<Option<MediaRules>>>,
-    usage_reader: Arc<RwLock<Option<String>>>,
+    pub(super) usage_reader: Arc<RwLock<Option<String>>>,
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
     pub live: Arc<live::Vendor>,
@@ -89,8 +87,8 @@ pub struct Fixtures {
     pub runner: colliculus_module::peers::fake::RunnerFake,
     /// The display server: it records every write and answers none.
     pub display: colliculus_module::peers::fake::RunnerFake,
-    access: Arc<RwLock<Access>>,
-    packs: Arc<RwLock<Packs>>,
+    pub(super) access: Arc<RwLock<Access>>,
+    pub(super) packs: Arc<RwLock<Packs>>,
     held: Arc<RwLock<BTreeSet<String>>>,
 }
 

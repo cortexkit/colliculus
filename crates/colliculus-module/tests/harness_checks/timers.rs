@@ -1,8 +1,11 @@
 use super::*;
+use std::collections::BTreeSet;
 use colliculus_core::objects::ObjectService;
 use colliculus_core::routing::RoutingService;
 use colliculus_module::peers::{RoutingClient, RoutingPeer};
 use cortexkit_role_routing::describe::RoleDescribe;
+
+use crate::harness::PeerClock;
 
 #[derive(Default)]
 struct Timers {
@@ -116,7 +119,7 @@ async fn advances_in_due_order_including_new_timers_and_fixed_order_ties() {
     let subject = Harness::with_factory(Arc::new({
         let state = state.clone();
         move |fixtures| {
-            let mut services = empty::services(fixtures);
+            let mut services = empty_services(fixtures);
             let probe = Arc::new(TimerProbe {
                 state: state.clone(),
                 clock: fixtures.clock.clone(),
@@ -176,7 +179,7 @@ async fn shared_clock_drives_the_daily_usage_prune() {
     use cortexkit_role_media::usage::UsageAckRequest;
 
     let subject = Harness::with_factory(Arc::new(|fixtures| {
-        let mut services = empty::services(fixtures);
+        let mut services = empty_services(fixtures);
         services.usage = Arc::new(
             Usage::new(fixtures.store.clone(), "fixture-reader".into())
                 .with_clock(Arc::new(fixtures.clock.clone())),

@@ -14,7 +14,7 @@ pub(super) fn sample_services(fixtures: &Fixtures, budget: Option<Budget>) -> Se
     services_with_options(fixtures, true, budget, true)
 }
 
-pub(super) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Services {
+pub(crate) fn services_with_injection(fixtures: &Fixtures, inject: bool) -> Services {
     services_with_options(fixtures, inject, None, false)
 }
 

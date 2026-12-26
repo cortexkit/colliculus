@@ -1,12 +1,23 @@
-use super::*;
-use colliculus_core::{context::ContextService, jobs::JobService};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use colliculus_core::{clock::Clock, context::ContextService, jobs::JobService};
 use colliculus_module::peers::ContextInputs;
 use cortexkit_role_media::{
-    describe::{Group, Kind, LatencyClass},
-    errors::{RefusalClass, RefusalDetail},
+    describe::{Engine, Group, Kind, LatencyClass},
+    errors::{Refusal, RefusalClass, RefusalDetail},
     jobs::{StatusAnswer, StatusRequest},
 };
-use cortexkit_role_media_conformance::subject::Agent;
+use cortexkit_role_media_conformance::{
+    peers::{RecordingRoutingPeer, RecordingVendor},
+    subject::{Agent, MediaSubject, Principals, Request, Script},
+};
+use serde_json::json;
+
+use crate::harness::{empty_services, Harness};
 
 mod lifecycle;
 mod live;
@@ -199,7 +210,7 @@ async fn catalog_replaces_exact_facts_on_both_discovery_surfaces() {
 
 #[tokio::test]
 async fn principal_and_pack_hooks_replace_and_replay_configuration() {
-    let subject = Harness::with_factory(Arc::new(empty::services))
+    let subject = Harness::with_factory(Arc::new(empty_services))
         .await
         .unwrap();
     subject
@@ -312,7 +323,7 @@ impl JobService for PrincipalProbe {
 #[tokio::test]
 async fn requests_reach_real_handler_with_principal_and_complete_refusal() {
     let subject = Harness::with_factory(Arc::new(|fixtures| {
-        let mut services = empty::services(fixtures);
+        let mut services = empty_services(fixtures);
         services.jobs = Arc::new(PrincipalProbe);
         services
     }))
@@ -346,7 +357,7 @@ async fn requests_reach_real_handler_with_principal_and_complete_refusal() {
 
 #[tokio::test]
 async fn empty_assembly_never_fabricates_wire_success_or_hook_support() {
-    let subject = Harness::with_factory(Arc::new(empty::services))
+    let subject = Harness::with_factory(Arc::new(empty_services))
         .await
         .unwrap();
     let error = subject
@@ -463,7 +474,7 @@ async fn service_factory_receives_configuration_before_startup() {
                 fixtures.access.read().unwrap().1.clone(),
                 fixtures.catalog.read().unwrap().facts.clone(),
             ));
-            empty::services(fixtures)
+            empty_services(fixtures)
         }
     }))
     .await

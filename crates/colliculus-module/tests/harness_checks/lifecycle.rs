@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use subc_client_rs::HandlerOutcome;
 use tokio::{sync::Notify, task::JoinHandle};
 
 #[derive(Default)]
@@ -77,7 +78,7 @@ async fn restart_joins_old_tasks_before_replacement_startup() {
     let subject = Harness::with_factory(Arc::new({
         let state = state.clone();
         move |fixtures| {
-            let mut services = empty::services(fixtures);
+            let mut services = empty_services(fixtures);
             let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
             services.jobs = Arc::new(TaskOwner {
                 id,
