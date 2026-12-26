@@ -555,6 +555,11 @@ async fn gemini_takes_back_a_request_that_never_got_in() {
                 "session.send",
                 vec![receipt("pending"), RunnerReply::Answer(status.clone())],
             );
+            let failure = match status["reason"].as_str() {
+                Some("spend_limit_reached") => "spend_limit_reached",
+                _ if no_room => "routing_refused",
+                _ => "run_failed",
+            };
             runner.script("session.send_status", vec![RunnerReply::Answer(status)]);
             let runs = run.iter().chain(&run).cloned();
             runner.script("run.status", runs.map(RunnerReply::Answer).collect());
@@ -562,11 +567,7 @@ async fn gemini_takes_back_a_request_that_never_got_in() {
             until(|| handoffs(&f)[0].state == State::Failed).await;
             assert_eq!(
                 handoffs(&f)[0].attempts[0].failure.as_deref(),
-                Some(if no_room {
-                    "routing_refused"
-                } else {
-                    "run_failed"
-                })
+                Some(failure)
             );
             let told = if no_room { NO_ROOM } else { NOT_REACHED };
             let correction = format!("{LABEL}\n{told}");
