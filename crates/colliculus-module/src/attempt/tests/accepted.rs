@@ -161,7 +161,7 @@ async fn restart(f: Fixture, vendor: &Arc<Vendor>, void: i64) -> Fixture {
         LatencyClass::Batch,
     )
     .with_max_duration_ms(2_000);
-    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(&[fact.clone()]);
+    let (rows, bases) = colliculus_engines::rows::synthetic_inventory(std::slice::from_ref(&fact));
     let catalog = crate::service::fake::synthetic_catalog(store.clone(), &rows, bases.as_ref());
     let services = assemble(AssemblyInputs {
         voice_front: None,

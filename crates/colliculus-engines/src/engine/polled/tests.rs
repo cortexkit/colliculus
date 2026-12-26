@@ -60,7 +60,7 @@ pub(crate) async fn unreliable(
     let seen = Arc::new(Mutex::new(vec![]));
     let requests = seen.clone();
     tokio::spawn(async move {
-        for number in 0.. {
+        for number in 0..usize::MAX {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 16 * 1024];
             let length = socket.read(&mut request).await.unwrap();

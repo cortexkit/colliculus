@@ -490,7 +490,7 @@ mod tests {
             let mut after = audio.insert(sized(3, 1), setup_pending).unwrap();
             assert!(waiting(&mut over) && waiting(&mut after));
             for seq in 0..2 {
-                let _ = audio.insert(sized(seq, 2), setup_pending).unwrap();
+                drop(audio.insert(sized(seq, 2), setup_pending).unwrap());
                 assert_eq!(audio.pop().unwrap().data, Some(vec![seq as u8; 2]));
             }
             assert_eq!(audio.pop().unwrap().crossed, Some("max_input_bytes"));

@@ -641,12 +641,13 @@ async fn each_request_for_a_call_reads_the_directory_once() {
             assert_eq!(f.input_calls(method), reads, "{method}");
         }
     }
-    let created = f.vendor.creates.lock().unwrap();
-    assert_eq!(created.len(), 1);
-    assert!(created[0]
-        .instructions
-        .starts_with("You are Aster, a Fonso"));
-    drop(created);
+    {
+        let created = f.vendor.creates.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(created[0]
+            .instructions
+            .starts_with("You are Aster, a Fonso"));
+    }
     f.calls.shutdown().await;
 }
 
