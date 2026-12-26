@@ -236,7 +236,7 @@ impl GeminiInteractions {
         auth: &HeaderMap,
         request: &EngineRequest,
         begins_within: Duration,
-    ) -> Result<Answer, (Miss, Option<String>)> {
+    ) -> Result<Answer, Failed> {
         let (request_id, bytes) = self
             .fetch(
                 builder,
@@ -261,7 +261,7 @@ impl GeminiInteractions {
         request: &EngineRequest,
         begins_within: Duration,
         cap: usize,
-    ) -> Result<(Option<String>, Vec<u8>), (Miss, Option<String>)> {
+    ) -> Result<(Option<String>, Vec<u8>), Failed> {
         let builder = builder.timeout(self.timeout).headers(auth.clone());
         let Ok(Ok(response)) = tokio::time::timeout(begins_within, builder.send()).await else {
             return Err((Miss::lost(failure(Outcome::Unavailable, None)), None));
@@ -319,6 +319,9 @@ impl Engine for GeminiInteractions {
         }
     }
 }
+
+/// What went wrong, with Google's id for the request if there was a reply.
+type Failed = (Miss, Option<String>);
 
 struct Answer {
     body: Value,
