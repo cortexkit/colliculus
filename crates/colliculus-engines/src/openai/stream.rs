@@ -4,7 +4,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -23,6 +23,7 @@ use crate::{
 use super::{common, OpenAi};
 
 mod state;
+use state::{Input, COMMIT_ID};
 #[cfg(test)]
 mod tests;
 pub(super) mod usage;
@@ -220,23 +221,19 @@ struct Session {
 }
 
 impl Session {
-    fn drain_ready(&mut self) -> Result<(), EngineFailure> {
-        // Process acknowledgements already buffered on the socket before deciding
-        // whether any appended audio remains. Never wait for another vendor frame.
-        for _ in 0..1024 {
-            if self
-                .end_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return Err(failure(Outcome::Unavailable, None));
-            }
-            let Some(frame) = read_frame(&mut self.socket).now_or_never() else {
-                return Ok(());
-            };
-            self.state.ingest(frame?, &mut self.updates)?;
+    /// Sends the commit that is due at the end of the input, if one is. A caller
+    /// may drop this while it waits: the commit is then sent again, which costs
+    /// the provider one more answer that the buffer is empty.
+    async fn commit_due(&mut self) -> Result<(), EngineFailure> {
+        if self.state.input == Input::CommitDue && self.state.failure.is_none() {
+            self.write(
+                serde_json::json!({"type":"input_audio_buffer.commit","event_id":COMMIT_ID})
+                    .to_string(),
+            )
+            .await?;
+            self.state.input = Input::Committing;
         }
-        // A continuously readable peer must not keep end_input draining forever.
-        Err(failure(Outcome::Unavailable, None))
+        Ok(())
     }
 
     async fn write(&mut self, frame: String) -> Result<(), EngineFailure> {
@@ -270,24 +267,19 @@ impl StreamSession for Session {
                 .to_string(),
         )
         .await?;
-        self.state.dirty = true;
+        self.state.input = Input::Open;
         Ok(())
     }
 
     async fn end_input(&mut self) -> Result<(), EngineFailure> {
         if self.end_deadline.is_none() {
             self.end_deadline = Some(Instant::now() + self.timeout);
-            if let Err(error) = self.drain_ready() {
-                self.state.failure = Some(error.clone());
-                return Err(error);
-            }
-            if self.state.dirty && self.state.failure.is_none() {
-                self.write(r#"{"type":"input_audio_buffer.commit"}"#.into())
-                    .await?;
-                self.state.awaiting_commit = true;
-            }
+            self.state.input = match self.state.input {
+                Input::Unused => Input::Empty,
+                _ => Input::CommitDue,
+            };
         }
-        Ok(())
+        self.commit_due().await
     }
 
     async fn next_update(&mut self) -> Option<StreamUpdate> {
@@ -295,6 +287,9 @@ impl StreamSession for Session {
             return None;
         }
         loop {
+            // A write that fails has recorded its failure, which ends the stream
+            // below, after the updates that came before it.
+            let _ = self.commit_due().await;
             if let Some(update) = self.updates.pop_front() {
                 return Some(update);
             }
@@ -306,6 +301,11 @@ impl StreamSession for Session {
                 return Some(StreamUpdate::Finished(self.report()));
             }
             let frame = match self.end_deadline {
+                // Checked by itself, too: a provider that always has something to
+                // say would otherwise win against the time limit every time.
+                Some(deadline) if Instant::now() >= deadline => {
+                    Err(failure(Outcome::Unavailable, None))
+                }
                 Some(deadline) => tokio::time::timeout_at(deadline, read_frame(&mut self.socket))
                     .await
                     .unwrap_or_else(|_| Err(failure(Outcome::Unavailable, None))),

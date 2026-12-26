@@ -121,6 +121,22 @@ async fn error(peer: &mut Peer, code: Option<&str>) {
     send(peer, json!({"type":"error","event_id":"event_fixture_error","error":{"type":"invalid_request_error","code":code,"message":"private vendor detail"}})).await;
 }
 
+// The nested event id names the client event that caused the error.
+async fn error_for(peer: &mut Peer, client_event: &str) {
+    send(peer, json!({"type":"error","event_id":"event_fixture_error","error":{"type":"invalid_request_error","code":"fixture_refused","message":"private vendor detail","event_id":client_event}})).await;
+}
+
+fn commit() -> Value {
+    json!({"type":"input_audio_buffer.commit","event_id":"end_of_input"})
+}
+
+/// Takes a commit and answers it as the provider does when no audio is left. The
+/// reference documents that error without its code or message.
+async fn nothing_left(peer: &mut Peer) {
+    assert_eq!(client_frame(peer).await, commit());
+    error(peer, None).await;
+}
+
 /// Lets the client's time limit pass once it has got this far. A short real limit
 /// could already end the connection, and the peer would wait for it forever.
 async fn time_limit_passes() {
@@ -237,6 +253,7 @@ async fn vad_partials_replace_and_ordered_finals_bill_distinct_items_before_end(
             json!({"type":"duration","seconds":1.25}),
         )
         .await;
+        nothing_left(&mut peer).await;
         no_more_audio(peer).await;
     })
     .await;
@@ -266,7 +283,7 @@ async fn vad_partials_replace_and_ordered_finals_bill_distinct_items_before_end(
             words: vec![]
         }
     );
-    // Both finals reached the caller while input was still open, with no client commit.
+    // Both finals reached the caller while input was still open.
     session.end_input().await.unwrap();
     let report = finish(&mut *session).await;
     assert!(report.failure.is_none());
@@ -319,7 +336,7 @@ async fn end_without_audio_never_commits_and_empty_result_has_no_measurements() 
 }
 
 #[tokio::test]
-async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() {
+async fn a_vad_commit_that_crosses_the_end_is_followed_by_another_and_updates_stay_ordered() {
     use tokio_tungstenite::{
         tungstenite::protocol::{
             frame::{
@@ -338,8 +355,11 @@ async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() 
         .unwrap();
     let (server, _) = listener.accept().await.unwrap();
     let peer = tokio::spawn(async move {
-        no_more_audio(WebSocketStream::from_raw_socket(server, SocketRole::Server, None).await)
-            .await;
+        let mut peer = WebSocketStream::from_raw_socket(server, SocketRole::Server, None).await;
+        // One at the end, and one after the provider's own commit became known.
+        assert_eq!(client_frame(&mut peer).await, commit());
+        nothing_left(&mut peer).await;
+        no_more_audio(peer).await;
     });
     // Preload the actual WebSocket read buffer, rather than relying on TCP scheduling.
     // https://developers.openai.com/api/reference/resources/realtime/server-events#input_audio_buffer.committed
@@ -367,7 +387,7 @@ async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() 
     )
     .await;
     let mut state = super::state::State::default();
-    state.dirty = true;
+    state.input = super::state::Input::Open;
     let mut session = super::Session {
         socket,
         timeout: BOUND,
@@ -402,13 +422,14 @@ async fn buffered_vad_commit_is_drained_before_end_and_updates_remain_ordered() 
 }
 
 #[tokio::test]
-async fn end_without_pending_audio_waits_for_the_open_vad_item_without_committing() {
+async fn an_empty_buffer_at_the_end_still_waits_for_the_open_vad_item() {
     let (release, wait) = tokio::sync::oneshot::channel();
     let (request, peer) = fixture(|mut peer| async move {
         ready(&mut peer).await;
         client_frame(&mut peer).await;
         committed(&mut peer, "item_open", None).await;
         delta(&mut peer, "item_open", "Pending").await;
+        nothing_left(&mut peer).await;
         wait.await.unwrap();
         completed(&mut peer, "item_open", "Pending.", Value::Null).await;
         no_more_audio(peer).await;
@@ -432,7 +453,7 @@ async fn end_without_pending_audio_waits_for_the_open_vad_item_without_committin
 }
 
 #[tokio::test]
-async fn end_with_new_audio_commits_once_and_waits_for_both_owed_items() {
+async fn end_with_new_audio_commits_until_empty_and_waits_for_both_owed_items() {
     let (request, peer) = fixture(|mut peer| async move {
         ready(&mut peer).await;
         client_frame(&mut peer).await;
@@ -442,11 +463,9 @@ async fn end_with_new_audio_commits_once_and_waits_for_both_owed_items() {
             client_frame(&mut peer).await["type"],
             "input_audio_buffer.append"
         );
-        assert_eq!(
-            client_frame(&mut peer).await,
-            json!({"type":"input_audio_buffer.commit"})
-        );
+        assert_eq!(client_frame(&mut peer).await, commit());
         committed(&mut peer, "item_end", Some("item_old")).await;
+        nothing_left(&mut peer).await;
         completed(&mut peer, "item_end", "New.", Value::Null).await;
         completed(&mut peer, "item_old", "Old.", Value::Null).await;
         no_more_audio(peer).await;
@@ -469,6 +488,88 @@ async fn end_with_new_audio_commits_once_and_waits_for_both_owed_items() {
         ["Old.", "New."]
     );
     assert!(session.append_audio(&[3]).await.is_err());
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn words_said_before_an_older_pause_is_confirmed_are_not_lost_at_the_end() {
+    let (request, peer) = fixture(|mut peer| async move {
+        ready(&mut peer).await;
+        // The provider commits the first words at a pause. Its confirmation is
+        // still on the way when the last words arrive.
+        client_frame(&mut peer).await;
+        client_frame(&mut peer).await;
+        committed(&mut peer, "item_first", None).await;
+        completed(&mut peer, "item_first", "First.", Value::Null).await;
+        assert_eq!(client_frame(&mut peer).await, commit());
+        committed(&mut peer, "item_last", Some("item_first")).await;
+        completed(&mut peer, "item_last", "Last.", Value::Null).await;
+        nothing_left(&mut peer).await;
+        no_more_audio(peer).await;
+    })
+    .await;
+    let mut session = open(request).await;
+    session.append_audio(&[1]).await.unwrap();
+    session.append_audio(&[2]).await.unwrap();
+    assert_eq!(
+        event(&mut *session).await,
+        StreamEvent::Final {
+            segment: 0,
+            text: "First.".into(),
+            words: vec![]
+        }
+    );
+    session.end_input().await.unwrap();
+    let report = finish(&mut *session).await;
+    assert!(report.failure.is_none());
+    assert_eq!(
+        report.segments,
+        vec![
+            Segment::new(0, "First.".into(), vec![]),
+            Segment::new(1, "Last.".into(), vec![])
+        ]
+    );
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_provider_that_confirms_every_commit_is_stopped_by_the_end_deadline() {
+    let (request, peer) = fixture(|mut peer| async move {
+        ready(&mut peer).await;
+        client_frame(&mut peer).await;
+        for item in 0.. {
+            // Until the client hangs up.
+            match peer.next().await {
+                Some(Ok(Message::Text(_))) => {}
+                _ => return,
+            }
+            let id = format!("item_{item}");
+            for frame in [
+                json!({"type":"input_audio_buffer.committed","item_id":id}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":id,"content_index":0,"transcript":"Again."}),
+            ] {
+                if peer.send(Message::text(frame.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    let mut session = OpenAi::new()
+        .with_timeout(Duration::from_millis(200))
+        .open(request)
+        .await
+        .unwrap();
+    session.append_audio(&[1]).await.unwrap();
+    session.end_input().await.unwrap();
+    let report = finish(&mut *session).await;
+    assert_failure(&report, ClassifiedOutcome::Unavailable, None);
+    assert!(report
+        .segments
+        .iter()
+        .all(|segment| segment.text == "Again."));
     drop(session);
     peer.await.unwrap();
 }
@@ -713,7 +814,7 @@ async fn midstream_error_preserves_finals_and_billed_usage() {
 }
 
 #[tokio::test]
-async fn error_after_end_commit_ack_fails_even_with_item_owed() {
+async fn an_error_for_something_else_after_the_end_fails_even_with_item_owed() {
     let (request, peer) = fixture(|mut peer| async move {
         ready(&mut peer).await;
         client_frame(&mut peer).await;
@@ -725,7 +826,9 @@ async fn error_after_end_commit_ack_fails_even_with_item_owed() {
             "input_audio_buffer.commit"
         );
         committed(&mut peer, "item_end", Some("item_final")).await;
-        error(&mut peer, Some("fixture_end_refused")).await;
+        error_for(&mut peer, "event_of_an_append").await;
+        // The client commits again before it reads the error.
+        assert_eq!(client_frame(&mut peer).await, commit());
         no_more_audio(peer).await;
     })
     .await;
@@ -737,11 +840,7 @@ async fn error_after_end_commit_ack_fails_even_with_item_owed() {
     let report = tokio::time::timeout(Duration::from_secs(1), finish(&mut *session))
         .await
         .unwrap();
-    assert_failure(
-        &report,
-        ClassifiedOutcome::Refused,
-        Some("fixture_end_refused"),
-    );
+    assert_failure(&report, ClassifiedOutcome::Refused, Some("fixture_refused"));
     assert_eq!(report.segments[0].text, "Kept.");
     drop(session);
     peer.await.unwrap();
@@ -791,6 +890,7 @@ async fn end_with_unclosed_item_is_bounded_and_keeps_prior_finals() {
             "input_audio_buffer.commit"
         );
         committed(&mut peer, "item_never_closes", Some("item_final")).await;
+        nothing_left(&mut peer).await;
         time_limit_passes().await;
         no_more_audio(peer).await;
     })
@@ -823,6 +923,7 @@ async fn response_and_transcription_tokens_are_observed_never_billed() {
         send(&mut peer,response.clone()).await;
         send(&mut peer,response).await;
         completed(&mut peer,"item_tokens","Tokens.",json!({"type":"tokens","input_tokens":6,"output_tokens":3,"total_tokens":9,"input_token_details":{"audio_tokens":4,"text_tokens":2}})).await;
+        nothing_left(&mut peer).await;
         no_more_audio(peer).await;
     }).await;
     let mut session = open(request).await;
@@ -872,6 +973,7 @@ async fn whitespace_final_closes_segment_but_is_not_verified_silence() {
         client_frame(&mut peer).await;
         committed(&mut peer, "item_whitespace", None).await;
         completed(&mut peer, "item_whitespace", " \t ", Value::Null).await;
+        nothing_left(&mut peer).await;
         no_more_audio(peer).await;
     })
     .await;
