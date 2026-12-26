@@ -2,12 +2,13 @@
 
 use cortexkit_doctor::{
     module::{CheckError, FixOutcome, FixRefusal, PreflightError},
+    store::{NotRead, Store as ReadOnlyStore, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{config::DbConfig, Connection, ErrorCode, OpenFlags};
 use std::{
-    fs::{self, File, Metadata},
-    io::{self, Read},
+    fs::{self, Metadata},
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -20,7 +21,7 @@ pub const MANIFEST: &str = include_str!("../doctor-manifest.json");
 #[cfg(any(unix, test))]
 const PERMISSIONS: &str = "permissions.not_owner_only";
 const STORE: &str = "media.sqlite";
-const SIDECARS: &[&str] = &[
+const SIDECARS: [&str; 3] = [
     "media.sqlite-journal",
     "media.sqlite-wal",
     "media.sqlite-shm",
@@ -87,15 +88,33 @@ impl Location {
         Ok(store)
     }
 
-    fn has_sidecar(&self) -> io::Result<bool> {
-        for name in SIDECARS {
+    fn sidecar_entries(&self) -> impl Iterator<Item = io::Result<Metadata>> + '_ {
+        SIDECARS.into_iter().filter_map(move |name| {
             match fs::symlink_metadata(self.folder.join(name)) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                entry => Some(entry),
+            }
+        })
+    }
+
+    fn validate_sidecars(&self) -> io::Result<()> {
+        // SQLite and the read helper inspect existing journals and logs. A link
+        // or a special file might lead outside the data home or block the read.
+        for entry in self.sidecar_entries() {
+            let entry = entry?;
+            if !entry.is_file() || is_link(&entry) {
+                return Err(io::Error::other("invalid store sidecar"));
             }
         }
-        Ok(false)
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn has_sidecar(&self) -> io::Result<bool> {
+        self.sidecar_entries()
+            .next()
+            .transpose()
+            .map(|entry| entry.is_some())
     }
 }
 
@@ -122,30 +141,27 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         Err(error) if error.kind() == io::ErrorKind::NotFound => return missing(&path),
         Err(_) => return unreadable(&path),
     };
-    match location.has_sidecar() {
-        Ok(true) => return in_use(&path),
-        Ok(false) => (),
-        Err(_) => return unreadable(&path),
-    }
     let store_metadata = match location.store_metadata() {
         Ok(metadata) => metadata,
-        Err(_) if matches!(location.has_sidecar(), Ok(true)) => return in_use(&path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return missing(&path),
         Err(_) => return unreadable(&path),
     };
-
-    let state = inspect(&path, mode);
-    // An immutable reader does not see SQLite's locks; discard its result if
-    // we see a writer's sidecar after reading.
-    match location.has_sidecar() {
-        Ok(true) => return in_use(&path),
-        Ok(false) => (),
-        Err(_) => return unreadable(&path),
+    if let Err(error) = location.validate_sidecars() {
+        return Ok(vec![NotRead::from(error).finding()]);
     }
-    let state = match state {
-        Ok(state) => state,
-        Err(error) if busy(&error) => return in_use(&path),
-        Err(_) => return unreadable(&path),
+    let state = match ReadOnlyStore::new(&path).read(|uri| {
+        // SQLite accepts an empty file as a new database. An existing store
+        // must contain at least one page, even at SQLite's smallest page size.
+        if store_metadata.len() < 512 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        inspect(uri, mode)
+    }) {
+        Ok(Some(Ok(state))) => state,
+        Ok(None) => return missing(&path),
+        Ok(Some(Err(error))) if busy(&error) => return Ok(vec![NotRead::InUse.finding()]),
+        Ok(Some(Err(_))) => return unreadable(&path),
+        Err(reason) => return Ok(vec![reason.finding()]),
     };
 
     let mut findings = Vec::new();
@@ -153,14 +169,16 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         findings.push(finding(
             "store.newer_than_program",
             Severity::Error,
-            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it. Run `ck upgrade` to install the newest release.",
+            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it.",
             vec![
                 path_evidence("store_path", &path)?,
                 code("store_part", &ahead.module)?,
                 count("stored_version", ahead.stored)?,
                 count("known_version", ahead.known)?,
             ],
-        )?);
+        )?
+        .with_commands(vec!["ck upgrade".into()])
+        .map_err(|_| CheckError)?);
     }
     #[cfg(unix)]
     if let Some(finding) = permissions::finding(location, &folder_metadata, &store_metadata)? {
@@ -169,15 +187,15 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     #[cfg(not(unix))]
     let _ = (folder_metadata, store_metadata);
     if state.problems > 0 {
-        findings.push(finding(
+        findings.push(with_recovery(finding(
             "store.corrupt",
             Severity::Error,
-            "Voice and Media's store failed its integrity check. Rename media.sqlite in its data folder and restart Voice and Media: it starts with an empty store.",
+            "Voice and Media's store failed its integrity check.",
             vec![
                 path_evidence("store_path", &path)?,
                 count("problem_count", state.problems)?,
             ],
-        )?);
+        )?)?);
     }
     Ok(findings)
 }
@@ -194,14 +212,13 @@ struct Ahead {
     known: u64,
 }
 
-fn inspect(path: &Path, mode: Mode) -> rusqlite::Result<StoreState> {
-    // Refuse anything that isn't a SQLite file before SQLite opens it.
-    header(&mut open_header(path).map_err(|_| rusqlite::Error::InvalidQuery)?)
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+fn inspect(uri: &str, mode: Mode) -> rusqlite::Result<StoreState> {
     let connection = Connection::open_with_flags(
-        immutable_uri(path),
+        uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.execute_batch(READ_PRAGMAS)?;
 
     // Colliculus records schema migrations per module in its own table; the
     // SQLite header's user_version is unused. Start-up doesn't refuse a newer
@@ -238,50 +255,6 @@ fn inspect(path: &Path, mode: Mode) -> rusqlite::Result<StoreState> {
     Ok(StoreState { newer, problems })
 }
 
-fn open_header(path: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        File::from(open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?)
-    };
-    #[cfg(not(unix))]
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular store file"));
-    }
-    Ok(file)
-}
-
-fn header(file: &mut File) -> io::Result<[u8; 64]> {
-    let mut bytes = [0; 64];
-    file.read_exact(&mut bytes)?;
-    if !bytes.starts_with(b"SQLite format 3\0") {
-        return Err(io::Error::other("not a SQLite header"));
-    }
-    Ok(bytes)
-}
-
-fn immutable_uri(path: &Path) -> String {
-    use std::fmt::Write;
-
-    // Escape the filename before adding SQLite's own URI parameters: literal
-    // percent signs, fragment markers and question marks belong to the path.
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            write!(uri, "%{byte:02X}").unwrap();
-        }
-    }
-    uri.push_str("?mode=ro&immutable=1");
-    uri
-}
-
 fn busy(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
@@ -310,44 +283,30 @@ pub fn apply(finding: Finding) -> FixOutcome {
 }
 
 fn missing(path: &Path) -> Result<Vec<Finding>, CheckError> {
-    single(
+    Ok(vec![finding(
         "store.missing",
         Severity::Info,
         "Voice and Media hasn't started on this computer yet, so there's nothing to check.",
-        path,
-    )
-}
-
-fn in_use(path: &Path) -> Result<Vec<Finding>, CheckError> {
-    single(
-        "store.in_use",
-        Severity::Info,
-        "Voice and Media's store is in use, so this check skipped it. Run `ck doctor` again in a moment.",
-        path,
-    )
+        vec![path_evidence("store_path", path)?],
+    )?])
 }
 
 fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
-    single(
+    Ok(vec![with_recovery(finding(
         "store.unreadable",
         Severity::Error,
-        "Voice and Media can't read its store, so it won't start. Rename media.sqlite in its data folder and restart Voice and Media: it starts with an empty store.",
-        path,
-    )
+        "Voice and Media can't read its store, so it won't start.",
+        vec![path_evidence("store_path", path)?],
+    )?)?])
 }
 
-fn single(
-    id: &str,
-    severity: Severity,
-    summary: &str,
-    path: &Path,
-) -> Result<Vec<Finding>, CheckError> {
-    Ok(vec![finding(
-        id,
-        severity,
-        summary,
-        vec![path_evidence("store_path", path)?],
-    )?])
+fn with_recovery(finding: Finding) -> Result<Finding, CheckError> {
+    finding
+        .with_detail(
+            "With Voice and Media stopped, rename media.sqlite in its data folder and keep the old file. Then restart Voice and Media: it starts with an empty store. You lose access to jobs that were waiting, recent results no app has fetched, and costs Spending Tracker hasn't read yet.",
+        )
+        .and_then(|finding| finding.with_commands(vec!["ck module restart colliculus".into()]))
+        .map_err(|_| CheckError)
 }
 
 fn finding(
