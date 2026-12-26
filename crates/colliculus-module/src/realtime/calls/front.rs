@@ -95,7 +95,8 @@ impl Calls {
     /// call's own permission is over. Reading the agent's board for the call
     /// grants it, as at the call's start, and it is given back afterwards. `None`
     /// when it was refused, and then nothing was done. An agent has one lease at a
-    /// time, so while a newer call holds it, that one serves.
+    /// time, so while a newer call holds it, the newer call's lease is used and
+    /// left alone.
     pub(super) async fn with_permission<T>(
         &self,
         agent: &str,
