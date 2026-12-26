@@ -1,7 +1,10 @@
-use std::{collections::HashMap, sync::MutexGuard};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, MutexGuard},
+};
 
 use cortexkit_role_media::{
-    errors::RefusalClass,
+    errors::{Failure, RefusalClass},
     jobs::{CancelRequest, JobStatus},
 };
 use tokio::time::{timeout_at, Instant};
@@ -15,7 +18,8 @@ use super::{
     store::{PositionOutcome, Status, Task, Unreadable},
     verdict,
 };
-use colliculus_core::jobs::TOOL_PRINCIPAL;
+use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
+use colliculus_core::jobs::{is_unsent, TOOL_PRINCIPAL};
 
 const SYNC_RETRY_MS: u64 = 30_000;
 const STEP_RETRY_MS: u64 = 5_000;
@@ -65,7 +69,47 @@ pub(super) enum Child {
     Unsubmitted,
     Live(String),
     Done(String),
+    /// The job failed before anything was sent, for a reason that passes. It may be
+    /// made again after this many ms.
+    Unsent {
+        code: Code,
+        wait_ms: u64,
+    },
     Outcome(PositionOutcome),
+}
+
+fn failed(failure: &Failure) -> Child {
+    let reason = failure
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"));
+    let code = match (failure.code.as_str(), reason.map(String::as_str)) {
+        ("module_restarted", _) => Code::Interrupted,
+        ("engine_unavailable", Some(WITHDRAWN_REASON)) => Code::CatalogWithdrawn,
+        ("engine_unavailable", Some(UNCHECKED_REASON)) => Code::CatalogUnchecked,
+        (code, _) => [
+            Code::PriceChanged,
+            Code::PriceUnknown,
+            Code::CatalogWithdrawn,
+            Code::CatalogUnchecked,
+            Code::EngineUnavailable,
+            Code::DeadlineExceeded,
+        ]
+        .into_iter()
+        .find(|known| known.as_str() == code)
+        .unwrap_or(Code::EngineFailed),
+    };
+    // A withdrawn catalog is final for a job. A task waits until it is back.
+    let passes = failure.class == RefusalClass::Transient || code == Code::CatalogWithdrawn;
+    if is_unsent(failure) && passes {
+        let named = failure.retry_after_ms.unwrap_or_default();
+        Child::Unsent {
+            code,
+            wait_ms: named.max(STEP_RETRY_MS),
+        }
+    } else {
+        Child::Outcome(PositionOutcome::Failed(code))
+    }
 }
 
 impl RunLane {
@@ -87,15 +131,10 @@ impl RunLane {
                     JobStatus::Done => Child::Done(id),
                     JobStatus::Running | JobStatus::Queued => Child::Live(id),
                     JobStatus::Cancelled => Child::Outcome(PositionOutcome::Cancelled),
-                    _ => {
-                        let failure = status.failure.map(|failure| failure.code);
-                        Child::Outcome(PositionOutcome::Failed(match failure.as_deref() {
-                            Some("module_restarted") => Code::Interrupted,
-                            Some("price_changed") => Code::PriceChanged,
-                            Some("price_unknown") => Code::PriceUnknown,
-                            _ => Code::EngineFailed,
-                        }))
-                    }
+                    _ => status.failure.map_or(
+                        Child::Outcome(PositionOutcome::Failed(Code::EngineFailed)),
+                        |failure| failed(&failure),
+                    ),
                 })
             })
             .collect()
@@ -304,6 +343,8 @@ impl MediaTools {
     /// each unfinished task is looked at now and finds its next time anew.
     pub(in crate::service) fn look_at_all(&self) -> Result<(), Code> {
         let unfinished = self.tasks.all()?;
+        self.engines_from_ms
+            .fetch_min(self.clock.now_ms(), Ordering::Relaxed);
         self.holds().clear();
         let mut looks = self.looks();
         looks.clear();

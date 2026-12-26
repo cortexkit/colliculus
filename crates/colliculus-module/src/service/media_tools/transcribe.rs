@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::{
     peers::{PeerError, PeerTransport},
@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    admission::{MediaTools, Subject},
+    admission::{MediaTools, Subject, PEER_BOUND},
     codes::Code,
     scope::{refusal, ScopeError},
     store::Task,
@@ -32,6 +32,10 @@ use super::{
 pub(super) const READ_CAPABILITY: &str = "artifact-module-reader/v1";
 const READ_RANGE_MAX: u64 = 1_048_576;
 const TRANSCRIBE_READ_MAX: u64 = 25 * 1024 * 1024;
+/// A long recording takes many calls, and hashing and measuring it takes a while.
+const READ_BOUND: Duration = Duration::from_secs(60);
+/// How long the stored copy of a recording is used for further tries.
+const COPY_REUSE_MS: u64 = 30 * 60 * 1000;
 const STAT: &str = "artifact.stat";
 const READ_RANGE: &str = "artifact.read_range";
 
@@ -111,7 +115,7 @@ impl MediaTools {
         );
         let read = async {
             let peer = self.open_peer("prefrontal", &owner.scope, deadline).await?;
-            read_artifact(peer, id.to_owned(), cap).await
+            read_artifact(peer, id.to_owned(), cap, READ_BOUND).await
         };
         let (artifact, _) = tokio::select! {
             biased;
@@ -138,7 +142,8 @@ impl MediaTools {
     /// Read the recording again, check that it is still what was approved, and
     /// prepare it for the lane. A long one is stored first. A position keeps that
     /// copy for its next try, so a lane that refuses it again and again doesn't
-    /// leave a copy each time.
+    /// leave a copy each time. An error that passes by itself before `deadline` is
+    /// returned as it is, and the caller tries again.
     pub(super) async fn reread_transcription(
         &self,
         task: &mut Task,
@@ -146,20 +151,20 @@ impl MediaTools {
         input: &Input,
         engine: &Engine,
         objects: &dyn ObjectService,
+        deadline: u64,
     ) -> Result<Result<JobInput, Code>, ScopeError> {
         let cap = read_cap(engine).min(input.artifact.size);
         let result = self
-            .scoped(task, "prefrontal", |peer, deadline| async move {
-                timeout_at(
-                    deadline,
-                    read_artifact(peer, input.artifact.artifact_id.clone(), cap),
-                )
-                .await
-                .map_err(|_| PeerError::Unavailable)?
+            .scoped(task, "prefrontal", |peer, _| async move {
+                let id = input.artifact.artifact_id.clone();
+                timeout(READ_BOUND, read_artifact(peer, id, cap, PEER_BOUND))
+                    .await
+                    .map_err(|_| PeerError::Unavailable)?
             })
             .await;
         let bytes = match result {
             Ok((artifact, bytes)) if artifact == input.artifact => bytes,
+            Err(error) if self.wait_for(&error, deadline).is_some() => return Err(error),
             Ok(_) | Err(ScopeError::Peer(_) | ScopeError::Artifact) => {
                 return Ok(Err(Code::InputUnavailable))
             }
@@ -169,16 +174,23 @@ impl MediaTools {
         if audio.bytes <= CHUNK_MAX {
             return Ok(Ok(input.job_input(audio.with_data(STANDARD.encode(bytes)))));
         }
+        let now = self.clock.now_ms();
         let position = self.position_mut(task, index).map_err(ScopeError::Store)?;
         if let Some(copy) = position.input_copy.clone() {
-            // The content was just compared with what the copy was made from. Only
-            // the copy itself can have expired since.
+            // The content was just compared with what the copy was made from. But
+            // the copy expires after an hour, and must not do so before the job
+            // has it.
+            let fresh = position
+                .input_copied_at_ms
+                .is_some_and(|at| now < at.saturating_add(COPY_REUSE_MS));
             let status = objects
                 .upload_status(TOOL_PRINCIPAL, UploadStatusRequest::new(copy.clone()))
                 .await;
-            if status.is_ok_and(|status| status.state == UploadState::Committed) {
+            if fresh && status.is_ok_and(|status| status.state == UploadState::Committed) {
                 return Ok(Ok(input.job_input(audio.with_object_id(copy))));
             }
+            // What can't be removed now expires by itself.
+            let _ = objects.discard(TOOL_PRINCIPAL, &copy).await;
         }
         let stored = objects
             .store_bytes(
@@ -193,6 +205,7 @@ impl MediaTools {
             return Ok(Err(Code::EngineFailed));
         };
         position.input_copy = Some(copy.clone());
+        position.input_copied_at_ms = Some(now);
         self.save_task(task).map_err(ScopeError::Store)?;
         Ok(Ok(input.job_input(audio.with_object_id(copy))))
     }
@@ -244,12 +257,22 @@ fn decode_stat(reply: &[u8], id: &str, cap: u64) -> Result<Stat, PeerError> {
     Ok(stat)
 }
 
+/// Every call of its own has to be answered within `call_bound`.
 async fn read_artifact(
     peer: Arc<dyn PeerTransport>,
     id: String,
     cap: u64,
+    call_bound: Duration,
 ) -> Result<(Artifact, Vec<u8>), PeerError> {
-    let reply = peer.call(STAT, json!({"artifactId":id})).await?;
+    let call = |method: &'static str, params: Value| {
+        let peer = peer.clone();
+        async move {
+            timeout(call_bound, peer.call(method, params))
+                .await
+                .map_err(|_| PeerError::Unavailable)?
+        }
+    };
+    let reply = call(STAT, json!({"artifactId":id})).await?;
     let stat = decode_stat(&reply, &id, cap)?;
     let mut bytes = Vec::new();
     bytes
@@ -258,22 +281,21 @@ async fn read_artifact(
     let mut offset = 0;
     while offset < stat.size {
         let length = (stat.size - offset).min(READ_RANGE_MAX);
-        let chunk = peer
-            .call(
-                READ_RANGE,
-                json!({"artifactId":id,"offset":offset,"length":length}),
-            )
-            .await
-            .inspect_err(|error| {
-                // Reopening the artifact route cannot make an oversized range valid.
-                if refusal(error) == Some("range_too_large") {
-                    tracing::error!(
-                        artifact_id = %id,
-                        code = "range_too_large",
-                        "transcription read range exceeds the provider limit"
-                    );
-                }
-            })?;
+        let chunk = call(
+            READ_RANGE,
+            json!({"artifactId":id,"offset":offset,"length":length}),
+        )
+        .await
+        .inspect_err(|error| {
+            // Reopening the artifact route cannot make an oversized range valid.
+            if refusal(error) == Some("range_too_large") {
+                tracing::error!(
+                    artifact_id = %id,
+                    code = "range_too_large",
+                    "transcription read range exceeds the provider limit"
+                );
+            }
+        })?;
         if chunk.len() as u64 != length {
             return Err(PeerError::InvalidReply);
         }

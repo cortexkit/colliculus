@@ -33,6 +33,8 @@ pub(super) enum ScopeError {
     Artifact,
     /// The result that was to be handed on can't be read.
     Unreadable,
+    /// The result can't be read now, for example because the store is in use.
+    Busy,
     Peer(PeerError),
     Store(Code),
 }

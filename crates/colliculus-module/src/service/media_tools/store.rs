@@ -117,6 +117,8 @@ pub(super) struct Run {
     /// A job of this task is under way, and its end moves the task on.
     pub awaiting_job: bool,
     pub started_at_ms: Option<u64>,
+    /// When the spending hold of this task runs out, if the hold says so.
+    pub hold_expires_at_ms: Option<u64>,
     pub next_cleanup_at_ms: Option<u64>,
     pub reconcile_until_ms: Option<u64>,
     pub next_release_at_ms: Option<u64>,
@@ -139,10 +141,15 @@ pub(super) struct Position {
     pub created: Option<String>,
     #[serde(default)]
     pub delivery_retry: Option<Code>,
+    /// When handing the finished result on failed for the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_failed_at_ms: Option<u64>,
     /// The stored copy of the recording that this position's job is submitted
     /// with. A refused job leaves it for the next try.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_copy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_copied_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

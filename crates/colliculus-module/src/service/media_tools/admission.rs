@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -151,6 +151,10 @@ pub(in crate::service) struct MediaTools {
     pub(super) actions: tokio::sync::Mutex<()>,
     pub(super) step_retries: Mutex<HashMap<String, u64>>,
     pub(super) looks: Mutex<HashMap<String, Look>>,
+    /// The start of this program, or the last time the model catalog couldn't be
+    /// trusted. After either, the engines are declared again one by one, so for a
+    /// while an engine that is missing says nothing about the ones to come.
+    pub(super) engines_from_ms: AtomicU64,
 }
 
 pub(in crate::service) struct Inputs {
@@ -263,6 +267,7 @@ impl MediaTools {
 
     pub(in crate::service) fn new(inputs: Inputs, peers: Arc<dyn Peers>) -> Result<Self, Code> {
         Ok(Self {
+            engines_from_ms: AtomicU64::new(inputs.clock.now_ms()),
             config: inputs.config,
             clock: inputs.clock,
             tasks: Tasks::new(inputs.store)?,
@@ -515,7 +520,7 @@ impl MediaTools {
         self.tasks.insert(&task)?;
         let answer = match task.verdict_request.clone() {
             Some(request) => match self.budget.media_verdict(request).await {
-                Err(Unanswered::NotInstalled) => Answer::Allow(None),
+                Err(Unanswered::NotInstalled) => Answer::Allow(None, None),
                 answer => {
                     if let Err(unanswered) = &answer {
                         tracing::warn!(
@@ -527,11 +532,12 @@ impl MediaTools {
                     Answer::from(answer)
                 }
             },
-            None => Answer::Allow(None),
+            None => Answer::Allow(None, None),
         };
         let visibility = match answer {
-            Answer::Allow(hold) => {
+            Answer::Allow(hold, expires_at_ms) => {
                 task.hold_id = hold;
+                task.run.hold_expires_at_ms = expires_at_ms;
                 Status::Accepted
             }
             Answer::Wait(card) => {
@@ -588,7 +594,9 @@ pub(super) fn entry(
             CatalogValue::Entry(entry) => Some(entry),
             CatalogValue::Tombstone => None,
         }),
-        Ok(None) | Err(CatalogError::StoreUnavailable) => Ok(None),
+        Ok(None) => Ok(None),
+        // The price may be known. Only this look failed.
+        Err(CatalogError::StoreUnavailable) => Err(Code::TaskUnavailable),
         Err(CatalogError::Withdrawn) => Err(Code::CatalogWithdrawn),
         Err(CatalogError::TrustUnknown) => Err(Code::CatalogUnchecked),
         Err(_) => Err(Code::EngineUnavailable),
@@ -798,7 +806,7 @@ impl MediaTools {
                 let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
                 match Answer::from(self.budget.media_verdict(request).await) {
                     Answer::Unknown => return Ok(()),
-                    Answer::Allow(hold) => task.hold_id = hold,
+                    Answer::Allow(hold, _) => task.hold_id = hold,
                     // The caller was already told that the request failed.
                     Answer::Wait(_) => task.run.withdraw_card = true,
                     Answer::Fail(_) => {}

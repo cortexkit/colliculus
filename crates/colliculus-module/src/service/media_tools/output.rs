@@ -5,10 +5,14 @@ use colliculus_core::{
     jobs::{read_result, TOOL_PRINCIPAL},
     objects::ObjectService,
 };
-use cortexkit_role_media::{jobs::JobOutput, objects::ReadRequest};
+use cortexkit_role_media::{
+    errors::{Refusal, RefusalClass},
+    jobs::JobOutput,
+    objects::ReadRequest,
+};
 use sha2::{Digest, Sha256};
 
-use super::{codes::Code, runner::RunLane, MediaKind};
+use super::{runner::RunLane, scope::ScopeError, MediaKind};
 
 pub(super) struct Output {
     pub mime: String,
@@ -23,7 +27,11 @@ enum Source {
 }
 
 impl RunLane {
-    pub(super) async fn output(&self, kind: MediaKind, job_id: String) -> Result<Output, Code> {
+    pub(super) async fn output(
+        &self,
+        kind: MediaKind,
+        job_id: String,
+    ) -> Result<Output, ScopeError> {
         let result = read_result(
             &*self.jobs,
             &*self.objects,
@@ -32,7 +40,7 @@ impl RunLane {
             &kind.kind(),
         )
         .await
-        .map_err(|_| Code::EngineFailed)?;
+        .map_err(read_error)?;
         let media = match result {
             JobOutput::Image(mut output) if output.images.len() == 1 => output.images.remove(0),
             JobOutput::Video(output) => output.video,
@@ -46,14 +54,14 @@ impl RunLane {
                     source: Source::Inline(text),
                 });
             }
-            _ => return Err(Code::EngineFailed),
+            _ => return Err(ScopeError::Unreadable),
         };
         let source = match (media.data, media.object_id) {
             (Some(data), _) => {
-                Source::Inline(STANDARD.decode(data).map_err(|_| Code::EngineFailed)?)
+                Source::Inline(STANDARD.decode(data).map_err(|_| ScopeError::Unreadable)?)
             }
             (None, Some(id)) => Source::Stored(id),
-            (None, None) => return Err(Code::EngineFailed),
+            (None, None) => return Err(ScopeError::Unreadable),
         };
         Ok(Output {
             mime: media.mime,
@@ -61,6 +69,13 @@ impl RunLane {
             sha256: media.sha256,
             source,
         })
+    }
+}
+
+fn read_error(refusal: Refusal) -> ScopeError {
+    match refusal.detail.class {
+        RefusalClass::Transient => ScopeError::Busy,
+        _ => ScopeError::Unreadable,
     }
 }
 
@@ -88,7 +103,7 @@ impl Pieces<'_> {
     /// The next piece, no longer than `max`, and `None` after the last one. The
     /// last piece is held back if the whole doesn't have the digest that the job
     /// recorded, so nobody can complete a damaged file.
-    pub(super) async fn next(&mut self, max: u64) -> Result<Option<Vec<u8>>, Code> {
+    pub(super) async fn next(&mut self, max: u64) -> Result<Option<Vec<u8>>, ScopeError> {
         let length = max.min(self.output.bytes - self.offset);
         if length == 0 {
             return Ok(None);
@@ -96,7 +111,7 @@ impl Pieces<'_> {
         let piece = match &self.output.source {
             Source::Inline(bytes) => bytes
                 .get(self.offset as usize..(self.offset + length) as usize)
-                .ok_or(Code::EngineFailed)?
+                .ok_or(ScopeError::Unreadable)?
                 .to_vec(),
             Source::Stored(id) => self
                 .objects
@@ -105,17 +120,17 @@ impl Pieces<'_> {
                     ReadRequest::new(id.clone(), self.offset, length),
                 )
                 .await
-                .map_err(|_| Code::EngineFailed)?,
+                .map_err(read_error)?,
         };
         if piece.len() as u64 != length {
-            return Err(Code::EngineFailed);
+            return Err(ScopeError::Unreadable);
         }
         self.hash.update(&piece);
         self.offset += length;
         if self.offset == self.output.bytes
             && format!("{:x}", self.hash.clone().finalize()) != self.output.sha256
         {
-            return Err(Code::EngineFailed);
+            return Err(ScopeError::Unreadable);
         }
         Ok(Some(piece))
     }

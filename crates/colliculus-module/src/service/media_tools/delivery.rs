@@ -265,12 +265,11 @@ impl MediaTools {
         // All calls for one file go over one route.
         let mut route = None;
         let mut pieces = output.pieces(objects);
-        let unreadable = |_| ScopeError::Unreadable;
         let inline = output.bytes <= INLINE_MAX;
         let mut create = json!({"kind":"file", "title":title(task.kind, index, task.count),
             "mime":output.mime});
         if inline {
-            let bytes = pieces.next(INLINE_MAX).await.map_err(unreadable)?;
+            let bytes = pieces.next(INLINE_MAX).await?;
             create["bytes_b64"] = json!(STANDARD.encode(bytes.unwrap_or_default()));
         } else {
             create["size"] = json!(output.bytes);
@@ -297,7 +296,7 @@ impl MediaTools {
                 .filter(|n| (1..=INLINE_MAX).contains(n))
                 .ok_or(ScopeError::Artifact)?;
             let mut offset = 0;
-            while let Some(bytes) = pieces.next(chunk).await.map_err(unreadable)? {
+            while let Some(bytes) = pieces.next(chunk).await? {
                 let ack: Appended = self
                     .artifact_call(
                         &mut route,

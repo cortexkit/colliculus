@@ -166,7 +166,7 @@ fn remote(kind: Kind, mime: &str, rate: &str) -> Fixture {
                 per: 1,
             },
         )),
-        vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
     )
 }
 
@@ -325,6 +325,7 @@ async fn paid_task_runs_without_a_tracker_and_checks_again_when_it_appears() {
     assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
     let row = record(&f.fake.store, answer["task_id"].as_str().unwrap()).unwrap();
     assert_eq!(row["hold_id"], "fixture-hold");
+    assert_eq!(row["hold_expires_at_ms"], HOLD_ENDS_MS);
 }
 
 #[tokio::test]
