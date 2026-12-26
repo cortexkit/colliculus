@@ -658,3 +658,41 @@ async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
         }
     }
 }
+
+/// Recorded by Model Runner: no account could take a waiting message, so it never
+/// started. Versions up to 0.4.288 say it in the old form, later ones in the new.
+#[tokio::test]
+async fn a_message_that_no_account_could_take_did_not_arrive() {
+    let recorded = |name: String| -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-vectors/broca-refused-start-v1/"
+        );
+        let text = std::fs::read_to_string(format!("{path}{name}.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["result"].take()
+    };
+    for form in ["old", "new"] {
+        for cause in ["empty", "held", "busy", "cooldown"] {
+            let fake = RunnerFake::new();
+            fake.script(
+                "session.send_status",
+                vec![RunnerReply::Answer(recorded(format!(
+                    "{form}/{cause}.session.send_status"
+                )))],
+            );
+            fake.script(
+                "run.status",
+                vec![RunnerReply::Answer(recorded(format!(
+                    "{form}/{cause}.run.status"
+                )))],
+            );
+            let client = fake.client(Duration::from_secs(2));
+            let ended = client.send_status("invented-send").await.unwrap();
+            assert_eq!(
+                client.arrival(&ended, Some(&run_description())).await,
+                Arrival::NotArrived("routing_refused".into()),
+                "{form}/{cause}"
+            );
+        }
+    }
+}
