@@ -620,21 +620,92 @@ fn every_audio_type_that_a_transcription_row_declares_can_be_measured() {
 
 #[test]
 fn a_browser_recording_without_a_total_is_measured_and_a_broken_file_is_not() {
-    let recorded = include_bytes!("../../tests/fixtures/media/tone-recorded.webm");
     let duration = |bytes: &[u8]| {
         colliculus_core::jobs::audio_duration_ms(bytes.to_vec(), "audio/webm;codecs=opus")
     };
-    assert!(duration(recorded).is_some_and(|ms| (950..=1_100).contains(&ms)));
+    assert!(duration(RECORDED).is_some_and(|ms| (950..=1_100).contains(&ms)));
     // The unit of all times in the file, in nanoseconds. With zero, the container
     // reader panics.
-    let mut broken = recorded.to_vec();
+    let mut broken = RECORDED.to_vec();
     let unit = broken
         .windows(7)
         .position(|bytes| bytes == [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40])
         .unwrap();
     broken[unit + 4..unit + 7].fill(0);
     assert_eq!(duration(&broken), None);
-    assert_eq!(duration(&recorded[..40]), None);
+    assert_eq!(duration(&RECORDED[..40]), None);
+}
+
+/// A recording as a browser makes it: no total, and 20 ms in each block.
+const RECORDED: &[u8] = include_bytes!("../../tests/fixtures/media/tone-recorded.webm");
+
+#[test]
+fn a_browser_recording_that_was_cut_off_counts_what_came_before() {
+    let duration = |end: usize| {
+        colliculus_core::jobs::audio_duration_ms(RECORDED[..end].to_vec(), "audio/webm")
+    };
+    let whole = duration(RECORDED.len()).unwrap();
+    // The last block takes 89 bytes, with a header of two. The one before it takes 49.
+    let last = RECORDED.len() - 89;
+    for end in [RECORDED.len() - 1, last + 10, last + 1, last] {
+        assert_eq!(duration(end), Some(whole - 20));
+    }
+    for end in [last - 1, last - 30] {
+        assert_eq!(duration(end), Some(whole - 40));
+    }
+}
+
+#[test]
+fn zeros_after_a_recording_and_texts_before_it_do_not_change_its_length() {
+    let duration = |file: Vec<u8>| colliculus_core::jobs::audio_duration_ms(file, "audio/mpeg");
+    for file in [
+        media_file("audio/mp4"),
+        media_file("video/mp4"),
+        FRAGMENTED,
+        media_file("audio/webm"),
+        RECORDED,
+    ] {
+        let whole = duration(file.to_vec());
+        assert!(whole.is_some());
+        for zeros in [1, 7, 8, 100] {
+            assert_eq!(duration([file, &vec![0; zeros]].concat()), whole);
+        }
+    }
+    // A tag of 200 bytes, seven bits in each byte of its size. The picture in it says
+    // that it takes 256 MiB.
+    let mut tag = b"ID3\x04\0\0\0\0\x01\x48APIC\x7f\x7f\x7f\x7f".to_vec();
+    tag.resize(210, 0);
+    for mime in ["audio/mpeg", "audio/aac", "audio/flac", "audio/wav"] {
+        let file = media_file(mime);
+        let whole = duration(file.to_vec());
+        assert!(whole.is_some());
+        assert_eq!(duration([&tag[..], file].concat()), whole);
+        assert_eq!(duration([&tag[..], &tag, file].concat()), whole);
+    }
+}
+
+#[test]
+fn a_flac_is_measured_without_its_texts_and_pictures() {
+    let duration =
+        |file: &[u8]| colliculus_core::jobs::audio_duration_ms(file.to_vec(), "audio/flac");
+    // The marker and the first block, which describes the sound.
+    let (start, rest) = media_file("audio/flac").split_at(42);
+    let whole = duration(&[start, rest].concat());
+    assert!(whole.is_some());
+    // A text and a picture that would take 4 GiB each.
+    let text = b"\x04\0\0\x0c\0\0\0\0\x01\0\0\0\xff\xff\xff\xff";
+    let picture = b"\x06\0\0\x08\0\0\0\x03\xff\xff\xff\xff";
+    let file = [start, text, picture, rest].concat();
+    assert_eq!(duration(&file), whole);
+    // Without the total, the packets are added up. It takes the last 36 bits before
+    // the checksum of 16 bytes.
+    let mut start = start.to_vec();
+    start[21] &= 0xf0;
+    start[22..26].fill(0);
+    assert_eq!(duration(&[&start[..], rest].concat()), whole);
+    // A block that is longer than the file.
+    let block = b"\x01\xff\xff\xff".as_slice();
+    assert_eq!(duration(&[&start[..], block, rest].concat()), None);
 }
 
 /// Written as it was made, in parts: the header has a length of zero.
@@ -665,8 +736,28 @@ fn a_recording_in_parts_is_measured_without_decoding_it() {
 }
 
 #[test]
+fn a_recording_in_parts_whose_samples_are_empty_has_no_length() {
+    let content = |name: &[u8]| {
+        let name_at = FRAGMENTED.windows(4).position(|bytes| bytes == name);
+        name_at.unwrap() + 4
+    };
+    let (defaults, run) = (content(b"tfhd"), content(b"trun"));
+    for samples in [3, u32::MAX] {
+        let mut file = FRAGMENTED.to_vec();
+        // The first part lists no samples, only how many there are. Each one has the
+        // length and the size that its header states. The size is now zero.
+        file[run + 1..run + 4].copy_from_slice(&[0, 0, 1]);
+        file[run + 4..run + 8].copy_from_slice(&samples.to_be_bytes());
+        file[defaults + 12..defaults + 16].fill(0);
+        assert_eq!(
+            colliculus_core::jobs::audio_duration_ms(file, "audio/mp4"),
+            None
+        );
+    }
+}
+
+#[test]
 fn every_sample_file_passes_the_checks_whatever_its_declared_type() {
-    let recorded = include_bytes!("../../tests/fixtures/media/tone-recorded.webm");
     let types = [
         "audio/wav",
         "audio/aiff",
@@ -681,7 +772,7 @@ fn every_sample_file_passes_the_checks_whatever_its_declared_type() {
     for file in types
         .map(media_file)
         .into_iter()
-        .chain([FRAGMENTED, recorded])
+        .chain([FRAGMENTED, RECORDED])
     {
         let duration = colliculus_core::jobs::audio_duration_ms(file.to_vec(), "audio/mpeg");
         assert!(
