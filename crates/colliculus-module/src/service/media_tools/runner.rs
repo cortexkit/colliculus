@@ -529,8 +529,8 @@ impl MediaTools {
     }
 
     /// How long to wait before a peer is asked again. `None` if it refused for good,
-    /// or if the time it names comes too late for this task. Then the Fonso hears it
-    /// now, and can choose another model.
+    /// or if the time it names comes too late for this task. Then the task ends now,
+    /// and the agent that asked for it can choose another model.
     pub(super) fn wait_for(&self, error: &ScopeError, deadline: u64) -> Option<u64> {
         let now = self.clock.now_ms();
         match error {

@@ -69,7 +69,8 @@ sealed `artifact_ids`. An image batch can succeed with some missing outputs;
 check `failed_count`. A failed task includes `code` and `message`.
 
 Look for the completion wake instead of polling in a loop. The wake summary
-names the artifacts on success or the code and message on failure. Use
+names the artifacts on success or the code and message on failure. If part of a
+failed task was made, it names those artifacts too, so order only the rest. Use
 `action: "status"` for structured details. Call `media` with `action: "cancel"`
 and `task_id` to stop outstanding work. Cancel returns the same status shape
 and does not change a terminal task.
