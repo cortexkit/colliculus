@@ -18,6 +18,11 @@ const PASSED: &str = "Passed on. The answer will be read out on this call when i
 const PASSED_ON_REQUEST: &str =
     "Passed on. The person can ask for the answer at any time, and it will also be in the chat.";
 const FAILED: &str = "Delivery failed.";
+/// What became of a request that routing had no account for, in the words the
+/// call's instructions use for its agent.
+const NO_ROOM: &str = "It didn't reach your full self, because your account has no room right now. It's in the notes of this call, which your full self gets as soon as it can work again.";
+/// Corrects an earlier "Passed on".
+const NOT_THROUGH: &str = "It didn't reach your full self after all, so nothing was started.";
 
 pub(super) struct HandOffs {
     yield_refused: AtomicBool,
@@ -140,6 +145,7 @@ pub(super) async fn run(
         result,
         accepted: AtomicBool::new(false),
         saved_acceptance: AtomicBool::new(false),
+        saved_arrival: AtomicBool::new(false),
     };
     let deliver = handoffs::deliver_gemini(&delivery, delivery.send_id.clone(), &words);
     tokio::pin!(deliver);
@@ -180,6 +186,7 @@ pub(in crate::realtime::calls) struct Delivery {
     result: ResultSender,
     accepted: AtomicBool,
     saved_acceptance: AtomicBool,
+    saved_arrival: AtomicBool,
 }
 
 impl Delivery {
@@ -219,6 +226,7 @@ impl Delivery {
             agent: target.agent.clone(),
             head: target.target.clone(),
             accepted: false,
+            on_its_way: false,
             failure: None,
         };
         if self
@@ -241,10 +249,25 @@ impl Delivery {
         true
     }
 
-    pub(in crate::realtime::calls) fn accepted(&self, id: &str) {
+    /// The runner took the attempt `id`. `arrived` once the agent's session has it.
+    pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
         self.accepted.store(true, Relaxed);
-        if !self.saved_acceptance.load(Relaxed) && self.observe(id, None) {
-            self.saved_acceptance.store(true, Relaxed);
+        if arrived && !self.saved_arrival.load(Relaxed) {
+            if self.observe(id, None) {
+                self.saved_acceptance.store(true, Relaxed);
+                self.saved_arrival.store(true, Relaxed);
+            }
+        } else if !self.saved_acceptance.load(Relaxed) {
+            let store = &self.service.store;
+            let now = self.service.now();
+            if self.saved(store.queue_gemini_handoff_attempt(
+                &self.record_id,
+                &self.send_id,
+                id,
+                now,
+            )) {
+                self.saved_acceptance.store(true, Relaxed);
+            }
         }
         self.passed();
     }
@@ -252,23 +275,23 @@ impl Delivery {
     pub(in crate::realtime::calls) fn attempt_failed(&self, id: &str, reason: &str) -> bool {
         self.accepted.store(false, Relaxed);
         self.saved_acceptance.store(false, Relaxed);
+        self.saved_arrival.store(false, Relaxed);
         self.observe(id, Some(reason))
     }
 
     fn observe(&self, id: &str, failure: Option<&str>) -> bool {
-        let saved = self
-            .service
-            .store
-            .observe_gemini_handoff_attempt(
-                &self.record_id,
-                &self.send_id,
-                id,
-                failure,
-                self.service.now(),
-            )
-            .is_ok();
+        self.saved(self.service.store.observe_gemini_handoff_attempt(
+            &self.record_id,
+            &self.send_id,
+            id,
+            failure,
+            self.service.now(),
+        ))
+    }
+
+    fn saved(&self, result: Result<(), Refusal>) -> bool {
         self.live.handoffs.changed.notify_one();
-        saved
+        result.is_ok()
     }
 
     fn finish(&self, outcome: Outcome) {
@@ -277,7 +300,7 @@ impl Delivery {
             Outcome::Clean | Outcome::Unobservable => Passed,
             Outcome::Unknown if self.accepted.load(Relaxed) => Passed,
             Outcome::Unknown => Unconfirmed,
-            Outcome::Failed => Failed,
+            Outcome::Failed | Outcome::NoRoom => Failed,
         };
         if (state != Passed || !self.saved_acceptance.load(Relaxed))
             && self
@@ -295,7 +318,16 @@ impl Delivery {
         self.live.handoffs.changed.notify_one();
         match state {
             Passed => self.passed(),
-            Failed => self.answer(FAILED, true),
+            Failed => {
+                let no_room = matches!(outcome, Outcome::NoRoom);
+                if self.result.borrow().is_none() {
+                    self.answer(if no_room { NO_ROOM } else { FAILED }, true);
+                } else {
+                    let correction = if no_room { NO_ROOM } else { NOT_THROUGH };
+                    self.service
+                        .correct_gemini_voice(&self.record_id, &self.send_id, correction);
+                }
+            }
             Unconfirmed => self.answer(HAND_OFF_TIMEOUT_RESULT, true),
             GeminiHandOffState::Sending => unreachable!(),
         }

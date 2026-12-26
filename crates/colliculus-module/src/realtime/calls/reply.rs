@@ -49,9 +49,14 @@ impl Calls {
     }
 }
 
-/// Completes the label of an answer on a Gemini call.
+/// Completes the label of every text that is sent into a Gemini call.
 const GEMINI_NOT_THE_PERSON: &str =
     "; the person didn't say this and hasn't heard it: tell them now";
+
+/// Takes back what a Gemini voice was told about a request.
+pub(super) fn gemini_correction(text: &str) -> String {
+    format!("[your full self didn't get the request you passed on{GEMINI_NOT_THE_PERSON}]\n{text}")
+}
 
 impl VoiceReply {
     /// A final reply answers the hand-off; a keyed reply not marked done is

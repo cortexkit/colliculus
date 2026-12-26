@@ -530,15 +530,17 @@ fn script_context(inputs: &RecordingContextInputs) {
     );
 }
 
-pub(in crate::realtime::calls::tests) fn script_runner(runner: &RunnerFake) {
-    // Quick questions, and hand-offs with the delivery order a voice call asks for.
-    let groups = [
+/// Quick questions, hand-offs with the delivery order a voice call asks for, and
+/// the `extra` groups.
+pub(super) fn script_describe(runner: &RunnerFake, extra: &[&'static str]) {
+    let mut groups = vec![
         "fork_answer",
         capabilities::STEER,
         capabilities::QUEUE,
         capabilities::DELIVERY_ORDER,
         capabilities::SEND_STATUS,
     ];
+    groups.extend(extra);
     let ops = REQUIRED_OPS
         .iter()
         .copied()
@@ -562,6 +564,10 @@ pub(in crate::realtime::calls::tests) fn script_runner(runner: &RunnerFake) {
             .map(|_| RunnerReply::Answer(json!(description)))
             .collect(),
     );
+}
+
+pub(in crate::realtime::calls::tests) fn script_runner(runner: &RunnerFake) {
+    script_describe(runner, &[]);
     runner.script(
         "session.fork_prepare",
         (1..=4)

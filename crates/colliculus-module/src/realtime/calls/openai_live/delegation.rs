@@ -11,7 +11,7 @@ use crate::{
     peers::{bus::wakes::Wake, PeerTransport},
     realtime::calls::{
         call_fork::CallFork, front, handoffs, quick_question::quick_question, reply::VoiceReply,
-        Calls,
+        transcript::Mark, Calls,
     },
 };
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
@@ -37,6 +37,11 @@ const ANSWER_MAX: usize = 16_384;
 
 pub(super) const NOT_PASSED: &str = "I couldn't pass that on just now.";
 pub(super) const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
+
+/// Said when routing had no account for a request, also after "Passed on".
+fn no_room(agent: &str) -> String {
+    format!("That request didn't reach {agent}, because its account has no room right now. It's in the notes of this call, which {agent} gets as soon as it can work again.")
+}
 
 pub(super) enum Lookup {
     Answer(String),
@@ -164,6 +169,7 @@ impl Delivery {
         original: &str,
         target: &front::Head,
     ) {
+        self.mark(Mark::NotConfirmed);
         self.live.replies.lock().unwrap().sends.insert(
             id.to_owned(),
             SentHandOff {
@@ -177,7 +183,13 @@ impl Delivery {
 
     /// The runner accepted the send `id`: the voice may now say it was passed
     /// on, and the request holds off the end for silence until it is answered.
-    pub(in crate::realtime::calls) fn accepted(&self, id: &str) {
+    /// `arrived` once the Fonso's session has it.
+    pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
+        self.mark(if arrived {
+            Mark::Passed
+        } else {
+            Mark::NotConfirmed
+        });
         self.live
             .passed_on
             .lock()
@@ -198,25 +210,40 @@ impl Delivery {
 
     /// The send accepted last did not reach the Fonso after all.
     pub(in crate::realtime::calls) fn attempt_failed(&self) {
+        self.mark(Mark::NotPassed);
         self.live.passed_on.lock().unwrap().remove(&self.number);
     }
 
     fn finished(&self, outcome: handoffs::Outcome) {
         match outcome {
-            handoffs::Outcome::Failed => {
+            handoffs::Outcome::Failed | handoffs::Outcome::NoRoom => {
+                self.mark(Mark::NotPassed);
                 // A failed delivery holds nothing, even after an acceptance.
                 self.live
                     .unanswered
                     .lock()
                     .unwrap()
                     .remove(&self.delegation_id);
-                self.append(true, NOT_PASSED);
+                if matches!(outcome, handoffs::Outcome::NoRoom) {
+                    self.append(true, no_room(&self.live.agent_name));
+                } else {
+                    self.append(true, NOT_PASSED);
+                }
             }
             handoffs::Outcome::Unknown if !self.accepted.load(Ordering::Acquire) => {
                 self.append(false, NOT_CONFIRMED);
             }
             _ => {}
         }
+    }
+
+    /// What the end-of-call message will say about this request.
+    fn mark(&self, mark: Mark) {
+        self.live
+            .marks
+            .lock()
+            .unwrap()
+            .insert(self.delegation_id.clone(), mark);
     }
 
     fn append(&self, commentary: bool, text: impl Into<String>) {

@@ -74,6 +74,8 @@ pub(super) struct LiveCall {
     pub(super) unanswered: Mutex<std::collections::HashSet<String>>,
     /// The send id the runner accepted for each hand-off, by its number.
     pub(super) passed_on: Mutex<std::collections::BTreeMap<u64, String>>,
+    /// How far each request that was handed off got, by request id.
+    pub(super) marks: Mutex<HashMap<String, transcript::Mark>>,
 }
 
 impl LiveCall {
@@ -108,6 +110,7 @@ impl LiveCall {
             ending: Arc::new(Ending::new()),
             unanswered: Mutex::default(),
             passed_on: Mutex::default(),
+            marks: Mutex::default(),
         }
     }
 }

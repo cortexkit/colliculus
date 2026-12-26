@@ -299,6 +299,14 @@ impl GeminiHandOff {
             Unconfirmed
         }
     }
+
+    /// The attempt that the runner keeps or has delivered. Only a failed attempt
+    /// is resent, so there is one at most.
+    pub fn accepted_attempt(&self) -> Option<&GeminiHandOffAttempt> {
+        self.attempts
+            .iter()
+            .find(|attempt| attempt.accepted && attempt.failure.is_none())
+    }
 }
 
 /// A message about one hand-off, held until the voice asks for it.
@@ -334,6 +342,10 @@ pub struct GeminiHandOffAttempt {
     pub agent: String,
     pub head: crate::context::HeadSession,
     pub accepted: bool,
+    /// The runner accepted it, but the agent's session doesn't have it yet. An
+    /// older build ignores this member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_its_way: bool,
     pub failure: Option<String>,
 }
 

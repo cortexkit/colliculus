@@ -68,6 +68,10 @@ fn pending() -> RunnerReply {
     RunnerReply::Answer(json!({"state":"pending"}))
 }
 
+fn arrived() -> RunnerReply {
+    RunnerReply::Answer(json!({"state":"active"}))
+}
+
 fn host_refused() -> RunnerReply {
     RunnerReply::Answer(
         json!({"state":"not_delivered","reason":cortexkit_role_llm_runner::send::REASON_HOST_REFUSED}),
@@ -178,7 +182,10 @@ async fn gemini_transcript_freezes_a_pending_handoff_before_sending_and_purges_e
     tokio::time::timeout(Duration::from_secs(1), entered.notified())
         .await
         .unwrap();
-    assert_eq!(binding(&f.vendor.row()).handoffs[0].state, State::Passed);
+    assert_eq!(
+        binding(&f.vendor.row()).handoffs[0].state,
+        State::Unconfirmed
+    );
     assert_eq!(
         binding(&f.vendor.row()).reports[0].transcript[0].text,
         PERSON
@@ -219,10 +226,10 @@ async fn gemini_transcript_freezes_a_pending_handoff_before_sending_and_purges_e
         })
     );
     let text = sent[1]["prompt"].as_str().unwrap();
-    assert!(text.contains(&format!("> the person [passed]: {PERSON}")));
+    // Accepted is not arrived: the runner may still refuse it.
+    assert!(text.contains(&format!("> the person [not confirmed]: {PERSON}")));
     assert!(text.contains(&format!("> voice front: {VOICE}")));
     assert_eq!(sent[1]["delivery"], json!(["steer", "idle_start"]));
-    assert_eq!(binding(&f.vendor.row()).handoffs[0].state, State::Passed);
     assert_eq!(
         lease_ends(&f),
         [json!({"agent_id":AGENT,"purpose":"voice_front","call_id":CALL})]
@@ -332,6 +339,7 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
                 agent: AGENT.into(),
                 head: original_head,
                 accepted: false,
+                on_its_way: false,
                 failure: None,
             },
             now,
@@ -349,6 +357,7 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
                 agent: AGENT.into(),
                 head: new_head,
                 accepted: false,
+                on_its_way: false,
                 failure: None,
             },
             now,
@@ -365,7 +374,7 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
         vec![RunnerReply::Refused(json!({"code":"unknown_send"}))],
     );
     head.script("session.send", vec![pending()]);
-    next_head.script("session.send_status", vec![pending()]);
+    next_head.script("session.send_status", vec![arrived()]);
     let restarted = restart(&f, f.f.calls.inputs.store.clone());
     f.f.clock.0.store(
         now + 2 * restarted.timeout().as_millis() as u64,

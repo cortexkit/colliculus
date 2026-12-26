@@ -733,6 +733,33 @@ impl RealtimeStore {
                 send.state = GeminiHandOffState::Sending;
             } else if attempt.failure.is_none() {
                 attempt.accepted = true;
+                attempt.on_its_way = false;
+                send.state = GeminiHandOffState::Passed;
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// The runner took the attempt, but the agent's session doesn't have it yet.
+    /// The voice counts it as passed on; the end-of-call message doesn't.
+    pub fn queue_gemini_handoff_attempt(
+        &self,
+        record_id: &str,
+        send_id: &str,
+        attempt_id: &str,
+        now_ms: u64,
+    ) -> Result<(), Refusal> {
+        self.change_gemini(record_id, now_ms, |record| {
+            let send = handoff(record, send_id)?;
+            let attempt = send
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.send_id == attempt_id)
+                .ok_or_else(invalid)?;
+            if attempt.failure.is_none() && !attempt.accepted {
+                attempt.accepted = true;
+                attempt.on_its_way = true;
                 send.state = GeminiHandOffState::Passed;
             }
             Ok(())
@@ -814,6 +841,10 @@ impl RealtimeStore {
             let binding = gemini(&mut record)?;
             let mut check = GeminiCheck::default();
             for send in &binding.handoffs {
+                if send.state == GeminiHandOffState::Failed {
+                    // What is held about it says that it never got there.
+                    continue;
+                }
                 let mut replies = binding
                     .replies
                     .iter()
@@ -862,7 +893,15 @@ impl RealtimeStore {
             }
             if !cleanup.handoffs_frozen {
                 for send in &mut handoffs {
-                    send.state = send.frozen_state();
+                    let queued = send
+                        .accepted_attempt()
+                        .is_some_and(|attempt| attempt.on_its_way);
+                    send.state = if queued {
+                        // Nobody follows it any more, and it may still be refused.
+                        GeminiHandOffState::Unconfirmed
+                    } else {
+                        send.frozen_state()
+                    };
                 }
                 cleanup.handoffs_frozen = true;
                 gemini(record)?.handoffs = handoffs;

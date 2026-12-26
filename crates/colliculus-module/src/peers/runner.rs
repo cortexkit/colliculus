@@ -30,10 +30,10 @@
 //!   Plan readers may call `run.status` (6342–6347); no extra grant is assumed.
 //!   Discovery records `run_ops` and `run_status`; this client offers the
 //!   operation only with both. Runtime admission policy belongs to the caller.
-//!   Without `run_ops` or a reply's `run_id`, follow only until delivered,
-//!   and resend only retryable
-//!   `not_delivered`, never `host_refused` or an unobservable `handover_failed`
-//!   run end. A `host_refused` send is final regardless of its cause.
+//!   Without `run_ops` or a reply's `run_id`, follow only until delivered.
+//!   [`RunnerClient::arrival`] is the one place that says whether a message
+//!   got there. One that did not may be sent again under a new id, except
+//!   after `host_refused`, which is final regardless of its cause.
 //! * An in-flight same-`ask_id` retry is `fork_busy`, not an answer
 //!   (6417–6424). The calls retry that already-sent id every 1 s until their
 //!   own deadline, then count the question as failed. There is no runner
@@ -64,13 +64,14 @@ use colliculus_core::context::HeadSession;
 use cortexkit_role_llm_runner::{
     capabilities,
     describe::check_describe,
+    errors,
     fork_answer::{
         ForkAskReply, ForkAskRequest, ForkEndReply, ForkEndRequest, ForkPrepareReply,
         ForkPrepareRequest,
     },
     ops,
     run::{RunStatus, RunStatusRequest},
-    send::{SendReply, SendRequest},
+    send::{states, Delivered, DeliveredAs, SendReply, SendRequest, REASON_ROUTING_REFUSED},
     send_status::SendStatusRequest,
     wire::read_reply,
 };
@@ -138,6 +139,30 @@ impl RunnerDescription {
     pub fn can_read_run_status(&self) -> bool {
         self.declares(capabilities::RUN_OPS) && self.declares(capabilities::RUN_STATUS)
     }
+}
+
+/// What a run's error says when routing gave the message no account: routing's
+/// own codes, and the code the runner turns most of them into.
+const ROUTING_REFUSALS: [&str; 5] = [
+    "account_pool_exhausted",
+    "account_hold",
+    "no_route",
+    errors::CONCURRENCY_FULL,
+    errors::ACCOUNT_LIMIT_EXHAUSTED,
+];
+
+/// Whether a message reached the agent's session, as the runner's answer to its
+/// send, or to a later question about it, tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    Arrived,
+    /// The runner keeps it, but the session doesn't have it yet and may never
+    /// get it.
+    OnItsWay,
+    /// It never ran and never will, for this reason.
+    NotArrived(String),
+    /// Nobody can tell, so it must not be sent again.
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -260,6 +285,70 @@ impl RunnerClient {
             true,
         )
         .await
+    }
+
+    /// Whether the message that `reply` is about arrived. Without a `description`
+    /// the runner is asked for its own when that is needed.
+    pub async fn arrival(
+        &self,
+        reply: &SendReply,
+        description: Option<&RunnerDescription>,
+    ) -> Arrival {
+        match reply.delivered.as_ref().map(Delivered::r#as) {
+            Some(DeliveredAs::Step | DeliveredAs::Turn) => return Arrival::Arrived,
+            Some(DeliveredAs::Pending) => return Arrival::OnItsWay,
+            Some(_) => return Arrival::Unknown,
+            None => {}
+        }
+        match reply.state.as_str() {
+            states::PENDING => Arrival::OnItsWay,
+            states::NOT_DELIVERED => {
+                Arrival::NotArrived(reply.reason.clone().unwrap_or_else(|| reply.state.clone()))
+            }
+            // Older runners report a message whose account was refused like this.
+            // A message that did arrive says how in `delivered`.
+            states::FINISHED if reply.reason.as_deref() == Some("error") => {
+                let refused = self.routing_refused(reply.run_id.as_deref(), description);
+                let reason = if refused.await {
+                    REASON_ROUTING_REFUSED
+                } else {
+                    "run_failed"
+                };
+                Arrival::NotArrived(reason.into())
+            }
+            states::ACTIVE | states::FINISHED | states::PAUSED => Arrival::Arrived,
+            _ => Arrival::Unknown,
+        }
+    }
+
+    /// Whether the run ended because routing gave it no account. False when the
+    /// runner can't say.
+    async fn routing_refused(
+        &self,
+        run_id: Option<&str>,
+        description: Option<&RunnerDescription>,
+    ) -> bool {
+        let Some(run_id) = run_id else {
+            return false;
+        };
+        let status = match description {
+            Some(description) => self.run_status(description, run_id).await,
+            None => match self.describe().await {
+                Ok(description) => self.run_status(&description, run_id).await,
+                Err(error) => Err(error),
+            },
+        };
+        let Ok(Some(error)) = status.map(|run| run.error) else {
+            return false;
+        };
+        [
+            Some(&error.class),
+            Some(&error.provider_code),
+            error.routing_code.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|code| ROUTING_REFUSALS.contains(&code.as_str()))
     }
 }
 

@@ -285,6 +285,7 @@ async fn a_check_never_calls_an_unconfirmed_request_passed_on() {
         agent: AGENT.into(),
         head: row.forks[0].target.clone(),
         accepted: false,
+        on_its_way: false,
         failure: None,
     };
     store

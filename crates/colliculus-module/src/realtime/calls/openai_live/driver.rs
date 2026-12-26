@@ -398,7 +398,8 @@ impl Driver {
             Some(error) if !matches!(cause, EndCause::Phone) => EndCause::Billing(error),
             _ => cause,
         };
-        let transcript = self.lines.message().map(|message| {
+        let marks = std::mem::take(&mut *live.marks.lock().unwrap());
+        let transcript = self.lines.message(&marks).map(|message| {
             let (lines, omitted) = self.lines.spoken();
             let passed_on = live.passed_on.lock().unwrap().values().cloned().collect();
             EndTranscript {
@@ -670,6 +671,7 @@ impl Driver {
                     .await;
                 continue;
             }
+            self.lines.claim(&gather.id, gather.offset_ms);
             self.requests.push_back(Request {
                 id: gather.id,
                 lines,

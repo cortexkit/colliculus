@@ -1,9 +1,38 @@
-//! The message that brings an ended `openai_live` call to the agent's session.
+//! The message that brings an ended `openai_live` call to the agent's session,
+//! and the marks that both kinds of calls give the person's lines.
 
 use cortexkit_role_media::handoff::hand_off_message;
 
-const FRAMING: &str = "the voice call with the person has ended. The full call is quoted below, both sides, transcribed from speech. Lines marked voice front are what it said on your behalf, not the person's words. The person's requests already reached you as hand-offs; act on this only for a request the person made that never reached you.";
+/// What the marks of [`Mark`] mean, for the message's framing.
+macro_rules! marks {
+    () => {
+        "Requests marked passed already reached you. Requests marked not confirmed may have reached you; check before acting on them again. Requests marked not passed didn't reach you: do now what the call itself didn't settle."
+    };
+}
+pub(super) use marks;
+
+const FRAMING: &str = concat!("the voice call with the person has ended. The full call is quoted below, both sides, transcribed from speech. Lines marked voice front are what it said on your behalf, not the person's words. ", marks!());
 const CAP: usize = 80_000;
+
+/// Whether a line of the person's reached the agent during the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    Passed,
+    /// It may still have been on its way, or its delivery is unknown.
+    NotConfirmed,
+    /// Also for every line that was never passed on.
+    NotPassed,
+}
+
+impl Mark {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => " [passed]",
+            Self::NotConfirmed => " [not confirmed]",
+            Self::NotPassed => " [not passed]",
+        }
+    }
+}
 
 fn render(entries: &[String], dropped: usize) -> String {
     // Use `hand_off_message`'s Unicode line quoting, but label the whole conversation

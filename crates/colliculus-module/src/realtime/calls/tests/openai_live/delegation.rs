@@ -7,7 +7,7 @@
 //! rejected commands"). Ids and words are invented.
 
 use super::super::*;
-use super::token::{allow, request, LiveFixture, AGENT, CALL, OFFER, PRINCIPAL};
+use super::token::{allow, request, script_describe, LiveFixture, AGENT, CALL, OFFER, PRINCIPAL};
 use crate::{
     budget::tests::Fake as BudgetFake,
     peers::{bus::wakes::Wake, fake::RunnerReply},
@@ -556,6 +556,60 @@ async fn failed_and_unconfirmed_deliveries_send_their_fixed_lines() {
         ]
     );
     f.calls.shutdown().await;
+}
+
+/// The two ways a runner says that routing had no account for a message it took.
+pub(in crate::realtime::calls::tests) fn account_refused() -> [(Value, Option<Value>); 2] {
+    [
+        (
+            json!({"state": "not_delivered", "reason": "routing_refused", "run_id": "invented-run"}),
+            None,
+        ),
+        (
+            json!({"state": "finished", "reason": "error", "run_id": "invented-run"}),
+            Some(json!({"state": "error", "error": {"class": "invented",
+                "message": "invented", "provider_code": "account_limit_exhausted",
+                "routing_code": "account_pool_exhausted"}})),
+        ),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_the_agents_account_has_no_room_for_is_taken_back_and_not_repeated() {
+    for (status, run) in account_refused() {
+        let f = LiveFixture::new(BudgetFake::new([allow()]));
+        script_describe(&f.runner, &["run_ops", "run_status"]);
+        let f = join(f).await;
+        f.runner
+            .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        f.runner
+            .script("session.send_status", vec![RunnerReply::Answer(status)]);
+        f.runner.script(
+            "run.status",
+            run.into_iter().map(RunnerReply::Answer).collect(),
+        );
+        heard(&f, "please restart the build", 0, 1_000);
+        delegation(&f, "item_h", 1_000);
+        until(|| sent(&f).len() == 2).await;
+        let correction = "That request didn't reach Aster, because its account has no room \
+                          right now. It's in the notes of this call, which Aster gets as soon \
+                          as it can work again.";
+        assert_eq!(
+            sent(&f),
+            [
+                thinking(Some("item_h"), PASSED),
+                commentary("item_h", correction)
+            ]
+        );
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert_eq!(runner_params(&f, "session.send").len(), 1);
+        assert_eq!(sent(&f).len(), 2, "the call goes on");
+        // Nothing waits for an answer any more, so a minute of silence ends it.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(sent(&f)[2..], [Sent::Close]);
+        f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
