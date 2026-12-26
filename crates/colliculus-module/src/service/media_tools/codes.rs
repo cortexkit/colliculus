@@ -1,3 +1,5 @@
+use colliculus_core::budget;
+use cortexkit_role_media::errors::{Failure, RefusalClass};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subc_protocol::ErrorBody;
@@ -31,7 +33,10 @@ codes! {
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
     InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
     SpendCheckUnavailable => ("spend_check_unavailable", "The Spending Tracker could not check this request.", true),
-    SpendLimitReached => ("spend_limit_reached", "The spending limit was reached.", false),
+    SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),
+    KeyLimitReached => ("key_limit_reached", "The spending limit for the provider key that would pay for this was reached. Ask the person to raise it in Spending Tracker, or choose a model of another provider.", false),
+    SpendUnsynced => ("spend_totals_unsynced", budget::UNSYNCED_SENTENCE, true),
+    SpendRefused => ("spend_refused", budget::REFUSED_SENTENCE, false),
     Declined => ("declined", "The media request was declined.", false),
     TaskUnavailable => ("task_unavailable", "The media task could not be opened.", true),
     ApprovalExpired => ("approval_expired", "The media approval expired.", false),
@@ -69,6 +74,12 @@ impl Code {
     /// try can succeed.
     pub(super) fn refusal(self, retryable: bool) -> ErrorBody {
         ErrorBody::new(self.as_str(), self.message()).with_detail(json!({"retryable": retryable}))
+    }
+
+    /// A job of a media task ends with this. A transient one of which nothing was
+    /// sent is made again after a pause.
+    pub(super) fn failure(self, class: RefusalClass) -> Failure {
+        Failure::new(self.as_str().into(), class, self.message().into())
     }
 
     pub(super) fn field(field: &str) -> ErrorBody {

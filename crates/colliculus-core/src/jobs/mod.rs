@@ -50,6 +50,7 @@ pub struct EvaluationSubmission {
 mod accounting;
 mod attempt;
 mod audio;
+mod key_check;
 mod pending_budget;
 mod result;
 mod sqlite;
@@ -64,6 +65,7 @@ pub(crate) use accounting::{
 };
 pub use attempt::{Attempt, Cleanup, Progress};
 pub use audio::duration_ms as audio_duration_ms;
+pub use key_check::KeyCheck;
 pub use pending_budget::PendingKey;
 pub use result::read_result;
 pub use sqlite::{JobReaders, JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};

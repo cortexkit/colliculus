@@ -315,7 +315,8 @@ impl Bootstrap {
             std::num::NonZeroUsize::new(config.realtime_concurrency)
                 .ok_or_else(|| internal_error("realtime_concurrency must be at least 1"))?,
         );
-        let budget = crate::budget::with_consumer(consumer.clone(), options.clone());
+        let budget = crate::budget::with_consumer(consumer.clone(), options.clone())
+            .with_keys(Arc::new(sets.inventory.clone()));
         let (services, image_lane) = super::assembly::assemble_with_image_lane(
             AssemblyInputs {
                 voice_front: Some(crate::realtime::VoiceFrontInputs {

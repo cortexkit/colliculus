@@ -339,11 +339,12 @@ const DUE: &str = "SELECT id FROM media_tasks INDEXED BY media_tasks_due
 const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms < ?1 ORDER BY due_at_ms, id";
 
+#[derive(Clone)]
 pub(super) struct Tasks {
     store: Arc<Mutex<Store>>,
     /// The ids of the open orders. They are kept here because a health check must not
     /// wait for the store. A change is noted while the store is still locked.
-    open: Mutex<HashSet<String>>,
+    open: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Tasks {
@@ -355,7 +356,7 @@ impl Tasks {
             .map_err(|_| Code::TaskUnavailable)?;
         let tasks = Self {
             store,
-            open: Mutex::default(),
+            open: Arc::default(),
         };
         let rows = tasks.read("SELECT id, revision, record FROM media_tasks", [])?;
         tasks.open_ids().extend(

@@ -1,0 +1,27 @@
+{
+  "answer": {
+    "failure": {
+      "class": "transient",
+      "code": "spend_limit_reached",
+      "detail": {
+        "id": "fixture-credential",
+        "limit_nanos": "5000000000",
+        "period": "day",
+        "reason": "limit_reached",
+        "resets_at_ms": "2000000000000",
+        "scope": "sign_in",
+        "spent_nanos": "4999900000"
+      },
+      "message": "The spending limit for the provider key that would pay for this was reached.",
+      "retry_after_ms": 2000000000000
+    },
+    "status": "failed"
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.status",
+    "params": {
+      "job_id": "example-job"
+    }
+  }
+}

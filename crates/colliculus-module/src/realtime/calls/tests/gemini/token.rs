@@ -1,7 +1,7 @@
 use super::super::*;
 use super::{binding::binding, front::*};
 use crate::{
-    budget::tests::{limit, Fake as BudgetFake},
+    budget::tests::{key_limit, limit, Fake as BudgetFake},
     peers::fake::{RunnerFake, RunnerReply},
     service::Handler,
 };
@@ -585,6 +585,42 @@ async fn gemini_claim_without_a_binding_lets_the_next_waiter_try_setup() {
     assert!(f.token(request()).await.is_ok());
     assert_eq!(f.budget.requests.lock().unwrap().len(), 3);
     assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_is_read() {
+    let no_room = Verdict::Refuse {
+        limit: key_limit("fixture-credential"),
+    };
+    let budget = BudgetFake::new([allow(), no_room, Verdict::allow(), allow()]);
+    let f = TokenFixture::new(1, budget.with_several_keys());
+    let error = f.token(request()).await.unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+    assert_eq!(error.detail.members["limit"]["id"], "fixture-credential");
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+    assert_eq!(f.forks("session.fork_end"), 1);
+    until(|| count_route(&f.f.routing, "run_finished") == 1).await;
+    assert!(f.f.vault.calls().is_empty());
+    assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+    assert_eq!(f.lane.in_use(), 0);
+
+    // No other limit applies now, so only the question about the key brings a hold.
+    assert!(f.token(request()).await.is_ok());
+    let asked = f.budget.asked();
+    assert_eq!(asked.len(), 4);
+    for pair in asked.chunks(2) {
+        assert!(pair[0].get("credential_id").is_none());
+        let mut repeat = pair[0].clone();
+        repeat["credential_id"] = json!("fixture-credential");
+        assert_eq!(pair[1], repeat);
+    }
+    let row = f.vendor.row();
+    assert_eq!(binding(&row).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        row.usage.budget_request_id.as_deref(),
+        asked[2]["request_id"].as_str()
+    );
     f.f.calls.shutdown().await;
 }
 

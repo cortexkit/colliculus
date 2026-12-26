@@ -9,6 +9,7 @@
         "id": "example-project",
         "limit_nanos": "200000000",
         "period": "day",
+        "reason": "limit_reached",
         "resets_at_ms": "91003",
         "scope": "project",
         "spent_nanos": "199000000"
@@ -29,6 +30,7 @@
         "id": "example-project",
         "limit_nanos": "200000000",
         "period": "day",
+        "reason": "limit_reached",
         "resets_at_ms": "91003",
         "scope": "project",
         "spent_nanos": "199000000"

@@ -1,6 +1,6 @@
 use super::*;
 use crate::budget::tests::{
-    assert_unpriced, astro_sample, forget_price, limit, sample, Answer, Fake,
+    assert_unpriced, astro_sample, forget_price, key_limit, limit, sample, unsynced, Answer, Fake,
 };
 use cortexkit_role_budget::Verdict;
 
@@ -43,71 +43,127 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
 
 #[tokio::test(start_paused = true)]
 async fn spend_limit_sample_dictation_ends_with_the_text_it_already_has() {
-    let fake = Fake::new([
-        Verdict::allow_with_hold("stream-hold", 500_000),
-        Verdict::Refuse { limit: limit() },
-    ]);
-    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
-    let f = Fixture::with_budget(clock.clone(), fake.client());
-    let mut call = f.open().await;
-    f.usage();
-    f.final_text();
-    assert!(matches!(
-        call.events.recv().await.unwrap(),
-        StreamEvent::Final { .. }
-    ));
-    clock.0.store(61_000, Ordering::SeqCst);
-    fake.wait_for_calls(2).await;
-    // The limit-triggered end has sent end_input; the vendor may still
-    // return a final for audio it received before the limit was reached.
-    f.updates
-        .send(StreamUpdate::Event(StreamEvent::final_segment(
-            Segment::new(1, "last words".into(), vec![]),
-        )))
-        .unwrap();
-    f.finish();
-    let answer = (&mut call.answer).await.unwrap().unwrap();
-    let StreamAnswer::Failure(failure) = &answer else {
-        panic!("expected a terminal failure");
-    };
-    assert_eq!(failure.failure.code, "spend_limit_reached");
-    assert_eq!(
-        failure
-            .segments
-            .iter()
-            .map(|segment| segment.text.as_str())
-            .collect::<Vec<_>>(),
-        ["a final", "last words"]
-    );
-    assert_eq!(
-        failure.failure.detail.as_ref().unwrap()["spent_nanos"],
-        "4999900000"
-    );
-    let requests = fake.requests.lock().unwrap().clone();
-    assert_eq!(requests[1].hold_id.as_deref(), Some("stream-hold"));
-    assert_eq!(
-        requests[1].request_id,
-        format!("{}:minute-1", requests[0].request_id)
-    );
-    let record = f
-        .streams
-        .store
-        .stream("direct", "invented-stream")
-        .unwrap()
-        .unwrap()
-        .usage;
-    assert_eq!(record.stream_id.as_deref(), Some("invented-stream"));
-    assert_eq!(
-        record.budget_request_id.as_deref(),
-        Some(requests[0].request_id.as_str())
-    );
-    assert_eq!(record.measurements[0].quantity, "1.25");
-    assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
-    sample(
-        "dictation-ended.json",
-        json!({"frame":"response","answer":answer}),
-    );
-    f.streams.shutdown().await;
+    for (name, limit) in [
+        ("dictation-ended.json", limit()),
+        ("dictation-ended-unsynced.json", unsynced()),
+    ] {
+        let fake = Fake::new([
+            Verdict::allow_with_hold("stream-hold", 500_000),
+            Verdict::Refuse { limit },
+        ]);
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let f = Fixture::with_budget(clock.clone(), fake.client());
+        let mut call = f.open().await;
+        f.usage();
+        f.final_text();
+        assert!(matches!(
+            call.events.recv().await.unwrap(),
+            StreamEvent::Final { .. }
+        ));
+        clock.0.store(61_000, Ordering::SeqCst);
+        fake.wait_for_calls(2).await;
+        // The limit-triggered end has sent end_input; the vendor may still
+        // return a final for audio it received before the limit was reached.
+        f.updates
+            .send(StreamUpdate::Event(StreamEvent::final_segment(
+                Segment::new(1, "last words".into(), vec![]),
+            )))
+            .unwrap();
+        f.finish();
+        let answer = (&mut call.answer).await.unwrap().unwrap();
+        let StreamAnswer::Failure(failure) = &answer else {
+            panic!("expected a terminal failure");
+        };
+        assert_eq!(failure.failure.code, "spend_limit_reached");
+        assert_eq!(
+            failure
+                .segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            ["a final", "last words"]
+        );
+        assert_eq!(
+            failure.failure.detail.as_ref().unwrap()["spent_nanos"],
+            "4999900000"
+        );
+        let requests = fake.requests.lock().unwrap().clone();
+        assert_eq!(requests[1].hold_id.as_deref(), Some("stream-hold"));
+        assert_eq!(
+            requests[1].request_id,
+            format!("{}:minute-1", requests[0].request_id)
+        );
+        let record = f
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .unwrap()
+            .usage;
+        assert_eq!(record.stream_id.as_deref(), Some("invented-stream"));
+        assert_eq!(
+            record.budget_request_id.as_deref(),
+            Some(requests[0].request_id.as_str())
+        );
+        assert_eq!(record.measurements[0].quantity, "1.25");
+        assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
+        sample(name, json!({"frame":"response","answer":answer}));
+        f.streams.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_several_keys_dictation_asks_about_the_chosen_one_before_anything_is_opened() {
+    // Where no other limit applies, only the question about the key brings a hold.
+    let no_hold = Answer::Verdict(Verdict::allow());
+    let first_hold = || Answer::Verdict(Verdict::allow_with_hold("first-hold", 500_000));
+    let room = Answer::Verdict(Verdict::allow_with_hold("key-hold", 500_000));
+    let no_room = Answer::Verdict(Verdict::Refuse {
+        limit: key_limit("invented-credential"),
+    });
+    for (first, second, open, hold) in [
+        (no_hold, room, true, "key-hold"),
+        (first_hold(), no_room, false, "first-hold"),
+        (first_hold(), Answer::Absent, true, "first-hold"),
+    ] {
+        let fake = Fake::new([first, second]);
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let f = Fixture::with_budget(clock, fake.client());
+        f.peers.several_keys.store(true, Ordering::SeqCst);
+        if open {
+            let mut call = f.open().await;
+            f.final_text();
+            f.finish();
+            assert!(matches!(
+                (&mut call.answer).await.unwrap().unwrap(),
+                StreamAnswer::Success(_)
+            ));
+        } else {
+            let mut call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+            let error = (&mut call.answer).await.unwrap().unwrap_err();
+            assert_eq!(error.code, "spend_limit_reached");
+            assert_eq!(error.detail.members["limit"]["id"], "invented-credential");
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+            assert_eq!(f.releases(), 1, "routing hears that the run is over");
+        }
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].get("credential_id").is_none());
+        let mut repeat = asked[0].clone();
+        repeat["credential_id"] = json!("invented-credential");
+        assert_eq!(asked[1], repeat);
+        let record = f.streams.store.stream("direct", "invented-stream").unwrap();
+        assert_eq!(
+            record.map(|record| record.usage.budget_request_id),
+            open.then(|| Some(asked[0]["request_id"].as_str().unwrap().to_owned()))
+        );
+        assert_eq!(*fake.releases.lock().unwrap(), [hold]);
+        f.streams.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

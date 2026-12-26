@@ -3,20 +3,26 @@ use crate::{
     peers::PeerTransport,
     service::routing_transport::{management_request, CapabilityDirectory},
 };
-use colliculus_core::budget::{Approval, CheckRefusal, SpendCheck};
+use colliculus_core::budget::{Approval, CheckRefusal, KeyList, SpendCheck};
 use cortexkit_role_budget::{
-    decode_verdict_ask, Period, ReleaseReply, Scope, SpendLimit, SpendLimitReached, VerdictAsk,
-    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    decode_verdict_ask, Period, RefuseReason, ReleaseReply, Scope, SpendLimit, SpendLimitReached,
+    VerdictAsk, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use cortexkit_role_media::usage::{check_usage_record, UsageRecord};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
 mod media;
 mod unpriced;
 
 fn sample_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.1")
 }
 
 pub(crate) fn sample(name: &str, value: serde_json::Value) {
@@ -116,11 +122,16 @@ fn spend_limit_sample_inventory_and_checksums() {
         "astro/job.usage.json",
         "astro/stream.requests.jsonl",
         "astro/stream.usage.json",
+        "astro/two-keys-no-room.requests.jsonl",
+        "astro/two-keys-room.requests.jsonl",
         "astro/unsent-job.requests.jsonl",
         "call-ended.json",
         "call-key-refused.json",
+        "dictation-ended-unsynced.json",
         "dictation-ended.json",
         "voice-message-card.json",
+        "voice-message-key-limit.json",
+        "voice-message-refused-unsynced.json",
         "voice-message-refused.json",
     ];
     let dir = sample_dir();
@@ -165,6 +176,25 @@ pub(crate) fn limit() -> SpendLimit {
         4_999_900_000,
         2_000_000_000_000,
     )
+}
+
+/// The limit a person set for one key. It names the key.
+pub(crate) fn key_limit(credential_id: &str) -> SpendLimit {
+    let limit = limit();
+    SpendLimit::new(
+        Scope::SignIn,
+        limit.period,
+        limit.limit_nanos,
+        limit.spent_nanos,
+        limit.resets_at_ms,
+    )
+    .with_id(credential_id)
+}
+
+/// The other computers' totals couldn't be read, so nobody knows whether the
+/// limit is reached.
+pub(crate) fn unsynced() -> SpendLimit {
+    limit().with_reason(RefuseReason::TotalsUnsynced)
 }
 
 pub(crate) fn audio_pricing() -> colliculus_core::catalog::Pricing {
@@ -243,6 +273,7 @@ pub(crate) struct Fake {
     pub capabilities: Mutex<Vec<&'static str>>,
     /// The estimate each open card was asked with, by request id.
     cards: Mutex<BTreeMap<String, Option<u64>>>,
+    several_keys: AtomicBool,
     requested: tokio::sync::Notify,
 }
 
@@ -277,6 +308,12 @@ impl Fake {
         self
     }
 
+    /// The provider account has more keys than the one that routing chooses.
+    pub fn with_several_keys(self: Arc<Self>) -> Arc<Self> {
+        self.several_keys.store(true, Ordering::Relaxed);
+        self
+    }
+
     pub fn client(self: &Arc<Self>) -> Budget {
         over(CapabilityTransport::over_peer(
             CONTRACT,
@@ -285,6 +322,7 @@ impl Fake {
             // Longer than a verdict's bound, so that the client's bound decides.
             MEDIA_BOUND,
         ))
+        .with_keys(self.clone())
     }
 
     /// Verdict params in the order they were sent, with and without estimates.
@@ -311,6 +349,13 @@ impl Fake {
         })
         .await
         .expect("budget check never ran");
+    }
+}
+
+/// The key that the conformance kit's routing chooses.
+impl KeyList for Fake {
+    fn only_key(&self, _: &str, _: &str) -> Option<String> {
+        (!self.several_keys.load(Ordering::Relaxed)).then(|| "fixture-credential".into())
     }
 }
 
@@ -541,7 +586,6 @@ async fn a_refusal_naming_an_unknown_scope_still_refuses() {
 
 #[tokio::test(start_paused = true)]
 async fn unavailable_owner_fails_open_with_one_warning_until_recovery() {
-    use std::sync::atomic::Ordering;
     let fake = Fake::new([
         Answer::Absent,
         Answer::Slow,
@@ -592,13 +636,15 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
     use colliculus_core::budget::LiveHold;
     let fake = Fake::new([
         Verdict::allow().into(),
+        Verdict::allow().into(),
         Verdict::allow_with_hold("fixture-hold", 500_000).into(),
         Answer::Slow,
         Verdict::Refuse { limit: limit() }.into(),
     ]);
     let client = fake.client();
     let mut hold = LiveHold::start(&client, priced("base")).await.unwrap();
-    hold.admitted("fixture-credential-id", 0);
+    hold.check_key("fixture-credential-id").await.unwrap();
+    hold.admitted(0);
     assert!(!hold.due(59_999));
     assert!(hold.due(60_000));
     hold.extend(60_000).await.unwrap();
@@ -614,17 +660,106 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
             .iter()
             .map(|r| r.request_id.as_str())
             .collect::<Vec<_>>(),
-        ["base", "base", "base:minute-2", "base:minute-3"]
+        ["base", "base", "base", "base:minute-2", "base:minute-3"]
     );
-    assert_eq!(
-        requests[1].credential_id.as_deref(),
-        Some("fixture-credential-id")
-    );
-    assert!(requests[..2].iter().all(|r| r.hold_id.is_none()));
-    assert!(requests[2..]
+    assert!(requests[1..]
+        .iter()
+        .all(|r| r.credential_id.as_deref() == Some("fixture-credential-id")));
+    assert!(requests[..3].iter().all(|r| r.hold_id.is_none()));
+    assert!(requests[3..]
         .iter()
         .all(|r| r.hold_id.as_deref() == Some("fixture-hold")));
     assert_eq!(*fake.releases.lock().unwrap(), ["fixture-hold"]);
+}
+
+#[tokio::test]
+async fn the_first_question_is_repeated_only_for_a_key_that_it_did_not_name() {
+    use colliculus_core::budget::LiveHold;
+    let fake = Fake::new([
+        // No other limit applies, so only the repeat brings a hold.
+        Verdict::allow(),
+        Verdict::allow_with_hold("key-hold", 500_000),
+        Verdict::Refuse {
+            limit: key_limit("other-key"),
+        },
+    ]);
+    let client = fake.client();
+    let first = priced("base").with_key(Some("named-key".into()));
+    let mut hold = LiveHold::start(&client, first).await.unwrap();
+    hold.check_key("named-key").await.unwrap();
+    assert_eq!(fake.asked().len(), 1);
+    hold.check_key("chosen-key").await.unwrap();
+    hold.check_key("chosen-key").await.unwrap();
+    let refused = reached(hold.check_key("other-key").await.unwrap_err());
+    assert_eq!(refused.limit, key_limit("other-key"));
+
+    let asked = fake.asked();
+    let mut expected = asked[0].clone();
+    for (question, key) in asked.iter().zip(["named-key", "chosen-key", "other-key"]) {
+        expected["credential_id"] = key.into();
+        assert_eq!(*question, expected);
+    }
+    assert_eq!(asked.len(), 3);
+    // A refusal leaves the hold open until it is released here.
+    assert!(fake.releases.lock().unwrap().is_empty());
+    hold.release().await;
+    assert_eq!(*fake.releases.lock().unwrap(), ["key-hold"]);
+}
+
+#[test]
+fn a_limit_is_called_reached_only_if_it_was_and_the_reason_is_always_told() {
+    use colliculus_core::budget::{failure, refusal, unstarted_failure};
+    let unknown = limit().with_reason(RefuseReason::Other("tracker_paused".into()));
+    const RESETS: u64 = 2_000_000_000_000;
+    const WAIT: &str = "Spending on your other computers can't be checked right now, so this";
+    let key = "The spending limit for the provider key that would pay for this was reached.";
+    let refused = "Spending Tracker refused this.";
+    for (limit, reason, not_started, stopped, retry_after_ms) in [
+        (
+            limit(),
+            "limit_reached",
+            "The spending limit was reached.".to_owned(),
+            "The spending limit was reached.".to_owned(),
+            RESETS - 5,
+        ),
+        (
+            key_limit("example-key"),
+            "limit_reached",
+            key.to_owned(),
+            key.to_owned(),
+            RESETS - 5,
+        ),
+        (
+            unsynced(),
+            "totals_unsynced",
+            format!("{WAIT} wasn't started."),
+            format!("{WAIT} was stopped."),
+            60_000,
+        ),
+        (
+            unknown,
+            "tracker_paused",
+            refused.to_owned(),
+            refused.to_owned(),
+            RESETS - 5,
+        ),
+    ] {
+        let error = CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit.clone())));
+        let answer = refusal(&error, 5);
+        assert_eq!(answer.code, "spend_limit_reached");
+        assert_eq!(answer.message, not_started);
+        assert_eq!(answer.detail.retry_after_ms, Some(retry_after_ms));
+        assert_eq!(answer.detail.members["limit"], serde_json::json!(limit));
+        for (ending, message) in [
+            (failure(&error, 5), stopped),
+            (unstarted_failure(&error, 5), not_started),
+        ] {
+            assert_eq!(ending.code, "spend_limit_reached");
+            assert_eq!(ending.message, message);
+            assert_eq!(ending.retry_after_ms, Some(retry_after_ms));
+            assert_eq!(ending.detail.unwrap()["reason"], reason);
+        }
+    }
 }
 
 #[test]

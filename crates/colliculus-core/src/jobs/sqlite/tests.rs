@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
+mod key_check;
 mod measure;
 mod pending_price;
 mod sweep;
@@ -736,7 +737,8 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
         "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
                 (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_lane','jobs_status','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry','jobs_finished')),
                 (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done'
-                 AND caller_device IS NULL AND budget_request_id IS NULL AND budget_hold_id IS NULL)",
+                 AND caller_device IS NULL AND budget_request_id IS NULL AND budget_hold_id IS NULL
+                 AND budget_question IS NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();

@@ -1,0 +1,88 @@
+//! The spending question of a media task, asked again once routing has chosen the
+//! key that pays for one of its jobs.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use colliculus_core::{budget::Budget, jobs::KeyCheck};
+use cortexkit_role_budget::VerdictRequest;
+use cortexkit_role_media::errors::{Failure, RefusalClass};
+use tokio::sync::Mutex;
+
+use super::{
+    codes::Code,
+    store::{Task, Tasks},
+    verdict::Answer,
+};
+
+pub(super) struct TaskKeyCheck {
+    budget: Budget,
+    tasks: Tasks,
+    actions: Arc<Mutex<()>>,
+    task_id: String,
+    /// The task's question, exactly as it was asked. It is repeated under the same
+    /// id, because a new one would ask the person for a second approval.
+    request: VerdictRequest,
+    hold_id: Option<String>,
+}
+
+impl TaskKeyCheck {
+    pub fn new(
+        budget: Budget,
+        tasks: Tasks,
+        actions: Arc<Mutex<()>>,
+        task: &Task,
+    ) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            budget,
+            tasks,
+            actions,
+            task_id: task.id.clone(),
+            request: task.verdict_request.clone()?,
+            hold_id: task.hold_id.clone(),
+        }))
+    }
+
+    /// If no other limit applies, the owner places the hold only now. The task gets
+    /// it, and releases it when it ends.
+    async fn keep(&self, hold_id: String, expires_at_ms: Option<u64>) -> Result<(), Code> {
+        // Released by being dropped if the job is stopped here or the task is over.
+        let reservation = self.budget.reservation(Some(hold_id.clone()));
+        let _action = self.actions.lock().await;
+        let mut task = self
+            .tasks
+            .get(&self.task_id)?
+            .filter(|task| !task.status.terminal())
+            .ok_or(Code::TaskUnavailable)?;
+        task.hold_id = Some(hold_id);
+        task.run.hold_expires_at_ms = expires_at_ms;
+        if !self.tasks.save(&mut task)? {
+            return Err(Code::TaskUnavailable);
+        }
+        reservation.commit();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl KeyCheck for TaskKeyCheck {
+    async fn check(&self, credential_id: &str) -> Result<bool, Failure> {
+        if self.request.credential_id.as_deref() == Some(credential_id) {
+            return Ok(false);
+        }
+        let request = self.request.clone().with_credential_id(credential_id);
+        let answer = Answer::from(self.budget.media_verdict(request).await);
+        let kept = match answer {
+            Answer::Allow(Some(hold), expires_at_ms) if self.hold_id.as_ref() != Some(&hold) => {
+                self.keep(hold, expires_at_ms).await
+            }
+            Answer::Allow(..) => Ok(()),
+            Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),
+            Answer::Wait(_) | Answer::Unknown => Err(Code::SpendCheckUnavailable),
+        };
+        // Nothing of a Fonso's order is sent without an answer. The task makes this
+        // job again after a pause, for as long as it has time.
+        kept.map_err(|_| Code::SpendCheckUnavailable.failure(RefusalClass::Transient))?;
+        Ok(true)
+    }
+}

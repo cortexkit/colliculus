@@ -150,7 +150,7 @@ pub(in crate::service) struct MediaTools {
     pub(super) next_sync_at_ms: Mutex<Option<u64>>,
     pub(super) reasks: tokio::sync::Mutex<()>,
     pub(super) lane: Option<RunLane>,
-    pub(super) actions: tokio::sync::Mutex<()>,
+    pub(super) actions: Arc<tokio::sync::Mutex<()>>,
     pub(super) step_retries: Mutex<HashMap<String, u64>>,
     pub(super) looks: Mutex<HashMap<String, Look>>,
     /// The start of this program, or the last time the model catalog couldn't be
@@ -502,6 +502,7 @@ impl MediaTools {
                 output,
             ));
             request.project_id.clone_from(&owner.project);
+            request.credential_id = self.budget.only_key(&engine.provider, &provider);
             request
         });
         let mut task = Task {

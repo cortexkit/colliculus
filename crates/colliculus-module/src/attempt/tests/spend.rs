@@ -1,7 +1,11 @@
 use super::*;
-use crate::budget::tests::{
-    assert_unpriced, astro_sample, audio_pricing, error_frame, forget_price, limit, sample, Answer,
-    Fake,
+use crate::{
+    budget::tests::{
+        assert_unpriced, astro_sample, audio_pricing, error_frame, forget_price, key_limit, limit,
+        sample, unsynced, Answer, Fake,
+    },
+    peers::fake::VaultListReply,
+    vault::InventorySnapshot,
 };
 use cortexkit_role_budget::Verdict;
 
@@ -32,9 +36,144 @@ fn pending() -> Verdict {
     }
 }
 
+/// Lists a second usable key for the same account, so that only routing can tell
+/// which one pays. It always chooses `fixture-credential`.
+async fn add_second_key(f: &Fixture) {
+    let InventorySnapshot::Known(mut keys) = f.inventory.snapshot() else {
+        panic!("expected a list of keys");
+    };
+    let mut second = keys[0].clone();
+    second.credential_id = "second-credential".into();
+    keys.push(second);
+    f.vault.script_list(vec![VaultListReply::Entries(keys)]);
+    let vault = ScopedVault::new(f.vault.clone());
+    assert!(f.inventory.refresh(&vault).await);
+}
+
+/// Makes the fixture's second of audio cost something.
+fn price_audio(f: &Fixture) {
+    use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
+    let store = f.store.lock().unwrap();
+    let catalog = catalog::record(&store, "fixture", "fixture-model")
+        .unwrap()
+        .unwrap();
+    let CatalogValue::Entry(mut entry) = catalog.value else {
+        panic!("expected a priced entry");
+    };
+    entry.pricing = audio_pricing();
+    let answer = CatalogAnswer {
+        trust_id: None,
+        resolved_at_ms: Some(catalog.resolved_at_ms),
+        value: CatalogValue::Entry(entry),
+    };
+    catalog::apply(&store, "fixture", "fixture-model", &answer).unwrap();
+}
+
+fn transcribing() -> Arc<ScriptedEngine> {
+    let engine = Arc::new(ScriptedEngine::new());
+    engine.script_engine(
+        "fixture-model",
+        Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
+    );
+    engine
+}
+
+#[tokio::test]
+async fn spend_limit_sample_with_several_keys_the_question_is_repeated_for_the_chosen_one() {
+    // The first answer has no hold, because no other limit applies.
+    let fake = Fake::new([
+        Verdict::allow(),
+        Verdict::allow_with_hold("example-key-hold", 500_000),
+    ]);
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    add_second_key(&f).await;
+    f.submit().await;
+    f.settle().await;
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0].get("credential_id").is_none());
+    let mut repeat = asked[0].clone();
+    repeat["credential_id"] = json!("fixture-credential");
+    assert_eq!(asked[1], repeat);
+    let entries = f.entries().await;
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["status"], "done");
+    assert_eq!(record["budget_request_id"], asked[0]["request_id"]);
+    // What was sent is settled against its usage, not released.
+    assert!(fake.releases.lock().unwrap().is_empty());
+    let id = asked[0]["request_id"].as_str().unwrap();
+    let wire = fake.wire.lock().unwrap();
+    astro_sample("two-keys-room", &wire, id, 105, None);
+}
+
+#[tokio::test]
+async fn spend_limit_sample_a_limit_on_the_chosen_key_ends_the_job_before_its_key_is_read() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("example-job-hold", 500_000),
+        Verdict::Refuse {
+            limit: key_limit("fixture-credential"),
+        },
+    ]);
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    add_second_key(&f).await;
+    let id = f.submit().await;
+    f.settle().await;
+    let status = f.status(&id).await;
+    let failure = status.failure.as_ref().unwrap();
+    assert_eq!(failure.code, "spend_limit_reached");
+    assert_eq!(failure.detail.as_ref().unwrap()["id"], "fixture-credential");
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
+    let kinds: Vec<_> = f
+        .observations()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["run_finished"]);
+    assert_eq!(*fake.releases.lock().unwrap(), ["example-job-hold"]);
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 2);
+    let request_id = asked[0]["request_id"].as_str().unwrap();
+    let wire = fake.wire.lock().unwrap();
+    astro_sample("two-keys-no-room", &wire, request_id, 106, None);
+    sample(
+        "voice-message-key-limit.json",
+        json!({
+            "request":{"method":"media.status","params":{"job_id":"example-job"}},
+            "frame":"response", "answer":status,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn a_job_goes_on_if_the_question_about_its_key_gets_no_answer() {
+    for unanswered in [Answer::Absent, Answer::Slow] {
+        let first = Verdict::allow_with_hold("example-job-hold", 500_000);
+        let fake = Fake::new([first.into(), unanswered]);
+        let engine = transcribing();
+        let f = fixture(engine.clone(), &fake, false).await;
+        add_second_key(&f).await;
+        f.submit().await;
+        f.settle().await;
+        assert_eq!(fake.asked().len(), 2);
+        assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+        let entries = f.entries().await;
+        let record = &entries["entries"][0]["record"];
+        assert_eq!(record["status"], "done");
+        assert_eq!(record["budget_request_id"], fake.asked()[0]["request_id"]);
+    }
+}
+
 #[tokio::test]
 async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
-    let fake = Fake::new([refused(), pending()]);
+    let not_synced = Verdict::Refuse { limit: unsynced() };
+    let fake = Fake::new([refused(), pending(), not_synced]);
     let engine = Arc::new(ScriptedEngine::new());
     let Fixture {
         services,
@@ -52,9 +191,14 @@ async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
         "decision_id":"fixture-decision", "agent_id":"untrusted-body-agent",
         "input":{"audio":{"mime":"audio/wav","bytes":bytes.len(),"data":audio,"sha256":format!("{:x}", Sha256::digest(&bytes))}}
     }});
-    for (name, card) in [
-        ("voice-message-refused.json", None),
-        ("voice-message-card.json", Some("card-voice-message")),
+    for (name, limit, card) in [
+        ("voice-message-refused.json", limit(), None),
+        (
+            "voice-message-card.json",
+            limit(),
+            Some("card-voice-message"),
+        ),
+        ("voice-message-refused-unsynced.json", unsynced(), None),
     ] {
         let error = error_frame(
             handler
@@ -62,7 +206,7 @@ async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
                 .await,
         );
         assert_eq!(error["code"], "spend_limit_reached");
-        assert_eq!(error["detail"]["limit"], json!(limit()));
+        assert_eq!(error["detail"]["limit"], json!(limit));
         assert_eq!(error["detail"].get("card_id").and_then(Value::as_str), card);
         sample(
             name,
@@ -72,7 +216,9 @@ async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
     let requests = fake.requests.lock().unwrap();
     assert!(requests.iter().all(|request| request.agent_id.is_none()
         && request.project_id.is_none()
-        && request.decision_id.as_deref() == Some("fixture-decision")));
+        && request.decision_id.as_deref() == Some("fixture-decision")
+        // The account has one key, so its limit is checked with the first question.
+        && request.credential_id.as_deref() == Some("fixture-credential")));
     assert!(!peer
         .calls()
         .iter()
@@ -220,7 +366,6 @@ async fn routing_refusal_releases_the_budget_hold_before_returning() {
 
 #[tokio::test]
 async fn spend_limit_sample_astro_batch_pairs_sent_usage_and_releases_an_unsent_job() {
-    use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
     let fake = Fake::new([
         Verdict::allow_with_hold("example-job-hold", 500_000),
         Verdict::allow_with_hold("example-unsent-hold", 500_000),
@@ -229,27 +374,7 @@ async fn spend_limit_sample_astro_batch_pairs_sent_usage_and_releases_an_unsent_
     engine.script_engine("fixture-model", Script::new(vec![ScriptStep::Output(transcript("fixture"))])
         .with_measurements(vec![json!({"role":"input_audio","unit":"second","quantity":"1","measure":"billed","source":"vendor_reply"})]));
     let f = fixture(engine, &fake, false).await;
-    {
-        let store = f.store.lock().unwrap();
-        let catalog = catalog::record(&store, "fixture", "fixture-model")
-            .unwrap()
-            .unwrap();
-        let CatalogValue::Entry(mut entry) = catalog.value else {
-            panic!("expected a priced entry");
-        };
-        entry.pricing = audio_pricing();
-        catalog::apply(
-            &store,
-            "fixture",
-            "fixture-model",
-            &CatalogAnswer {
-                trust_id: None,
-                resolved_at_ms: Some(catalog.resolved_at_ms),
-                value: CatalogValue::Entry(entry),
-            },
-        )
-        .unwrap();
-    }
+    price_audio(&f);
     f.submit().await;
     f.settle().await;
     f.services

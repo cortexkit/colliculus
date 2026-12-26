@@ -5,7 +5,7 @@
 
 use super::super::*;
 use crate::{
-    budget::tests::{limit, Fake as BudgetFake},
+    budget::tests::{key_limit, limit, Fake as BudgetFake},
     context::DirectoryInputs,
     peers::fake::{
         RecordingContextInputs, RecordingVault, RoutingPeerFake, RunnerFake, RunnerReply,
@@ -919,6 +919,44 @@ async fn refused_spend_fork_slot_or_admission_creates_no_session() {
     assert_eq!(
         f.token(request(Some(OFFER))).await.unwrap(),
         expected_answer()
+    );
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
+async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_is_read() {
+    let no_room = Verdict::Refuse {
+        limit: key_limit("fixture-credential"),
+    };
+    let budget = BudgetFake::new([allow(), no_room, Verdict::allow(), allow()]);
+    let f = LiveFixture::new(budget.with_several_keys());
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+    assert_eq!(error.detail.members["limit"]["id"], "fixture-credential");
+    assert_eq!(*f.budget.releases.lock().unwrap(), [HOLD]);
+    assert_eq!(f.runner_calls("session.fork_end"), 1);
+    until(|| f.routes("run_finished") == 1).await;
+    assert!(f.vendor.creates.lock().unwrap().is_empty());
+    assert!(f.vault.calls().is_empty());
+    assert!(f.record().is_none());
+    assert_eq!(f.lane.in_use(), 0);
+
+    // Nothing keeps the call id from another try. No other limit applies then, so
+    // only the question about the key brings the hold.
+    f.token(request(Some(OFFER))).await.unwrap();
+    let asked = f.budget.asked();
+    assert_eq!(asked.len(), 4);
+    for pair in asked.chunks(2) {
+        assert!(pair[0].get("credential_id").is_none());
+        let mut repeat = pair[0].clone();
+        repeat["credential_id"] = json!("fixture-credential");
+        assert_eq!(pair[1], repeat);
+    }
+    let record = f.record().unwrap();
+    assert_eq!(live(&record).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        record.usage.budget_request_id.as_deref(),
+        asked[2]["request_id"].as_str()
     );
     f.calls.shutdown().await;
 }

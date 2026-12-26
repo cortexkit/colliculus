@@ -1,12 +1,13 @@
 use super::{
     accounting, audio,
+    key_check::JobKeyCheck,
     pending_budget::{self, PendingKey},
     tool::{mark_not_started, mark_unsent, release_request, ToolJobs},
     validate, vendor, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService,
-    ToolCall, ToolJobSnapshot, ToolJobTask, ToolSubmission, VendorWork, TOOL_PRINCIPAL,
+    KeyCheck, ToolCall, ToolJobSnapshot, ToolJobTask, ToolSubmission, VendorWork, TOOL_PRINCIPAL,
 };
 use crate::{
-    budget::{self, Approval, Attribution, BatchEstimator, Budget},
+    budget::{self, Approval, Attribution, BatchEstimator, Budget, SpendCheck},
     clock::Clock,
     objects::ObjectService,
     privacy::MediaRules,
@@ -97,6 +98,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 10,
     sql: include_str!("vendor_jobs.sql"),
+}, Migration {
+    module: "jobs",
+    version: 11,
+    // The money question as it was asked at the submit. It is repeated word for word
+    // when routing has chosen the key that pays, also after a restart. NULL for a job
+    // that has no question of its own, or was accepted by a version without this.
+    sql: "ALTER TABLE jobs ADD COLUMN budget_question TEXT;",
 }];
 /// A recording is in memory while it is measured, and some take two gigabytes.
 const MEASURED_AT_ONCE: usize = 2;
@@ -141,6 +149,8 @@ pub struct RunJob {
     pub decoded_duration_ms: Option<u64>,
     pub origin: Option<JobOrigin>,
     pub budget_request_id: Option<String>,
+    /// Has to be asked about the key that pays before the job is sent.
+    pub key_check: Option<Arc<dyn KeyCheck>>,
     pub deadline_at_ms: Option<u64>,
     /// The provider already has this job, because the last process sent it. The
     /// attempt goes on with it and must send no new work.
@@ -480,10 +490,11 @@ impl Jobs {
     fn load(&self, id: &str) -> Result<Option<RunJob>, Refusal> {
         self.row(
             "SELECT principal,request,engine,account_provider,decoded_duration_ms,
-                    origin IS NOT NULL,budget_request_id,deadline_at_ms
+                    origin IS NOT NULL,budget_request_id,deadline_at_ms,budget_question
              FROM jobs WHERE id=?1",
             [id],
             |row| {
+                let question: Option<SpendCheck> = read_optional_json(row, 8)?;
                 Ok(RunJob {
                     job_id: id.into(),
                     principal: row.get(0)?,
@@ -493,12 +504,23 @@ impl Jobs {
                     decoded_duration_ms: read_optional_u64(row, 4)?,
                     origin: row.get::<_, bool>(5)?.then_some(JobOrigin::OperatorEval),
                     budget_request_id: row.get(6)?,
+                    key_check: question.map(|question| self.key_check(id, question)),
                     deadline_at_ms: read_optional_u64(row, 7)?,
                     vendor_work: None,
                     attempt: Attempt::new(id.into()),
                 })
             },
         )
+    }
+
+    fn key_check(&self, id: &str, question: SpendCheck) -> Arc<dyn KeyCheck> {
+        Arc::new(JobKeyCheck {
+            budget: self.0.budget.clone(),
+            store: self.0.store.clone(),
+            clock: self.0.clock.clone(),
+            job_id: id.into(),
+            question,
+        })
     }
 
     fn pending_objects(&self) -> Result<Vec<ObjectWork>, Refusal> {
@@ -973,6 +995,7 @@ impl Jobs {
                     // The registration that rate_due read is the one the
                     // attempt sends under, so the cap and the send agree.
                     job.account_provider = provider;
+                    job.key_check = job.key_check.take().or_else(|| task.call().key_check());
                     task
                 });
                 let reserve = || {
@@ -1463,6 +1486,7 @@ impl Jobs {
             .and_then(|(call, _)| call.budget_request_id())
             .map(str::to_owned);
         let mut reservation = None;
+        let mut question = None;
         if budget_id.is_none() && !engine.local && budget.enabled() {
             // Remove this tool-only check when the synchronous image handler switches to task-owned spend.
             if let Some((call, _)) = tool {
@@ -1491,13 +1515,11 @@ impl Jobs {
             } else {
                 (budget::mint_request_id(), estimate)
             };
-            let verdict = budget
-                .check(attribution.request(
-                    request_id.clone(),
-                    estimate,
-                    request.decision_id.clone(),
-                ))
-                .await;
+            let asked = attribution
+                .request(request_id.clone(), estimate, request.decision_id.clone())
+                .with_key(budget.only_key(&engine.provider, &binding.account_provider));
+            question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
+            let verdict = budget.check(asked).await;
             if let Ok(Approval::Allowed(Some(hold))) = &verdict {
                 reservation = Some(budget.reservation(Some(hold.clone())));
             }
@@ -1578,7 +1600,7 @@ impl Jobs {
                 None
             };
             let hold_id = reservation.as_ref().and_then(budget::Reservation::id);
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id]).map_err(db)?;
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id,budget_question) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13,?14)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id, question]).map_err(db)?;
             if let Some((call, _)) = tool {
                 tx.execute(
                     "INSERT INTO tool_jobs(job_id,call_id) VALUES (?1,?2)",
