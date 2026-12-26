@@ -67,6 +67,8 @@ async fn startup_reads_the_records_of_dictation_and_calls_once_and_repeats_nothi
 
     let f = LiveFixture::new(BudgetFake::new([allow()]));
     let store = &f.calls.store;
+    // A call can't end before it started.
+    f.advance(retired::ENDED_AT);
     retired::insert(&f.calls, PRINCIPAL, OLD_CALL);
     let call = || store.retired_call(PRINCIPAL, OLD_CALL).unwrap().unwrap();
     let dictation = || store.stream(PRINCIPAL, DICTATION).unwrap().unwrap();

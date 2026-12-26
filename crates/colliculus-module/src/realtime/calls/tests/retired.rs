@@ -8,7 +8,7 @@ use colliculus_core::store::Store;
 
 const READER: &str = "reserved:astrocyte";
 /// The rows' own time, in which the running calls started and the others ended.
-const ENDED_AT: u64 = 61_000;
+pub(super) const ENDED_AT: u64 = 61_000;
 const MONTH: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 fn rows() -> Value {

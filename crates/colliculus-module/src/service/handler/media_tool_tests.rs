@@ -334,6 +334,8 @@ impl PeerTransport for Fake {
                 let mut describe = RoleDescribe::new(vec![], false);
                 if !self.without_choices.load(Ordering::SeqCst) {
                     describe = describe.with_capability("media_choices");
+                    // Without its operation the group makes the whole answer invalid.
+                    describe.ops.push("route.media_choices".into());
                 }
                 if self.takes_served.load(Ordering::SeqCst) {
                     describe = describe.with_capability("account_observe_success");
