@@ -168,6 +168,7 @@ async fn a_refusal_for_the_chosen_key_ends_the_job_and_then_gives_its_hold_back(
     assert_eq!(failure.code, "spend_limit_reached");
     assert_eq!(failure.message, budget::KEY_LIMIT_SENTENCE);
     assert_eq!(failure.detail.as_ref().unwrap()["id"], "chosen-key");
+    assert_eq!(failure.detail.as_ref().unwrap()["reason"], "limit_reached");
     assert!(tracker.releases.lock().unwrap().is_empty());
     jobs.finish(&id, Err(failure)).await.unwrap();
     assert_eq!(*tracker.releases.lock().unwrap(), ["first-hold"]);
