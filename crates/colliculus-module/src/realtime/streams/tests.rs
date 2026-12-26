@@ -1209,7 +1209,10 @@ async fn restart_records_only_persisted_usage_and_releases_once() {
 #[tokio::test]
 async fn oversized_terminal_answer_is_preserved_as_a_json_object() {
     use colliculus_core::objects::ObjectService;
-    let fixture = Fixture::new();
+    use cortexkit_role_media::objects::ReadRequest;
+    const MINUTE_MS: u64 = 60_000;
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let fixture = Fixture::with_clock(clock.clone());
     let answer = StreamAnswer::Success(StreamSuccess::new(
         vec![Segment::new(0, "word ".repeat(700_000), vec![])],
         false,
@@ -1228,6 +1231,24 @@ async fn oversized_terminal_answer_is_preserved_as_a_json_object() {
         .unwrap();
     assert_eq!(bytes, expected);
     assert_eq!(media.bytes, expected.len() as u64);
+
+    // Each read keeps the answer for another hour, so a slow download can finish.
+    let objects = &fixture.streams.objects;
+    let id = media.object_id.unwrap();
+    for minute in [59, 61] {
+        clock.0.store(minute * MINUTE_MS, Ordering::SeqCst);
+        objects.fire_timer(minute * MINUTE_MS).await.unwrap();
+        objects
+            .read_bytes("direct", ReadRequest::new(id.clone(), 0, 1))
+            .await
+            .unwrap();
+    }
+    objects.fire_timer(121 * MINUTE_MS).await.unwrap();
+    let error = objects
+        .read_bytes("direct", ReadRequest::new(id, 0, 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unknown_object");
 }
 
 #[tokio::test]
