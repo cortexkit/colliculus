@@ -18,11 +18,14 @@ use colliculus_core::{
 #[cfg(feature = "operator-eval")]
 use cortexkit_role_media::describe::Kind;
 use cortexkit_role_media::{
+    bias::{ContextAnswer, ContextRequest, MediaPrivacy, PrivacyRule, UnchangedPack},
     errors::{Refusal, RefusalClass, RefusalDetail},
     usage::UsageDevice,
+    MESSAGE_MAX,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subc_client_rs::{
     BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler, RequestCtx,
     RouteBindRequest, RouteHandle,
@@ -42,8 +45,8 @@ use super::{
         codes::Code as ToolCode,
     },
 };
-use crate::describe::EngineCatalog;
-use crate::peers::{bus::wakes::Wake, RoutingPeer};
+use crate::peers::{bus::wakes::Wake, local_speech::LocalSpeech, RoutingPeer};
+use crate::{config::VoiceMessageOrder, describe::EngineCatalog};
 
 /// The background describe retries a transient refusal with a delay that
 /// doubles from the first value up to the second. A local peer that is still
@@ -88,6 +91,7 @@ struct State {
     token_checks: Arc<dyn crate::realtime::TokenChecks>,
     catalog: EngineCatalog,
     sets: OnceLock<Arc<super::EngineSets>>,
+    local_speech: OnceLock<Arc<LocalSpeech>>,
     bus: OnceLock<Arc<crate::peers::bus::BusSession>>,
     changed: tokio::sync::Notify,
     media_changed: tokio::sync::Notify,
@@ -283,6 +287,7 @@ impl Handler {
             token_checks,
             catalog,
             sets: OnceLock::new(),
+            local_speech: OnceLock::new(),
             bus: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             media_changed: tokio::sync::Notify::new(),
@@ -302,6 +307,63 @@ impl Handler {
             "engine sets already attached"
         );
         self
+    }
+
+    pub fn with_local_speech(self, speech: Arc<LocalSpeech>) -> Self {
+        assert!(
+            self.0.local_speech.set(speech).is_ok(),
+            "local speech already attached"
+        );
+        self
+    }
+
+    async fn context_for_agent(
+        &self,
+        reader: &str,
+        mut request: ContextRequest,
+    ) -> Result<Value, Refusal> {
+        let context = &self.0.services.context;
+        let Some(order) = self.0.local_speech.get().and_then(|speech| speech.order()) else {
+            return encode(context.for_agent(reader, request).await?);
+        };
+        // The core pack can be reused across changes to this live setting. Compare
+        // versions at the wire boundary, where the complete reply is known.
+        let requested = request.if_version.take();
+        let pack = context.for_agent(reader, request).await?;
+        let base_version = match &pack {
+            ContextAnswer::Bias(pack) => &pack.version,
+            ContextAnswer::Front(pack) => &pack.version,
+            _ => return Err(internal_error("expected a full context pack")),
+        };
+        let order = match order {
+            VoiceMessageOrder::LocalFirst => "local_first",
+            VoiceMessageOrder::OnlineFirst => "online_first",
+        };
+        let version_input = format!("{base_version}:{order}");
+        let version = format!("{:x}", Sha256::digest(version_input.as_bytes()));
+        if requested.as_ref() == Some(&version) {
+            return encode(ContextAnswer::Unchanged(UnchangedPack::new(true, version)));
+        }
+        // The typed privacy rule has no order field, so add it to the encoded pack.
+        let mut reply = encode(pack)?;
+        reply["version"] = json!(version);
+        let transcribe = &mut reply["privacy"]["transcribe"];
+        if transcribe.is_null() {
+            *transcribe = encode(PrivacyRule::new(MediaPrivacy::LocalOnly, false))?;
+        }
+        transcribe["order"] = json!(order);
+        if serde_json::to_vec(&reply)
+            .map_err(|_| internal_error("could not measure context pack"))?
+            .len()
+            > MESSAGE_MAX
+        {
+            return Err(Refusal::new(
+                "pack_too_large".into(),
+                "The context pack does not fit in one message.".into(),
+                RefusalDetail::new(RefusalClass::Permanent),
+            ));
+        }
+        Ok(reply)
     }
 
     pub(super) fn with_media_tools(self, tools: Arc<MediaTools>) -> Self {
@@ -1156,7 +1218,7 @@ impl Handler {
                 } else {
                     principal
                 };
-                encode(services.context.for_agent(reader, decode(params)?).await?)
+                self.context_for_agent(reader, decode(params)?).await
             }
             "usage.read" => call!(usage, read),
             "usage.ack" => call!(usage, ack),

@@ -1,7 +1,7 @@
 //! Generates the exchanges about transcription on the computer itself. A fake Local AI
 //! Engine stands in for the real one; everything else is the real handler.
 
-use super::{canonical_exchanges, check_drift, submit, Route, WAV};
+use super::{canonical_exchanges, check_drift, configure_subject, submit, Route, AGENT, WAV};
 use crate::harness::Harness;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_module::{
@@ -13,7 +13,7 @@ use colliculus_module::{
     },
 };
 use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
-use cortexkit_role_media_conformance::subject::MediaSubject;
+use cortexkit_role_media_conformance::subject::{Agent, MediaSubject};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -44,6 +44,58 @@ impl Subject {
             speech,
             ids: BTreeMap::new(),
         }
+    }
+
+    async fn context_exchanges(&self) -> [Value; 2] {
+        configure_subject(
+            &self.harness,
+            vec![
+                Agent::new(AGENT, "reserved:example-owner"),
+                Agent::new("example-colleague", "reserved:example-owner"),
+            ],
+        )
+        .await;
+        self.harness
+            .handler()
+            .await
+            .with_local_speech(self.speech.clone());
+        let ask =
+            |tag, params| DESKTOP.exchange(&self.harness, tag, "context.for_agent", params, None);
+
+        let params = json!({"agent_id":AGENT,"purpose":"bias"});
+        let local = ask("context_for_agent_local_first", params.clone()).await;
+        let local_pack = &local["answer"]["result"];
+        assert_eq!(local_pack["privacy"]["transcribe"]["order"], "local_first");
+        let mut conditional = params;
+        conditional["if_version"] = local_pack["version"].clone();
+        assert_eq!(
+            ask("local_unchanged", conditional.clone()).await["answer"]["result"],
+            json!({"unchanged":true,"version":local_pack["version"]})
+        );
+
+        self.speech.configure(LocalSpeechSettings {
+            order: VoiceMessageOrder::OnlineFirst,
+            model: LocalSpeechModel::Qwen3Asr,
+        });
+        let online = ask("context_for_agent_online_first", conditional.clone()).await;
+        let online_pack = &online["answer"]["result"];
+        assert_eq!(
+            online_pack["privacy"]["transcribe"]["order"],
+            "online_first"
+        );
+        assert_ne!(online_pack["version"], local_pack["version"]);
+        assert_eq!(online_pack["terms"], local_pack["terms"]);
+        assert_eq!(online_pack["built_at_ms"], local_pack["built_at_ms"]);
+        conditional["if_version"] = online_pack["version"].clone();
+        assert_eq!(
+            ask("online_unchanged", conditional).await["answer"]["result"],
+            json!({"unchanged":true,"version":online_pack["version"]})
+        );
+        self.speech.configure(LocalSpeechSettings {
+            order: VoiceMessageOrder::LocalFirst,
+            model: LocalSpeechModel::Qwen3Asr,
+        });
+        [local, online]
     }
 
     /// What the module declares now, beside one engine at a provider.
@@ -111,6 +163,7 @@ impl Subject {
 
 async fn served() -> BTreeMap<String, Vec<u8>> {
     let mut subject = Subject::new().await;
+    let mut exchanges = Vec::from(subject.context_exchanges().await);
     let without = subject.declaration().await;
     // An engine whose speed nobody has measured is offered, but not recommended.
     subject.fake.install(LOCAL_MODEL, None);
@@ -118,7 +171,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
     subject.fake.install(LOCAL_MODEL, Some(4.0));
     let preferred = subject.declaration().await;
 
-    let exchanges = vec![
+    exchanges.extend([
         subject
             .ended(
                 "result_done",
@@ -150,7 +203,7 @@ async fn served() -> BTreeMap<String, Vec<u8>> {
                     "detail":{"class":"permanent","download_op":"models.download"}})),
             )
             .await,
-    ];
+    ]);
     subject.harness.shutdown().await.unwrap();
     let mut files = canonical_exchanges(exchanges, &subject.ids);
     files.extend([

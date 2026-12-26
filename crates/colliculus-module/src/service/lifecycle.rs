@@ -380,6 +380,7 @@ impl Bootstrap {
         let handler = Handler::with_realtime(services, declared.clone(), lane, token_checks)
             .with_call_model(config.call_model.clone())
             .with_engine_sets(sets.clone())
+            .with_local_speech(local_speech.clone())
             .with_orchestrator_catalog(Arc::new(super::routing_transport::DaemonCatalog(
                 consumer.clone(),
             )))

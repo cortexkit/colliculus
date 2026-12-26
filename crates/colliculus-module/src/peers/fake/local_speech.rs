@@ -36,6 +36,7 @@ struct Model {
     installed: bool,
     seconds_per_minute: Option<f64>,
     check_failed: bool,
+    languages: Option<Vec<String>>,
 }
 
 struct Upload {
@@ -74,6 +75,7 @@ impl Default for LocalAiFake {
             installed: false,
             seconds_per_minute: None,
             check_failed: false,
+            languages: None,
         };
         Self {
             state: Mutex::new(State {
@@ -139,6 +141,17 @@ impl LocalAiFake {
         let model = state.models.get_mut(model).expect("a known model");
         model.installed = true;
         model.seconds_per_minute = seconds_per_minute;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_languages(&self, model: &str, languages: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .models
+            .get_mut(model)
+            .expect("a known model")
+            .languages = Some(languages.split_whitespace().map(str::to_owned).collect());
     }
 
     pub fn remove(&self, model: &str) {
@@ -267,7 +280,17 @@ impl State {
                 self.catalog()
             }
             "role.describe" => {
-                let engines = self.models.keys().map(|model| facts(model)).collect();
+                let engines = self
+                    .models
+                    .iter()
+                    .map(|(id, model)| {
+                        let mut engine = facts(id);
+                        if let Some(languages) = &model.languages {
+                            engine.languages = Some(languages.clone());
+                        }
+                        engine
+                    })
+                    .collect();
                 let describe =
                     Describe::new(vec![Group::Jobs], engines).with_jobs_survive_restart(false);
                 serde_json::to_value(describe).unwrap()

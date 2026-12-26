@@ -27,7 +27,8 @@ use colliculus_engines::engine::{
 };
 use colliculus_engines::rows::{request_url, EngineKey, EngineRow};
 use cortexkit_role_media::{
-    bias::{privacy_for, trim_bias, BiasApplied},
+    bias::{privacy_for, trim_bias, BiasApplied, Privacy},
+    describe::Engine as EngineFacts,
     errors::{Failure, Refusal, RefusalClass},
     jobs::{JobInput, JobOutput},
     usage::{
@@ -92,6 +93,63 @@ mod identity_tests {
     use cortexkit_role_media::jobs::SubmitRequest;
     use cortexkit_role_routing::account::AccountForAnswer;
     use serde_json::json;
+
+    #[test]
+    fn only_a_local_engine_without_a_bias_limit_keeps_names_for_repair() {
+        use cortexkit_role_media::{
+            bias::{Bias, BiasLimit, BiasTerm, BiasUnit, MediaPrivacy, PrivacyRule},
+            describe::{Kind, LatencyClass},
+            jobs::TranscribeInput,
+            objects::MediaValue,
+        };
+
+        let privacy = Privacy::from([(
+            Kind::Transcribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, true),
+        )]);
+        for (local, limit) in [
+            (true, None),
+            (false, None),
+            (true, Some(1)),
+            (false, Some(1)),
+        ] {
+            let mut facts = EngineFacts::new(
+                Kind::Transcribe,
+                "example".into(),
+                "example-model".into(),
+                local,
+                vec!["audio/wav".into()],
+                LatencyClass::Interactive,
+            );
+            facts.bias_limit = limit.map(|max| BiasLimit::new(BiasUnit::Phrase, max));
+            let bias = Bias::new(vec![BiasTerm::new("Fusiform".into(), 1.0)]);
+            let mut request = EngineRequest {
+                url: String::new(),
+                request: SubmitRequest::new(
+                    "example-job".into(),
+                    Kind::Transcribe,
+                    JobInput::Transcribe(
+                        TranscribeInput::new(MediaValue::new("audio/wav".into(), 1, String::new()))
+                            .with_bias(bias.clone().with_prompt("private prompt".into())),
+                    ),
+                    "example-model".into(),
+                ),
+                media: vec![],
+                terms: vec![],
+                credential: None,
+                decoded_duration_ms: 0,
+                vendor_job: None,
+            };
+            let applied = choose_names(&facts, &privacy, &mut request).unwrap();
+            let JobInput::Transcribe(input) = request.request.input else {
+                unreachable!()
+            };
+            assert_eq!(input.bias, (local && limit.is_none()).then_some(bias));
+            assert_eq!(request.terms.len(), usize::from(limit.is_some()));
+            assert_eq!(applied.terms_dropped, usize::from(limit.is_none()));
+            assert!(!applied.prompt_used);
+        }
+    }
 
     struct Admission;
     #[async_trait]
@@ -1075,7 +1133,7 @@ impl AttemptRunner {
             decoded_duration_ms: job.decoded_duration_ms.unwrap_or(0),
             vendor_job: None,
         };
-        let applied = self.choose_names(job, &mut request);
+        let applied = choose_names(&job.engine, &self.config.privacy, &mut request);
         request.decoded_duration_ms = engine
             .decoded_duration_ms(&request)
             .await
@@ -1292,7 +1350,7 @@ impl AttemptRunner {
             // It is never saved again.
             vendor_job: Some(VendorJob::new(Some(work.reference.clone()), |_| Ok(()))),
         };
-        let applied = self.choose_names(job, &mut request);
+        let applied = choose_names(&job.engine, &self.config.privacy, &mut request);
         let now = || self.services.clock.now_ms();
         let due = work
             .started_at_ms
@@ -1323,23 +1381,6 @@ impl AttemptRunner {
         }
         self.receive(job, tool.as_ref(), &**engine, request, applied, due)
             .await
-    }
-
-    /// Takes the names out of the request and gives the engine those it may get.
-    fn choose_names(&self, job: &RunJob, request: &mut EngineRequest) -> Option<BiasApplied> {
-        let JobInput::Transcribe(input) = &mut request.request.input else {
-            return None;
-        };
-        let bias = input.bias.take()?;
-        let allowed =
-            job.engine.local || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
-        if !allowed {
-            return Some(BiasApplied::new(0, bias.terms.len(), false));
-        }
-        let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
-        let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
-        request.terms = bias.terms.into_iter().take(trimmed.terms_used).collect();
-        Some(trimmed)
     }
 
     /// Reads the key and checks that it may go to this address.
@@ -1580,6 +1621,31 @@ impl AttemptRunner {
         self.pending.lock().unwrap().remove(&job.job_id);
         result
     }
+}
+
+/// Keeps the unsent list in the input only for local spelling repair. Provider
+/// adapters get just the names they may send in `request.terms`, never that list.
+fn choose_names(
+    engine: &EngineFacts,
+    privacy: &Privacy,
+    request: &mut EngineRequest,
+) -> Option<BiasApplied> {
+    let JobInput::Transcribe(input) = &mut request.request.input else {
+        return None;
+    };
+    if engine.local && engine.bias_limit.is_none() {
+        let bias = input.bias.as_mut()?;
+        bias.prompt = None;
+        return Some(BiasApplied::new(0, bias.terms.len(), false));
+    }
+    let bias = input.bias.take()?;
+    if !engine.local && !privacy_for(privacy, &request.request.kind).bias_remote {
+        return Some(BiasApplied::new(0, bias.terms.len(), false));
+    }
+    let max = engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
+    let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
+    request.terms = bias.terms.into_iter().take(trimmed.terms_used).collect();
+    Some(trimmed)
 }
 
 fn engine_key(job: &RunJob) -> EngineKey {

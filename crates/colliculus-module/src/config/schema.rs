@@ -81,7 +81,7 @@ pub(super) fn document() -> Value {
             )),
             "local_speech_model": live(picker(
                 "Speech model on this computer",
-                "Choose the model that turns speech into text on this computer: Qwen3-ASR can be told the names of your Fonsos and notices a language it doesn't know, and Parakeet does neither.",
+                "Choose the model that turns speech into text on this computer. Qwen3-ASR gets names right more often and notices languages it doesn't know. With Parakeet, Voice and Media compares the finished text with your names.",
                 LocalSpeechModel::Qwen3Asr.id(),
                 &[
                     (LocalSpeechModel::Qwen3Asr.id(), "Qwen3-ASR"),

@@ -1824,7 +1824,7 @@ fn golden_catalog_entries() -> Vec<CatalogEngine> {
     entries
 }
 
-pub(in crate::service) async fn fully_declared_handler() -> (Handler, Vec<Engine>) {
+pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCatalog) {
     use colliculus_engines::rows::request_url;
 
     let rows = compiled_rows().unwrap();
@@ -1853,17 +1853,41 @@ pub(in crate::service) async fn fully_declared_handler() -> (Handler, Vec<Engine
             });
         }
     }
-    let f = Fixture::from_catalog_fixture(rows, &entries);
+    let mut f = Fixture::from_catalog_fixture(rows, &entries);
     f.keys(
         entries
             .iter()
             .map(CatalogEngine::host_allowed_key)
             .collect(),
     );
+    let fake = Arc::new(LocalAiFake::default());
+    let speech = fake.client();
+    let parakeet = LocalSpeechModel::Parakeet.id();
+    let qwen = LocalSpeechModel::Qwen3Asr.id();
+    fake.set_languages(
+        parakeet,
+        "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro sk sl es sv ru uk",
+    );
+    fake.set_languages(qwen, "zh en yue ar de fr es pt id it ko ru th vi ja tr hi ms nl sv da fi pl cs fil fa el ro hu mk");
+    fake.install(parakeet, Some(4.0));
+    fake.install(qwen, Some(5.0));
+    speech.configure(LocalSpeechSettings {
+        order: VoiceMessageOrder::LocalFirst,
+        model: LocalSpeechModel::Parakeet,
+    });
+    speech.refresh().await;
+    Arc::get_mut(&mut f.sets).unwrap().local_speech = Some(speech);
+
     let declared = f.sets.initialize().await.unwrap();
-    assert_eq!(declared.facts, f.facts());
-    let engines = declared.facts.engines.clone();
-    (f.handler(declared), engines)
+    let cloud: Vec<_> = declared
+        .facts
+        .engines
+        .iter()
+        .filter(|engine| !engine.local)
+        .cloned()
+        .collect();
+    assert_eq!(cloud, f.facts().engines);
+    (f.handler(declared.clone()), declared)
 }
 
 /// Writes the media `role.describe` reply and the `routing/v1` declaration
