@@ -688,8 +688,27 @@ async fn the_admission_is_renewed_at_half_its_lease_and_a_lapse_ends_the_call() 
     f.advance(1);
     until(|| closes(&f) == 1).await;
     let answer = spawn_end(&f, None).await.unwrap();
-    assert_eq!(answer.failure, None);
-    assert_eq!(failure_code(&ended_event(&mut watch).unwrap()), None);
+    let failure = answer.failure.clone().unwrap();
+    assert_eq!(failure.code, "routing_refused");
+    assert_eq!(failure.detail.unwrap()["routing_code"], "account_hold");
+    // The event and every later answer say the same; the usage record doesn't.
+    assert_eq!(ended_event(&mut watch).unwrap().failure, answer.failure);
+    assert_eq!(spawn_end(&f, None).await.unwrap(), answer);
+    assert!(f.usage()[0].failure.is_none());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_that_routing_said_nothing_about_ends_the_call_with_admission_lapsed() {
+    let f = LiveFixture::new(BudgetFake::new([allow(), allow(), allow()]));
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    // The computer slept through the whole lease, so no renewal was asked for.
+    f.advance(TTL);
+    until(|| closes(&f) == 1).await;
+    let answer = spawn_end(&f, None).await.unwrap();
+    assert_eq!(answer.failure.as_ref().unwrap().code, "admission_lapsed");
+    assert_eq!(ended_event(&mut watch).unwrap().failure, answer.failure);
     f.calls.shutdown().await;
 }
 

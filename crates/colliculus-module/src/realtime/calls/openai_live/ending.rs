@@ -34,8 +34,8 @@ pub(super) enum EndCause {
     Replaced,
     /// No transcript delta from either side for too long.
     Silence,
-    /// The routing admission's lease ran out.
-    Lapse,
+    /// The routing admission's lease ran out, with what to say about it.
+    Lapse(Failure),
     /// The spend limit refused the next minute.
     SpendLimit(Failure),
     /// Model Catalog withdrew the data the call was opened with.
@@ -58,13 +58,13 @@ impl EndCause {
 
     pub(super) fn failure(&self) -> Option<Failure> {
         match self {
-            Self::Phone | Self::Replaced | Self::Silence | Self::Lapse => None,
+            Self::Phone | Self::Replaced | Self::Silence => None,
             Self::VendorClosed(reason) => matches!(
                 reason.as_deref(),
                 Some("connection_lost" | "expired" | "content")
             )
             .then(|| failure_of(unavailable())),
-            Self::SpendLimit(failure) => Some(failure.clone()),
+            Self::Lapse(failure) | Self::SpendLimit(failure) => Some(failure.clone()),
             Self::CatalogWithdrawn => Some(crate::realtime::withdrawn_failure()),
             Self::ConnectionLost => Some(failure_of(unavailable())),
             Self::Storage => Some(failure_of(storage())),
@@ -82,7 +82,7 @@ impl EndCause {
             Self::Phone => "call_ended",
             Self::Replaced => "offer_changed",
             Self::Silence => "silence",
-            Self::Lapse => "admission_lapsed",
+            Self::Lapse(_) => "admission_lapsed",
             Self::SpendLimit(_) => "spend_limit_reached",
             Self::CatalogWithdrawn => crate::catalog::WITHDRAWN_REASON,
             Self::VendorClosed(_) => "session_closed",
@@ -490,7 +490,6 @@ mod tests {
             EndCause::Phone,
             EndCause::Replaced,
             EndCause::Silence,
-            EndCause::Lapse,
             EndCause::VendorClosed(Some("remote_hangup".into())),
             EndCause::VendorClosed(None),
         ] {
@@ -510,6 +509,29 @@ mod tests {
             code(EndCause::Storage).as_deref(),
             Some("storage_unavailable")
         );
+        for (routing_code, expected, class) in [
+            (None, "admission_lapsed", RefusalClass::Transient),
+            (
+                Some("account_hold"),
+                "routing_refused",
+                RefusalClass::Transient,
+            ),
+            (
+                Some("policy_denied"),
+                "routing_refused",
+                RefusalClass::Permanent,
+            ),
+        ] {
+            let lapse = crate::realtime::lapse_failure(routing_code);
+            cortexkit_role_media::errors::check_failure(&lapse).unwrap();
+            let failure = EndCause::Lapse(lapse).failure().unwrap();
+            assert_eq!((failure.code.as_str(), failure.class), (expected, class));
+            let named = failure
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("routing_code"));
+            assert_eq!(named.map(String::as_str), routing_code);
+        }
         let restarted = EndCause::Restart.failure().unwrap();
         assert_eq!(
             (restarted.code.as_str(), restarted.class),

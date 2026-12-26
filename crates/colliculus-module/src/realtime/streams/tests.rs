@@ -19,6 +19,7 @@ use cortexkit_role_media::{
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+use tokio::sync::mpsc;
 
 mod privacy;
 mod release;
@@ -141,8 +142,11 @@ struct Adapter {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
     block: Arc<Notify>,
     blocked: Arc<AtomicBool>,
+    /// Writes begun, finished or not.
+    appends: Arc<AtomicUsize>,
     opens: AtomicUsize,
     hang_setup: AtomicBool,
+    release_setup: Notify,
     open_failure: Mutex<Option<EngineFailure>>,
 }
 #[async_trait]
@@ -153,7 +157,7 @@ impl StreamEngine for Adapter {
             return Err(error);
         }
         if self.hang_setup.load(Ordering::SeqCst) {
-            return std::future::pending().await;
+            self.release_setup.notified().await;
         }
         Ok(Box::new(Session {
             updates: self.updates.lock().unwrap().take().unwrap(),
@@ -165,6 +169,7 @@ impl StreamEngine for Adapter {
             writes: self.writes.clone(),
             block: self.block.clone(),
             blocked: self.blocked.clone(),
+            appends: self.appends.clone(),
         }))
     }
 }
@@ -174,10 +179,12 @@ struct Session {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
     block: Arc<Notify>,
     blocked: Arc<AtomicBool>,
+    appends: Arc<AtomicUsize>,
 }
 #[async_trait]
 impl StreamSession for Session {
     async fn append_audio(&mut self, data: &[u8]) -> Result<(), EngineFailure> {
+        self.appends.fetch_add(1, Ordering::SeqCst);
         if self.blocked.load(Ordering::SeqCst) {
             self.block.notified().await;
         }
@@ -406,8 +413,10 @@ impl Fixture {
             writes: Arc::default(),
             block: Arc::default(),
             blocked: Arc::new(AtomicBool::new(false)),
+            appends: Arc::default(),
             opens: AtomicUsize::new(0),
             hang_setup: AtomicBool::new(false),
+            release_setup: Notify::new(),
             open_failure: Mutex::default(),
         });
         let streams = Arc::new(
@@ -472,6 +481,25 @@ impl Fixture {
         .await
         .unwrap();
         call
+    }
+    async fn sized_audio(&self, seq: u64, bytes: usize) -> Result<(), Refusal> {
+        let data = STANDARD.encode(vec![seq as u8; bytes]);
+        self.streams
+            .audio(
+                "direct",
+                json!({"stream_id":"invented-stream","seq":seq,"data":data}),
+            )
+            .await
+    }
+    /// Waits for the vendor's `count`th write to begin.
+    async fn append_begun(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.adapter.appends.load(Ordering::SeqCst) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
     async fn audio(&self, seq: u64) -> Result<(), Refusal> {
         self.streams
@@ -909,6 +937,107 @@ async fn audio_window_holds_reordered_frames_and_waits_for_contiguous_writes() {
     ));
     assert_eq!(fixture.releases(), 1);
     assert_eq!(fixture.lane.in_use(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_past_the_room_during_setup_waits_for_its_answer_and_is_not_lost() {
+    let f = Fixture::new();
+    f.adapter.hang_setup.store(true, Ordering::SeqCst);
+    let _call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    const FULL: usize = cortexkit_role_media::CHUNK_MAX as usize;
+    for seq in 0..2 {
+        f.sized_audio(seq, FULL).await.unwrap();
+    }
+    let mut waiting = Box::pin(f.sized_audio(2, 1));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    f.adapter.release_setup.notify_one();
+    waiting.await.unwrap();
+    let writes = std::mem::take(&mut *f.adapter.writes.lock().unwrap());
+    assert_eq!(
+        writes.iter().map(Vec::len).collect::<Vec<_>>(),
+        [FULL, FULL, 1]
+    );
+    f.streams.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_frame_that_crosses_a_limit_is_refused_itself_and_ends_the_stream() {
+    let f = Fixture::new();
+    f.streams.inputs.declared.write().unwrap()[0]
+        .engine
+        .max_input_bytes = Some(3);
+    let mut call = f.open().await;
+    // The later frame is accepted first, so the missing one no longer fits.
+    f.sized_audio(1, 2).await.unwrap();
+    let refused = f.sized_audio(0, 2).await.unwrap_err();
+    assert_eq!(refused.code, "input_too_large");
+    assert_eq!(refused.detail.members["field"], "audio");
+    assert_eq!(refused.detail.members["limit"], "max_input_bytes");
+    let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+        panic!("a stream over its limit succeeded")
+    };
+    assert_eq!(answer.failure, crate::attempt::outcome::refusal(refused));
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    assert_eq!(f.releases(), 1);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_stream_forwards_none_of_the_frames_that_still_wait() {
+    let f = Fixture::new();
+    let mut call = f.open().await;
+    f.adapter.blocked.store(true, Ordering::SeqCst);
+    let mut frames: Vec<_> = (0..3).map(|seq| Box::pin(f.audio(seq))).collect();
+    for frame in &mut frames {
+        assert!(futures_util::poll!(frame).is_pending());
+    }
+    f.append_begun(1).await;
+    call.cancel();
+    // The write that has begun ends normally; any later one would go through.
+    f.adapter.blocked.store(false, Ordering::SeqCst);
+    f.adapter.block.notify_one();
+    let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+        panic!("a cancelled stream succeeded")
+    };
+    assert_eq!(answer.failure.code, "cancelled");
+    assert_eq!(*f.adapter.writes.lock().unwrap(), [[0]]);
+    frames.remove(0).await.unwrap();
+    for frame in frames {
+        assert_eq!(frame.await.unwrap_err().code, "stream_closed");
+    }
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_provider_sent_is_passed_on_between_two_frames() {
+    let f = Fixture::new();
+    let mut call = f.open().await;
+    f.adapter.blocked.store(true, Ordering::SeqCst);
+    let mut frames: Vec<_> = (0..2).map(|seq| Box::pin(f.audio(seq))).collect();
+    for frame in &mut frames {
+        assert!(futures_util::poll!(frame).is_pending());
+    }
+    f.append_begun(1).await;
+    f.updates
+        .send(StreamUpdate::Event(StreamEvent::partial(0, "a par".into())))
+        .unwrap();
+    f.usage();
+    // Only the first write goes on; the second one is held in turn.
+    f.adapter.block.notify_one();
+    assert_eq!(
+        call.events.recv().await,
+        Some(StreamEvent::partial(0, "a par".into()))
+    );
+    f.append_begun(2).await;
+    let record = f.streams.store.stream("direct", "invented-stream");
+    assert_eq!(record.unwrap().unwrap().usage.measurements.len(), 1);
+    f.adapter.blocked.store(false, Ordering::SeqCst);
+    f.adapter.block.notify_one();
+    for frame in frames {
+        frame.await.unwrap();
+    }
+    assert_eq!(*f.adapter.writes.lock().unwrap(), [[0], [0]]);
+    f.streams.shutdown().await;
 }
 
 #[tokio::test]

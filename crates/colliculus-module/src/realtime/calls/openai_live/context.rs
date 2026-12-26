@@ -4,7 +4,7 @@
 //! either is over its token limit, so both are cut to fit first.
 
 use super::super::{Calls, Refusal};
-use colliculus_core::context::{Board, FrontRecent};
+use colliculus_core::context::{Board, FrontRecent, RegisteredAgent};
 use cortexkit_role_media::bias::FrontPack;
 
 /// OpenAI's limit on a session's `instructions`, in tokens.
@@ -29,10 +29,10 @@ impl Calls {
     pub(super) async fn openai_live_start(
         &self,
         principal: &str,
-        agent_id: &str,
+        agent: &RegisteredAgent,
         call_id: &str,
     ) -> Result<LiveStart, Refusal> {
-        let (pack, agent) = self.front_context(principal, agent_id, call_id).await?;
+        let (pack, agent) = self.front_context(principal, agent, call_id).await?;
         let (instructions, history) = start(&agent, &pack);
         let recent: FrontRecent = serde_json::from_value(pack.recent.clone()).unwrap_or_default();
         Ok(LiveStart {

@@ -1,7 +1,7 @@
 use super::{
     builder::{pack_too_large, unknown_agent},
     ContextBuilder, ContextConfig, ContextInputError, ContextInputs, ContextService, FrontParts,
-    MagicContext, FRONT_RECENT_TOKENS, FRONT_SUMMARIES, FRONT_SUMMARY_TOKENS,
+    MagicContext, RegisteredAgent, FRONT_RECENT_TOKENS, FRONT_SUMMARIES, FRONT_SUMMARY_TOKENS,
 };
 use crate::clock::Clock;
 use async_trait::async_trait;
@@ -13,7 +13,10 @@ use cortexkit_role_media::{
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::{sync::RwLock, time::Instant};
+use tokio::{
+    sync::{RwLock, RwLockReadGuard},
+    time::Instant,
+};
 
 /// A service owns no background work; its input client owns any polling tasks.
 pub struct PackContextService {
@@ -210,64 +213,10 @@ impl ContextService for PackContextService {
         principal: &str,
         request: ContextRequest,
     ) -> Result<ContextAnswer, Refusal> {
-        self.answer(principal, request, None).await
-    }
-
-    async fn front_for_call(
-        &self,
-        principal: &str,
-        agent_id: &str,
-        call_id: &str,
-    ) -> Result<ContextAnswer, Refusal> {
-        self.answer(
-            principal,
-            ContextRequest::new(agent_id.to_owned(), PackPurpose::Front),
-            Some(call_id),
-        )
-        .await
-    }
-}
-
-// Connected Devices asks for packs on behalf of paired devices.
-const CONNECTED_DEVICES_READER: &str = "reserved:callosum";
-// Alfonso desktop requests use the app identity, not the general local operator identity.
-pub const DESKTOP_APP_READER: &str = "operator_app:alfonso-desktop";
-pub const CONTEXT_READERS: [&str; 2] = [CONNECTED_DEVICES_READER, DESKTOP_APP_READER];
-
-impl PackContextService {
-    async fn answer(
-        &self,
-        principal: &str,
-        request: ContextRequest,
-        call_id: Option<&str>,
-    ) -> Result<ContextAnswer, Refusal> {
-        let closed = self.closed.read().await;
-        if *closed {
-            return Err(unavailable("context_unavailable"));
-        }
-        let fixtures = self.fixtures.read().await;
-        let allowed = CONTEXT_READERS.contains(&principal)
-            || fixtures
-                .owners
-                .get(&request.agent_id)
-                .is_some_and(|owner| owner == principal)
-            || fixtures
-                .readers
-                .get(&request.agent_id)
-                .is_some_and(|readers| readers.iter().any(|reader| reader == principal));
-        if !allowed {
-            return Err(unknown_agent());
-        }
-        let purpose = match request.purpose {
-            PackPurpose::Bias => "bias",
-            PackPurpose::Front => "front",
-            _ => return Err(invalid("purpose")),
-        };
-        let fixture = fixtures
-            .packs
-            .get(&(request.agent_id.clone(), purpose.into()))
-            .cloned();
-        drop(fixtures);
+        let _open = self.open().await?;
+        let fixture = self
+            .admit(principal, &request.agent_id, request.purpose)
+            .await?;
         let names = self
             .inputs
             .registered_names()
@@ -280,14 +229,12 @@ impl PackContextService {
             .ok_or_else(unknown_agent)?;
         let answer = if let Some(pack) = fixture {
             pack
-        } else if purpose == "bias" {
+        } else if request.purpose == PackPurpose::Bias {
             let magic = self.magic_context(&request.agent_id).await;
             self.builder
                 .build_bias(&request.agent_id, &names, &magic, self.clock.now_ms())?
         } else {
-            let parts = self.front_parts(&request.agent_id, call_id).await;
-            self.builder
-                .build_front(&agent.display_name, &parts, self.clock.now_ms())?
+            self.front(agent, None).await?
         };
         let version = match &answer {
             ContextAnswer::Bias(pack) => &pack.version,
@@ -303,6 +250,79 @@ impl PackContextService {
         } else {
             Ok(answer)
         }
+    }
+
+    async fn front_for_call(
+        &self,
+        principal: &str,
+        agent: &RegisteredAgent,
+        call_id: &str,
+    ) -> Result<ContextAnswer, Refusal> {
+        let _open = self.open().await?;
+        match self
+            .admit(principal, &agent.agent_id, PackPurpose::Front)
+            .await?
+        {
+            Some(pack) => Ok(pack),
+            None => self.front(agent, Some(call_id)).await,
+        }
+    }
+}
+
+// Connected Devices asks for packs on behalf of paired devices.
+const CONNECTED_DEVICES_READER: &str = "reserved:callosum";
+// Alfonso desktop requests use the app identity, not the general local operator identity.
+pub const DESKTOP_APP_READER: &str = "operator_app:alfonso-desktop";
+pub const CONTEXT_READERS: [&str; 2] = [CONNECTED_DEVICES_READER, DESKTOP_APP_READER];
+
+impl PackContextService {
+    /// Keeps the service from shutting down while a pack is built.
+    async fn open(&self) -> Result<RwLockReadGuard<'_, bool>, Refusal> {
+        let closed = self.closed.read().await;
+        if *closed {
+            return Err(unavailable("context_unavailable"));
+        }
+        Ok(closed)
+    }
+
+    /// Admits a reader before anything is read about the agent, and gives the
+    /// pack a test configured in place of a built one.
+    async fn admit(
+        &self,
+        principal: &str,
+        agent_id: &str,
+        purpose: PackPurpose,
+    ) -> Result<Option<ContextAnswer>, Refusal> {
+        let fixtures = self.fixtures.read().await;
+        let allowed = CONTEXT_READERS.contains(&principal)
+            || fixtures
+                .owners
+                .get(agent_id)
+                .is_some_and(|owner| owner == principal)
+            || fixtures
+                .readers
+                .get(agent_id)
+                .is_some_and(|readers| readers.iter().any(|reader| reader == principal));
+        if !allowed {
+            return Err(unknown_agent());
+        }
+        let purpose = match purpose {
+            PackPurpose::Bias => "bias",
+            PackPurpose::Front => "front",
+            _ => return Err(invalid("purpose")),
+        };
+        let key = (agent_id.to_owned(), purpose.to_owned());
+        Ok(fixtures.packs.get(&key).cloned())
+    }
+
+    async fn front(
+        &self,
+        agent: &RegisteredAgent,
+        call_id: Option<&str>,
+    ) -> Result<ContextAnswer, Refusal> {
+        let parts = self.front_parts(&agent.agent_id, call_id).await;
+        self.builder
+            .build_front(&agent.display_name, &parts, self.clock.now_ms())
     }
 }
 

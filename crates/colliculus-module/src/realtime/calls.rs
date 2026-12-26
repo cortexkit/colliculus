@@ -32,7 +32,7 @@ use std::{
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod call_fork;
-mod claims;
+pub(crate) mod claims;
 mod front;
 mod gemini;
 mod handoffs;
@@ -383,8 +383,14 @@ impl Calls {
         self.spawn(async move { delivery.release(&admission, None).await });
     }
 
+    /// Recovers calls where they are assembled without dictation. With both,
+    /// [`super::recover`] reads the records they share once.
     pub async fn recover(self: &Arc<Self>) -> Result<(), Refusal> {
         let records = self.store.recover(self.now())?;
+        self.resume(records).await
+    }
+
+    pub(super) async fn resume(self: &Arc<Self>, records: Vec<Record>) -> Result<(), Refusal> {
         for record in records {
             match &record.work {
                 Work::Gemini(_) => self.recover_gemini(record)?,

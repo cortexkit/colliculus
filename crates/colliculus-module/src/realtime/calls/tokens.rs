@@ -7,45 +7,48 @@ use colliculus_core::{
     jobs::PendingKey,
 };
 use colliculus_engines::gemini_live::LiveModel;
-use cortexkit_role_media::usage::UsageDevice;
 
 impl Calls {
-    pub async fn token(
+    /// A request without the route's checks, which looks the agent up itself.
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(super) async fn token(
         self: &Arc<Self>,
         principal: &str,
         request: TokenRequest,
         lane: &Lane,
     ) -> Result<TokenAnswer, Refusal> {
-        self.token_from_route(
-            principal,
+        let names = match &self.front {
+            Some(front) => front.directory.registered_names().await.unwrap_or_default(),
+            None => Default::default(),
+        };
+        let agent = names
+            .agents
+            .into_iter()
+            .find(|agent| agent.agent_id == request.agent_id)
+            .unwrap_or_else(|| colliculus_core::context::RegisteredAgent {
+                agent_id: request.agent_id.clone(),
+                display_name: String::new(),
+                workspace_id: None,
+            });
+        let input = claims::TokenInput {
             request,
-            lane,
-            None,
-            Attribution::default(),
-            crate::describe::EngineCatalog::from_engines(vec![])
+            agent,
+            lane: lane.clone(),
+            device: None,
+            attribution: Attribution::default(),
+            ttl_ms: crate::describe::EngineCatalog::from_engines(vec![])
                 .facts
                 .token_max_ttl_ms,
-        )
-        .await
+        };
+        self.token_from_route(principal, input).await
     }
 
     pub(crate) async fn token_from_route(
         self: &Arc<Self>,
         principal: &str,
-        request: TokenRequest,
-        lane: &Lane,
-        device: Option<UsageDevice>,
-        attribution: Attribution,
-        token_max_ttl_ms: Option<u64>,
+        input: claims::TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
-        crate::realtime::check_token_members(&request)?;
-        let input = claims::TokenInput {
-            request,
-            lane: lane.clone(),
-            device,
-            attribution,
-            ttl_ms: token_max_ttl_ms,
-        };
+        crate::realtime::check_token_members(&input.request)?;
         self.claimed_token(principal, input).await
     }
 

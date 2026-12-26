@@ -1,5 +1,5 @@
 use super::*;
-use crate::attempt::outcome;
+use crate::{attempt::outcome, realtime::audio::too_large};
 use colliculus_core::{
     budget::{self, Attribution, LiveHold},
     jobs::PendingKey,
@@ -8,6 +8,11 @@ use colliculus_engines::engine::EngineFailure;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 use cortexkit_role_routing::observe::AccountObserveRequest;
 use futures_util::FutureExt;
+use std::ops::ControlFlow;
+
+/// The most provider updates taken between two audio frames, so that a provider
+/// with a lot to say doesn't hold up the audio in turn.
+const UPDATES_BETWEEN_FRAMES: usize = 64;
 
 pub(super) struct Run {
     pub accepted: Option<oneshot::Sender<Result<(), Refusal>>>,
@@ -22,7 +27,7 @@ pub(super) struct Run {
     pub adapter: Arc<dyn StreamEngine>,
     pub live: Arc<Live>,
     pub cancelled: watch::Receiver<bool>,
-    pub events: mpsc::UnboundedSender<StreamEvent>,
+    pub events: events::EventSender,
     pub _permit: Option<Permit>,
     pub routing_failure: Option<AccountObserveRequest>,
     pub budget_cost: Option<u64>,
@@ -76,7 +81,7 @@ impl Run {
                         ));
                 }
             }
-            let _ = self.events.send(event);
+            self.events.send(event);
         }
         Ok(())
     }
@@ -476,14 +481,24 @@ impl Streams {
         lease: &mut Lease,
         session: &mut dyn StreamSession,
     ) -> Option<Failure> {
-        let mut bytes = 0u64;
         let mut ending = false;
         let mut end_deadline = None;
         // Set when this module ends the stream itself, by the spending limit
         // or by a withdrawn catalog.
         let mut stop_failure = None;
         let live = run.live.clone();
+        let cancelled = || {
+            Some(Failure::new(
+                "cancelled".into(),
+                RefusalClass::Permanent,
+                "stream caller closed".into(),
+            ))
+        };
         loop {
+            // Frames that wait for the provider must not keep a cancelled stream going.
+            if *run.cancelled.borrow() {
+                return stop_failure.or_else(cancelled);
+            }
             let now = self.inputs.clock.now_ms();
             if now >= admission.pin.lease_valid_until_ms {
                 if stop_failure.is_some() {
@@ -596,58 +611,23 @@ impl Streams {
                 run.live.audio.lock().unwrap().pop()
             };
             if let Some(frame) = frame {
-                let result = if let Some(data) = &frame.data {
-                    let next = bytes.saturating_add(data.len() as u64);
-                    let rate = run
-                        .request
-                        .format
-                        .split(';')
-                        .find_map(|member| member.strip_prefix("rate=")?.parse::<u64>().ok())
-                        .unwrap_or(24000);
-                    let channels = run
-                        .request
-                        .format
-                        .split(';')
-                        .find_map(|member| member.strip_prefix("channels=")?.parse::<u64>().ok())
-                        .unwrap_or(1);
-                    let limit = if run
-                        .binding
-                        .engine
-                        .max_input_bytes
-                        .is_some_and(|max| next > max)
-                    {
-                        Some("max_input_bytes")
-                    } else if run.binding.engine.max_duration_ms.is_some_and(|max| {
-                        u128::from(next) * 1000
-                            > u128::from(max) * u128::from(rate) * u128::from(channels) * 2
-                    }) {
-                        Some("max_duration_ms")
-                    } else {
-                        None
-                    };
-                    if let Some(limit) = limit {
-                        let mut refusal = permanent("input_too_large");
-                        refusal
-                            .detail
-                            .members
-                            .insert("field".into(), "audio".into());
-                        refusal.detail.members.insert("limit".into(), limit.into());
-                        Err(refusal)
-                    } else {
-                        bytes = next;
-                        tokio::time::timeout(self.timeout(), session.append_audio(data))
-                            .await
-                            .map_err(|_| unavailable())
-                            .and_then(|result| {
-                                result.map_err(|error| {
-                                    refusal(run.vendor_failure(
-                                        admission,
-                                        &error,
-                                        self.inputs.clock.now_ms(),
-                                    ))
-                                })
+                let result = if let Some(limit) = frame.crossed {
+                    Err(too_large(limit))
+                } else if let Some(data) = &frame.data {
+                    // A write that has begun is never cancelled for something
+                    // else: half a frame would break the provider's connection.
+                    tokio::time::timeout(self.timeout(), session.append_audio(data))
+                        .await
+                        .map_err(|_| unavailable())
+                        .and_then(|result| {
+                            result.map_err(|error| {
+                                refusal(run.vendor_failure(
+                                    admission,
+                                    &error,
+                                    self.inputs.clock.now_ms(),
+                                ))
                             })
-                    }
+                        })
                 } else {
                     ending = true;
                     end_deadline = Some(tokio::time::Instant::now() + self.timeout());
@@ -675,6 +655,18 @@ impl Streams {
                 if ending {
                     run.live.audio.lock().unwrap().close();
                 }
+                // A caller can keep the next frame ready at all times, so what
+                // the provider has sent meanwhile is taken between two frames.
+                for _ in 0..UPDATES_BETWEEN_FRAMES {
+                    let Some(update) = session.next_update().now_or_never() else {
+                        break;
+                    };
+                    if let ControlFlow::Break(failure) =
+                        self.take_update(run, record, admission, &stop_failure, update)
+                    {
+                        return failure;
+                    }
+                }
                 continue;
             }
             let wait = Duration::from_millis(
@@ -687,20 +679,56 @@ impl Streams {
             let deadline = end_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
             tokio::select! {
-                _ = run.cancelled.changed() => return stop_failure.or_else(|| Some(Failure::new("cancelled".into(), RefusalClass::Permanent, "stream caller closed".into()))),
+                _ = run.cancelled.changed() => return stop_failure.or_else(cancelled),
                 _ = changed, if !ending => {},
                 _ = tokio::time::sleep(wait) => {},
                 _ = tokio::time::sleep_until(deadline), if ending => return stop_failure.or_else(|| Some(outcome::refusal(unavailable()))),
-                update = session.next_update() => match update {
-                    Some(StreamUpdate::Event(event)) => { if let Err(error) = run.emit(event) { return stop_failure.or(Some(error)); } },
-                    Some(StreamUpdate::Usage(measurements)) => {
-                        if let Err(error) = self.store.record_usage(&record.usage.record_id, &measurements) { return stop_failure.or_else(|| Some(outcome::refusal(error))); }
+                update = session.next_update() => {
+                    if let ControlFlow::Break(failure) =
+                        self.take_update(run, record, admission, &stop_failure, update)
+                    {
+                        return failure;
                     }
-                    Some(StreamUpdate::Finished(report)) => return stop_failure.or_else(|| report.failure.as_ref().map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms()))),
-                    None => return stop_failure.or_else(|| Some(outcome::refusal(unavailable()))),
                 }
             }
         }
+    }
+
+    /// Passes on what the provider sent. Breaks with the failure, if any, when
+    /// it was the last update. A stream this module ends itself, for
+    /// `stop_failure`, keeps that failure whatever its provider says.
+    fn take_update(
+        &self,
+        run: &mut Run,
+        record: &Record,
+        admission: &AccountForAnswer,
+        stop_failure: &Option<Failure>,
+        update: Option<StreamUpdate>,
+    ) -> ControlFlow<Option<Failure>> {
+        let stopped = || stop_failure.clone();
+        let failure = match update {
+            Some(StreamUpdate::Event(event)) => match run.emit(event) {
+                Ok(()) => return ControlFlow::Continue(()),
+                Err(error) => stopped().or(Some(error)),
+            },
+            Some(StreamUpdate::Usage(measurements)) => {
+                match self
+                    .store
+                    .record_usage(&record.usage.record_id, &measurements)
+                {
+                    Ok(_) => return ControlFlow::Continue(()),
+                    Err(error) => stopped().or_else(|| Some(outcome::refusal(error))),
+                }
+            }
+            Some(StreamUpdate::Finished(report)) => stopped().or_else(|| {
+                report
+                    .failure
+                    .as_ref()
+                    .map(|error| run.vendor_failure(admission, error, self.inputs.clock.now_ms()))
+            }),
+            None => stopped().or_else(|| Some(outcome::refusal(unavailable()))),
+        };
+        ControlFlow::Break(failure)
     }
 }
 

@@ -612,6 +612,29 @@ fn expected_answer() -> TokenAnswer {
 }
 
 #[tokio::test]
+async fn each_request_for_a_call_reads_the_directory_once() {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    let handler = serve(&f.calls, &f.routing, &f.lane, PRINCIPAL, TTL).await;
+    let request = json!({"method":"realtime.token","params":request(Some(OFFER))});
+    let request = serde_json::to_vec(&request).unwrap();
+    // The first request checks and names the Fonso; the second is a repeat.
+    for reads in 1..=2 {
+        let reply = handler.request_as(PRINCIPAL, &request).await;
+        assert!(matches!(reply, subc_client_rs::HandlerOutcome::Response(_)));
+        for method in ["agent.fleet_identity", "enumerate", "catalog_list"] {
+            assert_eq!(f.input_calls(method), reads, "{method}");
+        }
+    }
+    let created = f.vendor.creates.lock().unwrap();
+    assert_eq!(created.len(), 1);
+    assert!(created[0]
+        .instructions
+        .starts_with("You are Aster, a Fonso"));
+    drop(created);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
 async fn gpt_live_call_is_created_attached_and_answered_after_the_join() {
     let f = LiveFixture::new(BudgetFake::new([allow()]));
     let answer = f.token(request(Some(OFFER))).await.unwrap();

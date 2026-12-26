@@ -494,13 +494,20 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
             lanes: vec![],
         });
     }
+    // The entry the call was checked against names the agent: nothing here
+    // reads the directory again.
+    let called = RegisteredAgent {
+        agent_id: "agent".into(),
+        display_name: "Called Agent".into(),
+        workspace_id: None,
+    };
     let front = |answer: ContextAnswer| match answer {
         ContextAnswer::Front(pack) => pack,
         _ => panic!("expected front pack"),
     };
     let pack = front(
         service
-            .front_for_call("reserved:callosum", "agent", "invented-call")
+            .front_for_call("reserved:callosum", &called, "invented-call")
             .await
             .unwrap(),
     );
@@ -518,7 +525,6 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
             "board:agent:invented-call",
             "locate:agent",
             "recent:first:10000",
-            "registered",
             "summaries:first:4096:newest4",
         ]
     );
@@ -570,7 +576,7 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
         }
         let pack = front(
             service
-                .front_for_call("reserved:callosum", "agent", "invented-call")
+                .front_for_call("reserved:callosum", &called, "invented-call")
                 .await
                 .unwrap(),
         );
@@ -581,10 +587,10 @@ async fn front_pack_for_a_call_reads_every_part_and_leaves_out_each_failed_one()
     inputs.0.lock().unwrap().head = Ok(None);
     let pack = front(
         service
-            .front_for_call("reserved:callosum", "agent", "invented-call")
+            .front_for_call("reserved:callosum", &called, "invented-call")
             .await
             .unwrap(),
     );
     assert_eq!(pack.recent, json!({}));
-    assert_eq!(pack.persona, "Agent");
+    assert_eq!(pack.persona, "Called Agent");
 }

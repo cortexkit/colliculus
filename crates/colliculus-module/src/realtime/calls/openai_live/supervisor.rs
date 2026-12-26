@@ -20,6 +20,8 @@ impl Calls {
         let mut stop = live.stop.subscribe();
         let mut hold = live.hold.lock().unwrap().take();
         let mut renew_at = halfway(&record.admission, self.now());
+        // Routing's last code for not renewing the permission the call has now.
+        let mut refused: Option<String> = None;
         loop {
             if *stop.borrow_and_update() || live.ending.decided() {
                 return;
@@ -31,7 +33,8 @@ impl Calls {
             let now = self.now();
             let lease = record.admission.pin.lease_valid_until_ms;
             if now >= lease {
-                live.ending.request(EndCause::Lapse);
+                let failure = crate::realtime::lapse_failure(refused.as_deref());
+                live.ending.request(EndCause::Lapse(failure));
                 return;
             }
             if let Some(hold) = hold.as_mut().filter(|hold| hold.due(now)) {
@@ -42,7 +45,7 @@ impl Calls {
                 continue;
             }
             if now >= renew_at {
-                renew_at = match self.renew_openai_live(&mut record).await {
+                renew_at = match self.renew_openai_live(&mut record, &mut refused).await {
                     Ok(true) => halfway(&record.admission, self.now()),
                     Ok(false) => self
                         .now()
@@ -111,7 +114,11 @@ impl Calls {
     /// Renews the admission with the routing peer, as a running OpenAI call
     /// does. `Ok(false)` is a renewal to retry later; each attempt uses a new
     /// ordinal, so a reply that was lost is never replayed.
-    async fn renew_openai_live(&self, record: &mut Record) -> Result<bool, EndCause> {
+    async fn renew_openai_live(
+        &self,
+        record: &mut Record,
+        refused: &mut Option<String>,
+    ) -> Result<bool, EndCause> {
         record.renewal_sequence += 1;
         let original = record.admission.admission.id.clone();
         let renewal = AccountForRequest::new(
@@ -133,8 +140,15 @@ impl Calls {
             self.inputs.routing.account_for(renewal),
         )
         .await;
-        let Ok(Ok(mut admission)) = reply else {
-            return Ok(false);
+        let mut admission = match reply {
+            Ok(Ok(admission)) => admission,
+            Ok(Err(refusal)) => {
+                if let Some(code) = crate::realtime::routing_code(&refusal) {
+                    *refused = Some(code);
+                }
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
         };
         if self.now() >= until || admission.account != record.admission.account {
             return Ok(false);
@@ -148,6 +162,7 @@ impl Calls {
         ) {
             Ok(()) => {
                 record.admission = admission;
+                *refused = None;
                 Ok(true)
             }
             Err(_) => Err(EndCause::Storage),

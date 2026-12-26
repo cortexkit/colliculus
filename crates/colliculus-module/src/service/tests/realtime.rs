@@ -3,7 +3,7 @@ use crate::{
     describe::EngineCatalog,
     realtime::{Lane, TokenChecks},
 };
-use colliculus_core::clock::SystemClock;
+use colliculus_core::{clock::SystemClock, context::RegisteredAgent};
 use std::num::NonZeroUsize;
 use subc_protocol::{
     scope::{ScopeKind, ScopeStamp},
@@ -12,24 +12,24 @@ use subc_protocol::{
 
 #[async_trait]
 impl TokenChecks for Recording {
-    async fn authorize(&self, principal: &str, agent: &str) -> Result<(), Refusal> {
+    async fn authorize(&self, principal: &str, agent: &str) -> Result<RegisteredAgent, Refusal> {
         self.call("token.authorize")?;
+        if agent == "directory-down" {
+            return Err(internal_error("directory unavailable"));
+        }
         if !matches!(principal, "owner" | "reader") || agent == "unknown" {
             return Err(crate::realtime::permanent("unknown_agent"));
         }
-        Ok(())
+        Ok(RegisteredAgent {
+            agent_id: agent.into(),
+            display_name: "Invented".into(),
+            workspace_id: None,
+        })
     }
     async fn call_available(&self, _: &str, call_id: &str) -> Result<(), Refusal> {
         self.call("token.reuse")?;
         if call_id == "recorded" {
             return Err(crate::realtime::permanent("call_id_reuse"));
-        }
-        Ok(())
-    }
-    async fn members(&self, agent: &str) -> Result<(), Refusal> {
-        self.call("token.members")?;
-        if agent == "missing-members" {
-            return Err(internal_error("members unavailable"));
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ async fn token_engine_kind_mismatch_logs_reason_and_ids() {
     }
     assert_eq!(
         *recording.calls.lock().unwrap(),
-        ["token.authorize", "token.reuse", "token.members"]
+        ["token.authorize", "token.reuse"]
     );
 }
 
@@ -219,7 +219,7 @@ async fn full_lane_refuses_stream_and_token_before_any_effect_and_health_names_c
     }
     assert_eq!(
         *recording.calls.lock().unwrap(),
-        ["token.authorize", "token.reuse", "token.members"]
+        ["token.authorize", "token.reuse"]
     );
     let health = handler.health().await;
     assert!(health
@@ -274,31 +274,31 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
         ),
         (
             "owner",
-            "missing-members",
+            "invented-agent",
             "recorded",
             "call_id_reuse",
             vec!["token.authorize", "token.reuse"],
         ),
         (
             "reader",
-            "missing-members",
-            "invented-call",
+            "directory-down",
+            "recorded",
             "service_unavailable",
-            vec!["token.authorize", "token.reuse", "token.members"],
+            vec!["token.authorize"],
         ),
         (
             "owner",
             "invented-agent",
             "invented-call",
             "realtime_lane_full",
-            vec!["token.authorize", "token.reuse", "token.members"],
+            vec!["token.authorize", "token.reuse"],
         ),
         (
             "reader",
             "invented-agent",
             "invented-call",
             "realtime_lane_full",
-            vec!["token.authorize", "token.reuse", "token.members"],
+            vec!["token.authorize", "token.reuse"],
         ),
     ] {
         recording.calls.lock().unwrap().clear();
@@ -329,8 +329,8 @@ async fn voice_front_refusal_preserves_identity_reuse_members_order_and_call_id(
     assert_eq!(lane.in_use(), 0);
 }
 
-/// The purpose is one of the members, so it is refused before the agent's own
-/// members are read, and a full lane is never reached.
+/// The purpose is one of the members, so it is refused after a used call id, and
+/// a full lane is never reached.
 #[tokio::test]
 async fn unknown_purposes_are_refused_with_the_members() {
     let (handler, lane, recording) = fixture(1);

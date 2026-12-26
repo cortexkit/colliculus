@@ -1,6 +1,6 @@
 use super::super::{Calls, Refusal};
 use super::replies;
-use colliculus_core::context::{Board, FrontRecent};
+use colliculus_core::context::{Board, FrontRecent, RegisteredAgent};
 use colliculus_engines::{engine::realtime::VoiceTool, gemini_live::LiveModel};
 use cortexkit_role_media::bias::FrontPack;
 use serde_json::json;
@@ -17,17 +17,17 @@ impl Calls {
         &self,
         principal: &str,
         model: LiveModel,
-        agent_id: &str,
+        agent: &RegisteredAgent,
         call_id: &str,
     ) -> Result<LiveFront, Refusal> {
-        let (pack, agent) = self.front_context(principal, agent_id, call_id).await?;
+        let (pack, name) = self.front_context(principal, agent, call_id).await?;
         let config = &self.inputs.config;
         Ok(LiveFront {
             voice: match model {
                 LiveModel::Live1 => config.call_voice_gemini.clone(),
                 LiveModel::Duplex1 => config.call_voice_gemini_duplex.clone(),
             },
-            system_instruction: instructions(model, &agent),
+            system_instruction: instructions(model, &name),
             silent_seed: silent_seed(&pack),
             tools: tools(model),
         })

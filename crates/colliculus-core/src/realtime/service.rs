@@ -910,8 +910,7 @@ impl RealtimeStore {
                 return Ok((Some((record, false)), false));
             }
             let failure = match cause {
-                GeminiEnd::Lapse if now_ms < bound => return Ok((None, false)),
-                GeminiEnd::Lapse => None,
+                GeminiEnd::Lapse(_) if now_ms < bound => return Ok((None, false)),
                 GeminiEnd::Phone(request) => {
                     request.validate().map_err(|error| {
                         invalid_field(error.field.as_deref().unwrap_or("params"))
@@ -931,9 +930,9 @@ impl RealtimeStore {
                     }
                     None
                 }
-                GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
-                    Some(failure)
-                }
+                GeminiEnd::Lapse(failure)
+                | GeminiEnd::SpendLimit(failure)
+                | GeminiEnd::CatalogWithdrawn(failure) => Some(failure),
                 GeminiEnd::Restart => Some(restarted_call()),
             };
             let (measurements, incomplete) = read_usage(&binding.reports);
@@ -1249,7 +1248,8 @@ impl RealtimeStore {
     /// recorded so far; its forks are ended once its admission is released.
     pub fn recover(&self, now_ms: u64) -> Result<Vec<Record>, Refusal> {
         let cutoff = now_ms.saturating_sub(RETENTION_MS);
-        self.usage_transaction(|tx| {
+        let mut read = 0;
+        let pending = self.usage_transaction(|tx| {
             let records = {
                 let mut statement = tx
                     .prepare("SELECT kind, body FROM realtime_records ORDER BY record_id")
@@ -1271,6 +1271,7 @@ impl RealtimeStore {
                 }
                 records
             };
+            read = records.len();
             let mut pending = Vec::new();
             let mut wrote_usage = false;
             for mut record in records {
@@ -1316,7 +1317,13 @@ impl RealtimeStore {
                 }
             }
             Ok((pending, wrote_usage))
-        })
+        })?;
+        tracing::info!(
+            read,
+            unfinished = pending.len(),
+            "live records read at start-up"
+        );
+        Ok(pending)
     }
 
     /// Call only after the admission release has ended. Never clear this mark

@@ -7,25 +7,51 @@ mod lane;
 pub(crate) mod notice;
 mod observations;
 mod streams;
-pub(crate) use calls::reply::VoiceReply;
+pub(crate) use calls::{claims::TokenInput, reply::VoiceReply};
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};
-pub use streams::{StreamCall, StreamInputs, Streams};
+pub use streams::{StreamCall, StreamEvents, StreamInputs, Streams};
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use colliculus_core::{context::RegisteredAgent, realtime::Work};
 use cortexkit_role_media::{
-    errors::{self, Refusal, RefusalClass, RefusalDetail},
+    errors::{self, routing_refusal_class, Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::TokenRequest,
 };
 
 /// Checks that must complete without routing admission, vendor work or writes.
 #[async_trait]
 pub trait TokenChecks: Send + Sync {
-    /// Admit only the agent's owner or a configured context reader, before any reads.
-    async fn authorize(&self, principal: &str, agent_id: &str) -> Result<(), Refusal>;
+    /// Admit only the agent's owner or a configured context reader, before any
+    /// reads. The agent's directory entry serves the whole request, so a call
+    /// reads the directory once.
+    async fn authorize(&self, principal: &str, agent_id: &str) -> Result<RegisteredAgent, Refusal>;
     async fn call_available(&self, principal: &str, call_id: &str) -> Result<(), Refusal>;
-    async fn members(&self, agent_id: &str) -> Result<(), Refusal>;
+}
+
+/// Recovers dictation and calls before callers are admitted. They keep their
+/// records in one store, which holds up to 30 days of them, so with both
+/// assembled the store is read once and each gets its own records, in order.
+pub(crate) async fn recover(
+    streams: Option<&Streams>,
+    calls: Option<&Arc<Calls>>,
+) -> Result<(), Refusal> {
+    match (streams, calls) {
+        (Some(streams), Some(calls)) => {
+            let (dictation, live_calls) = streams
+                .read_unfinished()?
+                .into_iter()
+                .partition(|record| matches!(record.work, Work::Stream { .. }));
+            streams.resume(dictation).await;
+            calls.resume(live_calls).await
+        }
+        (Some(streams), None) => streams.recover().await,
+        (None, Some(calls)) => calls.recover().await,
+        (None, None) => Ok(()),
+    }
 }
 
 /// Until a token runtime supplies its owner directory, fail closed without reading context.
@@ -33,13 +59,10 @@ pub struct UnavailableTokenChecks;
 
 #[async_trait]
 impl TokenChecks for UnavailableTokenChecks {
-    async fn authorize(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    async fn authorize(&self, _: &str, _: &str) -> Result<RegisteredAgent, Refusal> {
         Err(permanent("unknown_agent"))
     }
     async fn call_available(&self, _: &str, _: &str) -> Result<(), Refusal> {
-        Err(unsupported())
-    }
-    async fn members(&self, _: &str) -> Result<(), Refusal> {
         Err(unsupported())
     }
 }
@@ -57,16 +80,17 @@ pub fn check_local(
     Ok(())
 }
 
-/// Admit identity, call-id reuse and membership before engine or routing work.
+/// Admit identity, call-id reuse and members before engine or routing work, and
+/// answer the called agent's directory entry.
 pub async fn check_token(
     checks: &dyn TokenChecks,
     principal: &str,
     request: &TokenRequest,
-) -> Result<(), Refusal> {
-    checks.authorize(principal, &request.agent_id).await?;
+) -> Result<RegisteredAgent, Refusal> {
+    let agent = checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
     check_token_members(request)?;
-    checks.members(&request.agent_id).await
+    Ok(agent)
 }
 
 /// A purpose the contract doesn't define is refused here, with the invalid
@@ -96,7 +120,7 @@ pub(crate) fn unsupported() -> Refusal {
 }
 
 /// Why a running call or live dictation ends when Model Catalog withdraws its data.
-fn withdrawn_failure() -> cortexkit_role_media::errors::Failure {
+fn withdrawn_failure() -> Failure {
     crate::attempt::outcome::refusal(crate::catalog::unavailable(
         crate::catalog::WITHDRAWN_REASON,
     ))
@@ -118,6 +142,26 @@ pub(crate) fn admission_lapsed() -> Refusal {
         "admission lapsed".into(),
         RefusalDetail::new(RefusalClass::Transient),
     )
+}
+
+/// Why a connected call ends when its permission runs out. `routing_code` is
+/// the last reason routing gave for not renewing it, if it gave one.
+fn lapse_failure(routing_code: Option<&str>) -> Failure {
+    match routing_code {
+        Some(code) => Failure::new(
+            "routing_refused".into(),
+            routing_refusal_class(code),
+            "routing did not renew the call's permission".into(),
+        )
+        .with_detail([("routing_code".into(), code.into())].into()),
+        None => crate::attempt::outcome::refusal(admission_lapsed()),
+    }
+}
+
+/// Routing's own code in a refusal. A request that routing didn't answer has none.
+fn routing_code(refusal: &Refusal) -> Option<String> {
+    let code = refusal.detail.members.get("routing_code")?;
+    code.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]

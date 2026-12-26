@@ -5,10 +5,28 @@ use super::{
 use colliculus_engines::gemini_live::GeminiLiveEngine;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 
-/// Held while a renewal is on its way, before and after `call_started`. A call
-/// that ends meanwhile releases its admission only after the reply, so routing
-/// never hears a renewal after the release.
-pub(super) type RenewalGate = Arc<tokio::sync::Mutex<()>>;
+/// Shared by a call before and after `call_started`.
+pub(super) type RenewalGate = Arc<Renewals>;
+
+#[derive(Default)]
+pub(super) struct Renewals {
+    gate: tokio::sync::Mutex<()>,
+    refused: Mutex<Option<String>>,
+}
+
+impl Renewals {
+    /// Held while a renewal is on its way. A call that ends meanwhile releases
+    /// its admission only after the reply, so routing never hears a renewal
+    /// after the release.
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
+    /// Routing's last code for not renewing the permission the call has now.
+    pub(super) fn refused(&self) -> Option<String> {
+        self.refused.lock().unwrap().clone()
+    }
+}
 
 impl Calls {
     fn renewal_gate(&self, record_id: &str) -> Option<RenewalGate> {
@@ -72,6 +90,7 @@ impl Calls {
             Ok(Ok(mut admission)) if admission.account == record.admission.account => {
                 admission.admission.id.clone_from(original_id);
                 if let Some(renewed) = self.save_gemini_renewal(&record, admission, bound)? {
+                    *gate.refused.lock().unwrap() = None;
                     if let Some(live) = self.gemini_live.lock().unwrap().get(id) {
                         live.renewed.notify_one();
                     }
@@ -79,7 +98,12 @@ impl Calls {
                 }
                 not_renewed()
             }
-            Ok(Err(refusal)) => renewal_refusal(refusal, self.now()),
+            Ok(Err(refusal)) => {
+                if let Some(code) = crate::realtime::routing_code(&refusal) {
+                    *gate.refused.lock().unwrap() = Some(code);
+                }
+                renewal_refusal(refusal, self.now())
+            }
             // Another account, or no answer in time: routing named no reason.
             Ok(Ok(_)) | Err(_) => not_renewed(),
         };

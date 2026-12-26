@@ -3,7 +3,7 @@
 //! for one call id never both create a vendor call, whatever model each one names.
 
 use super::*;
-use colliculus_core::budget::Attribution;
+use colliculus_core::{budget::Attribution, context::RegisteredAgent};
 use colliculus_engines::{gemini_live, openai_live};
 use cortexkit_role_media::usage::UsageDevice;
 
@@ -39,12 +39,15 @@ impl Drop for Claim {
     }
 }
 
-pub(super) struct TokenInput {
-    pub(super) request: TokenRequest,
-    pub(super) lane: Lane,
-    pub(super) device: Option<UsageDevice>,
-    pub(super) attribution: Attribution,
-    pub(super) ttl_ms: Option<u64>,
+/// A `realtime.token` request with what its route knows about it.
+pub(crate) struct TokenInput {
+    pub(crate) request: TokenRequest,
+    /// The directory entry the request was checked against.
+    pub(crate) agent: RegisteredAgent,
+    pub(crate) lane: Lane,
+    pub(crate) device: Option<UsageDevice>,
+    pub(crate) attribution: Attribution,
+    pub(crate) ttl_ms: Option<u64>,
 }
 
 impl Calls {

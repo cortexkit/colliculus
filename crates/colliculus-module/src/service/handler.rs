@@ -797,12 +797,7 @@ impl Handler {
         // Streams and calls make one bounded finish report per unfinished
         // record before callers are admitted; failed reports retry in the
         // background.
-        if let Some(streams) = &services.streams {
-            streams.recover().await?;
-        }
-        if let Some(calls) = &services.calls {
-            calls.recover().await?;
-        }
+        crate::realtime::recover(services.streams.as_deref(), services.calls.as_ref()).await?;
         // Routing startup reports finished jobs to release their router admissions.
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
@@ -989,25 +984,23 @@ impl Handler {
                     members.entry("decision_id").or_insert_with(|| json!(""));
                 }
                 let request: cortexkit_role_media::realtime::TokenRequest = decode(params)?;
-                crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
-                    .await?;
+                let agent =
+                    crate::realtime::check_token(self.0.token_checks.as_ref(), principal, &request)
+                        .await?;
                 check_id(&request.call_id, "call_id")?;
                 if request.decision_id.is_empty() {
                     return Err(invalid("decision_id"));
                 }
                 if let Some(calls) = &services.calls {
-                    encode(
-                        calls
-                            .token_from_route(
-                                principal,
-                                request,
-                                &self.0.realtime_lane,
-                                usage_device(scope),
-                                crate::budget::attribution(scope),
-                                self.0.catalog.facts.token_max_ttl_ms,
-                            )
-                            .await?,
-                    )
+                    let input = crate::realtime::TokenInput {
+                        request,
+                        agent,
+                        lane: self.0.realtime_lane.clone(),
+                        device: usage_device(scope),
+                        attribution: crate::budget::attribution(scope),
+                        ttl_ms: self.0.catalog.facts.token_max_ttl_ms,
+                    };
+                    encode(calls.token_from_route(principal, input).await?)
                 } else {
                     let _permit = self.0.realtime_lane.acquire()?;
                     Err(crate::realtime::unsupported())
@@ -1432,12 +1425,14 @@ impl ModuleHandler for Handler {
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
                         return loop {
                             tokio::select! {
+                                // A cancellation comes first: events that keep
+                                // coming would otherwise put it off.
                                 biased;
+                                _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
                                 Some(event) = call.events.recv() => {
                                     ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("stream event encoding"))?).await.map_err(|_| internal_error("stream caller closed"))?;
                                 },
                                 answer = &mut call.answer => break encode(answer.map_err(|_| internal_error("stream stopped"))??),
-                                _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
                             }
                         };
                     }

@@ -8,6 +8,7 @@ use crate::{
 use colliculus_core::{
     budget::{Attribution, Budget},
     catalog::Rate,
+    context::RegisteredAgent,
 };
 use colliculus_engines::gemini_live::{LiveModel, MODEL};
 use cortexkit_role_budget::Verdict;
@@ -154,6 +155,15 @@ impl LiveFixture {
     }
 }
 
+/// The called agent as [`script_context`]'s directory names it.
+pub(super) fn agent() -> RegisteredAgent {
+    RegisteredAgent {
+        agent_id: AGENT.into(),
+        display_name: "Aster".into(),
+        workspace_id: None,
+    }
+}
+
 pub(super) fn request() -> TokenRequest {
     request_for(LiveModel::Live1)
 }
@@ -230,7 +240,7 @@ async fn gemini_front_pins_system_instruction_silent_seed_and_tools() {
     script_context(inputs, 1);
     let front = fixture
         .calls
-        .gemini_front_pack(PRINCIPAL, LiveModel::Live1, AGENT, CALL)
+        .gemini_front_pack(PRINCIPAL, LiveModel::Live1, &agent(), CALL)
         .await
         .unwrap();
     assert_eq!(front.voice, "Zephyr");
@@ -400,7 +410,7 @@ async fn duplex_gets_the_same_person_and_seed_and_a_tool_to_fetch_answers() {
     script_context(&fixture.inputs, 1);
     let front = fixture
         .calls
-        .gemini_front_pack(PRINCIPAL, LiveModel::Duplex1, AGENT, CALL)
+        .gemini_front_pack(PRINCIPAL, LiveModel::Duplex1, &agent(), CALL)
         .await
         .unwrap();
     assert_eq!(front.voice, "Puck");

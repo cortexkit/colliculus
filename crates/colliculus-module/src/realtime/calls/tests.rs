@@ -22,6 +22,7 @@ mod call_fork;
 mod gemini;
 mod openai_live;
 mod quick_question;
+mod recover;
 mod retired;
 
 struct TestClock(AtomicU64);
