@@ -4,9 +4,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     jobs::{audio_duration_ms, TOOL_PRINCIPAL},
     objects::{ObjectService, StoredFor},
+    privacy::rule_for,
 };
 use cortexkit_role_media::{
-    describe::{language_matches, mime_matches, Engine},
+    bias::Bias,
+    describe::{language_matches, mime_matches, Engine, Kind},
     jobs::{check_input, JobInput, TranscribeInput},
     objects::{MediaValue, UploadState, UploadStatusRequest},
     CHUNK_MAX,
@@ -36,6 +38,8 @@ const TRANSCRIBE_READ_MAX: u64 = 25 * 1024 * 1024;
 const READ_BOUND: Duration = Duration::from_secs(60);
 /// How long the stored copy of a recording is used for further tries.
 const COPY_REUSE_MS: u64 = 30 * 60 * 1000;
+/// A transcript without the right spelling of names is better than a slow answer.
+const HINTS_BOUND: Duration = Duration::from_secs(2);
 const STAT: &str = "artifact.stat";
 const READ_RANGE: &str = "artifact.read_range";
 
@@ -45,6 +49,10 @@ pub(super) struct Input {
     artifact: Artifact,
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
+    /// The names that go along. They are part of what is approved, because some
+    /// engines cost more with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bias: Option<Bias>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -87,6 +95,7 @@ impl Input {
     fn job_input(&self, audio: MediaValue) -> JobInput {
         let mut input = TranscribeInput::new(audio);
         input.language.clone_from(&self.language);
+        input.bias.clone_from(&self.bias);
         JobInput::Transcribe(input)
     }
 
@@ -114,29 +123,74 @@ impl MediaTools {
                 .unwrap_or(u64::MAX),
         );
         let read = async {
-            let peer = self.open_peer("prefrontal", &owner.scope, deadline).await?;
-            read_artifact(peer, id.to_owned(), cap, READ_BOUND).await
+            let unreadable = |_: PeerError| ErrorBody::from(Code::InputUnavailable);
+            let peer = self
+                .open_peer("prefrontal", &owner.scope, deadline)
+                .await
+                .map_err(unreadable)?;
+            // A video is often too large as well, but its kind is what has to change.
+            let stat = stat_artifact(&peer, id, u64::MAX, READ_BOUND)
+                .await
+                .map_err(unreadable)?;
+            if !engine
+                .formats
+                .iter()
+                .any(|mime| mime_matches(mime, &stat.mime))
+            {
+                return Err(wrong_kind_of_file(engine));
+            }
+            if stat.size > cap {
+                return Err(Code::InputUnavailable.into());
+            }
+            read_artifact(peer, stat, READ_BOUND)
+                .await
+                .map_err(unreadable)
         };
-        let (artifact, _) = tokio::select! {
+        let hints = async { Ok(self.spelling_hints(&owner.agent, engine).await) };
+        let ((artifact, _), bias) = tokio::select! {
             biased;
             _ = cancelled.wait() => return Err(Code::ArtifactUnavailable.into()),
-            result = timeout_at(deadline, read) => result
-                .map_err(|_| Code::ArtifactUnavailable)?
-                .map_err(|_| Code::InputUnavailable)?,
+            result = timeout_at(deadline, async { tokio::try_join!(read, hints) }) => {
+                result.map_err(|_| Code::ArtifactUnavailable)??
+            }
         };
-        if !engine
-            .formats
-            .iter()
-            .any(|mime| mime_matches(mime, &artifact.mime))
-            || engine
-                .max_duration_ms
-                .is_some_and(|max| artifact.duration_ms > max)
+        if engine
+            .max_duration_ms
+            .is_some_and(|max| artifact.duration_ms > max)
         {
             return Err(Code::field("artifact_id"));
         }
-        let input = Input { artifact, language };
+        let input = Input {
+            artifact,
+            language,
+            bias,
+        };
         check_input(&input.facts()).map_err(|_| Code::field("artifact_id"))?;
         Ok(input)
+    }
+
+    /// The names that a voice message to this Fonso would send along, if this
+    /// engine takes any and the person allows it.
+    async fn spelling_hints(&self, agent: &str, engine: &Engine) -> Option<Bias> {
+        let most = engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
+        let allowed = engine.local || rule_for(&self.config.privacy, &Kind::Transcribe).bias_remote;
+        if most == 0 || !allowed {
+            return None;
+        }
+        let reason = match timeout(HINTS_BOUND, self.context.spelling_hints(agent)).await {
+            Ok(Ok(mut terms)) => {
+                terms.truncate(usize::try_from(most).unwrap_or(usize::MAX));
+                return (!terms.is_empty()).then(|| Bias::new(terms));
+            }
+            Ok(Err(error)) => error.code,
+            Err(_) => "timeout".to_owned(),
+        };
+        tracing::info!(
+            agent_id = agent,
+            reason = %reason,
+            "transcript without spelling hints"
+        );
+        None
     }
 
     /// Read the recording again, check that it is still what was approved, and
@@ -156,8 +210,12 @@ impl MediaTools {
         let cap = read_cap(engine).min(input.artifact.size);
         let result = self
             .scoped(task, "prefrontal", |peer, _| async move {
-                let id = input.artifact.artifact_id.clone();
-                timeout(READ_BOUND, read_artifact(peer, id, cap, PEER_BOUND))
+                let id = &input.artifact.artifact_id;
+                let read = async {
+                    let stat = stat_artifact(&peer, id, cap, PEER_BOUND).await?;
+                    read_artifact(peer.clone(), stat, PEER_BOUND).await
+                };
+                timeout(READ_BOUND, read)
                     .await
                     .map_err(|_| PeerError::Unavailable)?
             })
@@ -244,6 +302,17 @@ fn arguments<'a>(args: &'a Value, engine: &Engine) -> Result<(&'a str, Option<St
     Ok((id, language))
 }
 
+/// Names the kinds that would work, so that the Fonso can convert the file or
+/// choose another model.
+fn wrong_kind_of_file(engine: &Engine) -> ErrorBody {
+    let kinds = engine.formats.join(", ");
+    ErrorBody::new(
+        Code::InvalidParams.as_str(),
+        format!("This model can't read this kind of file. It takes: {kinds}."),
+    )
+    .with_detail(json!({"retryable":false,"field":"artifact_id","formats":engine.formats}))
+}
+
 fn read_cap(engine: &Engine) -> u64 {
     engine.max_input_bytes.unwrap_or(TRANSCRIBE_READ_MAX)
 }
@@ -257,23 +326,34 @@ fn decode_stat(reply: &[u8], id: &str, cap: u64) -> Result<Stat, PeerError> {
     Ok(stat)
 }
 
+async fn bounded_call(
+    peer: &Arc<dyn PeerTransport>,
+    method: &str,
+    params: Value,
+    bound: Duration,
+) -> Result<Vec<u8>, PeerError> {
+    timeout(bound, peer.call(method, params))
+        .await
+        .map_err(|_| PeerError::Unavailable)?
+}
+
+async fn stat_artifact(
+    peer: &Arc<dyn PeerTransport>,
+    id: &str,
+    cap: u64,
+    bound: Duration,
+) -> Result<Stat, PeerError> {
+    let reply = bounded_call(peer, STAT, json!({"artifactId":id}), bound).await?;
+    decode_stat(&reply, id, cap)
+}
+
 /// Every call of its own has to be answered within `call_bound`.
 async fn read_artifact(
     peer: Arc<dyn PeerTransport>,
-    id: String,
-    cap: u64,
+    stat: Stat,
     call_bound: Duration,
 ) -> Result<(Artifact, Vec<u8>), PeerError> {
-    let call = |method: &'static str, params: Value| {
-        let peer = peer.clone();
-        async move {
-            timeout(call_bound, peer.call(method, params))
-                .await
-                .map_err(|_| PeerError::Unavailable)?
-        }
-    };
-    let reply = call(STAT, json!({"artifactId":id})).await?;
-    let stat = decode_stat(&reply, &id, cap)?;
+    let id = &stat.artifact_id;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(usize::try_from(stat.size).map_err(|_| PeerError::InvalidReply)?)
@@ -281,9 +361,11 @@ async fn read_artifact(
     let mut offset = 0;
     while offset < stat.size {
         let length = (stat.size - offset).min(READ_RANGE_MAX);
-        let chunk = call(
+        let chunk = bounded_call(
+            &peer,
             READ_RANGE,
             json!({"artifactId":id,"offset":offset,"length":length}),
+            call_bound,
         )
         .await
         .inspect_err(|error| {
@@ -315,7 +397,7 @@ async fn read_artifact(
             .ok_or(PeerError::InvalidReply)?;
         Ok((
             Artifact {
-                artifact_id: id,
+                artifact_id: stat.artifact_id,
                 size: stat.size,
                 sha256,
                 mime: stat.mime,

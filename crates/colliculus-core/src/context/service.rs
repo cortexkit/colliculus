@@ -1,13 +1,14 @@
 use super::{
     builder::{pack_too_large, unknown_agent},
     ContextBuilder, ContextConfig, ContextInputError, ContextInputs, ContextService, FrontParts,
-    MagicContext, RegisteredAgent, FRONT_RECENT_TOKENS, FRONT_SUMMARIES, FRONT_SUMMARY_TOKENS,
+    MagicContext, RegisteredAgent, RegisteredNames, FRONT_RECENT_TOKENS, FRONT_SUMMARIES,
 };
 use crate::clock::Clock;
 use async_trait::async_trait;
 use cortexkit_role_media::{
     bias::{
-        check_pack, BiasPack, ContextAnswer, ContextRequest, FrontPack, PackPurpose, UnchangedPack,
+        check_pack, BiasPack, BiasTerm, ContextAnswer, ContextRequest, FrontPack, PackPurpose,
+        UnchangedPack,
     },
     errors::{Refusal, RefusalClass, RefusalDetail},
 };
@@ -134,8 +135,11 @@ impl PackContextService {
                 }
             };
             let (summaries, recent) = tokio::join!(
-                self.inputs
-                    .summaries(&session, FRONT_SUMMARY_TOKENS, Some(FRONT_SUMMARIES)),
+                self.inputs.summaries(
+                    &session,
+                    self.builder.config.front_summary_tokens,
+                    Some(FRONT_SUMMARIES)
+                ),
                 self.inputs.recent(&session, FRONT_RECENT_TOKENS),
             );
             (
@@ -217,22 +221,12 @@ impl ContextService for PackContextService {
         let fixture = self
             .admit(principal, &request.agent_id, request.purpose)
             .await?;
-        let names = self
-            .inputs
-            .registered_names()
-            .await
-            .map_err(|_| unavailable("agent_directory_unavailable"))?;
-        let agent = names
-            .agents
-            .iter()
-            .find(|agent| agent.agent_id == request.agent_id)
-            .ok_or_else(unknown_agent)?;
+        let names = self.names().await?;
+        let agent = registered(&names, &request.agent_id)?;
         let answer = if let Some(pack) = fixture {
             pack
         } else if request.purpose == PackPurpose::Bias {
-            let magic = self.magic_context(&request.agent_id).await;
-            self.builder
-                .build_bias(&request.agent_id, &names, &magic, self.clock.now_ms())?
+            self.bias(agent, &names).await?
         } else {
             self.front(agent, None).await?
         };
@@ -249,6 +243,15 @@ impl ContextService for PackContextService {
             Ok(unchanged)
         } else {
             Ok(answer)
+        }
+    }
+
+    async fn spelling_hints(&self, agent_id: &str) -> Result<Vec<BiasTerm>, Refusal> {
+        let _open = self.open().await?;
+        let names = self.names().await?;
+        match self.bias(registered(&names, agent_id)?, &names).await? {
+            ContextAnswer::Bias(pack) => Ok(pack.terms),
+            _ => Err(invalid("pack")),
         }
     }
 
@@ -315,6 +318,23 @@ impl PackContextService {
         Ok(fixtures.packs.get(&key).cloned())
     }
 
+    async fn names(&self) -> Result<RegisteredNames, Refusal> {
+        self.inputs
+            .registered_names()
+            .await
+            .map_err(|_| unavailable("agent_directory_unavailable"))
+    }
+
+    async fn bias(
+        &self,
+        agent: &RegisteredAgent,
+        names: &RegisteredNames,
+    ) -> Result<ContextAnswer, Refusal> {
+        let magic = self.magic_context(&agent.agent_id).await;
+        self.builder
+            .build_bias(&agent.agent_id, names, &magic, self.clock.now_ms())
+    }
+
     async fn front(
         &self,
         agent: &RegisteredAgent,
@@ -324,6 +344,17 @@ impl PackContextService {
         self.builder
             .build_front(&agent.display_name, &parts, self.clock.now_ms())
     }
+}
+
+fn registered<'a>(
+    names: &'a RegisteredNames,
+    agent_id: &str,
+) -> Result<&'a RegisteredAgent, Refusal> {
+    names
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == agent_id)
+        .ok_or_else(unknown_agent)
 }
 
 fn invalid(field: &str) -> Refusal {

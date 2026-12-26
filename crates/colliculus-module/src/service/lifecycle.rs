@@ -342,7 +342,7 @@ impl Bootstrap {
                 routing: routing.clone(),
                 vault: vault.clone(),
                 inventory: sets.inventory.clone(),
-                context,
+                context: context.clone(),
                 engines,
                 rows: rows.clone(),
                 catalog: catalog.clone(),
@@ -373,6 +373,7 @@ impl Bootstrap {
                         budget,
                         bindings: image_lane.bindings,
                         catalog: catalog.clone(),
+                        context,
                     },
                     consumer.clone(),
                     handle.clone(),
@@ -422,6 +423,7 @@ enum Start {
 }
 
 struct Registration {
+    started: tokio::time::Instant,
     config_home: PathBuf,
     module_id: String,
     boot: watch::Sender<Option<Arc<Bootstrap>>>,
@@ -458,6 +460,7 @@ pub(super) struct ManagedHandler(Arc<Registration>);
 impl ManagedHandler {
     pub(super) fn new(config_home: PathBuf, module_id: String) -> Self {
         Self(Arc::new(Registration {
+            started: tokio::time::Instant::now(),
             config_home,
             module_id,
             boot: watch::Sender::new(None),
@@ -601,23 +604,28 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn health(&self) -> HealthReport {
-        match self.0.applied.get() {
-            Some(running) => running.handler.health().await,
-            None => HealthReport {
-                status: HealthStatus::Degraded,
-                summary: Some("Starting up".into()),
-                detail: Some(match &*self.0.start.borrow() {
-                    Start::Asked | Start::Unanswered { .. } => {
-                        "Waiting for the CortexKit service to answer".into()
-                    }
-                    Start::Settings(None) => "Waiting for settings".into(),
-                    Start::Settings(Some(problem)) | Start::Refused(problem) => {
-                        format!("Waiting for settings: {problem}")
-                    }
-                    Start::Recovery | Start::Failed(_) => "Waiting for startup recovery".into(),
-                }),
-                metrics: None,
-            },
+        if let Some(running) = self.0.applied.get() {
+            return running.handler.health().await;
+        }
+        let starting = super::starting_status(self.0.started.elapsed());
+        // Settings that can't be used wait for a person, however short that is.
+        let (status, detail): (_, String) = match &*self.0.start.borrow() {
+            Start::Asked | Start::Unanswered { .. } => (
+                starting,
+                "Waiting for the CortexKit service to answer".into(),
+            ),
+            Start::Settings(None) => (starting, "Waiting for settings".into()),
+            Start::Settings(Some(problem)) | Start::Refused(problem) => (
+                HealthStatus::Degraded,
+                format!("Waiting for settings: {problem}"),
+            ),
+            Start::Recovery | Start::Failed(_) => (starting, "Waiting for startup recovery".into()),
+        };
+        HealthReport {
+            status,
+            summary: Some(super::STARTING.into()),
+            detail: Some(detail),
+            metrics: None,
         }
     }
 

@@ -7,10 +7,10 @@ use serde_json::Value;
 /// How many of the session's newest summaries the voice front holds at full
 /// text. These are the same summaries the agent sees in its own history.
 pub const FRONT_SUMMARIES: u32 = 4;
-/// Magic Context's token budget for those summaries. With the chunk-line
-/// budget below, the persona and the board, the voice's whole context stays
-/// near 16,000 tokens, which keeps each spoken reply cheap to re-read.
-pub const FRONT_SUMMARY_TOKENS: u64 = 4096;
+/// Magic Context's token budget for those summaries, unless the call model has a
+/// limit of its own. A model that bills its whole context again for each spoken
+/// reply shouldn't get more; with the chunk lines below, this is about 18,000 tokens.
+pub const FRONT_SUMMARY_TOKENS: u64 = 8_192;
 /// Magic Context's token budget for the session's newest chunk lines, read at
 /// call start and again for each update appended during the call.
 pub const FRONT_RECENT_TOKENS: u64 = 10_000;

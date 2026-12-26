@@ -137,6 +137,17 @@ async fn failed_client_rebuilds_keep_the_original_outage_age() {
 }
 
 #[tokio::test]
+async fn a_start_needs_attention_only_after_thirty_seconds() {
+    let (handler, _bus, clock) = setup();
+    for (waited, status) in [(29_999, HealthStatus::Ok), (30_000, HealthStatus::Degraded)] {
+        clock.set(STARTED_MS + waited);
+        let health = handler.health().await;
+        assert_eq!(health.status, status);
+        assert_eq!(health.summary.as_deref(), Some("Starting up"));
+    }
+}
+
+#[tokio::test]
 async fn bus_outage_keeps_the_existing_degraded_reason() {
     let (handler, _bus, clock) = setup();
     clock.set(STARTED_MS + 60_000);

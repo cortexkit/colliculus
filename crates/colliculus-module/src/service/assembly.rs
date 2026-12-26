@@ -21,7 +21,7 @@ use colliculus_core::{
 use colliculus_engines::engine::Engine as EngineAdapter;
 use colliculus_engines::rows::{EngineKey, EngineRow};
 use cortexkit_role_media::{
-    describe::Engine,
+    describe::{Engine, Kind},
     errors::{Failure, Refusal},
     jobs::*,
 };
@@ -242,6 +242,9 @@ struct ManagedJobs {
 
 #[async_trait]
 impl JobService for ManagedJobs {
+    fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
+        self.jobs.check_privacy(kind, local)
+    }
     async fn submit_evaluation(
         &self,
         principal: &str,

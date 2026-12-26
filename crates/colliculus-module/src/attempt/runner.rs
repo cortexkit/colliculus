@@ -967,13 +967,9 @@ impl AttemptRunner {
         }
         // The person can tighten the setting while an accepted job is queued: the
         // change restarts this module, and the job is still queued afterwards.
-        // Evaluation jobs ignore it, because the operator starts them by hand on
-        // their own recordings to compare cloud engines.
-        if job.origin != Some(JobOrigin::OperatorEval) {
-            self.privacy
-                .check(&job.request.kind, job.engine.local)
-                .map_err(outcome::refusal)?;
-        }
+        self.privacy
+            .check(&job.request.kind, job.engine.local)
+            .map_err(outcome::refusal)?;
         let routing = self.routing(tool.as_ref());
         let key = (
             job.request.kind.clone(),

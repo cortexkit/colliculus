@@ -109,7 +109,8 @@ impl Observations {
         self.retry_release(release).await;
     }
 
-    /// Recovery attempts one bounded finish before admitting callers; retries run in background.
+    /// Sends the finish once. The caller decides whether to wait for it; retry_release
+    /// goes on from there.
     pub(super) async fn begin_release(
         &self,
         record: &Record,

@@ -9,7 +9,8 @@ Call `media` with `action: "models"` and a `kind`: `image`, `video`, `speech`,
 or `transcription` when enabled.
 It returns `{kind, models}`. Each model has `provider`, `model`, `local`, `limits` and
 `prices`; a speech model also has `voices`, and a video model has `durations_s`,
-the only clip lengths it makes. `typical_output` is an example that the model
+the only clip lengths it makes. A transcription model lists the kinds of file
+it reads as `formats`. `typical_output` is an example that the model
 accepts. Use the reported limits and supported values, not guesses about what a
 provider accepts. Omit optional fields when
 you want the engine's default.
@@ -31,13 +32,22 @@ voices are not offered. Supply only supported dimensions and formats. An
 image batch is one task with one job per image. Do not send arguments from
 another action or kind.
 
+A transcription model reads audio files. Only `speechmatics` `enhanced` and
+`revai` `machine` also read a video file, and only MP4 (`video/mp4`). For any
+other model or kind of video, save the sound as an audio file first. A file that
+the model can't read is refused with the kinds it takes in `detail.formats`.
+
+The names of Fonsos, projects and modules go along with a transcription if the
+model takes such hints and the person's privacy settings allow it.
+
 ## Cost
 
 A priced model lists `est_cost_nanos` and `max_cost_nanos` for a typical
 output: one image, a five-second video without audio, 1,000 characters of
 speech, or one minute of transcription. Amounts are US nanodollars (1 USD = 10⁹).
 Your request costs more or less as its count, duration or text length differs
-from that. Use `action: "status"` to see the amounts for your actual request.
+from that. A transcription model whose prices have `keyterms` costs its higher
+price when names go along. Use `action: "status"` to see the amounts for your actual request.
 
 - Most engines bill exactly what the request fixes (images, seconds of video,
   characters of text), so the maximum equals the estimate.

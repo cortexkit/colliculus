@@ -2,7 +2,10 @@ use super::*;
 
 use std::collections::BTreeMap;
 
-use cortexkit_role_media::jobs::TranscribeOutput;
+use cortexkit_role_media::{
+    bias::{BiasLimit, BiasTerm, BiasUnit, MediaPrivacy, PrivacyRule},
+    jobs::TranscribeOutput,
+};
 
 const OWN: &str = "art_0000000000000030";
 const FOREIGN: &str = "art_0000000000000031";
@@ -89,6 +92,32 @@ impl AudioPeer {
             })));
         }
         Ok(file.bytes[offset..offset + length].to_vec())
+    }
+}
+
+/// What the name list of the ordering Fonso answers.
+#[derive(Default)]
+pub(super) enum Hints {
+    #[default]
+    Refused,
+    Silent,
+    Terms(Vec<BiasTerm>),
+}
+
+#[async_trait]
+impl ContextService for Fake {
+    async fn spelling_hints(&self, agent_id: &str) -> Result<Vec<BiasTerm>, Refusal> {
+        assert_eq!(agent_id, "fixture-alfonso");
+        self.event("spelling_hints");
+        let terms = match &*self.hints.lock().unwrap() {
+            Hints::Refused => Err(internal_error("no directory")),
+            Hints::Silent => Ok(None),
+            Hints::Terms(terms) => Ok(Some(terms.clone())),
+        }?;
+        match terms {
+            Some(terms) => Ok(terms),
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -387,6 +416,109 @@ async fn transcription_requires_the_runtime_read_capability() {
     let (error, _) = f.head("media", args(OWN)).await;
     assert_eq!(error.as_deref(), Some("artifact_unavailable"));
     assert_eq!(f.events(), ["catalog"]);
+    assert_eq!(f.rows(), 0);
+}
+
+/// An engine that takes two names and has a price only with or only without them.
+fn name_engine(keyterms: &str) -> (Fixture, Value) {
+    let (provider, model) = ("assemblyai", "assemblyai-stt-3-7");
+    let engine = Engine::new(
+        Kind::Transcribe,
+        provider.into(),
+        model.into(),
+        false,
+        vec!["audio/wav".into()],
+        LatencyClass::Interactive,
+    )
+    .with_bias_limit(BiasLimit::new(BiasUnit::Phrase, 2));
+    let rate = format!("rate.input_audio.per_second.keyterms.{keyterms}");
+    let f = Fixture::for_engine(
+        engine,
+        true,
+        Some((
+            rate.as_str(),
+            Rate {
+                units: 1_000,
+                exponent: 9,
+                per: 1,
+            },
+        )),
+        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+    );
+    f.fake.audio.read_capable.store(true, Ordering::SeqCst);
+    f.fake.audio.set(OWN, "audio/wav", silent_wav(16_000));
+    let args = json!({"action":"generate","kind":"transcription","provider":provider,
+        "model":model,"artifact_id":OWN});
+    (f, args)
+}
+
+fn names() -> Hints {
+    let term = |text: &str, weight| BiasTerm::new(text.into(), weight);
+    Hints::Terms(vec![
+        term("Aster", 1.0),
+        term("Garden", 0.8),
+        term("Beryl", 0.4),
+    ])
+}
+
+#[tokio::test]
+async fn a_transcript_is_priced_and_sent_with_the_names_its_engine_takes() {
+    let (mut f, args) = name_engine("on");
+    *f.fake.hints.lock().unwrap() = names();
+    let _jobs = f.attach_lane();
+    let (error, accepted) = f.head("media", args).await;
+    assert_eq!(error, None, "{accepted}");
+    let task = accepted["task_id"].as_str().unwrap();
+    let sent = json!({"terms":[{"text":"Aster","weight":1.0},{"text":"Garden","weight":0.8}]});
+    assert_eq!(record(&f.fake.store, task).unwrap()["input"]["bias"], sent);
+    assert_eq!(f.fake.requests.lock().unwrap()[0].est_cost_nanos, 1_000);
+    // The names are those that the approved price was for, whatever they are now.
+    *f.fake.hints.lock().unwrap() = Hints::Refused;
+    f.tick(0).await;
+    let (_, request) = child(&f, task).expect("approved transcript did not queue");
+    assert_eq!(request["input"]["bias"], sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transcript_goes_ahead_without_names_that_are_late_missing_or_private() {
+    for (hints, private) in [
+        (Hints::Refused, false),
+        (Hints::Silent, false),
+        (Hints::Terms(vec![]), false),
+        (names(), true),
+    ] {
+        let (mut f, args) = name_engine("off");
+        *f.fake.hints.lock().unwrap() = hints;
+        let mut config = Config::default();
+        config.privacy.insert(
+            Kind::Transcribe,
+            PrivacyRule::new(MediaPrivacy::RemoteAllowed, !private),
+        );
+        let _jobs = f.attach_lane_with_config(config);
+        let (error, accepted) = f.head("media", args).await;
+        assert_eq!(error, None, "{accepted}");
+        let task = accepted["task_id"].as_str().unwrap();
+        assert!(record(&f.fake.store, task).unwrap()["input"]
+            .get("bias")
+            .is_none());
+        let asked = f.events().contains(&"spelling_hints".to_owned());
+        assert_eq!(asked, !private);
+    }
+}
+
+#[tokio::test]
+async fn a_file_of_the_wrong_kind_is_refused_with_the_kinds_that_work() {
+    // It is over the size limit as well, but a smaller video wouldn't help.
+    let f = fixture(vec![], Some(43));
+    f.fake.audio.set(OWN, "video/mp4", vec![0; 64]);
+    let (error, detail) = f.head("media", args(OWN)).await;
+    assert_eq!(error.as_deref(), Some("invalid_params"));
+    assert_eq!(
+        detail,
+        json!({"retryable":false,"field":"artifact_id","formats":["audio/wav","audio/L16"]})
+    );
+    // Only its description was read.
+    assert_eq!(f.fake.audio.reads.lock().unwrap().len(), 1);
     assert_eq!(f.rows(), 0);
 }
 

@@ -338,6 +338,7 @@ struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
     changed: watch::Sender<usize>,
     result: Mutex<PublishResult>,
+    unannounced: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Publisher {
@@ -346,12 +347,17 @@ impl Default for Publisher {
             calls: Mutex::default(),
             changed: watch::channel(0).0,
             result: Mutex::new(PublishResult::Accepted),
+            unannounced: Default::default(),
         }
     }
 }
 
 #[async_trait]
 impl EngineSetPublisher for Publisher {
+    fn unannounced(&self) -> bool {
+        self.unannounced.load(Ordering::Acquire)
+    }
+
     async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
         let count = {
             let mut calls = self.calls.lock().unwrap();
@@ -1423,6 +1429,78 @@ async fn health_names_each_undeclared_engine_and_why() {
         )),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn an_unannounced_call_model_is_declared_again_though_the_engines_are_the_same() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai")]);
+    f.sets.initialize().await.unwrap();
+    f.sets.recompute().await.unwrap();
+    assert!(f.publisher.calls.lock().unwrap().is_empty());
+    f.publisher.unannounced.store(true, Ordering::Release);
+    f.sets.recompute().await.unwrap();
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_engine_never_tried_is_named_and_one_switched_off_is_not_offered() {
+    let f = Fixture::new();
+    f.keys(vec![key("openai"), key("google")]);
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let (openai, google) = (&f.rows[0], &f.rows[1]);
+    let id = |row: &EngineRow| format!("{}/{}", row.engine.provider, row.engine.model);
+    let health = async || handler.health().await.detail.unwrap();
+    let new = format!("; not tried yet: {}, {}", id(openai), id(google));
+    let detail = health().await;
+    assert!(detail.contains(&new), "{detail}");
+    assert!(!detail.contains("unavailable"), "{detail}");
+
+    let sql = |sql: &str| {
+        let store = f.store.lock().unwrap();
+        store.connection().execute_batch(sql).unwrap();
+    };
+    for (row, proven, unreadable_in) in [
+        (openai, 1, "NULL".to_owned()),
+        // Every crate here has the same version.
+        (google, 0, format!("'{}'", env!("CARGO_PKG_VERSION"))),
+    ] {
+        sql(&format!(
+            "INSERT INTO engine_trials(provider,model,proven,unreadable_in)
+             VALUES ('{}','{}',{proven},{unreadable_in})",
+            row.engine.provider, row.engine.model
+        ));
+    }
+    // Refused at once, also before the declaration has changed.
+    let refused = handler
+        .dispatch(
+            "direct",
+            "media.submit",
+            submission("invented-job", google),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "engine_unavailable");
+    assert_eq!(refused.detail.members["reason"], "unreadable_reply");
+    f.sets.recompute().await.unwrap();
+    assert_eq!(
+        *f.publisher.calls.lock().unwrap(),
+        [vec![openai.engine.clone()]]
+    );
+    let detail = health().await;
+    assert!(
+        detail.contains(&format!("{} unavailable: {SWITCHED_OFF}", id(google))),
+        "{detail}"
+    );
+    assert!(!detail.contains("not tried yet"), "{detail}");
+
+    sql("UPDATE engine_trials SET unreadable_in='another-version' WHERE proven=0");
+    f.sets.recompute().await.unwrap();
+    let snapshot = f.sets.snapshot().unwrap();
+    assert_eq!(snapshot.runnable.len(), 2);
+    assert!(snapshot.untried.is_empty());
 }
 
 /// The health count follows the live engine set. An engine the catalog

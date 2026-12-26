@@ -796,12 +796,11 @@ fn live_manifest_matches_the_static_manifest_for_agent_tools() {
     );
 }
 
-/// Recovery's owner hooks in call order, without the background describe.
-const OWNER_HOOKS: [&str; 5] = [
+/// Recovery's owner hooks in call order, without what goes on in the background.
+const OWNER_HOOKS: [&str; 4] = [
     "jobs.startup",
     "usage.startup",
     "routing.startup",
-    "routing.settle",
     "objects.startup",
 ];
 
@@ -811,37 +810,40 @@ fn owner_hooks(recording: &Recording) -> Vec<String> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|call| *call != "routing.describe")
+        .filter(|call| !["routing.describe", "routing.settle"].contains(&call.as_str()))
         .cloned()
         .collect()
 }
 
 fn describes(recording: &Recording) -> usize {
-    recording
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|call| *call == "routing.describe")
-        .count()
+    count(recording, "routing.describe")
+}
+
+fn count(recording: &Recording, name: &str) -> usize {
+    let calls = recording.calls.lock().unwrap();
+    calls.iter().filter(|call| *call == name).count()
 }
 
 #[tokio::test]
-async fn recovery_orders_owner_hooks_and_describes_routing_in_the_background() {
+async fn recovery_orders_owner_hooks_and_talks_to_routing_in_the_background() {
     let recording = Arc::new(Recording::default());
     let handler = assembly(&recording);
-    assert_eq!(handler.health().await.status, HealthStatus::Degraded);
+    let starting = handler.health().await;
+    assert_eq!(starting.status, HealthStatus::Ok);
+    assert_eq!(starting.summary.as_deref(), Some("Starting up"));
     handler.recover().await.unwrap();
     assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
-    assert_eq!(handler.health().await.status, HealthStatus::Ok);
+    // Ready, although routing hasn't heard yet how the last process ended.
+    assert_eq!(count(&recording, "routing.settle"), 0);
+    assert_eq!(handler.health().await.summary, None);
     // Routing's describe is learned in the background, apart from the hooks.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while describes(&recording) == 0 {
+        while describes(&recording) == 0 || count(&recording, "routing.settle") == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the background describe must land");
+    .expect("the describe and the reports must follow in the background");
     assert_eq!(describes(&recording), 1);
     assert_eq!(owner_hooks(&recording), OWNER_HOOKS);
 }
@@ -870,7 +872,8 @@ async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
         let handler = assembly(&recording);
         assert!(handler.recover().await.is_err());
         assert_eq!(owner_hooks(&recording), OWNER_HOOKS[..=index]);
-        assert_eq!(handler.health().await.status, HealthStatus::Degraded);
+        let summary = handler.health().await.summary;
+        assert_eq!(summary.as_deref(), Some("Starting up"));
     }
 }
 

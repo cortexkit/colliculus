@@ -302,6 +302,37 @@ async fn each_build_locates_the_current_session_and_reads_exact_magic_context_pa
 }
 
 #[tokio::test]
+async fn a_call_starts_with_as_many_summary_tokens_as_its_model_has_room_for() {
+    for (model, tokens) in [
+        ("openai/gpt-live-1.2", 16_384),
+        ("google/gemini-live-1", 8_192),
+    ] {
+        let fake = RecordingContextInputs::new();
+        directory(&fake, 1);
+        fake.script("runner_head.locate", vec![Ok(head("head-one"))]);
+        fake.script("context.summaries", vec![Ok(summaries())]);
+        let config = crate::config::Config {
+            call_model: model.into(),
+            ..Default::default()
+        };
+        with_inputs(Arc::new(fake.clone()), Arc::new(FixedClock), &config)
+            .for_agent(
+                "reserved:callosum",
+                ContextRequest::new("agent".into(), PackPurpose::Front),
+            )
+            .await
+            .unwrap();
+        let calls = fake.calls();
+        let read = calls
+            .iter()
+            .find(|call| call.method == "context.summaries")
+            .unwrap();
+        assert_eq!(read.params["budget_tokens"], tokens, "{model}");
+        assert_eq!(read.params["newest"], 4);
+    }
+}
+
+#[tokio::test]
 async fn refused_head_on_fresh_and_previously_ranked_builds_never_reuses_magic_context() {
     for code in ["no_head", "not_on_runner"] {
         let fake = RecordingContextInputs::new();

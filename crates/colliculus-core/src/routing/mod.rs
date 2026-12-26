@@ -73,6 +73,8 @@ pub trait RoutingService: Send + Sync {
     ) -> Result<ObserveDelivery, Refusal> {
         Err(not_implemented("route.account_observe"))
     }
+    /// Save which admissions of the last process routing has to be told about,
+    /// without telling it yet: `settle` does that.
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("routing.startup"))
     }

@@ -21,7 +21,6 @@ use cortexkit_role_budget::{
     WithdrawReply, WithdrawRequest, CONTRACT, RELEASE, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
-    bias::BiasTerm,
     describe::{Engine, Kind},
     errors::Refusal,
     jobs::{JobInput, SubmitRequest},
@@ -269,11 +268,14 @@ pub(crate) fn engine_row(kind: &Kind, provider: &str, model: &str) -> Option<&'s
     })
 }
 
-pub(crate) fn job_price_selectors(
-    engine: &Engine,
-    input: &JobInput,
-    terms: &[BiasTerm],
-) -> BTreeMap<String, String> {
+/// The price variant of a job. Names that go along can make it dearer; if privacy
+/// strips them before it is sent, having held the higher price is safe.
+pub(crate) fn job_price_selectors(engine: &Engine, input: &JobInput) -> BTreeMap<String, String> {
+    let terms = match input {
+        JobInput::Transcribe(input) => input.bias.as_ref().map(|bias| bias.terms.as_slice()),
+        _ => None,
+    }
+    .unwrap_or_default();
     engine_row(&engine.kind, &engine.provider, &engine.model).map_or_else(BTreeMap::new, |row| {
         price_selectors(row.family, input, terms)
     })
@@ -285,13 +287,7 @@ fn estimate_job(
     request: &SubmitRequest,
     ms: Option<u64>,
 ) -> Option<u64> {
-    // At reservation time the names may still be present. If privacy strips
-    // them before dispatch, holding the higher AssemblyAI keyterms price is safe.
-    let terms = match &request.input {
-        JobInput::Transcribe(input) => input.bias.as_ref().map(|bias| bias.terms.as_slice()),
-        _ => None,
-    };
-    let selectors = job_price_selectors(engine, &request.input, terms.unwrap_or_default());
+    let selectors = job_price_selectors(engine, &request.input);
     estimate_job_with_selectors(entry, engine, request, ms, &selectors)
 }
 

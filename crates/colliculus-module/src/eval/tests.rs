@@ -452,14 +452,15 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
 }
 
 #[tokio::test]
-async fn evaluation_runs_on_cloud_engines_while_the_persons_audio_stays_on_their_devices() {
+async fn an_evaluation_is_refused_while_the_persons_audio_stays_on_their_devices() {
     let fixture = Fixture::with_media(false, vec![], MediaPrivacy::LocalOnly).await;
-    let id = fixture.start().await;
-    let status = fixture.finished(&id).await;
-    assert_eq!(status["state"], "done", "{status}");
-    assert_eq!(status["clips_done"], 4);
+    let started = fixture
+        .call("direct", "colliculus.eval_start", fixture.start_params())
+        .await;
+    assert_eq!(started.unwrap_err(), "privacy_local_only");
+    assert!(!fixture.directory.path().join("results.tsv").exists());
 
-    // The exception is the evaluation's own: the same caller can't submit a job.
+    // Nor does a request that says it belongs to an evaluation get through.
     let admitted = fixture.peer.calls().len();
     let media = wav();
     let submit = json!({
@@ -479,6 +480,9 @@ async fn evaluation_runs_on_cloud_engines_while_the_persons_audio_stays_on_their
     assert_eq!(refused(plain).await, "privacy_local_only");
     assert_eq!(refused(submit).await, "invalid_params");
     assert_eq!(fixture.peer.calls().len(), admitted);
+    for model in ["model-a", "model-b"] {
+        assert!(fixture.engine.engine_inputs(model).is_empty());
+    }
     fixture.handler.shutdown().await.unwrap();
 }
 

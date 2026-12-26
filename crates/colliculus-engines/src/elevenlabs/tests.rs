@@ -613,6 +613,7 @@ async fn documented_character_limit_accepts_multibyte_text_at_submit() {
     fact.local = true;
     let mut store = Store::in_memory().unwrap();
     store.migrate(colliculus_core::jobs::migrations()).unwrap();
+    store.migrate(colliculus_core::usage::migrations()).unwrap();
     store
         .migrate(colliculus_core::objects::migrations())
         .unwrap();

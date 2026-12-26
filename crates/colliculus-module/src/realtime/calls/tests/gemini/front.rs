@@ -270,7 +270,7 @@ async fn gemini_front_pins_system_instruction_silent_seed_and_tools() {
     for (method, params) in [
         (
             "context.summaries",
-            json!({"session": {"harness": "invented-harness", "session": "invented-head"}, "budget_tokens": 4096, "newest": 4}),
+            json!({"session": {"harness": "invented-harness", "session": "invented-head"}, "budget_tokens": 8192, "newest": 4}),
         ),
         (
             "context.recent",

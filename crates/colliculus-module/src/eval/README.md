@@ -81,9 +81,9 @@ With `bias: true`, `bias.txt` must contain one comma-separated line of terms.
 Terms are trimmed, empty entries are dropped, and each term has weight 1.0.
 A missing file or no remaining terms receives `eval_invalid_set`. Operator
 evaluation can send these terms regardless of the feature's `bias_remote` setting
-so that the operator can compare runs with and without names. It also sends the
-recordings to cloud engines when the feature's `media` setting is `local_only`,
-because the operator starts it by hand on their own recordings. Jobs submitted
+so that the operator can compare runs with and without names. While the
+feature's `media` setting is `local_only`, `colliculus.eval_start` receives
+`privacy_local_only`, because every evaluated engine runs in the cloud. Jobs submitted
 through `media.submit` send audio and names to local engines, and to cloud
 engines only if the feature's privacy rule allows it. In both cases the engine's
 `bias_limit` caps the terms, and `BiasApplied` records used/dropped counts.

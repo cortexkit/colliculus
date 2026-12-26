@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
 mod feed;
+mod trials;
 
 struct TestClock;
 impl Clock for TestClock {

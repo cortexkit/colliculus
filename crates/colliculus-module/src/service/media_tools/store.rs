@@ -6,6 +6,7 @@ use std::{
 use colliculus_core::{
     jobs::JobReaders,
     store::{Migration, Store},
+    usage::trials,
 };
 use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_media::{
@@ -454,6 +455,13 @@ impl Tasks {
             next = Some(next.map_or(due, |next| next.min(due)));
         }
         Ok(next)
+    }
+
+    /// Whether the engine is off because its replies can't be read. Without a
+    /// provider this asks for any engine of that model.
+    pub fn switched_off(&self, provider: Option<&str>, model: &str) -> Result<bool, Code> {
+        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        trials::switched_off(store.connection(), provider, model).map_err(|_| Code::TaskUnavailable)
     }
 
     /// Whether everything unfinished in this store may have been finished, and

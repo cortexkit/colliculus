@@ -191,7 +191,8 @@ impl MediaTools {
     }
 
     fn binding(&self, task: &Task) -> Result<EngineBinding, Code> {
-        self.bindings
+        let binding = self
+            .bindings
             .read()
             .map_err(|_| Code::TaskUnavailable)?
             .iter()
@@ -201,8 +202,16 @@ impl MediaTools {
                     && binding.engine.model == task.model
                     && binding.engine.local != task.priced
             })
-            .cloned()
-            .ok_or(Code::PinUnavailable)
+            .cloned();
+        // The declaration still has the engine for a moment after the job whose
+        // reply switched it off.
+        let provider = binding
+            .as_ref()
+            .map(|binding| binding.engine.provider.as_str());
+        if self.tasks.switched_off(provider, &task.model)? {
+            return Err(Code::EngineSwitchedOff);
+        }
+        binding.ok_or(Code::PinUnavailable)
     }
 
     fn check_send(&self, task: &Task) -> Result<EngineBinding, Code> {
@@ -1186,6 +1195,7 @@ mod tests {
                         Arc::new(CatalogClient::new(self.peer.clone())),
                         crate::catalog::fake::ScriptedTrust::verified(),
                     )),
+                    context: Arc::new(colliculus_core::context::StubContext),
                 },
                 Arc::new(self.peer.clone()),
             )

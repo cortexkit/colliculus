@@ -8,11 +8,11 @@ use crate::{
     vault::{InventorySnapshot, VaultInventory, VaultService},
 };
 use async_trait::async_trait;
-use colliculus_core::jobs::EngineBinding;
+use colliculus_core::{jobs::EngineBinding, usage::trials::Trial};
 use colliculus_engines::rows::{request_url, EngineRow};
 use cortexkit_role_media::{
     describe::{Engine, Kind},
-    errors::Refusal,
+    errors::{Refusal, RefusalClass, RefusalDetail},
 };
 use serde::Serialize;
 use std::{
@@ -38,33 +38,82 @@ pub enum PublishResult {
 pub trait EngineSetPublisher: Send + Sync {
     async fn publish(&self, engines: Vec<Engine>) -> PublishResult;
     fn set_handle(&self, _handle: ModuleHandle) {}
+    /// Whether something beside the engines still has to be declared.
+    fn unannounced(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
 pub struct LivePublisher {
     handle: OnceLock<ModuleHandle>,
+    /// The chosen call model, if the settings name another one than the default.
     call_model: OnceLock<String>,
+    /// Why no declaration with the chosen call model has been accepted yet.
+    unannounced: Mutex<Option<&'static str>>,
+}
+
+const UPDATE_UNSUPPORTED: &str = "call_model_update_unsupported";
+const UPDATE_UNCONFIRMED: &str = "call_model_update_unconfirmed";
+
+/// The refusal of a call while routing would give it another model than the chosen
+/// one. `reason` is what [`LivePublisher::unannounced_call_model`] says.
+pub(super) fn call_model_refusal(reason: &'static str) -> Refusal {
+    let (mut detail, message) = if reason == UPDATE_UNSUPPORTED {
+        (
+            RefusalDetail::new(RefusalClass::Permanent),
+            "This version of CortexKit can't use the chosen call model. Update CortexKit, or choose the default call model.",
+        )
+    } else {
+        (
+            RefusalDetail::new(RefusalClass::Transient)
+                .with_retry_after_ms(UNREAD_RETRY.as_millis() as u64),
+            "The chosen call model isn't announced to AI Model Routing yet. Try again in a moment.",
+        )
+    };
+    detail.members.insert("reason".into(), reason.into());
+    Refusal::new("engine_unavailable".into(), message.into(), detail)
 }
 
 impl LivePublisher {
-    /// Managed settings arrive after HELLO. Keep the bootstrap ladder unless the
-    /// daemon acknowledges the replacement, and then retain it on every refresh.
-    pub(super) async fn activate_call_model(
-        &self,
-        call_model: &str,
-        catalog: &EngineCatalog,
-    ) -> Result<(), &'static str> {
+    /// Managed settings arrive after HELLO, which declared the default call model.
+    /// From here on every declaration names the chosen one. Until the daemon has
+    /// accepted one of them, [`EngineSets::run`] goes on trying.
+    pub(super) async fn activate_call_model(&self, call_model: &str, catalog: &EngineCatalog) {
         if call_model == DEFAULT_CALL_MODEL {
-            return Ok(());
+            return;
         }
-        match self.publish_for(catalog, call_model).await {
-            PublishResult::Accepted => {
-                let _ = self.call_model.set(call_model.to_owned());
-                Ok(())
-            }
-            PublishResult::NotSupported => Err("call_model_update_unsupported"),
-            PublishResult::Retry => Err("call_model_update_unconfirmed"),
+        let _ = self.call_model.set(call_model.to_owned());
+        *self.unannounced.lock().unwrap() = Some(UPDATE_UNCONFIRMED);
+        self.publish_catalog(catalog).await;
+        if let Some(code) = self.unannounced_call_model() {
+            tracing::warn!(
+                code,
+                "chosen call model not announced yet; calls are refused"
+            );
         }
+    }
+
+    pub(super) fn unannounced_call_model(&self) -> Option<&'static str> {
+        *self.unannounced.lock().unwrap()
+    }
+
+    async fn publish_catalog(&self, catalog: &EngineCatalog) -> PublishResult {
+        let call_model = self
+            .call_model
+            .get()
+            .map_or(DEFAULT_CALL_MODEL, String::as_str);
+        let result = self.publish_for(catalog, call_model).await;
+        // The daemon keeps what it accepted, so a later failure changes nothing.
+        let mut unannounced = self.unannounced.lock().unwrap();
+        if unannounced.is_some() {
+            *unannounced = match result {
+                PublishResult::Accepted => None,
+                PublishResult::NotSupported => Some(UPDATE_UNSUPPORTED),
+                PublishResult::Retry => Some(UPDATE_UNCONFIRMED),
+            };
+        }
+        result
     }
 
     async fn publish_for(&self, catalog: &EngineCatalog, call_model: &str) -> PublishResult {
@@ -88,14 +137,13 @@ impl EngineSetPublisher for LivePublisher {
         let _ = self.handle.set(handle);
     }
 
+    fn unannounced(&self) -> bool {
+        self.unannounced_call_model().is_some()
+    }
+
     async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
-        self.publish_for(
-            &EngineCatalog::from_engines(engines),
-            self.call_model
-                .get()
-                .map_or(DEFAULT_CALL_MODEL, String::as_str),
-        )
-        .await
+        self.publish_catalog(&EngineCatalog::from_engines(engines))
+            .await
     }
 }
 
@@ -123,6 +171,8 @@ pub struct EngineSetSnapshot {
     /// the first reason found, so an operator can tell from health alone why an
     /// engine is missing from the declaration.
     pub unavailable: Vec<(String, &'static str)>,
+    /// The runnable engines that were never used on this computer.
+    pub untried: Vec<String>,
 }
 
 /// Shared live inputs also remain available to checks on recovered jobs.
@@ -222,6 +272,11 @@ impl EngineSets {
         let mut runnable = Vec::new();
         let mut unpriced = Vec::new();
         let mut unavailable = Vec::new();
+        let mut untried = Vec::new();
+        let trials = self
+            .catalog
+            .trials()
+            .map_err(|_| internal_error("engine trials unavailable"))?;
         let trust = self.catalog.trust();
         for row in &self.rows {
             // Inventory may include kinds whose operations are not served yet.
@@ -233,12 +288,18 @@ impl EngineSets {
                 ));
                 continue;
             }
-            if row.engine.local {
-                runnable.push(row.engine.clone().into());
-                continue;
-            }
             let id = format!("{}/{}", row.engine.provider, row.engine.model);
             let mut skip = |reason: &'static str| unavailable.push((id.clone(), reason));
+            let trial = trials.get(&(row.engine.provider.clone(), row.engine.model.clone()));
+            let switched_off = trial == Some(&Trial::SwitchedOff);
+            if row.engine.local {
+                if switched_off {
+                    skip(SWITCHED_OFF);
+                } else {
+                    runnable.push(row.engine.clone().into());
+                }
+                continue;
+            }
             // Without the catalog no cloud engine can run, whatever keys exist.
             if let Some(reason) = trust_reason(&trust) {
                 skip(reason);
@@ -250,6 +311,10 @@ impl EngineSets {
                 } else {
                     "no active key mapped to this provider"
                 });
+                continue;
+            }
+            if switched_off {
+                skip(SWITCHED_OFF);
                 continue;
             }
             let record = match self.catalog.record(&row.engine.provider, &row.engine.model) {
@@ -327,6 +392,9 @@ impl EngineSets {
                     engine: row.engine.clone(),
                     account_provider: account_provider.into(),
                 });
+                if trial.is_none() {
+                    untried.push(id);
+                }
             } else {
                 skip("no key allows the wire.api host");
             }
@@ -338,6 +406,7 @@ impl EngineSets {
             runnable,
             unpriced,
             unavailable,
+            untried,
         })
     }
 
@@ -346,13 +415,12 @@ impl EngineSets {
         // newer set. The facts lock itself is never held across the RPC.
         let mut unsupported = self.unsupported.lock().await;
         let snapshot = self.snapshot()?;
-        if !*unsupported
-            && *self
-                .declared
-                .read()
-                .map_err(|_| internal_error("declared facts unavailable"))?
-                != snapshot.runnable
-        {
+        let changed = *self
+            .declared
+            .read()
+            .map_err(|_| internal_error("declared facts unavailable"))?
+            != snapshot.runnable;
+        if !*unsupported && (changed || self.publisher.unannounced()) {
             let facts = snapshot
                 .runnable
                 .iter()
@@ -441,6 +509,7 @@ impl EngineSets {
     pub async fn run(&self) -> Result<(), Refusal> {
         let mut inventory = self.inventory.subscribe();
         let mut cache = self.catalog.subscribe();
+        let switched_off = self.catalog.engine_switched_off();
         let mut trust = self.catalog.trust_changes();
         trust.mark_unchanged();
         let hour = Duration::from_secs(3_600);
@@ -468,6 +537,9 @@ impl EngineSets {
                         let current = trust.borrow_and_update().clone();
                         self.recompute().await?;
                         self.refresh_for_trust(&current);
+                    }
+                    () = switched_off.notified() => {
+                        self.recompute().await?;
                     }
                     _ = hourly.tick() => self.refresh_all(),
                     _ = unread.tick() => {
@@ -499,6 +571,8 @@ impl EngineSets {
     }
 }
 
+/// Why an engine isn't offered whose replies this version can't read.
+pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and it has never given a result on this computer; it is off until Voice and Media is updated";
 const WITHDRAWN: &str = "model catalog withdrawn";
 const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
 

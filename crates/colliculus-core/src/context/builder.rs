@@ -1,4 +1,4 @@
-use super::{version, FrontParts, MagicContext, RegisteredNames};
+use super::{version, FrontParts, MagicContext, RegisteredNames, FRONT_SUMMARY_TOKENS};
 use crate::privacy::served_rules;
 use aho_corasick::AhoCorasick;
 use cortexkit_role_media::{
@@ -20,6 +20,8 @@ pub const FRONT_PACK_MAX_BYTES: usize = MESSAGE_MAX;
 pub struct ContextConfig {
     pub privacy: Privacy,
     pub pack_max_bytes: usize,
+    /// How many tokens of summaries a call may start with.
+    pub front_summary_tokens: u64,
 }
 
 impl Default for ContextConfig {
@@ -36,6 +38,7 @@ impl Default for ContextConfig {
                 ),
             ]),
             pack_max_bytes: 65536,
+            front_summary_tokens: FRONT_SUMMARY_TOKENS,
         }
     }
 }

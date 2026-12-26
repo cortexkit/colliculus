@@ -91,6 +91,7 @@ fn open(path: &std::path::Path) -> Arc<Mutex<Store>> {
     let mut store = Store::open(path).unwrap();
     store.migrate(MIGRATIONS).unwrap();
     store.migrate(crate::objects::migrations()).unwrap();
+    store.migrate(crate::usage::migrations()).unwrap();
     Arc::new(Mutex::new(store))
 }
 

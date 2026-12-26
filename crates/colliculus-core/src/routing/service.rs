@@ -836,9 +836,9 @@ impl RoutingService for Routing {
         if *stopped {
             return Ok(());
         }
-        self.reconcile(true).await?;
-        while self.fire(self.clock.now_ms()).await? {}
-        Ok(())
+        // Only saves what is owed. Settling sends it, which can take a while when
+        // routing is slow.
+        self.reconcile(true).await
     }
     async fn settle(&self) -> Result<(), Refusal> {
         let stopped = self.lease()?;

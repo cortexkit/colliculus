@@ -132,6 +132,21 @@ async fn stream_billing_reports_before_finish_and_replays_on_recovery() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_start_does_not_wait_for_a_streams_finish_report() {
+    let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
+    f.peers.finish.refused.store(1, Ordering::SeqCst);
+    let mut call = f.open().await;
+    end(&f, &mut call).await;
+    f.streams.shutdown().await;
+    let sent = f.releases();
+    f.streams.recover().await.unwrap();
+    assert_eq!(f.releases(), sent);
+    turns().await;
+    assert_eq!(f.releases(), sent + 1);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stream_billing_observe_timeout_or_refusal_keeps_finish_bounded() {
     for silent in [false, true] {
         let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));

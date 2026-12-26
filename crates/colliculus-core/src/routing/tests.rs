@@ -239,7 +239,10 @@ impl Fixture {
             self.retry,
         );
         self.jobs.startup().await.unwrap();
+        let before = self.peer.recording.calls();
         self.routing.startup().await.unwrap();
+        // The module is ready before routing has to answer anything.
+        assert_eq!(self.peer.recording.calls(), before);
         self.routing.settle().await.unwrap();
     }
     fn row(&self) -> Value {
@@ -779,6 +782,7 @@ async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
         store.migrate(migrations()).unwrap();
         store.migrate(crate::jobs::migrations()).unwrap();
         store.migrate(crate::objects::migrations()).unwrap();
+        store.migrate(crate::usage::migrations()).unwrap();
         let store = Arc::new(Mutex::new(store));
         let peer = Arc::new(Peer::default());
         let clock = Arc::new(PeerClock(peer.recording.clone()));
@@ -1183,6 +1187,7 @@ async fn an_admission_without_a_job_goes_once_its_release_is_settled() {
     assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 1));
 
     f.routing.startup().await.unwrap();
+    f.routing.settle().await.unwrap();
     let next = f.submit(true).await.unwrap();
     f.jobs
         .cancel(

@@ -288,7 +288,7 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
         expected_consumer_slot()
     );
 
-    let publisher = LivePublisher::default();
+    let publisher = Arc::new(LivePublisher::default());
     publisher.set_handle(handle.clone());
     let applied = Applied::default();
     let view = |effective| {
@@ -308,7 +308,13 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
             gemini()
         },
         |config| async {
-            let handler = assembly(&recording).with_call_model(config.call_model);
+            let handler = Handler::with_realtime(
+                recording_services(&recording, Arc::new(SystemClock)),
+                crate::describe::EngineCatalog::default(),
+                crate::realtime::Lane::new(std::num::NonZeroUsize::MIN),
+                recording.clone(),
+            )
+            .with_call_model(config.call_model);
             handler
                 .recover_managed(handle, &publisher, &catalog)
                 .await
@@ -355,11 +361,28 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
     } else {
         assert_eq!(health.status, HealthStatus::Ok);
     }
-
-    let expected = if matches!(scenario, CallModelUpdate::Accepted) {
-        expected_gemini_consumer_slot("google/gemini-live-1")
+    // This module has no calls to give, but says so only when it gets that far.
+    let token = || async {
+        let request = json!({"call_id":"invented-call", "agent_id":"invented-agent",
+            "purpose":"voice_front", "model":"gpt-live-transcribe",
+            "decision_id":"invented-decision"});
+        running
+            .dispatch("owner", "realtime.token", request, None)
+            .await
+            .unwrap_err()
+    };
+    let refused = token().await;
+    if let Some(code) = expected_health_code {
+        assert_eq!(refused.code, "engine_unavailable");
+        assert_eq!(refused.detail.members["reason"], code);
     } else {
+        assert_eq!(refused.code, "unsupported");
+    }
+
+    let expected = if matches!(scenario, CallModelUpdate::Default) {
         expected_consumer_slot()
+    } else {
+        expected_gemini_consumer_slot("google/gemini-live-1")
     };
     let live = serde_json::to_value(running.manifest().unwrap()).unwrap();
     assert_eq!(live["role_declarations"]["routing/v1"], expected);
@@ -392,8 +415,11 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
             .await;
         });
         assert_eq!(result, PublishResult::Accepted);
+        assert_eq!(running.health().await.status, HealthStatus::Ok);
+        assert_eq!(token().await.code, "unsupported");
     } else {
         assert_eq!(publisher.publish(vec![]).await, PublishResult::NotSupported);
+        assert_eq!(token().await.code, "engine_unavailable");
     }
     drop(stream);
     serving.await.unwrap().unwrap();
@@ -410,12 +436,12 @@ async fn managed_gemini_call_model_updates_before_ready_and_survives_refresh() {
 }
 
 #[tokio::test]
-async fn managed_call_model_stays_on_default_when_catalog_updates_are_unsupported() {
+async fn calls_are_refused_while_the_chosen_model_cannot_be_announced() {
     managed_call_model_start(CallModelUpdate::Unsupported).await;
 }
 
 #[tokio::test]
-async fn managed_call_model_stays_on_default_when_catalog_update_is_refused() {
+async fn calls_are_refused_until_the_chosen_model_is_announced() {
     managed_call_model_start(CallModelUpdate::Refused).await;
 }
 
@@ -1901,7 +1927,7 @@ async fn supervised_startup(approval_pending: bool) {
         "config.get"
     );
     let starting = health(&mut module).await;
-    assert_eq!(starting["status"], "degraded");
+    assert_eq!(starting["status"], "ok");
     assert_eq!(starting["summary"], "Starting up");
     let early_bind = bind_reply(&mut module).await;
     assert_eq!(early_bind.header.ty, FrameType::Error);
@@ -2285,7 +2311,7 @@ async fn health_check_includes_startup_summary_and_omits_it_when_ready() {
     let (_handle, mut stream, serving, _) = serve_handler(handler.clone(), &[]).await;
 
     let report = health(&mut stream).await;
-    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["status"], "ok");
     assert_eq!(report["summary"], "Starting up");
 
     handler.recover().await.unwrap();
