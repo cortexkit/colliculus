@@ -10,6 +10,7 @@ use std::{
 };
 
 use colliculus_core::{
+    budget::Attribution,
     clock::Clock,
     jobs::EngineBinding,
     privacy::MediaRules,
@@ -74,6 +75,7 @@ pub struct Streams {
     inputs: StreamInputs,
     privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
+    budget_gate: tokio::sync::Mutex<()>,
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
@@ -155,6 +157,7 @@ impl Streams {
         Self {
             injected: None,
             budget: Default::default(),
+            budget_gate: Default::default(),
             objects: colliculus_core::objects::Objects::new(
                 inputs.store.clone(),
                 inputs.clock.clone(),
@@ -175,9 +178,10 @@ impl Streams {
         principal: &str,
         request: StreamRequest,
         lane: &Lane,
+        attribution: Attribution,
     ) -> Result<StreamCall, Refusal> {
         let key = (principal.to_owned(), request.stream_id.clone());
-        let result = self.open_inner(principal, request, lane);
+        let result = self.open_inner(principal, request, lane, attribution);
         if result.is_err() {
             self.close_pending(&key);
         }
@@ -189,6 +193,7 @@ impl Streams {
         principal: &str,
         request: StreamRequest,
         lane: &Lane,
+        attribution: Attribution,
     ) -> Result<StreamCall, Refusal> {
         cortexkit_role_media::check_caller_id(&request.stream_id, "stream_id")
             .map_err(|_| invalid("stream_id"))?;
@@ -299,6 +304,7 @@ impl Streams {
             let result = service
                 .run(worker::Run {
                     routing_failure: None,
+                    attribution,
                     budget_cost,
                     budget_hold: None,
                     segments: Vec::new(),

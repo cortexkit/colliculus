@@ -1,10 +1,10 @@
 use super::sqlite::{db, storage};
 use crate::{
-    budget::{self, Attribution, Budget, LiveHold, SpendCheck},
+    budget::{self, Budget, LiveHold, SpendCheck},
     clock::Clock,
     store::Store,
 };
-use cortexkit_role_media::errors::Refusal;
+use cortexkit_role_media::{errors::Refusal, jobs::SubmitRequest};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -12,6 +12,9 @@ use std::sync::Mutex;
 
 const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// What makes a question the same one when it is asked again. It holds what the person
+/// approves on the card, and nothing that a later attempt has to renew: above all not
+/// the routing decision, which is good for ten minutes only.
 pub struct PendingKey<'a> {
     operation: &'static str,
     principal: &'a str,
@@ -43,19 +46,38 @@ impl PendingBudget {
 }
 
 impl<'a> PendingKey<'a> {
-    pub fn new(
+    pub(super) fn job(principal: &'a str, request: &'a SubmitRequest) -> Result<Self, Refusal> {
+        Self::new(
+            "media.submit",
+            principal,
+            &request.client_job_id,
+            &(&request.kind, &request.model, &request.input),
+        )
+    }
+
+    /// An app starts each attempt at a call or a dictation under a new id, so nothing
+    /// ties an approval to one of them. It belongs to the next attempt of this caller
+    /// with this agent and model.
+    pub fn live(
         operation: &'static str,
         principal: &'a str,
-        caller_id: &'a str,
-        request: &impl Serialize,
-        scope: &Attribution,
+        agent_id: Option<&str>,
+        model: &str,
     ) -> Result<Self, Refusal> {
-        let shape = serde_json::to_vec(&(request, &scope.agent_id, &scope.project_id))
-            .map_err(|_| storage())?;
+        Self::new(operation, principal, "", &(agent_id, model))
+    }
+
+    fn new(
+        operation: &'static str,
+        principal: &'a str,
+        client_job_id: &'a str,
+        approved: &impl Serialize,
+    ) -> Result<Self, Refusal> {
+        let shape = serde_json::to_vec(approved).map_err(|_| storage())?;
         Ok(Self {
             operation,
             principal,
-            client_job_id: caller_id,
+            client_job_id,
             digest: Sha256::digest(shape).into(),
         })
     }
@@ -124,6 +146,8 @@ impl<'a> PendingKey<'a> {
         Ok(())
     }
 
+    /// Attempts with the same key have to come here one after the other. Otherwise two
+    /// of them could both use up one approval.
     pub async fn start_live(
         &self,
         store: &Mutex<Store>,

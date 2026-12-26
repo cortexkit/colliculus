@@ -1492,13 +1492,7 @@ impl Jobs {
             if let Some((call, _)) = tool {
                 call.while_open(|| Ok(()))?;
             }
-            let key = PendingKey::new(
-                "media.submit",
-                principal,
-                &request.client_job_id,
-                &request,
-                &attribution,
-            )?;
+            let key = PendingKey::job(principal, &request)?;
             let retained = {
                 let store = self.0.store.lock().map_err(|_| storage())?;
                 pending_budget::expire(&store, self.0.clock.now_ms())?;

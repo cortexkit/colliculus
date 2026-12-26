@@ -16,7 +16,10 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
     let clock = Arc::new(TestClock(AtomicU64::new(1000)));
     let f = Fixture::with_budget(clock, fake.client());
     let request = f.request().with_agent_id("untrusted-body-agent".into());
-    let mut skipped = f.streams.open("direct", request.clone(), &f.lane).unwrap();
+    let mut skipped = f
+        .streams
+        .open("direct", request.clone(), &f.lane, Attribution::default())
+        .unwrap();
     let error = (&mut skipped.answer).await.unwrap().unwrap_err();
     assert_eq!(error.code, "spend_limit_reached");
     assert_eq!(error.detail.members["card_id"], "card-stream");
@@ -25,7 +28,10 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
     assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
     assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
 
-    let mut call = f.open_with(request).await;
+    // An app starts every attempt under a new id and with a new decision.
+    let mut again = request.with_decision_id("later-decision".into());
+    again.stream_id = "second-attempt".into();
+    let mut call = f.open_with(again).await;
     f.final_text();
     f.finish();
     assert!(matches!(
@@ -34,10 +40,67 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
     ));
     let requests = fake.requests.lock().unwrap().clone();
     assert_eq!(requests[0].request_id, requests[1].request_id);
-    assert!(requests.iter().all(|request| request.agent_id.is_none()
-        && request.project_id.is_none()
-        && request.decision_id.as_deref() == Some("invented-decision")));
+    assert!(requests
+        .iter()
+        .all(|request| request.agent_id.is_none() && request.project_id.is_none()));
     assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
+    let fake = Fake::new([Verdict::Refuse { limit: limit() }]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_budget(clock, fake.client());
+    let other_asks = f.streams.budget_gate.lock().await;
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(fake.asked().is_empty());
+    drop(other_asks);
+    assert!((&mut call.answer).await.unwrap().is_err());
+    assert_eq!(fake.asked().len(), 1);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dictation_is_checked_against_the_limits_of_its_route() {
+    use crate::service::{Handler, Services};
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+
+    let fake = Fake::new([Verdict::Refuse { limit: limit() }]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let handler = Handler::new(Services {
+        calls: None,
+        streams: Some(f.streams.clone()),
+        objects: Arc::new(colliculus_core::objects::StubObjects),
+        jobs: Arc::new(colliculus_core::jobs::StubJobs),
+        usage: Arc::new(colliculus_core::usage::StubUsage),
+        context: Arc::new(colliculus_core::context::StubContext),
+        routing: f.peers.clone(),
+        clock,
+    });
+    let mut scope = ScopeStamp::new(
+        subc_protocol::Principal::Direct,
+        "invented-scope",
+        1,
+        ScopeKind::Head,
+    )
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some("invented-agent".into())));
+    scope.project_id = Some("invented-project".into());
+    let mut call = handler
+        .open_stream("direct", Some(&scope), f.request())
+        .unwrap();
+    let error = (&mut call.answer).await.unwrap().unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests[0].project_id.as_deref(), Some("invented-project"));
+    assert_eq!(requests[0].agent_id.as_deref(), Some("invented-agent"));
     f.streams.shutdown().await;
 }
 
@@ -139,7 +202,10 @@ async fn with_several_keys_dictation_asks_about_the_chosen_one_before_anything_i
                 StreamAnswer::Success(_)
             ));
         } else {
-            let mut call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+            let mut call = f
+                .streams
+                .open("direct", f.request(), &f.lane, Attribution::default())
+                .unwrap();
             let error = (&mut call.answer).await.unwrap().unwrap_err();
             assert_eq!(error.code, "spend_limit_reached");
             assert_eq!(error.detail.members["limit"]["id"], "invented-credential");

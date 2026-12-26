@@ -31,7 +31,12 @@ fn fixture(media: Option<MediaPrivacy>) -> (Fixture, Arc<Fake>) {
 #[tokio::test(start_paused = true)]
 async fn dictation_kept_on_the_devices_is_refused_before_anything_happens() {
     let (f, fake) = fixture(Some(MediaPrivacy::LocalOnly));
-    let refused = |request| f.streams.open("direct", request, &f.lane).err().unwrap();
+    let refused = |request| {
+        f.streams
+            .open("direct", request, &f.lane, Attribution::default())
+            .err()
+            .unwrap()
+    };
     let mut unknown = f.request();
     unknown.model = "another-model".into();
     let error = refused(unknown);
@@ -81,7 +86,10 @@ async fn a_finished_stream_id_is_still_refused_as_reused() {
         Kind::StreamTranscribe,
         Some(PrivacyRule::new(MediaPrivacy::LocalOnly, true)),
     );
-    let error = f.streams.open("direct", f.request(), &f.lane).err();
+    let error = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .err();
     assert_eq!(error.unwrap().code, "stream_id_reuse");
 }
 

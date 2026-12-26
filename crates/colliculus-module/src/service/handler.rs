@@ -1186,7 +1186,12 @@ impl Handler {
     ) -> Result<crate::realtime::StreamCall, Refusal> {
         crate::realtime::check_local(principal, scope)?;
         if let Some(streams) = &self.0.services.streams {
-            streams.open(principal, request, &self.0.realtime_lane)
+            streams.open(
+                principal,
+                request,
+                &self.0.realtime_lane,
+                crate::budget::attribution(scope),
+            )
         } else {
             check_id(&request.stream_id, "stream_id")?;
             let _permit = self.0.realtime_lane.acquire()?;

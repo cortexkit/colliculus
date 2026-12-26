@@ -137,6 +137,35 @@ async fn silence_after_an_open_card_approves_nothing_and_the_approval_still_coun
 }
 
 #[tokio::test]
+async fn an_approval_counts_once_for_the_same_job_under_a_new_routing_decision() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(OpenCard::default());
+    let jobs = started(&f, f.store.clone(), &owner);
+    assert_blocked(&jobs).await;
+
+    // Other work isn't what the card shows.
+    let mut other = job();
+    other.input = request("fixture-pending", Kind::Transcribe, 20).input;
+    let error = jobs.submit("alice", other).await.unwrap_err();
+    assert_eq!(error.code, "spend_limit_reached");
+
+    // The person took longer than a routing decision is good for.
+    owner.approved.store(true, Ordering::SeqCst);
+    let later = job().with_decision_id("later-decision".into());
+    let error = jobs.submit("alice", later).await.unwrap_err();
+    assert_eq!(error.code, "routing_refused");
+    owner.approved.store(false, Ordering::SeqCst);
+    assert_blocked(&jobs).await;
+
+    let asked = owner.asked.lock().unwrap();
+    let ids: Vec<_> = asked.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 4);
+    assert_ne!(ids[1], ids[0]);
+    assert_eq!(ids[2], ids[0]);
+    assert!(!ids[..3].contains(&ids[3]));
+}
+
+#[tokio::test]
 async fn an_open_card_still_blocks_a_job_whose_price_changed_since_it_was_asked() {
     for restart in [false, true] {
         for (first, later) in [(None, Some(41)), (Some(41), None), (Some(41), Some(42))] {

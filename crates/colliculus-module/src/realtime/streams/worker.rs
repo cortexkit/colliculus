@@ -4,7 +4,7 @@ use crate::{
     realtime::{admission_lapsed, audio::too_large, lapse_failure, routing_code},
 };
 use colliculus_core::{
-    budget::{self, Attribution, LiveHold},
+    budget::{self, LiveHold},
     jobs::PendingKey,
 };
 use colliculus_engines::engine::EngineFailure;
@@ -33,6 +33,7 @@ pub(super) struct Run {
     pub events: events::EventSender,
     pub _permit: Option<Permit>,
     pub routing_failure: Option<AccountObserveRequest>,
+    pub attribution: Attribution,
     pub budget_cost: Option<u64>,
     pub budget_hold: Option<LiveHold>,
 }
@@ -119,24 +120,25 @@ impl Streams {
         .with_decision_id(run.request.decision_id.as_deref().unwrap_or_default())
         .with_hold_wait_max_s(0);
         if !run.binding.engine.local && self.budget.enabled() {
-            let attribution = Attribution::default();
+            // Two dictations at once must not both use up one approval.
+            let _gate = self.budget_gate.lock().await;
             let binding = &run.binding;
             let key = self
                 .budget
                 .only_key(&binding.engine.provider, &binding.account_provider);
-            let check = attribution
+            let check = run
+                .attribution
                 .request(
                     budget::mint_request_id(),
                     run.budget_cost,
                     run.request.decision_id.clone(),
                 )
                 .with_key(key);
-            let key = PendingKey::new(
+            let key = PendingKey::live(
                 "media.stream_transcribe",
                 &run.key.0,
-                &run.key.1,
-                &run.request,
-                &attribution,
+                None,
+                &run.request.model,
             )?;
             run.budget_hold = Some(
                 match key

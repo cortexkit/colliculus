@@ -35,7 +35,10 @@ async fn stream_open_billing_reuses_id_and_recovers_before_finish() {
     let f = Fixture::with_clock(Arc::new(TestClock(AtomicU64::new(1000))));
     f.peers.failure.timed_out.store(1, Ordering::SeqCst);
     *f.adapter.open_failure.lock().unwrap() = Some(billing());
-    let mut refused = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    let mut refused = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
     assert_eq!(
         (&mut refused.answer).await.unwrap().unwrap_err().code,
         "vendor_billing"
