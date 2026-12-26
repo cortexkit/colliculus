@@ -282,7 +282,7 @@ async fn a_restart_deletes_old_jobs_and_calls_after_recovery() {
     execute(format!(
         "INSERT INTO jobs(id,principal,client_job_id,request,engine,accepted_at_ms,status,ended_at_ms,objects_linked,objects_ended)
              VALUES ('old','alice','old','{request}','{engine}',1,'cancelled',{ended},1,1);
-         INSERT INTO usage_attempts VALUES ('old',1,'old/1',CAST('{template}' AS BLOB));
+         INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES ('old',1,'old/1',CAST('{template}' AS BLOB));
          INSERT INTO realtime_ended_calls VALUES ('alice','call','{{}}',1);"
     ));
     subject.restart().await.unwrap();

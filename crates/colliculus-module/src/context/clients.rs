@@ -154,6 +154,7 @@ impl ContextInputs for SubcContextInputs {
         Ok(
             json!({"modules": catalog.modules.into_iter().map(|module| json!({
             "module_id": module.module_id, "nonce_verified": module.nonce_verified,
+            "provides": module.capabilities.map(|facts| facts.provides).unwrap_or_default(),
         })).collect::<Vec<_>>() }),
         )
     }

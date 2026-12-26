@@ -75,8 +75,11 @@ pub(crate) fn assemble_with_budget(
 pub fn assemble_with_usage_reader(
     inputs: AssemblyInputs,
     reader: String,
+    catalog: crate::peers::fake::RecordingContextInputs,
 ) -> Result<Services, Refusal> {
-    let usage = Usage::new(inputs.store.clone(), reader);
+    let usage = Usage::new(inputs.store.clone(), reader).with_reader_presence(Arc::new(
+        crate::context::UsageReaderCatalog(Arc::new(catalog)),
+    ));
     assemble_with_usage(inputs, Budget::default(), usage)
 }
 

@@ -154,7 +154,9 @@ fn services_with_options(
             .collect()
     });
     let mut services = match (fixtures.usage_reader.read().unwrap().clone(), budget) {
-        (Some(reader), None) => assemble_with_usage_reader(inputs, reader),
+        (Some(reader), None) => {
+            assemble_with_usage_reader(inputs, reader, fixtures.inputs.recording.clone())
+        }
         (None, None) => assemble(inputs),
         // Scripted-budget samples do not read the usage feed; keep its configured
         // principal separate from the spending owner used by the real supervisor.
