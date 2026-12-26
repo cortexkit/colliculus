@@ -7,6 +7,10 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
@@ -126,7 +130,8 @@ pub(crate) struct Witness {
     path: Option<PathBuf>,
     prepared: bool,
     written: Option<Mark>,
-    pub(crate) stale: bool,
+    /// Shared, because a health check reads it and must not wait for the store.
+    stale: Arc<AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_writes: bool,
 }
@@ -192,7 +197,11 @@ impl Witness {
     pub(crate) fn raised(&mut self, conn: &Connection) -> bool {
         self.prepared = true;
         self.committed(conn, true);
-        !self.stale
+        !self.stale.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn staleness(&self) -> Arc<AtomicBool> {
+        self.stale.clone()
     }
 
     pub(crate) fn committed(&mut self, conn: &Connection, log_failure: bool) {
@@ -200,7 +209,7 @@ impl Witness {
             match Mark::of(conn) {
                 Ok(mark) => self.refresh(mark, log_failure),
                 Err(_) => {
-                    self.stale = true;
+                    self.stale.store(true, Ordering::Release);
                     tracing::warn!("could not read the committed usage feed head");
                 }
             }
@@ -220,11 +229,12 @@ impl Witness {
     fn refresh(&mut self, mark: Mark, log_failure: bool) {
         let Some(path) = &self.path else { return };
         if self.written.as_ref() == Some(&mark) {
-            self.stale = false;
+            self.stale.store(false, Ordering::Release);
             return;
         }
-        self.stale = self.write(path, &mark).is_err();
-        if !self.stale {
+        let stale = self.write(path, &mark).is_err();
+        self.stale.store(stale, Ordering::Release);
+        if !stale {
             self.written = Some(mark);
         } else if log_failure {
             tracing::warn!(

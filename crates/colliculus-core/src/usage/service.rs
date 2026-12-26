@@ -19,7 +19,10 @@ use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 
 // Spending Tracker is the only module that reads and acknowledges the usage feed.
 const USAGE_READER: &str = "reserved:astrocyte";
@@ -68,6 +71,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 /// before shutdown returns, so a replacement can safely sweep the shared store.
 pub struct Usage {
     store: Arc<Mutex<Store>>,
+    witness_stale: Arc<AtomicBool>,
     reader: String,
     reader_presence: Option<Arc<dyn UsageReaderPresence>>,
     clock: Arc<dyn Clock>,
@@ -117,8 +121,14 @@ impl Usage {
     }
 
     pub fn new(store: Arc<Mutex<Store>>, usage_reader: String) -> Self {
+        let witness_stale = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .usage_witness
+            .staleness();
         Self {
             store,
+            witness_stale,
             reader: usage_reader,
             reader_presence: None,
             clock: Arc::new(SystemClock),
@@ -428,9 +438,7 @@ impl UsageService for Usage {
             .map_err(|_| storage())
     }
     fn feed_witness_stale(&self) -> bool {
-        self.store
-            .lock()
-            .map_or(true, |store| store.usage_witness.stale)
+        self.witness_stale.load(Ordering::Acquire) || self.store.is_poisoned()
     }
 
     fn bus_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
