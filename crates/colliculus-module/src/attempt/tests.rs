@@ -1318,6 +1318,16 @@ async fn object_write_refusal_preserves_billed_usage_and_vendor_request_id() {
     assert_eq!(record["failure"], serde_json::to_value(failure).unwrap());
     assert_eq!(record["measurements"], json!(measurements));
     assert_eq!(record["vendor_request_id"], "fixture-billed-request");
+    let stored = fixture
+        .services
+        .usage
+        .bus_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .unwrap();
+    assert!(!stored.incomplete);
     assert_eq!(
         fixture
             .observations()
