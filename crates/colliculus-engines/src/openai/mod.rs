@@ -35,7 +35,7 @@ fn billing_code(code: Option<&str>) -> bool {
 
 /// WebSocket error events carry a code but no HTTP status. Ordinary event
 /// errors may reject just one operation, not the credential or account.
-fn realtime_error_outcome(code: Option<&str>) -> Option<common::Outcome> {
+pub fn realtime_error_outcome(code: Option<&str>) -> Option<common::Outcome> {
     if billing_code(code) {
         Some(common::Outcome::Billing)
     } else if code == Some("rate_limit_exceeded") {
