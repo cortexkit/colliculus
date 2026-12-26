@@ -23,7 +23,7 @@ pub mod stream;
 pub(crate) mod visual;
 pub use cancel::{CancelError, CancelSlot};
 pub use cortexkit_tls::Fault;
-pub use credential::{allows_host, EngineCredential};
+pub use credential::{allows_host, may_carry_key, EngineCredential};
 pub use descriptor::{
     legacy_descriptor, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule,
     KeyDescriptor,

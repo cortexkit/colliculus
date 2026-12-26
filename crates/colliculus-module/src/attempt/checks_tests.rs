@@ -67,7 +67,7 @@ impl VaultService for Peers {
                     value: CatalogValue::Entry(CatalogEntry {
                         pricing: Default::default(),
                         decommissioned: false,
-                        wire_api: Some("http://replacement.invalid/new".into()),
+                        wire_api: Some("https://replacement.invalid/new".into()),
                         price_states: Default::default(),
                     }),
                 },
@@ -296,11 +296,18 @@ async fn host_scope_refuses_before_recheck_start_send_and_record() {
         ),
         (descriptor(Some(vec!["*.0.0.1"]), true), "host_not_allowed"),
         (descriptor(Some(vec!["0.0.1"]), true), "host_not_allowed"),
-    ];
-    for (descriptor, reason) in cases {
+    ]
+    .map(|(descriptor, reason)| ("http://127.0.0.1", descriptor, reason));
+    // An address that an older version saved may still lack the encryption.
+    let unencrypted = (
+        "http://catalog.invalid",
+        descriptor(Some(vec!["catalog.invalid"]), true),
+        "host_not_allowed",
+    );
+    for (address, descriptor, reason) in cases.into_iter().chain([unencrypted]) {
         let (runner, job, calls) = attempt(
             Some(true),
-            Some(entry(Some("http://127.0.0.1"), Some("priced"))),
+            Some(entry(Some(address), Some("priced"))),
             descriptor,
             false,
             false,
@@ -323,7 +330,7 @@ async fn request_url_is_pinned_before_vault_and_host_match_ignores_ascii_case() 
     let (runner, job, calls) = attempt(
         Some(true),
         Some(entry(
-            Some("http://catalog.invalid/prefix"),
+            Some("https://catalog.invalid/prefix"),
             Some("stated_zero"),
         )),
         descriptor(Some(vec!["CATALOG.INVALID"]), true),
@@ -334,7 +341,7 @@ async fn request_url_is_pinned_before_vault_and_host_match_ignores_ascii_case() 
     assert!(runner.send(&job).await.is_err());
     assert_eq!(
         *calls.sent.lock().unwrap(),
-        ["http://catalog.invalid/prefix/audio/transcriptions"]
+        ["https://catalog.invalid/prefix/audio/transcriptions"]
     );
     assert_eq!(calls.started.load(Ordering::SeqCst), 1);
     assert_eq!(calls.admission.load(Ordering::SeqCst), 3);

@@ -1379,10 +1379,7 @@ impl AttemptRunner {
                     ScopeMismatch::NoAuth => "no_auth",
                 })
             })?;
-        let allowed = reqwest::Url::parse(url)
-            .ok()
-            .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)));
-        if !allowed {
+        if !policy.allows_url(url) {
             return Err(scope_mismatch("host_not_allowed"));
         }
         let credential = credential.credential;

@@ -212,10 +212,7 @@ impl Streams {
                 })?;
             let url = colliculus_engines::openai::stream::websocket_url(&run.base)
                 .map_err(|error| refusal(outcome::failure(&error)))?;
-            let allowed = reqwest::Url::parse(&url)
-                .ok()
-                .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)));
-            if !allowed {
+            if !policy.allows_url(&url) {
                 return Err(scope_mismatch("host_not_allowed"));
             }
             // Asked again after the key read, and before the usage record, so

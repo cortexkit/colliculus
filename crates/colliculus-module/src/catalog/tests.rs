@@ -255,6 +255,35 @@ fn fusiforms_served_media_rows_price_every_key_their_compiled_rows_need() {
     }
 }
 
+#[test]
+fn an_address_without_encryption_is_not_taken_over() {
+    let rows = compiled_rows().unwrap();
+    let row = &rows[0];
+    for (address, expected) in [
+        (
+            "https://api.openai.com/v1",
+            Some("https://api.openai.com/v1"),
+        ),
+        ("http://api.openai.com/v1", None),
+        ("ftp://api.openai.com/v1", None),
+    ] {
+        let mut body = wire_answer(row, 123, priced());
+        let identity = format!("{}/{}", row.engine.provider, row.engine.model);
+        body["models"][&identity]["wire.api"]["value"] = json!(address);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let answer = super::decode(
+            &bytes,
+            &row.engine.provider,
+            &row.engine.model,
+            &row.rate_keys,
+        );
+        let CatalogValue::Entry(entry) = answer.unwrap().value else {
+            panic!("expected an entry");
+        };
+        assert_eq!(entry.wire_api.as_deref(), expected);
+    }
+}
+
 /// With the running catalog's own replies, not with invented prices: a call model
 /// isn't offered when one of its rates counts as unpriced.
 #[test]

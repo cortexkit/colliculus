@@ -8,7 +8,10 @@ use colliculus_core::{
     store::Store,
     usage::trials::{self, Trial},
 };
-use colliculus_engines::rows::{EngineBases, EngineRow};
+use colliculus_engines::{
+    engine::may_carry_key,
+    rows::{EngineBases, EngineRow},
+};
 use cortexkit_role_media::{
     describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
@@ -288,7 +291,12 @@ fn decode(
                         .map(str::to_owned)
                         .ok_or(CatalogError::InvalidReply)
                 })
-                .transpose()?;
+                .transpose()?
+                // Keys are sent to this address, so an unencrypted one is no address.
+                .filter(|address| {
+                    let url = reqwest::Url::parse(address).ok();
+                    url.is_none_or(|url| may_carry_key(&url))
+                });
             let mut price_states = BTreeMap::new();
             let mut pricing = catalog::Pricing::default();
             for (key, fact) in facts {

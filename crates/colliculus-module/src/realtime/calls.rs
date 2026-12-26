@@ -348,10 +348,7 @@ impl Calls {
                 crate::vault::ScopeMismatch::NoAuth => "no_auth",
             })
         })?;
-        if !reqwest::Url::parse(url)
-            .ok()
-            .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)))
-        {
+        if !policy.allows_url(url) {
             return Err(scope("host_not_allowed"));
         }
         // Callers send as soon as they have the key, so this is also the

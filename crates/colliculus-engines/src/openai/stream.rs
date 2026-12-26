@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::{
     engine::{
-        http,
+        http, may_carry_key,
         stream::{
             StreamEngine, StreamEngineReport, StreamEngineRequest, StreamSession, StreamUpdate,
         },
@@ -31,7 +31,7 @@ pub(super) mod usage;
 pub const SESSION_MODEL: &str = "gpt-realtime-2.1";
 pub const SETUP: &str = r#"{"type":"session.update","session":{"type":"realtime","model":"gpt-realtime-2.1","audio":{"input":{"transcription":{"model":"gpt-live-transcribe"},"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":false}}}}}"#;
 
-/// Keep the catalog's path prefix and port; local HTTP fakes use plain WebSockets.
+/// Keep the catalog's path prefix and port.
 pub fn websocket_url(base: &str) -> Result<String, EngineFailure> {
     let mut url = Url::parse(base).map_err(|_| failure(Outcome::MalformedReply, None))?;
     if !url.username().is_empty()
@@ -43,7 +43,7 @@ pub fn websocket_url(base: &str) -> Result<String, EngineFailure> {
     }
     let scheme = match url.scheme() {
         "https" => "wss",
-        "http" => "ws",
+        "http" if may_carry_key(&url) => "ws",
         _ => return Err(failure(Outcome::MalformedReply, None)),
     };
     url.set_scheme(scheme)

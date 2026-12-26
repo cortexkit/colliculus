@@ -205,7 +205,9 @@ fn catalog_url_and_adapter_are_stream_specific() {
     );
     for base in [
         "https://user:pass@example.invalid/v1",
-        "http://example.invalid/v1?key=invalid",
+        "https://example.invalid/v1?key=invalid",
+        "http://example.invalid/v1",
+        "ws://localhost:3141/v1",
         "file:///v1",
     ] {
         assert!(super::websocket_url(base).is_err());
