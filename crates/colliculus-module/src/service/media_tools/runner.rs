@@ -555,7 +555,7 @@ impl MediaTools {
             }
         };
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
-        let router = ScopedRoutingHandle::with_transport(
+        let router = ScopedRoutingHandle::new(
             peer,
             self.clock.clone(),
             Some(Arc::downgrade(&work)),
