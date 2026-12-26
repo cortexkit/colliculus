@@ -655,3 +655,94 @@ async fn a_served_job_is_reported_before_its_finish_only_when_the_route_offers_i
         h.no_requests();
     }
 }
+
+/// The owner of a job that its provider has accepted.
+struct AcceptedWork;
+
+#[async_trait]
+impl AdmissionWork for AcceptedWork {
+    async fn admission_state(
+        &self,
+        _: &str,
+    ) -> Result<colliculus_core::routing::AdmissionState, Refusal> {
+        Ok(colliculus_core::routing::AdmissionState::Accepted)
+    }
+
+    async fn fail_admission(
+        &self,
+        _: &str,
+        _: cortexkit_role_media::errors::Failure,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// Reports a refused key and then the end of the job, and nothing else.
+async fn last_reports(h: &mut Harness, handle: &ScopedRoutingHandle) {
+    let refused = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .account_observe(
+                    AccountObserveRequest::new("job/refused", ObserveKind::CredentialRefused)
+                        .with_admission_id("job"),
+                )
+                .await
+        }
+    });
+    let report = h.next("route.account_observe").await;
+    assert_eq!(report.params["kind"], "credential_refused");
+    assert_eq!(report.params["admission_id"], "job");
+    report.accepted();
+    assert!(refused.await.unwrap().is_ok());
+    let released = handle.enqueue_release(finish("job")).unwrap();
+    let report = h.next("route.account_observe").await;
+    assert_eq!(report.params["event_id"], "job/finished");
+    report.accepted();
+    released.await.unwrap();
+    closed_promptly(handle).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_job_outlives_its_permission_and_its_reports_still_go_out() {
+    let mut h = Harness::new();
+    let work: Arc<dyn AdmissionWork> = Arc::new(AcceptedWork);
+    let handle = ScopedRoutingHandle::new(
+        h.wire.clone(),
+        h.clock.clone(),
+        Some(Arc::downgrade(&work)),
+        RETRY_MS,
+        None,
+    );
+    h.grant(&handle, "job", 30, 50).await;
+    tick(15).await;
+    h.next("route.account_for").await.refuse("account_hold", 0);
+    tick(1_000).await;
+    while let Ok(renewal) = h.inbox.try_recv() {
+        assert_eq!(renewal.method, "route.account_for");
+    }
+    tick(60_000).await;
+    h.no_requests();
+    assert_eq!(
+        handle.live_admission("job").await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    last_reports(&mut h, &handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_from_an_earlier_process_only_reports_and_never_asks_for_a_permission() {
+    let mut h = Harness::new();
+    let handle = ScopedRoutingHandle::for_accepted_job(
+        h.wire.clone(),
+        h.clock.clone(),
+        "job",
+        "example-model",
+        // It ran out long ago.
+        grant("job", 1, 0, 0),
+    );
+    tick(60_000).await;
+    h.no_requests();
+    last_reports(&mut h, &handle).await;
+}

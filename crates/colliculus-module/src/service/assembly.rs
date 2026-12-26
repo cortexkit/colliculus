@@ -350,16 +350,22 @@ impl AdmissionWork for ManagedJobs {
         // Atomic accounting can expose terminal status while its failure
         // observation is still pending. Keep the job's routing admission until
         // that observation ends.
-        if self.runner.attempt(job).is_some() {
-            return Ok(AdmissionState::Running);
-        }
-        self.jobs.admission_state(job).await
+        let attempted = self.runner.attempt(job).is_some();
+        Ok(match self.jobs.admission_state(job).await? {
+            AdmissionState::Accepted => AdmissionState::Accepted,
+            _ if attempted => AdmissionState::Running,
+            state => state,
+        })
     }
     async fn fail_admission(&self, job: &str, failure: Failure) -> Result<(), Refusal> {
+        self.jobs.fail_admission(job, failure).await?;
+        if self.jobs.admission_state(job).await? == AdmissionState::Accepted {
+            // It goes on, and routing still wants to hear about it.
+            return Ok(());
+        }
         // A job can already be terminal from atomic accounting while its
         // observation retries still run. Stop and drain them before lapse releases.
         self.runner.interrupt_observations(job);
-        self.jobs.fail_admission(job, failure).await?;
         self.runner.reap().await?;
         if let Some(attempt) = self.runner.attempt(job) {
             self.runner.settle(&[attempt]).await;

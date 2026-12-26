@@ -1,6 +1,10 @@
 //! Attempt accounting and the durable usage feed.
 
-use crate::{jobs::ToolJobTask, objects::not_implemented, store::Migration};
+use crate::{
+    jobs::{ToolJobTask, VendorWork},
+    objects::not_implemented,
+    store::Migration,
+};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, usage::*};
 use cortexkit_role_routing::account::AccountForAnswer;
@@ -9,7 +13,7 @@ pub(crate) mod feed;
 mod service;
 pub mod trials;
 pub use service::Usage;
-pub(crate) use service::{forget_job, insert_record_in_transaction, job_entry_owed};
+pub(crate) use service::{forget_job, insert_record_in_transaction, job_entry_owed, record_ended};
 pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[cfg(test)]
@@ -83,6 +87,11 @@ pub trait UsageService: Send + Sync {
     }
     fn mark_budget_sent(&self, _job: &str) -> Result<(), Refusal> {
         Err(not_implemented("usage.mark_budget_sent"))
+    }
+    /// Remember that the provider has accepted this started attempt, so that a later
+    /// process can go on with it.
+    fn save_vendor_work(&self, _job: &str, _work: &VendorWork) -> Result<(), Refusal> {
+        Err(not_implemented("usage.save_vendor_work"))
     }
     /// Forget a started attempt that was refused before anything was sent, so
     /// that it leaves no usage entry, not even after a restart.

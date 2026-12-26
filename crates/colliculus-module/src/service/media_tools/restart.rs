@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{atomic::Ordering, MutexGuard},
+    sync::{atomic::Ordering, Arc, MutexGuard},
 };
 
 use cortexkit_role_media::{
@@ -15,12 +15,18 @@ use super::{
     codes::Code,
     delivery,
     runner::RunLane,
+    scope::ReportRoute,
     store::{PositionOutcome, Status, Task, Unreadable},
     verdict,
 };
-use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
+use crate::{
+    attempt::outcome::is_timed_out,
+    catalog::{UNCHECKED_REASON, WITHDRAWN_REASON},
+    routing::ScopedRoutingHandle,
+};
 use colliculus_core::{
-    jobs::{is_unsent, TOOL_PRINCIPAL},
+    jobs::{is_not_started, is_unsent, ToolCall, TOOL_PRINCIPAL},
+    store::Void,
     usage::trials::SWITCHED_OFF_REASON,
 };
 
@@ -30,7 +36,8 @@ const STEP_RETRY_MS: u64 = 5_000;
 /// the job's end.
 const LOOK_MS: u64 = 5_000;
 
-/// What a running task waits for, kept in memory because a restart ends its jobs.
+/// What a running task waits for, kept in memory because a start looks at every task
+/// anew.
 pub(super) struct Look {
     jobs: Vec<Uuid>,
     at_ms: u64,
@@ -81,13 +88,31 @@ pub(super) enum Child {
     Outcome(PositionOutcome),
 }
 
-fn failed(failure: &Failure) -> Child {
-    let reason = failure
-        .detail
-        .as_ref()
-        .and_then(|detail| detail.get("reason"));
-    let code = match (failure.code.as_str(), reason.map(String::as_str)) {
+pub(super) fn failed(failure: &Failure) -> Child {
+    let detail = |name: &str| {
+        let detail = failure.detail.as_ref()?;
+        detail.get(name).map(String::as_str)
+    };
+    let reason = detail("reason");
+    let code = match (failure.code.as_str(), reason) {
+        ("module_restarted", _) if is_not_started(failure) => Code::NotStarted,
         ("module_restarted", _) => Code::Interrupted,
+        ("vendor_unavailable", reason) if is_timed_out(reason) => Code::TookTooLong,
+        ("vendor_unavailable", Some("untrusted" | "expired" | "wrong_host")) => {
+            Code::ConnectionUntrusted
+        }
+        ("vendor_unavailable", Some("proxy_unreachable")) => Code::ProxyUnreachable,
+        ("vendor_unavailable", Some("proxy_refused")) => Code::ProxyRefused,
+        ("vendor_unavailable", Some("proxy_wants_sign_in")) => Code::ProxyWantsSignIn,
+        ("vendor_refused", _) if detail("provider_code") == Some("model_not_found") => {
+            Code::ModelWithdrawn
+        }
+        ("engine_unavailable", Some("decommissioned")) => Code::ModelWithdrawn,
+        ("credential_missing" | "credential_scope_mismatch", _) => Code::KeyRefused,
+        ("credential_unavailable", _) if failure.class == RefusalClass::Permanent => {
+            Code::KeyRefused
+        }
+        ("input_too_large", _) if detail("limit") == Some("max_duration_ms") => Code::TooLong,
         ("engine_unavailable", Some(SWITCHED_OFF_REASON)) => Code::EngineSwitchedOff,
         ("engine_unavailable", Some(WITHDRAWN_REASON)) => Code::CatalogWithdrawn,
         ("engine_unavailable", Some(UNCHECKED_REASON)) => Code::CatalogUnchecked,
@@ -98,6 +123,11 @@ fn failed(failure: &Failure) -> Child {
             Code::CatalogUnchecked,
             Code::EngineUnavailable,
             Code::DeadlineExceeded,
+            Code::NoCredit,
+            Code::KeyRefused,
+            Code::RateLimited,
+            Code::ProviderUnavailable,
+            Code::TooLarge,
         ]
         .into_iter()
         .find(|known| known.as_str() == code)
@@ -166,13 +196,13 @@ impl MediaTools {
         let _gate = self.actions.lock().await;
         let now = self.clock.now_ms();
         let mut rows = self.tasks.all()?;
-        if self.tasks.unfinished_is_void()? {
+        if let Some(void) = self.tasks.unfinished_is_void()? {
             // A failure here fails the start: nothing may go on as if it were new.
             // A task that was already stopped sends nothing, and its cancellation wins.
             for task in rows.iter_mut().filter(|task| {
                 !task.status.terminal() && !task.run.cancel_decided && !task.run.gone
             }) {
-                self.interrupt(task, now).await?;
+                self.interrupt(task, void, now).await?;
             }
         }
         let need_sync = rows.iter().any(|task| task.open_attempted);
@@ -184,6 +214,10 @@ impl MediaTools {
                     self.look_later(&task.id, Vec::new());
                 }
             }
+        }
+        if let Some(lane) = &self.lane {
+            let ended = lane.jobs.end_unowned_tool_jobs().await;
+            ended.map_err(|_| Code::TaskUnavailable)?;
         }
         if self.lane.is_some() && need_sync {
             self.sync_recovered().await?;
@@ -201,17 +235,24 @@ impl MediaTools {
         Ok(())
     }
 
-    /// End a task that another copy of this store may have finished and paid for.
-    /// Its approval may be used up as well, so nobody is asked again either.
-    /// Results that are already here are still handed on, which costs nothing.
-    async fn interrupt(&self, task: &mut Task, now: u64) -> Result<(), Code> {
+    /// End what this task hasn't sent yet. Another copy of this store may have done
+    /// and paid for it, or would do so after the update is undone. The task's approval
+    /// may be used up as well, so nobody is asked again either. Results that are
+    /// already here, or that a provider is making, are still handed on, which costs
+    /// nothing more.
+    async fn interrupt(&self, task: &mut Task, void: Void, now: u64) -> Result<(), Code> {
+        let unsent = match void {
+            Void::Updated => Code::NotStarted,
+            Void::Elsewhere => Code::Interrupted,
+        };
         if let Some(lane) = self.lane.as_ref().filter(|_| task.run.checked.is_some()) {
-            self.stop_jobs(lane, task).await?;
             for (index, child) in lane.children(task)?.into_iter().enumerate() {
-                if !matches!(child, Child::Recorded | Child::Done(_)) {
-                    let interrupted = PositionOutcome::Failed(Code::Interrupted);
-                    self.record_outcome(task, index, interrupted).await?;
-                }
+                let outcome = match child {
+                    Child::Recorded | Child::Done(_) | Child::Live(_) => continue,
+                    Child::Unsubmitted | Child::Unsent { .. } => PositionOutcome::Failed(unsent),
+                    Child::Outcome(outcome) => outcome,
+                };
+                self.record_outcome(task, index, outcome).await?;
             }
             // Nothing is left that could be sent. The task goes on until its
             // results are delivered, and then ends as after any restart.
@@ -220,9 +261,7 @@ impl MediaTools {
             return self.save_task(task);
         }
         if task.status.visible() {
-            let ended = self
-                .end_task(task, Status::Failed, Some(Code::Interrupted))
-                .await?;
+            let ended = self.end_task(task, Status::Failed, Some(unsent)).await?;
             return ended.then_some(()).ok_or(Code::TaskUnavailable);
         }
         // The agent was never told about this task, so there is no end to report.
@@ -242,24 +281,37 @@ impl MediaTools {
             self.save_task(task)?;
         }
         if task.status == Status::Running {
-            // Lane startup marks unfinished children interrupted. Do not
-            // recover outputs or routes for tasks that were already stopped.
-            if !task.run.cancel_decided && !task.run.gone {
-                if let Some(lane) = &self.lane {
-                    self.stop_jobs(lane, task).await?;
-                }
+            if let Some(lane) = &self.lane {
+                self.take_up_jobs(lane, task).await?;
             }
-            // Its jobs are over now. A wait for routing or for a delivery goes on.
+            // Its next step finds out what it has to wait for.
             task.run.awaiting_job = false;
             self.save_task(task)?;
         }
         Ok(())
     }
 
-    /// End the jobs that a process before this one left under way.
-    async fn stop_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
+    /// Go on with the jobs that providers accepted from a process before this one, and
+    /// end the others that it left under way. The jobs of a task that was stopped go on
+    /// too: its next step cancels them, and their provider can then be told.
+    async fn take_up_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
         for (index, child) in lane.children(task)?.into_iter().enumerate() {
-            if let Child::Live(id) = child {
+            let Child::Live(id) = child else { continue };
+            let accepted = lane.jobs.accepted_tool_job(&id);
+            if let Some(admission) = accepted.map_err(|_| Code::TaskUnavailable)? {
+                let route = ReportRoute::new(self.peers.clone(), task, None);
+                let router = ScopedRoutingHandle::for_accepted_job(
+                    Arc::new(route),
+                    self.clock.clone(),
+                    &id,
+                    &task.model,
+                    admission.clone(),
+                );
+                let position = task.positions()[index].client_job_id;
+                let call = ToolCall::new(position.to_string(), Arc::new(router))
+                    .with_budget_request_id(task.id.clone());
+                lane.jobs.take_up_tool_job(&id, Arc::new(call), &admission);
+            } else if !task.run.cancel_decided && !task.run.gone {
                 lane.managed
                     .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
                     .await

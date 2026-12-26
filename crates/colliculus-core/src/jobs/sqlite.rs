@@ -1,9 +1,9 @@
 use super::{
     accounting, audio,
     pending_budget::{self, PendingKey},
-    tool::{mark_unsent, release_request, ToolJobs},
-    validate, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall,
-    ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
+    tool::{mark_not_started, mark_unsent, release_request, ToolJobs},
+    validate, vendor, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService,
+    ToolCall, ToolJobSnapshot, ToolJobTask, ToolSubmission, VendorWork, TOOL_PRINCIPAL,
 };
 use crate::{
     budget::{self, Approval, Attribution, BatchEstimator, Budget},
@@ -12,8 +12,8 @@ use crate::{
     privacy::MediaRules,
     retention::SweepTimer,
     routing::{AdmissionState, AdmissionWork, RoutingService},
-    store::{read_optional_u64, read_u64, Migration, Store},
-    usage::trials,
+    store::{read_optional_u64, read_u64, Migration, Store, Void},
+    usage::{self, trials},
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{
@@ -22,7 +22,7 @@ use cortexkit_role_media::{
     jobs::*,
     usage::UsageDevice,
 };
-use cortexkit_role_routing::account::AccountForRequest;
+use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};
 use rusqlite::{params, OptionalExtension, Params};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -93,6 +93,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 9,
     sql: include_str!("lane.sql"),
+}, Migration {
+    module: "jobs",
+    version: 10,
+    sql: include_str!("vendor_jobs.sql"),
 }];
 /// A recording is in memory while it is measured, and some take two gigabytes.
 const MEASURED_AT_ONCE: usize = 2;
@@ -138,6 +142,9 @@ pub struct RunJob {
     pub origin: Option<JobOrigin>,
     pub budget_request_id: Option<String>,
     pub deadline_at_ms: Option<u64>,
+    /// The provider already has this job, because the last process sent it. The
+    /// attempt goes on with it and must send no new work.
+    pub vendor_work: Option<VendorWork>,
     /// The lane tracks the progress of the run in here.
     pub attempt: Arc<Attempt>,
 }
@@ -171,6 +178,15 @@ struct Health {
     running: AtomicUsize,
 }
 
+/// How far a job may have got for a failure to end it.
+#[derive(Clone, Copy)]
+enum Reach {
+    Queued = 0,
+    /// Queued, or running without word that its provider has accepted it.
+    Unaccepted = 1,
+    Any = 2,
+}
+
 struct Task {
     handle: JoinHandle<Result<(), Refusal>>,
     attempt: Arc<Attempt>,
@@ -201,6 +217,8 @@ struct Inner {
     lanes: [AsyncMutex<()>; 4],
     health: [Health; 4],
     tasks: Mutex<HashMap<String, Task>>,
+    /// The jobs that providers accepted from the last process, until they end.
+    taken_up: Mutex<BTreeSet<String>>,
     tool_jobs: Arc<ToolJobs>,
     tool_job_ended: Notify,
     unavailable: Mutex<BTreeSet<String>>,
@@ -374,6 +392,7 @@ impl Jobs {
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
             health: std::array::from_fn(|_| Health::default()),
             tasks: Mutex::default(),
+            taken_up: Mutex::default(),
             tool_jobs: Arc::default(),
             tool_job_ended: Notify::new(),
             unavailable: Mutex::default(),
@@ -482,6 +501,7 @@ impl Jobs {
                     origin: row.get::<_, bool>(5)?.then_some(JobOrigin::OperatorEval),
                     budget_request_id: row.get(6)?,
                     deadline_at_ms: read_optional_u64(row, 7)?,
+                    vendor_work: None,
                     attempt: Attempt::new(id.into()),
                 })
             },
@@ -703,11 +723,20 @@ impl Jobs {
 
     async fn stop_task(&self, id: &str) -> Result<(), Refusal> {
         let task = self.0.tasks.lock().map_err(|_| storage())?.remove(id);
+        let mut began = false;
         if let Some(task) = task {
+            let attempt = task.attempt.clone();
             task.handle.abort();
             if task.join().await.is_err_and(|error| !error.is_cancelled()) {
                 return Err(storage());
             }
+            began = attempt.began();
+        }
+        if self.0.taken_up.lock().map_err(|_| storage())?.remove(id) && !began {
+            // The last process started the attempt, and none of this one writes its
+            // usage any more.
+            let mut store = self.0.store.lock().map_err(|_| storage())?;
+            usage::record_ended(&mut store, id, self.0.clock.now_ms())?;
         }
         Ok(())
     }
@@ -719,15 +748,15 @@ impl Jobs {
         failure: Option<Failure>,
         output: Option<JobOutput>,
     ) -> Result<bool, Refusal> {
-        self.terminal_from(id, true, status, failure, output).await
+        self.terminal_from(id, Reach::Any, status, failure, output)
+            .await
     }
 
-    /// `terminal`, but only for a job that no attempt has started, unless
-    /// `running` allows the others too.
+    /// `terminal`, but only for a job that hasn't got further than `reach`.
     async fn terminal_from(
         &self,
         id: &str,
-        running: bool,
+        reach: Reach,
         status: &str,
         failure: Option<Failure>,
         output: Option<JobOutput>,
@@ -737,7 +766,7 @@ impl Jobs {
             let call = self.0.tool_jobs.call(id);
             let _close = call.as_deref().map(ToolCall::lock).transpose()?;
             let store = self.0.store.lock().map_err(|_| storage())?;
-            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND (status='queued' OR (?6 AND status='running'))", params![id, status, failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?, running]).map_err(db)? != 0
+            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND (status='queued' OR (status='running' AND (?6=2 OR (?6=1 AND NOT EXISTS(SELECT 1 FROM vendor_jobs WHERE job_id=jobs.id)))))", params![id, status, failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?, reach as i64]).map_err(db)? != 0
         };
         if changed {
             self.0.tool_jobs.finish(id, now);
@@ -891,16 +920,39 @@ impl Jobs {
                 return Ok(0);
             };
             let mut slots = Slots::default();
-            let mut queued = Vec::new();
+            let (mut queued, mut taken_up) = (Vec::new(), Vec::new());
             for row in live {
-                match &row.slot {
-                    Some(slot) => slots.take(&row.kind, slot),
-                    None if row.status == "queued" => queued.push(row),
-                    None => {}
+                if let Some(slot) = &row.slot {
+                    slots.take(&row.kind, slot);
+                }
+                if row.status == "running" {
+                    if self.waits_to_go_on(&row.job_id)? {
+                        taken_up.push(row);
+                    }
+                } else if row.slot.is_none() {
+                    queued.push(row);
                 }
             }
             queued.sort_by_key(|row| (!self.interactive(row), row.seq));
             let mut started = 0;
+            for row in taken_up {
+                let tool = if row.tool_job {
+                    // Its media task may still have to bring back the way to routing.
+                    let Some((task, _)) = self.0.tool_jobs.attempt(&row.job_id) else {
+                        continue;
+                    };
+                    Some(task)
+                } else {
+                    None
+                };
+                let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
+                job.vendor_work = self.vendor_work(&row.job_id)?;
+                let work = job.vendor_work.as_ref().ok_or_else(storage)?;
+                job.account_provider
+                    .clone_from(&work.admission.account.provider);
+                self.start(runner, job, tool)?;
+                started += 1;
+            }
             for row in queued {
                 if self
                     .0
@@ -966,30 +1018,7 @@ impl Jobs {
                     reserve()?;
                 }
                 slots.take(&row.kind, slot);
-                let service = self.clone();
-                let runner = runner.clone();
-                let id = row.job_id.clone();
-                let attempt = job.attempt.clone();
-                // The task owns this future before it is spawned, so an abort
-                // that comes before its first poll is recorded too.
-                let work = attempt.track(async move {
-                    let outcome = match &tool_task {
-                        Some(task) => runner.run_tool(job, task).await,
-                        None => runner.run(job).await,
-                    };
-                    (outcome, tool_task)
-                });
-                let handle = tokio::spawn(async move {
-                    let (outcome, tool_task) = work.await;
-                    let finished = service.finish(&id, outcome).await;
-                    drop(tool_task);
-                    finished
-                });
-                self.0
-                    .tasks
-                    .lock()
-                    .map_err(|_| storage())?
-                    .insert(row.job_id, Task { handle, attempt });
+                self.start(runner, job, tool_task)?;
                 started += 1;
             }
             if started > 0 {
@@ -998,22 +1027,110 @@ impl Jobs {
             Ok(started)
         })
     }
+
+    fn start(
+        &self,
+        runner: &Arc<dyn JobRunner>,
+        job: RunJob,
+        tool_task: Option<ToolJobTask>,
+    ) -> Result<(), Refusal> {
+        let service = self.clone();
+        let runner = runner.clone();
+        let id = job.job_id.clone();
+        let attempt = job.attempt.clone();
+        // The task owns this future before it is spawned, so an abort that comes
+        // before its first poll is recorded too.
+        let work = attempt.track(async move {
+            let outcome = match &tool_task {
+                Some(task) => runner.run_tool(job, task).await,
+                None => runner.run(job).await,
+            };
+            (outcome, tool_task)
+        });
+        let finished_id = id.clone();
+        let handle = tokio::spawn(async move {
+            let (outcome, tool_task) = work.await;
+            let finished = service.finish(&finished_id, outcome).await;
+            drop(tool_task);
+            finished
+        });
+        self.0
+            .tasks
+            .lock()
+            .map_err(|_| storage())?
+            .insert(id, Task { handle, attempt });
+        Ok(())
+    }
+
+    fn vendor_work(&self, id: &str) -> Result<Option<VendorWork>, Refusal> {
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        vendor::load(store.connection(), id)
+    }
+
+    /// Whether a provider accepted this job from the last process, and no attempt of
+    /// this one asks about it yet.
+    fn waits_to_go_on(&self, id: &str) -> Result<bool, Refusal> {
+        let taken_up = self.0.taken_up.lock().map_err(|_| storage())?.contains(id);
+        Ok(taken_up && !self.0.tasks.lock().map_err(|_| storage())?.contains_key(id))
+    }
+
+    /// The permission that a tool job was sent under by the last process, if its
+    /// provider has accepted it and nobody goes on with it yet.
+    pub fn accepted_tool_job(&self, id: &str) -> Result<Option<AccountForAnswer>, Refusal> {
+        if !self.waits_to_go_on(id)? {
+            return Ok(None);
+        }
+        Ok(self.vendor_work(id)?.map(|work| work.admission))
+    }
+
+    /// Lets such a job go on. `call` reports to routing about it from now on.
+    pub fn take_up_tool_job(&self, id: &str, call: Arc<ToolCall>, admission: &AccountForAnswer) {
+        self.0.tool_jobs.register(
+            id.to_owned(),
+            call,
+            admission.account.provider.clone(),
+            Some(admission.admission.id.clone()),
+        );
+    }
+
+    /// Ends the accepted tool jobs that no media task has taken up. Nobody would ever
+    /// collect their results.
+    pub async fn end_unowned_tool_jobs(&self) -> Result<(), Refusal> {
+        let _gate = self.0.gate.lock().await;
+        for row in self.live()?.into_iter().filter(|row| row.tool_job) {
+            if self.waits_to_go_on(&row.job_id)? && self.0.tool_jobs.call(&row.job_id).is_none() {
+                self.terminal(
+                    &row.job_id,
+                    "failed",
+                    Some(failure("module_restarted")),
+                    None,
+                )
+                .await?;
+                self.stop_task(&row.job_id).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl AdmissionWork for Jobs {
     async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
-        let status: Option<String> = self.row(
-            "SELECT status FROM jobs INDEXED BY jobs_status WHERE id=?1",
+        let found: Option<(String, bool)> = self.row(
+            "SELECT status,EXISTS(SELECT 1 FROM vendor_jobs WHERE job_id=jobs.id)
+             FROM jobs INDEXED BY jobs_status WHERE id=?1",
             [job_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        Ok(match status.as_deref() {
-            None => AdmissionState::Missing,
-            Some("queued") => AdmissionState::Queued,
-            Some("running") => AdmissionState::Running,
-            Some(_) => AdmissionState::Terminal,
-        })
+        Ok(
+            match found.as_ref().map(|(status, at)| (status.as_str(), *at)) {
+                None => AdmissionState::Missing,
+                Some(("queued", _)) => AdmissionState::Queued,
+                Some(("running", true)) => AdmissionState::Accepted,
+                Some(("running", false)) => AdmissionState::Running,
+                Some(_) => AdmissionState::Terminal,
+            },
+        )
     }
 
     async fn fail_admission(&self, job_id: &str, failure: Failure) -> Result<(), Refusal> {
@@ -1025,10 +1142,15 @@ impl AdmissionWork for Jobs {
             let mut unsent = failure.clone();
             mark_unsent(&mut unsent);
             ended = self
-                .terminal_from(job_id, false, "failed", Some(unsent), None)
+                .terminal_from(job_id, Reach::Queued, "failed", Some(unsent), None)
                 .await?;
         }
-        if ended || self.terminal(job_id, "failed", Some(failure), None).await? {
+        // A job that its provider has accepted goes on without the permission.
+        if ended
+            || self
+                .terminal_from(job_id, Reach::Unaccepted, "failed", Some(failure), None)
+                .await?
+        {
             self.stop_task(job_id).await?;
         }
         // Routing settles before the job scheduler, so do not dispatch from a
@@ -1654,6 +1776,7 @@ impl JobService for Jobs {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
             store.unfinished_is_void().map_err(db)?
         };
+        let now = self.0.clock.now_ms();
         if self.0.budget.enabled() {
             {
                 let store = self.0.store.lock().map_err(|_| storage())?;
@@ -1662,16 +1785,27 @@ impl JobService for Jobs {
             self.release_terminal_holds().await?;
         }
         for row in self.live()? {
-            if row.status == "queued" && !row.tool_job && !void {
+            if row.status == "queued" && !row.tool_job && void.is_none() {
                 continue;
             }
-            self.terminal(
-                &row.job_id,
-                "failed",
-                Some(failure("module_restarted")),
-                None,
-            )
-            .await?;
+            let mut reason = failure("module_restarted");
+            if row.status == "running" && self.vendor_work(&row.job_id)?.is_some() {
+                // This holds in an older copy of the store too: whoever else has the
+                // job asks about the same one, and its usage has the same record id.
+                if !accounting::late(row.deadline, now) {
+                    self.0
+                        .taken_up
+                        .lock()
+                        .map_err(|_| storage())?
+                        .insert(row.job_id);
+                    continue;
+                }
+                reason = accounting::deadline_exceeded();
+            } else if row.status == "queued" && void != Some(Void::Elsewhere) {
+                mark_not_started(&mut reason);
+            }
+            self.terminal(&row.job_id, "failed", Some(reason), None)
+                .await?;
         }
         // A reservation is instance-local until an attempt start commits. A
         // replacement instance may dispatch that still-queued work again.

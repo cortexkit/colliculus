@@ -56,6 +56,7 @@ mod sqlite;
 mod tool;
 mod tool_image;
 mod validate;
+mod vendor;
 pub use accounting::deadline_exceeded;
 pub(crate) use accounting::{
     accounting_snapshot_in_transaction, mark_budget_sent, start_in_transaction,
@@ -67,10 +68,12 @@ pub use pending_budget::PendingKey;
 pub use result::read_result;
 pub use sqlite::{JobReaders, JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 pub use tool::{
-    is_unsent, mark_unsent, SendCheck, ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask,
-    ToolSubmission, TOOL_PRINCIPAL,
+    is_not_started, is_unsent, mark_unsent, SendCheck, ToolCall, ToolJobReply, ToolJobSnapshot,
+    ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };
 pub use tool_image::normalize_tool_image;
+pub(crate) use vendor::save as save_vendor_work;
+pub use vendor::VendorWork;
 
 pub(crate) fn log_failure(
     job_id: &str,
@@ -79,10 +82,15 @@ pub(crate) fn log_failure(
     engine: &cortexkit_role_media::describe::Engine,
     failure: &cortexkit_role_media::errors::Failure,
 ) {
+    let reason = failure
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"))
+        .map_or("", String::as_str);
     macro_rules! emit {
         ($level:expr) => {
             tracing::event!($level, operation = "media.job_terminal", principal, job_id,
-                code = %failure.code, decision_id = request.decision_id.as_deref().unwrap_or_default(),
+                code = %failure.code, reason, decision_id = request.decision_id.as_deref().unwrap_or_default(),
                 provider = %engine.provider, model = %engine.model,
                 requested_kind = request.kind.as_str(), engine_kind = engine.kind.as_str(),
                 "job failed");

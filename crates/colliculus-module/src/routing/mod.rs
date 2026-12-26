@@ -33,7 +33,16 @@ pub const ROUTE_UNAVAILABLE: &str = "route_unavailable";
 pub struct ScopedRoutingHandle {
     commands: mpsc::UnboundedSender<Command>,
     closed: watch::Receiver<bool>,
-    held_groups: Option<Arc<Vec<String>>>,
+    groups: Groups,
+}
+
+/// Which reports routing takes for this call.
+#[derive(Clone)]
+enum Groups {
+    /// As it was found out when the route was opened.
+    Held(Option<Arc<Vec<String>>>),
+    /// Nobody has asked yet. The first report asks.
+    Ask(RoutingClient),
 }
 
 impl ScopedRoutingHandle {
@@ -46,24 +55,56 @@ impl ScopedRoutingHandle {
         renewal_retry_ms: u64,
         held_groups: Option<Vec<String>>,
     ) -> Self {
+        let groups = Groups::Held(held_groups.map(Arc::new));
+        let settings = service::Settings {
+            client: RoutingClient::new(transport),
+            clock,
+            work,
+            renewal_retry_ms: renewal_retry_ms.max(1),
+            groups,
+        };
+        Self::start(settings, None)
+    }
+
+    /// For a job that its provider accepted from an earlier process, under this
+    /// admission. Routing gets the reports about the job, but the admission is never
+    /// renewed: asking the provider needs none.
+    pub(crate) fn for_accepted_job(
+        transport: Arc<dyn PeerTransport>,
+        clock: Arc<dyn Clock>,
+        job_id: &str,
+        model: &str,
+        admission: AccountForAnswer,
+    ) -> Self {
+        let client = RoutingClient::new(transport);
+        let settings = service::Settings {
+            groups: Groups::Ask(client.clone()),
+            client,
+            clock,
+            work: None,
+            renewal_retry_ms: 1,
+        };
+        let request = AccountForRequest::new(
+            &admission.account.provider,
+            model,
+            job_id,
+            &admission.admission.id,
+        );
+        Self::start(settings, Some((request, admission)))
+    }
+
+    fn start(
+        settings: service::Settings,
+        accepted: Option<(AccountForRequest, AccountForAnswer)>,
+    ) -> Self {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (finished, closed) = watch::channel(false);
-        let held_groups = held_groups.map(Arc::new);
-        tokio::spawn(service::run(
-            inbox,
-            finished,
-            service::Settings {
-                client: RoutingClient::new(transport),
-                clock,
-                work,
-                renewal_retry_ms: renewal_retry_ms.max(1),
-                observe_success: supports_success(&held_groups),
-            },
-        ));
+        let groups = settings.groups.clone();
+        tokio::spawn(service::run(inbox, finished, settings, accepted));
         Self {
             commands,
             closed,
-            held_groups,
+            groups,
         }
     }
 
@@ -97,11 +138,11 @@ impl ScopedRoutingHandle {
 #[async_trait]
 impl RoutingService for ScopedRoutingHandle {
     fn supports_account_observe_success(&self) -> bool {
-        supports_success(&self.held_groups)
+        self.groups.support_success()
     }
 
     async fn capability_groups(&self) -> Option<Vec<String>> {
-        self.held_groups.as_deref().cloned()
+        self.groups.list().await
     }
 
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
@@ -165,12 +206,24 @@ impl ScopedRouting for ScopedRoutingHandle {
     }
 }
 
-fn supports_success(groups: &Option<Arc<Vec<String>>>) -> bool {
-    groups.as_ref().is_some_and(|groups| {
-        groups
-            .iter()
-            .any(|group| group == cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS)
-    })
+impl Groups {
+    async fn list(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Held(groups) => groups.as_deref().cloned(),
+            Self::Ask(client) => client.capability_groups().await,
+        }
+    }
+
+    fn support_success(&self) -> bool {
+        match self {
+            Self::Held(groups) => groups.as_ref().is_some_and(|groups| {
+                groups.iter().any(|group| {
+                    group == cortexkit_role_routing::capabilities::ACCOUNT_OBSERVE_SUCCESS
+                })
+            }),
+            Self::Ask(client) => client.supports_account_observe_success(),
+        }
+    }
 }
 
 fn route_refusal(mut refusal: Refusal) -> Refusal {

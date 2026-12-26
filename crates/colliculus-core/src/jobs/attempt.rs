@@ -119,6 +119,12 @@ impl Attempt {
         taken.then(|| Cleanup(self.clone()))
     }
 
+    /// Whether the attempt has run at all. One that is stopped before that leaves
+    /// nothing open that its runner knows of.
+    pub(super) fn began(&self) -> bool {
+        self.state().polled
+    }
+
     /// Wait until the attempt's task is gone, with everything it held.
     pub async fn joined(&self) {
         self.until(|state| state.joined.then_some(())).await;

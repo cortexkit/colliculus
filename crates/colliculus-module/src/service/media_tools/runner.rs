@@ -31,7 +31,7 @@ use super::{
     codes::Code,
     pricing,
     restart::Child,
-    scope::{peer_retry, ScopeError},
+    scope::{peer_retry, ReportRoute, ScopeError},
     store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
 };
 use crate::{
@@ -543,7 +543,7 @@ impl MediaTools {
     pub(super) fn wait_for(&self, error: &ScopeError, deadline: u64) -> Option<u64> {
         let now = self.clock.now_ms();
         match error {
-            ScopeError::Unavailable => Some(RETRY_MS),
+            ScopeError::Unavailable | ScopeError::Busy => Some(RETRY_MS),
             ScopeError::Peer(error) => peer_retry(error, now, RETRY_MS),
             _ => None,
         }
@@ -763,7 +763,7 @@ impl MediaTools {
         });
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
         let router = ScopedRoutingHandle::new(
-            route,
+            Arc::new(ReportRoute::new(self.peers.clone(), task, Some(route))),
             self.clock.clone(),
             Some(Arc::downgrade(&work)),
             self.config.renewal_retry_ms,
@@ -1045,6 +1045,11 @@ mod tests {
                         SelectedEngine::new("colliculus", &self.engine),
                     ))
                     .unwrap());
+                }
+                "route.account_observe" => {
+                    let id = &params["event_id"];
+                    let observation = json!({"id":id,"duplicate":false,"bound":true,"effects":[]});
+                    return Ok(reply_body(&json!({"observation":observation})).unwrap());
                 }
                 "artifact.create" => {
                     script.artifacts += 1;
@@ -1620,7 +1625,13 @@ mod tests {
             assert_eq!(status.failure.unwrap().code, "module_restarted");
             for task in [&accepted, &asked] {
                 assert_eq!(task.status, Status::Failed, "{case}");
-                assert_eq!(task.code, Some(Code::Interrupted));
+                let code = if case == "raised" {
+                    // Nothing of it was sent, and no other copy worked on it.
+                    Code::NotStarted
+                } else {
+                    Code::Interrupted
+                };
+                assert_eq!(task.code, Some(code), "{case}");
                 assert!(task.effect_acknowledged);
             }
             assert!(f.calls("budget.verdict").is_empty());
@@ -1691,6 +1702,185 @@ mod tests {
         assert_eq!(f.calls("awaited_work.cancel").len(), 1);
     }
 
+    /// As the last process left a job that its provider has accepted.
+    fn accepted_by_the_provider(f: &Fixture, client_job_id: Uuid) -> String {
+        let (job, _) = f.jobs.lookup_tool_job(client_job_id).unwrap().unwrap();
+        let admission = json!({
+            "admission":{"id":format!("{job}/1"),"state":"active"},
+            "account":{"provider":"fixture","account_id":"account-fixture","credential_id":"fixture-credential","method":"api_key"},
+            "pin":{"id":"pin-fixture","generation":1,"affinity_expires_at_ms":0,"admission_valid_until_ms":0,"lease_valid_until_ms":0,"mode":"admit"},
+            "reason":{"code":"headroom","decision_id":"decision-fixture","policy_version":"1","quota_age_band":"fresh"}
+        });
+        let store = f.store.lock().unwrap();
+        let connection = store.connection();
+        connection
+            .execute(
+                "UPDATE jobs SET status='running', lane_slot='single' WHERE id=?1",
+                [&job],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO vendor_jobs VALUES (?1,'{}','https://vendor.invalid',?2,0)",
+                [&job, &admission.to_string()],
+            )
+            .unwrap();
+        job
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_goes_on_with_the_accepted_job_and_an_update_ends_only_what_never_began() {
+        for updated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("media.sqlite");
+            let (f, tools) = started(&path).await;
+            let task = f.seed(&tools, 2);
+            f.tick(&tools, 0).await;
+            let ids: Vec<_> = tools
+                .tasks
+                .get(&task.id)
+                .unwrap()
+                .unwrap()
+                .positions()
+                .iter()
+                .map(|position| position.client_job_id)
+                .collect();
+            let job = accepted_by_the_provider(&f, ids[0]);
+            drop((f, tools));
+            if updated {
+                Store::open(&path)
+                    .unwrap()
+                    .connection()
+                    .execute("UPDATE usage_feed_identity SET unfinished_void=2", [])
+                    .unwrap();
+            }
+
+            let (f, tools) = started(&path).await;
+            f.tick(&tools, 1).await;
+            let status = f.jobs.lookup_tool_job(ids[0]).unwrap().unwrap().1;
+            assert_eq!(status.status, JobStatus::Running);
+            assert!(f.jobs.tool_call(&job).is_some());
+            assert!(f.calls("route.account_for").is_empty());
+
+            let data = b"made meanwhile";
+            let sha256 = format!("{:x}", Sha256::digest(data));
+            let image = MediaValue::new("image/png".into(), data.len() as u64, sha256)
+                .with_data(STANDARD.encode(data));
+            f.done_with(ids[0], JobOutput::Image(ImageOutput::new(vec![image])))
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let reports = f.calls("route.account_observe");
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0]["kind"], "run_finished");
+            assert_eq!(reports[0]["admission_id"], format!("{job}/1"));
+
+            f.tick(&tools, 2).await;
+            let task = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(task.artifact_ids().len(), 1);
+            assert!(f.artifact() == data);
+            if updated {
+                assert_eq!(task.status, Status::Succeeded);
+                assert!(matches!(
+                    task.positions()[1].outcome,
+                    Some(PositionOutcome::Failed(Code::NotStarted))
+                ));
+                assert!(f.calls(ROUTE_SELECT).is_empty());
+            } else {
+                assert_eq!(task.status, Status::Running);
+                assert_eq!(
+                    f.calls(ROUTE_SELECT).len(),
+                    1,
+                    "the second image is ordered"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_provider_job_of_a_task_that_is_gone_is_ended_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let (f, tools) = started(&path).await;
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let task = tools.tasks.get(&task.id).unwrap().unwrap();
+        let id = task.positions()[0].client_job_id;
+        accepted_by_the_provider(&f, id);
+        assert!(tools.tasks.delete(&task).unwrap());
+        drop((f, tools));
+        let (f, _tools) = started(&path).await;
+        let status = f.jobs.lookup_tool_job(id).unwrap().unwrap().1;
+        assert_eq!(status.failure.unwrap().code, "module_restarted");
+    }
+
+    #[test]
+    fn a_failed_job_says_what_a_person_can_do() {
+        use super::super::restart::failed;
+        let failure = |code: &str, detail: Option<(&str, &str)>| {
+            let failure = Failure::new(code.into(), RefusalClass::Permanent, "fixture".into());
+            match detail {
+                Some((name, value)) => failure.with_detail([(name.into(), value.into())].into()),
+                None => failure,
+            }
+        };
+        for (failure, expected) in [
+            (failure("vendor_billing", None), Code::NoCredit),
+            (failure("credential_invalid", None), Code::KeyRefused),
+            (failure("credential_missing", None), Code::KeyRefused),
+            (failure("credential_unavailable", None), Code::KeyRefused),
+            (failure("vendor_rate_limited", None), Code::RateLimited),
+            (
+                failure("vendor_unavailable", None),
+                Code::ProviderUnavailable,
+            ),
+            (
+                failure("vendor_unavailable", Some(("reason", "proxy_unreachable"))),
+                Code::ProxyUnreachable,
+            ),
+            (
+                failure("vendor_unavailable", Some(("reason", "expired"))),
+                Code::ConnectionUntrusted,
+            ),
+            (
+                failure("vendor_unavailable", Some(("reason", "timed_out"))),
+                Code::TookTooLong,
+            ),
+            (
+                failure("engine_unavailable", Some(("reason", "decommissioned"))),
+                Code::ModelWithdrawn,
+            ),
+            (
+                failure("vendor_refused", Some(("provider_code", "model_not_found"))),
+                Code::ModelWithdrawn,
+            ),
+            (
+                failure("module_restarted", Some(("reason", "not_started"))),
+                Code::NotStarted,
+            ),
+            (failure("module_restarted", None), Code::Interrupted),
+            (
+                failure("input_too_large", Some(("limit", "max_duration_ms"))),
+                Code::TooLong,
+            ),
+            (
+                failure("input_too_large", Some(("limit", "max_input_bytes"))),
+                Code::TooLarge,
+            ),
+            (failure("something_new", None), Code::EngineFailed),
+        ] {
+            assert!(
+                matches!(
+                    failed(&failure),
+                    Child::Outcome(PositionOutcome::Failed(code)) if code == expected
+                ),
+                "{failure:?}"
+            );
+        }
+        assert!(Code::ALL
+            .iter()
+            .all(|code| !code.message().contains("pin ")));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_failed_task_names_what_was_made() {
         let f = Fixture::new();
@@ -1705,7 +1895,10 @@ mod tests {
         f.tick(&tools, 1).await;
         assert_eq!(
             f.calls("awaited_work.finish")[0]["summary"],
-            "interrupted: Media generation was interrupted. Already made: art_000000000000abcd"
+            format!(
+                "interrupted: {} Already made: art_000000000000abcd",
+                Code::Interrupted.message()
+            )
         );
     }
 
@@ -2054,7 +2247,7 @@ mod tests {
             // It may have reached the provider.
             (
                 failure("vendor_unavailable", &transient, false),
-                Some(Code::EngineFailed),
+                Some(Code::ProviderUnavailable),
             ),
             (
                 failure("module_restarted", &transient, false),
@@ -2550,7 +2743,7 @@ mod tests {
         ));
         assert!(matches!(
             result.positions()[2].outcome,
-            Some(PositionOutcome::Failed(Code::Interrupted))
+            Some(PositionOutcome::Failed(Code::NotStarted))
         ));
         assert!(f.jobs.lookup_tool_job(ids[1]).unwrap().is_none());
         assert_eq!(result.reply()["failed_count"], 2);

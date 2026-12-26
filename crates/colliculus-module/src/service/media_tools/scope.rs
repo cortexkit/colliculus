@@ -1,8 +1,17 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use serde::{de::DeserializeOwned, Serialize};
-use subc_protocol::{error_codes, scope::ScopeStatus};
+use serde_json::Value;
+use subc_protocol::{
+    error_codes,
+    scope::{ScopeSelector, ScopeStatus},
+};
 use tokio::time::{sleep, timeout_at, Instant};
 
 use super::{
@@ -10,7 +19,10 @@ use super::{
     codes::Code,
     store::Task,
 };
-use crate::peers::{PeerError, PeerTransport};
+use crate::{
+    peers::{PeerError, PeerTransport},
+    service::image_tool::Peers,
+};
 
 const SCOPE_RETRY_MAX: usize = 3;
 const SCOPE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,7 +45,7 @@ pub(super) enum ScopeError {
     Artifact,
     /// The result that was to be handed on can't be read.
     Unreadable,
-    /// The result can't be read now, for example because the store is in use.
+    /// The store can't give or take a file now, for example because it is in use.
     Busy,
     Peer(PeerError),
     Store(Code),
@@ -72,6 +84,78 @@ pub(super) fn peer_retry(error: &PeerError, now_ms: u64, unnamed: u64) -> Option
         _ => None,
     }
     .map(|named| named.unwrap_or(unnamed))
+}
+
+/// The way to routing for the reports about one job. A job can take hours, and its
+/// computer can sleep or this program restart meanwhile. So the route is opened when a
+/// report needs it and there is none that works.
+pub(super) struct ReportRoute {
+    peers: Arc<dyn Peers>,
+    agent: String,
+    scope: Mutex<ScopeSelector>,
+    route: Mutex<Option<Arc<dyn PeerTransport>>>,
+}
+
+impl ReportRoute {
+    pub(super) fn new(
+        peers: Arc<dyn Peers>,
+        task: &Task,
+        route: Option<Arc<dyn PeerTransport>>,
+    ) -> Self {
+        Self {
+            peers,
+            agent: task.owner.agent.clone(),
+            scope: Mutex::new(task.scope().clone()),
+            route: Mutex::new(route),
+        }
+    }
+
+    async fn open(&self) -> Result<Arc<dyn PeerTransport>, PeerError> {
+        let scope = self.scope.lock().unwrap().clone();
+        match self.peers.open("striatum", scope.clone(), PEER_BOUND).await {
+            Err(error) if refusal(&error) == Some("scope_ended") => {
+                // The same chat may have gone on under a new number.
+                let now = self.peers.describe(&scope).await?;
+                let live =
+                    now.status == ScopeStatus::Live && now.agent.as_ref() == Some(&self.agent);
+                let Some(epoch) = now
+                    .epoch
+                    .filter(|epoch| live && Some(*epoch) != scope.scope_epoch)
+                else {
+                    return Err(error);
+                };
+                let mut renewed = scope;
+                renewed.scope_epoch = Some(epoch);
+                *self.scope.lock().unwrap() = renewed.clone();
+                self.peers.open("striatum", renewed, PEER_BOUND).await
+            }
+            opened => opened,
+        }
+    }
+}
+
+#[async_trait]
+impl PeerTransport for ReportRoute {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        let held = self.route.lock().unwrap().clone();
+        if let Some(route) = held {
+            let result = route.call(method, params.clone()).await;
+            // The daemon passed nothing on, so the same call can go over a new route.
+            let unsent = matches!(
+                result.as_ref().err().and_then(refusal),
+                Some("unknown_channel" | "stale_route_epoch" | "scope_ended")
+            );
+            if unsent || matches!(result, Err(PeerError::Unavailable)) {
+                *self.route.lock().unwrap() = None;
+            }
+            if !unsent {
+                return result;
+            }
+        }
+        let route = self.open().await?;
+        *self.route.lock().unwrap() = Some(route.clone());
+        route.call(method, params).await
+    }
 }
 
 impl MediaTools {

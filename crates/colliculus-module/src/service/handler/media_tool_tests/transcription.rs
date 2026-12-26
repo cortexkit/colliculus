@@ -338,12 +338,13 @@ fn child(f: &Fixture, task: &str) -> Option<(String, Value)> {
 #[tokio::test]
 async fn transcription_refuses_unavailable_input_before_spend() {
     let f = fixture(vec![], None);
-    for (id, bytes, declared_size, expected_reads) in [
-        (FOREIGN, vec![], 0, 1),
-        ("art_0000000000000033", vec![], 0, 1),
-        (OWN, vec![], 25 * 1024 * 1024 + 1, 1),
-        (OWN, b"not audio".to_vec(), 9, 2),
-        (OWN, silent_wav(0), 44, 2),
+    let unavailable = "input_unavailable";
+    for (id, bytes, declared_size, expected_reads, code) in [
+        (FOREIGN, vec![], 0, 1, unavailable),
+        ("art_0000000000000033", vec![], 0, 1, unavailable),
+        (OWN, vec![], 25 * 1024 * 1024 + 1, 1, "input_too_large"),
+        (OWN, b"not audio".to_vec(), 9, 2, unavailable),
+        (OWN, silent_wav(0), 44, 2, unavailable),
     ] {
         if id == OWN {
             f.fake.audio.files.lock().unwrap().insert(
@@ -356,8 +357,11 @@ async fn transcription_refuses_unavailable_input_before_spend() {
             );
         }
         f.fake.audio.reads.lock().unwrap().clear();
-        let (error, _) = f.head("media", args(id)).await;
-        assert_eq!(error.as_deref(), Some("input_unavailable"));
+        let (error, detail) = f.head("media", args(id)).await;
+        assert_eq!(error.as_deref(), Some(code));
+        if code == "input_too_large" {
+            assert_eq!(detail["max_input_bytes"], 25 * 1024 * 1024);
+        }
         assert_eq!(f.fake.audio.reads.lock().unwrap().len(), expected_reads);
         assert_eq!(f.rows(), 0);
     }
@@ -372,7 +376,8 @@ async fn transcription_refuses_unavailable_input_before_spend() {
             f.head("media", invalid).await
         };
         if limit.is_some() {
-            assert_eq!(error.as_deref(), Some("input_unavailable"));
+            assert_eq!(error.as_deref(), Some("input_too_large"));
+            assert_eq!(detail["max_input_bytes"], 43);
             assert_eq!(f.fake.audio.reads.lock().unwrap().len(), 1);
         } else {
             assert_eq!(error.as_deref(), Some("invalid_params"));
@@ -531,6 +536,33 @@ fn stored(f: &Fixture) -> i64 {
         .connection()
         .query_row("SELECT count(*) FROM object_values", [], |row| row.get(0))
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_recording_that_cannot_be_stored_for_a_moment_is_tried_again() {
+    let mut f = fixture(
+        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        None,
+    );
+    let _jobs = f.attach_lane();
+    let audio = vec![0; 2 * cortexkit_role_media::CHUNK_MAX as usize];
+    f.fake.audio.set(OWN, PCM, audio);
+    let (error, accepted) = f.head("media", args(OWN)).await;
+    assert_eq!(error, None, "{accepted}");
+    let task = accepted["task_id"].as_str().unwrap();
+    let sql = |text: &str| {
+        let store = f.fake.store.lock().unwrap();
+        store.connection().execute_batch(text).unwrap();
+    };
+    sql("CREATE TEMP TRIGGER full_disk BEFORE INSERT ON object_ids
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+    f.tick(0).await;
+    sample_status(&f, task, "running").await;
+    assert!(child(&f, task).is_none());
+
+    sql("DROP TRIGGER full_disk;");
+    f.tick(5_000).await;
+    assert!(child(&f, task).is_some(), "the approved task was given up");
 }
 
 #[tokio::test]
