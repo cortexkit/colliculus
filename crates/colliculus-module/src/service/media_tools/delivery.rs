@@ -106,12 +106,13 @@ fn finish_params(task: &Task) -> FinishParams {
         let (code, message) = task
             .failure_reason()
             .unwrap_or((Code::EngineFailed.as_str(), Code::EngineFailed.message()));
-        FinishParams::new(
-            instance(),
-            &task.id,
-            Outcome::Failed,
-            format!("{code}: {message}"),
-        )
+        let mut summary = format!("{code}: {message}");
+        let ids = task.artifact_ids();
+        if !ids.is_empty() {
+            // These exist and are paid for. The Fonso must not order them again.
+            summary.push_str(&format!(" Already made: {}", ids.join(", ")));
+        }
+        FinishParams::new(instance(), &task.id, Outcome::Failed, summary)
     }
 }
 

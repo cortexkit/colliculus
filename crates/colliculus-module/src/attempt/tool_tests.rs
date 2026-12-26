@@ -507,7 +507,7 @@ async fn a_failed_tool_job_says_whether_nothing_of_it_was_sent() {
         .await;
         if unsent {
             let call = ToolCall::new("fixture-call".into(), f.scope.clone());
-            f.call = Arc::new(call.with_send_check(Arc::new(|| {
+            f.call = Arc::new(call.with_send_check(Arc::new(|| -> Result<(), Failure> {
                 Err(Failure::new(
                     "catalog_unchecked".into(),
                     RefusalClass::Transient,

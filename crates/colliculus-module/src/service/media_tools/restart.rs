@@ -1,6 +1,9 @@
 use std::{collections::HashMap, sync::MutexGuard};
 
-use cortexkit_role_media::jobs::{CancelRequest, JobStatus};
+use cortexkit_role_media::{
+    errors::RefusalClass,
+    jobs::{CancelRequest, JobStatus},
+};
 use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
@@ -122,7 +125,10 @@ impl MediaTools {
         let mut rows = self.tasks.all()?;
         if self.tasks.unfinished_is_void()? {
             // A failure here fails the start: nothing may go on as if it were new.
-            for task in rows.iter_mut().filter(|task| !task.status.terminal()) {
+            // A task that was already stopped sends nothing, and its cancellation wins.
+            for task in rows.iter_mut().filter(|task| {
+                !task.status.terminal() && !task.run.cancel_decided && !task.run.gone
+            }) {
                 self.interrupt(task, now).await?;
             }
         }
@@ -152,7 +158,22 @@ impl MediaTools {
 
     /// End a task that another copy of this store may have finished and paid for.
     /// Its approval may be used up as well, so nobody is asked again either.
+    /// Results that are already here are still handed on, which costs nothing.
     async fn interrupt(&self, task: &mut Task, now: u64) -> Result<(), Code> {
+        if let Some(lane) = self.lane.as_ref().filter(|_| task.run.checked.is_some()) {
+            self.stop_jobs(lane, task).await?;
+            for (index, child) in lane.children(task)?.into_iter().enumerate() {
+                if !matches!(child, Child::Recorded | Child::Done(_)) {
+                    let interrupted = PositionOutcome::Failed(Code::Interrupted);
+                    self.record_outcome(task, index, interrupted).await?;
+                }
+            }
+            // Nothing is left that could be sent. The task goes on until its
+            // results are delivered, and then ends as after any restart.
+            task.input = None;
+            task.run.next_run_at_ms = None;
+            return self.save_task(task);
+        }
         if task.status.visible() {
             let ended = self
                 .end_task(task, Status::Failed, Some(Code::Interrupted))
@@ -180,33 +201,30 @@ impl MediaTools {
             // recover outputs or routes for tasks that were already stopped.
             if !task.run.cancel_decided && !task.run.gone {
                 if let Some(lane) = &self.lane {
-                    for (index, child) in lane.children(task)?.into_iter().enumerate() {
-                        if let Child::Live(id) = child {
-                            lane.managed
-                                .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
-                                .await
-                                .map_err(|error| {
-                                    if error.detail.class
-                                        == cortexkit_role_media::errors::RefusalClass::Transient
-                                    {
-                                        Code::TaskUnavailable
-                                    } else {
-                                        Code::Interrupted
-                                    }
-                                })?;
-                            self.record_outcome(
-                                task,
-                                index,
-                                PositionOutcome::Failed(Code::Interrupted),
-                            )
-                            .await?;
-                        }
-                    }
+                    self.stop_jobs(lane, task).await?;
                 }
             }
             // Its jobs are over now. A wait for routing or for a delivery goes on.
             task.run.awaiting_job = false;
             self.save_task(task)?;
+        }
+        Ok(())
+    }
+
+    /// End the jobs that a process before this one left under way.
+    async fn stop_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
+        for (index, child) in lane.children(task)?.into_iter().enumerate() {
+            if let Child::Live(id) = child {
+                lane.managed
+                    .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
+                    .await
+                    .map_err(|error| match error.detail.class {
+                        RefusalClass::Transient => Code::TaskUnavailable,
+                        _ => Code::Interrupted,
+                    })?;
+                let interrupted = PositionOutcome::Failed(Code::Interrupted);
+                self.record_outcome(task, index, interrupted).await?;
+            }
         }
         Ok(())
     }

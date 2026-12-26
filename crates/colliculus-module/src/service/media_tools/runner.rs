@@ -1482,6 +1482,78 @@ mod tests {
         }
     }
 
+    /// What a start finds after an update, or after an older copy was put back.
+    fn mark_void(path: &std::path::Path) {
+        Store::open(path)
+            .unwrap()
+            .connection()
+            .execute("UPDATE usage_feed_identity SET unfinished_void=1", [])
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_delivers_what_is_finished_and_ends_only_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let (f, tools) = started(&path).await;
+        let task = f.seed(&tools, 4);
+        f.tick(&tools, 0).await;
+        let ids = |tools: &MediaTools| -> Vec<Uuid> {
+            let task = tools.tasks.get(&task.id).unwrap().unwrap();
+            task.positions().iter().map(|p| p.client_job_id).collect()
+        };
+        let jobs = ids(&tools);
+        f.done(jobs[0]).await;
+        f.tick(&tools, 1).await;
+        // The second one is finished, but nobody has collected it yet.
+        f.done(jobs[1]).await;
+        let mut cancelled = f.seed(&tools, 1);
+        cancelled.status = Status::Running;
+        cancelled.run.cancel_decided = true;
+        tools.save_task(&mut cancelled).unwrap();
+        drop((f, tools));
+        mark_void(&path);
+
+        let (f, tools) = started(&path).await;
+        f.tick(&tools, 2).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(ended.status, Status::Succeeded);
+        assert_eq!(ended.artifact_ids().len(), 2);
+        assert_eq!(f.calls("artifact.create").len(), 1);
+        for position in &ended.positions()[2..] {
+            assert!(matches!(
+                position.outcome,
+                Some(PositionOutcome::Failed(Code::Interrupted))
+            ));
+        }
+        assert_eq!(ids(&tools), jobs);
+        assert!(f.calls(ROUTE_SELECT).is_empty());
+        let told = f.calls("awaited_work.finish");
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0]["outcome"], "done");
+        let cancelled = tools.tasks.get(&cancelled.id).unwrap().unwrap();
+        assert_eq!(cancelled.status, Status::Cancelled);
+        assert_eq!(f.calls("awaited_work.cancel").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_failed_task_names_what_was_made() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 2);
+        f.tick(&tools, 0).await;
+        let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+        tools.position_mut(&mut running, 0).unwrap().outcome =
+            Some(PositionOutcome::Sealed("art_000000000000abcd".into()));
+        running.end(Status::Failed, Some(Code::Interrupted), 1);
+        tools.save_task(&mut running).unwrap();
+        f.tick(&tools, 1).await;
+        assert_eq!(
+            f.calls("awaited_work.finish")[0]["summary"],
+            "interrupted: Media generation was interrupted. Already made: art_000000000000abcd"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_delivered_file_expires_while_the_task_still_works_on_the_next_one() {
         let f = Fixture::new();
