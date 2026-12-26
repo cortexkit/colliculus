@@ -169,7 +169,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 - **Dictation, a call or a job is refused with `privacy_local_only`:** you chose to keep that kind of media on your devices, and only a cloud engine could handle it. Change the choice under Privacy if you want to use a cloud engine.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
-- **Health says it is starting up:** it is finishing its own clean-up after a restart, which normally takes well under a second.
+- **Health says it is starting up:** the health details name what it is waiting for. Voice and Media's own clean-up after a restart normally takes well under a second. When it waits for settings, check in the desktop app's Settings page whether a change needs your approval or a correction.
 - **A Fonso's media request is waiting:** it is waiting for your answer on its approval card. Answer the card, or give that Fonso an allowance in Spending Tracker so later requests start at once.
 - **A Fonso's media request fails with `price_unknown`:** Model Catalog has no price for that model yet, so the spend can't be checked. The Fonso can pick another model.
 - **A job fails with a rate limit:** the provider is limiting your account. AI Model Routing holds that key for a while and uses another key for the same provider if you have one; otherwise wait and try again.
