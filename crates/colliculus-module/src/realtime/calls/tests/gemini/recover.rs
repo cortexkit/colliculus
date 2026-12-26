@@ -453,7 +453,7 @@ enum Receipt {
 }
 
 fn accepted() -> RunnerReply {
-    RunnerReply::Answer(json!({"state":"pending"}))
+    RunnerReply::Answer(json!({"state":"active"}))
 }
 
 fn runner_params(runner: &RunnerFake, method: &str) -> Vec<Value> {
@@ -509,6 +509,7 @@ async fn recover_terminal(receipt: Receipt) {
                     agent: AGENT.into(),
                     head,
                     accepted: false,
+                    on_its_way: false,
                     failure: None,
                 },
                 NOW,

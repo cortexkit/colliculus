@@ -9,11 +9,16 @@
 
 use super::super::*;
 use super::delegation::{
-    answer, commentary, delegation, heard, joined, receipt, reply, runner_params, send_event,
-    send_raw, sent, thinking, vendor_closed, voice_said, watch, Sent,
+    answer, commentary, delegation, heard, join, joined, never_got_in, receipt, reply,
+    runner_params, send_event, send_raw, sent, thinking, vendor_closed, voice_said, watch, Sent,
 };
-use super::token::{allow, request, LiveFixture, CALL, HOLD, OFFER, PRINCIPAL, TTL};
-use crate::{budget::tests::Fake as BudgetFake, peers::fake::RunnerReply};
+use super::token::{
+    allow, request, script_describe, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL,
+};
+use crate::{
+    budget::tests::Fake as BudgetFake,
+    peers::{fake::RunnerReply, PeerError},
+};
 use colliculus_core::realtime::OpenaiLiveBinding;
 use colliculus_engines::openai_live::LiveUsage;
 use cortexkit_role_budget::Verdict;
@@ -324,7 +329,7 @@ async fn the_phone_end_closes_once_and_records_the_final_usage_and_transcript() 
     let f = joined().await;
     let mut watch = watch(&f);
     *f.vendor.close_usage.lock().unwrap() = final_usage("111.5");
-    f.runner.script("session.send", vec![receipt("pending")]);
+    f.runner.script("session.send", vec![receipt("active")]);
     heard(&f, "restart the", 1_000, 1_400);
     heard(&f, " build", 1_400, 1_800);
     voice_said(&f, "On it.", 2_000, 2_400);
@@ -364,11 +369,12 @@ async fn the_phone_end_closes_once_and_records_the_final_usage_and_transcript() 
     until(|| transcripts(&f).len() == 1).await;
     let message = transcripts(&f)[0].to_string();
     assert!(
-        message.contains("the person: restart the build"),
+        message.contains("the person [not passed]: restart the build"),
         "{message}"
     );
     assert!(message.contains("voice front: On it."), "{message}");
     f.torn_down().await;
+    until(|| !f.record().unwrap().cleanup_pending).await;
     assert!(!live(&f.record().unwrap()).transcript_pending);
     f.calls.shutdown().await;
 }
@@ -1035,4 +1041,308 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gpt_live_call_once_with_its_us
     f.torn_down().await;
     assert_eq!(closes(&f), 1);
     f.calls.shutdown().await;
+}
+
+const HOUR: u64 = 60 * 60_000;
+const SAID: &str = "restart the build";
+
+/// Every send of the end-of-call message, whatever its id.
+fn messages(f: &LiveFixture) -> Vec<Value> {
+    runner_params(f, "session.send")
+}
+
+fn asked(f: &LiveFixture) -> usize {
+    f.runner_calls("session.send_status")
+}
+
+/// The ids of the first `count` sends.
+fn end_ids(count: usize) -> Vec<String> {
+    let base = hand_off_send_id(CALL, PRINCIPAL, 0);
+    let prefix = base.rsplit_once('-').unwrap().0;
+    let more = (2..=count).map(|n| format!("{prefix}-end-{n}"));
+    std::iter::once(format!("{prefix}-end"))
+        .chain(more)
+        .collect()
+}
+
+fn ids(sends: &[Value]) -> Vec<&str> {
+    let ids = sends.iter().map(|send| send["send_id"].as_str().unwrap());
+    ids.collect()
+}
+
+/// What the record still holds of the conversation.
+fn keeps_words(f: &LiveFixture) -> bool {
+    let record = serde_json::to_string(&f.record().unwrap()).unwrap();
+    record.contains(SAID)
+}
+
+/// Moves the clock on and lets everything that is due by then happen.
+async fn later(f: &LiveFixture, ms: u64) {
+    f.advance(ms);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+/// Ends a call with one spoken line, up to the first try to send its message.
+async fn hung_up(f: &LiveFixture, sends: Vec<RunnerReply>) {
+    f.runner.script("session.send", sends);
+    heard(f, SAID, 1_000, 1_400);
+    spawn_end(f, None).await.unwrap();
+    f.torn_down().await;
+    later(f, 0).await;
+}
+
+/// What the directory was asked for the call's lease since it began: a grant for
+/// each read of the board, and each end.
+fn leases(f: &LiveFixture) -> Vec<&'static str> {
+    let calls = f.inputs.calls().into_iter();
+    calls
+        .filter_map(|call| match call.method.as_str() {
+            "head_reader.board" => {
+                assert_eq!(call.params, json!({"agent_id": AGENT, "call_id": CALL}));
+                Some("grant")
+            }
+            "head_reader.end" => {
+                assert_eq!(call.params["call_id"], CALL);
+                Some("end")
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arrives() {
+    for (status, run, _) in never_got_in() {
+        for restart in [false, true] {
+            let f = LiveFixture::new(BudgetFake::new([allow()]));
+            script_describe(&f.runner, &["run_ops", "run_status"]);
+            let f = join(f).await;
+            hung_up(&f, vec![receipt("pending"), receipt("active")]).await;
+            f.runner.script(
+                "session.send_status",
+                vec![receipt("pending"), RunnerReply::Answer(status.clone())],
+            );
+            let runs = run.iter().cloned().map(RunnerReply::Answer);
+            f.runner.script("run.status", runs.collect());
+            // A pending message isn't there yet, whatever else is finished.
+            assert_eq!(messages(&f).len(), 1);
+            assert!(keeps_words(&f) && f.record().unwrap().cleanup_pending);
+
+            later(&f, 4_999).await;
+            assert_eq!(asked(&f), 0);
+            later(&f, 1).await;
+            assert_eq!(asked(&f), 1);
+            if restart {
+                f.calls.shutdown().await;
+                f.calls.recover().await.unwrap();
+            }
+            later(&f, 9_999).await;
+            assert_eq!(asked(&f), 1);
+            later(&f, 1).await;
+            assert_eq!(asked(&f), 2);
+            assert_eq!(messages(&f).len(), 1, "refused, so the next try waits");
+            if restart {
+                f.calls.shutdown().await;
+                f.calls.recover().await.unwrap();
+            }
+            later(&f, 59_999).await;
+            assert_eq!(messages(&f).len(), 1);
+            later(&f, 1).await;
+
+            let sent = messages(&f);
+            assert_eq!(ids(&sent), end_ids(2));
+            assert_eq!(sent[0]["prompt"], sent[1]["prompt"]);
+            assert!(sent[1].to_string().contains(SAID));
+            // The card is shown for the message that arrived, too.
+            let cards = cards(&f);
+            assert_eq!(cards.len(), 2);
+            assert_eq!([&cards[0].0, &cards[1].0], [&end_ids(2)[0], &end_ids(2)[1]]);
+            assert_eq!(cards[0].1, cards[1].1);
+            assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+            // The call's own lease, then one for each try and none in between.
+            assert_eq!(leases(&f), ["grant", "end"].repeat(4));
+
+            later(&f, 24 * HOUR).await;
+            assert_eq!((messages(&f).len(), asked(&f)), (2, 2));
+            f.calls.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_may_have_arrived_or_that_the_host_refuses_is_never_repeated() {
+    for reply in [
+        json!({"state": "active", "delivered": {"as": "unknown"}}),
+        json!({"state": "invented"}),
+        json!({"state": "not_delivered", "reason": "host_refused"}),
+    ] {
+        let f = joined().await;
+        hung_up(&f, vec![RunnerReply::Answer(reply), receipt("active")]).await;
+        assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+        later(&f, 24 * HOUR).await;
+        assert_eq!((messages(&f).len(), asked(&f)), (1, 0));
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_is_asked_for_by_the_same_id_before_anything_is_sent_again() {
+    // The runner has the message.
+    let f = joined().await;
+    hung_up(&f, vec![RunnerReply::Unavailable]).await;
+    f.runner
+        .script("session.send_status", vec![receipt("active")]);
+    f.calls.shutdown().await;
+    f.calls.recover().await.unwrap();
+    later(&f, 5_000).await;
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 1));
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+
+    // It never got one, so the id is still free.
+    let f = joined().await;
+    hung_up(&f, vec![RunnerReply::Unavailable, receipt("active")]).await;
+    f.runner.script(
+        "session.send_status",
+        vec![RunnerReply::Refused(json!({"code": "unknown_send"}))],
+    );
+    later(&f, 5_000).await;
+    let sent = messages(&f);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_nobody_takes_is_given_up_and_deleted_after_a_day() {
+    let f = joined().await;
+    // One refusal after another. The board can be read for the first tries only.
+    let refused = || RunnerReply::Refused(json!({"code": "session_held_elsewhere"}));
+    hung_up(&f, (0..200).map(|_| refused()).collect()).await;
+    let first = messages(&f).len();
+    for (pause, tries) in [(60_000, 1), (120_000, 2), (240_000, 3)] {
+        later(&f, pause - 1).await;
+        assert_eq!(messages(&f).len(), first * tries);
+        later(&f, 1).await;
+        assert_eq!(messages(&f).len(), first * (tries + 1));
+    }
+    assert_eq!(messages(&f).last().unwrap()["send_id"], end_ids(4)[3]);
+    let sent = messages(&f).len();
+    later(&f, 23 * HOUR).await;
+    assert!(keeps_words(&f));
+    assert_eq!(
+        messages(&f).len(),
+        sent,
+        "without permission nothing is sent"
+    );
+    later(&f, HOUR).await;
+    assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_send_precedes_the_end_of_the_lease_and_later_tries_take_their_own() {
+    let f = joined().await;
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    f.runner.script(
+        "session.send",
+        vec![RunnerReply::Held {
+            entered: entered.clone(),
+            release: release.clone(),
+            reply: Box::new(receipt("pending")),
+        }],
+    );
+    heard(&f, SAID, 1_000, 1_400);
+    spawn_end(&f, None).await.unwrap();
+    entered.notified().await;
+    until(|| *f.budget.releases.lock().unwrap() == [HOLD]).await;
+    assert_eq!(leases(&f), ["grant"], "the send still needs the lease");
+    release.notify_one();
+    f.torn_down().await;
+    later(&f, 0).await;
+
+    // A refused grant says nothing about the message, so nobody asks about it.
+    let board = || Ok(json!({"result": {"board_seq": 2, "lanes": []}}));
+    let refusal = Err(PeerError::Refused(json!({"code": "invented"})));
+    f.inputs
+        .script("head_reader.board", vec![refusal, board(), board()]);
+    later(&f, 5_000).await;
+    assert_eq!(leases(&f), ["grant", "end", "grant"]);
+    assert_eq!(asked(&f), 0);
+    // Nor does the runner's word that the module is no sender any more.
+    let stranger = RunnerReply::Refused(json!({"code": "scope_owner_mismatch"}));
+    f.runner
+        .script("session.send_status", vec![stranger, receipt("active")]);
+    later(&f, 10_000).await;
+    assert_eq!(asked(&f), 1);
+    assert!(keeps_words(&f));
+    later(&f, 20_000).await;
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 2));
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_try_uses_the_lease_of_a_newer_call_and_leaves_it_alone() {
+    let f = joined().await;
+    let live = f.calls.openai_live.lock().unwrap().values().next().cloned();
+    hung_up(&f, vec![receipt("pending")]).await;
+    // Stands for the next call with the same Fonso.
+    let newer = "invented-newer-record".to_owned();
+    let mut calls = f.calls.openai_live.lock().unwrap();
+    calls.insert(newer, live.unwrap());
+    drop(calls);
+    f.runner
+        .script("session.send_status", vec![receipt("active")]);
+    later(&f, 5_000).await;
+    assert_eq!(asked(&f), 1);
+    assert_eq!(leases(&f), ["grant", "end"]);
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_head_the_message_waits_and_goes_to_the_next_one() {
+    let f = joined().await;
+    let head = |session: &str| {
+        Ok(
+            json!({"result": {"runner_module": "invented-runner", "harness": "invented-harness",
+            "session": session, "residence_epoch": 2}}),
+        )
+    };
+    let gone = Err(PeerError::Refused(json!({"code": "no_head"})));
+    f.inputs
+        .script("runner_head.locate", vec![gone, head("next-head")]);
+    hung_up(&f, vec![receipt("active")]).await;
+    assert!(messages(&f).is_empty());
+    later(&f, 60_000).await;
+    // Nothing was sent before, so no id was used up.
+    assert_eq!(ids(&messages(&f)), end_ids(1));
+    let card = f.display.calls().pop().unwrap();
+    assert_eq!(card.params["session"], "next-head");
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_that_failed_alone_is_written_once_more() {
+    for second_fails in [false, true] {
+        let f = joined().await;
+        let refusal = || RunnerReply::Refused(json!({"code": "module_warming"}));
+        let stored = RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec());
+        let second = if second_fails { refusal() } else { stored };
+        f.display.script("display.write", vec![refusal(), second]);
+        hung_up(&f, vec![receipt("active")]).await;
+        assert_eq!(cards(&f).len(), 1);
+        f.runner
+            .script("session.send_status", vec![receipt("active")]);
+        later(&f, 5_000).await;
+        let cards = cards(&f);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0], cards[1]);
+        assert_eq!(messages(&f).len(), 1);
+        assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+        f.calls.shutdown().await;
+    }
 }

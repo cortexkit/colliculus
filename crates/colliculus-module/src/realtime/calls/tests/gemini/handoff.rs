@@ -395,7 +395,7 @@ async fn gemini_handoff_keeps_an_ambiguous_first_send_after_only_scope_refusals(
 }
 
 #[tokio::test(start_paused = true)]
-async fn gemini_handoff_commit_allows_the_pending_receipt_but_prevents_a_new_attempt() {
+async fn gemini_handoff_commit_allows_the_outstanding_receipt_but_prevents_a_new_attempt() {
     let (f, runner) = fixture(true).await;
     let calls = &f.f.calls;
     person_line(&f);
@@ -408,7 +408,7 @@ async fn gemini_handoff_commit_allows_the_pending_receipt_but_prevents_a_new_att
             RunnerReply::Held {
                 entered: entered.clone(),
                 release: release.clone(),
-                reply: Box::new(receipt("pending")),
+                reply: Box::new(receipt("active")),
             },
         ],
     );
@@ -458,4 +458,72 @@ async fn gemini_handoff_commit_allows_the_pending_receipt_but_prevents_a_new_att
         .unwrap()
         .contains("> the person [passed]: Please do the work."));
     calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_takes_back_a_request_that_never_got_in() {
+    const NO_ROOM: &str = "It didn't reach your full self, because your account has no room \
+                           right now. It's in the notes of this call, which your full self gets \
+                           as soon as it can work again.";
+    const NOT_REACHED: &str = "It didn't reach your full self. It's in the notes of this call, \
+                               which your full self gets as soon as it can work again.";
+    const LABEL: &str = "[your full self didn't get the request you passed on; the person \
+                         didn't say this and hasn't heard it: tell them now]";
+    for model in LiveModel::ALL {
+        for (status, run, no_room) in super::super::openai_live::delegation::never_got_in() {
+            let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
+            let runner = runner(&mut f, vec![], true);
+            attach(&f).await;
+            let calls = &f.f.calls;
+            let mut events = calls
+                .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
+                .unwrap()
+                .events;
+            person_line(&f);
+            runner.script(
+                "session.send",
+                vec![receipt("pending"), RunnerReply::Answer(status.clone())],
+            );
+            runner.script("session.send_status", vec![RunnerReply::Answer(status)]);
+            let runs = run.iter().chain(&run).cloned();
+            runner.script("run.status", runs.map(RunnerReply::Answer).collect());
+            assert!(!tool(calls, "first", 0).await.is_error);
+            until(|| handoffs(&f)[0].state == State::Failed).await;
+            assert_eq!(
+                handoffs(&f)[0].attempts[0].failure.as_deref(),
+                Some(if no_room {
+                    "routing_refused"
+                } else {
+                    "run_failed"
+                })
+            );
+            let told = if no_room { NO_ROOM } else { NOT_REACHED };
+            let correction = format!("{LABEL}\n{told}");
+            if model == LiveModel::Duplex1 {
+                let check = |id: &'static str| {
+                    let request = ToolCallRequest::new(
+                        CALL.into(),
+                        id.into(),
+                        WatchTool::new("check_replies"),
+                        json!({}),
+                        0,
+                    );
+                    calls.gemini_tool_call(PRINCIPAL, request)
+                };
+                assert_eq!(check("check").await.unwrap().result, correction);
+                let nothing = "Nothing was passed on during this call.";
+                assert_eq!(check("again").await.unwrap().result, nothing);
+            } else {
+                assert_eq!(events.recv().await.unwrap().tool, Some(WatchTool::HandOff));
+                let say = events.recv().await.unwrap();
+                assert_eq!(say.text, Some(correction));
+            }
+            assert_eq!(sends(&runner).len(), 1, "not repeated at once");
+
+            // Known before anything was said, it's the request's own result.
+            fact(tool(calls, "next", 0).await, told, true);
+            assert_eq!(sends(&runner).len(), 2);
+            calls.shutdown().await;
+        }
+    }
 }

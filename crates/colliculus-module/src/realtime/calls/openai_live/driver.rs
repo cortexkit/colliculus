@@ -67,6 +67,7 @@ const HEARD_MAX: usize = 2_000;
 const TAIL_HEADER: &str = "[your full self, since the call started]";
 
 pub(super) const NOTHING_NEW: &str = "Nothing new to pass on.";
+/// Said instead of an answer that OpenAI rejected both whole and in halves.
 pub(super) const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
 pub(super) const REPLY_IN_CHAT: &str = "The reply is in the chat.";
 pub(super) const MISSED: &str =
@@ -398,7 +399,8 @@ impl Driver {
             Some(error) if !matches!(cause, EndCause::Phone) => EndCause::Billing(error),
             _ => cause,
         };
-        let transcript = self.lines.message().map(|message| {
+        let marks = std::mem::take(&mut *live.marks.lock().unwrap());
+        let transcript = self.lines.message(&marks).map(|message| {
             let (lines, omitted) = self.lines.spoken();
             let passed_on = live.passed_on.lock().unwrap().values().cloned().collect();
             EndTranscript {
@@ -670,6 +672,7 @@ impl Driver {
                     .await;
                 continue;
             }
+            self.lines.claim(&gather.id, gather.offset_ms);
             self.requests.push_back(Request {
                 id: gather.id,
                 lines,
@@ -712,13 +715,13 @@ impl Driver {
                     .await;
                 }
             }
-            Lookup::Failed => {
-                self.log(&request.id, "lookup_failed");
-                self.send(Append::fixed(true, &request.id, LOOKUP_FAILED))
-                    .await;
-            }
-            Lookup::NeedsFonso => {
-                self.log(&request.id, "hand_off");
+            // A question the quick copy couldn't answer is one for the Fonso.
+            Lookup::Failed | Lookup::NeedsFonso => {
+                let failed = matches!(lookup, Lookup::Failed);
+                self.log(
+                    &request.id,
+                    if failed { "lookup_failed" } else { "hand_off" },
+                );
                 self.watch(WatchTool::HandOff);
                 delegation::hand_off(&self.service, &self.live, &self.outbox, request);
             }
@@ -731,12 +734,19 @@ impl Driver {
             Outbound::Reply {
                 delegation_id,
                 text,
+                said,
+                progress,
             } => {
-                let said = text::normalized(&text);
-                if !said.is_empty() {
-                    self.spoken.push(said);
+                if progress
+                    .is_some_and(|note| self.live.replies.lock().unwrap().is_out_of_date(&note))
+                {
+                    return;
                 }
-                for piece in text::split(&text) {
+                let text = text::normalized(&text);
+                if !text.is_empty() {
+                    self.spoken.push(text);
+                }
+                for piece in text::split(&said) {
                     self.send(Append {
                         commentary: true,
                         delegation_id: Some(delegation_id.clone()),

@@ -49,9 +49,16 @@ impl Calls {
     }
 }
 
-/// Completes the label of an answer on a Gemini call.
+/// Starts the label of a progress note.
+const PROGRESS: &str = "[your full self sent progress on the request you passed on";
+/// Completes the label of every text that is sent into a Gemini call.
 const GEMINI_NOT_THE_PERSON: &str =
     "; the person didn't say this and hasn't heard it: tell them now";
+
+/// Takes back what a Gemini voice was told about a request.
+pub(super) fn gemini_correction(text: &str) -> String {
+    format!("[your full self didn't get the request you passed on{GEMINI_NOT_THE_PERSON}]\n{text}")
+}
 
 impl VoiceReply {
     /// A final reply answers the hand-off; a keyed reply not marked done is
@@ -60,20 +67,35 @@ impl VoiceReply {
         self.key.is_none() || self.done == Some(true)
     }
 
+    /// What tells the voice that the rest of an answer is only in the chat.
+    fn rest(&self) -> &'static str {
+        if self.is_final() && (self.has_media || markdown_table(&self.text)) {
+            "\nThe rest of the answer is in the chat; say so briefly."
+        } else {
+            ""
+        }
+    }
+
+    /// For GPT-Live, which says these texts on the request they answer. An answer
+    /// speaks for itself; a progress note could be taken for one.
+    pub(super) fn gpt_live_text(&self) -> String {
+        if self.is_final() {
+            format!("{}{}", self.text, self.rest())
+        } else {
+            format!("{PROGRESS}]\n{}", self.text)
+        }
+    }
+
     /// For Gemini, which takes every text sent into a call for the person
     /// speaking. Without the label the voice thanked the person for the
     /// agent's answer. At most `max_bytes` long; a longer answer is cut.
     pub(super) fn gemini_text(&self, max_bytes: usize) -> String {
         let header = if !self.is_final() {
-            "[your full self sent progress on the request you passed on"
+            PROGRESS
         } else {
             "[your full self answered the request you passed on"
         };
-        let rest = if self.is_final() && (self.has_media || markdown_table(&self.text)) {
-            "\nThe rest of the answer is in the chat; say so briefly."
-        } else {
-            ""
-        };
+        let rest = self.rest();
         let room = max_bytes
             .saturating_sub(header.len() + GEMINI_NOT_THE_PERSON.len() + "]\n".len() + rest.len());
         let text = &self.text[..self.text.floor_char_boundary(room)];

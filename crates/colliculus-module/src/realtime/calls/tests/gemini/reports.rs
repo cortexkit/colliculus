@@ -173,6 +173,52 @@ async fn gemini_reply_replays_until_a_durable_report_acknowledges_it() {
 }
 
 #[tokio::test]
+async fn gemini_replays_only_the_newest_progress_and_none_after_the_answer() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow()]));
+    attach(&f).await;
+    let live =
+        f.f.calls
+            .gemini_live
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+    // The agent answers the first send and its resend alike.
+    let sends = ["invented-send", "invented-send-r2"];
+    for send in sends {
+        let mut reports = live.reports.lock().unwrap();
+        let target = (AGENT.into(), "invented-head".into());
+        reports.reply_targets.insert(send.into(), target);
+        reports.requests.insert(send.into(), sends[0].into());
+    }
+    let say = |send: &str, key: &str, progress: bool, text: &str| {
+        let mut reply = json!({
+            "agent_id": AGENT, "session": "invented-head", "send_id": send, "mid": "invented-mid",
+            "call_key": key, "text": text, "has_media": false, "level": "chat"
+        });
+        if progress {
+            reply["key"] = json!("invented-key");
+        }
+        let reply = serde_json::from_value(reply).unwrap();
+        assert_eq!(f.f.calls.voice_reply(reply), "accepted");
+    };
+    let waiting = || {
+        let replay = watch(&f).replay.into_iter();
+        let texts = replay.map(|event| event.text.unwrap().split_once('\n').unwrap().1.to_owned());
+        texts.collect::<Vec<_>>()
+    };
+    say(sends[0], "key-1", true, "Starting.");
+    say(sends[1], "key-2", true, "Half done.");
+    assert_eq!(waiting(), ["Half done."]);
+    say(sends[1], "key-3", false, "Done.");
+    say(sends[0], "key-4", true, "Too late.");
+    assert_eq!(waiting(), ["Done."]);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test]
 async fn gemini_final_accepts_the_maximum_encoded_request_at_the_handler() {
     const LIMIT: usize = 1_048_576;
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));

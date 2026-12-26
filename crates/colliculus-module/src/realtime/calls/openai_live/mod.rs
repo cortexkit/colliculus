@@ -74,6 +74,8 @@ pub(super) struct LiveCall {
     pub(super) unanswered: Mutex<std::collections::HashSet<String>>,
     /// The send id the runner accepted for each hand-off, by its number.
     pub(super) passed_on: Mutex<std::collections::BTreeMap<u64, String>>,
+    /// How far each request that was handed off got, by request id.
+    pub(super) marks: Mutex<HashMap<String, transcript::Mark>>,
 }
 
 impl LiveCall {
@@ -108,6 +110,7 @@ impl LiveCall {
             ending: Arc::new(Ending::new()),
             unanswered: Mutex::default(),
             passed_on: Mutex::default(),
+            marks: Mutex::default(),
         }
     }
 }
@@ -118,7 +121,13 @@ pub(super) enum Outbound {
     /// The Fonso's reply to a hand-off, said as commentary on its request.
     Reply {
         delegation_id: String,
+        /// The Fonso's own words.
         text: String,
+        /// The same words as the voice gets them, with their label or pointer.
+        said: String,
+        /// Set on a progress note, which a newer reply replaces while this one
+        /// still waits to be said.
+        progress: Option<delegation::Progress>,
     },
 }
 

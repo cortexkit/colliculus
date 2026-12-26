@@ -605,21 +605,36 @@ For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
 has a separate cancel duty with a persisted retry-window anchor. Attached
-teardown sends the transcript, ends the voice-front lease and purges stored
-text when the transcript step finishes, regardless of its outcome. Restart
+teardown tries to send the message about the call, then ends the voice-front
+lease. Restart
 ends nonterminal bindings and calls in the module, and every ended answer of such
 a call carries the failure `module_restarted`; for committed ends, it
 resumes only outstanding duties without changing the answer or recording
 usage again.
 
+**The message about a call.** For both protocols it is a duty of the call's
+record (`Record::end_message`), and no other duty waits for it. `Arrival` in
+`peers/runner.rs` says whether a message, or a request passed on during a call,
+reached the agent's session; `pending` is not there yet. Until it has arrived the
+runner is asked, after 5 seconds and then with doubling pauses up to 5 minutes. A
+message that certainly did not arrive goes out again after 1 minute, doubling up
+to 30, to wherever the agent is then, under the next id (`-end`, `-end-2`, ...),
+with the call's card written again under that id. One of unknown fate, and one
+that the host refused, is not repeated. A lost answer is asked for by the same
+id first. The lease is what lets the module send, so the first try precedes its
+end, and each later try takes a lease of its own (`Calls::with_permission`).
+When the duty ends, at the latest 24 hours after the call, its texts are deleted.
+An older build ignores the member; it repeats the first send under the same id or
+asks about it, and deletes the member with its next write.
+
 **Deletion.** `realtime_records` and `realtime_ended_calls` rows are deleted 30
 days after the end. A record stays while it runs, while its clean-up mark is set
 (finish report, spend hold, unexpired phone passes, conversation forks, a vendor
-cancel still being retried, transcript, head-reader lease), while a stream's
+cancel still being retried, message about the call, head-reader lease), while a stream's
 release is unacknowledged, and while recovery would still write its usage entry.
 An ended mark stays as long as its call's record. Rows that stay
-are looked at again after an hour. The rows hold no spoken text by then: Gemini
-lines are purged at teardown, and `openai_live` never stores any.
+are looked at again after an hour. The rows hold no spoken text by then: it goes
+with the message about the call.
 
 ## WebSocket dependency preparation
 

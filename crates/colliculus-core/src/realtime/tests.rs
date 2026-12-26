@@ -1130,6 +1130,7 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
             OpenaiLiveEnd {
                 failure: Some(failure.clone()),
                 incomplete: true,
+                message: Some(end_message()),
                 ..Default::default()
             },
             20,
@@ -1137,6 +1138,7 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
         .unwrap();
     assert!(first && ended.terminal && ended.cleanup_pending);
     assert!(live(&ended).transcript_pending);
+    assert_eq!(ended.end_message.as_deref(), Some(&end_message()));
     let ended_answer = f.live.call_ended_answer("alice", "live").unwrap().unwrap();
     assert_eq!(ended_answer.failure, Some(failure.clone()));
     assert_eq!(live(&ended).ended_answer, Some(ended_answer));
@@ -1180,7 +1182,60 @@ fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardo
         .unwrap()
         .unwrap();
     assert!(!row.cleanup_pending && live(&row).hold_id.is_none());
+    assert!(!serde_json::to_string(&row).unwrap().contains(SPOKEN));
+    // The message is done, so nothing can bring its text back.
+    assert!(f.live.save_end_message(&id, &end_message(), 30).is_err());
     assert!(f.live.recover(40).unwrap().is_empty());
+}
+
+const SPOKEN: &str = "invented words";
+
+fn end_message() -> EndMessage {
+    EndMessage {
+        text: SPOKEN.into(),
+        card: serde_json::json!({"lines": [SPOKEN]}),
+        card_due: true,
+        sends: vec![EndSend {
+            send_id: "invented-end".into(),
+            target: live_fork().target,
+            failure: None,
+        }],
+        asks: 0,
+        failures: 0,
+        next_at_ms: 20,
+        until_ms: 30,
+    }
+}
+
+#[test]
+fn an_older_build_reads_a_call_whose_message_is_under_way() {
+    let f = Fixture::new();
+    let id = reserve_live(&f, "live").usage.record_id;
+    f.live.attach_openai_live(&id, None, 10).unwrap();
+    let end = OpenaiLiveEnd {
+        message: Some(end_message()),
+        ..Default::default()
+    };
+    let (ended, _) = f.live.end_openai_live(&id, end, 20).unwrap();
+    assert!(!format!("{ended:?}").contains(SPOKEN));
+    // What it knows is all there, and what it doesn't is one extra member.
+    let mut stored = serde_json::to_value(&ended).unwrap();
+    assert!(stored
+        .as_object_mut()
+        .unwrap()
+        .remove("end_message")
+        .is_some());
+    let mut old: Record = serde_json::from_value(stored).unwrap();
+    assert!(live(&old).transcript_pending && old.cleanup_pending);
+    old.end_message = ended.end_message.clone();
+    assert_eq!(old, ended);
+    // Saving goes on from what was reached, also after a restart.
+    let mut message = end_message();
+    message.sends[0].failure = Some("routing_refused".into());
+    f.live.save_end_message(&id, &message, 21).unwrap();
+    let pending = f.live.recover(22).unwrap();
+    assert_eq!(pending[0].end_message.as_deref(), Some(&message));
+    assert!(message.outstanding().is_none());
 }
 
 #[test]

@@ -33,6 +33,7 @@ use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod call_fork;
 pub(crate) mod claims;
+mod end_message;
 mod front;
 mod gemini;
 mod handoffs;

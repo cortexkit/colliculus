@@ -1,6 +1,6 @@
 //! A request for help on a GPT-Live call: the Fonso's quick-question copy
-//! answers it, or says it needs the Fonso, who then gets the person's words
-//! through the usual hand-off. Replies to a hand-off come back here and are
+//! answers it, or the Fonso gets the person's words through the usual hand-off:
+//! when the copy says it needs the Fonso, and when it can't answer. Replies to a hand-off come back here and are
 //! said on the request they answer.
 
 use super::{
@@ -11,7 +11,7 @@ use crate::{
     peers::{bus::wakes::Wake, PeerTransport},
     realtime::calls::{
         call_fork::CallFork, front, handoffs, quick_question::quick_question, reply::VoiceReply,
-        Calls,
+        transcript::Mark, Calls,
     },
 };
 use cortexkit_role_llm_runner::fork_answer::ForkFinish;
@@ -37,6 +37,17 @@ const ANSWER_MAX: usize = 16_384;
 
 pub(super) const NOT_PASSED: &str = "I couldn't pass that on just now.";
 pub(super) const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
+
+/// Said when a request's run ended before the request got in, also after
+/// "Passed on".
+fn not_reached(agent: &str, no_room: bool) -> String {
+    let why = if no_room {
+        ", because its account has no room right now"
+    } else {
+        ""
+    };
+    format!("That request didn't reach {agent}{why}. It's in the notes of this call, which {agent} gets as soon as it can work again.")
+}
 
 pub(super) enum Lookup {
     Answer(String),
@@ -79,13 +90,13 @@ pub(super) async fn lookup(
     classify(&reply.answer)
 }
 
-/// Only a reply that is exactly the marker passes the request on. Any other
-/// reply holding it is not fit to be said, so it counts as a failed lookup.
+/// A reply that holds the marker passes the request on, however the copy dressed
+/// it up. Such a reply is not fit to be said.
 fn classify(answer: &str) -> Lookup {
     let answer = answer.trim();
-    if answer == NEEDS_FONSO {
+    if answer.contains(NEEDS_FONSO) {
         Lookup::NeedsFonso
-    } else if answer.is_empty() || answer.contains(NEEDS_FONSO) {
+    } else if answer.is_empty() {
         Lookup::Failed
     } else {
         Lookup::Answer(answer[..answer.floor_char_boundary(ANSWER_MAX)].to_owned())
@@ -164,6 +175,7 @@ impl Delivery {
         original: &str,
         target: &front::Head,
     ) {
+        self.mark(Mark::NotConfirmed);
         self.live.replies.lock().unwrap().sends.insert(
             id.to_owned(),
             SentHandOff {
@@ -177,7 +189,13 @@ impl Delivery {
 
     /// The runner accepted the send `id`: the voice may now say it was passed
     /// on, and the request holds off the end for silence until it is answered.
-    pub(in crate::realtime::calls) fn accepted(&self, id: &str) {
+    /// `arrived` once the Fonso's session has it.
+    pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
+        self.mark(if arrived {
+            Mark::Passed
+        } else {
+            Mark::NotConfirmed
+        });
         self.live
             .passed_on
             .lock()
@@ -198,25 +216,40 @@ impl Delivery {
 
     /// The send accepted last did not reach the Fonso after all.
     pub(in crate::realtime::calls) fn attempt_failed(&self) {
+        self.mark(Mark::NotPassed);
         self.live.passed_on.lock().unwrap().remove(&self.number);
     }
 
     fn finished(&self, outcome: handoffs::Outcome) {
         match outcome {
-            handoffs::Outcome::Failed => {
+            handoffs::Outcome::Failed | handoffs::Outcome::NotReached { .. } => {
+                self.mark(Mark::NotPassed);
                 // A failed delivery holds nothing, even after an acceptance.
                 self.live
                     .unanswered
                     .lock()
                     .unwrap()
                     .remove(&self.delegation_id);
-                self.append(true, NOT_PASSED);
+                if let handoffs::Outcome::NotReached { no_room } = outcome {
+                    self.append(true, not_reached(&self.live.agent_name, no_room));
+                } else {
+                    self.append(true, NOT_PASSED);
+                }
             }
             handoffs::Outcome::Unknown if !self.accepted.load(Ordering::Acquire) => {
                 self.append(false, NOT_CONFIRMED);
             }
             _ => {}
         }
+    }
+
+    /// What the end-of-call message will say about this request.
+    fn mark(&self, mark: Mark) {
+        self.live
+            .marks
+            .lock()
+            .unwrap()
+            .insert(self.delegation_id.clone(), mark);
     }
 
     fn append(&self, commentary: bool, text: impl Into<String>) {
@@ -234,6 +267,24 @@ pub(in crate::realtime::calls) struct HandOffReplies {
     sends: HashMap<String, SentHandOff>,
     /// (original send id, reply key) pairs already said.
     seen: HashSet<(String, String)>,
+    /// How many replies each hand-off got, by its original send id.
+    count: HashMap<String, u64>,
+    /// The hand-offs whose final answer came, by their original send ids.
+    answered: HashSet<String>,
+}
+
+/// A progress note: the hand-off it is about and its position among that
+/// hand-off's replies.
+pub(in crate::realtime::calls) struct Progress {
+    original: String,
+    number: u64,
+}
+
+impl HandOffReplies {
+    /// Whether a newer reply came for the same hand-off.
+    pub(super) fn is_out_of_date(&self, note: &Progress) -> bool {
+        self.count.get(&note.original) != Some(&note.number)
+    }
 }
 
 struct SentHandOff {
@@ -245,7 +296,8 @@ struct SentHandOff {
 
 impl Calls {
     /// A `voice_front.reply` for a GPT-Live hand-off, matched by its send id
-    /// and the head it was sent to. Progress and final replies are both said.
+    /// and the head it was sent to. Progress and final replies are both said, but
+    /// no progress after the final one.
     pub(in crate::realtime::calls) fn openai_live_voice_reply(
         &self,
         reply: &VoiceReply,
@@ -261,17 +313,36 @@ impl Calls {
                 continue;
             }
             let (original, delegation_id) = (send.original.clone(), send.delegation_id.clone());
-            if !replies.seen.insert((original, reply.call_key.clone())) {
+            if !replies
+                .seen
+                .insert((original.clone(), reply.call_key.clone()))
+            {
                 return Some(received("duplicate", Some(&live.call_id), None));
             }
-            // A final reply answers the request; a progress note does not.
-            if reply.is_final() {
-                live.unanswered.lock().unwrap().remove(&delegation_id);
+            if !reply.is_final() && replies.answered.contains(&original) {
+                return Some(received(
+                    "accepted",
+                    Some(&live.call_id),
+                    Some("already_answered"),
+                ));
             }
+            let count = replies.count.entry(original.clone()).or_default();
+            *count += 1;
+            let number = *count;
+            // A final reply answers the request; a progress note does not.
+            let progress = if reply.is_final() {
+                live.unanswered.lock().unwrap().remove(&delegation_id);
+                replies.answered.insert(original);
+                None
+            } else {
+                Some(Progress { original, number })
+            };
             if let Some(outbox) = live.outbox.lock().unwrap().as_ref() {
                 let _ = outbox.send(Outbound::Reply {
                     delegation_id,
                     text: reply.text.clone(),
+                    said: reply.gpt_live_text(),
+                    progress,
                 });
             }
             return Some(received("accepted", Some(&live.call_id), None));
@@ -308,13 +379,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_marker_passes_a_request_on() {
-        assert!(matches!(classify("  NEEDS_FONSO\n"), Lookup::NeedsFonso));
-        assert!(matches!(classify("NEEDS_FONSO."), Lookup::Failed));
-        assert!(matches!(
-            classify("It's running. NEEDS_FONSO"),
-            Lookup::Failed
-        ));
+    fn a_reply_with_the_marker_passes_the_request_on_and_is_never_said() {
+        for reply in [
+            "  NEEDS_FONSO\n",
+            "NEEDS_FONSO.",
+            "\"NEEDS_FONSO\"",
+            "**NEEDS_FONSO**",
+            "It's running. NEEDS_FONSO",
+        ] {
+            assert!(matches!(classify(reply), Lookup::NeedsFonso), "{reply}");
+        }
         assert!(matches!(classify("  "), Lookup::Failed));
         assert!(matches!(
             classify(" The build passed. "),

@@ -21,7 +21,7 @@ pub(in crate::realtime::calls) struct GeminiLive {
     permit: Mutex<Option<Permit>>,
     pub(super) call_id: String,
     pub(in crate::realtime::calls) events: broadcast::Sender<WatchEvent>,
-    pub(super) fork: Arc<call_fork::CallFork>,
+    pub(in crate::realtime::calls) fork: Arc<call_fork::CallFork>,
     pub(super) tools: Mutex<ToolCalls>,
     pub(super) handoffs: super::handoff::HandOffs,
     pub(in crate::realtime::calls) reports: Mutex<RelayReports>,

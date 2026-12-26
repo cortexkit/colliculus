@@ -564,3 +564,97 @@ async fn a_message_that_waits_for_the_credential_vault_reads() {
         .unwrap();
     assert_eq!(run.error.unwrap().class, "credential_vault_unavailable");
 }
+
+#[tokio::test]
+async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
+    let run = |class: &str| {
+        Some(
+            json!({"state": "error", "error": {"class": class, "message": "invented",
+            "provider_code": "account_pool_exhausted"}}),
+        )
+    };
+    let not = |reason: &str| Arrival::NotArrived(reason.into());
+    let failed = json!({"state": "finished", "reason": "error", "run_id": "run-one"});
+    for (reply, run, expected) in [
+        (json!({"state": "active"}), None, Arrival::Arrived),
+        (json!({"state": "paused"}), None, Arrival::Arrived),
+        (json!({"state": "finished"}), None, Arrival::Arrived),
+        (
+            json!({"state": "finished", "reason": "error", "delivered": {"as": "turn", "ref": "run-one"}}),
+            None,
+            Arrival::Arrived,
+        ),
+        (
+            json!({"state": "finished", "delivered": {"as": "step", "ref": "row"}}),
+            None,
+            Arrival::Arrived,
+        ),
+        (json!({"state": "pending"}), None, Arrival::OnItsWay),
+        (
+            json!({"state": "active", "delivered": {"as": "pending"}}),
+            None,
+            Arrival::OnItsWay,
+        ),
+        (
+            json!({"state": "not_delivered", "reason": "routing_refused"}),
+            None,
+            not("routing_refused"),
+        ),
+        (
+            json!({"state": "not_delivered", "reason": "host_refused"}),
+            None,
+            not("host_refused"),
+        ),
+        (
+            json!({"state": "active", "delivered": {"as": "unknown"}}),
+            None,
+            Arrival::Unknown,
+        ),
+        (
+            json!({"state": "active", "delivered": {"as": "invented"}}),
+            None,
+            Arrival::Unknown,
+        ),
+        (json!({"state": "invented"}), None, Arrival::Unknown),
+        // The run's class decides, not its code.
+        (failed.clone(), run("transient"), not("routing_refused")),
+        (failed.clone(), run("permanent"), not("run_failed")),
+        (failed.clone(), run("auth_required"), not("run_failed")),
+        (failed.clone(), None, not("run_failed")),
+        (
+            json!({"state": "finished", "reason": "error"}),
+            None,
+            not("run_failed"),
+        ),
+    ] {
+        for described in [true, false] {
+            let fake = RunnerFake::new();
+            fake.script(
+                "role.describe",
+                vec![RunnerReply::Answer(description(&["run_ops", "run_status"]))],
+            );
+            fake.script(
+                "run.status",
+                run.iter().cloned().map(RunnerReply::Answer).collect(),
+            );
+            let description = described.then(run_description);
+            let arrival = fake
+                .client(Duration::from_secs(2))
+                .arrival(
+                    &serde_json::from_value(reply.clone()).unwrap(),
+                    description.as_ref(),
+                )
+                .await;
+            assert_eq!(arrival, expected, "{reply} {run:?}");
+            // Only a run that ended in an error is worth asking about.
+            let asks = usize::from(!described) + 1;
+            let asked = expected == not("run_failed") || run.is_some();
+            let expected_calls = if asked && reply.get("run_id").is_some() {
+                asks
+            } else {
+                0
+            };
+            assert_eq!(fake.calls().len(), expected_calls, "{reply}");
+        }
+    }
+}

@@ -22,7 +22,7 @@ pub(in crate::realtime::calls) struct PendingResources {
     pub(super) permit: Option<Permit>,
     // Extension still needs the live hold's request, but release belongs to the record.
     pub(super) hold: Option<LiveHold>,
-    pub(super) fork: front::Fork,
+    pub(in crate::realtime::calls) fork: front::Fork,
     pub(super) renewing: RenewalGate,
 }
 

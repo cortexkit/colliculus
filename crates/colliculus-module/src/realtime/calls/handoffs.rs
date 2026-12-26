@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     peers::{
-        runner::{RunnerClient, RunnerError},
+        runner::{Arrival, RunnerClient, RunnerError, RUN_FAILED},
         PeerError,
     },
     realtime::notice,
@@ -16,7 +16,7 @@ use cortexkit_role_llm_runner::{
     delivery_order::{DeliveryOrder, Mode},
     errors,
     run::RunState,
-    send::{Delivery, SendReply, SendRequest, REASON_HOST_REFUSED},
+    send::{states, Delivery, SendReply, SendRequest, REASON_HOST_REFUSED, REASON_ROUTING_REFUSED},
 };
 use cortexkit_role_media::handoff::hand_off_message;
 use cortexkit_role_tool_display::NoticeBody;
@@ -30,6 +30,12 @@ pub(super) enum Outcome {
     Clean,
     Unobservable,
     Failed,
+    /// The runner ended the message before the agent's session had it, and would
+    /// end a repeat right after it in the same way. `no_room` when the reason is
+    /// that the agent's account has no room.
+    NotReached {
+        no_room: bool,
+    },
     Unknown,
 }
 
@@ -62,18 +68,20 @@ async fn write_notice(
     }
 }
 
-/// Writes an ended call's card record under the id its end-of-call message
-/// is about to be sent with.
+/// Writes an ended call's card record under the id its end-of-call message is sent
+/// with. False when that failed.
 pub(super) async fn write_call_record(
     display: Option<&Arc<dyn crate::peers::PeerTransport>>,
     target: &HeadSession,
     call_id: &str,
     send_id: &str,
     record: &NoticeBody,
-) {
-    if let Err(code) = write_notice(display, target, send_id, record).await {
+) -> bool {
+    let written = write_notice(display, target, send_id, record).await;
+    if let Err(code) = written {
         tracing::warn!(call_id, send_id, code, "voice call record write failed");
     }
+    written.is_ok()
 }
 
 enum DeliveryCall<'a> {
@@ -116,7 +124,12 @@ pub(super) async fn send_transcript(
         .send(request().with_delivery_order(&next_step()))
         .await
     {
-        Err(error) if error.refusal_code().is_some() => {
+        Err(error)
+            if error.refusal_code().is_some_and(|code| {
+                // These two say nothing about the delivery that was asked for.
+                !matches!(code, errors::SCOPE_OWNER_MISMATCH | errors::SEND_ID_REUSE)
+            }) =>
+        {
             runner.send(request().with_delivery(Delivery::Queue)).await
         }
         answer => answer,
@@ -145,9 +158,9 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             delivery.notice_display(),
         ),
     };
-    let accepted = |id: &str| match &call {
-        DeliveryCall::Gemini(delivery) => delivery.accepted(id),
-        DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id),
+    let accepted = |id: &str, arrived: bool| match &call {
+        DeliveryCall::Gemini(delivery) => delivery.accepted(id, arrived),
+        DeliveryCall::OpenaiLive(delivery) => delivery.accepted(id, arrived),
     };
     // Whether the failure could be recorded.
     let failed = |id: &str, reason: &str| match &call {
@@ -163,6 +176,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             Outcome::Unobservable => "Unobservable",
             Outcome::Unknown => "Unknown",
             Outcome::Failed => "Failed",
+            Outcome::NotReached { .. } => "NotReached",
         };
         tracing::info!(
             call_id,
@@ -351,34 +365,43 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
             return terminal(&id, &target.agent, outcome, "timeout");
         };
         loop {
-            if receipt
-                .delivered
-                .as_ref()
-                .is_some_and(|delivery| delivery.r#as == "unknown")
+            match target
+                .runner
+                .arrival(&receipt, Some(&target.description))
+                .await
             {
-                return terminal(&id, &target.agent, Outcome::Unknown, "delivery_unknown");
-            }
-            match receipt.state.as_str() {
-                "not_delivered" if receipt.reason.as_deref() == Some(REASON_HOST_REFUSED) => {
-                    // A proven host refusal cannot succeed under a new send identity.
-                    failed(&id, REASON_HOST_REFUSED);
-                    return terminal(&id, &target.agent, Outcome::Failed, REASON_HOST_REFUSED);
+                Arrival::Unknown => {
+                    return terminal(&id, &target.agent, Outcome::Unknown, "delivery_unknown");
                 }
-                "not_delivered" => {
-                    let reason = receipt.reason.as_deref().unwrap_or("not_delivered");
-                    if !failed(&id, reason) {
-                        return terminal(
-                            &id,
-                            &target.agent,
-                            Outcome::Unknown,
-                            "attempt_failure_not_saved",
-                        );
+                Arrival::NotArrived(reason) => {
+                    let saved = failed(&id, &reason);
+                    match reason.as_str() {
+                        // The same account would be refused again at once.
+                        REASON_ROUTING_REFUSED | RUN_FAILED => {
+                            let no_room = reason == REASON_ROUTING_REFUSED;
+                            let outcome = Outcome::NotReached { no_room };
+                            return terminal(&id, &target.agent, outcome, &reason);
+                        }
+                        // A proven host refusal cannot succeed under a new send identity.
+                        REASON_HOST_REFUSED => {
+                            return terminal(&id, &target.agent, Outcome::Failed, &reason);
+                        }
+                        _ if !saved => {
+                            return terminal(
+                                &id,
+                                &target.agent,
+                                Outcome::Unknown,
+                                "attempt_failure_not_saved",
+                            );
+                        }
+                        _ => {}
                     }
-                    terminal(&id, &target.agent, Outcome::Failed, reason);
+                    terminal(&id, &target.agent, Outcome::Failed, &reason);
                     break;
                 }
-                "active" | "finished" | "paused" => {
-                    accepted(&id);
+                Arrival::OnItsWay => accepted(&id, false),
+                Arrival::Arrived => {
+                    accepted(&id, true);
                     if !target.description.can_read_run_status() || receipt.run_id.is_none() {
                         return terminal(&id, &target.agent, Outcome::Unobservable, &receipt.state);
                     }
@@ -387,32 +410,33 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                         .run_status(&target.description, receipt.run_id.as_deref().unwrap())
                         .await
                     {
-                        if RunState::parse(&run.state).is_terminal() {
-                            if run
-                                .error
-                                .as_ref()
-                                .is_some_and(|error| error.class == "handover_failed")
-                            {
-                                if !failed(&id, "handover_failed") {
-                                    return terminal(
-                                        &id,
-                                        &target.agent,
-                                        Outcome::Unknown,
-                                        "attempt_failure_not_saved",
-                                    );
-                                }
-                                terminal(&id, &target.agent, Outcome::Failed, "handover_failed");
-                                break;
+                        let state = RunState::parse(&run.state);
+                        if run
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| error.class == "handover_failed")
+                            && state.is_terminal()
+                        {
+                            if !failed(&id, "handover_failed") {
+                                return terminal(
+                                    &id,
+                                    &target.agent,
+                                    Outcome::Unknown,
+                                    "attempt_failure_not_saved",
+                                );
                             }
+                            terminal(&id, &target.agent, Outcome::Failed, "handover_failed");
+                            break;
+                        }
+                        // A run that ended in an error may never have started. The
+                        // send's own state says so once it has caught up.
+                        let settled = receipt.delivered.is_some()
+                            || receipt.state == states::FINISHED
+                            || state != RunState::Error;
+                        if state.is_terminal() && settled {
                             return terminal(&id, &target.agent, Outcome::Clean, &run.state);
                         }
                     }
-                }
-                "pending" => {
-                    accepted(&id);
-                }
-                _ => {
-                    return terminal(&id, &target.agent, Outcome::Unknown, &receipt.state);
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;

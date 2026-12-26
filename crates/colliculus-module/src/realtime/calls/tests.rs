@@ -33,6 +33,14 @@ impl Clock for TestClock {
 }
 type Hook = Box<dyn Fn() + Send>;
 
+/// A display server that stores the first sixteen records it gets.
+fn display() -> crate::peers::fake::RunnerFake {
+    let display = crate::peers::fake::RunnerFake::new();
+    let stored = || crate::peers::fake::RunnerReply::Raw(br#"{"result":"stored"}"#.to_vec());
+    display.script("display.write", (0..16).map(|_| stored()).collect());
+    display
+}
+
 struct Peers {
     now: Arc<TestClock>,
     valid: AtomicU64,

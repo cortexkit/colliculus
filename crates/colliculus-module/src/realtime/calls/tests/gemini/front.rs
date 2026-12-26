@@ -2,7 +2,7 @@ use super::super::*;
 use crate::{
     budget::tests::Fake as BudgetFake,
     context::DirectoryInputs,
-    peers::fake::{RecordingContextInputs, RecordingVault, RoutingPeerFake, RunnerFake},
+    peers::fake::{RecordingContextInputs, RecordingVault, RoutingPeerFake},
     vault::ScopedVault,
 };
 use colliculus_core::{
@@ -141,7 +141,7 @@ impl LiveFixture {
             context,
             leases: inputs.clone(),
             runner: Arc::new(|_| panic!("the front pack does not start a fork")),
-            notice_display: Arc::new(RunnerFake::new()),
+            notice_display: Arc::new(display()),
         }))
         .with_budget(budget);
         Self {

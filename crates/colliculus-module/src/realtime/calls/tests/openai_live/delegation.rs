@@ -7,7 +7,7 @@
 //! rejected commands"). Ids and words are invented.
 
 use super::super::*;
-use super::token::{allow, request, LiveFixture, AGENT, CALL, OFFER, PRINCIPAL};
+use super::token::{allow, request, script_describe, LiveFixture, AGENT, CALL, OFFER, PRINCIPAL};
 use crate::{
     budget::tests::Fake as BudgetFake,
     peers::{bus::wakes::Wake, fake::RunnerReply},
@@ -17,11 +17,10 @@ use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 use cortexkit_role_media::handoff::hand_off_send_id;
 
 const NOTHING_NEW: &str = "Nothing new to pass on.";
-pub(in crate::realtime::calls::tests) const LOOKUP_FAILED: &str =
-    "I couldn't look that up just now.";
+const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
 const REPLY_IN_CHAT: &str = "The reply is in the chat.";
 pub(in crate::realtime::calls::tests) const PASSED: &str = "Passed on to Aster. Not done yet.";
-const NOT_PASSED: &str = "I couldn't pass that on just now.";
+pub(in crate::realtime::calls::tests) const NOT_PASSED: &str = "I couldn't pass that on just now.";
 const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
 const HEADER: &str = "[your full self, since the call started]";
 
@@ -199,6 +198,11 @@ pub(super) fn reply(
         reply["done"] = json!(true);
     }
     serde_json::from_value(reply).unwrap()
+}
+
+/// How the voice gets a progress note.
+pub(super) fn progressed(text: &str) -> String {
+    format!("[your full self sent progress on the request you passed on]\n{text}")
 }
 
 fn recent(text: &str, through: u64) -> Vec<Result<Value, crate::peers::PeerError>> {
@@ -435,6 +439,7 @@ async fn needs_fonso_hands_off_and_each_reply_is_said_on_the_same_request() {
         calls.voice_reply(reply(&send_id, "key-1", true, "Working on it.")),
         "duplicate"
     );
+    until(|| sent(&f).len() == 2).await;
     assert_eq!(
         calls.voice_reply(reply("invented-other-send", "key-2", false, "Done.")),
         "no_call"
@@ -448,7 +453,7 @@ async fn needs_fonso_hands_off_and_each_reply_is_said_on_the_same_request() {
     assert_eq!(
         sent(&f)[1..],
         [
-            commentary("item_h", "Working on it."),
+            commentary("item_h", &progressed("Working on it.")),
             commentary("item_h", done)
         ]
     );
@@ -490,16 +495,18 @@ async fn needs_fonso_hands_off_and_each_reply_is_said_on_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reply_holding_the_marker_or_a_failed_question_is_a_failed_lookup() {
+async fn a_reply_holding_the_marker_or_a_failed_question_is_passed_on() {
     let f = joined().await;
     let mut watch = watch(&f);
     f.runner.script(
         "session.fork_ask",
         vec![
             answer("Sure. NEEDS_FONSO"),
-            RunnerReply::Refused(json!({"code": "fork_ended"})),
+            RunnerReply::Refused(json!({"code": "invented_refusal"})),
         ],
     );
+    f.runner
+        .script("session.send", vec![receipt("active"), receipt("active")]);
     heard(&f, "what changed", 0, 500);
     delegation(&f, "item_x", 500);
     until(|| sent(&f).len() == 1).await;
@@ -509,12 +516,23 @@ async fn a_reply_holding_the_marker_or_a_failed_question_is_a_failed_lookup() {
     assert_eq!(
         sent(&f),
         [
-            commentary("item_x", LOOKUP_FAILED),
-            commentary("item_y", LOOKUP_FAILED)
+            thinking(Some("item_x"), PASSED),
+            thinking(Some("item_y"), PASSED)
         ]
     );
-    assert!(runner_params(&f, "session.send").is_empty());
-    assert_eq!(tools(&mut watch), [WatchTool::Ask, WatchTool::Ask]);
+    let sends = runner_params(&f, "session.send");
+    assert_eq!(sends.len(), 2);
+    assert!(sends[0].to_string().contains("what changed"));
+    assert!(sends[1].to_string().contains("and since then"));
+    assert_eq!(
+        tools(&mut watch),
+        [
+            WatchTool::Ask,
+            WatchTool::HandOff,
+            WatchTool::Ask,
+            WatchTool::HandOff
+        ]
+    );
     f.calls.shutdown().await;
 }
 
@@ -556,6 +574,119 @@ async fn failed_and_unconfirmed_deliveries_send_their_fixed_lines() {
         ]
     );
     f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_newest_progress_is_said_and_none_after_the_answer() {
+    let f = joined().await;
+    f.runner
+        .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+    f.runner.script("session.send", vec![receipt("active")]);
+    heard(&f, "please restart the build", 0, 1_000);
+    delegation(&f, "item_h", 1_000);
+    until(|| sent(&f) == [thinking(Some("item_h"), PASSED)]).await;
+    let send_id = hand_off_send_id(CALL, PRINCIPAL, 1);
+    let say = |key, progress, text| {
+        let outcome = f.calls.voice_reply(reply(&send_id, key, progress, text));
+        assert_eq!(outcome, "accepted");
+    };
+    // Nothing yields in between, so the first note still waits when the second comes.
+    say("key-1", true, "Starting.");
+    say("key-2", true, "Half done.");
+    until(|| sent(&f).len() == 2).await;
+    say("key-3", true, "Nearly done.");
+    let done = json!({
+        "agent_id": AGENT, "session": "invented-head", "send_id": send_id, "mid": "invented-mid",
+        "call_key": "key-4", "text": "Restarted.", "has_media": true, "level": "chat"
+    });
+    let done = f.calls.voice_reply(serde_json::from_value(done).unwrap());
+    assert_eq!(done, "accepted");
+    say("key-5", true, "Too late.");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rest = "The rest of the answer is in the chat; say so briefly.";
+    assert_eq!(
+        sent(&f)[1..],
+        [
+            commentary("item_h", &progressed("Half done.")),
+            commentary("item_h", &format!("Restarted.\n{rest}")),
+        ]
+    );
+    f.calls.shutdown().await;
+}
+
+/// How a runner says that a message it took never got in: its answer about the
+/// message, that about the run, and whether the account's room is the reason.
+pub(in crate::realtime::calls::tests) fn never_got_in() -> [(Value, Option<Value>, bool); 4] {
+    let finished = json!({"state": "finished", "run_id": "invented-run", "reason": "error"});
+    let run = |class: &str, code: &str| {
+        Some(
+            json!({"state": "error", "error": {"class": class, "message": "invented",
+            "provider_code": code}}),
+        )
+    };
+    [
+        (
+            json!({"state": "not_delivered", "reason": "routing_refused", "run_id": "invented-run"}),
+            None,
+            true,
+        ),
+        (
+            finished.clone(),
+            run("transient", "account_pool_exhausted"),
+            true,
+        ),
+        (
+            finished.clone(),
+            run("auth_required", "auth_required"),
+            false,
+        ),
+        // The run can't be read.
+        (finished, None, false),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_never_got_in_is_taken_back_and_not_repeated() {
+    for (status, run, no_room) in never_got_in() {
+        let f = LiveFixture::new(BudgetFake::new([allow()]));
+        script_describe(&f.runner, &["run_ops", "run_status"]);
+        let f = join(f).await;
+        f.runner
+            .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+        f.runner.script("session.send", vec![receipt("pending")]);
+        f.runner
+            .script("session.send_status", vec![RunnerReply::Answer(status)]);
+        f.runner.script(
+            "run.status",
+            run.into_iter().map(RunnerReply::Answer).collect(),
+        );
+        heard(&f, "please restart the build", 0, 1_000);
+        delegation(&f, "item_h", 1_000);
+        until(|| sent(&f).len() == 2).await;
+        let why = if no_room {
+            ", because its account has no room right now"
+        } else {
+            ""
+        };
+        let correction = format!(
+            "That request didn't reach Aster{why}. It's in the notes of this call, which \
+             Aster gets as soon as it can work again."
+        );
+        assert_eq!(
+            sent(&f),
+            [
+                thinking(Some("item_h"), PASSED),
+                commentary("item_h", &correction)
+            ]
+        );
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert_eq!(runner_params(&f, "session.send").len(), 1);
+        assert_eq!(sent(&f).len(), 2, "the call goes on");
+        // Nothing waits for an answer any more, so a minute of silence ends it.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(sent(&f)[2..], [Sent::Close]);
+        f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
