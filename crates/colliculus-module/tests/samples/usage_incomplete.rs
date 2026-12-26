@@ -1,6 +1,5 @@
 use super::{gpt_live, harness::Harness, voice_message::WAV};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use colliculus_core::usage::INCOMPLETE_JOB_CAPABILITY;
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
     usage::{check_usage_record, UsagePurpose, UsageRecord, UsageStatus},
@@ -139,7 +138,7 @@ async fn job_samples(subject: &Harness, samples: &mut BTreeMap<String, Vec<u8>>)
     local_catalog.script(
         "catalog_list",
         vec![Ok(json!({"modules":[
-            {"module_id":"astrocyte", "provides":[INCOMPLETE_JOB_CAPABILITY]}
+            {"module_id":"astrocyte", "provides":[cortexkit_role_media::USAGE_INCOMPLETE_CAPABILITY]}
         ]}))],
     );
     let new = record_for(&read(subject).await, &failed);
@@ -166,7 +165,7 @@ async fn job_samples(subject: &Harness, samples: &mut BTreeMap<String, Vec<u8>>)
     local_catalog.script(
         "catalog_list",
         vec![Ok(json!({"modules":[
-            {"module_id":"astrocyte", "provides":[INCOMPLETE_JOB_CAPABILITY]}
+            {"module_id":"astrocyte", "provides":[cortexkit_role_media::USAGE_INCOMPLETE_CAPABILITY]}
         ]}))],
     );
     let records = read(subject).await;

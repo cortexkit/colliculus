@@ -1,7 +1,4 @@
-use super::{
-    feed, trials, UsageReaderPresence, UsageService, INCOMPLETE_JOB_CAPABILITY, RETENTION_MS,
-    SPENDING_TRACKER,
-};
+use super::{feed, trials, UsageReaderPresence, UsageService, RETENTION_MS, SPENDING_TRACKER};
 use crate::{
     clock::{Clock, SystemClock},
     jobs::{
@@ -553,7 +550,9 @@ impl UsageService for Usage {
             // remains immutable, and no store lock is held during the catalog lookup.
             let supported = match (&self.reader_presence, self.reader.strip_prefix("reserved:")) {
                 (Some(presence), Some(module)) => {
-                    presence.declares(module, INCOMPLETE_JOB_CAPABILITY).await
+                    presence
+                        .declares(module, cortexkit_role_media::USAGE_INCOMPLETE_CAPABILITY)
+                        .await
                 }
                 _ => false,
             };

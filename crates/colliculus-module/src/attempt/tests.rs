@@ -9,7 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use colliculus_core::usage::{Usage, UsageService, INCOMPLETE_JOB_CAPABILITY};
+use colliculus_core::usage::{Usage, UsageService};
 use colliculus_core::{clock::Clock, routing::REPORT_WAIT_MS, store::Store};
 use colliculus_engines::engine::{
     fake::ScriptedEngine, ClassifiedOutcome, Engine, EngineFailure, EngineReport, EngineRequest,
@@ -1955,9 +1955,12 @@ async fn incomplete_jobs_follow_the_current_reader_declaration_on_each_delivery(
 
     let peers = RecordingContextInputs::new();
     let reader = |module_id, provides: &[&str]| json!({"module_id":module_id, "provides":provides});
-    let capable = reader("astrocyte", &[INCOMPLETE_JOB_CAPABILITY]);
+    let capable = reader(
+        "astrocyte",
+        &[cortexkit_role_media::USAGE_INCOMPLETE_CAPABILITY],
+    );
     peers.script("catalog_list", vec![
-        Ok(json!({"modules":[reader("astrocyte", &[]), reader("another-module", &[INCOMPLETE_JOB_CAPABILITY])]})),
+        Ok(json!({"modules":[reader("astrocyte", &[]), reader("another-module", &[cortexkit_role_media::USAGE_INCOMPLETE_CAPABILITY])]})),
         Ok(json!({"modules":[capable.clone()]})),
         Ok(json!({"modules":[]})),
         Err(crate::peers::PeerError::Unavailable),

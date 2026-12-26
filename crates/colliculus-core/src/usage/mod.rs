@@ -25,7 +25,6 @@ pub fn migrations() -> &'static [Migration] {
 
 /// The module id of Spending Tracker.
 pub const SPENDING_TRACKER: &str = "astrocyte";
-pub const INCOMPLETE_JOB_CAPABILITY: &str = "media-usage-incomplete/v1";
 
 #[async_trait]
 pub trait UsageReaderPresence: Send + Sync {
