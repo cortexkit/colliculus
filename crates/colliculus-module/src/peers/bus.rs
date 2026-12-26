@@ -203,7 +203,11 @@ impl BusSession {
         let Some(entry) = usage.bus_next().await.map_err(|_| "usage_store")? else {
             return Ok(false);
         };
-        if let Some(record) = entry.record {
+        if let Some(mut record) = entry.record {
+            // Bus events wake the feed reader; they do not negotiate its catalog capability.
+            if record.job_id.is_some() {
+                record.incomplete = false;
+            }
             let body = serde_json::to_vec(&record).map_err(|_| "usage_encode")?;
             if body.len() > 4096 {
                 self.health.lock().unwrap().excluded_oversize += 1;

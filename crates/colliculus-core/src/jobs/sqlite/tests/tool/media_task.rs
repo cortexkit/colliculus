@@ -176,7 +176,7 @@ async fn both_task_positions_publish_usage_under_the_task_request_id() {
             .attempt_started_tool(&task, 1, 25, Some(&grant))
             .unwrap();
         assert_lookup(&jobs, client_id, &id, JobStatus::Running, None);
-        usage.mark_budget_sent(&id).unwrap();
+        usage.mark_attempt_sent(&id, true).unwrap();
         let proposal = UsageRecord::new(
             format!("{id}/1"),
             TOOL_PRINCIPAL.into(),

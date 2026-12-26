@@ -25,11 +25,16 @@ pub fn migrations() -> &'static [Migration] {
 
 /// The module id of Spending Tracker.
 pub const SPENDING_TRACKER: &str = "astrocyte";
+pub const INCOMPLETE_JOB_CAPABILITY: &str = "media-usage-incomplete/v1";
 
 #[async_trait]
 pub trait UsageReaderPresence: Send + Sync {
     /// Returns `Some(false)` only for confirmed absence; `None` means unknown.
     async fn is_installed(&self, module_id: &str) -> Option<bool>;
+
+    async fn declares(&self, _module_id: &str, _capability: &str) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -88,8 +93,13 @@ pub trait UsageService: Send + Sync {
     ) -> Result<(), Refusal> {
         Err(not_implemented("usage.attempt_started_tool"))
     }
-    fn mark_budget_sent(&self, _job: &str) -> Result<(), Refusal> {
-        Err(not_implemented("usage.mark_budget_sent"))
+    /// Marks a remote attempt just before send. Losing the mark must not block the
+    /// send; a failed budget transition still has to be reported to the caller.
+    fn mark_attempt_sent(&self, _job: &str, release_budget: bool) -> Result<(), Refusal> {
+        if release_budget {
+            return Err(not_implemented("usage.mark_attempt_sent"));
+        }
+        Ok(())
     }
     /// Remember that the provider has accepted this started attempt, so that a later
     /// process can go on with it.
@@ -143,6 +153,11 @@ impl UsageService for StubUsage {}
 pub fn caller_attribution(
     agent_id: Option<String>,
     device: Option<UsageDevice>,
+    purpose: Option<UsagePurpose>,
 ) -> Option<UsageCaller> {
-    (agent_id.is_some() || device.is_some()).then(|| UsageCaller::new(agent_id, device))
+    (agent_id.is_some() || device.is_some() || purpose.is_some()).then(|| {
+        let mut caller = UsageCaller::new(agent_id, device);
+        caller.purpose = purpose;
+        caller
+    })
 }

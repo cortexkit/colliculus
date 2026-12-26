@@ -24,6 +24,9 @@ mod gpt_live;
 #[cfg(feature = "test-fakes")]
 mod harness;
 #[cfg(feature = "test-fakes")]
+#[path = "samples/usage_incomplete.rs"]
+mod usage_incomplete;
+#[cfg(feature = "test-fakes")]
 #[path = "samples/voice_message.rs"]
 mod voice_message;
 

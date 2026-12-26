@@ -2,10 +2,10 @@
 
 use colliculus_core::store::Migration;
 use cortexkit_role_media::{
-    describe::{Describe, Engine, Group, Kind},
+    describe::{Describe, Engine, Group, Kind, PreferredEngine},
     errors::Refusal,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub fn migrations() -> &'static [Migration] {
     &[]
@@ -19,32 +19,22 @@ pub fn describe() -> Result<Describe, Refusal> {
 #[derive(Clone)]
 pub struct EngineCatalog {
     pub facts: Describe,
-    preferred: Vec<String>,
 }
 
 impl EngineCatalog {
-    pub fn new(facts: Describe) -> Self {
+    pub fn new(mut facts: Describe) -> Self {
+        // Even an empty list tells routers that local engines can accept requests
+        // with vocabulary hints, dropping them if the engine has no bias limit.
+        let preferred = facts.preferred.take().unwrap_or_default();
         Self {
-            facts,
-            preferred: Vec::new(),
+            facts: facts.with_preferred(preferred),
         }
     }
 
     /// Names the local transcription models that a voice message should go to before
     /// any other engine, the best one first.
-    pub fn with_preferred(mut self, models: Vec<String>) -> Self {
-        self.preferred = models;
-        self
-    }
-
-    /// The JSON that `role.describe` and the manifest send.
-    ///
-    /// `preferred` is added here because `Describe` has no such member before version
-    /// 0.3.4 of `cortexkit-role-media`. With that version it moves into the type.
-    pub fn declaration(&self) -> serde_json::Result<Value> {
-        let mut declaration = serde_json::to_value(&self.facts)?;
-        let preferred: Vec<_> = self
-            .preferred
+    pub fn prefer_local_transcription(self, models: &[String]) -> Self {
+        let preferred = models
             .iter()
             .filter_map(|model| {
                 self.facts.engines.iter().find(|engine| {
@@ -52,13 +42,21 @@ impl EngineCatalog {
                 })
             })
             .map(|engine| {
-                json!({"kind": engine.kind, "provider": engine.provider, "model": engine.model})
+                PreferredEngine::new(
+                    engine.kind.clone(),
+                    engine.provider.clone(),
+                    engine.model.clone(),
+                )
             })
             .collect();
-        if !preferred.is_empty() {
-            declaration["preferred"] = Value::Array(preferred);
+        Self {
+            facts: self.facts.with_preferred(preferred),
         }
-        Ok(declaration)
+    }
+
+    /// The JSON that `role.describe` and the manifest send.
+    pub fn declaration(&self) -> serde_json::Result<Value> {
+        serde_json::to_value(&self.facts)
     }
 
     pub fn from_engines(engines: Vec<Engine>) -> Self {
@@ -71,6 +69,7 @@ impl EngineCatalog {
                     Group::StreamTranscribe,
                     Group::Realtime,
                     Group::VoiceFront,
+                    Group::WordTimes,
                 ],
                 engines,
             )

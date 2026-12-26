@@ -14,27 +14,47 @@ pub(crate) struct UsageReaderCatalog(pub(crate) Arc<dyn UsageCatalogInputs>);
 impl UsageReaderPresence for UsageReaderCatalog {
     async fn is_installed(&self, module_id: &str) -> Option<bool> {
         let catalog = self.0.catalog_list().await.ok()?;
-        if lists_module(&catalog, module_id)? {
+        if listed_module(&catalog, module_id)?.is_some() {
             return Some(true);
         }
         match catalog.get("catalog_complete").and_then(Value::as_bool) {
             Some(true) => Some(false),
             Some(false) => None,
             // Older catalogs could omit stopped modules; the supervisor lists them.
-            None => lists_module(&self.0.supervisor_list().await.ok()?, module_id),
+            None => {
+                let supervised = self.0.supervisor_list().await.ok()?;
+                Some(listed_module(&supervised, module_id)?.is_some())
+            }
         }
+    }
+
+    async fn declares(&self, module_id: &str, capability: &str) -> bool {
+        let Ok(reply) = self.0.catalog_list().await else {
+            return false;
+        };
+        listed_module(&reply, module_id)
+            .flatten()
+            .is_some_and(|module| {
+                module
+                    .provides
+                    .iter()
+                    .any(|provided| provided == capability)
+            })
     }
 }
 
-fn lists_module(reply: &Value, module_id: &str) -> Option<bool> {
+#[derive(Deserialize)]
+struct Module {
+    module_id: String,
+    #[serde(default)]
+    provides: Vec<String>,
+}
+
+/// `None` when the list can't be read, `Some(None)` when it hasn't the module.
+fn listed_module(reply: &Value, module_id: &str) -> Option<Option<Module>> {
     #[derive(Deserialize)]
     struct ModuleList {
         modules: Vec<Module>,
-    }
-
-    #[derive(Deserialize)]
-    struct Module {
-        module_id: String,
     }
 
     let reply = ModuleList::deserialize(reply).ok()?;
@@ -45,5 +65,10 @@ fn lists_module(reply: &Value, module_id: &str) -> Option<bool> {
             return None;
         }
     }
-    Some(ids.contains(module_id))
+    Some(
+        reply
+            .modules
+            .into_iter()
+            .find(|module| module.module_id == module_id),
+    )
 }

@@ -103,7 +103,7 @@ async fn a_job_waits_for_its_open_object_work() {
 async fn a_job_waits_for_its_usage_entry_and_leaves_the_entry_alone() {
     let f = Fixture::new(LaneOptions::default(), false);
     seed(&f.store.lock().unwrap(), "job", 0, "text");
-    f.execute("INSERT INTO usage_attempts VALUES ('job',1,'job/1','{}')");
+    f.execute("INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES ('job',1,'job/1','{}')");
     f.assert_kept(DAY_MS).await;
 
     f.execute("INSERT INTO usage_entries(record_id,bytes) VALUES ('job/1','{}')");
@@ -116,7 +116,7 @@ async fn a_job_waits_for_its_usage_entry_and_leaves_the_entry_alone() {
 async fn an_entry_that_the_feed_may_have_pruned_does_not_keep_its_job() {
     let f = Fixture::new(LaneOptions::default(), false);
     seed(&f.store.lock().unwrap(), "job", 0, "text");
-    f.execute("INSERT INTO usage_attempts VALUES ('job',1,'job/1','{}')");
+    f.execute("INSERT INTO usage_attempts(job_id,attempt,record_id,template) VALUES ('job',1,'job/1','{}')");
     f.assert_kept(RETENTION_MS).await;
     f.assert_deleted(RETENTION_MS + RECHECK_MS).await;
     assert_eq!(f.count("usage_attempts"), 0);

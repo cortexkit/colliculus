@@ -25,6 +25,7 @@ use colliculus_engines::{
     rows::EngineRow,
 };
 use cortexkit_role_media::{
+    bias::{drop_bias, BiasApplied},
     describe::Kind,
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
     streams::{StreamAnswer, StreamEvent, StreamFailure, StreamRequest, StreamSuccess},
@@ -191,7 +192,7 @@ impl Streams {
     fn open_inner(
         self: &Arc<Self>,
         principal: &str,
-        request: StreamRequest,
+        mut request: StreamRequest,
         lane: &Lane,
         attribution: Attribution,
     ) -> Result<StreamCall, Refusal> {
@@ -240,9 +241,11 @@ impl Streams {
         if request.language.is_some() {
             return Err(unsupported("language"));
         }
-        if request.bias.is_some() {
+        if request.bias.is_some() && !engine.accepts_bias() {
             return Err(unsupported("bias"));
         }
+        // Stream adapters have no bias channel. Keep only the report, never the terms.
+        let bias_applied = request.bias.take().as_ref().map(drop_bias);
         let decision = request
             .decision_id
             .as_deref()
@@ -305,6 +308,7 @@ impl Streams {
                 .run(worker::Run {
                     routing_failure: None,
                     attribution,
+                    bias_applied,
                     budget_cost,
                     budget_hold: None,
                     segments: Vec::new(),

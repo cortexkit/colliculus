@@ -1,0 +1,29 @@
+{
+  "auth_method": "api_key",
+  "caller": {
+    "agent_id": null,
+    "device": null,
+    "purpose": "voice_message"
+  },
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "example-transcription-selection",
+  "finished_at_ms": 0,
+  "job_id": "example-voice-message",
+  "measurements": [
+    {
+      "measure": "observed",
+      "quantity": "0",
+      "role": "input_audio",
+      "source": "provider_measured",
+      "unit": "second"
+    }
+  ],
+  "model": "example-transcription-model",
+  "principal": "direct",
+  "provider": "openai",
+  "record_id": "example-voice-message/1",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "done"
+}

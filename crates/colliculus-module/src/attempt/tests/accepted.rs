@@ -276,6 +276,47 @@ async fn an_accepted_job_goes_on_after_a_restart_an_update_and_in_an_older_copy(
 }
 
 #[tokio::test]
+async fn resumed_job_keeps_its_original_deadline_after_the_admission_lapses() {
+    let vendor = Vendor::new(true);
+    let f = Fixture::new(vendor.clone(), "openai", false, Config::default()).await;
+    f.peer.set_admission_ttl_ms(50);
+    let id = f
+        .services
+        .jobs
+        .submit("alice", request().with_deadline_ms(100))
+        .await
+        .unwrap()
+        .job_id;
+    vendor.has_the_job().await;
+
+    f.peer.advance_clock(60);
+    let f = restart(f, &vendor, 0).await;
+    f.settle().await;
+    assert_eq!(f.status(&id).await.status, JobStatus::Running);
+    assert_eq!(admissions(&f), 1);
+    assert_eq!(reports(&f), ["admission_started"]);
+
+    f.peer.advance_clock(40);
+    f.services.jobs.fire_timer(100).await.unwrap();
+    assert_eq!(
+        ended(&f, &id).await.failure.unwrap().code,
+        "deadline_exceeded"
+    );
+    assert_eq!(vendor.orders(), 1);
+    assert_eq!(admissions(&f), 1);
+    let entries = f.entries().await;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        entries["entries"][0]["record"]["record_id"],
+        format!("{id}/1")
+    );
+    let reports = f.observations();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1]["kind"], "run_finished");
+    assert_eq!(reports[1]["admission_id"], format!("{id}/1"));
+}
+
+#[tokio::test]
 async fn without_a_reference_a_restart_ends_the_job_and_tells_the_provider_to_stop() {
     let vendor = Vendor::new(false);
     let (f, id) = started(&vendor).await;

@@ -112,10 +112,7 @@ pub(super) fn matching(
             }) {
                 return Err(unsupported("input.language"));
             }
-            // Names that a local engine can't take never leave the computer, so its job
-            // runs without them and `bias_applied` says so. A caller that sends them to
-            // an online engine relies on them, so there it's a refusal.
-            if input.bias.is_some() && engine.bias_limit.is_none() && !engine.local {
+            if input.bias.is_some() && !engine.accepts_bias() {
                 return Err(unsupported("input.bias"));
             }
         }

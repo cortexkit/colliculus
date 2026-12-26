@@ -6,7 +6,7 @@ use cortexkit_role_media::{
     describe::{Engine, Kind},
     errors::Refusal,
     jobs::*,
-    usage::UsageDevice,
+    usage::{UsageCaller, UsageDevice},
 };
 
 /// An eligible compiled engine and the provider identity routing admits it under.
@@ -167,10 +167,10 @@ pub trait JobService: Send + Sync {
         &self,
         principal: &str,
         request: SubmitRequest,
-        device: Option<UsageDevice>,
+        caller: Option<UsageCaller>,
         _budget: crate::budget::Attribution,
     ) -> Result<SubmitAnswer, Refusal> {
-        match device {
+        match caller.and_then(|caller| caller.device) {
             Some(device) => self.submit_from_device(principal, request, device).await,
             None => self.submit(principal, request).await,
         }

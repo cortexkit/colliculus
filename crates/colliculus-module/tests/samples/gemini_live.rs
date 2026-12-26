@@ -878,7 +878,9 @@ async fn duplex_usage_page() -> Vec<u8> {
     check_usage_record(&record).unwrap();
     assert_eq!(record.model, DUPLEX);
     assert!(!record.incomplete);
-    assert_eq!(record.caller.unwrap().device.unwrap().class, "phone");
+    let caller = record.caller.unwrap();
+    assert_eq!(caller.purpose.as_ref().unwrap().as_str(), "voice_call");
+    assert_eq!(caller.device.unwrap().class, "phone");
     let measured: Vec<_> = record
         .measurements
         .iter()

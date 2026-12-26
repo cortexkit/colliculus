@@ -20,7 +20,7 @@ use cortexkit_role_media::describe::Kind;
 use cortexkit_role_media::{
     bias::{ContextAnswer, ContextRequest, MediaPrivacy, PrivacyRule, UnchangedPack},
     errors::{Refusal, RefusalClass, RefusalDetail},
-    usage::UsageDevice,
+    usage::{UsageDevice, UsagePurpose},
     MESSAGE_MAX,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -1195,17 +1195,36 @@ impl Handler {
             "media.upload_commit" => call!(objects, upload_commit),
             "media.upload_status" => call!(objects, upload_status),
             "media.read" => call!(objects, read),
-            "media.submit" => encode(
-                services
-                    .jobs
-                    .submit_from_route(
-                        principal,
-                        decode(params)?,
-                        usage_device(scope),
-                        crate::budget::attribution(scope),
-                    )
-                    .await?,
-            ),
+            "media.submit" => {
+                let request: cortexkit_role_media::jobs::SubmitRequest = decode(params)?;
+                let device_app = scope
+                    .filter(|scope| scope.kind == ScopeKind::Federated)
+                    .and_then(|scope| scope.attributes.federated.as_ref())
+                    .is_some_and(|facts| {
+                        matches!(
+                            facts.peer_class,
+                            FederatedPeerClass::App
+                                | FederatedPeerClass::Phone
+                                | FederatedPeerClass::Computer
+                        )
+                    });
+                let purpose = (request.kind == cortexkit_role_media::describe::Kind::Transcribe
+                    && (desktop_app || device_app))
+                    .then_some(UsagePurpose::VoiceMessage);
+                let caller =
+                    colliculus_core::usage::caller_attribution(None, usage_device(scope), purpose);
+                encode(
+                    services
+                        .jobs
+                        .submit_from_route(
+                            principal,
+                            request,
+                            caller,
+                            crate::budget::attribution(scope),
+                        )
+                        .await?,
+                )
+            }
             "media.status" => call!(jobs, status),
             "media.result" => call!(jobs, result),
             "media.cancel" => call!(jobs, cancel),

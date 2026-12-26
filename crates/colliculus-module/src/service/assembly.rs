@@ -75,8 +75,11 @@ pub(crate) fn assemble_with_budget(
 pub fn assemble_with_usage_reader(
     inputs: AssemblyInputs,
     reader: String,
+    catalog: crate::peers::fake::RecordingContextInputs,
 ) -> Result<Services, Refusal> {
-    let usage = Usage::new(inputs.store.clone(), reader);
+    let usage = Usage::new(inputs.store.clone(), reader).with_reader_presence(Arc::new(
+        crate::context::UsageReaderCatalog(Arc::new(catalog)),
+    ));
     assemble_with_usage(inputs, Budget::default(), usage)
 }
 
@@ -280,11 +283,11 @@ impl JobService for ManagedJobs {
         &self,
         principal: &str,
         request: SubmitRequest,
-        device: Option<cortexkit_role_media::usage::UsageDevice>,
+        caller: Option<cortexkit_role_media::usage::UsageCaller>,
         budget: Attribution,
     ) -> Result<SubmitAnswer, Refusal> {
         self.jobs
-            .submit_from_route(principal, request, device, budget)
+            .submit_from_route(principal, request, caller, budget)
             .await
     }
     async fn status(

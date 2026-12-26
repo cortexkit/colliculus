@@ -337,7 +337,7 @@ fn present_batch1_rows() -> Vec<(EngineRow, CatalogEngine)> {
 
 struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
-    /// The member `preferred` of each of these declarations, null if it was left out.
+    /// The ordered `preferred` list of each declaration, empty if none go first.
     preferred: Mutex<Vec<serde_json::Value>>,
     changed: watch::Sender<usize>,
     result: Mutex<PublishResult>,
@@ -2090,7 +2090,7 @@ fn preferred(models: &[&str]) -> serde_json::Value {
         .collect()
 }
 
-/// Waits until the daemon was told this, null if nothing is preferred.
+/// Waits until the daemon has seen this preference order.
 async fn preferred_published(publisher: &Publisher, expected: &serde_json::Value) {
     let mut changed = publisher.changed.subscribe();
     tokio::time::timeout(Duration::from_secs(3_600), async {
@@ -2108,7 +2108,7 @@ async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any
     f.keys(vec![]);
     let declared = f.sets.initialize().await.unwrap();
     assert!(declared.facts.engines.is_empty());
-    assert!(declared.declaration().unwrap().get("preferred").is_none());
+    assert_eq!(declared.declaration().unwrap()["preferred"], preferred(&[]));
     let handler = f.handler(declared);
     let running = tokio::spawn({
         let sets = f.sets.clone();
@@ -2153,10 +2153,10 @@ async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any
         order: VoiceMessageOrder::OnlineFirst,
         model: LocalSpeechModel::Parakeet,
     });
-    preferred_published(&f.publisher, &serde_json::Value::Null).await;
+    preferred_published(&f.publisher, &preferred(&[])).await;
     assert_eq!(
         models().await,
-        (both.map(str::to_owned).to_vec(), serde_json::Value::Null)
+        (both.map(str::to_owned).to_vec(), preferred(&[]))
     );
     running.abort();
 }
@@ -2174,7 +2174,7 @@ async fn a_change_of_preference_alone_is_declared_and_kept_back_until_it_is_acce
     *f.publisher.result.lock().unwrap() = PublishResult::Retry;
     f.sets.recompute().await.unwrap();
     let kept = f.sets.declared_catalog().unwrap().declaration().unwrap();
-    assert!(kept.get("preferred").is_none());
+    assert_eq!(kept["preferred"], preferred(&[]));
     *f.publisher.result.lock().unwrap() = PublishResult::Accepted;
     f.sets.recompute().await.unwrap();
     let now = f.sets.declared_catalog().unwrap().declaration().unwrap();

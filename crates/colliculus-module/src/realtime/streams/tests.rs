@@ -1300,7 +1300,7 @@ async fn local_stream_persists_stated_agent_without_device() {
             .unwrap()
     };
     let accepted = read_record().usage;
-    let caller = serde_json::json!({"agent_id": agent, "device": null});
+    let caller = serde_json::json!({"agent_id": agent, "device": null, "purpose": "dictation"});
     assert_eq!(serde_json::to_value(&accepted).unwrap()["caller"], caller);
     assert_eq!(accepted.principal, "direct");
     fixture.usage();

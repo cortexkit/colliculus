@@ -27,7 +27,7 @@ use colliculus_engines::engine::{
 };
 use colliculus_engines::rows::{request_url, EngineKey, EngineRow};
 use cortexkit_role_media::{
-    bias::{privacy_for, trim_bias, BiasApplied, Privacy},
+    bias::{drop_bias, privacy_for, trim_bias, BiasApplied, Privacy},
     describe::Engine as EngineFacts,
     errors::{Failure, Refusal, RefusalClass},
     jobs::{JobInput, JobOutput},
@@ -770,6 +770,21 @@ impl AttemptRunner {
         let value = self.pending.lock().unwrap().get(id).unwrap().clone();
         if let Some(mut record) = value.record.clone() {
             record.finished_at_ms = self.services.clock.now_ms();
+            record.incomplete = value.sent
+                && (value.accepted.load(Ordering::Acquire)
+                    || !matches!(
+                        value.error.as_ref(),
+                        Some(
+                            EngineFailure::NoConnection(_)
+                                | EngineFailure::Classified {
+                                    outcome: ClassifiedOutcome::CredentialInvalid
+                                        | ClassifiedOutcome::RateLimited
+                                        | ClassifiedOutcome::Billing
+                                        | ClassifiedOutcome::Refused,
+                                    ..
+                                }
+                        )
+                    ));
             let outcome = value.outcome.clone().unwrap_or_else(|| {
                 Err(Failure::new(
                     "attempt_stopped".into(),
@@ -1262,12 +1277,6 @@ impl AttemptRunner {
                 return Err(failure);
             }
         }
-        if spend_allowed {
-            self.services
-                .usage
-                .mark_budget_sent(&job.job_id)
-                .map_err(outcome::refusal)?;
-        }
         let mut input = EngineInput::default();
         if matches!(job.request.input, JobInput::Transcribe(_)) {
             input.duration_ms = Some(request.decoded_duration_ms);
@@ -1303,6 +1312,12 @@ impl AttemptRunner {
                 accepted.store(true, Ordering::Release);
                 Ok(())
             }));
+        }
+        if !job.engine.local {
+            self.services
+                .usage
+                .mark_attempt_sent(&job.job_id, spend_allowed)
+                .map_err(outcome::refusal)?;
         }
         self.pending
             .lock()
@@ -1544,8 +1559,24 @@ impl AttemptRunner {
             report.outcome = match checked {
                 Err(error) => Err(error),
                 Ok(()) => {
-                    // Storage can fail after the vendor has billed the reply, so
-                    // keep the report intact until its usage has been recorded.
+                    // Cancellation can stop output storage after the vendor has
+                    // replied. Leave its known charges with the attempt, not the output.
+                    {
+                        let mut pending = self.pending.lock().unwrap();
+                        let record = pending
+                            .get_mut(&job.job_id)
+                            .unwrap()
+                            .record
+                            .as_mut()
+                            .unwrap();
+                        record.measurements = report.measurements.clone().unwrap_or_default();
+                        record.selectors.clone_from(&report.selectors);
+                        if !job.engine.local {
+                            record
+                                .vendor_request_id
+                                .clone_from(&report.vendor_request_id);
+                        }
+                    }
                     self.services
                         .objects
                         .prepare_output(&job.principal, &job.job_id, output)
@@ -1636,11 +1667,11 @@ fn choose_names(
     if engine.local && engine.bias_limit.is_none() {
         let bias = input.bias.as_mut()?;
         bias.prompt = None;
-        return Some(BiasApplied::new(0, bias.terms.len(), false));
+        return Some(drop_bias(bias));
     }
     let bias = input.bias.take()?;
     if !engine.local && !privacy_for(privacy, &request.request.kind).bias_remote {
-        return Some(BiasApplied::new(0, bias.terms.len(), false));
+        return Some(drop_bias(&bias));
     }
     let max = engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
     let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);

@@ -21,7 +21,7 @@ use cortexkit_role_media::{
     describe::{Engine, Kind},
     errors::{truncate_failure_message, Failure, Refusal, RefusalClass, RefusalDetail},
     jobs::*,
-    usage::UsageDevice,
+    usage::{UsageCaller, UsageDevice},
 };
 use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};
 use rusqlite::{params, OptionalExtension, Params};
@@ -105,6 +105,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     // when routing has chosen the key that pays, also after a restart. NULL for a job
     // that has no question of its own, or was accepted by a version without this.
     sql: "ALTER TABLE jobs ADD COLUMN budget_question TEXT;",
+}, Migration {
+    module: "jobs",
+    version: 12,
+    sql: "ALTER TABLE jobs ADD COLUMN caller_purpose TEXT;",
 }];
 /// A recording is in memory while it is measured, and some take two gigabytes.
 const MEASURED_AT_ONCE: usize = 2;
@@ -1449,7 +1453,7 @@ impl Jobs {
         principal: &str,
         request: SubmitRequest,
         pinned: Option<&EvaluationSubmission>,
-        caller_device: Option<UsageDevice>,
+        caller: Option<UsageCaller>,
         tool: Option<(&Arc<ToolCall>, &EngineBinding)>,
         attribution: Attribution,
     ) -> Result<SubmitAnswer, Refusal> {
@@ -1598,7 +1602,9 @@ impl Jobs {
                 None
             };
             let hold_id = reservation.as_ref().and_then(budget::Reservation::id);
-            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id,budget_question) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13,?14)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), caller_device.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id, question]).map_err(db)?;
+            let device = caller.as_ref().and_then(|caller| caller.device.as_ref());
+            let purpose = caller.as_ref().and_then(|caller| caller.purpose.as_ref());
+            tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id,budget_question,caller_purpose) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13,?14,?15)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), device.map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id, question, purpose.map(|purpose| purpose.as_str())]).map_err(db)?;
             if let Some((call, _)) = tool {
                 tx.execute(
                     "INSERT INTO tool_jobs(job_id,call_id) VALUES (?1,?2)",
@@ -1690,7 +1696,7 @@ impl JobService for Jobs {
             principal,
             request,
             None,
-            Some(device),
+            Some(UsageCaller::new(None, Some(device))),
             None,
             Attribution::default(),
         )
@@ -1701,10 +1707,10 @@ impl JobService for Jobs {
         &self,
         principal: &str,
         request: SubmitRequest,
-        device: Option<UsageDevice>,
+        caller: Option<UsageCaller>,
         budget: Attribution,
     ) -> Result<SubmitAnswer, Refusal> {
-        self.submit_request(principal, request, None, device, None, budget)
+        self.submit_request(principal, request, None, caller, None, budget)
             .await
     }
 

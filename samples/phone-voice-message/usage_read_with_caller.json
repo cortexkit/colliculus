@@ -12,7 +12,8 @@
                 "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "name": "Example Phone",
                 "pairing_id": "example-pairing"
-              }
+              },
+              "purpose": "voice_message"
             },
             "charge_basis": "vendor",
             "credential_ref": "fixture-credential",

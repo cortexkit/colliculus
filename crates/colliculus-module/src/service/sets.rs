@@ -636,7 +636,7 @@ impl EngineSets {
 
 fn catalog_of(engines: &[EngineBinding], preferred: &[String]) -> EngineCatalog {
     EngineCatalog::from_engines(engines.iter().map(EngineBinding::declaration).collect())
-        .with_preferred(preferred.to_vec())
+        .prefer_local_transcription(preferred)
 }
 
 /// Never comes back if there is no Local AI Engine to watch.

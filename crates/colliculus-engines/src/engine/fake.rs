@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -12,11 +13,18 @@ use cortexkit_role_media::{
     jobs::JobOutput,
     usage::Measurement,
 };
-use cortexkit_role_media_conformance::subject::{Script, ScriptStep};
+use cortexkit_role_media_conformance::{
+    peers::RecordingVendor,
+    subject::{Script, ScriptStep},
+};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{ClassifiedOutcome, Engine, EngineFailure, EngineReport, EngineRequest};
+use super::{
+    cancel::{CancelError, CancelSlot},
+    polled::{self, Reference},
+    ClassifiedOutcome, Engine, EngineFailure, EngineReport, EngineRequest,
+};
 
 #[derive(Default)]
 struct Model {
@@ -31,6 +39,7 @@ struct Model {
 pub struct ScriptedEngine {
     models: Arc<Mutex<BTreeMap<String, Model>>>,
     changed: watch::Sender<()>,
+    vendor: Arc<Mutex<RecordingVendor>>,
 }
 
 impl Default for ScriptedEngine {
@@ -38,6 +47,7 @@ impl Default for ScriptedEngine {
         Self {
             models: Arc::default(),
             changed: watch::channel(()).0,
+            vendor: Arc::new(Mutex::new(RecordingVendor::new())),
         }
     }
 }
@@ -45,6 +55,10 @@ impl Default for ScriptedEngine {
 impl ScriptedEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_vendor(&self, vendor: RecordingVendor) {
+        *self.vendor.lock().unwrap() = vendor;
     }
 
     pub fn script_engine(&self, model: &str, mut script: Script) {
@@ -97,6 +111,37 @@ impl ScriptedEngine {
             }
         }
     }
+
+    async fn vendor_job(
+        &self,
+        request: &EngineRequest,
+        cancel: &CancelSlot,
+    ) -> Result<JobOutput, EngineFailure> {
+        let vendor = self.vendor.lock().unwrap().clone();
+        let credential = request.credential.as_ref().ok_or_else(malformed)?;
+        let storage = request.vendor_job.as_ref();
+        let job = Reference::load(storage, credential)?
+            .unwrap_or_else(|| Reference::new(vendor.start_job(), request.url.clone()));
+        let id = job.id.as_deref().ok_or_else(malformed)?;
+        cancel.register({
+            let (vendor, id) = (vendor.clone(), id.to_owned());
+            async move { vendor.cancel_job(&id).map_err(|_| CancelError::Refused) }
+        });
+        job.save(storage, credential.expose());
+        polled::until_over(
+            Duration::from_millis(10),
+            polled::QUESTION,
+            Some(cancel),
+            None,
+            || async { vendor.job_output(id).map_err(|_| malformed().into()) },
+            |reply| {
+                reply
+                    .map(|value| serde_json::from_value(value).map_err(|_| malformed().into()))
+                    .transpose()
+            },
+        )
+        .await
+    }
 }
 
 fn malformed() -> EngineFailure {
@@ -140,6 +185,27 @@ impl Engine for ScriptedEngine {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        self.run_with_cancel(request, &CancelSlot::default()).await
+    }
+
+    async fn run_with_cancel(
+        &self,
+        request: EngineRequest,
+        cancel: &CancelSlot,
+    ) -> Result<EngineReport, Refusal> {
+        if request
+            .vendor_job
+            .as_ref()
+            .and_then(|job| job.saved())
+            .is_some()
+        {
+            return Ok(EngineReport::new(
+                self.vendor_job(&request, cancel).await,
+                None,
+                None,
+                request.decoded_duration_ms,
+            ));
+        }
         let model = &request.request.model;
         self.models
             .lock()
@@ -168,6 +234,7 @@ impl Engine for ScriptedEngine {
                 (state.steps.pop_front(), state.releases)
             };
             match step {
+                Some(ScriptStep::VendorJob) => break self.vendor_job(&request, cancel).await,
                 Some(ScriptStep::Pause) => self.wait_for_release(model, Some(generation)).await,
                 Some(ScriptStep::Failure(value)) => {
                     break Err(serde_json::from_value::<Failure>(value)

@@ -562,17 +562,13 @@ fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
         }
     };
     let SpendLimitReached { limit, card_id, .. } = &**limit;
-    let mut detail = spend_limit_failure_detail(limit, card_id.as_deref());
-    // The media contract's helper leaves the reason out. Without it, whoever reads
-    // the detail would take every refusal for a reached limit.
-    detail.insert("reason".into(), limit.effective_reason().as_str().into());
     Failure::new(
         SPEND_LIMIT_REACHED.into(),
         RefusalClass::Transient,
         sentence(limit, running).into(),
     )
     .with_retry_after_ms(retry_after_ms(limit, now_ms))
-    .with_detail(detail)
+    .with_detail(spend_limit_failure_detail(limit, card_id.as_deref()))
 }
 
 pub struct LiveHold {

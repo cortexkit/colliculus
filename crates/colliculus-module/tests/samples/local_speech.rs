@@ -118,7 +118,7 @@ impl Subject {
         cloud.bias_limit = Some(BiasLimit::new(BiasUnit::Phrase, 50));
         let engines = [cloud].into_iter().chain(offer.engines).collect();
         *self.harness.fixtures.catalog.write().unwrap() =
-            EngineCatalog::from_engines(engines).with_preferred(offer.preferred);
+            EngineCatalog::from_engines(engines).prefer_local_transcription(&offer.preferred);
         self.harness.restart().await.unwrap();
         let manifest = self.harness.handler().await.manifest().unwrap();
         let declaration = &manifest.role_declarations["media-provider/v1"];

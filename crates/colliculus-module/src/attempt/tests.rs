@@ -9,6 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use colliculus_core::usage::{Usage, UsageService, INCOMPLETE_JOB_CAPABILITY};
 use colliculus_core::{clock::Clock, routing::REPORT_WAIT_MS, store::Store};
 use colliculus_engines::engine::{
     fake::ScriptedEngine, ClassifiedOutcome, Engine, EngineFailure, EngineReport, EngineRequest,
@@ -1317,6 +1318,16 @@ async fn object_write_refusal_preserves_billed_usage_and_vendor_request_id() {
     assert_eq!(record["failure"], serde_json::to_value(failure).unwrap());
     assert_eq!(record["measurements"], json!(measurements));
     assert_eq!(record["vendor_request_id"], "fixture-billed-request");
+    let stored = fixture
+        .services
+        .usage
+        .bus_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .unwrap();
+    assert!(!stored.incomplete);
     assert_eq!(
         fixture
             .observations()
@@ -1667,6 +1678,19 @@ async fn classified_outcome_table_preserves_codes_classes_retries_vault_and_obse
                     .len(),
                 usize::from(matches!(outcome, MalformedReply | EmptyResult))
             );
+            let stored = fixture
+                .services
+                .usage
+                .bus_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .unwrap();
+            assert_eq!(
+                stored.incomplete,
+                matches!(outcome, Unavailable | MalformedReply | EmptyResult)
+            );
             let mut calls = vec![VaultCall::GetScoped {
                 credential_id: "fixture-credential".into(),
             }];
@@ -1795,6 +1819,18 @@ async fn cancel_before_reply_and_racing_completion_keep_exactly_one_record_and_s
         ));
         if !race {
             assert_eq!(entries["entries"][0]["record"]["status"], "cancelled");
+            assert!(
+                fixture
+                    .services
+                    .usage
+                    .bus_next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .record
+                    .unwrap()
+                    .incomplete
+            );
         }
         assert!(entries["entries"][0]["record"].get("failure").is_none());
         engine.release_engine("fixture-model");
@@ -1907,6 +1943,59 @@ async fn opaque_vault_version_skips_auth_report_without_losing_credential_observ
 }
 
 #[tokio::test]
+async fn incomplete_jobs_follow_the_current_reader_declaration_on_each_delivery() {
+    let engine = Arc::new(ScriptedEngine::new());
+    let failure = ScriptStep::Failure(json!({
+        "code":"vendor_unavailable", "class":"transient", "message":"Vendor did not reply"
+    }));
+    engine.script_engine("fixture-model", Script::new(vec![failure]));
+    let fixture = Fixture::new(engine, "fixture", false, Config::default()).await;
+    fixture.submit().await;
+    fixture.settle().await;
+
+    let peers = RecordingContextInputs::new();
+    let reader = |module_id, provides: &[&str]| json!({"module_id":module_id, "provides":provides});
+    let capable = reader("astrocyte", &[INCOMPLETE_JOB_CAPABILITY]);
+    peers.script("catalog_list", vec![
+        Ok(json!({"modules":[reader("astrocyte", &[]), reader("another-module", &[INCOMPLETE_JOB_CAPABILITY])]})),
+        Ok(json!({"modules":[capable.clone()]})),
+        Ok(json!({"modules":[]})),
+        Err(crate::peers::PeerError::Unavailable),
+        Ok(json!({"modules":[capable]})),
+    ]);
+    let usage = Usage::for_spending_tracker(fixture.store.clone()).with_reader_presence(Arc::new(
+        crate::context::UsageReaderCatalog(Arc::new(peers.clone())),
+    ));
+    let read = || usage.read("reserved:astrocyte", UsageReadRequest::new(100));
+    let old = read().await.unwrap();
+    let new = read().await.unwrap();
+    let mut expected = old.clone();
+    let record = expected.entries[0].record.as_mut().unwrap();
+    assert_eq!(record.status, UsageStatus::Failed);
+    assert!(!record.incomplete);
+    record.incomplete = true;
+    assert_eq!(new, expected);
+    assert_eq!(read().await.unwrap(), old);
+    assert_eq!(read().await.unwrap(), old);
+    assert_eq!(read().await.unwrap(), new);
+    assert_eq!(peers.calls().len(), 5);
+
+    let bus = Arc::new(crate::peers::fake::bus::RecordingBus::default());
+    let session = crate::peers::bus::BusSession::default();
+    session.install(bus.clone());
+    assert_eq!(session.publish_usage_once(&usage).await, Ok(true));
+    let output = bus.attempts.lock().unwrap();
+    let [event] = output.as_slice() else {
+        panic!("expected one usage wake-up")
+    };
+    assert_eq!(event.event, "usage_recorded");
+    assert_eq!(
+        serde_json::from_slice::<UsageRecord>(&event.body).unwrap(),
+        *old.entries[0].record.as_ref().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn deadline_and_client_timeout_write_missing_usage_and_release_once() {
     for deadline in [true, false] {
         let engine = Arc::new(ScriptedEngine::new());
@@ -1956,6 +2045,18 @@ async fn deadline_and_client_timeout_write_missing_usage_and_release_once() {
         let entries = fixture.entries().await;
         assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
         assert_eq!(entries["entries"][0]["record"]["measurements"], json!([]));
+        assert!(
+            fixture
+                .services
+                .usage
+                .bus_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .unwrap()
+                .incomplete
+        );
         assert_eq!(fixture.observations().len(), 2);
     }
 }
@@ -2119,6 +2220,17 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
             serde_json::to_value(status.failure).unwrap()
         );
         assert_eq!(entries["entries"][0]["record"]["measurements"], json!([]));
+        assert!(
+            restarted
+                .usage
+                .bus_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .unwrap()
+                .incomplete
+        );
     }
     assert_eq!(fixture.observations().len(), 2);
     assert_eq!(fixture.observations()[1]["kind"], "run_finished");

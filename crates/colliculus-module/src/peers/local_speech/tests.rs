@@ -419,6 +419,38 @@ async fn a_long_recording_goes_there_in_pieces_and_costs_asks_and_sends_nothing(
 }
 
 #[tokio::test(start_paused = true)]
+async fn word_times_are_requested_only_from_a_peer_that_declares_them() {
+    let f = Fixture::new(LocalSpeechModel::Qwen3Asr).await;
+    f.fake.script([
+        transcript("Example"),
+        LocalJob::Done(json!({
+            "text": "Example", "no_speech": false,
+            "words": [{"text": "Example", "start_ms": 10, "end_ms": 100}]
+        })),
+        transcript("Example"),
+    ]);
+    let no_times = f.submit(QWEN, recording().with_words(true)).await;
+    assert_eq!(f.ended(&no_times).await.status, JobStatus::Done);
+    assert!(f.result(&no_times).await.words.is_empty());
+
+    f.fake.set_word_times(true);
+    let timed = f.submit(QWEN, recording().with_words(true)).await;
+    assert_eq!(f.ended(&timed).await.status, JobStatus::Done);
+    let output = f.result(&timed).await;
+    assert_eq!(output.words.len(), 1);
+    assert_eq!(output.words[0].end_ms, 100);
+
+    f.fake.set_word_times(false);
+    let after_downgrade = f.submit(QWEN, recording().with_words(false)).await;
+    assert_eq!(f.ended(&after_downgrade).await.status, JobStatus::Done);
+    let submits = f.fake.calls("media.submit");
+    assert_eq!(submits.len(), 3);
+    assert!(submits[0]["input"].get("words").is_none());
+    assert_eq!(submits[1]["input"]["words"], true);
+    assert!(submits[2]["input"].get("words").is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn parakeet_gets_no_names_and_the_result_says_that_they_were_left_out() {
     let f = Fixture::new(LocalSpeechModel::Parakeet).await;
     f.fake.script([transcript("Example words"), transcript("")]);

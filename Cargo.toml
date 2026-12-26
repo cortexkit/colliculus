@@ -19,11 +19,11 @@ cortexkit-bus-client = "=0.7.4"
 cortexkit-bus-naming = "=0.5.34"
 async-nats = { version = "=0.50.0", default-features = false }
 cortexkit-role-agent-orchestrator = "=0.3.0"
-cortexkit-role-budget = "=0.1.10"
+cortexkit-role-budget = "=0.1.13"
 # Only the o200k vocabulary, which is always built in.
 cortexkit-tokens = { version = "=0.2.2", default-features = false }
-cortexkit-role-media = "=0.3.1"
-cortexkit-role-media-conformance = "=0.3.2"
+cortexkit-role-media = "=0.3.5"
+cortexkit-role-media-conformance = "=0.3.5"
 cortexkit-role-routing = "=0.10.12"
 cortexkit-role-llm-runner = "=0.10.83"
 cortexkit-role-llm-runner-conformance = "=0.19.88"

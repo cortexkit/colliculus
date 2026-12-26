@@ -1,4 +1,7 @@
-use super::{feed, trials, UsageReaderPresence, UsageService, RETENTION_MS, SPENDING_TRACKER};
+use super::{
+    feed, trials, UsageReaderPresence, UsageService, INCOMPLETE_JOB_CAPABILITY, RETENTION_MS,
+    SPENDING_TRACKER,
+};
 use crate::{
     clock::{Clock, SystemClock},
     jobs::{
@@ -62,6 +65,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         module: "usage",
         version: 7,
         sql: include_str!("engine_trials.sql"),
+    },
+    Migration {
+        module: "usage",
+        version: 8,
+        sql: include_str!("attempt_sent.sql"),
     },
 ];
 
@@ -216,7 +224,8 @@ impl Usage {
         .with_times(started_at_ms, started_at_ms);
         record.decision_id = row.request.decision_id;
         record.budget_request_id = row.budget_request_id;
-        record.caller = super::caller_attribution(row.request.agent_id, row.caller_device);
+        record.caller =
+            super::caller_attribution(row.request.agent_id, row.caller_device, row.caller_purpose);
         if !row.engine.local {
             let admission = admission.ok_or_else(|| refuse("admission_missing"))?;
             record.credential_ref = Some(admission.account.credential_id.clone());
@@ -294,6 +303,7 @@ impl Usage {
                 }
             }
         }
+        fixed.incomplete = record.incomplete && unknown_paid_terminal(&fixed);
         fixed.selectors = record.selectors;
         if fixed.charge_basis != ChargeBasis::Local {
             fixed.vendor_request_id = record
@@ -413,9 +423,24 @@ impl UsageService for Usage {
         Ok(())
     }
 
-    fn mark_budget_sent(&self, job: &str) -> Result<(), Refusal> {
-        let store = self.store.lock().map_err(|_| storage())?;
-        crate::jobs::mark_budget_sent(store.connection(), job)
+    fn mark_attempt_sent(&self, job: &str, release_budget: bool) -> Result<(), Refusal> {
+        let mark = || -> Result<(), Refusal> {
+            let mut store = self.store.lock().map_err(|_| storage())?;
+            let tx = store.transaction().map_err(|_| storage())?;
+            if release_budget {
+                crate::jobs::mark_budget_sent(&tx, job)?;
+            }
+            tx.execute("UPDATE usage_attempts SET sent=1 WHERE job_id=?1", [job])
+                .map_err(|_| storage())?;
+            tx.commit().map_err(|_| storage())
+        };
+        if mark().is_err() && release_budget {
+            // The new accounting mark must not stop work that could send before.
+            // Still do the required budget transition, as if there were no mark.
+            let store = self.store.lock().map_err(|_| storage())?;
+            crate::jobs::mark_budget_sent(store.connection(), job)?;
+        }
+        Ok(())
     }
     fn save_vendor_work(&self, job: &str, work: &VendorWork) -> Result<(), Refusal> {
         let _lease = self.lease()?;
@@ -470,48 +495,79 @@ impl UsageService for Usage {
     ) -> Result<UsageReadAnswer, Refusal> {
         self.admit(principal)?;
         check_usage_read(&request).map_err(check_error)?;
-        let _lease = self.lease()?;
-        let mut store = self.store.lock().map_err(|_| storage())?;
-        store.prepare_usage_feed().map_err(|_| storage())?;
-        let conn = store.connection();
-        let feed = feed::head(conn).map_err(|_| storage())?;
-        let mut answer = UsageReadAnswer::new(Vec::new()).with_feed(feed.clone());
-        let watermark: u64 = conn
-            .query_row(
-                "SELECT through_seq FROM usage_watermark WHERE id=1",
-                [],
-                |row| read_u64(row, 0),
-            )
-            .map_err(|_| storage())?;
-        let Ok(after) = i64::try_from(request.after_seq.unwrap_or(0).max(watermark)) else {
-            return Ok(answer);
-        };
-        let mut size = PageSize::new(&answer)?;
-        let limit = i64::try_from(request.limit).map_err(|_| storage())?;
-        let mut statement = conn
-            .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
-            .map_err(|_| storage())?;
-        let rows = statement
-            .query_map(params![after, limit], |row| {
-                Ok((read_u64(row, 0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|_| storage())?;
-        for row in rows {
-            let (seq, bytes) = row.map_err(|_| storage())?;
-            let entry = entry(seq, bytes);
-            if !size.add(seq, &entry)? {
-                break;
+        let mut answer = (|| -> Result<UsageReadAnswer, Refusal> {
+            let _lease = self.lease()?;
+            let mut store = self.store.lock().map_err(|_| storage())?;
+            store.prepare_usage_feed().map_err(|_| storage())?;
+            let conn = store.connection();
+            let feed = feed::head(conn).map_err(|_| storage())?;
+            let mut answer = UsageReadAnswer::new(Vec::new()).with_feed(feed.clone());
+            let watermark: u64 = conn
+                .query_row(
+                    "SELECT through_seq FROM usage_watermark WHERE id=1",
+                    [],
+                    |row| read_u64(row, 0),
+                )
+                .map_err(|_| storage())?;
+            let Ok(after) = i64::try_from(request.after_seq.unwrap_or(0).max(watermark)) else {
+                return Ok(answer);
+            };
+            let mut size = PageSize::new(&answer)?;
+            let limit = i64::try_from(request.limit).map_err(|_| storage())?;
+            let mut statement = conn
+                .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
+                .map_err(|_| storage())?;
+            let rows = statement
+                .query_map(params![after, limit], |row| {
+                    Ok((read_u64(row, 0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|_| storage())?;
+            for row in rows {
+                let (seq, bytes) = row.map_err(|_| storage())?;
+                let entry = entry(seq, bytes);
+                if !size.add(seq, &entry)? {
+                    break;
+                }
+                answer.entries.push(entry);
+                answer.last_seq = Some(seq);
             }
-            answer.entries.push(entry);
-            answer.last_seq = Some(seq);
-        }
-        drop(statement);
-        if answer.last_seq.unwrap_or(0) > store.usage_witness.witnessed_through(&feed) {
-            store.retry_usage_checkpoint();
-            // A cursor must not advance past the last durably witnessed sequence.
-            let through = store.usage_witness.witnessed_through(&feed);
-            answer.entries.retain(|entry| entry.seq <= through);
-            answer.last_seq = answer.entries.last().map(|entry| entry.seq);
+            drop(statement);
+            if answer.last_seq.unwrap_or(0) > store.usage_witness.witnessed_through(&feed) {
+                store.retry_usage_checkpoint();
+                // A cursor must not advance past the last durably witnessed sequence.
+                let through = store.usage_witness.witnessed_through(&feed);
+                answer.entries.retain(|entry| entry.seq <= through);
+                answer.last_seq = answer.entries.last().map(|entry| entry.seq);
+            }
+            Ok(answer)
+        })()?;
+        let has_incomplete_job =
+            |record: &UsageRecord| record.job_id.is_some() && record.incomplete;
+        if answer
+            .entries
+            .iter()
+            .filter_map(|entry| entry.record.as_ref())
+            .any(has_incomplete_job)
+        {
+            // Catalog changes can change only this member on replay. The full record
+            // remains immutable, and no store lock is held during the catalog lookup.
+            let supported = match (&self.reader_presence, self.reader.strip_prefix("reserved:")) {
+                (Some(presence), Some(module)) => {
+                    presence.declares(module, INCOMPLETE_JOB_CAPABILITY).await
+                }
+                _ => false,
+            };
+            if !supported {
+                for record in answer
+                    .entries
+                    .iter_mut()
+                    .filter_map(|entry| entry.record.as_mut())
+                {
+                    if record.job_id.is_some() {
+                        record.incomplete = false;
+                    }
+                }
+            }
         }
         Ok(answer)
     }
@@ -705,8 +761,26 @@ fn insert_ended(
         return Ok(false);
     }
     copy_terminal(&mut record, row)?;
+    if unknown_paid_terminal(&record) {
+        record.incomplete = tx
+            .query_row(
+                "SELECT sent FROM usage_attempts WHERE job_id=?1",
+                [job],
+                |row| row.get(0),
+            )
+            .map_err(|_| storage())?;
+    }
     insert(tx, &record, now_ms)?;
     Ok(true)
+}
+
+fn unknown_paid_terminal(record: &UsageRecord) -> bool {
+    record.charge_basis != ChargeBasis::Local
+        && matches!(record.status, UsageStatus::Failed | UsageStatus::Cancelled)
+        && !record
+            .measurements
+            .iter()
+            .any(|m| m.measure == Measure::Billed)
 }
 
 /// Like the start does for all jobs that ended without their entry, for one that ends

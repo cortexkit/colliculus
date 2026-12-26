@@ -1,0 +1,22 @@
+{
+  "auth_method": "api_key",
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "example-transcription-selection",
+  "failure": {
+    "class": "transient",
+    "code": "vendor_unavailable",
+    "message": "Vendor did not reply"
+  },
+  "finished_at_ms": 0,
+  "incomplete": true,
+  "job_id": "example-failed",
+  "measurements": [],
+  "model": "example-transcription-model",
+  "principal": "direct",
+  "provider": "openai",
+  "record_id": "example-failed/1",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "failed"
+}

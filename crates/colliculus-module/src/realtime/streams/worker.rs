@@ -23,6 +23,7 @@ pub(super) struct Run {
     pub next_segment: u64,
     pub key: (String, String),
     pub request: StreamRequest,
+    pub bias_applied: Option<BiasApplied>,
     pub binding: EngineBinding,
     pub base: String,
     /// The trust period `base` was read in.
@@ -234,8 +235,11 @@ impl Streams {
             .with_decision_id(run.request.decision_id.clone().unwrap_or_default())
             .with_credential_ref(admission.account.credential_id.clone())
             .with_times(now, now);
-            usage.caller =
-                colliculus_core::usage::caller_attribution(run.request.agent_id.clone(), None);
+            usage.caller = colliculus_core::usage::caller_attribution(
+                run.request.agent_id.clone(),
+                None,
+                Some(cortexkit_role_media::usage::UsagePurpose::Dictation),
+            );
             usage.budget_request_id = run
                 .budget_hold
                 .as_ref()
@@ -437,7 +441,11 @@ impl Streams {
             &run.key.0,
             match failure {
                 Some(failure) => StreamAnswer::Failure(StreamFailure::new(run.segments, failure)),
-                None => StreamAnswer::Success(StreamSuccess::new(run.segments, false)),
+                None => {
+                    let mut answer = StreamSuccess::new(run.segments, false);
+                    answer.bias_applied = run.bias_applied;
+                    StreamAnswer::Success(answer)
+                }
             },
         )
         .await
