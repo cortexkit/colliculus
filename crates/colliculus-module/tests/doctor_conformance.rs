@@ -107,6 +107,11 @@ fn doctor_manifest_matches_log_calls() {
             "--check",
             "--crate",
             env!("CARGO_MANIFEST_DIR"),
+            // Their log lines land in the same file, so a report needs them too.
+            "--crate",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../colliculus-core"),
+            "--crate",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../colliculus-engines"),
             "--module-id",
             "colliculus",
             "--repository",
@@ -118,7 +123,7 @@ fn doctor_manifest_matches_log_calls() {
         .unwrap();
     assert!(
         output.status.success(),
-        "regenerate with `cortexkit-log-manifest --crate crates/colliculus-module`:\n{}",
+        "regenerate with `cortexkit-log-manifest`, with a `--crate` for each crate in `crates/`:\n{}",
         String::from_utf8_lossy(&output.stderr),
     );
 }
