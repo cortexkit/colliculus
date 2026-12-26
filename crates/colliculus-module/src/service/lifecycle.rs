@@ -134,8 +134,6 @@ pub(super) fn write_backup_catalog(folder: &std::path::Path) -> std::io::Result<
 
 pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let config_home = PathBuf::from(cortexkit_store_types::resolve_config_home());
-    config::migrate_legacy_settings(&config_home)
-        .map_err(|_| internal_error("could not migrate legacy settings"))?;
     let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
     let connection = connection_path()?;

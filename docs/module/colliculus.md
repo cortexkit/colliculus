@@ -53,8 +53,6 @@ What you need:
 
 You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit service manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the service supplies the defaults. It refuses unknown keys and invalid values. Every setting has `x-ck-apply: module_restart`: an approved change takes effect when the service restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade CortexKit.
 
-If the new file is absent at startup, Voice and Media converts a valid `cortexkit/colliculus/config.toml` into the new format and preserves the original as `config.toml.migrated`. An invalid legacy file is left in place. Migration drops the old reader settings and the spelling-hint settings for media that never sends names.
-
 ### `/privacy/transcribe`
 
 The privacy choice for voice messages and audio a Fonso transcribes. If you set it, give both of its fields.

@@ -1,7 +1,6 @@
 use super::{managed::validate_document, *};
 use cortexkit_role_media::errors::RefusalClass;
 use serde_json::{json, Value};
-use std::fs;
 use subc_client_rs::config::{
     ApplyKind, ConfigLayer, ConfigLayerSnapshot, ConfigReviewRequest, ConfigStatus, ConfigView,
     Layer, LayerValue, Schema, ValidationContext,
@@ -608,120 +607,6 @@ async fn apply_builds_once_and_preserves_running_services_on_bad_or_changed_view
     let changed = view(json!({"queue_depth":10}));
     assert!(active.apply(changed, never_build).await.unwrap_err()[0].contains("restart"));
     assert_eq!(active.get(), Some(&7));
-}
-
-fn legacy_file(home: &Path) -> PathBuf {
-    let legacy = home.join("cortexkit/colliculus/config.toml");
-    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    legacy
-}
-
-#[test]
-fn migration_preserves_values_and_original_toml_and_never_runs_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let legacy = legacy_file(home);
-    let text = "# Old settings\nqueue_depth = 12\nusage_reader = 'reserved:invented-reader'\n\
-                context_readers = ['reserved:invented-reader']\n[provider_rate_per_min]\nopenai = 31\n\
-                [privacy.transcribe]\nmedia = 'local_only'\nbias_remote = false\n\
-                [privacy.image]\nmedia = 'local_only'\nbias_remote = false\n";
-    fs::write(&legacy, text).unwrap();
-    migrate_legacy_settings(home).unwrap();
-    let destination = user_file(home);
-    let expected = fs::read(&destination).unwrap();
-    let document: Value = serde_json::from_slice(&expected).unwrap();
-    assert_eq!(
-        document,
-        json!({
-            "queue_depth":12,
-            "provider_rate_per_min":{"openai":31},
-            "privacy":{
-                "transcribe":{"media":"local_only","bias_remote":false},
-                "stream_transcribe":{"media":"local_only","bias_remote":false},
-                "image":{"media":"local_only"},
-            },
-        })
-    );
-    let config = validate_document(&document, MODULE).unwrap();
-    assert_eq!(
-        config.privacy[&Kind::StreamTranscribe],
-        config.privacy[&Kind::Transcribe]
-    );
-    assert_eq!(
-        config.privacy[&Kind::Image],
-        PrivacyRule::new(MediaPrivacy::LocalOnly, false)
-    );
-
-    let backup = legacy.with_file_name("config.toml.migrated");
-    assert!(!legacy.exists());
-    assert_eq!(fs::read_to_string(&backup).unwrap(), text);
-    fs::write(&legacy, "queue_depth = 24").unwrap();
-    migrate_legacy_settings(home).unwrap();
-    assert_eq!(fs::read(&destination).unwrap(), expected);
-    assert!(legacy.exists());
-    fs::remove_file(&destination).unwrap();
-    migrate_legacy_settings(home).unwrap();
-    assert!(!destination.exists());
-    assert_eq!(fs::read_to_string(backup).unwrap(), text);
-}
-
-#[test]
-fn migration_logs_once_for_the_kinds_that_had_name_lists_enabled() {
-    use crate::logging::tests::{in_fresh_process, Capture};
-    use tracing_subscriber::prelude::*;
-
-    if !in_fresh_process(
-        "config::tests::migration_logs_once_for_the_kinds_that_had_name_lists_enabled",
-    ) {
-        return;
-    }
-    let capture = Capture::default();
-    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    fs::write(
-        legacy_file(home),
-        "[privacy.image]\nmedia = 'local_only'\nbias_remote = true\n\
-         [privacy.realtime]\nmedia = 'local_only'\nbias_remote = false\n\
-         [privacy.synthesize]\nmedia = 'remote_allowed'\nbias_remote = true\n\
-         [privacy.video]\nmedia = 'local_only'\nbias_remote = true\n",
-    )
-    .unwrap();
-    migrate_legacy_settings(home).unwrap();
-    migrate_legacy_settings(home).unwrap();
-
-    let document: Value = serde_json::from_slice(&fs::read(user_file(home)).unwrap()).unwrap();
-    let config = validate_document(&document, MODULE).unwrap();
-    for kind in [Kind::Image, Kind::Realtime, Kind::Synthesize, Kind::Video] {
-        assert!(document["privacy"][kind.as_str()]
-            .get("bias_remote")
-            .is_none());
-        assert!(!config.privacy[&kind].bias_remote);
-    }
-    let events = capture.0.lock().unwrap();
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["kinds"], "image, synthesize, video");
-    assert_eq!(events[0]["level"], "INFO");
-}
-
-#[test]
-fn migration_leaves_invalid_toml_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let legacy = legacy_file(home);
-    for original in [
-        "[invalid",
-        "queue_depth = 0",
-        "unknown = true",
-        "vendor_timeout_s = 9007199254740992",
-    ] {
-        fs::write(&legacy, original).unwrap();
-        migrate_legacy_settings(home).unwrap();
-        assert_eq!(fs::read_to_string(&legacy).unwrap(), original);
-        assert!(!user_file(home).exists());
-        assert!(!legacy.with_file_name("config.toml.migrated").exists());
-    }
 }
 
 #[test]

@@ -56,7 +56,6 @@ subc-protocol.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 subc-os = "0.1.60"
