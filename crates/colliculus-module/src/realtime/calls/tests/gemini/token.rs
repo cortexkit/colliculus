@@ -764,8 +764,8 @@ async fn gemini_late_mint_is_not_returned_and_revokes_only_while_connectable() {
         assert_eq!(f.lane.in_use(), 0);
         f.vendor.mint_release.notify_one();
         assert_eq!(request.await.unwrap_err().code, "admission_lapsed");
+        until(|| binding(&f.vendor.row()).passes.is_empty()).await;
         assert_eq!(f.vendor.revokes.load(Ordering::SeqCst), expected_revokes);
-        assert!(binding(&f.vendor.row()).passes.is_empty());
         assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
         assert_eq!(f.usage_count(), 0);
         f.f.calls.shutdown().await;
@@ -786,8 +786,19 @@ async fn gemini_call_without_a_known_price_asks_without_an_estimate() {
 }
 
 #[tokio::test]
-async fn duplex_is_not_offered_while_any_of_its_prices_is_missing() {
-    let keys = [
+async fn a_model_is_not_offered_while_any_of_its_prices_is_missing() {
+    let live_1: &[&str] = &[
+        "rate.input",
+        "rate.input_audio",
+        "rate.input_video",
+        "rate.cache_read",
+        "rate.cached_input_audio",
+        "rate.cached_input_video",
+        "rate.output",
+        "rate.output_audio",
+        "rate.reasoning",
+    ];
+    let duplex_1: &[&str] = &[
         "rate.input_audio.per_second",
         "rate.input_video.per_second",
         "rate.input",
@@ -795,41 +806,44 @@ async fn duplex_is_not_offered_while_any_of_its_prices_is_missing() {
         "rate.output",
         "rate.reasoning",
     ];
-    for missing in std::iter::once(None).chain(keys.map(Some)) {
-        let budget = BudgetFake::new([allow()]);
-        let f = TokenFixture::for_model(LiveModel::Duplex1, 1, budget);
-        if let Some(key) = missing {
-            let name = LiveModel::Duplex1.name();
-            let inputs = &f.f.calls.inputs;
-            let stored = inputs.catalog.record("google", name).unwrap().unwrap();
-            let CatalogValue::Entry(mut entry) = stored.value else {
-                panic!("missing Duplex fixture price row");
-            };
-            entry.price_states.remove(key);
-            entry.pricing.usd.remove(key);
-            apply(
-                &inputs.store.lock().unwrap(),
-                "google",
-                name,
-                &CatalogAnswer {
-                    trust_id: None,
-                    resolved_at_ms: Some(1),
-                    value: CatalogValue::Entry(entry),
-                },
-            )
-            .unwrap();
+    for (model, keys) in [(LiveModel::Live1, live_1), (LiveModel::Duplex1, duplex_1)] {
+        for missing in std::iter::once(None).chain(keys.iter().copied().map(Some)) {
+            offered_only_with_every_price(model, missing).await;
         }
-        let answer = f.token(f.request()).await;
-        let Some(key) = missing else {
-            answer.unwrap();
-            assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
-            f.f.calls.shutdown().await;
-            continue;
+    }
+}
+
+async fn offered_only_with_every_price(model: LiveModel, missing: Option<&str>) {
+    let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow()]));
+    if let Some(key) = missing {
+        let inputs = &f.f.calls.inputs;
+        let stored = inputs.catalog.record("google", model.name()).unwrap();
+        let CatalogValue::Entry(mut entry) = stored.unwrap().value else {
+            panic!("missing fixture price row");
         };
+        assert!(entry.price_states.remove(key).is_some(), "{key}");
+        entry.pricing.usd.remove(key);
+        apply(
+            &inputs.store.lock().unwrap(),
+            "google",
+            model.name(),
+            &CatalogAnswer {
+                trust_id: None,
+                resolved_at_ms: Some(1),
+                value: CatalogValue::Entry(entry),
+            },
+        )
+        .unwrap();
+    }
+    let answer = f.token(f.request()).await;
+    if let Some(key) = missing {
         let refusal = answer.unwrap_err();
         assert_eq!(refusal.detail.members["reason"], "unpriced", "{key}");
         assert!(f.budget.asked().is_empty());
         assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
-        f.f.calls.shutdown().await;
+    } else {
+        answer.unwrap();
+        assert_eq!(f.budget.requests.lock().unwrap().len(), 1);
     }
+    f.f.calls.shutdown().await;
 }

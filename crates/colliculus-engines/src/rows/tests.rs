@@ -483,7 +483,7 @@ fn duplex_row_shares_the_live_adapter_and_names_every_rate_it_is_billed_by() {
 }
 
 #[test]
-fn live_1_row_uses_its_own_adapter() {
+fn live_1_row_uses_its_own_adapter_and_names_every_rate_it_is_billed_by() {
     let rows = parse_rows(&[GEMINI_LIVE_ROWS]).unwrap();
     let row = &rows[0];
     assert_eq!(
@@ -497,8 +497,13 @@ fn live_1_row_uses_its_own_adapter() {
         [
             "rate.input",
             "rate.input_audio",
+            "rate.input_video",
+            "rate.cache_read",
+            "rate.cached_input_audio",
+            "rate.cached_input_video",
             "rate.output",
-            "rate.output_audio"
+            "rate.output_audio",
+            "rate.reasoning"
         ]
     );
     assert_eq!(
