@@ -128,11 +128,13 @@ pub(super) fn hand_off(
     };
     service.spawn(async move {
         let mut stop = delivery.live.stop.subscribe();
-        let outcome = tokio::select! {
-            outcome = handoffs::deliver_openai_live(&delivery, send_id.clone(), &request.lines) => outcome,
-            _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => return,
-        };
-        delivery.finished(&send_id, outcome);
+        tokio::select! {
+            _ = async {
+                let outcome = handoffs::deliver_openai_live(&delivery, send_id.clone(), &request.lines).await;
+                delivery.finished(&send_id, outcome).await;
+            } => {},
+            _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {},
+        }
     });
 }
 
@@ -225,7 +227,7 @@ impl Delivery {
     }
 
     /// `send_id` is the id of the hand-off's first send.
-    fn finished(&self, send_id: &str, outcome: handoffs::Outcome) {
+    async fn finished(&self, send_id: &str, outcome: handoffs::Outcome) {
         match outcome {
             handoffs::Outcome::Failed | handoffs::Outcome::NotReached { .. } => {
                 self.mark(Mark::NotPassed);
@@ -235,7 +237,13 @@ impl Delivery {
                     .lock()
                     .unwrap()
                     .remove(&self.delegation_id);
-                if let handoffs::Outcome::NotReached { no_room } = outcome {
+                if let Some(deferred) = self
+                    .service
+                    .deferred_call_words(&self.live.agent_name)
+                    .await
+                {
+                    self.append(true, deferred);
+                } else if let handoffs::Outcome::NotReached { no_room } = outcome {
                     self.append(true, not_reached(&self.live.agent_name, no_room));
                 } else {
                     self.append(true, NOT_PASSED);

@@ -29,7 +29,7 @@ A call ends by itself after a minute in which nobody says anything. On OpenAI GP
 
 If your Fonso's account is used up during a call, the voice says that your request didn't reach the Fonso. Ask again later.
 
-When you hang up, the Fonso gets the conversation. If its account is used up at that moment, it doesn't get it. Tell it again when it can work.
+When you hang up, your Fonso gets the conversation as soon as it can work again. With an older Agent Coordination or Chat Views, it only gets the conversation if it can work when you hang up.
 
 What you need:
 

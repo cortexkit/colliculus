@@ -336,6 +336,12 @@ impl Bootstrap {
         let (services, image_lane) = super::assembly::assemble_with_image_lane(
             AssemblyInputs {
                 voice_front: Some(crate::realtime::VoiceFrontInputs {
+                    call_delivery: Some(Arc::new(
+                        super::routing_transport::VoiceCallDeliveryTransport::new(
+                            consumer.clone(),
+                            options.clone(),
+                        ),
+                    )),
                     directory,
                     context: context.clone(),
                     leases: core,

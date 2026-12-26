@@ -103,7 +103,7 @@ impl Calls {
             model,
             resources.trust_id,
             resources.permit,
-            answer.call_id.clone(),
+            (answer.call_id.clone(), resources.agent_name),
             Arc::new(fork),
             resources.renewing,
             now,

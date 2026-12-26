@@ -14,6 +14,7 @@ type RunnerFactory = dyn Fn(&HeadSession) -> RunnerClient + Send + Sync;
 /// The same directory, context service and session-bound runner client used by live peers.
 #[derive(Clone)]
 pub struct VoiceFrontInputs {
+    pub call_delivery: Option<Arc<dyn crate::peers::voice_call_delivery::CallDeliveryPeer>>,
     pub directory: Arc<dyn ContextInputs>,
     pub context: Arc<dyn ContextService>,
     pub runner: Arc<RunnerFactory>,

@@ -98,9 +98,9 @@ impl Calls {
     }
 
     /// Closes the quick-question session, releases the spend hold and the
-    /// routing admission, brings the end-of-call message to the Fonso and then
-    /// ends the head-reader lease, which allowed that. The usage record was written
-    /// with the end. The steps don't wait on each other's failures.
+    /// routing admission, brings the end-of-call message to the Fonso and ends
+    /// the head-reader lease that permits access to the agent's session. Usage
+    /// was written with the end. Independent steps don't wait on each other's failures.
     pub(super) fn resume_openai_live_teardown(
         self: &Arc<Self>,
         record: Record,
@@ -133,11 +133,8 @@ impl Calls {
             let message = async {
                 if let Some(message) = record.end_message.as_deref().cloned() {
                     service.finish_end_message(&record, message).await;
-                }
-                if binding.lease_end_pending {
-                    let call_id = record.usage.call_id.as_deref().unwrap_or_default();
-                    service.end_lease(&binding.agent_id, call_id).await;
-                    service.complete_openai_live_duty(&record, OpenaiLiveDuty::LeaseEnd);
+                } else {
+                    service.finish_end_lease(&record).await;
                 }
             };
             tokio::join!(hold, release, message);

@@ -6,6 +6,7 @@ use cortexkit_role_media::bias::FrontPack;
 use serde_json::json;
 
 pub(in crate::realtime::calls) struct LiveFront {
+    pub agent_name: String,
     pub voice: String,
     pub system_instruction: String,
     pub silent_seed: String,
@@ -28,6 +29,7 @@ impl Calls {
                 LiveModel::Duplex1 => config.call_voice_gemini_duplex.clone(),
             },
             system_instruction: instructions(model, &name),
+            agent_name: name,
             silent_seed: silent_seed(&pack),
             tools: tools(model),
         })

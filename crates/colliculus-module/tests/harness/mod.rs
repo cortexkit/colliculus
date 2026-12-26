@@ -89,6 +89,7 @@ pub struct Fixtures {
     pub runner: colliculus_module::peers::fake::RunnerFake,
     /// The display server: it records every write and answers none.
     pub display: colliculus_module::peers::fake::RunnerFake,
+    pub call_delivery: Arc<RwLock<Option<Arc<colliculus_module::peers::fake::CallDeliveryFake>>>>,
     pub(super) access: Arc<RwLock<Access>>,
     pub(super) packs: Arc<RwLock<Packs>>,
     held: Arc<RwLock<BTreeSet<String>>>,
@@ -174,6 +175,7 @@ impl Harness {
             catalog: Arc::new(RwLock::new(EngineCatalog::default())),
             runner: colliculus_module::peers::fake::RunnerFake::new(),
             display: colliculus_module::peers::fake::RunnerFake::new(),
+            call_delivery: Arc::default(),
             access: Arc::default(),
             packs: Arc::default(),
             held: Arc::default(),

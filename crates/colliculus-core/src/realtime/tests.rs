@@ -1200,6 +1200,7 @@ fn end_message() -> EndMessage {
             failure: None,
         }],
         until_ms: 30,
+        delivery: EndDelivery::Undecided,
     }
 }
 
@@ -1232,6 +1233,15 @@ fn an_older_build_reads_a_call_whose_message_is_under_way() {
     let pending = f.live.recover(22).unwrap();
     assert_eq!(pending[0].end_message.as_deref(), Some(&message));
     assert!(message.outstanding().is_none());
+}
+
+#[test]
+fn a_message_written_without_a_delivery_choice_still_opens() {
+    let message = end_message();
+    let mut stored = serde_json::to_value(&message).unwrap();
+    assert!(stored.as_object_mut().unwrap().remove("delivery").is_some());
+    let decoded: EndMessage = serde_json::from_value(stored).unwrap();
+    assert_eq!(decoded, message);
 }
 
 #[test]

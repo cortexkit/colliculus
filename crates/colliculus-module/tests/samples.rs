@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "test-fakes")]
 #[path = "samples/call_card.rs"]
 mod call_card;
+mod call_deliver;
 #[cfg(feature = "test-fakes")]
 #[path = "samples/gemini_live.rs"]
 mod gemini_live;

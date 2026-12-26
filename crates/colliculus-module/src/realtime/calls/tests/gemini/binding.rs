@@ -85,6 +85,7 @@ impl CleanupFixture {
         let peers = f.peers.clone();
         let transport = runner.clone();
         calls.front = Some(VoiceFrontInputs {
+            call_delivery: None,
             directory,
             context,
             leases: context_inputs,

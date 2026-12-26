@@ -1,17 +1,19 @@
 //! Brings the message about an ended call to its agent, for both kinds of calls.
-//! The module may write into the agent's session only with the permission that the
-//! person's app gave it for the call. Nothing gives it again after the call, and it
-//! lapses two minutes after the app last renewed it. So all of this happens right
-//! after the call and within that permission; then the message's texts are deleted,
-//! however it went.
+//! Direct runner writes require the live call's permission. With newer peers,
+//! Agent Coordination can instead take ownership and deliver the message later.
+
+mod coordination;
 
 use super::{
     gemini::STORE_RETRY,
     handoffs::{send_transcript, write_call_record},
     *,
 };
-use crate::peers::runner::{Arrival, RUN_FAILED};
-use colliculus_core::realtime::{EndMessage, EndSend, GeminiDuty, OpenaiLiveDuty};
+use crate::peers::{
+    runner::{Arrival, RUN_FAILED},
+    voice_call_delivery::Route,
+};
+use colliculus_core::realtime::{EndDelivery, EndMessage, EndSend, GeminiDuty, OpenaiLiveDuty};
 use cortexkit_role_llm_runner::{
     errors,
     send::{REASON_HOST_REFUSED, REASON_ROUTING_REFUSED},
@@ -55,6 +57,7 @@ pub(super) fn end_message(usage: &UsageRecord, text: String, card: &NoticeBody) 
         card: serde_json::to_value(card).unwrap_or_default(),
         sends: Vec::new(),
         until_ms: until_ms(usage),
+        delivery: EndDelivery::Undecided,
     }
 }
 
@@ -109,11 +112,33 @@ fn not_arrived(reason: String) -> Step {
 }
 
 impl Calls {
-    /// Brings the message to the agent, says in the log how that went, and deletes
-    /// the message's texts. The call's lease must end only after this.
-    pub(super) async fn finish_end_message(&self, record: &Record, message: EndMessage) {
+    /// Picks one way to deliver the call and keeps that choice on its record.
+    pub(super) async fn finish_end_message(&self, record: &Record, mut message: EndMessage) {
+        let route = match &message.delivery {
+            EndDelivery::Direct => Route::Direct,
+            // A restart must not send through the runner, even if a neighbour
+            // no longer advertises the capability or the last reply was lost.
+            EndDelivery::Coordinated(_) => Route::Wait,
+            EndDelivery::Undecided if !message.sends.is_empty() => Route::Direct,
+            EndDelivery::Undecided => self.call_delivery_route().await,
+        };
+        if route != Route::Direct {
+            self.coordinate_end_message(record, message, route).await;
+            return;
+        }
         let (call_id, agent_id) = (call_id(record), agent_id(record));
-        match self.bring_to_agent(record, message).await {
+        let result =
+            if matches!(message.delivery, EndDelivery::Undecided) && message.sends.is_empty() {
+                message.delivery = EndDelivery::Direct;
+                if self.save_end_message(record, &message).await {
+                    self.bring_to_agent(record, message).await
+                } else {
+                    Err("not_recorded".into())
+                }
+            } else {
+                self.bring_to_agent(record, message).await
+            };
+        match result {
             Ok(()) => tracing::info!(call_id, agent_id, "voice call message arrived"),
             Err(code) => {
                 tracing::warn!(
@@ -125,11 +150,11 @@ impl Calls {
             }
         }
         self.delete_end_message(record).await;
+        self.finish_end_lease(record).await;
     }
 
-    /// The one place that decides how the message gets to the agent: the module
-    /// sends it into the agent's session itself, as long as the call's permission
-    /// lasts. An error says why nobody can tell that it arrived.
+    /// Uses the legacy direct send while the call's permission lasts. An error
+    /// says why nobody can tell that it arrived.
     async fn bring_to_agent(&self, record: &Record, mut message: EndMessage) -> Result<(), String> {
         let Some(front) = &self.front else {
             return Err("no_front".into());
@@ -294,6 +319,26 @@ impl Calls {
         .await;
     }
 
+    pub(super) async fn finish_end_lease(&self, record: &Record) {
+        if !lease_pending(record) {
+            return;
+        }
+        self.end_lease(agent_id(record), call_id(record)).await;
+        let id = &record.usage.record_id;
+        self.until_stored(|| {
+            match &record.work {
+                Work::OpenaiLive(_) => self
+                    .store
+                    .complete_openai_live_duty(id, OpenaiLiveDuty::LeaseEnd),
+                _ => self
+                    .store
+                    .complete_gemini_duty(id, GeminiDuty::LeaseEnd, self.now()),
+            }
+            .map(drop)
+        })
+        .await;
+    }
+
     /// Repeats `write` while the store is unavailable. False when it was refused.
     async fn until_stored(&self, write: impl Fn() -> Result<(), Refusal>) -> bool {
         loop {
@@ -306,5 +351,16 @@ impl Calls {
             }
             tokio::time::sleep(STORE_RETRY).await;
         }
+    }
+}
+
+fn lease_pending(record: &Record) -> bool {
+    match &record.work {
+        Work::OpenaiLive(binding) => binding.lease_end_pending,
+        Work::Gemini(binding) => binding
+            .voice_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.lease_end_pending),
+        _ => false,
     }
 }
