@@ -11,6 +11,8 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use wakes::Wake;
 
 #[derive(Clone)]
 pub struct Event {
@@ -263,30 +265,15 @@ impl BusSession {
                     }
                     delay = Duration::from_millis(250);
                     logged = false;
-                    loop {
-                        match reader.next().await {
-                            Ok(delivery) => {
-                                let result = match &delivery.event {
-                                    Ok(event) => handler.bus_wake(event).await,
-                                    Err(reason) => Err(*reason),
-                                };
-                                let settled = match result {
-                                    Ok(()) => delivery.settlement.ack().await,
-                                    Err(reason) => {
-                                        tracing::debug!(reason, "bus record terminated");
-                                        delivery.settlement.term().await
-                                    }
-                                };
-                                if let Err(code) = settled {
-                                    self.health.lock().unwrap().last_failure = Some(code);
-                                    break;
-                                }
-                            }
-                            Err(code) => {
-                                self.health.lock().unwrap().reader_reason = Some(code);
-                                break;
-                            }
-                        }
+                    let (catalog, changes) = mpsc::unbounded_channel();
+                    let (trust, trust_changes) = mpsc::unbounded_channel();
+                    // Reading events and refreshing go on side by side, so a slow
+                    // Model Catalog can't keep a turn or a board from a live call.
+                    // What isn't confirmed when one of them ends is delivered again.
+                    tokio::select! {
+                        () = self.read_events(reader.as_mut(), handler, &catalog, &trust) => {}
+                        () = self.confirm_refreshed(handler, Wake::Catalog, changes) => {}
+                        () = self.confirm_refreshed(handler, Wake::CatalogTrust, trust_changes) => {}
                     }
                 }
                 Err(code) => {
@@ -303,6 +290,71 @@ impl BusSession {
             self.health.lock().unwrap().reader_attached = false;
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(120));
+        }
+    }
+
+    /// Handles events until the reader fails or one can't be settled. Catalog
+    /// events are only passed on; `confirm_refreshed` settles them.
+    async fn read_events(
+        &self,
+        reader: &mut dyn Reader,
+        handler: &crate::service::Handler,
+        catalog: &UnboundedSender<Box<dyn Settlement>>,
+        trust: &UnboundedSender<Box<dyn Settlement>>,
+    ) {
+        loop {
+            let Delivery { event, settlement } = match reader.next().await {
+                Ok(delivery) => delivery,
+                Err(code) => {
+                    self.health.lock().unwrap().reader_reason = Some(code);
+                    return;
+                }
+            };
+            let settled = match event.and_then(|event| Wake::decode(&event)) {
+                // Sending can't fail: the receivers live as long as this future.
+                Ok(Wake::Catalog) => {
+                    let _ = catalog.send(settlement);
+                    continue;
+                }
+                Ok(Wake::CatalogTrust) => {
+                    let _ = trust.send(settlement);
+                    continue;
+                }
+                Ok(wake) => {
+                    handler.call_wake(&wake);
+                    settlement.ack().await
+                }
+                Err(reason) => {
+                    tracing::debug!(reason, "bus record terminated");
+                    settlement.term().await
+                }
+            };
+            if let Err(code) = settled {
+                self.health.lock().unwrap().last_failure = Some(code);
+                return;
+            }
+        }
+    }
+
+    /// Refreshes once for all events that have arrived, then confirms them. Events
+    /// that arrive during a refresh share the next one, because the running one may
+    /// already have read what they announce. Ends when an event can't be confirmed.
+    async fn confirm_refreshed(
+        &self,
+        handler: &crate::service::Handler,
+        wake: Wake,
+        mut events: UnboundedReceiver<Box<dyn Settlement>>,
+    ) {
+        const EVENTS_PER_REFRESH: usize = 1_000;
+        let mut arrived = Vec::new();
+        while events.recv_many(&mut arrived, EVENTS_PER_REFRESH).await > 0 {
+            handler.catalog_wake(&wake).await;
+            for settlement in arrived.drain(..) {
+                if let Err(code) = settlement.ack().await {
+                    self.health.lock().unwrap().last_failure = Some(code);
+                    return;
+                }
+            }
         }
     }
 }

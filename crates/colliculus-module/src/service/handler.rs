@@ -40,7 +40,7 @@ use super::{
     },
 };
 use crate::describe::EngineCatalog;
-use crate::peers::RoutingPeer;
+use crate::peers::{bus::wakes::Wake, RoutingPeer};
 
 /// The background describe retries a transient refusal with a delay that
 /// doubles from the first value up to the second. A local peer that is still
@@ -196,24 +196,25 @@ impl Handler {
         self
     }
 
-    pub(crate) async fn bus_wake(
-        &self,
-        event: &crate::peers::bus::Event,
-    ) -> Result<(), &'static str> {
-        use crate::peers::bus::wakes::Wake;
-        let wake = Wake::decode(event)?;
-        if wake == Wake::Catalog {
-            if let Some(sets) = self.0.sets.get() {
-                sets.refresh_from_bus().await;
-            }
-        } else if wake == Wake::CatalogTrust {
-            if let Some(sets) = self.0.sets.get() {
-                sets.trust_from_bus().await;
-            }
-        } else if let Some(calls) = &self.0.services.calls {
-            calls.bus_wake(&wake);
+    /// Tells live calls about a turn, a board or memories. It never waits, so the
+    /// event that brought the news can be confirmed at once.
+    pub(crate) fn call_wake(&self, wake: &Wake) {
+        if let Some(calls) = &self.0.services.calls {
+            calls.bus_wake(wake);
         }
-        Ok(())
+    }
+
+    /// Reads again what a catalog event announced and returns once the answers
+    /// are saved or have failed. Every read has its own time limit.
+    pub(crate) async fn catalog_wake(&self, wake: &Wake) {
+        let Some(sets) = self.0.sets.get() else {
+            return;
+        };
+        match wake {
+            Wake::Catalog => sets.refresh_from_bus().await,
+            Wake::CatalogTrust => sets.trust_from_bus().await,
+            Wake::Board { .. } | Wake::Memory | Wake::Turn(_) => {}
+        }
     }
 
     pub fn new(services: Services) -> Self {
@@ -482,18 +483,25 @@ impl Handler {
         desktop_app: bool,
         body: &[u8],
     ) -> HandlerOutcome {
-        let log = serde_json::from_slice::<Request>(body)
-            .map(|request| self.request_log(principal, &request))
-            .unwrap_or_else(|_| {
-                crate::logging::RequestLog::new("unknown", principal, &Value::Null)
-            });
+        let request = serde_json::from_slice::<Request>(body);
+        let log = match &request {
+            Ok(request) => self.request_log(principal, request),
+            Err(_) => crate::logging::RequestLog::new("unknown", principal, &Value::Null),
+        };
         if !self.0.ready.load(Ordering::Acquire) {
             return outcome(
                 &log,
                 Err(internal_error("startup recovery has not completed")),
             );
         }
-        outcome(&log, self.unary(principal, scope, desktop_app, body).await)
+        let result = match request {
+            Ok(Request { method, params }) => {
+                self.dispatch_scoped(principal, scope, desktop_app, &method, params, None)
+                    .await
+            }
+            Err(_) => Err(invalid("request")),
+        };
+        outcome(&log, result)
     }
 
     /// Test framed calls enter the same dispatch_scoped payload path as the SDK handler.
@@ -540,21 +548,8 @@ impl Handler {
 
     fn request_log(&self, principal: &str, request: &Request) -> crate::logging::RequestLog {
         let mut log = crate::logging::RequestLog::new(&request.method, principal, &request.params);
-        if let Ok(catalog) = self.catalog() {
-            let engines: Vec<_> = catalog
-                .facts
-                .engines
-                .iter()
-                .filter(|engine| engine.model == log.model)
-                .collect();
-            if let Some(engine) = engines
-                .iter()
-                .find(|engine| engine.kind.as_str() == log.requested_kind)
-                .or_else(|| engines.first())
-            {
-                log.engine_kind = engine.kind.as_str().to_owned();
-                log.provider.clone_from(&engine.provider);
-            }
+        if !log.model.is_empty() {
+            self.describe_engine_log(&mut log);
         }
         if request.method == "realtime.token" {
             if let Some(calls) = &self.0.services.calls {
@@ -572,23 +567,23 @@ impl Handler {
         log
     }
 
-    async fn unary(
-        &self,
-        principal: &str,
-        scope: Option<&subc_protocol::scope::ScopeStamp>,
-        desktop_app: bool,
-        body: &[u8],
-    ) -> Result<Value, Refusal> {
-        let request: Request = serde_json::from_slice(body).map_err(|_| invalid("request"))?;
-        self.dispatch_scoped(
-            principal,
-            scope,
-            desktop_app,
-            &request.method,
-            request.params,
-            None,
-        )
-        .await
+    /// Every request passes here, so the declared engines are read in place
+    /// instead of being copied into a catalog.
+    fn describe_engine_log(&self, log: &mut crate::logging::RequestLog) {
+        let Some(sets) = self.0.sets.get() else {
+            let engines = &self.0.catalog.facts.engines;
+            log.describe_engine(engines.iter().map(|engine| (engine, &engine.provider)));
+            return;
+        };
+        let declared = sets.declared();
+        let Ok(declared) = declared.read() else {
+            return;
+        };
+        log.describe_engine(
+            declared
+                .iter()
+                .map(|binding| (&binding.engine, &binding.account_provider)),
+        );
     }
 
     /// Drain runnable routing work before starting jobs with the resulting live admissions.
@@ -1486,8 +1481,15 @@ impl ModuleHandler for Handler {
                             }
                         };
                     }
-                    self.unary(&caller.principal, caller.scope.as_ref(), caller.desktop_app, &body)
-                        .await
+                    self.dispatch_scoped(
+                        &caller.principal,
+                        caller.scope.as_ref(),
+                        caller.desktop_app,
+                        &request.method,
+                        request.params,
+                        None,
+                    )
+                    .await
                 }
             }
         }

@@ -2,7 +2,13 @@ use super::*;
 use crate::{
     catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogEntry, CatalogError},
     config::Config,
-    peers::fake::{RecordingVault, RoutingPeerFake, VaultCall, VaultListReply},
+    peers::{
+        bus::{wakes::Wake, BusSession, Delivery, Event},
+        fake::{
+            bus::{RecordingBus, RecordingSettlement},
+            RecordingVault, RoutingPeerFake, VaultCall, VaultListReply,
+        },
+    },
     service::{migrate, AssemblyInputs, Handler},
     vault::{ListedKey, ScopedVault},
 };
@@ -12,69 +18,82 @@ use colliculus_engines::{engine::fake::ScriptedEngine, rows::compiled_rows};
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 use subc_client_rs::ModuleHandler;
 use tokio::sync::watch;
 
 const SEED: &str = include_str!("../../../../colliculus-engines/src/rows/seed-fixture.json");
 const BATCH1: &str = include_str!("../../../../colliculus-engines/src/rows/fusiform-batch1.json");
 
+fn bus_event(module: &str, event: &str, body: &str, headers: &[(&str, &str)]) -> Event {
+    Event {
+        module: module.into(),
+        event: event.into(),
+        version: 1,
+        body: body.into(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    }
+}
+
+fn catalog_changed() -> Event {
+    bus_event(
+        "fusiform",
+        "catalog_changed",
+        r#"{"catalog_version":9}"#,
+        &[],
+    )
+}
+
+fn deliver(bus: &RecordingBus, event: Result<Event, &'static str>) -> Arc<RecordingSettlement> {
+    let settlement = Arc::new(RecordingSettlement::default());
+    bus.push(Delivery {
+        event,
+        settlement: Box::new(settlement.clone()),
+    });
+    settlement
+}
+
+fn read_bus(bus: &Arc<RecordingBus>, handler: &Handler) -> tokio::task::JoinHandle<()> {
+    let session = BusSession::default();
+    session.install(bus.clone());
+    let handler = handler.clone();
+    tokio::spawn(async move { session.run_reader(&handler).await })
+}
+
+async fn reached_one(count: &AtomicUsize) {
+    for _ in 0..10_000 {
+        if count.load(Ordering::Acquire) == 1 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the event was not settled");
+}
+
 #[tokio::test]
 async fn bus_catalog_delivery_acks_after_refresh_and_terminates_unknown_and_malformed_records() {
-    use crate::peers::{
-        bus::{BusSession, Delivery, Event},
-        fake::bus::{RecordingBus, RecordingSettlement},
-    };
-    use std::sync::atomic::Ordering;
     let f = Fixture::new();
     let declared = f.sets.initialize().await.unwrap();
     let handler = f.handler(declared);
     let before = f.source.calls().len();
     let release = f.source.push_blocked(Err(CatalogError::Unavailable));
-    let bus = Arc::new(BusSession::default());
-    let fake = Arc::new(RecordingBus::default());
-    bus.install(fake.clone());
-    let catalog = Arc::new(RecordingSettlement::default());
-    let unknown = Arc::new(RecordingSettlement::default());
-    let malformed = Arc::new(RecordingSettlement::default());
-    let event = Event {
-        module: "fusiform".into(),
-        event: "catalog_changed".into(),
-        version: 1,
-        body: br#"{"catalog_version":9}"#.to_vec(),
-        headers: Default::default(),
-    };
-    fake.push(Delivery {
-        event: Ok(event.clone()),
-        settlement: Box::new(catalog.clone()),
-    });
-    let mut wrong = event;
-    wrong.event = "unknown".into();
-    fake.push(Delivery {
-        event: Ok(wrong),
-        settlement: Box::new(unknown.clone()),
-    });
-    fake.push(Delivery {
-        event: Err("bad_subject"),
-        settlement: Box::new(malformed.clone()),
-    });
-    let task = tokio::spawn({
-        let bus = bus.clone();
-        let handler = handler.clone();
-        async move { bus.run_reader(&handler).await }
-    });
+    let bus = Arc::new(RecordingBus::default());
+    let catalog = deliver(&bus, Ok(catalog_changed()));
+    let unknown = deliver(&bus, Ok(bus_event("fusiform", "unknown", "{}", &[])));
+    let malformed = deliver(&bus, Err("bad_subject"));
+    let task = read_bus(&bus, &handler);
     f.source.wait_for_calls(before + 1).await;
+    reached_one(&unknown.terms).await;
+    reached_one(&malformed.terms).await;
     assert_eq!(catalog.acks.load(Ordering::Acquire), 0);
     release.add_permits(1);
-    for _ in 0..10_000 {
-        if malformed.terms.load(Ordering::Acquire) == 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(catalog.acks.load(Ordering::Acquire), 1);
-    assert_eq!(unknown.terms.load(Ordering::Acquire), 1);
-    assert_eq!(malformed.terms.load(Ordering::Acquire), 1);
+    reached_one(&catalog.acks).await;
     assert_eq!(catalog.terms.load(Ordering::Acquire), 0);
     let models: std::collections::BTreeSet<_> = f
         .rows
@@ -90,13 +109,111 @@ async fn bus_catalog_delivery_acks_after_refresh_and_terminates_unknown_and_malf
     );
 }
 
+#[tokio::test]
+async fn call_news_passes_a_slow_catalog_refresh_and_waiting_catalog_events_share_the_next() {
+    let f = Fixture::new();
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let before = f.source.calls().len();
+    let release = f.source.push_blocked(Err(CatalogError::Unavailable));
+    let bus = Arc::new(RecordingBus::default());
+    let first = deliver(&bus, Ok(catalog_changed()));
+    let task = read_bus(&bus, &handler);
+    f.source.wait_for_calls(before + 1).await;
+
+    let waiting = [(); 3].map(|()| deliver(&bus, Ok(catalog_changed())));
+    let trust = json!({"state":"verified","id":SECOND_TRUST}).to_string();
+    for event in [
+        bus_event(
+            "thalamus-harness",
+            "turn_ended",
+            "{}",
+            &[("session_ref", "invented-session")],
+        ),
+        bus_event(
+            "prefrontal",
+            "board_changed",
+            r#"{"agent_id":"no-live-call","seq":1}"#,
+            &[],
+        ),
+        bus_event(
+            "magic-context",
+            "memory_changed",
+            "{}",
+            &[("revision", "1"), ("level", "global")],
+        ),
+        // The same event reports a withdrawn catalog, which can't wait either.
+        bus_event("fusiform", "catalog_trust", &trust, &[]),
+    ] {
+        reached_one(&deliver(&bus, Ok(event)).acks).await;
+    }
+    for catalog in std::iter::once(&first).chain(&waiting) {
+        assert_eq!(catalog.acks.load(Ordering::Acquire), 0);
+    }
+
+    release.add_permits(1);
+    for catalog in std::iter::once(&first).chain(&waiting) {
+        reached_one(&catalog.acks).await;
+    }
+    // One refresh for the first event and one more for the three that followed.
+    assert_eq!(f.source.calls().len(), before + 2 * f.rows.len());
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_catalog_refresh_and_leaves_its_event_unconfirmed() {
+    let f = Fixture::new();
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let before = f.source.calls().len();
+    let _never_released = f.source.push_blocked(Err(CatalogError::Unavailable));
+    let bus = Arc::new(RecordingBus::default());
+    let catalog = deliver(&bus, Ok(catalog_changed()));
+    let task = read_bus(&bus, &handler);
+    f.source.wait_for_calls(before + 1).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        handler.shutdown().await.unwrap_err().message,
+        "context.shutdown is not implemented"
+    );
+    assert_eq!(catalog.acks.load(Ordering::Acquire), 0);
+    assert_eq!(catalog.terms.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn a_request_that_names_no_model_never_looks_at_the_declared_engines() {
+    let f = Fixture::new();
+    let declared = f.sets.initialize().await.unwrap();
+    let handler = f.handler(declared);
+    let facts = f.sets.declared();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let held = facts.write().unwrap();
+    std::thread::spawn(move || {
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handler.request_as(
+                "direct",
+                br#"{"method":"media.status","params":{"job_id":"invented-job"}}"#,
+            ));
+        let _ = answered.send(outcome);
+    });
+    // Looking at the engines would block for as long as they are held here.
+    let outcome = answer
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the request waited for the declared engines");
+    drop(held);
+    assert!(matches!(
+        outcome,
+        subc_client_rs::HandlerOutcome::ErrorWithDetail { .. }
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn missing_bus_durable_retries_without_blocking_snapshot_recovery_or_health() {
-    use crate::peers::{
-        bus::{BusSession, Delivery, Event},
-        fake::bus::{RecordingBus, RecordingSettlement},
-    };
-    use std::sync::atomic::Ordering;
     let f = Fixture::new();
     let declared = f.sets.initialize().await.unwrap();
     let bus = Arc::new(BusSession::default());
@@ -1793,16 +1910,7 @@ async fn a_withdrawal_leaves_only_local_engines_and_recovery_reads_every_row_aga
     let release = f.source.push_blocked(Ok(under(SECOND_TRUST, cloud)));
     f.trust
         .set_file(Ok(trust(CatalogTrustState::Verified, SECOND_TRUST, 7)));
-    let event = crate::peers::bus::Event {
-        module: "fusiform".into(),
-        event: "catalog_trust".into(),
-        version: 1,
-        body: json!({"state":"verified","id":SECOND_TRUST})
-            .to_string()
-            .into_bytes(),
-        headers: Default::default(),
-    };
-    handler.bus_wake(&event).await.unwrap();
+    handler.catalog_wake(&Wake::CatalogTrust).await;
     f.source.wait_for_calls(calls + 1).await;
     settle().await;
     assert_eq!(f.sets.snapshot().unwrap().runnable.len(), 1);
