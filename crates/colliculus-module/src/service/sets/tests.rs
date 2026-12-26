@@ -2112,7 +2112,7 @@ async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any
     let declaration = &manifest.role_declarations["media-provider/v1"];
     assert_eq!(declaration["preferred"], preferred(&[QWEN]));
 
-    // The choice counts at once, for a module that runs.
+    // Choosing another model changes the declaration without a restart.
     fake.install(PARAKEET, Some(3.0));
     speech.refresh().await;
     speech.configure(LocalSpeechSettings {
