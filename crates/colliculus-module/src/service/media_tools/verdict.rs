@@ -25,8 +25,8 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
     fn from(result: Result<VerdictReply, Unanswered>) -> Self {
         let reply = match result {
             Ok(reply) => reply,
-            // Without the tracker nothing limits spending, and nobody could ever
-            // approve an order that waits for it.
+            // Without Spending Tracker nothing limits spending, and nobody could
+            // ever approve an order that waits for it.
             Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
             Err(_) => return Self::Unknown,
         };
