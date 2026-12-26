@@ -8,10 +8,11 @@ pub(crate) use ltx::resolution as ltx_resolution;
 
 use crate::{
     engine::{
-        http::https_url, visual::invalid_request, CancelSlot, Engine, EngineCredential,
-        EngineFailure, EngineReport, EngineRequest,
+        common::{self, Outcome},
+        http::{self, https_url},
+        visual::invalid_request,
+        CancelSlot, Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
-    openai::common::{self, Outcome},
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -82,7 +83,7 @@ impl DirectVideo {
     fn new(vendor: Vendor, timeout: Duration) -> Self {
         Self {
             vendor,
-            client: common::client(),
+            client: http::client(),
             timeout,
             poll_interval: Duration::from_secs(5),
             #[cfg(test)]

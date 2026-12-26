@@ -1,10 +1,8 @@
 use super::{queue::failure, Fal};
-use crate::{
-    engine::{
-        http::{bounded_bytes, https_url},
-        EngineFailure,
-    },
-    openai::common::Outcome,
+use crate::engine::{
+    common::Outcome,
+    http::{bounded_bytes, https_url},
+    EngineFailure,
 };
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode};
 

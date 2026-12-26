@@ -1154,6 +1154,26 @@ async fn descriptors_control_auth_headers_and_only_invalid_key_classification() 
 }
 
 #[tokio::test]
+async fn a_reply_over_its_limit_is_refused_and_keeps_its_request_id() {
+    use crate::engine::http::{
+        tests::{announced, endless, in_time},
+        IMAGE_BYTES, TEXT_BYTES,
+    };
+    for (limit, image) in [(TEXT_BYTES, false), (IMAGE_BYTES, true)] {
+        let (origin, server) = endless(announced(limit, "x-request-id: request-1\r\n")).await;
+        let input = if image {
+            image_request(&origin, None)
+        } else {
+            request(&origin, "gpt-transcribe", &[])
+        };
+        let report = in_time(OpenAi::new().run(input)).await.unwrap();
+        assert_failure(&report, ClassifiedOutcome::MalformedReply, None, None);
+        assert_eq!(report.vendor_request_id.as_deref(), Some("request-1"));
+        in_time(server).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn adapters_send_exact_request_url_without_appending_an_endpoint() {
     for (engine, model) in [
         (Box::new(OpenAi::new()) as Box<dyn Engine>, "gpt-transcribe"),

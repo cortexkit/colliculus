@@ -1,11 +1,8 @@
-use crate::{
-    engine::{EngineReport, EngineRequest},
-    openai::common,
-};
+use crate::engine::{common, http, EngineReport, EngineRequest};
 
 pub(crate) fn classify_error(
     request: &EngineRequest,
-    reply: &common::Reply,
+    reply: &http::Reply,
     message: &str,
 ) -> EngineReport {
     let details = reply.body["error"]["details"].as_array();

@@ -6,10 +6,7 @@ mod queue;
 mod speech;
 pub(crate) use generate::flux_resolution;
 
-use crate::{
-    engine::{CancelSlot, Engine, EngineReport, EngineRequest},
-    openai::common,
-};
+use crate::engine::{common, http, CancelSlot, Engine, EngineReport, EngineRequest};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, jobs::JobInput};
 use reqwest::{Client, Method, RequestBuilder, Url};
@@ -33,7 +30,7 @@ impl Default for Fal {
 impl Fal {
     pub fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(1),
             #[cfg(test)]

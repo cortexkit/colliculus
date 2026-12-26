@@ -28,15 +28,6 @@ fn the_header_carries_each_schemes_prefix_and_an_unknown_scheme_sends_nothing() 
     assert!(header(AuthScheme::Unsupported).is_err());
 }
 
-#[tokio::test]
-async fn vendor_tls_prefers_hybrid_key_exchange_with_x25519_fallback() {
-    let hello = crate::tls::tests::hello(|address| async move {
-        let _ = client().get(format!("https://{address}/")).send().await;
-    })
-    .await;
-    hello.assert_prefers_hybrid_key_exchange();
-}
-
 #[test]
 fn inline_media_integrity_describes_decoded_bytes() {
     let media = inline_media("image/png", b"abc");
@@ -56,47 +47,30 @@ fn inline_media_integrity_describes_decoded_bytes() {
 }
 
 #[test]
-fn pcm_wav_uses_source_rate_channels_and_bit_depth() {
-    // A non-default sample rate catches wrappers that label all PCM as 24 kHz.
+fn pcm_wav_is_mono_16_bit_at_the_given_rate() {
+    // A rate other than the usual 24 kHz catches a wrapper that assumes it.
     let pcm = [0, 1, 2, 3, 4, 5];
-    let wav = pcm_wav(&pcm, 16_000, 2, 24).unwrap();
+    let wav = pcm_wav(&pcm, 16_000).unwrap();
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[4..8], &42_u32.to_le_bytes());
     assert_eq!(&wav[8..16], b"WAVEfmt ");
     assert_eq!(&wav[16..20], &16_u32.to_le_bytes());
     assert_eq!(&wav[20..22], &1_u16.to_le_bytes());
-    assert_eq!(&wav[22..24], &2_u16.to_le_bytes());
+    assert_eq!(&wav[22..24], &1_u16.to_le_bytes());
     assert_eq!(&wav[24..28], &16_000_u32.to_le_bytes());
-    assert_eq!(&wav[28..32], &96_000_u32.to_le_bytes());
-    assert_eq!(&wav[32..34], &6_u16.to_le_bytes());
-    assert_eq!(&wav[34..36], &24_u16.to_le_bytes());
+    assert_eq!(&wav[28..32], &32_000_u32.to_le_bytes());
+    assert_eq!(&wav[32..34], &2_u16.to_le_bytes());
+    assert_eq!(&wav[34..36], &16_u16.to_le_bytes());
     assert_eq!(&wav[36..40], b"data");
     assert_eq!(&wav[40..44], &6_u32.to_le_bytes());
     assert_eq!(&wav[44..], &pcm);
-    assert_eq!(wav.len(), 50);
 }
 
 #[test]
-fn pcm_wav_pads_odd_chunks_without_counting_padding_as_pcm() {
-    let wav = pcm_wav(&[128], 8_000, 1, 8).unwrap();
-    assert_eq!(&wav[4..8], &38_u32.to_le_bytes());
-    assert_eq!(&wav[40..44], &1_u32.to_le_bytes());
-    assert_eq!(&wav[44..], &[128, 0]);
-}
-
-#[test]
-fn pcm_wav_rejects_invalid_or_unrepresentable_formats() {
-    for (rate, channels, bits) in [
-        (0, 1, 16),
-        (16_000, 0, 16),
-        (16_000, 1, 0),
-        (16_000, 1, 7),
-        (u32::MAX, 2, 16),
-        (16_000, u16::MAX, 16),
-    ] {
-        assert!(pcm_wav(&[], rate, channels, bits).is_none());
-    }
-    assert!(pcm_wav(&[0], 16_000, 1, 16).is_none());
+fn pcm_wav_refuses_half_a_sample_and_rates_that_cannot_be_written() {
+    assert!(pcm_wav(&[0], 16_000).is_none());
+    assert!(pcm_wav(&[], 0).is_none());
+    assert!(pcm_wav(&[], u32::MAX).is_none());
 }
 
 #[test]

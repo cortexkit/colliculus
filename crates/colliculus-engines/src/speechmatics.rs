@@ -1,7 +1,9 @@
 use crate::{
     batch_transcription::{self as batch, Transport},
-    engine::{CancelSlot, Engine, EngineReport, EngineRequest},
-    openai::common::{self, Outcome},
+    engine::{
+        common::{self, Outcome},
+        CancelSlot, Engine, EngineReport, EngineRequest,
+    },
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{bias::BiasApplied, errors::Refusal};

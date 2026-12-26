@@ -153,7 +153,13 @@ async fn production_assembly_without_vendor_injection_uses_openai() {
         ] {
             socket.send(Message::text(frame.to_string())).await.unwrap();
         }
-        while socket.next().await.is_some_and(|frame| frame.is_ok()) {}
+        // The end of the input is a commit, which this server has no audio for.
+        while let Some(Ok(frame)) = socket.next().await {
+            if matches!(&frame, Message::Text(text) if text.contains("input_audio_buffer.commit")) {
+                let empty = json!({"type":"error","error":{"type":"invalid_request_error","message":"empty"}});
+                socket.send(Message::text(empty.to_string())).await.unwrap();
+            }
+        }
     });
     let mut stream = handler
         .open_stream(

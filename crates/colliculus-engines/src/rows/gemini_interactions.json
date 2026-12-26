@@ -6,7 +6,7 @@
     "family": "gemini_interactions",
     "path": "interactions",
     "local": false,
-    "formats": ["audio/wav", "audio/mp3", "audio/aiff", "audio/aac", "audio/ogg", "audio/flac", "audio/mpeg", "audio/m4a", "audio/l16", "audio/opus", "audio/alaw", "audio/mulaw", "audio/webm"],
+    "formats": ["audio/wav", "audio/mp3", "audio/aiff", "audio/aac", "audio/ogg", "audio/flac", "audio/mpeg", "audio/m4a", "audio/l16", "audio/opus", "audio/webm"],
     "latency_class": "interactive",
     "max_input_bytes": 73400320,
     "max_duration_ms": 3600000,

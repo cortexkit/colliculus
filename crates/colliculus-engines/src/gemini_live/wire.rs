@@ -15,10 +15,11 @@ use super::{
 };
 use crate::{
     engine::{
-        http::bounded_bytes, realtime::ClientSecret, ClassifiedOutcome as Outcome,
-        EngineCredential, EngineFailure,
+        common,
+        http::{bounded_bytes, ERROR_BYTES},
+        realtime::ClientSecret,
+        ClassifiedOutcome as Outcome, EngineCredential, EngineFailure,
     },
-    openai::common,
     tls,
 };
 
@@ -81,7 +82,7 @@ fn not_sent(request: &'static str, error: &reqwest::Error) -> EngineFailure {
 /// context, so only names that look like API fields are kept from it.
 async fn log_refusal(request: &'static str, response: Response) {
     let status = response.status().as_u16();
-    let body = bounded_bytes(response, MAX_REPLY_BYTES)
+    let body = bounded_bytes(response, ERROR_BYTES)
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

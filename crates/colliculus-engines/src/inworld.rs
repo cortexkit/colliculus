@@ -1,9 +1,12 @@
 //! Inworld TTS-2 synchronous speech synthesis and reply-based metering.
 
 use crate::{
-    engine::{Engine, EngineReport, EngineRequest},
+    engine::{
+        common::{self, Outcome},
+        http::{bounded_bytes, SPEECH_BYTES},
+        Engine, EngineReport, EngineRequest,
+    },
     inline_speech::{self, AudioFormat, InlineSpeech, WAV},
-    openai::common::{self, Outcome},
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -23,9 +26,6 @@ const MODEL: &str = "inworld-tts-2";
 // through Inworld's account-specific catalog, not a static list.
 const VOICES: &[&str] = &["Ashley", "Dennis"];
 const TEXT_LIMIT: usize = 2_000;
-const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
-// Base64 expands the audio; also leave room for the usage envelope.
-const MAX_REPLY_BYTES: usize = MAX_AUDIO_BYTES.div_ceil(3) * 4 + 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,7 +96,9 @@ impl Engine for Inworld {
                     Some(StatusCode::PAYMENT_REQUIRED),
                 )
                 .await?;
-            let reply = inline_speech::bounded_bytes(response, MAX_REPLY_BYTES).await?;
+            let reply = bounded_bytes(response, SPEECH_BYTES)
+                .await
+                .map_err(inline_speech::failure)?;
             let reply: Reply = serde_json::from_slice(&reply).map_err(|_| malformed())?;
             if reply.usage.model_id != MODEL
                 || reply.usage.processed_characters_count > TEXT_LIMIT as u64
@@ -114,9 +116,6 @@ impl Engine for Inworld {
             let bytes = STANDARD
                 .decode(reply.audio_content)
                 .map_err(|_| malformed())?;
-            if bytes.len() > MAX_AUDIO_BYTES {
-                return Err(malformed());
-            }
             format.check(&bytes)?;
             Ok(JobOutput::Synthesize(SynthesizeOutput::new(
                 common::inline_media(format.mime(), &bytes),

@@ -1,10 +1,13 @@
 //! Recraft V4.1 raster generation with inline results.
 
 use crate::{
-    direct_image::{failure, scope_mismatch, ImageHttp, MAX_IMAGE_BYTES},
-    engine::{visual::invalid_request, Engine, EngineFailure, EngineReport, EngineRequest},
-    gemini::decoded_image,
-    openai::common::Outcome,
+    direct_image::{failure, scope_mismatch, ImageHttp},
+    engine::{
+        common::Outcome,
+        http::IMAGE_BYTES,
+        visual::{decoded_image, invalid_request},
+        Engine, EngineFailure, EngineReport, EngineRequest,
+    },
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -19,7 +22,6 @@ use std::time::Duration;
 
 const MODEL: &str = "recraftv4_1";
 const CREDITS_PER_IMAGE: u64 = 35;
-const MAX_REPLY_BYTES: usize = 4 * MAX_IMAGE_BYTES.div_ceil(3) + 64 * 1024;
 const RATIOS: &[&str] = &[
     "1:1", "2:1", "1:2", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "6:10", "14:10", "10:14",
     "16:9", "9:16",
@@ -99,9 +101,6 @@ fn output(reply: &Value, mime: &str) -> Result<JobOutput, EngineFailure> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| failure(Outcome::MalformedReply))?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(failure(Outcome::MalformedReply));
-    }
     let image = decoded_image(mime, &bytes).ok_or_else(|| failure(Outcome::MalformedReply))?;
     Ok(JobOutput::Image(ImageOutput::new(vec![image])))
 }
@@ -138,7 +137,7 @@ impl Engine for Recraft {
                     &request.url,
                     Some(&body),
                     credential,
-                    MAX_REPLY_BYTES,
+                    IMAGE_BYTES,
                     is_billing,
                 )
                 .await?;

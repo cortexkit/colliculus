@@ -1,9 +1,8 @@
 //! Murf Falcon speech synthesis and character-based usage.
 
 use crate::{
-    engine::{Engine, EngineReport, EngineRequest},
+    engine::{common, Engine, EngineReport, EngineRequest},
     inline_speech::{self, InlineSpeech, WAV},
-    openai::common,
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{

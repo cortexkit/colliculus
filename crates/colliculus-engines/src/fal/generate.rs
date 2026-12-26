@@ -1,11 +1,11 @@
 use super::{queue::failure, Fal};
 use crate::{
     engine::{
-        visual::{billed, invalid_request, video_output},
+        common::Outcome,
+        http::{IMAGE_BYTES, VIDEO_BYTES},
+        visual::{billed, decoded_image, invalid_request, video_output},
         CancelSlot, EngineReport, EngineRequest,
     },
-    gemini::decoded_image,
-    openai::common::Outcome,
     rows::{price_selectors, Family},
 };
 use cortexkit_role_media::{
@@ -20,8 +20,6 @@ const FLUX_RATIOS: &[&str] = &[
     "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16",
     "1:2",
 ];
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) fn flux_resolution(input: &ImageInput) -> &str {
     input.resolution.as_deref().unwrap_or("1k")
@@ -70,7 +68,7 @@ fn flux(input: &ImageInput) -> Result<Generation, Refusal> {
         }),
         result_url: "/images/0/url",
         mime,
-        cap: MAX_IMAGE_BYTES,
+        cap: IMAGE_BYTES,
         measurement: billed(MeasurementRole::OutputImage, Unit::Image, 1),
     })
 }
@@ -103,7 +101,7 @@ fn kling(input: &VideoInput) -> Result<Generation, Refusal> {
         }),
         result_url: "/video/url",
         mime: "video/mp4",
-        cap: MAX_VIDEO_BYTES,
+        cap: VIDEO_BYTES,
         measurement: billed(MeasurementRole::OutputVideo, Unit::Second, input.duration_s),
     })
 }

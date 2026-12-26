@@ -1,13 +1,12 @@
 //! OpenAI transcription and image generation protocols.
 
-use crate::engine::{Engine, EngineReport, EngineRequest};
+use crate::engine::{common, http, Engine, EngineReport, EngineRequest};
 use async_trait::async_trait;
 use colliculus_core::store::Migration;
 use cortexkit_role_media::errors::Refusal;
 use reqwest::{multipart, Client};
 use std::time::Duration;
 
-pub(crate) mod common;
 mod images;
 pub mod stream;
 
@@ -61,7 +60,7 @@ pub struct OpenAi {
 impl OpenAi {
     pub fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
         }
     }
@@ -120,8 +119,9 @@ impl Engine for OpenAi {
         if let Some(credential) = &request.credential {
             builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
-        let reply = match common::receive(
+        let reply = match http::receive(
             builder,
+            http::TEXT_BYTES,
             request.decoded_duration_ms,
             common::TRANSCRIPTION_FAILURE,
         )

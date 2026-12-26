@@ -249,7 +249,7 @@ mod tests {
             r#"{"type":"duration","seconds":0.0000000001}"#,
             "null",
         ] {
-            let usage = common::exact_json(body.as_bytes()).unwrap();
+            let usage = crate::engine::http::exact_json(body.as_bytes()).unwrap();
             assert!(transcription(&usage, "item_fixture").is_empty());
         }
     }

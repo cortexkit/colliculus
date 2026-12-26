@@ -3,12 +3,11 @@
 use crate::{
     direct_image::{failure, scope_mismatch, ImageHttp},
     engine::{
-        http::https_url,
-        visual::{billed, invalid_request},
+        common::Outcome,
+        http::{https_url, TEXT_BYTES},
+        visual::{billed, decoded_image, invalid_request},
         Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
-    gemini::decoded_image,
-    openai::common::Outcome,
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -21,7 +20,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const RATIOS: &[&str] = &[
     "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16",
     "1:2", "9:21",
@@ -161,7 +159,7 @@ impl Bfl {
         }
         let reply = self
             .http
-            .json(url, Some(body), credential, MAX_REPLY_BYTES, is_billing)
+            .json(url, Some(body), credential, TEXT_BYTES, is_billing)
             .await?;
         let ticket: Ticket =
             serde_json::from_value(reply).map_err(|_| failure(Outcome::MalformedReply))?;
@@ -174,7 +172,7 @@ impl Bfl {
                     &ticket.polling_url,
                     None,
                     credential,
-                    MAX_REPLY_BYTES,
+                    TEXT_BYTES,
                     is_billing,
                 )
                 .await?;

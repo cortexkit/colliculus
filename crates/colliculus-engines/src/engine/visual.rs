@@ -1,9 +1,11 @@
-use crate::openai::common;
+use super::common;
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
     jobs::{JobOutput, VideoOutput},
+    objects::MediaValue,
     usage::{Measure, Measurement, MeasurementRole, Source, Unit},
 };
+use imagesize::ImageType;
 use serde_json::json;
 
 pub(crate) fn invalid_request(field: &str) -> Refusal {
@@ -23,6 +25,39 @@ pub(crate) fn billed(role: MeasurementRole, unit: Unit, quantity: u64) -> Measur
         Measure::Billed,
         Source::RequestDerived,
     )
+}
+
+/// The image as inline media with the size from its own header. None if the bytes
+/// aren't an image of the type the vendor named.
+pub(crate) fn decoded_image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
+    // The library only looks at the first bytes of a file to name its type, and
+    // then reads the size from a fixed place, whatever stands there.
+    let (expected, has_size) = match mime {
+        "image/png" => (
+            ImageType::Png,
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        ),
+        "image/jpeg" => (ImageType::Jpeg, true),
+        "image/webp" => (
+            ImageType::Webp,
+            match bytes.get(12..16)? {
+                b"VP8X" => true,
+                b"VP8L" => bytes.get(20) == Some(&0x2f),
+                b"VP8 " => bytes.get(23..26)? == [0x9d, 0x01, 0x2a],
+                _ => false,
+            },
+        ),
+        _ => return None,
+    };
+    if !has_size || imagesize::image_type(bytes).ok()? != expected {
+        return None;
+    }
+    let size = imagesize::blob_size(bytes).ok()?;
+    (size.width > 0 && size.height > 0).then(|| {
+        common::inline_media(mime, bytes)
+            .with_width(size.width as u64)
+            .with_height(size.height as u64)
+    })
 }
 
 pub(crate) fn video_output(bytes: &[u8]) -> Option<JobOutput> {
@@ -73,6 +108,54 @@ pub(crate) fn mp4_metadata(bytes: &[u8]) -> Option<(u64, u64, u64)> {
     None
 }
 
+/// Takes the sound of an MP4 out of play. The box of each audio track becomes
+/// free space, which players skip; no size or offset changes, so the rest of the
+/// file stays valid as it is. None if the file can't be walked to its end.
+pub(crate) fn mute_mp4(bytes: &mut [u8]) -> Option<()> {
+    let mut tracks = Vec::new();
+    for movie in boxes(bytes)? {
+        if movie.kind != b"moov" {
+            continue;
+        }
+        for track in boxes(movie.contents)? {
+            if track.kind == b"trak"
+                && mp4_box(mp4_box(track.contents, b"mdia")?, b"hdlr")?.get(8..12)? == b"soun"
+            {
+                tracks.push(movie.contents_at + track.at);
+            }
+        }
+    }
+    for at in tracks {
+        // A box starts with its length in four bytes, then its type.
+        bytes[at + 4..at + 8].copy_from_slice(b"free");
+    }
+    Some(())
+}
+
+struct Mp4Box<'a> {
+    kind: &'a [u8],
+    contents: &'a [u8],
+    at: usize,
+    contents_at: usize,
+}
+
+/// All boxes side by side in `bytes`. None if their lengths don't add up to it.
+fn boxes(bytes: &[u8]) -> Option<Vec<Mp4Box<'_>>> {
+    let mut found = Vec::new();
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let (kind, contents, rest) = next_box(remaining)?;
+        found.push(Mp4Box {
+            kind,
+            contents,
+            at: bytes.len() - remaining.len(),
+            contents_at: bytes.len() - rest.len() - contents.len(),
+        });
+        remaining = rest;
+    }
+    Some(found)
+}
+
 fn be32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(
         bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
@@ -107,6 +190,45 @@ fn mp4_box<'a>(mut bytes: &'a [u8], wanted: &[u8]) -> Option<&'a [u8]> {
         bytes = rest;
     }
     None
+}
+
+#[test]
+fn an_image_needs_the_type_it_was_named_and_a_size_from_its_own_header() {
+    fn webp(kind: &[u8; 4], rest: &[u8]) -> Vec<u8> {
+        [&b"RIFF\x20\0\0\0WEBP"[..], &kind[..], b"\x10\0\0\0", rest].concat()
+    }
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01";
+    // A progressive image, behind a segment to skip.
+    let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc2\0\x0b\x08\0\x01\0\x02\x01\x01\x11\0";
+    let extended = webp(b"VP8X", b"\0\0\0\0\x01\0\0\0\0\0");
+    let lossless = webp(b"VP8L", b"\x2f\x01\0\0\0");
+    let lossy = webp(b"VP8 ", b"\0\0\0\x9d\x01\x2a\x02\0\x01\0");
+    let images = [
+        ("image/png", png.to_vec()),
+        ("image/jpeg", jpeg.to_vec()),
+        ("image/webp", extended),
+        ("image/webp", lossless),
+        ("image/webp", lossy),
+    ];
+    for (mime, bytes) in &images {
+        let media = decoded_image(mime, bytes).unwrap();
+        assert_eq!((media.width, media.height), (Some(2), Some(1)), "{mime}");
+        assert_eq!(media.mime, *mime);
+        for other in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+            assert_eq!(decoded_image(other, bytes).is_some(), other == *mime);
+        }
+        for length in [0, 11, 14] {
+            assert!(decoded_image(mime, &bytes[..length]).is_none());
+        }
+    }
+    let mut empty = png.to_vec();
+    empty[19] = 0;
+    assert!(decoded_image("image/png", &empty).is_none());
+    let mut chunk = png.to_vec();
+    chunk[12..16].copy_from_slice(b"tEXt");
+    assert!(decoded_image("image/png", &chunk).is_none());
+    assert!(decoded_image("image/webp", &webp(b"VP8L", &[0; 8])).is_none());
+    assert!(decoded_image("image/webp", &webp(b"VP8 ", &[0; 12])).is_none());
 }
 
 #[test]

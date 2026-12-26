@@ -1,7 +1,10 @@
 //! Binary text-to-speech replies with character-based usage.
 
-use crate::engine::{Engine, EngineReport, EngineRequest};
-use crate::openai::common::{self, Outcome};
+use crate::engine::{
+    common::{self, Outcome},
+    http::{self, Collected},
+    Engine, EngineReport, EngineRequest,
+};
 use async_trait::async_trait;
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
@@ -28,7 +31,7 @@ impl Default for Elevenlabs {
 impl Elevenlabs {
     pub fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
         }
     }
@@ -87,27 +90,25 @@ impl Engine for Elevenlabs {
                 ))
             }
         };
-        let status = response.status();
-        let headers = response.headers().clone();
+        // Success is audio, not JSON. Only error bodies enter the code classifier.
+        let Collected {
+            status,
+            headers,
+            bytes,
+        } = http::collect(response, http::SPEECH_BYTES).await;
         let id = headers
             .get("request-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        // Success is audio, not JSON. Only error bodies enter the code classifier.
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return Ok(common::error_report(
-                    Outcome::Unavailable,
-                    None,
-                    None,
-                    id,
-                    duration,
-                    FAILURE,
-                ))
-            }
-        };
         if !status.is_success() {
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(outcome) => {
+                    return Ok(common::error_report(
+                        outcome, None, None, id, duration, FAILURE,
+                    ))
+                }
+            };
             let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             let code = common::provider_code(body.pointer("/detail/status"));
             let outcome = match status.as_u16() {
@@ -141,29 +142,34 @@ impl Engine for Elevenlabs {
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse::<i64>().ok());
-        let (quantity, measure, source) = match billed {
-            Some(count) => (count.to_string(), Measure::Billed, Source::VendorReply),
-            None => (
+        let measured = match (billed, &bytes) {
+            (Some(count), _) => Some((count.to_string(), Measure::Billed, Source::VendorReply)),
+            (None, Ok(_)) => Some((
                 input.text.chars().count().to_string(),
                 Measure::Observed,
                 Source::ProviderMeasured,
-            ),
+            )),
+            // Without its audio, a reply that names no price says nothing.
+            (None, Err(_)) => None,
         };
-        let measurements = vec![Measurement::new(
-            MeasurementRole::Input,
-            Unit::Character,
-            quantity,
-            measure,
-            source,
-        )];
-        let outcome = if bytes.is_empty() {
-            Err(common::failure(Outcome::EmptyResult, None, None, FAILURE))
-        } else {
-            Ok(JobOutput::Synthesize(SynthesizeOutput::new(
+        let measurements = measured.map(|(quantity, measure, source)| {
+            vec![Measurement::new(
+                MeasurementRole::Input,
+                Unit::Character,
+                quantity,
+                measure,
+                source,
+            )]
+        });
+        let outcome = match bytes {
+            Err(outcome) => Err(outcome),
+            Ok(bytes) if bytes.is_empty() => Err(Outcome::EmptyResult),
+            Ok(bytes) => Ok(JobOutput::Synthesize(SynthesizeOutput::new(
                 common::inline_media(&input.format, &bytes),
-            )))
-        };
-        Ok(EngineReport::new(outcome, Some(measurements), id, duration))
+            ))),
+        }
+        .map_err(|outcome| common::failure(outcome, None, None, FAILURE));
+        Ok(EngineReport::new(outcome, measurements, id, duration))
     }
 }
 

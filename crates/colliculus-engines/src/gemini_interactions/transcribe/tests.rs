@@ -6,7 +6,7 @@ use crate::{
 use cortexkit_role_media::{
     bias::{Bias, BiasTerm},
     describe::Kind,
-    jobs::{SubmitRequest, TranscribeInput},
+    jobs::{JobOutput, SubmitRequest, TranscribeInput},
 };
 use wiremock::{
     matchers::{method, path},
@@ -239,8 +239,6 @@ fn declared_formats_and_maximum_payload_fit_documented_inline_limit() {
         "audio/m4a",
         "audio/l16",
         "audio/opus",
-        "audio/alaw",
-        "audio/mulaw",
         "audio/webm",
     ] {
         let JobInput::Transcribe(audio) = &mut input.request.input else {
@@ -248,7 +246,8 @@ fn declared_formats_and_maximum_payload_fit_documented_inline_limit() {
         };
         audio.audio.mime = mime.into();
         audio.language = None;
-        let body = GeminiInteractions::transcribe_body(&input).unwrap();
+        let body =
+            serde_json::to_value(GeminiInteractions::transcribe_body(&input).unwrap()).unwrap();
         assert_eq!(body["input"][0]["mime_type"], mime);
         assert!(body["generation_config"]["transcription_config"]
             .get("language_codes")
@@ -263,7 +262,7 @@ fn declared_formats_and_maximum_payload_fit_documented_inline_limit() {
     let body = GeminiInteractions::transcribe_body(&input).unwrap();
     assert!(serde_json::to_vec(&body).unwrap().len() < 100_000_000);
     assert_eq!(
-        body["generation_config"]["transcription_config"]["custom_vocabulary"]
+        body.generation_config["transcription_config"]["custom_vocabulary"]
             .as_array()
             .unwrap()
             .len(),

@@ -1,7 +1,8 @@
 use super::{queue::failure, Fal};
-use crate::{
-    engine::{CancelSlot, EngineReport, EngineRequest},
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::SPEECH_BYTES,
+    CancelSlot, EngineReport, EngineRequest,
 };
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
@@ -12,7 +13,6 @@ use serde_json::json;
 use std::sync::Arc;
 
 const MAX_CHARACTERS: usize = 5_000;
-const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 
 impl Fal {
     pub(super) async fn synthesize(
@@ -68,7 +68,7 @@ impl Fal {
                 .pointer("/audio/url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            let bytes = self.download(url, &input.format, MAX_AUDIO_BYTES).await?;
+            let bytes = self.download(url, &input.format, SPEECH_BYTES).await?;
             Ok(JobOutput::Synthesize(SynthesizeOutput::new(
                 common::inline_media(&input.format, &bytes),
             )))

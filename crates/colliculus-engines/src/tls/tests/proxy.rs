@@ -178,7 +178,7 @@ async fn echo(authority: &Authority) -> SocketAddr {
 /// Returns what the proxy was asked, or nothing in the child.
 async fn both_go_through(test: &'static str, scheme: &str) -> Option<Vec<String>> {
     if is_child() {
-        let request = common::client().get("https://web.example/");
+        let request = http::client().get("https://web.example/");
         assert_eq!(request.send().await.unwrap().status(), 200);
         let mut socket = open("wss://socket.example/").await.unwrap();
         socket.send(Message::text("invented")).await.unwrap();
@@ -353,7 +353,7 @@ async fn the_sign_in_at_the_proxy_stands_in_no_log_line_and_no_error() {
     for way in WAYS {
         texts.push(go(way, "https://provider.example").await);
     }
-    let request = common::client().get("https://provider.example/");
+    let request = http::client().get("https://provider.example/");
     let error = request.send().await.unwrap_err();
     assert_eq!(fault(&error), Some(Fault::ProxyWantsSignIn), "{error:?}");
     texts.push(format!("{error} {error:?}"));

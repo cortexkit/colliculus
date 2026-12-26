@@ -2,8 +2,10 @@
 
 use crate::{
     batch_transcription::{self as batch, Transport},
-    engine::{Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest},
-    openai::common::{self, Outcome},
+    engine::{
+        common::{self, Outcome},
+        Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
+    },
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;

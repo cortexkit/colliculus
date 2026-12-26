@@ -15,10 +15,30 @@ struct Item {
     final_text: Option<String>,
 }
 
+/// Where the audio stands that was sent to the provider.
+#[derive(Default, PartialEq)]
+pub(super) enum Input {
+    /// Nothing was sent yet, so there is nothing to commit.
+    #[default]
+    Unused,
+    Open,
+    /// The caller ended the input. Whether some of its audio still waits in the
+    /// provider's buffer can't be known here: a commit that the provider makes at
+    /// a pause may cross later audio on its way. So a commit has to be sent now,
+    /// and again for each one that the provider confirms.
+    CommitDue,
+    /// A commit was sent and the provider hasn't answered it yet.
+    Committing,
+    /// The provider has no audio left that isn't in an item.
+    Empty,
+}
+
+/// Names the commits at the end of the input in the provider's error replies.
+pub(super) const COMMIT_ID: &str = "end_of_input";
+
 #[derive(Default)]
 pub(super) struct State {
-    pub dirty: bool,
-    pub awaiting_commit: bool,
+    pub input: Input,
     pub segments: Vec<Segment>,
     pub measurements: Vec<Measurement>,
     pub failure: Option<EngineFailure>,
@@ -32,7 +52,7 @@ pub(super) struct State {
 
 impl State {
     pub fn drained(&self) -> bool {
-        !self.awaiting_commit && self.owed.is_empty()
+        self.input == Input::Empty && self.owed.is_empty()
     }
 
     fn item(&mut self, id: &str) -> &mut Item {
@@ -53,8 +73,9 @@ impl State {
         match event {
             "input_audio_buffer.committed" => {
                 let id = item_id(&frame)?;
-                self.dirty = false;
-                self.awaiting_commit = false;
+                if self.input == Input::Committing {
+                    self.input = Input::CommitDue;
+                }
                 if !self.completed.iter().any(|(item, _)| item == id) {
                     self.owed.insert(id.into());
                     self.item(id);
@@ -111,14 +132,21 @@ impl State {
             }
             "error" => {
                 let code = common::provider_code(frame.pointer("/error/code"));
-                if self.awaiting_commit
-                    && super::super::realtime_error_outcome(code.as_deref()).is_none()
+                let names_another_event = frame
+                    .pointer("/error/event_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id != COMMIT_ID);
+                if matches!(self.input, Input::Unused | Input::Open)
+                    || names_another_event
+                    || super::super::realtime_error_outcome(code.as_deref()).is_some()
                 {
-                    // This rejected commit opened no item. Earlier committed items are still owed.
-                    self.awaiting_commit = false;
-                } else {
                     return Err(super::event_failure(code));
                 }
+                // The provider refuses a commit of an empty buffer. No code for
+                // that is documented. Such a commit opens no item, but the items
+                // from before it are still owed. Several answers can come, because
+                // the provider's own commits make us send more than it takes.
+                self.input = Input::Empty;
             }
             _ => {}
         }

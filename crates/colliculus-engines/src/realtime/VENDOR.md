@@ -22,9 +22,8 @@ live test confirmed. The session body is exactly:
 The computer opens `realtime?model=gpt-realtime-2.1` and sends this body as
 `session` in a `session.update` event. It appends base64 24 kHz PCM with
 `input_audio_buffer.append`. Server VAD commits the buffer at pauses; no
-mid-stream client commit is sent. At end send one commit only if audio was
-appended since the last `input_audio_buffer.committed`, never an empty commit
-(item 6). Incremental text is
+mid-stream client commit is sent. At end, if any audio was appended, send
+commits until the server answers that the buffer is empty (item 6). Incremental text is
 `conversation.item.input_audio_transcription.delta`; final text is
 `conversation.item.input_audio_transcription.completed`. Completion order across
 turns is not guaranteed: match `item_id`, not arrival order.
@@ -163,9 +162,11 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
 - **Server VAD:** item 1's session commits at pauses with
   `input_audio_buffer.committed`; this can open an owed item while the stream
   remains open. Do not send mid-stream client commits.
-- **End message:** only if audio was appended since the last
-  `input_audio_buffer.committed`, send
-  `{type: "input_audio_buffer.commit"}`. Appends alone receive no confirmation.
+- **End message:** if any audio was appended, send
+  `{type: "input_audio_buffer.commit", event_id: "end_of_input"}`, and again
+  after every `input_audio_buffer.committed`, until an error answers it. Appends
+  alone receive no confirmation, and a VAD commit can cross later appends on its
+  way, so the client can't tell by itself whether audio is still in the buffer.
   A commit creates a user message item, clears the audio buffer, and triggers
   transcription without creating a model response.
 - **Opening frame/item:** `input_audio_buffer.committed.item_id` identifies the
@@ -188,13 +189,14 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
   wait immediately; it is not a reason to wait for an acknowledgement that
   will never arrive. An error after an end commit but before its `committed`
   opens no new owed item; only previously owed items remain. A setup error
-  refuses `vendor_refused`; an error on an open stream after setup or after
-  the end commit's `committed` fails `vendor_refused`, preserving prior finals.
+  refuses `vendor_refused`; an error on an open stream after setup, or one
+  whose `error.event_id` names another event than an end commit, fails
+  `vendor_refused`, preserving prior finals.
   Carry `error.code`, when present, as `provider_code`, never the message.
 - **No pending audio:** the commit reference explicitly says an empty input
   buffer produces an error. An exact error code/payload is **not documented**
-  there. Send no empty commit and wait for no newly created item; existing owed
-  items still have to close.
+  there. That error is how the end is recognized: it opens no item, but existing
+  owed items still have to close. Send no commit if no audio was ever appended.
 - **Minimum pending audio and refusal below it:** a numeric minimum and a
   specific below-minimum error code/message are **not documented** in the commit
   reference or transcription guide. In particular, these sources do not pin a

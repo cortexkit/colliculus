@@ -1,10 +1,8 @@
 use super::Vendor;
-use crate::{
-    engine::{
-        visual::{billed, invalid_request},
-        EngineFailure,
-    },
-    openai::common::Outcome,
+use crate::engine::{
+    common::Outcome,
+    visual::{billed, invalid_request},
+    EngineFailure,
 };
 use cortexkit_role_media::{
     errors::Refusal,

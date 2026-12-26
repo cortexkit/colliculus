@@ -29,7 +29,6 @@ cortexkit-log.workspace = true
 cortexkit-doctor = "0.4.2"
 cortexkit-store-types.workspace = true
 cortexkit-bus-client.workspace = true
-cortexkit-bus-naming.workspace = true
 async-nats.workspace = true
 cortexkit-role-agent-orchestrator.workspace = true
 cortexkit-role-media.workspace = true
@@ -66,6 +65,7 @@ subc-os = "0.1.60"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+cortexkit-bus-naming.workspace = true
 cortexkit-doctor-conformance = "0.4.2"
 cortexkit-log-manifest = "=0.3.1"
 cortexkit-role-media = { workspace = true, features = ["test-vectors"] }

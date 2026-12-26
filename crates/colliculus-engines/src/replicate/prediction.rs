@@ -1,10 +1,8 @@
 use super::Replicate;
-use crate::{
-    engine::{
-        http::{bounded_bytes, https_url},
-        CancelError, CancelSlot, EngineCredential, EngineFailure,
-    },
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::{bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
+    CancelError, CancelSlot, EngineCredential, EngineFailure,
 };
 use cortexkit_role_media::errors::{Failure, RefusalClass};
 use reqwest::{header::RETRY_AFTER, Method, Response};
@@ -12,8 +10,6 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const FAILURE: &str = "Replicate did not return usable video";
-const MAX_REPLY_BYTES: usize = 1024 * 1024;
-const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 const DELIVERY_HOST: &str = "replicate.delivery";
 
 impl Replicate {
@@ -75,7 +71,7 @@ impl Replicate {
                 401 => {
                     // The vault can require structured evidence besides the status.
                     // Never retain the vendor's error text in the report.
-                    let body = bounded_bytes(response, MAX_REPLY_BYTES)
+                    let body = bounded_bytes(response, ERROR_BYTES)
                         .await
                         .ok()
                         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -94,9 +90,7 @@ impl Replicate {
             };
             return Err(common::failure(outcome, None, hint, FAILURE));
         }
-        let bytes = bounded_bytes(response, MAX_REPLY_BYTES)
-            .await
-            .map_err(failure)?;
+        let bytes = bounded_bytes(response, TEXT_BYTES).await.map_err(failure)?;
         serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply))
     }
 
@@ -206,9 +200,7 @@ impl Replicate {
             );
             return Err(failure(Outcome::Refused));
         }
-        bounded_bytes(response, MAX_VIDEO_BYTES)
-            .await
-            .map_err(failure)
+        bounded_bytes(response, VIDEO_BYTES).await.map_err(failure)
     }
 }
 

@@ -1,5 +1,4 @@
-use super::common;
-use crate::engine::{EngineReport, EngineRequest};
+use crate::engine::{common, http, EngineReport, EngineRequest};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     errors::Refusal,
@@ -51,7 +50,14 @@ pub(super) async fn run(
     if let Some(credential) = &request.credential {
         builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
     }
-    let reply = match common::receive(builder, request.decoded_duration_ms, FAILURE).await {
+    let reply = match http::receive(
+        builder,
+        http::IMAGE_BYTES,
+        request.decoded_duration_ms,
+        FAILURE,
+    )
+    .await
+    {
         Ok(reply) => reply,
         Err(report) => return Ok(*report),
     };
