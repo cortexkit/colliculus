@@ -984,6 +984,10 @@ impl crate::peers::PeerTransport for ChangingOffer {
             return Err(crate::peers::PeerError::Unavailable);
         };
         let mut describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false);
+        // Without its operation the group makes the whole answer invalid.
+        if offered.iter().any(|group| group == "engine_reports") {
+            describe.ops.push("route.engine_report".into());
+        }
         describe.capabilities = offered;
         cortexkit_role_routing::wire::reply_body(&describe)
             .map_err(|_| crate::peers::PeerError::InvalidReply)
