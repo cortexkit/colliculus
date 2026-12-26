@@ -71,6 +71,7 @@ impl EngineCatalog {
                     Group::StreamTranscribe,
                     Group::Realtime,
                     Group::VoiceFront,
+                    Group::WordTimes,
                 ],
                 engines,
             )

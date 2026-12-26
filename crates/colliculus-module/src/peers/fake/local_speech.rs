@@ -48,6 +48,7 @@ struct Upload {
 struct State {
     presence: Presence,
     answers: bool,
+    word_times: bool,
     models: BTreeMap<&'static str, Model>,
     script: VecDeque<LocalJob>,
     uploads: Vec<Upload>,
@@ -81,6 +82,7 @@ impl Default for LocalAiFake {
             state: Mutex::new(State {
                 presence: Presence::Running,
                 answers: true,
+                word_times: false,
                 models: [
                     ("qwen3-asr-1.7b", model()),
                     ("parakeet-tdt-0.6b-v3", model()),
@@ -181,6 +183,11 @@ impl LocalAiFake {
         self.state.lock().unwrap().answers = answers;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_word_times(&self, supported: bool) {
+        self.state.lock().unwrap().word_times = supported;
+    }
+
     pub fn script(&self, jobs: impl IntoIterator<Item = LocalJob>) {
         self.state.lock().unwrap().script.extend(jobs);
     }
@@ -254,6 +261,9 @@ impl State {
         if model != "qwen3-asr-1.7b" && input.get("bias").is_some() {
             return Err(refused("unsupported", "permanent", Some("input.bias")));
         }
+        if !self.word_times && input.get("words").is_some() {
+            return Err(refused("invalid_params", "permanent", Some("input.words")));
+        }
         if !self.upload(&input["audio"]["object_id"])?.committed {
             return Err(refused("upload_not_committed", "permanent", None));
         }
@@ -291,8 +301,11 @@ impl State {
                         engine
                     })
                     .collect();
-                let describe =
-                    Describe::new(vec![Group::Jobs], engines).with_jobs_survive_restart(false);
+                let mut groups = vec![Group::Jobs];
+                if self.word_times {
+                    groups.push(Group::WordTimes);
+                }
+                let describe = Describe::new(groups, engines).with_jobs_survive_restart(false);
                 serde_json::to_value(describe).unwrap()
             }
             "media.upload_begin" => {

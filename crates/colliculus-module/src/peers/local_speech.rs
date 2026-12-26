@@ -532,6 +532,7 @@ impl LocalEngine {
         );
         let mut wanted = TranscribeInput::new(audio);
         wanted.language = input.language;
+        wanted.words = input.words;
         // A model that takes no names refuses even an empty list of them.
         wanted.bias = (!request.terms.is_empty()).then(|| Bias::new(request.terms));
         let mut job = Job {
@@ -620,11 +621,21 @@ impl Job {
         if self.input.audio.object_id.is_none() {
             self.input.audio.object_id = Some(self.upload().await?);
         }
+        let mut input = self.input.clone();
+        // An older Local AI Engine refuses the entire job on an unknown member.
+        // Check before submit rather than trusting facts from before a restart.
+        if input.words.is_some()
+            && !ask::<Describe>(&*self.peer, "role.describe", &json!({}))
+                .await
+                .is_ok_and(|facts| facts.groups.contains(&Group::WordTimes))
+        {
+            input.words = None;
+        }
         // The caller's own id isn't unique here: two callers can use the same one.
         let submit = SubmitRequest::new(
             uuid::Uuid::new_v4().to_string(),
             Kind::Transcribe,
-            JobInput::Transcribe(self.input.clone()),
+            JobInput::Transcribe(input),
             self.model.id().into(),
         );
         let accepted: SubmitAnswer = self.ask("media.submit", submit).await?;

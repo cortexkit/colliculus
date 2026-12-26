@@ -51,7 +51,8 @@ fn default_catalog_keeps_production_groups_and_engines() {
             Group::BiasPacks,
             Group::StreamTranscribe,
             Group::Realtime,
-            Group::VoiceFront
+            Group::VoiceFront,
+            Group::WordTimes,
         ]
     );
     assert_eq!(
