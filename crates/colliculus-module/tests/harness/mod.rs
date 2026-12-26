@@ -76,6 +76,8 @@ pub struct Fixtures {
     pub(super) usage_reader: Arc<RwLock<Option<String>>>,
     pub clock: PeerClock,
     pub engine: Arc<ScriptedEngine>,
+    /// Serves the local engines of the catalog, if a scenario has any of them.
+    pub local_speech: Arc<RwLock<Option<Arc<colliculus_module::peers::local_speech::LocalSpeech>>>>,
     pub live: Arc<live::Vendor>,
     pub openai_live: Arc<openai_live::Connections>,
     pub vault: Arc<RecordingVault>,
@@ -161,6 +163,7 @@ impl Harness {
             usage_reader: Arc::default(),
             clock: PeerClock(routing.clone()),
             engine: Arc::new(ScriptedEngine::new()),
+            local_speech: Arc::default(),
             live: Arc::default(),
             openai_live: Arc::default(),
             vault: Arc::new(RecordingVault::new()),

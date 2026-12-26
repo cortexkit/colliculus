@@ -31,7 +31,7 @@ fn services_with_options(
     let clock: Arc<dyn Clock> = Arc::new(fixtures.clock.clone());
     let facts = fixtures.catalog.read().unwrap().facts.engines.clone();
     let engine: Arc<dyn EngineAdapter> = fixtures.engine.clone();
-    let engines = facts
+    let mut engines: BTreeMap<_, _> = facts
         .iter()
         .map(|fact| {
             (
@@ -40,6 +40,9 @@ fn services_with_options(
             )
         })
         .collect();
+    if let Some(speech) = fixtures.local_speech.read().unwrap().as_ref() {
+        engines.extend(speech.engines());
+    }
     let compiled = colliculus_engines::rows::compiled_rows().unwrap();
     let (mut rows, _) = colliculus_engines::rows::synthetic_inventory(&facts);
     for row in &mut rows {

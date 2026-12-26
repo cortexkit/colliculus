@@ -1,0 +1,52 @@
+{
+  "call_silence_timeout_s": 60,
+  "engines": [
+    {
+      "formats": [
+        "audio/wav"
+      ],
+      "kind": "transcribe",
+      "latency_class": "interactive",
+      "local": false,
+      "model": "gpt-transcribe",
+      "provider": "openai"
+    },
+    {
+      "bias_limit": {
+        "max": 30,
+        "unit": "phrase"
+      },
+      "formats": [
+        "audio/wav"
+      ],
+      "kind": "transcribe",
+      "languages": [
+        "de",
+        "en"
+      ],
+      "latency_class": "batch",
+      "local": true,
+      "max_duration_ms": 600000,
+      "max_input_bytes": 268435456,
+      "model": "qwen3-asr-1.7b",
+      "provider": "local"
+    }
+  ],
+  "groups": [
+    "jobs",
+    "usage_feed",
+    "bias_packs",
+    "stream_transcribe",
+    "realtime",
+    "voice-front/v1"
+  ],
+  "jobs_survive_restart": true,
+  "preferred": [
+    {
+      "kind": "transcribe",
+      "model": "qwen3-asr-1.7b",
+      "provider": "local"
+    }
+  ],
+  "token_max_ttl_ms": 60000
+}

@@ -18,6 +18,8 @@ use subc_protocol::scope::ScopeStamp;
 
 #[path = "desktop_voice_message.rs"]
 mod desktop_voice_message;
+#[path = "local_speech.rs"]
+mod local_speech;
 
 const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";

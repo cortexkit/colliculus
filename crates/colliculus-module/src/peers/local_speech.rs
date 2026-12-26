@@ -118,7 +118,7 @@ impl State {
 
 /// What this computer offers for transcription under the present settings.
 #[derive(Default)]
-pub(crate) struct Offer {
+pub struct Offer {
     pub engines: Vec<EngineFacts>,
     /// The models that a voice message should go to first, the best one first.
     pub preferred: Vec<String>,
@@ -160,7 +160,7 @@ impl LocalSpeech {
         self.changed.subscribe()
     }
 
-    pub(crate) fn offer(&self) -> Offer {
+    pub fn offer(&self) -> Offer {
         let state = self.state.lock().unwrap();
         let Some(settings) = state.settings else {
             return Offer::default();

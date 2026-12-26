@@ -300,6 +300,61 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
     }
 }
 
+#[tokio::test]
+async fn a_transcript_on_this_computer_is_listed_free_and_starts_without_a_spending_decision() {
+    let engine = Engine::new(
+        Kind::Transcribe,
+        PROVIDER.into(),
+        MODEL.into(),
+        true,
+        vec!["audio/wav".into()],
+        LatencyClass::Batch,
+    );
+    // Spending Tracker is there, but it has no answer for any question.
+    let mut f = Fixture::for_engine(engine, true, None, vec![]);
+    f.fake.audio.read_capable.store(true, Ordering::SeqCst);
+    let jobs = f.attach_lane();
+    f.fake.audio.set(OWN, "audio/wav", silent_wav(16_000));
+    let (error, listed) = f
+        .head("media", json!({"action":"models","kind":"transcription"}))
+        .await;
+    assert_eq!(error, None, "{listed}");
+    let [model] = listed["models"].as_array().unwrap().as_slice() else {
+        panic!("expected one model: {listed}")
+    };
+    assert_eq!(model["local"], true);
+    assert_eq!(model["formats"], json!(["audio/wav"]));
+    assert_eq!(model["prices"], json!({}));
+
+    let (error, accepted) = f.head("media", args(OWN)).await;
+    assert_eq!(error, None, "{accepted}");
+    assert_eq!(accepted["status"], "accepted");
+    assert!(accepted.get("card_id").is_none());
+    let task = accepted["task_id"].as_str().unwrap();
+    f.tick(0).await;
+    let (job, spending): (String, Option<String>) = f
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT id, budget_request_id FROM jobs", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("the transcript did not queue");
+    assert_eq!(spending, None);
+    let output = TranscribeOutput::new("Sample transcript".into(), vec![], false);
+    jobs.finish(&job, Ok(JobOutput::Transcribe(output)))
+        .await
+        .unwrap();
+    f.tick(100).await;
+    let status = sample_status(&f, task, "succeeded").await;
+    assert_eq!(status["artifact_ids"], json!(["art_0000000000000001"]));
+    assert!(status.get("est_cost_nanos").is_none());
+    assert!(f.fake.requests.lock().unwrap().is_empty());
+    assert!(!f.events().iter().any(|event| event == "route.account_for"));
+}
+
 fn assert_reads(id: &str, size: u64, reads: &[Value]) {
     assert_eq!(
         reads[0],

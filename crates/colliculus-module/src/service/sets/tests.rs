@@ -1,12 +1,12 @@
 use super::*;
 use crate::{
     catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogEntry, CatalogError},
-    config::Config,
+    config::{Config, LocalSpeechModel, LocalSpeechSettings, VoiceMessageOrder},
     peers::{
         bus::{wakes::Wake, BusSession, Delivery, Event},
         fake::{
             bus::{RecordingBus, RecordingSettlement},
-            RecordingVault, RoutingPeerFake, VaultCall, VaultListReply,
+            LocalAiFake, RecordingVault, RoutingPeerFake, VaultCall, VaultListReply,
         },
     },
     service::{migrate, AssemblyInputs, Handler},
@@ -446,6 +446,28 @@ impl Fixture {
             })
             .collect();
         Self::from_catalog_fixture(rows, &entries)
+    }
+
+    /// Beside the cloud engines, a Local AI Engine that has no model yet.
+    async fn with_local_ai() -> (Self, Arc<LocalAiFake>, Arc<LocalSpeech>) {
+        let mut f = Self::new();
+        let fake = Arc::new(LocalAiFake::default());
+        let speech = fake.client();
+        speech.configure(LocalSpeechSettings {
+            order: VoiceMessageOrder::LocalFirst,
+            model: LocalSpeechModel::Qwen3Asr,
+        });
+        speech.refresh().await;
+        f.sets = Arc::new(
+            EngineSets::new(
+                f.rows.clone(),
+                Arc::new(ScopedVault::new(f.vault.clone())),
+                f.catalog.clone(),
+                f.publisher.clone(),
+            )
+            .with_local_speech(speech.clone()),
+        );
+        (f, fake, speech)
     }
 
     fn from_catalog_fixture(rows: Vec<EngineRow>, entries: &[CatalogEngine]) -> Self {
@@ -2032,4 +2054,120 @@ async fn an_unchecked_catalog_is_named_differently_from_a_withdrawn_one() {
         f.sets.snapshot().unwrap().unavailable[0].1,
         "model catalog trust can't be checked"
     );
+}
+
+const QWEN: &str = "qwen3-asr-1.7b";
+const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
+
+fn preferred(models: &[&str]) -> serde_json::Value {
+    models
+        .iter()
+        .map(|model| json!({"kind":"transcribe","provider":"local","model":model}))
+        .collect()
+}
+
+/// Waits until the daemon was told this, null if nothing is preferred.
+async fn preferred_published(publisher: &Publisher, expected: &serde_json::Value) {
+    let mut changed = publisher.changed.subscribe();
+    tokio::time::timeout(Duration::from_secs(3_600), async {
+        while publisher.preferred.lock().unwrap().last() != Some(expected) {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the declaration never came");
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any_key() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    f.keys(vec![]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert!(declared.facts.engines.is_empty());
+    assert!(declared.declaration().unwrap().get("preferred").is_none());
+    let handler = f.handler(declared);
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    let models = || async {
+        let answer = handler
+            .dispatch("direct", "role.describe", json!({}), None)
+            .await
+            .unwrap();
+        let engines: Vec<_> = answer["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|engine| engine["model"].as_str().unwrap().to_owned())
+            .collect();
+        (engines, answer["preferred"].clone())
+    };
+
+    fake.install(QWEN, Some(4.0));
+    fake.modules_changed.notify_one();
+    preferred_published(&f.publisher, &preferred(&[QWEN])).await;
+    assert_eq!(models().await, (vec![QWEN.into()], preferred(&[QWEN])));
+    let manifest = handler.manifest().unwrap();
+    let declaration = &manifest.role_declarations["media-provider/v1"];
+    assert_eq!(declaration["preferred"], preferred(&[QWEN]));
+
+    // The choice counts at once, for a module that runs.
+    fake.install(PARAKEET, Some(3.0));
+    speech.refresh().await;
+    speech.configure(LocalSpeechSettings {
+        order: VoiceMessageOrder::LocalFirst,
+        model: LocalSpeechModel::Parakeet,
+    });
+    let both = [PARAKEET, QWEN];
+    preferred_published(&f.publisher, &preferred(&both)).await;
+    assert_eq!(
+        models().await,
+        (both.map(str::to_owned).to_vec(), preferred(&both))
+    );
+    speech.configure(LocalSpeechSettings {
+        order: VoiceMessageOrder::OnlineFirst,
+        model: LocalSpeechModel::Parakeet,
+    });
+    preferred_published(&f.publisher, &serde_json::Value::Null).await;
+    assert_eq!(
+        models().await,
+        (both.map(str::to_owned).to_vec(), serde_json::Value::Null)
+    );
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_change_of_preference_alone_is_declared_and_kept_back_until_it_is_accepted() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    fake.install(QWEN, None);
+    speech.refresh().await;
+    f.keys(vec![]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines.len(), 1);
+    fake.install(QWEN, Some(4.0));
+    speech.refresh().await;
+    *f.publisher.result.lock().unwrap() = PublishResult::Retry;
+    f.sets.recompute().await.unwrap();
+    let kept = f.sets.declared_catalog().unwrap().declaration().unwrap();
+    assert!(kept.get("preferred").is_none());
+    *f.publisher.result.lock().unwrap() = PublishResult::Accepted;
+    f.sets.recompute().await.unwrap();
+    let now = f.sets.declared_catalog().unwrap().declaration().unwrap();
+    assert_eq!(now["preferred"], preferred(&[QWEN]));
+    assert_eq!(f.publisher.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn health_names_a_missing_local_model_without_calling_it_a_fault() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    let report = handler.health().await;
+    assert_ne!(report.status, subc_client_rs::HealthStatus::Degraded);
+    let missing = format!("local/{QWEN} unavailable: not installed on this computer");
+    assert!(report.detail.unwrap().contains(&missing));
+    fake.set_presence(crate::peers::local_speech::Presence::Absent);
+    speech.refresh().await;
+    assert!(!handler.health().await.detail.unwrap().contains("local/"));
 }
