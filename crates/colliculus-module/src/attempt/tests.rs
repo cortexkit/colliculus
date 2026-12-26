@@ -2086,6 +2086,7 @@ async fn store_crash_after_vendor_reply_recovers_module_restarted_with_exactly_o
         restarted.jobs.startup().await.unwrap();
         restarted.usage.startup().await.unwrap();
         restarted.routing.startup().await.unwrap();
+        restarted.routing.settle().await.unwrap();
         let status = restarted
             .jobs
             .status("alice", StatusRequest::new(id.clone()))
