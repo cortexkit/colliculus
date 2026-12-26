@@ -119,3 +119,47 @@ async fn oversized_non_media_output_is_preserved_as_whole_json() {
         original
     );
 }
+
+#[tokio::test]
+async fn output_is_stored_in_one_step_and_only_with_the_digest_it_claims() {
+    let mut store = Store::in_memory().unwrap();
+    store.migrate(crate::objects::migrations()).unwrap();
+    // Complete bytes need no staged upload, which a failure could leave behind.
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER no_uploads BEFORE INSERT ON object_uploads
+             BEGIN SELECT RAISE(ABORT, 'staged'); END;",
+        )
+        .unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let objects = Objects::new(store.clone(), Arc::new(ZeroClock));
+    let large = inline(&vec![3; CHUNK_MAX as usize * 2 + 1]);
+    let mut wrong = large.clone();
+    wrong.sha256 = "0".repeat(64);
+    let synthesize = |value| JobOutput::Synthesize(SynthesizeOutput::new(value));
+    let error = objects
+        .prepare_output("alice", "job", synthesize(wrong))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_output");
+    let count = |table: &str| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count("object_ids"), 0);
+
+    objects
+        .prepare_output("alice", "job", synthesize(large))
+        .await
+        .unwrap();
+    assert_eq!(count("object_values"), 1);
+    assert_eq!(count("object_chunks"), 3);
+    assert_eq!(count("object_job_references WHERE ended_at IS NULL"), 1);
+}

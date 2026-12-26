@@ -512,6 +512,54 @@ async fn settle_and_restart_sync_retention_for_ended_jobs() {
     }
 }
 
+#[tokio::test]
+async fn a_fetched_result_can_be_read_for_another_hour() {
+    const MINUTE_MS: u64 = 60_000;
+    let speech = wav(cortexkit_role_media::CHUNK_MAX as u32 / 16 + 1);
+    let transcript = "x".repeat(cortexkit_role_media::MESSAGE_MAX + 1);
+    for (kind, output) in [
+        (
+            Kind::Synthesize,
+            JobOutput::Synthesize(SynthesizeOutput::new(media(&speech))),
+        ),
+        (
+            Kind::Transcribe,
+            JobOutput::Transcribe(TranscribeOutput::new(transcript, vec![], false)),
+        ),
+    ] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let id = f.submit("job", kind, 10).await;
+        let output = f
+            .objects
+            .prepare_output("alice", &id, output)
+            .await
+            .unwrap();
+        f.jobs.finish(&id, Ok(output)).await.unwrap();
+        assert_eq!(
+            f.objects.next_timer_ms().await.unwrap(),
+            Some(60 * MINUTE_MS)
+        );
+
+        f.now(59 * MINUTE_MS);
+        let result = f
+            .jobs
+            .result("alice", ResultRequest::new(id))
+            .await
+            .unwrap();
+        let object = output_objects(&result).remove(0);
+        f.now(61 * MINUTE_MS);
+        f.objects.fire_timer(61 * MINUTE_MS).await.unwrap();
+        f.objects
+            .read_bytes("alice", ReadRequest::new(object, 0, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.objects.next_timer_ms().await.unwrap(),
+            Some(121 * MINUTE_MS)
+        );
+    }
+}
+
 #[test]
 fn query_indexes_are_migrated_on_a_populated_store_copy() {
     let dir = tempfile::tempdir().unwrap();
