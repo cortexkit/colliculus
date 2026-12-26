@@ -1,6 +1,6 @@
 use super::{
     check_renewal, report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal,
-    RoutingService, REPORT_WAIT_MS,
+    RoutingService, ADMISSION_ANSWER, REPORT_WAIT_MS,
 };
 use crate::{
     clock::Clock,
@@ -35,11 +35,6 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         sql: include_str!("due.sql"),
     },
 ];
-
-/// How long routing may take to answer a request for an admission, the first
-/// or a renewal. The setting paces renewals only: a short wait between them
-/// must not refuse a job whose first answer is merely slow.
-pub(super) const ADMISSION_ANSWER: Duration = Duration::from_secs(5);
 
 const BY_ADMISSION: &str = "SELECT state FROM routing_admissions WHERE admission_id = ?1";
 const BY_JOB: &str = "SELECT state FROM routing_admissions WHERE job_id = ?1";

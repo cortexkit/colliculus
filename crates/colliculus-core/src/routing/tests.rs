@@ -703,7 +703,7 @@ async fn shutdown_joins_an_in_flight_call_before_replacement_recovery() {
     let shutdown = tokio::spawn(async move { routing.shutdown().await });
     tokio::task::yield_now().await;
     assert!(!shutdown.is_finished());
-    tokio::time::advance(service::ADMISSION_ANSWER).await;
+    tokio::time::advance(ADMISSION_ANSWER).await;
     assert_eq!(
         admission.await.unwrap().unwrap_err().code,
         "routing_unavailable"

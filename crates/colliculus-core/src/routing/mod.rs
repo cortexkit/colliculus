@@ -9,7 +9,13 @@ use cortexkit_role_routing::{
     observe::AccountObserveRequest,
     refusals::{retry_class, RetryClass},
 };
+use std::time::Duration;
 use tokio::sync::oneshot;
+
+/// How long routing may take to admit a job or to renew its admission. The
+/// setting is only the wait before a refused renewal is tried again, so a
+/// short wait can't refuse a job whose answer is merely slow.
+pub const ADMISSION_ANSWER: Duration = Duration::from_secs(5);
 
 /// How long routing may take to answer a report, and how long after an
 /// unanswered try the report is sent again.

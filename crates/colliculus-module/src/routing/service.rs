@@ -3,8 +3,8 @@ use crate::peers::{PeerTransport, RoutingClient};
 use colliculus_core::{
     clock::Clock,
     routing::{
-        report_refusal, served_observation, AdmissionWork, ObserveDelivery, ReportRefusal,
-        RoutingService,
+        check_renewal, report_refusal, served_observation, AdmissionWork, ObserveDelivery,
+        ReportRefusal, RoutingService, ADMISSION_ANSWER, REPORT_WAIT_MS,
     },
 };
 use cortexkit_role_media::errors::{routing_refusal_class, Failure, Refusal, RefusalClass};
@@ -45,18 +45,23 @@ pub(super) struct Settings {
     pub transport: Arc<dyn PeerTransport>,
     pub clock: Arc<dyn Clock>,
     pub work: Option<Weak<dyn AdmissionWork>>,
-    pub retry_ms: u64,
+    pub renewal_retry_ms: u64,
     pub observe_success: bool,
 }
 
+async fn bounded<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, Refusal>>,
+) -> Result<T, Refusal> {
+    time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(unavailable()))
+}
+
 impl Settings {
-    async fn bounded<T>(
-        &self,
-        call: impl Future<Output = Result<T, Refusal>>,
-    ) -> Result<T, Refusal> {
-        time::timeout(Duration::from_millis(self.retry_ms), call)
-            .await
-            .unwrap_or_else(|_| Err(unavailable()))
+    async fn report(&self, request: AccountObserveRequest) -> Result<ObserveDelivery, Refusal> {
+        let limit = Duration::from_millis(REPORT_WAIT_MS);
+        bounded(limit, self.client.account_observe(request)).await
     }
 }
 
@@ -291,11 +296,9 @@ impl Service {
             Command::Release(request, reply) => self.release(*request, reply),
             Command::Speed(request, reply) => self.active.push(
                 async move {
-                    let _ = reply.send(
-                        settings
-                            .bounded(settings.client.engine_report(*request))
-                            .await,
-                    );
+                    let limit = Duration::from_millis(REPORT_WAIT_MS);
+                    let _ =
+                        reply.send(bounded(limit, settings.client.engine_report(*request)).await);
                     Done::Other
                 }
                 .boxed(),
@@ -542,7 +545,7 @@ impl Service {
                     let grant = tokio::select! {
                         biased;
                         _ = pin_expired(settings.clock.as_ref(), validity) => Err(lapsed()),
-                        reply = settings.bounded(settings.client.account_for(request)) => reply,
+                        reply = bounded(ADMISSION_ANSWER, settings.client.account_for(request)) => reply,
                     };
                     Done::Renew(id, Box::new(grant))
                 }
@@ -561,7 +564,7 @@ impl Service {
             return;
         };
         row.renewing = false;
-        match grant {
+        match grant.and_then(|answer| check_renewal(&row.answer, answer)) {
             Ok(mut answer) => {
                 answer.admission.id = id.into();
                 row.answer = answer;
@@ -580,7 +583,7 @@ impl Service {
                 }
                 let retry = retry_at(&error)
                     .filter(|due| *due > now)
-                    .unwrap_or_else(|| now.saturating_add(self.settings.retry_ms));
+                    .unwrap_or_else(|| now.saturating_add(self.settings.renewal_retry_ms));
                 row.renew_at = (retry < row.expires_at()).then_some(retry);
             }
         }
@@ -598,9 +601,7 @@ fn late_release(settings: Arc<Settings>, grant: AccountForAnswer) -> BoxFuture<'
         let request = release_request(&grant.admission.id, settings.clock.now_ms());
         // A late grant was never usable by the lane. Don't renew it, retry
         // the release, or make closure wait for this best-effort report.
-        let _ = settings
-            .bounded(settings.client.account_observe(request))
-            .await;
+        let _ = settings.report(request).await;
     }
     .boxed()
 }
@@ -631,9 +632,7 @@ async fn deliver(
             if waited_out {
                 // Every report gets one try, even when the pin expired while it
                 // stood behind another one.
-                let _ = settings
-                    .bounded(settings.client.account_observe(request))
-                    .await;
+                let _ = settings.report(request).await;
                 return;
             }
         }
@@ -642,10 +641,8 @@ async fn deliver(
     let mut kept = false;
     let delivery = async {
         loop {
-            let mut retry_at = Instant::now() + Duration::from_millis(settings.retry_ms);
-            let result = settings
-                .bounded(settings.client.account_observe(request.clone()))
-                .await;
+            let mut retry_at = Instant::now() + Duration::from_millis(REPORT_WAIT_MS);
+            let result = settings.report(request.clone()).await;
             let answered = result.is_ok();
             let refused = result.as_ref().err().map(report_refusal);
             if let Some(reply) = first_reply.take() {
