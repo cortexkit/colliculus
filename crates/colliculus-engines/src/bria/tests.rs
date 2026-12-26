@@ -1,5 +1,8 @@
 use super::*;
-use crate::{direct_image::tests::*, engine::EngineFailure};
+use crate::{
+    direct_image::tests::*,
+    engine::{polled::tests::Provider, EngineFailure},
+};
 use serde_json::Value;
 use wiremock::{
     matchers::{method, path},
@@ -205,4 +208,41 @@ async fn bria_refuses_unsupported_inputs_before_send() {
         assert_invalid(adapter.run(job(input)).await, field);
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_bria_job_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    ticket(
+        &server,
+        &format!("https://engine.prod.bria-api.com{STATUS}"),
+    )
+    .await;
+    completed(
+        &server,
+        "https://bria-datasets.s3.us-east-1.amazonaws.com/result",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/result"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/result"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(PNG))
+        .mount(&server)
+        .await;
+    Provider {
+        server: &server,
+        engine: &Bria(transport(&server)),
+        request: &|| job(input()),
+        start: SUBMIT,
+        ask: STATUS,
+        cancel: None,
+        content: "a fern",
+    }
+    .check()
+    .await;
 }

@@ -1017,6 +1017,7 @@ impl AttemptRunner {
             terms: vec![],
             credential: None,
             decoded_duration_ms: job.decoded_duration_ms.unwrap_or(0),
+            vendor_job: None,
         };
         let mut applied = None;
         if let JobInput::Transcribe(input) = &mut request.request.input {

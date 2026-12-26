@@ -4,7 +4,7 @@
 use super::{common, ClassifiedOutcome, EngineReport};
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use reqwest::{
-    header::{HeaderMap, CONTENT_TYPE},
+    header::{HeaderMap, CONTENT_TYPE, RETRY_AFTER},
     Client, RequestBuilder, Response, StatusCode, Url,
 };
 use serde::{Serialize, Serializer};
@@ -116,6 +116,13 @@ pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
         .or_else(|| headers.get("x-goog-request-id"))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
+}
+
+pub(crate) fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(common::seconds_to_ms)
 }
 
 /// Sends a request and reads its JSON reply, whose numbers keep their digits.

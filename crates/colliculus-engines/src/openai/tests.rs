@@ -50,7 +50,7 @@ fn image_request(origin: &str, format: Option<&str>) -> EngineRequest {
         request: serde_json::from_value(json!({
             "client_job_id":"synthetic-image-job", "kind":"image", "model":fixture["model"], "input":input
         })).unwrap(),
-        media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0,
+        media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0, vendor_job: None,
     }
 }
 
@@ -581,7 +581,7 @@ pub(crate) fn request(origin: &str, model: &str, terms: &[&str]) -> EngineReques
         media: vec![0, 255, 128, 1],
         terms: terms.iter().map(|text| BiasTerm::new((*text).into(), 1.0)).collect(),
         credential: None,
-        decoded_duration_ms: 1501,
+        decoded_duration_ms: 1501, vendor_job: None,
     }
 }
 

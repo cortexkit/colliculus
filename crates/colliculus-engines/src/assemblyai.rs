@@ -4,6 +4,7 @@ use crate::{
     batch_transcription::{self as batch, Transport},
     engine::{
         common::{self, Outcome},
+        polled::{self, Miss, Reference},
         Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
     rows::{price_selectors, Family},
@@ -42,14 +43,14 @@ impl AssemblyAi {
         self
     }
 
-    async fn transcribe(
+    /// The job, and the reply that names it, which also has its first state.
+    async fn start(
         &self,
         submit: Url,
         media: Vec<u8>,
         mut body: Value,
         credential: &EngineCredential,
-        vendor_id: &mut Option<String>,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<(Reference, Value), EngineFailure> {
         let malformed = || batch::failure(Outcome::MalformedReply);
         let mut upload = submit.clone();
         upload
@@ -95,26 +96,40 @@ impl AssemblyAi {
             .await?;
         let id = ticket["id"]
             .as_str()
-            .and_then(|id| batch::safe_id(id, credential))
-            .ok_or_else(malformed)?;
-        *vendor_id = Some(id.to_owned());
+            .and_then(|id| common::safe_id(id, credential.expose()))
+            .ok_or_else(malformed)?
+            .to_owned();
         let mut poll = submit;
-        poll.path_segments_mut().map_err(|_| malformed())?.push(id);
+        poll.path_segments_mut().map_err(|_| malformed())?.push(&id);
+        Ok((Reference::new(id, poll.into()), ticket))
+    }
 
-        // DELETE removes stored results; it is not a documented in-flight cancel.
-        let mut reply = ticket;
-        loop {
-            match reply["status"].as_str() {
-                Some("queued" | "processing") => tokio::time::sleep(self.api.poll_interval).await,
-                Some("completed") => return Ok(reply),
-                Some("error") => return Err(batch::failure(Outcome::Refused)),
-                _ => return Err(malformed()),
-            }
-            reply = self
-                .api
-                .json_reply(Method::GET, &poll, credential, |b| b, is_billing)
-                .await?;
-        }
+    async fn finish(
+        &self,
+        job: &Reference,
+        first: Option<Value>,
+        credential: &EngineCredential,
+    ) -> Result<Value, EngineFailure> {
+        let poll = batch::api_url(&job.ask)?;
+        // AssemblyAI's DELETE removes the data of a finished transcript. What it does
+        // to one that is still in work isn't documented, so there is no cancel.
+        polled::until_over(
+            self.api.poll_interval,
+            polled::QUESTION,
+            None,
+            first,
+            || {
+                self.api
+                    .json_reply(Method::GET, &poll, credential, |b| b, is_billing)
+            },
+            |reply: Value| match reply["status"].as_str() {
+                Some("queued" | "processing") => Ok(None),
+                Some("completed") => Ok(Some(reply)),
+                Some("error") => Err(Miss::over(batch::failure(Outcome::Refused))),
+                _ => Err(batch::failure(Outcome::MalformedReply).into()),
+            },
+        )
+        .await
     }
 }
 
@@ -122,6 +137,10 @@ impl AssemblyAi {
 impl Engine for AssemblyAi {
     async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
         Ok(request.decoded_duration_ms)
+    }
+
+    fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
+        Some(polled::transcription_limit(request.decoded_duration_ms))
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
@@ -141,13 +160,22 @@ impl Engine for AssemblyAi {
             body["keyterms_prompt"] = json!(terms);
         }
         let duration = request.decoded_duration_ms;
+        let media = request.media;
+        let vendor_job = request.vendor_job.as_ref();
         let mut id = None;
-        let reply = tokio::time::timeout(
-            self.api.timeout,
-            self.transcribe(submit, request.media, body, credential, &mut id),
-        )
-        .await
-        .unwrap_or_else(|_| Err(batch::failure(Outcome::Unavailable)));
+        let reply = async {
+            let (job, first) = match Reference::load(vendor_job, credential)? {
+                Some(job) => (job, None),
+                None => {
+                    let (job, ticket) = self.start(submit, media, body, credential).await?;
+                    (job, Some(ticket))
+                }
+            };
+            id.clone_from(&job.id);
+            job.save(vendor_job, credential.expose());
+            self.finish(&job, first, credential).await
+        }
+        .await;
         let mut report = match reply {
             Ok(reply) => batch::report_json(
                 reply["text"].as_str(),

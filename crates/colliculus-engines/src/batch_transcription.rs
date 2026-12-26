@@ -3,6 +3,7 @@
 use crate::engine::{
     common::{self, Outcome},
     http::{self, bounded_bytes, ERROR_BYTES, TEXT_BYTES},
+    polled::Miss,
     CancelError, EngineCredential, EngineFailure, EngineReport,
 };
 use cortexkit_role_media::{
@@ -12,7 +13,7 @@ use cortexkit_role_media::{
     usage::{Measure, Measurement, MeasurementRole, Source, Unit},
 };
 use reqwest::{
-    header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER},
+    header::{HeaderMap, ACCEPT, CONTENT_TYPE},
     multipart, Client, Method, RequestBuilder, Response, StatusCode, Url,
 };
 use serde_json::Value;
@@ -81,38 +82,35 @@ impl Transport {
         credential: &EngineCredential,
         prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
         is_billing: impl FnOnce(u16, &Value) -> bool,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         let response = self
             .send(method, url, credential, prepare)
             .await
-            .map_err(send_failure)?;
+            .map_err(send_miss)?;
         let status = response.status();
         if status.is_success() {
             return read_json(response, TEXT_BYTES).await;
         }
-        let retry = retry_after_ms(&response);
+        let headers = response.headers().clone();
         // Match documented evidence without putting the vendor's error text in the report.
         let body = read_json(response, ERROR_BYTES)
             .await
             .unwrap_or(Value::Null);
-        let status = status.as_u16();
-        let outcome = if credential.invalid_key.matches(status, &body, false) {
+        let outcome = if credential
+            .invalid_key
+            .matches(status.as_u16(), &body, false)
+        {
             Outcome::CredentialInvalid
-        } else if is_billing(status, &body) {
+        } else if is_billing(status.as_u16(), &body) {
             Outcome::Billing
         } else {
-            match status {
+            match status.as_u16() {
                 429 => Outcome::RateLimited,
                 400..=499 => Outcome::Refused,
                 _ => Outcome::Unavailable,
             }
         };
-        Err(common::failure(
-            outcome,
-            None,
-            retry,
-            common::TRANSCRIPTION_FAILURE,
-        ))
+        Err(status_miss(status, &headers, outcome))
     }
 
     pub(crate) async fn json(
@@ -122,14 +120,14 @@ impl Transport {
         credential: &EngineCredential,
         form: Option<multipart::Form>,
         expected: StatusCode,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         let response = self
             .send(method, url, credential, |builder| match form {
                 Some(form) => builder.multipart(form),
                 None => builder,
             })
             .await
-            .map_err(send_failure)?;
+            .map_err(send_miss)?;
         let response = check_status(response, expected, credential).await?;
         read_json(response, TEXT_BYTES).await
     }
@@ -138,7 +136,7 @@ impl Transport {
         &self,
         url: &Url,
         credential: &EngineCredential,
-    ) -> Result<String, EngineFailure> {
+    ) -> Result<String, Miss> {
         // These APIs return the transcript on the authenticated jobs endpoint,
         // not at a separate media URL. The client never follows redirects.
         let response = self
@@ -146,7 +144,7 @@ impl Transport {
                 builder.header(ACCEPT, "text/plain")
             })
             .await
-            .map_err(send_failure)?;
+            .map_err(send_miss)?;
         let response = check_status(response, StatusCode::OK, credential).await?;
         if !response
             .headers()
@@ -155,12 +153,14 @@ impl Transport {
             .and_then(|v| v.split(';').next())
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
         {
-            return Err(failure(Outcome::MalformedReply));
+            return Err(failure(Outcome::MalformedReply).into());
         }
-        let text = String::from_utf8(bounded_bytes(response, TEXT_BYTES).await.map_err(failure)?)
-            .map_err(|_| failure(Outcome::MalformedReply))?;
+        let bytes = bounded_bytes(response, TEXT_BYTES)
+            .await
+            .map_err(|outcome| Miss::from_body(outcome, failure))?;
+        let text = String::from_utf8(bytes).map_err(|_| failure(Outcome::MalformedReply))?;
         if text.trim().is_empty() {
-            return Err(failure(Outcome::EmptyResult));
+            return Err(failure(Outcome::EmptyResult).into());
         }
         Ok(text)
     }
@@ -180,23 +180,29 @@ impl Transport {
     }
 }
 
-fn send_failure(error: CancelError) -> EngineFailure {
+fn scope_mismatch() -> EngineFailure {
+    EngineFailure::Passthrough(Failure::new(
+        "credential_scope_mismatch".into(),
+        RefusalClass::Permanent,
+        "credential scope does not permit this transcription request".into(),
+    ))
+}
+
+fn send_miss(error: CancelError) -> Miss {
     match error {
-        CancelError::Refused => EngineFailure::Passthrough(Failure::new(
-            "credential_scope_mismatch".into(),
-            RefusalClass::Permanent,
-            "credential scope does not permit this transcription request".into(),
-        )),
-        _ => failure(Outcome::Unavailable),
+        CancelError::Refused => scope_mismatch().into(),
+        _ => Miss::lost(failure(Outcome::Unavailable)),
     }
 }
 
-fn retry_after_ms(response: &Response) -> Option<u64> {
-    response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(common::seconds_to_ms)
+fn status_miss(status: StatusCode, headers: &HeaderMap, outcome: Outcome) -> Miss {
+    let failure = common::failure(
+        outcome,
+        None,
+        http::retry_after_ms(headers),
+        common::TRANSCRIPTION_FAILURE,
+    );
+    Miss::from_status(status, headers, failure)
 }
 
 pub(crate) fn failure(outcome: Outcome) -> EngineFailure {
@@ -207,11 +213,12 @@ async fn check_status(
     response: Response,
     expected: StatusCode,
     credential: &EngineCredential,
-) -> Result<Response, EngineFailure> {
+) -> Result<Response, Miss> {
     let status = response.status();
     if status == expected {
         return Ok(response);
     }
+    let headers = response.headers().clone();
     let outcome = match status.as_u16() {
         401 => {
             let body = read_json(response, ERROR_BYTES)
@@ -223,24 +230,19 @@ async fn check_status(
                 Outcome::Refused
             }
         }
-        429 => {
-            return Err(common::failure(
-                Outcome::RateLimited,
-                None,
-                retry_after_ms(&response),
-                common::TRANSCRIPTION_FAILURE,
-            ));
-        }
+        429 => Outcome::RateLimited,
         400..=499 => Outcome::Refused,
         200..=399 => Outcome::MalformedReply,
         _ => Outcome::Unavailable,
     };
-    Err(failure(outcome))
+    Err(status_miss(status, &headers, outcome))
 }
 
-async fn read_json(response: Response, cap: usize) -> Result<Value, EngineFailure> {
-    let bytes = bounded_bytes(response, cap).await.map_err(failure)?;
-    serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply))
+async fn read_json(response: Response, cap: usize) -> Result<Value, Miss> {
+    let bytes = bounded_bytes(response, cap)
+        .await
+        .map_err(|outcome| Miss::from_body(outcome, failure))?;
+    serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply).into())
 }
 
 pub(crate) fn is_https(url: &Url) -> bool {
@@ -250,11 +252,11 @@ pub(crate) fn is_https(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
-pub(crate) fn submit_url(raw: &str) -> Result<Url, EngineFailure> {
+pub(crate) fn api_url(raw: &str) -> Result<Url, EngineFailure> {
     Url::parse(raw)
         .ok()
         .filter(is_https)
-        .ok_or_else(|| send_failure(CancelError::Refused))
+        .ok_or_else(scope_mismatch)
 }
 
 pub(crate) fn job_url(
@@ -264,24 +266,14 @@ pub(crate) fn job_url(
 ) -> Result<Url, EngineFailure> {
     // Both APIs return a job ID, not a URL. Never let a reply choose the host
     // or insert another path segment, or let a reflected key become a job ID.
-    let id = safe_id(id, credential).ok_or_else(|| failure(Outcome::MalformedReply))?;
+    let id =
+        common::safe_id(id, credential.expose()).ok_or_else(|| failure(Outcome::MalformedReply))?;
     base.set_query(None);
     base.path_segments_mut()
         .map_err(|_| failure(Outcome::MalformedReply))?
         .pop_if_empty()
         .push(id);
     Ok(base)
-}
-
-pub(crate) fn safe_id<'a>(id: &'a str, credential: &EngineCredential) -> Option<&'a str> {
-    let key = credential.expose();
-    (!id.is_empty()
-        && id.len() <= 256
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && (key.is_empty() || !id.as_bytes().windows(key.len()).any(|part| part == key)))
-    .then_some(id)
 }
 
 pub(crate) fn transcript_url(mut job: Url) -> Url {

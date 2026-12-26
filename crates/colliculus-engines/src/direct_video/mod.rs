@@ -10,8 +10,10 @@ use crate::{
     engine::{
         common::{self, Outcome},
         http::{self, https_url},
+        polled::{self, Reference},
         visual::invalid_request,
         CancelSlot, Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
+        VendorJob,
     },
     rows::{price_selectors, Family},
 };
@@ -91,70 +93,88 @@ impl DirectVideo {
         }
     }
 
+    async fn start(
+        &self,
+        raw: &str,
+        body: &Value,
+        credential: &EngineCredential,
+    ) -> Result<Reference, EngineFailure> {
+        let malformed = || self.vendor.failure(Outcome::MalformedReply, None);
+        let url = https_url(raw).ok_or_else(scope_mismatch)?;
+        let ticket = self
+            .reply(Method::POST, &url, Some(body), credential)
+            .await?;
+        // Keep only an opaque path segment, never a URL or text echoed by the vendor.
+        let id = ticket["id"]
+            .as_str()
+            .and_then(|id| common::safe_id(id, credential.expose()))
+            .ok_or_else(malformed)?
+            .to_owned();
+        let poll_url = self.vendor.poll_url(url, &id).ok_or_else(malformed)?;
+        Ok(Reference::new(id, poll_url.into()))
+    }
+
     async fn poll(
         &self,
         raw: &str,
         body: &Value,
         credential: Arc<EngineCredential>,
+        vendor_job: Option<&VendorJob>,
         cancel: &CancelSlot,
         vendor_id: &mut Option<String>,
     ) -> Result<Value, EngineFailure> {
-        let scope_failure = || {
-            EngineFailure::Passthrough(Failure::new(
-                "credential_scope_mismatch".into(),
-                RefusalClass::Permanent,
-                "credential scope does not permit this video request".into(),
-            ))
+        let saved = Reference::load(vendor_job, &credential)?;
+        let is_new = saved.is_none();
+        let job = match saved {
+            Some(job) => job,
+            None => self.start(raw, body, &credential).await?,
         };
-        let malformed = || self.vendor.failure(Outcome::MalformedReply, None);
-        let url = https_url(raw).ok_or_else(scope_failure)?;
-        let ticket = self
-            .reply(Method::POST, &url, Some(body), &credential)
-            .await?;
-        // Keep only an opaque path segment, never a URL or text echoed by the vendor.
-        let id = ticket["id"]
-            .as_str()
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 256
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    && (credential.expose().is_empty()
-                        || !id
-                            .as_bytes()
-                            .windows(credential.expose().len())
-                            .any(|window| window == credential.expose()))
-            })
-            .ok_or_else(malformed)?;
-        *vendor_id = Some(id.into());
-        let poll_url = self.vendor.poll_url(url, id).ok_or_else(malformed)?;
+        vendor_id.clone_from(&job.id);
+        let url = https_url(&job.ask).ok_or_else(scope_mismatch)?;
         if matches!(self.vendor, Vendor::Runway) {
             let adapter = self.clone();
-            let url = poll_url.clone();
+            let url = url.clone();
             let credential = credential.clone();
             cancel.register(async move { adapter.cancel(&url, &credential).await });
         }
-        loop {
+        job.save(vendor_job, credential.expose());
+        if is_new {
             tokio::time::sleep(self.poll_interval).await;
-            let reply = self
-                .reply(Method::GET, &poll_url, None, &credential)
-                .await?;
-            let completed = match self.vendor {
-                Vendor::Runway => runway::completed(self.vendor, &reply),
-                Vendor::Ltx => ltx::completed(self.vendor, &reply),
-            }?;
-            if completed {
-                return Ok(reply);
-            }
         }
+        polled::until_over(
+            self.poll_interval,
+            polled::QUESTION,
+            Some(cancel),
+            None,
+            || self.reply(Method::GET, &url, None, &credential),
+            |reply: Value| {
+                let is_completed = match self.vendor {
+                    Vendor::Runway => runway::completed(self.vendor, &reply),
+                    Vendor::Ltx => ltx::completed(self.vendor, &reply),
+                }?;
+                Ok(is_completed.then_some(reply))
+            },
+        )
+        .await
     }
+}
+
+fn scope_mismatch() -> EngineFailure {
+    EngineFailure::Passthrough(Failure::new(
+        "credential_scope_mismatch".into(),
+        RefusalClass::Permanent,
+        "credential scope does not permit this video request".into(),
+    ))
 }
 
 #[async_trait]
 impl Engine for DirectVideo {
     async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
         Ok(request.decoded_duration_ms)
+    }
+
+    fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
+        Some(polled::VIDEO_LIMIT)
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
@@ -198,6 +218,7 @@ impl Engine for DirectVideo {
                     &request.url,
                     &body,
                     Arc::new(credential),
+                    request.vendor_job.as_ref(),
                     cancel,
                     &mut vendor_id,
                 )
@@ -215,7 +236,8 @@ impl Engine for DirectVideo {
             }
             .and_then(Value::as_str)
             .ok_or_else(|| self.vendor.failure(Outcome::MalformedReply, None))?;
-            let output = self.download(url).await?;
+            let output =
+                polled::answer(self.poll_interval, self.timeout, || self.download(url)).await?;
             if let JobOutput::Video(video) = &output {
                 if let Some(duration_ms) = video.video.duration_ms {
                     match self.vendor {

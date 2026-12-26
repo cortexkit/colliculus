@@ -1,15 +1,13 @@
-use super::{DirectVideo, Vendor};
+use super::{ltx, scope_mismatch, DirectVideo, Vendor};
 use crate::engine::{
     common::{self, Outcome},
-    http::{bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
+    http::{self, bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
+    polled::Miss,
     visual::video_output,
-    CancelError, EngineCredential, EngineFailure, InvalidKeyRule,
+    CancelError, EngineCredential,
 };
-use cortexkit_role_media::{
-    errors::{Failure, RefusalClass},
-    jobs::JobOutput,
-};
-use reqwest::{header::RETRY_AFTER, Method, RequestBuilder, Response, Url};
+use cortexkit_role_media::jobs::JobOutput;
+use reqwest::{Method, RequestBuilder, Response, Url};
 use serde_json::Value;
 
 const RUNWAY_RESULT_HOST: &str = "dnznrvs05pmza.cloudfront.net";
@@ -64,49 +62,39 @@ impl DirectVideo {
         url: &Url,
         body: Option<&Value>,
         credential: &EngineCredential,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         let response = self
             .send(method, url, body, credential)
             .await
             .map_err(|err| match err {
-                CancelError::Refused => EngineFailure::Passthrough(Failure::new(
-                    "credential_scope_mismatch".into(),
-                    RefusalClass::Permanent,
-                    "credential scope does not permit this video request".into(),
-                )),
-                _ => self.vendor.failure(Outcome::Unavailable, None),
+                CancelError::Refused => Miss::from(scope_mismatch()),
+                _ => Miss::lost(self.vendor.failure(Outcome::Unavailable, None)),
             })?;
         let status = response.status();
         if status.is_success() {
             let bytes = bounded_bytes(response, TEXT_BYTES)
                 .await
-                .map_err(|outcome| self.vendor.failure(outcome, None))?;
+                .map_err(|outcome| {
+                    Miss::from_body(outcome, |outcome| self.vendor.failure(outcome, None))
+                })?;
             return serde_json::from_slice(&bytes)
-                .map_err(|_| self.vendor.failure(Outcome::MalformedReply, None));
+                .map_err(|_| self.vendor.failure(Outcome::MalformedReply, None).into());
         }
 
-        let retry_after_ms = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(common::seconds_to_ms);
-        // Some credential descriptors require a structured error code as well as a status.
-        let evidence = if matches!(&credential.invalid_key, InvalidKeyRule::Vault(rule)
-            if rule.status == status.as_u16() && rule.error_code.is_some())
-        {
-            bounded_bytes(response, ERROR_BYTES)
-                .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
+        let headers = response.headers().clone();
+        // Only its codes are looked at: an error's text can repeat what was submitted.
+        let evidence = bounded_bytes(response, ERROR_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null);
         let outcome = if credential
             .invalid_key
             .matches(status.as_u16(), &evidence, false)
         {
             Outcome::CredentialInvalid
+        } else if matches!(self.vendor, Vendor::Ltx) && ltx::is_billing(&evidence) {
+            Outcome::Billing
         } else if status.as_u16() == 429 {
             Outcome::RateLimited
         } else if status.is_server_error() {
@@ -114,7 +102,8 @@ impl DirectVideo {
         } else {
             Outcome::Refused
         };
-        Err(self.vendor.failure(outcome, retry_after_ms))
+        let failure = self.vendor.failure(outcome, http::retry_after_ms(&headers));
+        Err(Miss::from_status(status, &headers, failure))
     }
 
     pub(super) async fn cancel(
@@ -130,7 +119,7 @@ impl DirectVideo {
         }
     }
 
-    pub(super) async fn download(&self, raw: &str) -> Result<JobOutput, EngineFailure> {
+    pub(super) async fn download(&self, raw: &str) -> Result<JobOutput, Miss> {
         let malformed = || self.vendor.failure(Outcome::MalformedReply, None);
         let url = https_url(raw).ok_or_else(malformed)?;
         let result_host = match self.vendor {
@@ -138,20 +127,26 @@ impl DirectVideo {
             Vendor::Ltx => LTX_RESULT_HOST,
         };
         if url.host_str() != Some(result_host) {
-            return Err(malformed());
+            return Err(malformed().into());
         }
         // Presigned output URLs authorize the download without the API key.
         let response = self
             .request(Method::GET, &url)
             .send()
             .await
-            .map_err(|_| self.vendor.failure(Outcome::Unavailable, None))?;
+            .map_err(|_| Miss::lost(self.vendor.failure(Outcome::Unavailable, None)))?;
         if !response.status().is_success() {
-            return Err(self.vendor.failure(Outcome::Refused, None));
+            return Err(Miss::from_status(
+                response.status(),
+                response.headers(),
+                self.vendor.failure(Outcome::Refused, None),
+            ));
         }
         let bytes = bounded_bytes(response, VIDEO_BYTES)
             .await
-            .map_err(|outcome| self.vendor.failure(outcome, None))?;
-        video_output(&bytes).ok_or_else(malformed)
+            .map_err(|outcome| {
+                Miss::from_body(outcome, |outcome| self.vendor.failure(outcome, None))
+            })?;
+        video_output(&bytes).ok_or_else(|| malformed().into())
     }
 }

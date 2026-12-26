@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     batch_transcription::test_fixtures as fixture,
-    engine::{AuthScheme, InvalidKeyEvidence, InvalidKeyRule},
+    engine::{polled::tests::Provider, AuthScheme, InvalidKeyEvidence, InvalidKeyRule},
 };
 use cortexkit_role_media::{
     bias::{BiasApplied, BiasLimit, BiasUnit},
@@ -324,9 +324,8 @@ async fn maps_documented_errors_without_retaining_vendor_text() {
     ] {
         let server = MockServer::start().await;
         upload(&server, UPLOADED).await;
-        submit(&server, "transcript-fixture").await;
-        Mock::given(method("GET"))
-            .and(path(POLL))
+        Mock::given(method("POST"))
+            .and(path(SUBMIT))
             .respond_with(
                 ResponseTemplate::new(status)
                     .insert_header("retry-after", "3")
@@ -370,4 +369,26 @@ async fn terminal_job_error_uses_fixed_message() {
         Some("transcript-fixture")
     );
     assert!(report.measurements.is_none());
+}
+
+#[tokio::test]
+async fn an_accepted_transcript_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    upload(&server, UPLOADED).await;
+    submit(&server, "transcript-fixture").await;
+    fixture::mock_reply(&server, "GET", POLL, 200, completed()).await;
+    Provider {
+        server: &server,
+        engine: &adapter(&server),
+        request: &|| request(US, InvalidKeyRule::Never, &["Juniper"]),
+        start: SUBMIT,
+        ask: POLL,
+        cancel: None,
+        content: "Juniper",
+    }
+    .check()
+    .await;
+    let calls = server.received_requests().await.unwrap();
+    let uploads = calls.iter().filter(|call| call.url.path() == UPLOAD);
+    assert_eq!(uploads.count(), 2, "only a new job sends the recording");
 }

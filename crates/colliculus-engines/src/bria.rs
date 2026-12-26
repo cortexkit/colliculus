@@ -2,13 +2,18 @@
 
 use crate::{
     direct_image::{self, asset_failure as failure, ImageHttp},
-    engine::{common::Outcome, visual::invalid_request, Engine, EngineReport, EngineRequest},
+    engine::{
+        common::Outcome,
+        polled::{self, Miss, Reference},
+        visual::invalid_request,
+        Engine, EngineReport, EngineRequest,
+    },
     rows::Family,
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, jobs::JobInput};
 use reqwest::StatusCode;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 const RESULT_HOSTS: &[&str] = &["bria-datasets.s3.us-east-1.amazonaws.com"];
@@ -31,6 +36,10 @@ impl Bria {
 impl Engine for Bria {
     async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
         Ok(request.decoded_duration_ms)
+    }
+
+    fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
+        Some(polled::IMAGE_LIMIT)
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
@@ -77,41 +86,55 @@ impl Engine for Bria {
                 .credential
                 .as_ref()
                 .ok_or_else(direct_image::scope_mismatch)?;
-            let never_billing = |_, _: &serde_json::Value| false;
-            let ticket = self
-                .0
-                .reply(
-                    &request.url,
-                    Some(&body),
-                    credential,
-                    StatusCode::ACCEPTED,
-                    never_billing,
-                )
-                .await?;
-            let id = direct_image::request_id(&ticket["request_id"])
-                .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            vendor_id = direct_image::retain_id(id, credential);
-            let status_url = ticket["status_url"]
-                .as_str()
-                .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            loop {
-                let reply = self
-                    .0
-                    .reply(status_url, None, credential, StatusCode::OK, never_billing)
-                    .await?;
-                match reply["status"].as_str() {
-                    Some("IN_PROGRESS") => tokio::time::sleep(self.0.poll_interval).await,
-                    Some("COMPLETED") => {
-                        let url = reply
-                            .pointer("/result/image_url")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| failure(Outcome::MalformedReply))?;
-                        return self.0.download(url, mime, RESULT_HOSTS).await;
-                    }
-                    Some("ERROR" | "UNKNOWN") => return Err(failure(Outcome::Refused)),
-                    _ => return Err(failure(Outcome::MalformedReply)),
+            // Bria documents no answer for an account without credit.
+            let never_billing: fn(u16, &Value) -> bool = |_, _| false;
+            let malformed = || failure(Outcome::MalformedReply);
+            let vendor_job = request.vendor_job.as_ref();
+            let job = match Reference::load(vendor_job, credential)? {
+                Some(job) => job,
+                None => {
+                    let ticket = self
+                        .0
+                        .reply(
+                            &request.url,
+                            Some(&body),
+                            credential,
+                            StatusCode::ACCEPTED,
+                            never_billing,
+                        )
+                        .await?;
+                    let id = direct_image::request_id(&ticket["request_id"], credential)
+                        .ok_or_else(malformed)?;
+                    let status_url = ticket["status_url"].as_str().ok_or_else(malformed)?;
+                    Reference::new(id, status_url.into())
                 }
-            }
+            };
+            vendor_id.clone_from(&job.id);
+            job.save(vendor_job, credential.expose());
+            let image_url = polled::until_over(
+                self.0.poll_interval,
+                polled::QUESTION,
+                None,
+                None,
+                || {
+                    self.0
+                        .reply(&job.ask, None, credential, StatusCode::OK, never_billing)
+                },
+                |reply: Value| match reply["status"].as_str() {
+                    Some("IN_PROGRESS") => Ok(None),
+                    Some("COMPLETED") => {
+                        let url = reply.pointer("/result/image_url").and_then(Value::as_str);
+                        Ok(Some(url.ok_or_else(malformed)?.to_owned()))
+                    }
+                    Some("ERROR" | "UNKNOWN") => Err(Miss::over(failure(Outcome::Refused))),
+                    _ => Err(malformed().into()),
+                },
+            )
+            .await?;
+            polled::answer(self.0.poll_interval, self.0.timeout, || {
+                self.0.download(&image_url, mime, RESULT_HOSTS)
+            })
+            .await
         }
         .await;
         Ok(direct_image::report(

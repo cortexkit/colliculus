@@ -2,6 +2,7 @@ use crate::{
     batch_transcription::{self as batch, Transport},
     engine::{
         common::{self, Outcome},
+        polled::{self, Miss, Reference},
         CancelSlot, Engine, EngineReport, EngineRequest,
     },
 };
@@ -39,6 +40,10 @@ impl Engine for Speechmatics {
         Ok(request.decoded_duration_ms)
     }
 
+    fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
+        Some(polled::transcription_limit(request.decoded_duration_ms))
+    }
+
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         self.run_with_cancel(request, &CancelSlot::default()).await
     }
@@ -74,48 +79,65 @@ impl Engine for Speechmatics {
             .text("config", config.to_string())
             .part("data_file", batch::audio_part(&mime, request.media)?);
         let credential = Arc::new(batch::credential(request.credential)?);
+        let vendor_job = request.vendor_job.as_ref();
         let mut vendor_id = None;
         let result = async {
-            let url = batch::submit_url(&request.url)?;
-            let status = self
-                .0
-                .json(
-                    Method::POST,
-                    &url,
-                    &credential,
-                    Some(form),
-                    StatusCode::CREATED,
-                )
-                .await?;
-            let id = status["id"]
-                .as_str()
-                .ok_or_else(|| batch::failure(Outcome::MalformedReply))?;
-            let job = batch::job_url(url, id, &credential)?;
-            vendor_id = Some(id.to_owned());
-
-            let mut abort = job.clone();
+            let job = match Reference::load(vendor_job, &credential)? {
+                Some(job) => job,
+                None => {
+                    let url = batch::api_url(&request.url)?;
+                    let status = self
+                        .0
+                        .json(
+                            Method::POST,
+                            &url,
+                            &credential,
+                            Some(form),
+                            StatusCode::CREATED,
+                        )
+                        .await?;
+                    let id = status["id"]
+                        .as_str()
+                        .ok_or_else(|| batch::failure(Outcome::MalformedReply))?
+                        .to_owned();
+                    let job = batch::job_url(url, &id, &credential)?;
+                    Reference::new(id, job.into())
+                }
+            };
+            vendor_id.clone_from(&job.id);
+            let url = batch::api_url(&job.ask)?;
+            let mut abort = url.clone();
             abort.query_pairs_mut().append_pair("force", "true");
             let transport = self.0.clone();
             let cancel_credential = credential.clone();
             cancel.register(async move { transport.cancel(&abort, &cancel_credential).await });
+            job.save(vendor_job, credential.expose());
 
-            loop {
-                let reply = self
-                    .0
-                    .json(Method::GET, &job, &credential, None, StatusCode::OK)
-                    .await?;
-                match reply.pointer("/job/status").and_then(Value::as_str) {
-                    Some("running") => tokio::time::sleep(self.0.poll_interval).await,
-                    Some("done") => break,
+            polled::until_over(
+                self.0.poll_interval,
+                polled::QUESTION,
+                Some(cancel),
+                None,
+                || {
+                    self.0
+                        .json(Method::GET, &url, &credential, None, StatusCode::OK)
+                },
+                |reply: Value| match reply.pointer("/job/status").and_then(Value::as_str) {
+                    Some("running") => Ok(None),
+                    Some("done") => Ok(Some(())),
                     Some("rejected" | "deleted" | "expired") => {
-                        return Err(batch::failure(Outcome::Refused))
+                        Err(Miss::over(batch::failure(Outcome::Refused)))
                     }
-                    _ => return Err(batch::failure(Outcome::MalformedReply)),
-                }
-            }
-            let mut result = batch::transcript_url(job);
-            result.query_pairs_mut().append_pair("format", "txt");
-            self.0.transcript(&result, &credential).await
+                    _ => Err(batch::failure(Outcome::MalformedReply).into()),
+                },
+            )
+            .await?;
+            let mut transcript = batch::transcript_url(url);
+            transcript.query_pairs_mut().append_pair("format", "txt");
+            polled::answer(self.0.poll_interval, self.0.timeout, || {
+                self.0.transcript(&transcript, &credential)
+            })
+            .await
         }
         .await;
         Ok(batch::report_text(

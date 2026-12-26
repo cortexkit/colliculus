@@ -82,7 +82,7 @@ impl Engine for Deepgram {
                 let id = body
                     .pointer("/metadata/request_id")
                     .and_then(|v| v.as_str())
-                    .and_then(|id| batch::safe_id(id, credential));
+                    .and_then(|id| common::safe_id(id, credential.expose()));
                 batch::report_json(
                     body.pointer("/results/channels/0/alternatives/0/transcript")
                         .and_then(|v| v.as_str()),
@@ -92,7 +92,7 @@ impl Engine for Deepgram {
                     request.terms.len(),
                 )
             }
-            Err(error) => EngineReport::new(Err(error), None, None, duration),
+            Err(miss) => EngineReport::new(Err(miss.into()), None, None, duration),
         };
         report.selectors = selectors;
         Ok(report)

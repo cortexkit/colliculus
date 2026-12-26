@@ -48,6 +48,7 @@ fn request(base: &str, terms: &[&str]) -> EngineRequest {
             InvalidKeyRule::Legacy,
         )),
         decoded_duration_ms: 1501,
+        vendor_job: None,
     }
 }
 

@@ -2,6 +2,7 @@ use crate::{
     batch_transcription::{self as batch, Transport},
     engine::{
         common::{self, Outcome},
+        polled::{self, Miss, Reference},
         Engine, EngineReport, EngineRequest,
     },
 };
@@ -70,6 +71,10 @@ impl Engine for RevAi {
         Ok(request.decoded_duration_ms)
     }
 
+    fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
+        Some(polled::transcription_limit(request.decoded_duration_ms))
+    }
+
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         let input = common::input(&request)?;
         let language = match input
@@ -112,36 +117,53 @@ impl Engine for RevAi {
             .text("options", options.to_string())
             .part("media", batch::audio_part(&mime, request.media)?);
         let credential = batch::credential(request.credential)?;
+        let vendor_job = request.vendor_job.as_ref();
         let mut vendor_id = None;
         let result = async {
-            let url = batch::submit_url(&request.url)?;
-            let mut reply = self
-                .0
-                .json(Method::POST, &url, &credential, Some(form), StatusCode::OK)
-                .await?;
-            let id = reply["id"]
-                .as_str()
-                .ok_or_else(|| batch::failure(Outcome::MalformedReply))?;
-            let job = batch::job_url(url, id, &credential)?;
-            vendor_id = Some(id.to_owned());
-
-            // Rev AI only deletes terminal jobs; DELETE is not in-flight cancellation.
-            loop {
-                match reply["status"].as_str() {
-                    Some("in_progress") => (),
-                    Some("transcribed") => break,
-                    Some("failed") => return Err(failed_job(&reply)),
-                    _ => return Err(batch::failure(Outcome::MalformedReply)),
+            let (job, first) = match Reference::load(vendor_job, &credential)? {
+                Some(job) => (job, None),
+                None => {
+                    let url = batch::api_url(&request.url)?;
+                    let reply = self
+                        .0
+                        .json(Method::POST, &url, &credential, Some(form), StatusCode::OK)
+                        .await?;
+                    let id = reply["id"]
+                        .as_str()
+                        .ok_or_else(|| batch::failure(Outcome::MalformedReply))?
+                        .to_owned();
+                    let job = batch::job_url(url, &id, &credential)?;
+                    (Reference::new(id, job.into()), Some(reply))
                 }
-                tokio::time::sleep(self.0.poll_interval).await;
-                reply = self
-                    .0
-                    .json(Method::GET, &job, &credential, None, StatusCode::OK)
-                    .await?;
-            }
-            self.0
-                .transcript(&batch::transcript_url(job), &credential)
-                .await
+            };
+            vendor_id.clone_from(&job.id);
+            job.save(vendor_job, credential.expose());
+
+            // Rev AI answers 409 to a DELETE while the job is in progress, so there is
+            // no cancel.
+            let url = batch::api_url(&job.ask)?;
+            polled::until_over(
+                self.0.poll_interval,
+                polled::QUESTION,
+                None,
+                first,
+                || {
+                    self.0
+                        .json(Method::GET, &url, &credential, None, StatusCode::OK)
+                },
+                |reply: Value| match reply["status"].as_str() {
+                    Some("in_progress") => Ok(None),
+                    Some("transcribed") => Ok(Some(())),
+                    Some("failed") => Err(Miss::over(failed_job(&reply))),
+                    _ => Err(batch::failure(Outcome::MalformedReply).into()),
+                },
+            )
+            .await?;
+            let transcript = batch::transcript_url(url);
+            polled::answer(self.0.poll_interval, self.0.timeout, || {
+                self.0.transcript(&transcript, &credential)
+            })
+            .await
         }
         .await;
         Ok(batch::report_text(

@@ -58,6 +58,7 @@ pub(crate) fn request(
         media: vec![],
         terms: vec![],
         decoded_duration_ms: 0,
+        vendor_job: None,
         credential: Some(credential(family, hosts, rule)),
     }
 }

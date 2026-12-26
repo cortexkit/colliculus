@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     direct_image::vendor_tests::{authenticated, credential, reply, request, transport, PNG},
-    engine::{CancelSlot, InvalidKeyEvidence, InvalidKeyRule},
+    engine::{polled::tests::Provider, CancelSlot, InvalidKeyEvidence, InvalidKeyRule},
 };
 use cortexkit_role_media::{
     objects::MediaValue,
@@ -298,4 +298,36 @@ async fn refuses_each_unsupported_image_field_before_send() {
         );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_job_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    ticket(&server, "api.us.bfl.ai").await;
+    let result = ready(&format!("https://delivery.us1.bfl.ai{RESULT}"));
+    reply(
+        &server,
+        "GET",
+        POLL,
+        ResponseTemplate::new(200).set_body_json(result),
+    )
+    .await;
+    reply(
+        &server,
+        "GET",
+        RESULT,
+        ResponseTemplate::new(200).set_body_bytes(PNG),
+    )
+    .await;
+    Provider {
+        server: &server,
+        engine: &adapter(&server),
+        request: &|| attempt(input()),
+        start: SUBMIT,
+        ask: POLL,
+        cancel: None,
+        content: "A marmot",
+    }
+    .check()
+    .await;
 }

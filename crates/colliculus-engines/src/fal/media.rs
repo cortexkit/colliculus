@@ -2,7 +2,7 @@ use super::{queue::failure, Fal};
 use crate::engine::{
     common::Outcome,
     http::{bounded_bytes, https_url},
-    EngineFailure,
+    polled::Miss,
 };
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode};
 
@@ -14,13 +14,13 @@ impl Fal {
         raw: &str,
         content_type: &str,
         cap: usize,
-    ) -> Result<Vec<u8>, EngineFailure> {
+    ) -> Result<Vec<u8>, Miss> {
         let url = https_url(raw).ok_or_else(|| failure(Outcome::MalformedReply))?;
         if !url
             .host_str()
             .is_some_and(|host| RESULT_HOSTS.contains(&host))
         {
-            return Err(failure(Outcome::MalformedReply));
+            return Err(failure(Outcome::MalformedReply).into());
         }
         // The CDN serves signed or public URLs, so the download never carries
         // the fal key that the queue requests use.
@@ -28,9 +28,13 @@ impl Fal {
             .request(Method::GET, url)
             .send()
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|_| Miss::lost(failure(Outcome::Unavailable)))?;
         if response.status() != StatusCode::OK {
-            return Err(failure(Outcome::Unavailable));
+            return Err(Miss::from_status(
+                response.status(),
+                response.headers(),
+                failure(Outcome::Unavailable),
+            ));
         }
         if !response
             .headers()
@@ -39,11 +43,13 @@ impl Fal {
             .and_then(|v| v.split(';').next())
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(content_type))
         {
-            return Err(failure(Outcome::MalformedReply));
+            return Err(failure(Outcome::MalformedReply).into());
         }
-        let bytes = bounded_bytes(response, cap).await.map_err(failure)?;
+        let bytes = bounded_bytes(response, cap)
+            .await
+            .map_err(|outcome| Miss::from_body(outcome, failure))?;
         if bytes.is_empty() {
-            return Err(failure(Outcome::EmptyResult));
+            return Err(failure(Outcome::EmptyResult).into());
         }
         Ok(bytes)
     }

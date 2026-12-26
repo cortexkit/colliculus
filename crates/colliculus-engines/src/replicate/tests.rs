@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     engine::{
-        visual::fixture_mp4, AuthDescriptor, AuthScheme, CancelError, EngineCredential,
-        EngineFailure, InvalidKeyEvidence, InvalidKeyRule,
+        polled::tests::Provider, visual::fixture_mp4, AuthDescriptor, AuthScheme, CancelError,
+        EngineCredential, EngineFailure, InvalidKeyEvidence, InvalidKeyRule,
     },
     rows::{compiled_rows, request_url},
 };
@@ -55,6 +55,7 @@ fn request(input: Value, rule: InvalidKeyRule) -> EngineRequest {
             .with_hosts(vec!["api.replicate.com".into()]),
         ),
         decoded_duration_ms: 0,
+        vendor_job: None,
     }
 }
 
@@ -132,8 +133,6 @@ async fn wan_polls_downloads_and_bills_one_video_per_prediction() {
             .expect(1)
             .mount(&server)
             .await;
-        reply(&server, "POST", CANCEL, 200, json!({"status":"canceled"})).await;
-
         let mut input = json!({"prompt":"a fern", "duration_s":duration});
         if duration == 7 {
             input["resolution"] = json!(resolution);
@@ -145,8 +144,7 @@ async fn wan_polls_downloads_and_bills_one_video_per_prediction() {
             .run_with_cancel(request(input, InvalidKeyRule::Never), &cancel)
             .await
             .unwrap();
-        cancel.take().unwrap().await.unwrap();
-        assert!(cancel.take().is_none());
+        assert!(cancel.take().is_none(), "nothing is left to stop");
         let JobOutput::Video(output) = report.outcome.unwrap() else {
             panic!("expected video")
         };
@@ -184,10 +182,9 @@ async fn wan_polls_downloads_and_bills_one_video_per_prediction() {
                 ("GET", GET, Some("poll=1")),
                 ("GET", GET, Some("poll=1")),
                 ("GET", FILE, Some("artifact=1")),
-                ("POST", CANCEL, Some("reason=caller")),
             ]
         );
-        assert!(calls[..3].iter().all(is_authenticated) && is_authenticated(&calls[4]));
+        assert!(calls[..3].iter().all(is_authenticated));
         assert!(!calls[3].headers.contains_key("authorization"));
         assert_eq!(
             serde_json::from_slice::<Value>(&calls[0].body).unwrap(),
@@ -383,4 +380,53 @@ async fn prediction_terminal_failures_never_download_or_expose_error_text() {
         assert!(report.measurements.is_none());
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn an_accepted_prediction_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    reply(
+        &server,
+        "POST",
+        CREATE,
+        201,
+        started("api.replicate.com", "api.replicate.com"),
+    )
+    .await;
+    let mut done = succeeded("replicate.delivery");
+    done["id"] = json!("prediction-fixture");
+    reply(&server, "GET", GET, 200, done).await;
+    for response in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(200).set_body_bytes(fixture_mp4()),
+        ResponseTemplate::new(200).set_body_bytes(fixture_mp4()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(FILE))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Provider {
+        server: &server,
+        engine: &adapter(&server),
+        request: &|| {
+            request(
+                json!({"prompt":"a fern", "duration_s":5}),
+                InvalidKeyRule::Never,
+            )
+        },
+        start: CREATE,
+        ask: GET,
+        cancel: Some(("POST", CANCEL)),
+        content: "a fern",
+    }
+    .check()
+    .await;
+    let calls = server.received_requests().await.unwrap();
+    let cancel = calls.last().unwrap();
+    assert_eq!(cancel.url.query(), Some("reason=caller"));
+    assert!(is_authenticated(cancel));
 }

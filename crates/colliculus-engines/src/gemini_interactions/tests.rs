@@ -5,6 +5,7 @@ use crate::{
             tests::{announced, endless_after, in_time},
             VIDEO_BYTES, VIDEO_JSON_BYTES,
         },
+        polled::tests::Provider,
         visual::mp4_metadata,
         EngineCredential, InvalidKeyRule,
     },
@@ -60,6 +61,7 @@ fn request(base: &str) -> EngineRequest {
         terms: vec![],
         credential: None,
         decoded_duration_ms: 0,
+        vendor_job: None,
     }
 }
 
@@ -600,7 +602,7 @@ async fn abnormal_statuses_use_bounded_codes_not_diagnostic_messages() {
 }
 
 #[tokio::test]
-async fn google_errors_share_the_existing_classifier_and_never_guess_billing() {
+async fn google_errors_share_the_existing_classifier() {
     for (status, code, reason, expected, delay) in [
         (
             400,
@@ -618,9 +620,9 @@ async fn google_errors_share_the_existing_classifier_and_never_guess_billing() {
         ),
         (
             402,
-            "BILLING_DISABLED",
-            "BILLING_DISABLED",
-            common::Outcome::Refused,
+            "PAYMENT_REQUIRED",
+            "PAYMENT_REQUIRED",
+            common::Outcome::Billing,
             None,
         ),
         (
@@ -830,4 +832,58 @@ async fn absent_counts_are_omitted_and_large_integer_usage_stays_exact() {
             billed("output_video", "token", "41")
         ])
     );
+}
+
+#[tokio::test]
+async fn an_accepted_interaction_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    let create = "/prefix-x/interactions";
+    let ask = "/prefix-x/interactions/clip-1_A";
+    let file = "/prefix-x/files/clip:download";
+    Mock::given(method("POST"))
+        .and(path(create))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id":"clip-1_A", "status":"in_progress"})),
+        )
+        .mount(&server)
+        .await;
+    let mut body = completed();
+    body["steps"][0]["content"][1] = json!({"type":"video", "mime_type":"video/mp4",
+        "uri":format!("{}{file}?alt=media", server.uri())});
+    Mock::given(method("GET"))
+        .and(path(ask))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(file))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(file))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(STANDARD.decode(MP4).unwrap()))
+        .mount(&server)
+        .await;
+    Provider {
+        server: &server,
+        engine: &GeminiInteractions::new().with_poll_interval(Duration::ZERO),
+        request: &|| {
+            let mut request = request(&format!("{}/prefix-x", server.uri()));
+            credential(&mut request);
+            request
+        },
+        start: create,
+        ask,
+        cancel: Some(("POST", "/prefix-x/interactions/clip-1_A/cancel")),
+        content: "A black frame",
+    }
+    .check()
+    .await;
+    let calls = server.received_requests().await.unwrap();
+    let cancel = calls.last().unwrap();
+    assert!(cancel.headers["x-goog-api-key"].as_bytes() == (65..81).collect::<Vec<u8>>());
+    assert_eq!(cancel.headers["content-length"], "0");
 }

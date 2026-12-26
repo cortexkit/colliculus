@@ -101,6 +101,7 @@ impl Vendor {
                 .with_hosts(vec![host.into()]),
             ),
             decoded_duration_ms: 0,
+            vendor_job: None,
         }
     }
 

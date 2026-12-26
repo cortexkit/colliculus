@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     engine::{
-        AuthDescriptor, AuthScheme, CancelSlot, Engine, EngineRequest, InvalidKeyEvidence,
-        InvalidKeyRule,
+        polled::tests::Provider, AuthDescriptor, AuthScheme, CancelSlot, Engine, EngineRequest,
+        InvalidKeyEvidence, InvalidKeyRule,
     },
     revai::RevAi,
     rows::{compiled_rows, request_url, Family},
@@ -135,6 +135,7 @@ impl Vendor {
                     .into()]),
             ),
             decoded_duration_ms: 2_304,
+            vendor_job: None,
         }
     }
 
@@ -235,7 +236,7 @@ fn assert_success(report: EngineReport) {
 }
 
 #[tokio::test]
-async fn speechmatics_submits_polls_reads_and_can_cancel() {
+async fn speechmatics_submits_polls_and_reads() {
     let vendor = Vendor::Speechmatics;
     let server = MockServer::start().await;
     vendor.submit(&server, None).await;
@@ -262,16 +263,6 @@ async fn speechmatics_submits_polls_reads_and_can_cancel() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("DELETE"))
-        .and(path(vendor.poll_path()))
-        .and(query_param("force", "true"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"job": {"id": ID, "status": "deleted"}})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
 
     let cancel = CancelSlot::default();
     assert_success(
@@ -288,10 +279,9 @@ async fn speechmatics_submits_polls_reads_and_can_cancel() {
             .await
             .unwrap(),
     );
-    cancel.take().unwrap().await.unwrap();
-    assert!(cancel.take().is_none());
+    assert!(cancel.take().is_none(), "nothing is left to stop");
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 4);
     assert!(requests.iter().all(authenticated));
     assert_eq!(
         multipart_options(&requests[0], "config", "data_file"),
@@ -634,5 +624,50 @@ async fn both_reject_url_shaped_job_ids_and_non_text_transcripts() {
             .await
             .unwrap();
         assert_outcome(report, Outcome::MalformedReply, None, None);
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_job_survives_lost_answers_and_can_be_taken_up_again() {
+    for vendor in [Vendor::Speechmatics, Vendor::RevAi] {
+        let server = MockServer::start().await;
+        vendor.submit(&server, None).await;
+        mount(
+            &server,
+            "GET",
+            &vendor.poll_path(),
+            ResponseTemplate::new(200).set_body_json(vendor.terminal()),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(vendor.result_path()))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        mount(&server, "GET", &vendor.result_path(), text_response()).await;
+        let poll_path = vendor.poll_path();
+        let engine = vendor.engine(&server);
+        let cancel = match vendor {
+            Vendor::Speechmatics => Some(("DELETE", poll_path.as_str())),
+            Vendor::RevAi => None,
+        };
+        Provider {
+            server: &server,
+            engine: &*engine,
+            request: &|| vendor.request("en", &["Nadia"], InvalidKeyRule::Never),
+            start: vendor.info().3,
+            ask: &poll_path,
+            cancel,
+            content: "Nadia",
+        }
+        .check()
+        .await;
+        if cancel.is_some() {
+            let requests = server.received_requests().await.unwrap();
+            let last = requests.last().unwrap();
+            assert_eq!(last.url.query(), Some("force=true"));
+            assert!(authenticated(last));
+        }
     }
 }

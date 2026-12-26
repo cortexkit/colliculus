@@ -2,7 +2,7 @@ use super::{queue::failure, Fal};
 use crate::engine::{
     common::{self, Outcome},
     http::SPEECH_BYTES,
-    CancelSlot, EngineReport, EngineRequest,
+    polled, CancelSlot, EngineReport, EngineRequest,
 };
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
@@ -60,6 +60,7 @@ impl Fal {
                     &request.url,
                     &body,
                     Arc::new(credential),
+                    request.vendor_job.as_ref(),
                     cancel,
                     &mut vendor_id,
                 )
@@ -68,7 +69,10 @@ impl Fal {
                 .pointer("/audio/url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            let bytes = self.download(url, &input.format, SPEECH_BYTES).await?;
+            let bytes = polled::answer(self.poll_interval, self.timeout, || {
+                self.download(url, &input.format, SPEECH_BYTES)
+            })
+            .await?;
             Ok(JobOutput::Synthesize(SynthesizeOutput::new(
                 common::inline_media(&input.format, &bytes),
             )))

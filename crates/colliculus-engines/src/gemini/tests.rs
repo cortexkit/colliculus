@@ -237,7 +237,7 @@ async fn empty_and_whitespace_answers_keep_usage_even_with_thought_parts() {
 }
 
 #[tokio::test]
-async fn status_and_error_info_reason_are_classified_without_guessing_billing() {
+async fn status_and_error_info_reason_are_classified() {
     for (status, code, outcome, delay) in [
         (
             400,
@@ -248,7 +248,7 @@ async fn status_and_error_info_reason_are_classified_without_guessing_billing() 
         (400, "api_key_invalid", ClassifiedOutcome::Refused, None),
         (400, "OTHER_REASON", ClassifiedOutcome::Refused, None),
         (401, "API_KEY_INVALID", ClassifiedOutcome::Refused, None),
-        (402, "BILLING_DISABLED", ClassifiedOutcome::Refused, None),
+        (402, "PAYMENT_REQUIRED", ClassifiedOutcome::Billing, None),
         (403, "API_KEY_INVALID", ClassifiedOutcome::Refused, None),
         (404, "NOT_FOUND", ClassifiedOutcome::Refused, None),
         (

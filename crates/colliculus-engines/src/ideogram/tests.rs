@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     direct_image::tests::{self as fixtures, *},
-    engine::InvalidKeyRule,
+    engine::{polled::tests::Provider, InvalidKeyRule},
 };
 use wiremock::{
     matchers::{method, path},
@@ -245,4 +245,27 @@ fn ideogram_prices_exact_dimensions_by_area_not_by_either_side() {
             (size, "medium", band)
         );
     }
+}
+
+#[tokio::test]
+async fn an_accepted_ideogram_job_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    ticket(&server).await;
+    completed(&server, "https://ideogram.ai/result.png").await;
+    Mock::given(method("GET"))
+        .and(path("/result.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures::PNG))
+        .mount(&server)
+        .await;
+    Provider {
+        server: &server,
+        engine: &Ideogram(transport(&server)),
+        request: &|| job(input()),
+        start: SUBMIT,
+        ask: STATUS,
+        cancel: None,
+        content: "a fern",
+    }
+    .check()
+    .await;
 }

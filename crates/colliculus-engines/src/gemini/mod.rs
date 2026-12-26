@@ -16,7 +16,7 @@ use std::time::Duration;
 
 mod error;
 mod media;
-pub(crate) use error::classify_error;
+pub(crate) use error::{classify_error, error_failure, retry_delay_ms};
 
 #[cfg(test)]
 mod media_tests;
