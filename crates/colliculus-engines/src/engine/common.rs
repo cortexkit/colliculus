@@ -111,7 +111,15 @@ pub(crate) fn error_report(
 
 /// A number from `http::exact_json` as a contract quantity.
 pub(crate) fn quantity(value: &Value) -> Option<String> {
-    let text = value.get("numeric_lexeme")?.as_str()?;
+    decimal(value.get("numeric_lexeme")?.as_str()?)
+}
+
+/// A JSON number's text as a contract quantity, which has at most nine decimals
+/// and no exponent. A vendor may send more decimals, for example a sum of floats
+/// such as 4.300000000000001. The amount is then rounded, which changes it by less
+/// than a billionth of a unit; dropping it would leave out the whole charge.
+pub(crate) fn decimal(text: &str) -> Option<String> {
+    const DECIMALS: i32 = 9;
     let (coefficient, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
     let exponent = exponent.parse::<i32>().ok()?;
     let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
@@ -119,10 +127,27 @@ pub(crate) fn quantity(value: &Value) -> Option<String> {
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
-    // Contract quantities have at most nine fractional digits and fit in an i64.
-    // Reject unrepresentable values rather than rounding a vendor measurement.
-    if !(-19..=i32::try_from(digits.len()).ok()?.checked_add(9)?).contains(&scale) {
+    let mut scale = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    if scale > DECIMALS {
+        let kept = digits
+            .len()
+            .checked_sub(usize::try_from(scale - DECIMALS).ok()?);
+        let (value, round_up) = match kept {
+            // Less than a tenth of the smallest quantity.
+            None => (0, false),
+            Some(kept) => (
+                match &digits[..kept] {
+                    "" => 0,
+                    kept => kept.parse::<u128>().ok()?,
+                },
+                digits.as_bytes()[kept] >= b'5',
+            ),
+        };
+        digits = value.checked_add(u128::from(round_up))?.to_string();
+        scale = DECIMALS;
+    }
+    // A quantity's digits also have to fit in an i64.
+    if scale < -19 {
         return None;
     }
     if scale < 0 {

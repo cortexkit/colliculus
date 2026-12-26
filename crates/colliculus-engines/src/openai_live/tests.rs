@@ -333,14 +333,18 @@ fn closed_usage_keeps_the_vendor_numbers_as_decimals() {
             }),
         })
     );
-    assert_eq!(
-        LiveUsage::read(&json!({"active_seconds": 12.25, "paused_seconds": -1, "seconds": "12"})),
-        LiveUsage {
-            active_seconds: Some("12.25".into()),
-            paused_seconds: None,
-            seconds: None,
-        }
-    );
+    for (sent, seconds) in [(12.25, "12.25"), (4.300000000000001, "4.3")] {
+        assert_eq!(
+            LiveUsage::read(
+                &json!({"active_seconds": sent, "paused_seconds": -1, "seconds": "12"})
+            ),
+            LiveUsage {
+                active_seconds: Some(seconds.into()),
+                paused_seconds: None,
+                seconds: None,
+            }
+        );
+    }
     assert_eq!(
         read_event(br#"{"type":"session.closed","reason":"connection_lost"}"#),
         Some(LiveEvent::Closed {

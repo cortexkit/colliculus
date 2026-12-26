@@ -306,18 +306,10 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<LiveEvent> {
     })
 }
 
-/// A non-negative JSON number as a plain decimal string (`12`, `12.5`), or
-/// `None` for anything else, including a number serde would print with an
-/// exponent.
+/// A non-negative JSON number as a contract quantity (`12`, `12.5`), or `None`
+/// for anything else.
 pub(super) fn decimal(value: &Value) -> Option<String> {
-    let number = value.as_number()?;
-    if let Some(whole) = number.as_u64() {
-        return Some(whole.to_string());
-    }
-    let text = number.to_string();
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, "0"));
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    (digits(whole) && digits(fraction)).then_some(text)
+    common::decimal(&value.as_number()?.to_string())
 }
 
 struct Sender {
