@@ -116,6 +116,8 @@ pub(super) fn document() -> Value {
     );
     images["properties"]["media"]["title"] = json!("Images");
     document["properties"]["privacy"]["properties"]["image"] = images;
+    // Alfonso offers these models in its model picker, under the names given here.
+    document["properties"]["call_model"]["x-ck-kind"] = json!("model_ref");
     for setting in document["properties"]
         .as_object_mut()
         .expect("the settings are an object")
