@@ -1666,6 +1666,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_ended_task_that_could_not_be_saved_at_the_start_is_not_looked_at_for_ever() {
+        const DAY_MS: u64 = 86_400_000;
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.end(Status::Failed, Some(Code::EngineFailed), 0);
+        tools.save_task(&mut task).unwrap();
+        let sql = |sql: &str| {
+            let store = f.store.lock().unwrap();
+            store.connection().execute_batch(sql).unwrap();
+        };
+        sql(
+            "CREATE TEMP TRIGGER fixture_busy BEFORE UPDATE ON media_tasks
+             BEGIN SELECT RAISE(FAIL, 'fixture busy'); END;",
+        );
+        f.clock.0.store(DAY_MS, Ordering::SeqCst);
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        sql("DROP TRIGGER fixture_busy;");
+        let again = DAY_MS + 5_000;
+        assert_eq!(tools.next_timer().unwrap(), Some(again));
+        // Not even a look that some other way left behind keeps it due.
+        tools.look_later(&task.id, Vec::new());
+        f.tick(&tools, again).await;
+        let settled = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(settled.settled_at_ms, Some(again));
+        assert_eq!(tools.next_timer().unwrap(), Some(again + DAY_MS));
+        f.tick(&tools, again + DAY_MS).await;
+        assert!(tools.tasks.get(&task.id).unwrap().is_none());
+        assert_eq!(tools.next_timer().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_waiting_task_is_written_once_and_goes_on_as_soon_as_its_job_ends() {
         let f = Fixture::new();
         let tools = f.tools();

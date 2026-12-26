@@ -52,6 +52,10 @@ const ROUTING_RETRY_MAX_MS: u64 = 5_000;
 /// as the routing capability refresh.
 const ROUTING_REFUSED_RETRY_MS: u64 = 60_000;
 const BUS_DEGRADED_AFTER_MS: u64 = 60_000;
+/// How often the driver of the media tasks looks at the clock at least.
+const MEDIA_LOOK_MS: u64 = 60_000;
+/// A clock that goes back by more than this was set, not corrected a little.
+const CLOCK_STEP_MS: u64 = 60_000;
 
 pub struct Services {
     pub calls: Option<Arc<crate::realtime::Calls>>,
@@ -618,25 +622,28 @@ impl Handler {
         let Some(tools) = self.0.media_tools.get() else {
             return Ok(());
         };
+        let mut last = 0;
         loop {
             // Both remember a signal that comes before they are waited for, so
             // nothing that changes after the look below is missed.
             let changed = self.0.media_changed.notified();
             let ended = tools.job_ended();
-            let due = self.next_media_timer()?;
             let now = self.0.services.clock.now_ms();
+            if now.saturating_add(CLOCK_STEP_MS) < last {
+                tools
+                    .look_at_all()
+                    .map_err(|code| internal_error(code.message()))?;
+            }
+            last = now;
+            let due = self.next_media_timer()?;
             if due.is_some_and(|due| due <= now) {
                 self.fire_media_timer(now).await?;
                 continue;
             }
-            let timer = async {
-                match due {
-                    Some(due) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(due - now)).await
-                    }
-                    None => std::future::pending().await,
-                }
-            };
+            // Sleeping doesn't count the time in which the computer itself slept,
+            // and doesn't notice a clock that is set. So look at the clock often.
+            let wait = due.map_or(MEDIA_LOOK_MS, |due| (due - now).min(MEDIA_LOOK_MS));
+            let timer = tokio::time::sleep(std::time::Duration::from_millis(wait));
             tokio::select! {
                 _ = changed => {},
                 _ = ended => {},

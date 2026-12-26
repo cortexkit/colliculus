@@ -1291,6 +1291,51 @@ async fn restart_delivers_the_paid_output_but_rechecks_price_and_privacy_before_
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_driver_notices_soon_that_the_computer_slept_or_that_its_clock_was_set_back() {
+    const HOUR_MS: u64 = 3_600_000;
+    for (now, due, then) in [
+        // The computer slept past the due time, which no timer counts.
+        (0, 3 * HOUR_MS, 3 * HOUR_MS),
+        // The clock was three days ahead when the time was written.
+        (72 * HOUR_MS, 72 * HOUR_MS + 5_000, 0),
+    ] {
+        let mut f = Fixture::new(true, false, false, vec![]);
+        let _jobs = f.attach_lane();
+        let state = Arc::get_mut(&mut f.handler.0).unwrap();
+        state.services.clock = f.clock.clone();
+        f.clock.0.store(now, Ordering::SeqCst);
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None, "{reply}");
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE media_tasks SET record=json_set(record,
+                     '$.next_run_at_ms', ?1, '$.due_at_ms', ?1)",
+                [due as i64],
+            )
+            .unwrap();
+        let asked = || f.events().contains(&"route.select".to_owned());
+        let watch = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!asked(), "it isn't due yet");
+            f.clock.0.store(then, Ordering::SeqCst);
+            while !asked() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        // Without the look at the clock, the driver would sleep for hours.
+        tokio::select! {
+            result = f.handler.drive_media_tasks() => panic!("the driver ended: {result:?}"),
+            _ = tokio::time::timeout(Duration::from_secs(120), watch) => {}
+        }
+        assert!(asked());
+    }
+}
+
 fn normalize_sample_ids(value: &mut Value, ids: &[(&str, &str)]) {
     match value {
         Value::Array(values) => values

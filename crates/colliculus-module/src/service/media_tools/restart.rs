@@ -136,8 +136,10 @@ impl MediaTools {
         for mut task in rows {
             if let Err(code) = self.recover_task(&mut task, now).await {
                 self.step_failed(&task.id, code).await;
-                // A task left as it was may wait for a job of the last process.
-                self.look_later(&task.id, Vec::new());
+                if task.status == Status::Running {
+                    // Left as it was, it may wait for a job of the last process.
+                    self.look_later(&task.id, Vec::new());
+                }
             }
         }
         if self.lane.is_some() && need_sync {
@@ -283,17 +285,33 @@ impl MediaTools {
 
     /// The tasks that wait for a job, with the time to look at each: now, if its
     /// job has ended.
-    fn look_times(&self) -> Result<Vec<(String, u64)>, Code> {
-        let Some(lane) = &self.lane else {
-            return Ok(Vec::new());
-        };
+    fn look_times(&self) -> Vec<(String, u64)> {
         self.looks()
             .iter()
             .map(|(id, look)| {
-                let ended = lane.any_ended(&look.jobs)?;
-                Ok((id.clone(), if ended { 0 } else { look.at_ms }))
+                // If the lane can't say, the task is looked at, and that look deals
+                // with the error. It must not stop the timer of all the others.
+                let ended = self
+                    .lane
+                    .as_ref()
+                    .is_some_and(|lane| lane.any_ended(&look.jobs).unwrap_or(true));
+                (id.clone(), if ended { 0 } else { look.at_ms })
             })
             .collect()
+    }
+
+    /// The clock was set back. All times that are kept lie ahead by as much, so
+    /// each unfinished task is looked at now and finds its next time anew.
+    pub(in crate::service) fn look_at_all(&self) -> Result<(), Code> {
+        let unfinished = self.tasks.all()?;
+        self.holds().clear();
+        let mut looks = self.looks();
+        looks.clear();
+        for task in unfinished.into_iter().filter(|t| !t.status.terminal()) {
+            let jobs = Vec::new();
+            looks.insert(task.id, Look { jobs, at_ms: 0 });
+        }
+        Ok(())
     }
 
     /// Completes when a job of some task has ended since the last call. The
@@ -310,7 +328,7 @@ impl MediaTools {
             .next_sync_at_ms
             .lock()
             .map_err(|_| Code::TaskUnavailable)?;
-        let looks = self.look_times()?;
+        let looks = self.look_times();
         Ok(self
             .tasks
             .next_due(|id| self.held_until(id))?
@@ -335,7 +353,7 @@ impl MediaTools {
             self.sync_recovered().await?;
         }
         let mut due = self.tasks.due(now)?;
-        for (id, at_ms) in self.look_times()? {
+        for (id, at_ms) in self.look_times() {
             if at_ms <= now && !due.contains(&id) {
                 due.push(id);
             }
@@ -366,12 +384,20 @@ impl MediaTools {
                 self.hold_off(id, u64::MAX);
                 return Ok(());
             }
-            None => return Ok(()),
+            None => {
+                self.forget_look(id);
+                return Ok(());
+            }
         };
         let looked_for = self
-            .look_times()?
+            .look_times()
             .iter()
             .any(|(look, at_ms)| look == id && *at_ms <= now);
+        if !matches!(current.status, Status::Accepted | Status::Running) {
+            // Only a task that works waits for jobs. Any other would be due again
+            // at once for as long as this program runs.
+            self.forget_look(id);
+        }
         if !looked_for && due_ms(&current).is_none_or(|due| due > now) {
             // Another version of this program saved the row without its time.
             return self.save_task(&mut current);
