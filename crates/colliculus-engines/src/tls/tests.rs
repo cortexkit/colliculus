@@ -21,11 +21,12 @@ use tokio_tungstenite::{
 use super::{fault, http_client, websocket};
 use crate::{
     engine::{
+        http,
         stream::{StreamEngine, StreamEngineRequest},
         AuthDescriptor, AuthScheme, EngineCredential, InvalidKeyRule,
     },
     gemini_live::{self, GeminiLive, GeminiLiveEngine},
-    openai::{common, OpenAi},
+    openai::OpenAi,
     openai_live::{self, OpenaiLive, OpenaiLiveEngine},
 };
 use cortexkit_tls::Fault;
@@ -280,7 +281,7 @@ async fn http_refuses_an_authority_that_is_on_neither_list() {
         return;
     }
     let mut server = Server::start(&Authority::new("Inspector")).await;
-    let request = common::client().get(format!("https://{}/", server.address));
+    let request = http::client().get(format!("https://{}/", server.address));
     assert_unknown_issuer(request.send().await.unwrap_err());
     assert!(!server.accepted().await);
 }
@@ -295,7 +296,7 @@ async fn http_accepts_an_authority_on_the_computers_list() {
         return;
     }
     let mut server = Server::start(&authority).await;
-    let request = common::client().get(format!("https://{}/", server.address));
+    let request = http::client().get(format!("https://{}/", server.address));
     assert_eq!(request.send().await.unwrap().status(), 200);
     assert!(server.accepted().await);
 }

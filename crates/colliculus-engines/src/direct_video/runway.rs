@@ -1,8 +1,5 @@
 use super::Vendor;
-use crate::{
-    engine::{visual::invalid_request, EngineFailure},
-    openai::common::Outcome,
-};
+use crate::engine::{common::Outcome, visual::invalid_request, EngineFailure};
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass},
     jobs::VideoInput,

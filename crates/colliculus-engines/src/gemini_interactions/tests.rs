@@ -1,9 +1,19 @@
 use super::*;
 use crate::{
-    engine::{EngineCredential, InvalidKeyRule},
+    engine::{
+        http::{
+            tests::{announced, endless_after, in_time},
+            VIDEO_BYTES, VIDEO_JSON_BYTES,
+        },
+        visual::mp4_metadata,
+        EngineCredential, InvalidKeyRule,
+    },
     openai::tests::{assert_failure, billed},
 };
-use cortexkit_role_media::{describe::LatencyClass, jobs::SubmitRequest};
+use cortexkit_role_media::{
+    describe::LatencyClass,
+    jobs::{JobOutput, SubmitRequest},
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -319,6 +329,159 @@ async fn same_origin_result_fetch_retains_base_prefix_and_authentication() {
     for sent in server.received_requests().await.unwrap() {
         assert!(sent.url.path().starts_with("/prefix-x/"));
         assert!(sent.headers["x-goog-api-key"].as_bytes() == (65..81).collect::<Vec<u8>>());
+    }
+}
+
+#[tokio::test]
+async fn a_video_over_its_limit_is_refused_and_keeps_the_usage_known_before() {
+    let id = "x-goog-request-id: vendor-video-2\r\n";
+    // In a poll reply, and as a file to download.
+    let polled = endless_after(
+        |_| {
+            vec![
+                json!({"id":"clip-1_A", "status":"in_progress", "usage":{"total_input_tokens":11}}),
+            ]
+        },
+        announced(VIDEO_JSON_BYTES, id),
+    )
+    .await;
+    let downloaded = endless_after(
+        |origin| {
+            let mut body = completed();
+            body["steps"][0]["content"][1] = json!({"type":"video","mime_type":"video/mp4",
+                "uri":format!("{origin}/files/clip:download")});
+            vec![body]
+        },
+        announced(VIDEO_BYTES, id),
+    )
+    .await;
+    for ((origin, server), usage) in [
+        (polled, json!([billed("input", "token", "11")])),
+        (downloaded, expected_usage()),
+    ] {
+        let report = in_time(
+            GeminiInteractions::new()
+                .with_poll_interval(Duration::from_millis(1))
+                .run(request(&origin)),
+        )
+        .await
+        .unwrap();
+        assert_failure(&report, common::Outcome::MalformedReply, None, None);
+        assert_eq!(serde_json::to_value(report.measurements).unwrap(), usage);
+        in_time(server).await.unwrap();
+    }
+}
+
+/// Where each track's box starts in the MP4.
+fn tracks(bytes: &[u8]) -> Vec<usize> {
+    fn boxes(bytes: &[u8], mut at: usize, end: usize, wanted: &[u8]) -> Vec<(usize, usize)> {
+        let mut found = vec![];
+        while at < end {
+            let length = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if &bytes[at + 4..at + 8] == wanted {
+                found.push((at, at + length));
+            }
+            at += length;
+        }
+        found
+    }
+    let (movie, end) = boxes(bytes, 0, bytes.len(), b"moov")[0];
+    boxes(bytes, movie + 8, end, b"trak")
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_video_asked_for_without_sound_has_its_audio_track_taken_out_of_play() {
+    use symphonia::core::{
+        formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+    };
+    // One second each of black pictures and a tone, made with ffmpeg.
+    let clip = include_bytes!("../../tests/fixtures/media/clip.mp4");
+    let sounds = |bytes: Vec<u8>| {
+        let source =
+            MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+        symphonia::default::get_probe()
+            .format(
+                &Hint::new(),
+                source,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .unwrap()
+            .format
+            .tracks()
+            .iter()
+            .filter(|track| track.codec_params.sample_rate.is_some())
+            .count()
+    };
+    let tracks = tracks(clip);
+    assert_eq!(tracks.len(), 2);
+    // ffmpeg writes the pictures first.
+    let audio_at = tracks[1];
+    assert_eq!(sounds(clip.to_vec()), 1);
+    for (audio, silent) in [(Some(false), true), (Some(true), false), (None, false)] {
+        let mut body = completed();
+        body["steps"][0]["content"][1]["data"] = json!(STANDARD.encode(clip));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let mut input = request(&server.uri());
+        let JobInput::Video(video) = &mut input.request.input else {
+            unreachable!()
+        };
+        video.audio = audio;
+        let report = GeminiInteractions::new().run(input).await.unwrap();
+        let JobOutput::Video(output) = report.outcome.unwrap() else {
+            panic!("expected video")
+        };
+        cortexkit_role_media::jobs::check_video_output(&output).unwrap();
+        let bytes = STANDARD
+            .decode(output.video.data.as_ref().unwrap())
+            .unwrap();
+        let mut expected = clip.to_vec();
+        if silent {
+            expected[audio_at + 4..audio_at + 8].copy_from_slice(b"free");
+        }
+        assert!(bytes == expected, "audio: {audio:?}");
+        assert_eq!(sounds(bytes), usize::from(!silent));
+        assert_eq!(
+            (output.video.width, output.video.height),
+            (Some(16), Some(16))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_video_that_cannot_be_walked_is_refused_rather_than_delivered_with_sound() {
+    let clip = include_bytes!("../../tests/fixtures/media/clip.mp4");
+    // Bytes behind the last box that aren't a box.
+    let trailing = [&clip[..], b"\0\0\0\x04junk"].concat();
+    for (audio, refused) in [(false, true), (true, false)] {
+        let mut body = completed();
+        body["steps"][0]["content"][1]["data"] = json!(STANDARD.encode(&trailing));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let mut input = request(&server.uri());
+        let JobInput::Video(video) = &mut input.request.input else {
+            unreachable!()
+        };
+        video.audio = Some(audio);
+        let report = GeminiInteractions::new().run(input).await.unwrap();
+        assert_eq!(report.outcome.is_err(), refused);
+        if refused {
+            assert_failure(&report, common::Outcome::MalformedReply, None, None);
+        }
+        assert_eq!(
+            serde_json::to_value(report.measurements).unwrap(),
+            expected_usage()
+        );
     }
 }
 

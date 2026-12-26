@@ -22,8 +22,12 @@ use super::{
     LiveEvent, LiveSender, OpenaiLive, OpenaiLiveEngine, MODEL, SESSION_ID_MAX,
 };
 use crate::{
-    engine::{http::bounded_bytes, ClassifiedOutcome as Outcome, EngineCredential, EngineFailure},
-    openai::{common, error_outcome},
+    engine::{
+        common,
+        http::{bounded_bytes, ERROR_BYTES},
+        ClassifiedOutcome as Outcome, EngineCredential, EngineFailure,
+    },
+    openai::error_outcome,
     tls::{self, Socket},
 };
 
@@ -156,7 +160,7 @@ impl OpenaiLiveEngine for OpenaiLive {
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(common::seconds_to_ms);
-            let bytes = bounded_bytes(response, MAX_REPLY_BYTES)
+            let bytes = bounded_bytes(response, ERROR_BYTES)
                 .await
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

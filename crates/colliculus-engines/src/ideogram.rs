@@ -2,8 +2,7 @@
 
 use crate::{
     direct_image::{self, asset_failure as failure, ImageHttp},
-    engine::{visual::invalid_request, Engine, EngineReport, EngineRequest},
-    openai::common::Outcome,
+    engine::{common::Outcome, visual::invalid_request, Engine, EngineReport, EngineRequest},
     rows::Family,
 };
 use async_trait::async_trait;

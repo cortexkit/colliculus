@@ -1,15 +1,19 @@
 //! Transcription and video generation through Gemini Interactions.
 
 use crate::{
-    engine::{visual::mp4_metadata, Engine, EngineReport, EngineRequest},
+    engine::{
+        common,
+        http::{self, Collected},
+        visual::{mute_mp4, video_output},
+        Engine, EngineReport, EngineRequest,
+    },
     gemini,
-    openai::common,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
-    jobs::{JobInput, JobOutput, VideoOutput},
+    jobs::JobInput,
     usage::Measurement,
 };
 use reqwest::{Client, RequestBuilder, Url};
@@ -35,7 +39,7 @@ impl Default for GeminiInteractions {
 impl GeminiInteractions {
     pub fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(5),
         }
@@ -105,27 +109,20 @@ impl GeminiInteractions {
             Ok(response) => response,
             Err(_) => return Ok(Err(report(request, common::Outcome::Unavailable, None))),
         };
-        let status = response.status();
-        let headers = response.headers().clone();
-        let request_id = headers
-            .get("x-goog-request-id")
-            .or_else(|| headers.get("x-request-id"))
-            .and_then(|id| id.to_str().ok())
-            .map(str::to_owned);
-        let bytes = match response.bytes().await {
+        let Collected {
+            status,
+            headers,
+            bytes,
+        } = http::collect(response, http::VIDEO_BYTES).await;
+        let bytes = match bytes {
             Ok(bytes) => bytes,
-            Err(_) => return Ok(Err(report(request, common::Outcome::Unavailable, None))),
+            Err(outcome) => return Ok(Err(report(request, outcome, None))),
         };
         if !status.is_success() {
-            let reply = common::Reply {
-                status,
-                headers,
-                body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-                request_id,
-            };
+            let reply = http::Reply::from_error(status, headers, bytes);
             return Ok(Err(gemini::classify_error(request, &reply, FAILURE)));
         }
-        Ok(Ok(bytes.to_vec()))
+        Ok(Ok(bytes))
     }
 }
 
@@ -140,13 +137,18 @@ impl Engine for GeminiInteractions {
             return self.run_transcribe(request).await;
         }
         let body = Self::body(&request)?;
+        let silent = matches!(
+            &request.request.input,
+            JobInput::Video(input) if input.audio == Some(false)
+        );
         let mut builder = self.client.post(&request.url).json(&body);
         let mut measurements = Vec::new();
         let mut vendor_id = None;
         let mut interaction_id = None::<String>;
         loop {
-            let reply = match common::receive(
+            let reply = match http::receive(
                 self.authenticated(builder, &request)?,
+                http::VIDEO_JSON_BYTES,
                 request.decoded_duration_ms,
                 FAILURE,
             )
@@ -240,16 +242,16 @@ impl Engine for GeminiInteractions {
                             } else {
                                 None
                             };
-                            if let Some((bytes, (width, height, duration))) = bytes
-                                .as_deref()
-                                .and_then(|bytes| mp4_metadata(bytes).map(|m| (bytes, m)))
-                            {
-                                let media = common::inline_media("video/mp4", bytes)
-                                    .with_width(width)
-                                    .with_height(height)
-                                    .with_duration_ms(duration);
+                            // Google's model always makes sound and has no switch for it.
+                            let output = bytes.and_then(|mut bytes| {
+                                if silent {
+                                    mute_mp4(&mut bytes)?;
+                                }
+                                video_output(&bytes)
+                            });
+                            if let Some(output) = output {
                                 return Ok(common::success_report(
-                                    JobOutput::Video(VideoOutput::new(media)),
+                                    output,
                                     measurements,
                                     id,
                                     request.decoded_duration_ms,

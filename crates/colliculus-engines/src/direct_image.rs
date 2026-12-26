@@ -2,12 +2,11 @@
 
 use crate::{
     engine::{
-        http::{bounded_bytes, https_url},
-        visual::billed,
+        common::{self, Outcome},
+        http::{self, bounded_bytes, https_url, ERROR_BYTES, IMAGE_BYTES, TEXT_BYTES},
+        visual::{billed, decoded_image},
         EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
-    gemini::decoded_image,
-    openai::common::{self, Outcome},
     rows::{price_selectors, Family},
 };
 use cortexkit_role_media::{
@@ -19,10 +18,6 @@ use cortexkit_role_media::{
 use reqwest::{header::RETRY_AFTER, Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use std::time::Duration;
-
-const MAX_REPLY_BYTES: usize = 1024 * 1024;
-const MAX_ERROR_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum ReplyContract {
@@ -54,7 +49,7 @@ pub(crate) struct ImageHttp {
 impl Default for ImageHttp {
     fn default() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(1),
             #[cfg(test)]
@@ -111,7 +106,7 @@ impl ImageHttp {
             body,
             credential,
             ReplyContract::BriaIdeogram,
-            (expected, MAX_REPLY_BYTES),
+            (expected, TEXT_BYTES),
             billing_refusal,
         )
         .await
@@ -187,9 +182,7 @@ impl ImageHttp {
         if response.status() != StatusCode::OK {
             return Err(failure(Outcome::Unavailable));
         }
-        bounded_bytes(response, MAX_IMAGE_BYTES)
-            .await
-            .map_err(failure)
+        bounded_bytes(response, IMAGE_BYTES).await.map_err(failure)
     }
 }
 
@@ -211,7 +204,7 @@ async fn classify(
         400..=499 => {
             // Error envelopes can echo the text or the key. Use the body only
             // to classify the failure; never put its contents into the report.
-            let body = bounded_bytes(response, MAX_ERROR_BYTES)
+            let body = bounded_bytes(response, ERROR_BYTES)
                 .await
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())

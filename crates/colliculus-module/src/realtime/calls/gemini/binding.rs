@@ -7,7 +7,6 @@ use cortexkit_role_routing::observe::AccountObserveRequest;
 use std::sync::Arc;
 
 impl Calls {
-    #[allow(dead_code)] // Used when the Gemini token path is dispatched.
     pub(in crate::realtime::calls) fn persist_gemini_pass(
         &self,
         record_id: &str,
@@ -18,7 +17,6 @@ impl Calls {
         self.store.record_gemini_pass(record_id, pass, self.now())
     }
 
-    #[allow(dead_code)] // Used when the Gemini pending end is dispatched.
     pub(in crate::realtime::calls) fn end_gemini_pending(
         self: &Arc<Self>,
         record_id: &str,
@@ -40,7 +38,6 @@ impl Calls {
         Ok(())
     }
 
-    #[allow(dead_code)] // Startup dispatch selects the pending Gemini path.
     pub(in crate::realtime::calls) fn recover_gemini_pending(
         self: &Arc<Self>,
         record: Record,

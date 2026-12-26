@@ -1,9 +1,12 @@
 //! Fish Audio S3 Pro speech synthesis over the inline HTTP endpoint.
 
 use crate::{
-    engine::{Engine, EngineReport, EngineRequest},
-    inline_speech::{self, AudioFormat, InlineSpeech, MAX_AUDIO_BYTES, WAV},
-    openai::common,
+    engine::{
+        common,
+        http::{bounded_bytes, SPEECH_BYTES},
+        Engine, EngineReport, EngineRequest,
+    },
+    inline_speech::{self, AudioFormat, InlineSpeech, WAV},
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -67,7 +70,9 @@ impl Engine for FishAudio {
                 )
                 .await?;
             // The TTS schema documents inline bytes but not a response MIME.
-            let bytes = inline_speech::bounded_bytes(response, MAX_AUDIO_BYTES).await?;
+            let bytes = bounded_bytes(response, SPEECH_BYTES)
+                .await
+                .map_err(inline_speech::failure)?;
             format.check(&bytes)?;
             Ok(JobOutput::Synthesize(SynthesizeOutput::new(
                 common::inline_media(format.mime(), &bytes),

@@ -1,8 +1,9 @@
 //! HTTP synthesis routes that return audio in the POST response.
 
-use crate::{
-    engine::{EngineCredential, EngineFailure},
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::{self, bounded_bytes},
+    EngineCredential, EngineFailure,
 };
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
@@ -17,8 +18,6 @@ use std::time::Duration;
 
 const FAILURE: &str = "speech provider did not return usable audio";
 pub(crate) const WAV: &str = "audio/wav";
-pub(crate) const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ERROR_BYTES: usize = 64 * 1024;
 
 pub(crate) struct InlineSpeech {
     client: Client,
@@ -30,7 +29,7 @@ pub(crate) struct InlineSpeech {
 impl Default for InlineSpeech {
     fn default() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             #[cfg(test)]
             mock_origin: None,
@@ -63,7 +62,9 @@ impl InlineSpeech {
         {
             return Err(failure(Outcome::MalformedReply));
         }
-        let bytes = bounded_bytes(response, MAX_AUDIO_BYTES).await?;
+        let bytes = bounded_bytes(response, http::SPEECH_BYTES)
+            .await
+            .map_err(failure)?;
         AudioFormat::Wav.check(&bytes)?;
         Ok(bytes)
     }
@@ -249,7 +250,7 @@ async fn classify(
         429 => Outcome::RateLimited,
         408 => Outcome::Unavailable,
         status @ 400..=499 => {
-            let body = bounded_bytes(response, MAX_ERROR_BYTES)
+            let body = bounded_bytes(response, http::ERROR_BYTES)
                 .await
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -264,30 +265,6 @@ async fn classify(
         _ => Outcome::Unavailable,
     };
     common::failure(outcome, None, retry_after_ms, FAILURE)
-}
-
-pub(crate) async fn bounded_bytes(
-    mut response: Response,
-    cap: usize,
-) -> Result<Vec<u8>, EngineFailure> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > cap as u64)
-    {
-        return Err(failure(Outcome::MalformedReply));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| failure(Outcome::Unavailable))?
-    {
-        if chunk.len() > cap - bytes.len() {
-            return Err(failure(Outcome::MalformedReply));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

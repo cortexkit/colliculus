@@ -1,8 +1,9 @@
 //! Transport and reply helpers for direct, non-streaming transcription APIs.
 
-use crate::{
-    engine::{http::bounded_bytes, CancelError, EngineCredential, EngineFailure, EngineReport},
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::{self, bounded_bytes, ERROR_BYTES, TEXT_BYTES},
+    CancelError, EngineCredential, EngineFailure, EngineReport,
 };
 use cortexkit_role_media::{
     bias::BiasApplied,
@@ -17,12 +18,6 @@ use reqwest::{
 use serde_json::Value;
 use std::time::Duration;
 
-const MAX_JSON_BYTES: usize = 1024 * 1024;
-const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
-// Completed replies can contain word alignments for hours of audio, even when
-// the adapter only consumes the transcript text.
-const MAX_TRANSCRIPT_JSON_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Clone)]
 pub(crate) struct Transport {
     client: Client,
@@ -35,7 +30,7 @@ pub(crate) struct Transport {
 impl Transport {
     pub(crate) fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(1),
             #[cfg(test)]
@@ -93,11 +88,11 @@ impl Transport {
             .map_err(send_failure)?;
         let status = response.status();
         if status.is_success() {
-            return read_json(response, MAX_TRANSCRIPT_JSON_BYTES).await;
+            return read_json(response, TEXT_BYTES).await;
         }
         let retry = retry_after_ms(&response);
         // Match documented evidence without putting the vendor's error text in the report.
-        let body = read_json(response, MAX_JSON_BYTES)
+        let body = read_json(response, ERROR_BYTES)
             .await
             .unwrap_or(Value::Null);
         let status = status.as_u16();
@@ -136,7 +131,7 @@ impl Transport {
             .await
             .map_err(send_failure)?;
         let response = check_status(response, expected, credential).await?;
-        read_json(response, MAX_JSON_BYTES).await
+        read_json(response, TEXT_BYTES).await
     }
 
     pub(crate) async fn transcript(
@@ -162,12 +157,8 @@ impl Transport {
         {
             return Err(failure(Outcome::MalformedReply));
         }
-        let text = String::from_utf8(
-            bounded_bytes(response, MAX_TEXT_BYTES)
-                .await
-                .map_err(failure)?,
-        )
-        .map_err(|_| failure(Outcome::MalformedReply))?;
+        let text = String::from_utf8(bounded_bytes(response, TEXT_BYTES).await.map_err(failure)?)
+            .map_err(|_| failure(Outcome::MalformedReply))?;
         if text.trim().is_empty() {
             return Err(failure(Outcome::EmptyResult));
         }
@@ -223,7 +214,7 @@ async fn check_status(
     }
     let outcome = match status.as_u16() {
         401 => {
-            let body = read_json(response, MAX_JSON_BYTES)
+            let body = read_json(response, ERROR_BYTES)
                 .await
                 .unwrap_or(Value::Null);
             if credential.invalid_key.matches(401, &body, false) {
@@ -314,14 +305,12 @@ pub(crate) fn credential(value: Option<EngineCredential>) -> Result<EngineCreden
 pub(crate) fn audio_part(mime: &str, media: Vec<u8>) -> Result<multipart::Part, Refusal> {
     let extension = match mime {
         "audio/aac" => "aac",
-        "audio/amr" => "amr",
         "audio/flac" => "flac",
         "audio/mp4" => "m4a",
         "video/mp4" => "mp4",
         "audio/mpeg" => "mp3",
         "audio/ogg" => "ogg",
         "audio/wav" => "wav",
-        "video/mpeg" => "mpeg",
         _ => return Err(common::invalid_input()),
     };
     multipart::Part::bytes(media)

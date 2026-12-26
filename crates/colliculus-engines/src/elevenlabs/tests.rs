@@ -300,6 +300,30 @@ async fn missing_or_invalid_billed_count_observes_unicode_scalars_including_spac
 }
 
 #[tokio::test]
+async fn speech_over_its_limit_is_refused_but_its_stated_price_is_kept() {
+    use crate::engine::http::{
+        tests::{announced, endless, in_time},
+        SPEECH_BYTES,
+    };
+    for (header, expected) in [
+        (
+            "request-id: request-1\r\ncharacter-cost: 7\r\n",
+            Some(measurement("7", Measure::Billed, Source::VendorReply)),
+        ),
+        ("request-id: request-1\r\n", None),
+    ] {
+        let (origin, server) = endless(announced(SPEECH_BYTES, header)).await;
+        let report = in_time(Elevenlabs::new().run(request(&origin, "audio/wav")))
+            .await
+            .unwrap();
+        assert_eq!(report.measurements, expected);
+        assert_eq!(report.vendor_request_id.as_deref(), Some("request-1"));
+        assert_failure(report, Outcome::MalformedReply, None, None);
+        in_time(server).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn zero_billed_characters_is_not_missing_usage() {
     let vendor = MockServer::start().await;
     Mock::given(any())

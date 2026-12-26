@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use crate::{
     engine::{
+        http,
         stream::{
             StreamEngine, StreamEngineReport, StreamEngineRequest, StreamSession, StreamUpdate,
         },
@@ -185,8 +186,7 @@ async fn read_frame(socket: &mut Socket) -> Result<serde_json::Value, EngineFail
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => {
-                return common::exact_json(text.as_bytes())
-                    .map_err(|_| failure(Outcome::MalformedReply, None))
+                return http::exact_json(text).ok_or_else(|| failure(Outcome::MalformedReply, None))
             }
             Some(Ok(Message::Close(frame))) => {
                 tracing::warn!(

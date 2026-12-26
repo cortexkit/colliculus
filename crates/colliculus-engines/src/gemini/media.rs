@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::visual::decoded_image;
 use cortexkit_role_media::{
     jobs::{ImageOutput, JobInput, JobOutput, SynthesizeOutput},
     objects::MediaValue,
@@ -9,8 +10,8 @@ const SYNTHESIS_FAILURE: &str = "speech provider did not return usable audio";
 const IMAGE_FAILURE: &str = "image provider did not return usable images";
 
 impl Gemini {
-    fn media_body(&self, request: &EngineRequest) -> Result<(Value, &'static str), Refusal> {
-        let (text, mut config, message) = match &request.request.input {
+    fn media_body(&self, request: &EngineRequest) -> Result<(Value, &'static str, usize), Refusal> {
+        let (text, mut config, message, limit) = match &request.request.input {
             JobInput::Synthesize(input) => (
                 &input.text,
                 json!({
@@ -18,6 +19,7 @@ impl Gemini {
                     "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": input.voice}}}
                 }),
                 SYNTHESIS_FAILURE,
+                http::SPEECH_BYTES,
             ),
             JobInput::Image(input) => {
                 let ratio = input
@@ -41,6 +43,7 @@ impl Gemini {
                     &input.prompt,
                     json!({"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}),
                     IMAGE_FAILURE,
+                    http::IMAGE_BYTES,
                 )
             }
             _ => return Err(common::invalid_input()),
@@ -51,11 +54,12 @@ impl Gemini {
         Ok((
             json!({"contents": [{"role": "user", "parts": [{"text": text}]}], "generationConfig": config}),
             message,
+            limit,
         ))
     }
 
     pub(super) async fn run_media(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
-        let (body, message) = self.media_body(&request)?;
+        let (body, message, limit) = self.media_body(&request)?;
         let mut builder = self
             .client
             .post(&request.url)
@@ -64,7 +68,8 @@ impl Gemini {
         if let Some(credential) = &request.credential {
             builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
-        let reply = match common::receive(builder, request.decoded_duration_ms, message).await {
+        let reply = match http::receive(builder, limit, request.decoded_duration_ms, message).await
+        {
             Ok(reply) => reply,
             Err(report) => return Ok(*report),
         };
@@ -75,7 +80,7 @@ impl Gemini {
     }
 }
 
-fn media_report(request: &EngineRequest, reply: common::Reply, message: &str) -> EngineReport {
+fn media_report(request: &EngineRequest, reply: http::Reply, message: &str) -> EngineReport {
     let (measurements, malformed_usage) = measurements(&reply.body["usageMetadata"]);
     let blocked = common::provider_code(reply.body.pointer("/promptFeedback/blockReason"));
     let finish = common::provider_code(reply.body.pointer("/candidates/0/finishReason"));
@@ -201,26 +206,6 @@ fn decode_output(request: &EngineRequest, reply: &Value) -> Result<JobOutput, co
     }
 }
 
-pub(crate) fn decoded_image(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
-    let (width, height) = match mime {
-        "image/png" if bytes.get(..16)? == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" => (
-            u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
-            u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
-        ),
-        "image/jpeg" => jpeg_dimensions(bytes)?,
-        "image/webp" => webp_dimensions(bytes)?,
-        _ => return None,
-    };
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(
-        common::inline_media(mime, bytes)
-            .with_width(u64::from(width))
-            .with_height(u64::from(height)),
-    )
-}
-
 fn audio(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
     let mut parts = mime.split(';').map(str::trim);
     let kind = parts.next()?;
@@ -242,65 +227,6 @@ fn audio(mime: &str, bytes: &[u8]) -> Option<MediaValue> {
     }
     // The documented PCM is mono, 16-bit; its rate belongs to the reply, not a default.
     let rate = rate?;
-    let wav = common::pcm_wav(bytes, rate, 1, 16)?;
+    let wav = common::pcm_wav(bytes, rate)?;
     Some(common::inline_media("audio/wav", &wav))
-}
-
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.get(..2)? != [0xff, 0xd8] {
-        return None;
-    }
-    let mut position = 2;
-    while bytes.get(position) == Some(&0xff) {
-        while bytes.get(position) == Some(&0xff) {
-            position += 1;
-        }
-        let marker = *bytes.get(position)?;
-        position += 1;
-        if matches!(marker, 0xd9 | 0xda) {
-            return None;
-        }
-        if matches!(marker, 0x01 | 0xd0..=0xd7) {
-            continue;
-        }
-        let length =
-            u16::from_be_bytes(bytes.get(position..position + 2)?.try_into().ok()?) as usize;
-        if length < 2 {
-            return None;
-        }
-        let segment = bytes.get(position..position + length)?;
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            return Some((
-                u32::from(u16::from_be_bytes(segment.get(5..7)?.try_into().ok()?)),
-                u32::from(u16::from_be_bytes(segment.get(3..5)?.try_into().ok()?)),
-            ));
-        }
-        position += length;
-    }
-    None
-}
-
-fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WEBP" {
-        return None;
-    }
-    match bytes.get(12..16)? {
-        b"VP8X" => {
-            let width = bytes.get(24..27)?;
-            let height = bytes.get(27..30)?;
-            Some((
-                u32::from_le_bytes([width[0], width[1], width[2], 0]) + 1,
-                u32::from_le_bytes([height[0], height[1], height[2], 0]) + 1,
-            ))
-        }
-        b"VP8L" if *bytes.get(20)? == 0x2f => {
-            let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
-            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
-        }
-        b"VP8 " if bytes.get(23..26)? == [0x9d, 0x01, 0x2a] => Some((
-            u32::from(u16::from_le_bytes(bytes.get(26..28)?.try_into().ok()?) & 0x3fff),
-            u32::from(u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?) & 0x3fff),
-        )),
-        _ => None,
-    }
 }

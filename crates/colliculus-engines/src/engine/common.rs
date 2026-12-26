@@ -1,5 +1,7 @@
-pub(crate) use crate::engine::ClassifiedOutcome as Outcome;
-use crate::engine::{EngineCredential, EngineFailure, EngineReport, EngineRequest};
+//! Request and report pieces that every vendor family shares.
+
+pub(crate) use super::ClassifiedOutcome as Outcome;
+use super::{EngineCredential, EngineFailure, EngineReport, EngineRequest};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub(crate) use cortexkit_role_media::usage::{MeasurementRole as Role, Unit};
 use cortexkit_role_media::{
@@ -8,21 +10,10 @@ use cortexkit_role_media::{
     objects::MediaValue,
     usage::{decimal_is_valid, Measure, Measurement, Source},
 };
-use reqwest::{
-    header::{HeaderMap, HeaderValue},
-    Client, RequestBuilder, StatusCode,
-};
+use reqwest::header::HeaderValue;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-
-pub(crate) fn client() -> Client {
-    // Redirects must not forward an attempt's authentication to another endpoint.
-    crate::tls::http_client()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("HTTP client initialization")
-}
 
 pub(crate) fn invalid_input() -> Refusal {
     Refusal::new(
@@ -118,104 +109,7 @@ pub(crate) fn error_report(
     )
 }
 
-pub(crate) struct Reply {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub body: Value,
-    pub request_id: Option<String>,
-}
-
-pub(crate) async fn receive(
-    builder: RequestBuilder,
-    duration: u64,
-    message: &str,
-) -> Result<Reply, Box<EngineReport>> {
-    let response = builder.send().await.map_err(|_| {
-        Box::new(error_report(
-            Outcome::Unavailable,
-            None,
-            None,
-            None,
-            duration,
-            message,
-        ))
-    })?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let request_id = headers
-        .get("x-request-id")
-        .or_else(|| headers.get("x-goog-request-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let bytes = response.bytes().await.map_err(|_| {
-        Box::new(error_report(
-            Outcome::Unavailable,
-            None,
-            None,
-            request_id.clone(),
-            duration,
-            message,
-        ))
-    })?;
-    let body = match exact_json(&bytes) {
-        Ok(body) => body,
-        Err(_) if !status.is_success() => Value::Null,
-        Err(_) => {
-            return Err(Box::new(error_report(
-                Outcome::MalformedReply,
-                None,
-                None,
-                request_id,
-                duration,
-                message,
-            )))
-        }
-    };
-    Ok(Reply {
-        status,
-        headers,
-        body,
-        request_id,
-    })
-}
-
-// Preserve numeric lexemes for usage: serde_json's default floating-point representation
-// can round a vendor's decimal quantity. Validate first, then quote only unquoted numbers.
-pub(crate) fn exact_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
-    serde_json::from_slice::<Value>(bytes)?;
-    let mut output = Vec::with_capacity(bytes.len());
-    let (mut i, mut quoted, mut escaped) = (0, false, false);
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if quoted {
-            output.push(byte);
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-            i += 1;
-        } else if byte == b'-' || byte.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-            {
-                i += 1;
-            }
-            output.extend_from_slice(b"{\"numeric_lexeme\":\"");
-            output.extend_from_slice(&bytes[start..i]);
-            output.extend_from_slice(b"\"}");
-        } else {
-            quoted = byte == b'"';
-            output.push(byte);
-            i += 1;
-        }
-    }
-    serde_json::from_slice(&output)
-}
-
+/// A number from `http::exact_json` as a contract quantity.
 pub(crate) fn quantity(value: &Value) -> Option<String> {
     let text = value.get("numeric_lexeme")?.as_str()?;
     let (coefficient, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
@@ -355,7 +249,6 @@ pub(crate) fn transcribe_report(
 
 // Generation adapters share these builders so integrity metadata describes the
 // decoded bytes, not their base64 representation or the vendor's headers.
-#[allow(dead_code)]
 pub(crate) fn inline_media(mime: &str, bytes: &[u8]) -> MediaValue {
     MediaValue::new(
         mime.into(),
@@ -365,45 +258,29 @@ pub(crate) fn inline_media(mime: &str, bytes: &[u8]) -> MediaValue {
     .with_data(STANDARD.encode(bytes))
 }
 
-/// Wrap PCM without resampling; the caller supplies the source audio's format.
-#[allow(dead_code)]
-pub(crate) fn pcm_wav(
-    pcm: &[u8],
-    sample_rate: u32,
-    channels: u16,
-    bits_per_sample: u16,
-) -> Option<Vec<u8>> {
-    if sample_rate == 0
-        || channels == 0
-        || bits_per_sample == 0
-        || !bits_per_sample.is_multiple_of(8)
-    {
+/// Wrap mono 16-bit PCM without resampling; the caller supplies its sample rate.
+pub(crate) fn pcm_wav(pcm: &[u8], sample_rate: u32) -> Option<Vec<u8>> {
+    const FRAME_BYTES: u16 = 2;
+    if sample_rate == 0 || !pcm.len().is_multiple_of(usize::from(FRAME_BYTES)) {
         return None;
     }
-    let block_align = channels.checked_mul(bits_per_sample / 8)?;
-    if !pcm.len().is_multiple_of(usize::from(block_align)) {
-        return None;
-    }
-    let byte_rate = sample_rate.checked_mul(u32::from(block_align))?;
+    let byte_rate = sample_rate.checked_mul(u32::from(FRAME_BYTES))?;
     let data_len = u32::try_from(pcm.len()).ok()?;
-    let riff_len = data_len.checked_add(36)?.checked_add(data_len % 2)?;
-    let mut wav = Vec::new();
+    let riff_len = data_len.checked_add(36)?;
+    let mut wav = Vec::with_capacity(pcm.len() + 44);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&riff_len.to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16_u32.to_le_bytes());
-    wav.extend_from_slice(&1_u16.to_le_bytes());
-    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // one channel
     wav.extend_from_slice(&sample_rate.to_le_bytes());
     wav.extend_from_slice(&byte_rate.to_le_bytes());
-    wav.extend_from_slice(&block_align.to_le_bytes());
-    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wav.extend_from_slice(&FRAME_BYTES.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
     wav.extend_from_slice(pcm);
-    if !data_len.is_multiple_of(2) {
-        wav.push(0);
-    }
     Some(wav)
 }
 

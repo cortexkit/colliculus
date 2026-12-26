@@ -4,10 +4,11 @@ mod prediction;
 
 use crate::{
     engine::{
+        common::Outcome,
+        http,
         visual::{billed, invalid_request, video_output},
         CancelSlot, Engine, EngineReport, EngineRequest,
     },
-    openai::common::{self, Outcome},
     rows::{price_selectors, Family},
 };
 use async_trait::async_trait;
@@ -38,7 +39,7 @@ impl Default for Replicate {
 impl Replicate {
     pub fn new() -> Self {
         Self {
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
             poll_interval: Duration::from_secs(1),
             #[cfg(test)]

@@ -1,21 +1,22 @@
 //! Gemini generateContent protocols for transcription and generated media.
 
-use crate::{
-    engine::{Engine, EngineReport, EngineRequest},
-    openai::common,
+use crate::engine::{
+    common,
+    http::{self, Base64},
+    Engine, EngineReport, EngineRequest,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::store::Migration;
 use cortexkit_role_media::errors::Refusal;
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 mod error;
 mod media;
 pub(crate) use error::classify_error;
-pub(crate) use media::decoded_image;
 
 #[cfg(test)]
 mod media_tests;
@@ -24,6 +25,33 @@ mod tests;
 
 pub fn migrations() -> &'static [Migration] {
     &[]
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscribeBody<'a> {
+    contents: [TranscribeContent<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct TranscribeContent<'a> {
+    role: &'static str,
+    parts: (Value, AudioPart<'a>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioPart<'a> {
+    inline_data: InlineData<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InlineData<'a> {
+    mime_type: &'a str,
+    data: Base64<'a>,
 }
 
 pub struct Gemini {
@@ -38,7 +66,7 @@ impl Gemini {
         Self {
             thinking_level: Some("low".into()),
             opaque_image_background: false,
-            client: common::client(),
+            client: http::client(),
             timeout: Duration::from_secs(300),
         }
     }
@@ -58,7 +86,7 @@ impl Gemini {
         self
     }
 
-    fn body(&self, request: &EngineRequest) -> Result<Value, Refusal> {
+    fn body<'a>(&self, request: &'a EngineRequest) -> Result<TranscribeBody<'a>, Refusal> {
         let input = common::input(request)?;
         let mut instruction =
             "Transcribe the audio. Return only the transcript, without commentary.".to_owned();
@@ -75,16 +103,24 @@ impl Gemini {
         // `minimal` is unsupported on Gemini 4, so keep thinkingLevel at low:
         // https://ai.google.dev/gemini-api/docs/thinking
         // Field names follow the generateContent REST reference (inlineData, mimeType).
-        let mut body = json!({
-            "contents": [{"role":"user", "parts": [
-                {"text":instruction},
-                {"inlineData":{"mimeType":input.audio.mime,"data":STANDARD.encode(&request.media)}}
-            ]}],
-        });
-        if let Some(level) = &self.thinking_level {
-            body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
-        }
-        Ok(body)
+        Ok(TranscribeBody {
+            contents: [TranscribeContent {
+                role: "user",
+                parts: (
+                    json!({"text": instruction}),
+                    AudioPart {
+                        inline_data: InlineData {
+                            mime_type: &input.audio.mime,
+                            data: Base64(&request.media),
+                        },
+                    },
+                ),
+            }],
+            generation_config: self
+                .thinking_level
+                .as_ref()
+                .map(|level| json!({"thinkingConfig": {"thinkingLevel": level}})),
+        })
     }
 }
 
@@ -108,16 +144,17 @@ impl Engine for Gemini {
             return self.run_media(request).await;
         }
         let body = self.body(&request)?;
-        let mut builder = self
-            .client
-            .post(&request.url)
-            .timeout(self.timeout)
-            .json(&body);
+        let mut builder = http::json_with_media(
+            self.client.post(&request.url).timeout(self.timeout),
+            &body,
+            &request.media,
+        );
         if let Some(credential) = &request.credential {
             builder = builder.header(&credential.auth.header, common::auth_header(credential)?);
         }
-        let reply = match common::receive(
+        let reply = match http::receive(
             builder,
+            http::TEXT_BYTES,
             request.decoded_duration_ms,
             common::TRANSCRIPTION_FAILURE,
         )

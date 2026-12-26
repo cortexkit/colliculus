@@ -1,11 +1,9 @@
 use super::{DirectVideo, Vendor};
-use crate::{
-    engine::{
-        http::{bounded_bytes, https_url},
-        visual::video_output,
-        CancelError, EngineCredential, EngineFailure, InvalidKeyRule,
-    },
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::{bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
+    visual::video_output,
+    CancelError, EngineCredential, EngineFailure, InvalidKeyRule,
 };
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
@@ -14,8 +12,6 @@ use cortexkit_role_media::{
 use reqwest::{header::RETRY_AFTER, Method, RequestBuilder, Response, Url};
 use serde_json::Value;
 
-const MAX_REPLY_BYTES: usize = 1024 * 1024;
-const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 const RUNWAY_RESULT_HOST: &str = "dnznrvs05pmza.cloudfront.net";
 const LTX_RESULT_HOST: &str = "storage.googleapis.com";
 
@@ -82,7 +78,7 @@ impl DirectVideo {
             })?;
         let status = response.status();
         if status.is_success() {
-            let bytes = bounded_bytes(response, MAX_REPLY_BYTES)
+            let bytes = bounded_bytes(response, TEXT_BYTES)
                 .await
                 .map_err(|outcome| self.vendor.failure(outcome, None))?;
             return serde_json::from_slice(&bytes)
@@ -98,7 +94,7 @@ impl DirectVideo {
         let evidence = if matches!(&credential.invalid_key, InvalidKeyRule::Vault(rule)
             if rule.status == status.as_u16() && rule.error_code.is_some())
         {
-            bounded_bytes(response, MAX_REPLY_BYTES)
+            bounded_bytes(response, ERROR_BYTES)
                 .await
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -153,7 +149,7 @@ impl DirectVideo {
         if !response.status().is_success() {
             return Err(self.vendor.failure(Outcome::Refused, None));
         }
-        let bytes = bounded_bytes(response, MAX_VIDEO_BYTES)
+        let bytes = bounded_bytes(response, VIDEO_BYTES)
             .await
             .map_err(|outcome| self.vendor.failure(outcome, None))?;
         video_output(&bytes).ok_or_else(malformed)

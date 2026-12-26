@@ -1,6 +1,10 @@
 use super::*;
+use crate::engine::http::Base64;
 use cortexkit_role_media::usage::{Measure, Source};
+use serde::Serialize;
 
+// The page also names raw A-law and mu-law only to say that they don't work:
+// https://ai.google.dev/gemini-api/docs/transcribe#supported-formats
 const FORMATS: &[&str] = &[
     "audio/wav",
     "audio/mp3",
@@ -12,8 +16,6 @@ const FORMATS: &[&str] = &[
     "audio/m4a",
     "audio/l16",
     "audio/opus",
-    "audio/alaw",
-    "audio/mulaw",
     "audio/webm",
 ];
 // Inline requests have a 100 MB payload limit. Base64 expands 70 MiB of audio
@@ -134,10 +136,27 @@ fn hint(language: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Serialize)]
+struct TranscribeBody<'a> {
+    model: String,
+    input: [AudioInput<'a>; 1],
+    generation_config: Value,
+}
+
+#[derive(Serialize)]
+struct AudioInput<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    mime_type: &'a str,
+    data: Base64<'a>,
+}
+
 impl GeminiInteractions {
-    fn transcribe_body(request: &EngineRequest) -> Result<Value, Refusal> {
+    fn transcribe_body(request: &EngineRequest) -> Result<TranscribeBody<'_>, Refusal> {
         let input = common::input(request)?;
-        if !FORMATS.contains(&input.audio.mime.as_str()) {
+        // Raw PCM needs its `rate` parameter; the other types come without any.
+        let kind = input.audio.mime.split(';').next().unwrap_or_default();
+        if !FORMATS.contains(&kind) {
             return Err(common::invalid_input());
         }
         if request.media.len() > MAX_INPUT_BYTES || request.decoded_duration_ms > MAX_DURATION_MS {
@@ -161,12 +180,15 @@ impl GeminiInteractions {
                 .map(|term| term.text.as_str())
                 .collect::<Vec<_>>());
         }
-        Ok(json!({
-            "model":format!("models/{}", request.request.model),
-            "input":[{"type":"audio", "mime_type":input.audio.mime,
-                "data":STANDARD.encode(&request.media)}],
-            "generation_config":{"transcription_config":config}
-        }))
+        Ok(TranscribeBody {
+            model: format!("models/{}", request.request.model),
+            input: [AudioInput {
+                kind: "audio",
+                mime_type: &input.audio.mime,
+                data: Base64(&request.media),
+            }],
+            generation_config: json!({"transcription_config": config}),
+        })
     }
 
     pub(super) async fn run_transcribe(
@@ -174,9 +196,10 @@ impl GeminiInteractions {
         request: EngineRequest,
     ) -> Result<EngineReport, Refusal> {
         let body = Self::transcribe_body(&request)?;
-        let builder = self.authenticated(self.client.post(&request.url).json(&body), &request)?;
-        let reply = match common::receive(
-            builder,
+        let builder = http::json_with_media(self.client.post(&request.url), &body, &request.media);
+        let reply = match http::receive(
+            self.authenticated(builder, &request)?,
+            http::TEXT_BYTES,
             request.decoded_duration_ms,
             common::TRANSCRIPTION_FAILURE,
         )

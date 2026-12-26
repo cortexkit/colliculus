@@ -1,10 +1,8 @@
 use super::Fal;
-use crate::{
-    engine::{
-        http::{bounded_bytes, https_url},
-        CancelError, CancelSlot, EngineCredential, EngineFailure,
-    },
-    openai::common::{self, Outcome},
+use crate::engine::{
+    common::{self, Outcome},
+    http::{bounded_bytes, collect, https_url, Collected, ERROR_BYTES, TEXT_BYTES},
+    CancelError, CancelSlot, EngineCredential, EngineFailure,
 };
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
@@ -16,7 +14,6 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const FAILURE: &str = "fal did not return a usable reply";
-const MAX_REPLY_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Ticket {
@@ -78,9 +75,12 @@ impl Fal {
                 )),
                 _ => failure(Outcome::Unavailable),
             })?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = match bounded_bytes(response, MAX_REPLY_BYTES).await {
+        let Collected {
+            status,
+            headers,
+            bytes,
+        } = collect(response, TEXT_BYTES).await;
+        let body = match bytes {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
             Err(outcome) if status.is_success() => return Err(failure(outcome)),
             Err(_) => Value::Null,
@@ -163,7 +163,7 @@ impl Fal {
         match response.status().as_u16() {
             200 | 202 => Ok(()),
             400 => {
-                let body = bounded_bytes(response, MAX_REPLY_BYTES)
+                let body = bounded_bytes(response, ERROR_BYTES)
                     .await
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());

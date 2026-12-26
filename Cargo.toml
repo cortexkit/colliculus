@@ -36,6 +36,7 @@ cortexkit-claustrum-client = "=0.21.0"
 # work without it.
 fusiform-protocol = { version = "=0.110.0", default-features = false }
 futures-util = "0.3"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 # No certificate list of its own: colliculus-engines passes the TLS settings, and
 # a client without them trusts nobody.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "json", "multipart", "socks"] }
@@ -50,7 +51,7 @@ subc-client-rs = "=0.49.2"
 subc-config = "=0.2.0"
 subc-jsonc = "=0.1.5"
 subc-protocol = "=0.40.0"
-symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "isomp4", "aac", "flac"] }
+symphonia = { version = "0.5", default-features = false, features = ["wav", "aiff", "pcm", "mp3", "isomp4", "aac", "flac", "ogg", "mkv"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
