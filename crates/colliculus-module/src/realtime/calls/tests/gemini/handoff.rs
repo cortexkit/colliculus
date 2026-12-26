@@ -1,6 +1,6 @@
 use super::{
     binding::binding,
-    front::{request, AGENT, CALL, PRINCIPAL},
+    front::{agent, request, AGENT, CALL, PRINCIPAL},
     reports::attach,
     token::{allow, TokenFixture},
     tools::runner,
@@ -352,7 +352,7 @@ async fn gemini_handoff_deadline_keeps_the_claim_while_delivery_retries_under_th
 
     // The fake runner accepts only after a front-pack read restores permission to send.
     calls
-        .gemini_front_pack(PRINCIPAL, LiveModel::Live1, AGENT, CALL)
+        .gemini_front_pack(PRINCIPAL, LiveModel::Live1, &agent(), CALL)
         .await
         .unwrap();
     assert_eq!(lease_reads(), before_renewal + 1);

@@ -32,7 +32,7 @@ use std::{
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 mod call_fork;
-mod claims;
+pub(crate) mod claims;
 mod front;
 mod gemini;
 mod handoffs;

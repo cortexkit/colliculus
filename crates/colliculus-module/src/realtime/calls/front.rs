@@ -6,7 +6,7 @@ use crate::peers::{
     runner::{RunnerClient, RunnerDescription, RunnerError},
     PeerError,
 };
-use colliculus_core::context::{ContextInputs, ContextService, HeadSession};
+use colliculus_core::context::{ContextInputs, ContextService, HeadSession, RegisteredAgent};
 use cortexkit_role_media::bias::{ContextAnswer, FrontPack};
 
 type RunnerFactory = dyn Fn(&HeadSession) -> RunnerClient + Send + Sync;
@@ -175,32 +175,28 @@ impl Calls {
         })
     }
 
+    /// The call's context, and the agent's name as that context gives it.
     pub(super) async fn front_context(
         &self,
         principal: &str,
-        agent_id: &str,
+        agent: &RegisteredAgent,
         call_id: &str,
     ) -> Result<(FrontPack, String), Refusal> {
         let inputs = self.front.as_ref().ok_or_else(unavailable)?;
         let pack = inputs
             .context
-            .front_for_call(principal, agent_id, call_id)
+            .front_for_call(principal, agent, call_id)
             .await
             .map_err(|_| unavailable())?;
         let ContextAnswer::Front(pack) = pack else {
             return Err(unavailable());
         };
-        let names = inputs
-            .directory
-            .registered_names()
-            .await
-            .map_err(|_| unavailable())?;
-        let agent = names
-            .agents
-            .into_iter()
-            .find(|agent| agent.agent_id == agent_id && !agent.display_name.is_empty())
-            .map_or_else(|| agent_id.to_owned(), |agent| agent.display_name);
-        Ok((pack, agent))
+        let name = if pack.persona.is_empty() {
+            agent.agent_id.clone()
+        } else {
+            pack.persona.clone()
+        };
+        Ok((pack, name))
     }
 
     pub(super) async fn end_fork(&self, fork: Option<Fork>) {

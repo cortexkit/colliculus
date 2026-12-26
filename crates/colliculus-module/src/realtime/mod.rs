@@ -7,7 +7,7 @@ mod lane;
 pub(crate) mod notice;
 mod observations;
 mod streams;
-pub(crate) use calls::reply::VoiceReply;
+pub(crate) use calls::{claims::TokenInput, reply::VoiceReply};
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};
@@ -16,7 +16,7 @@ pub use streams::{StreamCall, StreamEvents, StreamInputs, Streams};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use colliculus_core::realtime::Work;
+use colliculus_core::{context::RegisteredAgent, realtime::Work};
 use cortexkit_role_media::{
     errors::{self, routing_refusal_class, Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::TokenRequest,
@@ -25,10 +25,11 @@ use cortexkit_role_media::{
 /// Checks that must complete without routing admission, vendor work or writes.
 #[async_trait]
 pub trait TokenChecks: Send + Sync {
-    /// Admit only the agent's owner or a configured context reader, before any reads.
-    async fn authorize(&self, principal: &str, agent_id: &str) -> Result<(), Refusal>;
+    /// Admit only the agent's owner or a configured context reader, before any
+    /// reads. The agent's directory entry serves the whole request, so a call
+    /// reads the directory once.
+    async fn authorize(&self, principal: &str, agent_id: &str) -> Result<RegisteredAgent, Refusal>;
     async fn call_available(&self, principal: &str, call_id: &str) -> Result<(), Refusal>;
-    async fn members(&self, agent_id: &str) -> Result<(), Refusal>;
 }
 
 /// Recovers dictation and calls before callers are admitted. They keep their
@@ -58,13 +59,10 @@ pub struct UnavailableTokenChecks;
 
 #[async_trait]
 impl TokenChecks for UnavailableTokenChecks {
-    async fn authorize(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    async fn authorize(&self, _: &str, _: &str) -> Result<RegisteredAgent, Refusal> {
         Err(permanent("unknown_agent"))
     }
     async fn call_available(&self, _: &str, _: &str) -> Result<(), Refusal> {
-        Err(unsupported())
-    }
-    async fn members(&self, _: &str) -> Result<(), Refusal> {
         Err(unsupported())
     }
 }
@@ -82,16 +80,17 @@ pub fn check_local(
     Ok(())
 }
 
-/// Admit identity, call-id reuse and membership before engine or routing work.
+/// Admit identity, call-id reuse and members before engine or routing work, and
+/// answer the called agent's directory entry.
 pub async fn check_token(
     checks: &dyn TokenChecks,
     principal: &str,
     request: &TokenRequest,
-) -> Result<(), Refusal> {
-    checks.authorize(principal, &request.agent_id).await?;
+) -> Result<RegisteredAgent, Refusal> {
+    let agent = checks.authorize(principal, &request.agent_id).await?;
     checks.call_available(principal, &request.call_id).await?;
     check_token_members(request)?;
-    checks.members(&request.agent_id).await
+    Ok(agent)
 }
 
 /// A purpose the contract doesn't define is refused here, with the invalid

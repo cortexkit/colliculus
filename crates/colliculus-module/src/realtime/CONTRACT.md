@@ -204,7 +204,8 @@ the audio cap is on decoded data, not its base64 representation.
   cumulative counter increment or seq advance; the stream stays open and that
   seq may be retried with valid data. This is distinct from crossing a
   cumulative engine limit, which ends the stream (entry 9).
-- Token: admit owner/context readers first, otherwise `unknown_agent` without
+- Token: one directory read serves the whole request: it admits the agent, and
+  its entry names the agent in the call's context. Admit owner/context readers first, otherwise `unknown_agent` without
   any read/admission; then `call_id_reuse` for an ended call; then members
   (decision required, an unknown purpose names `purpose`, an unsupported model
   names `model`); then, on a repeat for a recorded call, another `model`,
@@ -310,8 +311,8 @@ the eight-frame window from zero (entry 5). Cumulative decoded bytes count again
 A frame crossing either cumulative limit is refused in its own audio reply,
 is not transcribed and ends the open request with
 `input_too_large {field: "audio", limit}` and prior finals. The limits count
-every accepted frame (`media.stream.limits`), and a frame ahead of a missing one
-is accepted when it is answered: its bytes count from then on, once. So a success
+every accepted frame (`media.stream.limits`) once, from its arrival, also a frame
+ahead of a missing one that is answered before its turn. So a success
 answer is never taken back, and the crossing frame can be the missing one, with
 the lower seq, when it no longer fits beside the frames already accepted. A frame
 that doesn't fit when it arrives keeps its reply until its turn: accepted frames

@@ -1,7 +1,7 @@
 use super::{permanent, TokenChecks};
 use async_trait::async_trait;
 use colliculus_core::{
-    context::{ContextInputs, CONTEXT_READERS},
+    context::{ContextInputs, RegisteredAgent, CONTEXT_READERS},
     realtime::RealtimeStore,
 };
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
@@ -42,12 +42,22 @@ impl DirectoryTokenChecks {
 
 #[async_trait]
 impl TokenChecks for DirectoryTokenChecks {
-    async fn authorize(&self, principal: &str, agent: &str) -> Result<(), Refusal> {
-        if self.admits(principal) {
-            self.members(agent).await
-        } else {
-            Err(permanent("unknown_agent"))
+    async fn authorize(&self, principal: &str, agent: &str) -> Result<RegisteredAgent, Refusal> {
+        if !self.admits(principal) {
+            return Err(permanent("unknown_agent"));
         }
+        let names = self.directory.registered_names().await.map_err(|_| {
+            Refusal::new(
+                "agent_directory_unavailable".into(),
+                "agent directory unavailable".into(),
+                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
+            )
+        })?;
+        names
+            .agents
+            .into_iter()
+            .find(|entry| entry.agent_id == agent)
+            .ok_or_else(|| permanent("unknown_agent"))
     }
     async fn call_available(&self, principal: &str, call: &str) -> Result<(), Refusal> {
         if self.store.retired_call(principal, call)?.is_some()
@@ -56,19 +66,5 @@ impl TokenChecks for DirectoryTokenChecks {
             return Err(permanent("call_id_reuse"));
         }
         Ok(())
-    }
-    async fn members(&self, agent: &str) -> Result<(), Refusal> {
-        let names = self.directory.registered_names().await.map_err(|_| {
-            Refusal::new(
-                "agent_directory_unavailable".into(),
-                "agent directory unavailable".into(),
-                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
-            )
-        })?;
-        if names.agents.iter().any(|entry| entry.agent_id == agent) {
-            Ok(())
-        } else {
-            Err(permanent("unknown_agent"))
-        }
     }
 }

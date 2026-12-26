@@ -62,16 +62,18 @@ pub trait ContextService: Send + Sync {
         Err(not_implemented("context.for_agent"))
     }
     /// The voice front's pack for one live call. The call's id is what admits
-    /// the board read, so a pack asked for without one has no board.
+    /// the board read, so a pack asked for without one has no board. `agent` is
+    /// the directory entry that the call's request was just checked against; the
+    /// directory isn't read again for its name.
     async fn front_for_call(
         &self,
         principal: &str,
-        agent_id: &str,
+        agent: &RegisteredAgent,
         _call_id: &str,
     ) -> Result<ContextAnswer, Refusal> {
         self.for_agent(
             principal,
-            ContextRequest::new(agent_id.to_owned(), PackPurpose::Front),
+            ContextRequest::new(agent.agent_id.clone(), PackPurpose::Front),
         )
         .await
     }
