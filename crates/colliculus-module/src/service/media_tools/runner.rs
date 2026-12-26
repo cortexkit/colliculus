@@ -3,18 +3,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    jobs::{EngineBinding, JobService, Jobs, ToolCall, ToolSubmission, TOOL_PRINCIPAL},
+    jobs::{EngineBinding, JobService, Jobs, ToolCall, ToolSubmission},
     objects::ObjectService,
     routing::{AdmissionWork, RoutingService},
 };
-use cortexkit_role_media::{
-    bias::MediaPrivacy,
-    jobs::{JobInput, JobOutput, ResultRequest},
-    objects::{verify_object, MediaValue, ReadRequest},
-    CHUNK_MAX,
-};
+use cortexkit_role_media::{bias::MediaPrivacy, jobs::JobInput};
 use cortexkit_role_routing::{
     ops::ROUTE_SELECT,
     select_engine::Privacy,
@@ -30,7 +24,6 @@ use super::{
     restart::Child,
     scope::ScopeError,
     store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
-    MediaKind,
 };
 use crate::{
     peers::{PeerError, RoutingClient},
@@ -51,7 +44,7 @@ enum Submission {
 pub(in crate::service) struct RunLane {
     pub(super) jobs: Arc<Jobs>,
     pub(super) managed: Arc<dyn JobService>,
-    objects: Arc<dyn ObjectService>,
+    pub(super) objects: Arc<dyn ObjectService>,
     selections: Mutex<HashMap<String, Selected>>,
 }
 
@@ -256,16 +249,18 @@ impl MediaTools {
                             continue;
                         }
                     }
-                    let output = lane.output(task.kind, id).await;
-                    let (mime, bytes) = match output {
-                        Ok(data) => data,
+                    let output = match lane.output(task.kind, id).await {
+                        Ok(output) => output,
                         Err(code) => {
                             self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
                                 .await?;
                             continue;
                         }
                     };
-                    match self.deliver_output(&mut task, index, &mime, &bytes).await {
+                    let delivered = self
+                        .deliver_output(&mut task, index, &output, &*lane.objects)
+                        .await;
+                    match delivered {
                         Ok(()) => {
                             self.release_output(task.positions()[index].client_job_id)
                                 .await;
@@ -273,10 +268,10 @@ impl MediaTools {
                         Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                         Err(ScopeError::Store(code)) => return Err(code),
                         Err(error) => {
-                            let code = if matches!(error, ScopeError::Unavailable) {
-                                Code::ScopeUnavailable
-                            } else {
-                                Code::ArtifactUnavailable
+                            let code = match error {
+                                ScopeError::Unavailable => Code::ScopeUnavailable,
+                                ScopeError::Unreadable => Code::EngineFailed,
+                                _ => Code::ArtifactUnavailable,
                             };
                             if retry_delivery(&error) && self.clock.now_ms() < deadline {
                                 self.position_mut(&mut task, index)?.delivery_retry = Some(code);
@@ -662,53 +657,6 @@ fn requirements(input: &JobInput) -> MediaRequirements {
     req
 }
 
-impl RunLane {
-    async fn output(&self, kind: MediaKind, job_id: String) -> Result<(String, Vec<u8>), Code> {
-        let result = self
-            .jobs
-            .result(TOOL_PRINCIPAL, ResultRequest::new(job_id))
-            .await
-            .map_err(|_| Code::EngineFailed)?;
-        let media = match (kind, result) {
-            (MediaKind::Image, JobOutput::Image(output)) if output.images.len() == 1 => {
-                output.images.into_iter().next()
-            }
-            (MediaKind::Video, JobOutput::Video(output)) => Some(output.video),
-            (MediaKind::Speech, JobOutput::Synthesize(output)) => Some(output.audio),
-            (MediaKind::Transcription, JobOutput::Transcribe(output)) => {
-                return Ok(("text/plain".into(), output.text.into_bytes()))
-            }
-            _ => None,
-        }
-        .ok_or(Code::EngineFailed)?;
-        self.read_media(media).await
-    }
-
-    async fn read_media(&self, media: MediaValue) -> Result<(String, Vec<u8>), Code> {
-        let mut bytes = Vec::new();
-        if let Some(inline) = media.data {
-            bytes = STANDARD.decode(inline).map_err(|_| Code::EngineFailed)?;
-        } else if let Some(id) = media.object_id {
-            while (bytes.len() as u64) < media.bytes {
-                let request = ReadRequest::new(id.clone(), bytes.len() as u64, CHUNK_MAX);
-                let part = self
-                    .objects
-                    .read_bytes(TOOL_PRINCIPAL, request)
-                    .await
-                    .map_err(|_| Code::EngineFailed)?;
-                if part.is_empty() {
-                    return Err(Code::EngineFailed);
-                }
-                bytes.extend(part);
-            }
-        } else {
-            return Err(Code::EngineFailed);
-        }
-        verify_object(&bytes, media.bytes, &media.sha256).map_err(|_| Code::EngineFailed)?;
-        Ok((media.mime, bytes))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,16 +669,18 @@ mod tests {
             media_tools::{
                 admission::{Inputs, Subject},
                 scope::ScopeDescription,
+                MediaKind,
             },
             Handler, Services,
         },
     };
     use async_trait::async_trait;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use colliculus_core::{
         budget::{Budget, Owner, Unanswered},
         clock::Clock,
         context::StubContext,
-        jobs::LaneOptions,
+        jobs::{LaneOptions, TOOL_PRINCIPAL},
         objects::{not_implemented, Objects},
         routing::{RoutingService, StubRouting},
         store::Store,
@@ -740,7 +690,9 @@ mod tests {
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
         errors::Refusal,
-        jobs::{ImageInput, ImageOutput},
+        jobs::{ImageInput, ImageOutput, JobOutput, TranscribeOutput},
+        objects::MediaValue,
+        CHUNK_MAX, MESSAGE_MAX,
     };
     use cortexkit_role_routing::{
         describe::RoleDescribe, select_engine::SelectedEngine, wire::reply_body,
@@ -1050,7 +1002,6 @@ mod tests {
 
         /// Finish the job with a result too large to stay inline.
         async fn done_with_file(&self, id: Uuid) -> Vec<u8> {
-            let (id, _) = self.jobs.lookup_tool_job(id).unwrap().unwrap();
             let bytes: Vec<u8> = (0..CHUNK_MAX + 1).map(|i| (i % 251) as u8).collect();
             let image = MediaValue::new(
                 "image/png".into(),
@@ -1058,17 +1009,43 @@ mod tests {
                 format!("{:x}", Sha256::digest(&bytes)),
             )
             .with_data(STANDARD.encode(&bytes));
+            self.done_with(id, JobOutput::Image(ImageOutput::new(vec![image])))
+                .await;
+            bytes
+        }
+
+        /// Finish the job the way an attempt does, which stores what is large.
+        async fn done_with(&self, id: Uuid, output: JobOutput) {
+            let (id, _) = self.jobs.lookup_tool_job(id).unwrap().unwrap();
             let output = self
                 .objects
-                .prepare_output(
-                    TOOL_PRINCIPAL,
-                    &id,
-                    JobOutput::Image(ImageOutput::new(vec![image])),
-                )
+                .prepare_output(TOOL_PRINCIPAL, &id, output)
                 .await
                 .unwrap();
             self.jobs.finish(&id, Ok(output)).await.unwrap();
-            bytes
+        }
+
+        /// The bytes of the only artifact that was made.
+        fn artifact(&self) -> Vec<u8> {
+            let created = self.calls("artifact.create");
+            let [created] = created.as_slice() else {
+                panic!("expected one artifact")
+            };
+            let parts = match created.get("bytes_b64") {
+                Some(_) => vec![created.clone()],
+                None => self.calls("artifact.append"),
+            };
+            let decode = |part: &Value| {
+                STANDARD
+                    .decode(part["bytes_b64"].as_str().unwrap())
+                    .unwrap()
+            };
+            parts.iter().flat_map(decode).collect()
+        }
+
+        fn opens(&self, module: &str) -> usize {
+            let script = self.peer.script.lock().unwrap();
+            script.opens.iter().filter(|(to, _)| to == module).count()
         }
 
         async fn done(&self, id: Uuid) {
@@ -1155,20 +1132,97 @@ mod tests {
 
             let ended = tools.tasks.get(&task.id).unwrap().unwrap();
             assert_eq!(ended.status, Status::Succeeded);
-            let delivered: Vec<u8> = f
-                .calls("artifact.append")
-                .iter()
-                .flat_map(|call| {
-                    STANDARD
-                        .decode(call["bytes_b64"].as_str().unwrap())
-                        .unwrap()
-                })
-                .collect();
-            assert!(delivered == bytes, "the artifact holds the original bytes");
+            assert!(
+                f.artifact() == bytes,
+                "the artifact holds the original bytes"
+            );
             assert_eq!(f.calls("artifact.seal").len(), 1);
             assert_eq!(f.calls(ROUTE_SELECT).len(), 1, "nothing was made again");
             assert_eq!(f.objects.next_timer_ms().await.unwrap(), Some(3 * HOUR_MS));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_file_goes_over_one_route_until_the_scope_changes_or_the_route_is_gone() {
+        const MIB: u64 = 1_048_576;
+        for lost in [None, Some("scope_changed"), Some("unknown_channel")] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            f.tick(&tools, 0).await;
+            let running = tools.tasks.get(&task.id).unwrap().unwrap();
+            f.done_with_file(running.positions()[0].client_job_id).await;
+            if let Some(code) = lost {
+                let mut script = f.peer.script.lock().unwrap();
+                script.errors.push_back(("artifact.append", refused(code)));
+            }
+            assert_eq!(f.opens("prefrontal"), 0);
+            f.tick(&tools, 100).await;
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(ended.status, Status::Succeeded);
+            let offsets: Vec<_> = f
+                .calls("artifact.append")
+                .iter()
+                .map(|call| call["offset"].as_u64().unwrap())
+                .collect();
+            // The report that the task has ended needs a route of its own.
+            if lost.is_none() {
+                assert_eq!(offsets, [0, MIB, 2 * MIB]);
+                assert_eq!(f.opens("prefrontal"), 1 + 1);
+            } else {
+                // The refused piece went again over a second route.
+                assert_eq!(offsets, [0, 0, MIB, 2 * MIB]);
+                assert_eq!(f.opens("prefrontal"), 2 + 1);
+            }
+            assert_eq!(f.calls("artifact.seal").len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_file_is_never_sealed() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        f.done_with_file(running.positions()[0].client_job_id).await;
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE object_chunks SET bytes=zeroblob(length(bytes)) WHERE start=0",
+                [],
+            )
+            .unwrap();
+        f.tick(&tools, 100).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(ended.status, Status::Failed);
+        assert_eq!(ended.code, Some(Code::EngineFailed));
+        assert!(f.calls("artifact.seal").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transcript_stored_as_one_json_object_becomes_its_text() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+        running.kind = MediaKind::Transcription;
+        tools.save_task(&mut running).unwrap();
+        let text = "spoken ".repeat(MESSAGE_MAX / 6);
+        let output = TranscribeOutput::new(text.clone(), vec![], false);
+        f.done_with(
+            running.positions()[0].client_job_id,
+            JobOutput::Transcribe(output),
+        )
+        .await;
+        f.tick(&tools, 100).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(ended.status, Status::Succeeded);
+        assert_eq!(f.calls("artifact.create")[0]["mime"], "text/plain");
+        assert!(f.artifact() == text.as_bytes());
     }
 
     #[tokio::test(start_paused = true)]

@@ -27,6 +27,8 @@ pub(super) enum ScopeError {
     Gone,
     Unavailable,
     Artifact,
+    /// The result that was to be handed on can't be read.
+    Unreadable,
     Peer(PeerError),
     Store(Code),
 }
@@ -64,11 +66,35 @@ impl MediaTools {
         F: Fn(Arc<dyn PeerTransport>, Instant) -> Fut,
         Fut: Future<Output = Result<T, PeerError>>,
     {
+        self.scoped_over(&mut None, task, module, call).await
+    }
+
+    /// `scoped` for calls that belong together. They go over the route in `held`,
+    /// which is opened when there is none and stays there for the next call. It is
+    /// opened again only if the scope has changed or the route is gone.
+    pub(super) async fn scoped_over<T, F, Fut>(
+        &self,
+        held: &mut Option<Arc<dyn PeerTransport>>,
+        task: &mut Task,
+        module: &str,
+        call: F,
+    ) -> Result<T, ScopeError>
+    where
+        F: Fn(Arc<dyn PeerTransport>, Instant) -> Fut,
+        Fut: Future<Output = Result<T, PeerError>>,
+    {
         for attempt in 0..=SCOPE_RETRY_MAX {
             let deadline = Instant::now() + PEER_BOUND;
-            let (error, opening) = match self.open_peer(module, task.scope(), deadline).await {
-                Ok(route) => match call(route, deadline).await {
-                    Ok(value) => return Ok(value),
+            let route = match held.take() {
+                Some(route) => Ok(route),
+                None => self.open_peer(module, task.scope(), deadline).await,
+            };
+            let (error, opening) = match route {
+                Ok(route) => match call(route.clone(), deadline).await {
+                    Ok(value) => {
+                        *held = Some(route);
+                        return Ok(value);
+                    }
                     Err(error) => (error, false),
                 },
                 Err(error) => (error, true),
@@ -82,6 +108,9 @@ impl MediaTools {
                     self.refresh_scope(task).await?
                 }
                 Some("scope_not_synced" | "scope_changed") => {}
+                // The daemon found the route closed and passed nothing on, so
+                // the same call can go over a new one.
+                Some("unknown_channel" | "stale_route_epoch" | "module_reloading") if !opening => {}
                 _ if opening => return Err(ScopeError::Unavailable),
                 _ => return Err(ScopeError::Peer(error)),
             }

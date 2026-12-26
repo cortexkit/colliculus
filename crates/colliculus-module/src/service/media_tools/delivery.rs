@@ -6,22 +6,24 @@ use cortexkit_role_agent_orchestrator::{
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio::time::{timeout_at, Instant};
 
 use super::{
     admission::{instance, peer_call, MediaTools},
     codes::Code,
+    output::Output,
     scope::{refusal, ScopeError},
     store::{PositionOutcome, Status, Task},
     MediaKind,
 };
 use crate::peers::{PeerError, PeerTransport};
-use colliculus_core::budget::Unanswered;
+use colliculus_core::{budget::Unanswered, objects::ObjectService};
 
 const TERMINAL_RESEND_INTERVAL: u64 = 30_000;
 const RELEASE_RETRY_MS: u64 = 30_000;
 const TERMINAL_RESEND_MAX: u64 = 24 * 60 * 60 * 1000;
-const INLINE_MAX: usize = 2 * 1024 * 1024;
+const INLINE_MAX: u64 = 2 * 1024 * 1024;
 
 pub(super) fn deadline(task: &Task) -> u64 {
     task.terminal_at_ms
@@ -256,18 +258,25 @@ impl MediaTools {
         &self,
         task: &mut Task,
         index: usize,
-        mime: &str,
-        bytes: &[u8],
+        output: &Output,
+        objects: &dyn ObjectService,
     ) -> Result<(), ScopeError> {
-        let inline = bytes.len() <= INLINE_MAX;
-        let mut create =
-            json!({"kind":"file", "title":title(task.kind, index, task.count), "mime":mime});
+        // All calls for one file go over one route.
+        let mut route = None;
+        let mut pieces = output.pieces(objects);
+        let unreadable = |_| ScopeError::Unreadable;
+        let inline = output.bytes <= INLINE_MAX;
+        let mut create = json!({"kind":"file", "title":title(task.kind, index, task.count),
+            "mime":output.mime});
         if inline {
-            create["bytes_b64"] = json!(STANDARD.encode(bytes));
+            let bytes = pieces.next(INLINE_MAX).await.map_err(unreadable)?;
+            create["bytes_b64"] = json!(STANDARD.encode(bytes.unwrap_or_default()));
         } else {
-            create["size"] = json!(bytes.len());
+            create["size"] = json!(output.bytes);
         }
-        let created: Created = self.artifact_call(task, "artifact.create", create).await?;
+        let created: Created = self
+            .artifact_call(&mut route, task, "artifact.create", create)
+            .await?;
         let id = created.artifact_id;
         if !valid_id(&id) {
             return Err(ScopeError::Artifact);
@@ -286,23 +295,25 @@ impl MediaTools {
                 .chunk_bytes
                 .filter(|n| (1..=INLINE_MAX).contains(n))
                 .ok_or(ScopeError::Artifact)?;
-            for (part, bytes) in bytes.chunks(chunk).enumerate() {
-                let offset = part * chunk;
+            let mut offset = 0;
+            while let Some(bytes) = pieces.next(chunk).await.map_err(unreadable)? {
                 let ack: Appended = self
                     .artifact_call(
+                        &mut route,
                         task,
                         "artifact.append",
                         json!({
-                            "artifact_id": id, "offset": offset, "bytes_b64": STANDARD.encode(bytes)
+                            "artifact_id": id, "offset": offset, "bytes_b64": STANDARD.encode(&bytes)
                         }),
                     )
                     .await?;
                 if ack.landed_offset != offset {
                     return Err(ScopeError::Artifact);
                 }
+                offset += bytes.len() as u64;
             }
             let seal: Created = self
-                .artifact_call(task, "artifact.seal", json!({"artifact_id":id}))
+                .artifact_call(&mut route, task, "artifact.seal", json!({"artifact_id":id}))
                 .await?;
             if !seal.sealed || seal.artifact_id != id {
                 return Err(ScopeError::Artifact);
@@ -316,11 +327,12 @@ impl MediaTools {
 
     async fn artifact_call<T: DeserializeOwned>(
         &self,
+        route: &mut Option<Arc<dyn PeerTransport>>,
         task: &mut Task,
         method: &str,
         params: Value,
     ) -> Result<T, ScopeError> {
-        self.scoped(task, "prefrontal", |peer, deadline| {
+        self.scoped_over(route, task, "prefrontal", |peer, deadline| {
             let params = params.clone();
             async move {
                 peer_call::<Envelope<T>>(&*peer, method, params, deadline)
@@ -360,10 +372,10 @@ struct Created {
     artifact_id: String,
     #[serde(default)]
     sealed: bool,
-    chunk_bytes: Option<usize>,
+    chunk_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Appended {
-    landed_offset: usize,
+    landed_offset: u64,
 }

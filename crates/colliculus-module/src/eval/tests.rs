@@ -314,6 +314,30 @@ async fn evaluations_start_only_while_routing_offers_them() {
 }
 
 #[tokio::test]
+async fn a_transcript_too_long_for_one_message_is_scored_like_any_other() {
+    let fixture = Fixture::new(false).await;
+    // Blanks don't count as words, so only the length is unusual.
+    let text = format!("one{}two", " ".repeat(cortexkit_role_media::MESSAGE_MAX));
+    let answer = ScriptStep::Output(json!({"text":text,"words":[],"no_speech":false}));
+    fixture
+        .engine
+        .script_engine("model-a", Script::new(vec![answer; 2]));
+    let id = fixture.start().await;
+    let status = fixture.finished(&id).await;
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["engines"][0]["model"], "model-a");
+    assert_eq!(status["engines"][0]["wer"], 0.0);
+    let output = std::fs::read_to_string(fixture.directory.path().join("results.tsv")).unwrap();
+    assert_eq!(output.matches(&text).count(), 2);
+    let usage = fixture
+        .call("reserved:astrocyte", "usage.read", json!({"limit":100}))
+        .await
+        .unwrap();
+    assert_eq!(usage["entries"].as_array().unwrap().len(), 4);
+    fixture.handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn evaluation_does_not_list_live_transcription_even_if_declared() {
     let live: Vec<_> = colliculus_engines::rows::compiled_rows()
         .unwrap()

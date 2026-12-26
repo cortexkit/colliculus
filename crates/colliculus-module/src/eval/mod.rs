@@ -7,14 +7,14 @@ mod tests;
 use crate::peers::RoutingPeer;
 use colliculus_core::{
     clock::Clock,
-    jobs::{EvaluationSubmission, JobOrigin, JobService},
+    jobs::{read_result, EvaluationSubmission, JobOrigin, JobService},
     objects::{ObjectService, UploadAppendHead},
 };
 use cortexkit_role_media::{
     bias::{Bias, BiasTerm},
     describe::{Engine, Kind},
     errors::{Refusal, RefusalClass, RefusalDetail},
-    jobs::{JobOutput, ResultRequest, StatusRequest, TranscribeInput},
+    jobs::{JobOutput, StatusRequest, TranscribeInput},
     objects::{MediaValue, UploadBeginRequest, UploadCommitRequest},
     CHUNK_MAX,
 };
@@ -366,15 +366,19 @@ async fn transcript(
             .map_err(|error| error.code)?;
         match status.status.as_str() {
             "done" => {
-                return match services
-                    .jobs
-                    .result(principal, ResultRequest::new(job.job_id))
-                    .await
-                    .map_err(|error| error.code)?
-                {
+                let output = read_result(
+                    services.jobs.as_ref(),
+                    services.objects.as_ref(),
+                    principal,
+                    job.job_id,
+                    &Kind::Transcribe,
+                )
+                .await
+                .map_err(|error| error.code)?;
+                return match output {
                     JobOutput::Transcribe(output) => Ok(output.text),
                     _ => Err("eval_unexpected_output".into()),
-                }
+                };
             }
             "failed" => {
                 return Err(status
