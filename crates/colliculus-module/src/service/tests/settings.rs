@@ -43,6 +43,19 @@ async fn refused(module: &ManagedHandler, code: &str, message: &str) {
     module.on_config_error(ConfigError::Refused(refusal)).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn waiting_for_the_service_needs_attention_only_after_thirty_seconds() {
+    let module = module();
+    let report = module.health().await;
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.summary.as_deref(), Some("Starting up"));
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    assert_eq!(
+        waits_for(&module).await,
+        "Waiting for the CortexKit service to answer"
+    );
+}
+
 #[tokio::test]
 async fn settings_that_fail_the_check_are_named_in_health_without_their_values() {
     for (settings, expected) in [

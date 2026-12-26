@@ -35,6 +35,7 @@ mod privacy;
 mod retention;
 mod served;
 mod spend;
+mod trials;
 mod trust;
 mod vendor_cancel;
 

@@ -98,6 +98,7 @@ struct Fake {
     finished: Mutex<Vec<Value>>,
     artifacts: AtomicU64,
     audio: transcription::AudioPeer,
+    hints: Mutex<transcription::Hints>,
     open_failure: AtomicU8,
     release_timeout: AtomicBool,
     cancel_failure: AtomicBool,
@@ -619,6 +620,7 @@ impl Fixture {
             finished: Default::default(),
             artifacts: Default::default(),
             audio: Default::default(),
+            hints: Default::default(),
             open_failure: AtomicU8::new(0),
             release_timeout: AtomicBool::new(false),
             cancel_failure: AtomicBool::new(false),
@@ -678,6 +680,7 @@ impl Fixture {
                 budget: self.budget.clone(),
                 bindings: self.bindings.clone(),
                 catalog,
+                context: self.fake.clone(),
             },
             Arc::new(self.fake.clone()),
         )
@@ -1820,6 +1823,47 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
             None
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_order_goes_ahead_when_the_spending_tracker_is_removed() {
+    let waiting = filed(ask("fixture-card"), "el_fixture");
+    let f = Fixture::new(false, true, true, vec![waiting]);
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None, "{reply}");
+    assert_eq!(reply["status"], "waiting_approval");
+    assert_eq!(reply["card_id"], "el_fixture");
+    let id = reply["task_id"].as_str().unwrap();
+    f.fake.tracker_absent.store(true, Ordering::SeqCst);
+    f.tick(5_000).await;
+    let row = record(&f.fake.store, id).unwrap();
+    assert_eq!(row["status"], "running");
+    assert!(row["hold_id"].is_null() && row["card_id"].is_null());
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+    // Nobody approved it, so the chat doesn't hear that somebody did.
+    let progress = f.fake.progress.lock().unwrap();
+    assert!(progress[0].to_string().contains("\"Making it now.\""));
+}
+
+#[tokio::test]
+async fn a_switched_off_engine_is_refused_by_name_and_not_listed() {
+    let f = Fixture::new(false, true, true, vec![]);
+    let off = format!(
+        "INSERT INTO engine_trials(provider,model,unreadable_in) VALUES ('{PROVIDER}','{MODEL}','{}')",
+        env!("CARGO_PKG_VERSION")
+    );
+    {
+        let store = f.fake.store.lock().unwrap();
+        store.connection().execute_batch(&off).unwrap();
+    }
+    let (error, _) = f.image().await;
+    assert_eq!(error.as_deref(), Some("engine_switched_off"));
+    assert_eq!(f.rows(), 0);
+    let (error, listed) = f
+        .head("media", json!({"action":"models","kind":"image"}))
+        .await;
+    assert_eq!(error, None);
+    assert_eq!(listed["models"], json!([]));
 }
 
 #[tokio::test(start_paused = true)]

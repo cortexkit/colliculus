@@ -508,7 +508,36 @@ mod tests {
         assert_eq!(assembly["selectors"], json!({"keyterms":"off"}));
         assert_eq!(assembly["est_cost_nanos"], 420);
         assert_eq!(assembly["max_cost_nanos"], 420);
+        assert!(assembly["formats"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("audio/wav")));
         assert!(assembly.get("voices").is_none());
+    }
+
+    #[test]
+    fn the_guide_names_every_model_that_reads_video_files() {
+        let guide = include_str!("guide.md");
+        let named = guide
+            .split_once("Only ")
+            .and_then(|(_, rest)| rest.split_once("also read a video file"))
+            .unwrap()
+            .0
+            .replace('\n', " ");
+        for row in colliculus_engines::rows::compiled_rows().unwrap() {
+            let engine = &row.engine;
+            if engine.kind != Kind::Transcribe {
+                continue;
+            }
+            let video: Vec<_> = engine
+                .formats
+                .iter()
+                .filter(|format| format.starts_with("video/"))
+                .collect();
+            let name = format!("`{}` `{}`", engine.provider, engine.model);
+            assert_eq!(named.contains(&name), !video.is_empty(), "{name}");
+            assert!(video.iter().all(|format| *format == "video/mp4"), "{name}");
+        }
     }
 
     #[test]

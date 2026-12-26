@@ -174,6 +174,21 @@ async fn admission_precedes_context_reads_and_directory_failure_is_transient() {
 }
 
 #[tokio::test]
+async fn work_for_an_agent_gets_the_terms_that_an_app_gets_for_it() {
+    let inputs = Inputs::new();
+    let service = inputs.service();
+    let pack = bias(
+        service
+            .for_agent("reserved:callosum", request())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(service.spelling_hints("agent").await.unwrap(), pack.terms);
+    let unknown = service.spelling_hints("missing").await.unwrap_err();
+    assert_eq!(unknown.code, "unknown_agent");
+}
+
+#[tokio::test]
 async fn principal_hooks_replace_owners_and_readers_without_inventing_agents() {
     let inputs = Inputs::new();
     let service = inputs.service();
