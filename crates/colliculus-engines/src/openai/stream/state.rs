@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cortexkit_role_media::{
     streams::{Segment, StreamEvent},
     usage::Measurement,
+    MESSAGE_MAX,
 };
 use serde_json::Value;
 
@@ -35,6 +36,9 @@ pub(super) enum Input {
 
 /// Names the commits at the end of the input in the provider's error replies.
 pub(super) const COMMIT_ID: &str = "end_of_input";
+/// Names the audio we send in the provider's error replies, so that an error
+/// about audio is never taken for the answer to a commit.
+pub(super) const AUDIO_ID: &str = "audio";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -91,7 +95,13 @@ impl State {
                     .as_str()
                     .ok_or_else(|| failure(Outcome::MalformedReply, None))?;
                 self.owed.insert(id.into());
-                self.item(id).partial.push_str(delta);
+                let draft = &mut self.item(id).partial;
+                // No listener gets a draft this long, so a provider that goes on
+                // with it would only use up memory.
+                if draft.len() + delta.len() > MESSAGE_MAX {
+                    return Err(failure(Outcome::MalformedReply, None));
+                }
+                draft.push_str(delta);
                 self.flush(updates)?;
             }
             "conversation.item.input_audio_transcription.completed" => {
@@ -131,21 +141,25 @@ impl State {
                 }
             }
             "error" => {
-                let code = common::provider_code(frame.pointer("/error/code"));
-                let names_another_event = frame
-                    .pointer("/error/event_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id != COMMIT_ID);
+                let error = &frame["error"];
+                let code = common::provider_code(error.get("code"));
+                // The provider refuses a commit of an empty buffer. No code for
+                // that is documented, and it may leave out which event it means.
+                // It is a fault of the request, though; one of the provider's own
+                // says nothing about the buffer, which may still hold the last words.
+                let answers_commit = match error["event_id"].as_str() {
+                    Some(id) => id == COMMIT_ID,
+                    None => error["type"] == "invalid_request_error",
+                };
                 if matches!(self.input, Input::Unused | Input::Open)
-                    || names_another_event
+                    || !answers_commit
                     || super::super::realtime_error_outcome(code.as_deref()).is_some()
                 {
                     return Err(super::event_failure(code));
                 }
-                // The provider refuses a commit of an empty buffer. No code for
-                // that is documented. Such a commit opens no item, but the items
-                // from before it are still owed. Several answers can come, because
-                // the provider's own commits make us send more than it takes.
+                // A refused commit opens no item, but the items from before it are
+                // still owed. Several answers can come, because the provider's own
+                // commits make us send more than it takes.
                 self.input = Input::Empty;
             }
             _ => {}

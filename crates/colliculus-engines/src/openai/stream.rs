@@ -23,7 +23,7 @@ use crate::{
 use super::{common, OpenAi};
 
 mod state;
-use state::{Input, COMMIT_ID};
+use state::{Input, AUDIO_ID, COMMIT_ID};
 #[cfg(test)]
 mod tests;
 pub(super) mod usage;
@@ -263,7 +263,7 @@ impl StreamSession for Session {
             return Ok(());
         }
         self.write(
-            serde_json::json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(audio)})
+            serde_json::json!({"type":"input_audio_buffer.append","event_id":AUDIO_ID,"audio":STANDARD.encode(audio)})
                 .to_string(),
         )
         .await?;

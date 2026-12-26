@@ -224,7 +224,7 @@ async fn vad_partials_replace_and_ordered_finals_bill_distinct_items_before_end(
         ready(&mut peer).await;
         assert_eq!(
             client_frame(&mut peer).await,
-            json!({"type":"input_audio_buffer.append","audio":"AQID"})
+            json!({"type":"input_audio_buffer.append","event_id":"audio","audio":"AQID"})
         );
         committed(&mut peer, "item_first", None).await;
         delta(&mut peer, "item_first", "Hel").await;
@@ -820,13 +820,13 @@ async fn an_error_for_something_else_after_the_end_fails_even_with_item_owed() {
         client_frame(&mut peer).await;
         committed(&mut peer, "item_final", None).await;
         completed(&mut peer, "item_final", "Kept.", Value::Null).await;
-        client_frame(&mut peer).await;
+        let audio = client_frame(&mut peer).await;
         assert_eq!(
             client_frame(&mut peer).await["type"],
             "input_audio_buffer.commit"
         );
         committed(&mut peer, "item_end", Some("item_final")).await;
-        error_for(&mut peer, "event_of_an_append").await;
+        error_for(&mut peer, audio["event_id"].as_str().unwrap()).await;
         // The client commits again before it reads the error.
         assert_eq!(client_frame(&mut peer).await, commit());
         no_more_audio(peer).await;
@@ -844,6 +844,83 @@ async fn an_error_for_something_else_after_the_end_fails_even_with_item_owed() {
     assert_eq!(report.segments[0].text, "Kept.");
     drop(session);
     peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fault_of_the_provider_after_the_end_does_not_pass_for_an_empty_buffer() {
+    let (request, peer) = fixture(|mut peer| async move {
+        ready(&mut peer).await;
+        client_frame(&mut peer).await;
+        committed(&mut peer, "item_final", None).await;
+        completed(&mut peer, "item_final", "Kept.", Value::Null).await;
+        client_frame(&mut peer).await;
+        assert_eq!(client_frame(&mut peer).await, commit());
+        // It names no event. The last words are still in the buffer.
+        send(&mut peer, json!({"type":"error","event_id":"event_fixture_error","error":{"type":"server_error","code":null,"event_id":null,"message":"private vendor detail"}})).await;
+        no_more_audio(peer).await;
+    })
+    .await;
+    let mut session = open(request).await;
+    session.append_audio(&[1]).await.unwrap();
+    event(&mut *session).await;
+    session.append_audio(&[2]).await.unwrap();
+    session.end_input().await.unwrap();
+    let report = finish(&mut *session).await;
+    assert_failure(&report, ClassifiedOutcome::Refused, None);
+    assert_eq!(report.segments[0].text, "Kept.");
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[test]
+fn after_the_end_only_the_answer_to_our_commit_means_that_nothing_is_left() {
+    use super::state::{Input, State};
+    for (error, empty) in [
+        (json!({"type":"invalid_request_error"}), true),
+        (
+            json!({"type":"server_error","event_id":"end_of_input"}),
+            true,
+        ),
+        (json!({"type":"server_error","event_id":null}), false),
+        (
+            json!({"type":"invalid_request_error","event_id":"audio"}),
+            false,
+        ),
+        (json!({}), false),
+    ] {
+        for input in [Input::CommitDue, Input::Committing, Input::Empty] {
+            let mut state = State::default();
+            state.input = input;
+            let result = state.ingest(
+                json!({"type":"error","error":error}),
+                &mut Default::default(),
+            );
+            assert_eq!(result.is_ok(), empty, "{error}");
+            assert!(!empty || state.drained(), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_draft_longer_than_any_message_fails_the_dictation() {
+    let mut state = super::state::State::default();
+    let mut updates = Default::default();
+    let mut delta = |item: &str, text: String| {
+        let frame = json!({"type":"conversation.item.input_audio_transcription.delta","item_id":item,"content_index":0,"delta":text});
+        let frame = crate::engine::http::exact_json(frame.to_string()).unwrap();
+        state.ingest(frame, &mut updates)
+    };
+    let full = "x".repeat(cortexkit_role_media::MESSAGE_MAX);
+    delta("item_long", full.clone()).unwrap();
+    // Each item has a draft of its own.
+    delta("item_other", full).unwrap();
+    assert!(matches!(
+        delta("item_long", "x".into()),
+        Err(EngineFailure::Classified {
+            outcome: ClassifiedOutcome::MalformedReply,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
