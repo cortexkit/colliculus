@@ -62,7 +62,8 @@ pub use pending_budget::PendingKey;
 pub use result::read_result;
 pub use sqlite::{JobReaders, JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};
 pub use tool::{
-    SendCheck, ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
+    is_unsent, mark_unsent, SendCheck, ToolCall, ToolJobReply, ToolJobSnapshot, ToolJobTask,
+    ToolSubmission, TOOL_PRINCIPAL,
 };
 pub use tool_image::normalize_tool_image;
 

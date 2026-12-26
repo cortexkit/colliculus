@@ -59,6 +59,26 @@ impl ToolSubmission {
     }
 }
 
+const UNSENT: &str = "unsent";
+
+/// Say in a tool job's failure that nothing of it was sent to a provider. The
+/// media task then submits a new job for the same output. If the first one was
+/// sent after all, the person pays twice, so only code that knows for sure that
+/// nothing was sent may call this. A failure's code is no proof of that.
+pub fn mark_unsent(failure: &mut Failure) {
+    failure
+        .detail
+        .get_or_insert_default()
+        .insert(UNSENT.into(), "true".into());
+}
+
+pub fn is_unsent(failure: &Failure) -> bool {
+    failure
+        .detail
+        .as_ref()
+        .is_some_and(|detail| detail.contains_key(UNSENT))
+}
+
 /// See [`ToolCall::with_send_check`].
 pub type SendCheck = Arc<dyn Fn() -> Result<(), Failure> + Send + Sync>;
 

@@ -419,6 +419,97 @@ async fn store_rollback_rotates_id_and_exposes_lower_head() {
     );
 }
 
+fn void(f: &Fixture) -> bool {
+    f.store.lock().unwrap().unfinished_is_void().unwrap()
+}
+
+#[tokio::test]
+async fn an_older_copy_is_recognised_again_when_it_is_put_back_a_second_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let backup = directory.path().join("snapshot.sqlite");
+    let f = open(&path);
+    f.usage.startup().await.unwrap();
+    let original = persisted_witness(directory.path());
+    drop(f);
+    fs::copy(&path, &backup).unwrap();
+    let f = open(&path);
+    commit_job(&f, "paid-after-the-copy").await;
+    drop(f);
+
+    for _ in 0..2 {
+        fs::copy(&backup, &path).unwrap();
+        let restored = open(&path);
+        restored.usage.startup().await.unwrap();
+        assert!(void(&restored));
+        restored.usage.recovery_finished().await.unwrap();
+        drop(restored);
+        // An ordinary restart after it goes on with its work.
+        let restarted = open(&path);
+        restarted.usage.startup().await.unwrap();
+        assert!(!void(&restarted));
+    }
+    // The first time gave the store a new id, the second time doesn't need one.
+    assert_eq!(persisted_witness(directory.path()), original);
+}
+
+#[tokio::test]
+async fn a_paid_attempt_that_only_started_already_makes_an_earlier_copy_old() {
+    for (local, mark_written, old) in [
+        (false, true, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("media.sqlite");
+        let backup = directory.path().join("snapshot.sqlite");
+        let f = open(&path);
+        f.usage.startup().await.unwrap();
+        drop(f);
+        fs::copy(&path, &backup).unwrap();
+
+        let f = open(&path);
+        f.usage.startup().await.unwrap();
+        f.store.lock().unwrap().usage_witness.fail_writes = !mark_written;
+        f.seed("under-way", local, "running");
+        f.usage
+            .attempt_started("alice", "under-way", 1, 12)
+            .await
+            .unwrap();
+        assert_eq!(f.usage.feed_witness_stale(), !mark_written);
+        drop(f);
+        fs::copy(&backup, &path).unwrap();
+        let restored = open(&path);
+        restored.usage.startup().await.unwrap();
+        assert_eq!(void(&restored), old);
+    }
+}
+
+#[tokio::test]
+async fn a_mark_without_the_number_of_attempts_says_nothing_about_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.sqlite");
+    let f = open(&path);
+    f.usage.startup().await.unwrap();
+    f.seed("paid", false, "running");
+    f.usage
+        .attempt_started("alice", "paid", 1, 12)
+        .await
+        .unwrap();
+    let mark = persisted_witness(directory.path());
+    drop(f);
+    // The version before writes only these two.
+    fs::write(
+        directory.path().join(WITNESS),
+        serde_json::to_vec(&mark).unwrap(),
+    )
+    .unwrap();
+    let restarted = open(&path);
+    restarted.usage.startup().await.unwrap();
+    assert!(!void(&restarted));
+    assert_eq!(persisted_witness(directory.path()), mark);
+}
+
 #[tokio::test]
 async fn missing_unreadable_or_stale_witness_does_not_rotate() {
     for replacement in [

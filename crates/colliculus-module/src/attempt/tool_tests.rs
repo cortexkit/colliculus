@@ -3,7 +3,8 @@ use crate::{peers::fake::RecordingVault, service::fake, vault::ScopedVault};
 use colliculus_core::{
     clock::SystemClock,
     jobs::{
-        JobService, Jobs, LaneOptions, ToolCall, ToolJobSnapshot, ToolSubmission, TOOL_PRINCIPAL,
+        is_unsent, JobService, Jobs, LaneOptions, ToolCall, ToolJobSnapshot, ToolSubmission,
+        TOOL_PRINCIPAL,
     },
     objects::not_implemented,
     routing::{ObserveDelivery, ScopedRouting},
@@ -492,6 +493,32 @@ async fn tool_status_keeps_bounded_provider_code_but_not_vendor_text() {
                 .map(String::as_str),
             expected_code
         );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_tool_job_says_whether_nothing_of_it_was_sent() {
+    for unsent in [true, false] {
+        let mut f = Fixture::new(
+            adapter(Err(classified(ClassifiedOutcome::Unavailable, "down"))),
+            Scope::default(),
+            OutputStore::default(),
+        )
+        .await;
+        if unsent {
+            let call = ToolCall::new("fixture-call".into(), f.scope.clone());
+            f.call = Arc::new(call.with_send_check(Arc::new(|| -> Result<(), Failure> {
+                Err(Failure::new(
+                    "catalog_unchecked".into(),
+                    RefusalClass::Transient,
+                    "fixture".into(),
+                ))
+            })));
+        }
+        f.submit().await;
+        f.settle().await;
+        assert_eq!(f.adapter.sent.load(Ordering::SeqCst), usize::from(!unsent));
+        assert_eq!(is_unsent(&f.snapshot().status.failure.unwrap()), unsent);
     }
 }
 

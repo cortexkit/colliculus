@@ -52,6 +52,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: include_str!("unfinished_void.sql"),
     },
+    Migration {
+        module: "usage",
+        version: 6,
+        sql: include_str!("paid_attempts.sql"),
+    },
 ];
 
 /// Accounting owns no detached tasks. The lifecycle lock drains each operation
@@ -154,6 +159,7 @@ impl Usage {
             return Err(field("invalid_params", "attempt"));
         }
         let mut store = self.store.lock().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
         let row = accounting_snapshot_in_transaction(&tx, job)?;
         if row.principal != principal {
@@ -206,7 +212,17 @@ impl Usage {
             ],
         )
         .map_err(|_| storage())?;
-        tx.commit().map_err(|_| storage())
+        let paid = record.charge_basis != ChargeBasis::Local;
+        if paid {
+            feed::count_paid_attempt(&tx).map_err(|_| storage())?;
+        }
+        tx.commit().map_err(|_| storage())?;
+        if paid {
+            // The provider can charge from here on, however this program ends. The
+            // send doesn't depend on whether the mark could be written.
+            store.checkpoint_usage_feed();
+        }
+        Ok(())
     }
 
     fn finish(
@@ -464,7 +480,7 @@ impl UsageService for Usage {
         }
         drop(statement);
         if answer.last_seq.unwrap_or(0) > store.usage_witness.witnessed_through(&feed) {
-            store.usage_witness.refresh(&feed, false);
+            store.retry_usage_checkpoint();
             // A cursor must not advance past the last durably witnessed sequence.
             let through = store.usage_witness.witnessed_through(&feed);
             answer.entries.retain(|entry| entry.seq <= through);

@@ -1,6 +1,12 @@
-use std::{collections::HashMap, sync::MutexGuard};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, MutexGuard},
+};
 
-use cortexkit_role_media::jobs::{CancelRequest, JobStatus};
+use cortexkit_role_media::{
+    errors::{Failure, RefusalClass},
+    jobs::{CancelRequest, JobStatus},
+};
 use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
@@ -12,7 +18,8 @@ use super::{
     store::{PositionOutcome, Status, Task, Unreadable},
     verdict,
 };
-use colliculus_core::jobs::TOOL_PRINCIPAL;
+use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
+use colliculus_core::jobs::{is_unsent, TOOL_PRINCIPAL};
 
 const SYNC_RETRY_MS: u64 = 30_000;
 const STEP_RETRY_MS: u64 = 5_000;
@@ -62,7 +69,47 @@ pub(super) enum Child {
     Unsubmitted,
     Live(String),
     Done(String),
+    /// The job failed before anything was sent, for a reason that passes. It may be
+    /// made again after this many ms.
+    Unsent {
+        code: Code,
+        wait_ms: u64,
+    },
     Outcome(PositionOutcome),
+}
+
+fn failed(failure: &Failure) -> Child {
+    let reason = failure
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"));
+    let code = match (failure.code.as_str(), reason.map(String::as_str)) {
+        ("module_restarted", _) => Code::Interrupted,
+        ("engine_unavailable", Some(WITHDRAWN_REASON)) => Code::CatalogWithdrawn,
+        ("engine_unavailable", Some(UNCHECKED_REASON)) => Code::CatalogUnchecked,
+        (code, _) => [
+            Code::PriceChanged,
+            Code::PriceUnknown,
+            Code::CatalogWithdrawn,
+            Code::CatalogUnchecked,
+            Code::EngineUnavailable,
+            Code::DeadlineExceeded,
+        ]
+        .into_iter()
+        .find(|known| known.as_str() == code)
+        .unwrap_or(Code::EngineFailed),
+    };
+    // A withdrawn catalog is final for a job. A task waits until it is back.
+    let passes = failure.class == RefusalClass::Transient || code == Code::CatalogWithdrawn;
+    if is_unsent(failure) && passes {
+        let named = failure.retry_after_ms.unwrap_or_default();
+        Child::Unsent {
+            code,
+            wait_ms: named.max(STEP_RETRY_MS),
+        }
+    } else {
+        Child::Outcome(PositionOutcome::Failed(code))
+    }
 }
 
 impl RunLane {
@@ -84,15 +131,10 @@ impl RunLane {
                     JobStatus::Done => Child::Done(id),
                     JobStatus::Running | JobStatus::Queued => Child::Live(id),
                     JobStatus::Cancelled => Child::Outcome(PositionOutcome::Cancelled),
-                    _ => {
-                        let failure = status.failure.map(|failure| failure.code);
-                        Child::Outcome(PositionOutcome::Failed(match failure.as_deref() {
-                            Some("module_restarted") => Code::Interrupted,
-                            Some("price_changed") => Code::PriceChanged,
-                            Some("price_unknown") => Code::PriceUnknown,
-                            _ => Code::EngineFailed,
-                        }))
-                    }
+                    _ => status.failure.map_or(
+                        Child::Outcome(PositionOutcome::Failed(Code::EngineFailed)),
+                        |failure| failed(&failure),
+                    ),
                 })
             })
             .collect()
@@ -122,7 +164,10 @@ impl MediaTools {
         let mut rows = self.tasks.all()?;
         if self.tasks.unfinished_is_void()? {
             // A failure here fails the start: nothing may go on as if it were new.
-            for task in rows.iter_mut().filter(|task| !task.status.terminal()) {
+            // A task that was already stopped sends nothing, and its cancellation wins.
+            for task in rows.iter_mut().filter(|task| {
+                !task.status.terminal() && !task.run.cancel_decided && !task.run.gone
+            }) {
                 self.interrupt(task, now).await?;
             }
         }
@@ -130,8 +175,10 @@ impl MediaTools {
         for mut task in rows {
             if let Err(code) = self.recover_task(&mut task, now).await {
                 self.step_failed(&task.id, code).await;
-                // A task left as it was may wait for a job of the last process.
-                self.look_later(&task.id, Vec::new());
+                if task.status == Status::Running {
+                    // Left as it was, it may wait for a job of the last process.
+                    self.look_later(&task.id, Vec::new());
+                }
             }
         }
         if self.lane.is_some() && need_sync {
@@ -152,7 +199,22 @@ impl MediaTools {
 
     /// End a task that another copy of this store may have finished and paid for.
     /// Its approval may be used up as well, so nobody is asked again either.
+    /// Results that are already here are still handed on, which costs nothing.
     async fn interrupt(&self, task: &mut Task, now: u64) -> Result<(), Code> {
+        if let Some(lane) = self.lane.as_ref().filter(|_| task.run.checked.is_some()) {
+            self.stop_jobs(lane, task).await?;
+            for (index, child) in lane.children(task)?.into_iter().enumerate() {
+                if !matches!(child, Child::Recorded | Child::Done(_)) {
+                    let interrupted = PositionOutcome::Failed(Code::Interrupted);
+                    self.record_outcome(task, index, interrupted).await?;
+                }
+            }
+            // Nothing is left that could be sent. The task goes on until its
+            // results are delivered, and then ends as after any restart.
+            task.input = None;
+            task.run.next_run_at_ms = None;
+            return self.save_task(task);
+        }
         if task.status.visible() {
             let ended = self
                 .end_task(task, Status::Failed, Some(Code::Interrupted))
@@ -180,33 +242,30 @@ impl MediaTools {
             // recover outputs or routes for tasks that were already stopped.
             if !task.run.cancel_decided && !task.run.gone {
                 if let Some(lane) = &self.lane {
-                    for (index, child) in lane.children(task)?.into_iter().enumerate() {
-                        if let Child::Live(id) = child {
-                            lane.managed
-                                .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
-                                .await
-                                .map_err(|error| {
-                                    if error.detail.class
-                                        == cortexkit_role_media::errors::RefusalClass::Transient
-                                    {
-                                        Code::TaskUnavailable
-                                    } else {
-                                        Code::Interrupted
-                                    }
-                                })?;
-                            self.record_outcome(
-                                task,
-                                index,
-                                PositionOutcome::Failed(Code::Interrupted),
-                            )
-                            .await?;
-                        }
-                    }
+                    self.stop_jobs(lane, task).await?;
                 }
             }
             // Its jobs are over now. A wait for routing or for a delivery goes on.
             task.run.awaiting_job = false;
             self.save_task(task)?;
+        }
+        Ok(())
+    }
+
+    /// End the jobs that a process before this one left under way.
+    async fn stop_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
+        for (index, child) in lane.children(task)?.into_iter().enumerate() {
+            if let Child::Live(id) = child {
+                lane.managed
+                    .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
+                    .await
+                    .map_err(|error| match error.detail.class {
+                        RefusalClass::Transient => Code::TaskUnavailable,
+                        _ => Code::Interrupted,
+                    })?;
+                let interrupted = PositionOutcome::Failed(Code::Interrupted);
+                self.record_outcome(task, index, interrupted).await?;
+            }
         }
         Ok(())
     }
@@ -265,17 +324,35 @@ impl MediaTools {
 
     /// The tasks that wait for a job, with the time to look at each: now, if its
     /// job has ended.
-    fn look_times(&self) -> Result<Vec<(String, u64)>, Code> {
-        let Some(lane) = &self.lane else {
-            return Ok(Vec::new());
-        };
+    fn look_times(&self) -> Vec<(String, u64)> {
         self.looks()
             .iter()
             .map(|(id, look)| {
-                let ended = lane.any_ended(&look.jobs)?;
-                Ok((id.clone(), if ended { 0 } else { look.at_ms }))
+                // If the lane can't say, the task is looked at, and that look deals
+                // with the error. It must not stop the timer of all the others.
+                let ended = self
+                    .lane
+                    .as_ref()
+                    .is_some_and(|lane| lane.any_ended(&look.jobs).unwrap_or(true));
+                (id.clone(), if ended { 0 } else { look.at_ms })
             })
             .collect()
+    }
+
+    /// The clock was set back. All times that are kept lie ahead by as much, so
+    /// each unfinished task is looked at now and finds its next time anew.
+    pub(in crate::service) fn look_at_all(&self) -> Result<(), Code> {
+        let unfinished = self.tasks.all()?;
+        self.engines_from_ms
+            .fetch_min(self.clock.now_ms(), Ordering::Relaxed);
+        self.holds().clear();
+        let mut looks = self.looks();
+        looks.clear();
+        for task in unfinished.into_iter().filter(|t| !t.status.terminal()) {
+            let jobs = Vec::new();
+            looks.insert(task.id, Look { jobs, at_ms: 0 });
+        }
+        Ok(())
     }
 
     /// Completes when a job of some task has ended since the last call. The
@@ -292,7 +369,7 @@ impl MediaTools {
             .next_sync_at_ms
             .lock()
             .map_err(|_| Code::TaskUnavailable)?;
-        let looks = self.look_times()?;
+        let looks = self.look_times();
         Ok(self
             .tasks
             .next_due(|id| self.held_until(id))?
@@ -317,7 +394,7 @@ impl MediaTools {
             self.sync_recovered().await?;
         }
         let mut due = self.tasks.due(now)?;
-        for (id, at_ms) in self.look_times()? {
+        for (id, at_ms) in self.look_times() {
             if at_ms <= now && !due.contains(&id) {
                 due.push(id);
             }
@@ -348,12 +425,20 @@ impl MediaTools {
                 self.hold_off(id, u64::MAX);
                 return Ok(());
             }
-            None => return Ok(()),
+            None => {
+                self.forget_look(id);
+                return Ok(());
+            }
         };
         let looked_for = self
-            .look_times()?
+            .look_times()
             .iter()
             .any(|(look, at_ms)| look == id && *at_ms <= now);
+        if !matches!(current.status, Status::Accepted | Status::Running) {
+            // Only a task that works waits for jobs. Any other would be due again
+            // at once for as long as this program runs.
+            self.forget_look(id);
+        }
         if !looked_for && due_ms(&current).is_none_or(|due| due > now) {
             // Another version of this program saved the row without its time.
             return self.save_task(&mut current);

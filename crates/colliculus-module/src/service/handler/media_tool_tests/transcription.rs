@@ -154,7 +154,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
         (PROJECT, PCM, vec![0; pcm_bytes], pcm_bytes as u64 / 32),
     ] {
         let mut f = fixture(
-            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
             None,
         );
         let jobs = f.attach_lane();
@@ -238,7 +238,8 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
             request["input"]["audio"].get("object_id").is_some(),
             id == PROJECT
         );
-        assert!(record(&f.fake.store, task).unwrap()["input"].is_null());
+        // Nothing may be sent yet, and then the job is made again from this.
+        assert!(record(&f.fake.store, task).unwrap()["input"].is_object());
 
         let text = "Sample transcript";
         jobs.finish(
@@ -253,6 +254,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
         .unwrap();
         f.tick(100).await;
         let status = sample_status(&f, task, "succeeded").await;
+        assert!(record(&f.fake.store, task).unwrap()["input"].is_null());
         assert_eq!(status["artifact_ids"], json!(["art_0000000000000001"]));
         assert_eq!(
             sample_finish(&f, task, "done")["summary"],
@@ -403,7 +405,7 @@ fn stored(f: &Fixture) -> i64 {
 async fn a_refused_transcription_reads_nothing_while_the_lane_is_full_and_keeps_one_copy() {
     for ends_well in [true, false] {
         let mut f = fixture(
-            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
             None,
         );
         let full = LaneOptions {
@@ -429,17 +431,22 @@ async fn a_refused_transcription_reads_nothing_while_the_lane_is_full_and_keeps_
         let jobs = f.attach_lane();
         let tools = f.handler.0.media_tools.get().unwrap().clone();
         tools.recover().await.unwrap();
-        f.fake.refuse_admission.store(true, Ordering::SeqCst);
+        *f.fake.admission_refusal.lock().unwrap() =
+            Some(json!({"code":"account_selection_unavailable"}));
         for turn in 10..20 {
             f.tick(turn * 5_000).await;
         }
         let reads = f.fake.audio.reads.lock().unwrap().len();
         assert_eq!(reads, 11 * approved, "every try reads the recording again");
         assert_eq!(stored(&f), 1);
-        assert_eq!(f.fake.audio.selections.lock().unwrap().len(), 1);
+        assert_eq!(
+            f.fake.audio.selections.lock().unwrap().len(),
+            10,
+            "a decision that routing refused isn't offered again"
+        );
 
         if ends_well {
-            f.fake.refuse_admission.store(false, Ordering::SeqCst);
+            *f.fake.admission_refusal.lock().unwrap() = None;
             f.tick(100_000).await;
             let (job, _) = child(&f, task).expect("the job was not submitted");
             assert_eq!(stored(&f), 1);
@@ -456,14 +463,43 @@ async fn a_refused_transcription_reads_nothing_while_the_lane_is_full_and_keeps_
             f.tick(100_001).await;
             sample_status(&f, task, "succeeded").await;
         } else {
+            // A copy that is about to expire isn't given to a job any more.
+            f.tick(3_000_000).await;
+            assert_eq!(stored(&f), 1);
+            let objects = Objects::new(f.fake.store.clone(), f.clock.clone());
+            assert_eq!(
+                objects.next_timer_ms().await.unwrap(),
+                Some(3_000_000 + 3_600_000)
+            );
             f.fake.audio.set(OWN, PCM, vec![1; 32_000]);
-            f.tick(100_000).await;
+            f.tick(3_005_000).await;
             let ended = sample_status(&f, task, "failed").await;
             assert_eq!(ended["code"], "input_unavailable");
             assert!(child(&f, task).is_none());
         }
         assert_eq!(stored(&f), 0, "the copy goes when its position is over");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_transcription_waits_for_an_orchestrator_that_does_not_answer() {
+    let mut f = fixture(
+        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        None,
+    );
+    let _jobs = f.attach_lane();
+    f.fake.audio.set(OWN, PCM, vec![0; 32_000]);
+    let (error, accepted) = f.head("media", args(OWN)).await;
+    assert_eq!(error, None, "{accepted}");
+    let task = accepted["task_id"].as_str().unwrap();
+    // The route opens, but then nothing answers.
+    f.fake.audio.stall_range.store(true, Ordering::SeqCst);
+    f.tick(0).await;
+    sample_status(&f, task, "running").await;
+    assert!(child(&f, task).is_none());
+    f.fake.audio.stall_range.store(false, Ordering::SeqCst);
+    f.tick(5_000).await;
+    assert!(child(&f, task).is_some());
 }
 
 #[tokio::test]
@@ -476,7 +512,7 @@ async fn transcription_rejects_changed_or_unreadable_audio_before_submission() {
         "range too large",
     ] {
         let mut f = fixture(
-            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
             None,
         );
         let _jobs = f.attach_lane();

@@ -13,8 +13,8 @@ use colliculus_core::{
     catalog::CatalogValue,
     clock::Clock,
     jobs::{
-        deadline_exceeded, normalize_tool_image, Attempt, JobOrigin, JobRunner, Progress, RunJob,
-        ToolJobTask,
+        deadline_exceeded, mark_unsent, normalize_tool_image, Attempt, JobOrigin, JobRunner,
+        Progress, RunJob, ToolJobTask,
     },
     objects::ObjectService,
     privacy::MediaRules,
@@ -326,6 +326,9 @@ struct Pending {
     observations_interrupted: Arc<AtomicBool>,
     speed: Option<Speed>,
     report_attempted: bool,
+    /// The adapter has got the request. Whatever fails from then on may have
+    /// reached the provider.
+    sent: bool,
     vendor_cancel: Option<Arc<CancelSlot>>,
 }
 
@@ -346,6 +349,7 @@ impl Pending {
             observations_interrupted: Arc::new(AtomicBool::new(false)),
             speed: None,
             report_attempted: false,
+            sent: false,
             vendor_cancel: Some(vendor_cancel),
         }
     }
@@ -840,7 +844,7 @@ impl AttemptRunner {
     }
 
     async fn execute(&self, job: &RunJob) -> Result<JobOutput, Failure> {
-        let result = self.send(job).await;
+        let mut result = self.send(job).await;
         let tool = {
             let mut pending = self.pending.lock().unwrap();
             let value = pending.get_mut(&job.job_id).unwrap();
@@ -855,6 +859,11 @@ impl AttemptRunner {
                 // There is no usage attempt to finalize, and the lane owns
                 // the cancellation and the release of the unused admission.
                 return result;
+            }
+            if tool && !value.sent {
+                if let Err(failure) = &mut result {
+                    mark_unsent(failure);
+                }
             }
             value.outcome = Some(result.clone());
             tool
@@ -1238,6 +1247,7 @@ impl AttemptRunner {
                 if job.budget_request_id.is_some() {
                     self.services.usage.mark_budget_sent(&job.job_id)?;
                 }
+                self.pending.lock().unwrap().get_mut(&job.job_id).unwrap().sent = true;
                 engine.run_with_cancel(request, &cancel).await
             } => result,
             _ = self.wait_until(&job.job_id, due) => {

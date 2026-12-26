@@ -23,6 +23,7 @@ use cortexkit_role_routing::{
     select_media::{check_answer, MediaRequirements, SelectMediaAnswer, SelectMediaRequest},
     wire::read_reply,
 };
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{
@@ -34,8 +35,9 @@ use super::{
     store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
 };
 use crate::{
+    catalog::TrustCheck,
     peers::{PeerError, PeerTransport, RoutingClient},
-    routing::ScopedRoutingHandle,
+    routing::{ScopedRoutingHandle, ROUTE_UNAVAILABLE},
 };
 use tokio::time::{timeout, timeout_at};
 
@@ -43,6 +45,12 @@ use tokio::time::{timeout, timeout_at};
 const RETRY_MIN_MS: u64 = 100;
 const RETRY_MS: u64 = 5_000;
 const RUN_MAX_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long the engines may take to be declared after a start.
+const ENGINES_MS: u64 = 10 * 60 * 1000;
+/// Time for the last request to reach the provider before the hold runs out.
+const HOLD_MARGIN_MS: u64 = 60_000;
+/// How long a finished result is offered at least after the first failed try.
+const DELIVER_MIN_MS: u64 = 60 * 60 * 1000;
 
 enum Submission {
     Sent,
@@ -132,6 +140,35 @@ struct Selected {
     expires_at_ms: u64,
 }
 
+/// When the task stops waiting to be sent. Once its spending hold has run out, the
+/// estimate counts as spent, and a request after that would count a second time.
+fn send_deadline(task: &Task, started_at: u64) -> u64 {
+    let run = started_at.saturating_add(RUN_MAX_MS);
+    task.run
+        .hold_expires_at_ms
+        .map_or(run, |hold| run.min(hold.saturating_sub(HOLD_MARGIN_MS)))
+}
+
+/// When a finished result is given up. It is paid for, so a computer that was off
+/// until long after the task's time doesn't leave it only one try.
+fn delivery_deadline(position: &Position, started_at: u64) -> u64 {
+    let run = started_at.saturating_add(RUN_MAX_MS);
+    position
+        .delivery_failed_at_ms
+        .map_or(run, |first| run.max(first.saturating_add(DELIVER_MIN_MS)))
+}
+
+/// Whether what the model catalog answers can change without anybody's doing.
+fn catalog_may_return(code: Code) -> bool {
+    matches!(
+        code,
+        Code::CatalogWithdrawn
+            | Code::CatalogUnchecked
+            | Code::EngineUnavailable
+            | Code::TaskUnavailable
+    )
+}
+
 impl MediaTools {
     pub(super) fn save_task(&self, task: &mut Task) -> Result<(), Code> {
         if self.tasks.save(task)? {
@@ -203,6 +240,38 @@ impl MediaTools {
         }))
     }
 
+    /// Whether a task that `check_send` refused waits for the answer to change. The
+    /// model catalog and the keys may not be there yet, above all after a start.
+    fn waits_for_engine(&self, task: &Task, code: Code, deadline: u64) -> bool {
+        let now = self.clock.now_ms();
+        let trust = self.catalog.trust();
+        // Without the catalog's trust no cloud engine is declared.
+        let distrusted = trust.is_withdrawn() || trust == TrustCheck::Unknown;
+        let waits = if catalog_may_return(code)
+            || (code == Code::PinUnavailable && task.priced && distrusted)
+        {
+            self.engines_from_ms.fetch_max(now, Ordering::Relaxed);
+            true
+        } else {
+            let unread = || {
+                self.binding(task).is_ok_and(|binding| {
+                    let engine = binding.engine;
+                    matches!(
+                        self.catalog.record(&engine.provider, &engine.model),
+                        Ok(None)
+                    )
+                })
+            };
+            (code == Code::PinUnavailable || (code == Code::PriceUnknown && unread()))
+                && now
+                    < self
+                        .engines_from_ms
+                        .load(Ordering::Relaxed)
+                        .saturating_add(ENGINES_MS)
+        };
+        waits && now < deadline
+    }
+
     fn routing_privacy(&self, task: &Task) -> Privacy {
         match self.privacy(task.kind) {
             MediaPrivacy::RemoteAllowed => Privacy::RemoteAllowed,
@@ -242,7 +311,9 @@ impl MediaTools {
                 outcome: None,
                 created: None,
                 delivery_retry: None,
+                delivery_failed_at_ms: None,
                 input_copy: None,
+                input_copied_at_ms: None,
             })
             .collect();
         Ok(Checked { request, positions })
@@ -279,7 +350,7 @@ impl MediaTools {
                 now
             }
         };
-        let deadline = started_at.saturating_add(RUN_MAX_MS);
+        let deadline = send_deadline(&task, started_at);
         if task.run.checked.is_none() {
             match self.batch_check(&task) {
                 Ok(checked) => {
@@ -287,6 +358,9 @@ impl MediaTools {
                     self.save_task(&mut task)?;
                 }
                 Err(Code::TaskUnavailable) => return Err(Code::TaskUnavailable),
+                Err(code) if self.waits_for_engine(&task, code, deadline) => {
+                    return self.wait_to_send(&mut task, RETRY_MS, deadline)
+                }
                 Err(code) => {
                     return self
                         .finish_task(&mut task, Status::Failed, Some(code))
@@ -297,7 +371,9 @@ impl MediaTools {
 
         let mut unsubmitted = Vec::new();
         let mut live = Vec::new();
-        let mut delivery_pending = false;
+        // The shortest pause that a position needs before its next try.
+        let mut pause: Option<u64> = None;
+        let mut wait = |ms: u64| pause = Some(pause.map_or(ms, |pause| pause.min(ms)));
         for (index, child) in lane.children(&task)?.into_iter().enumerate() {
             match child {
                 Child::Recorded => {}
@@ -306,25 +382,34 @@ impl MediaTools {
                 Child::Outcome(outcome) => {
                     self.record_outcome(&mut task, index, outcome).await?;
                 }
+                Child::Unsent { code, wait_ms } => {
+                    let again = self.clock.now_ms().saturating_add(wait_ms);
+                    if task.input.is_none() || again >= deadline {
+                        self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                            .await?;
+                    } else {
+                        // The lane takes no id twice, and the job that has failed
+                        // keeps this one. It is saved together with the pause.
+                        self.position_mut(&mut task, index)?.client_job_id = Uuid::new_v4();
+                        wait(wait_ms);
+                    }
+                }
                 Child::Done(id) => {
-                    if let Some(code) = task.positions()[index].delivery_retry {
-                        if self.clock.now_ms() >= deadline {
+                    let position = &task.positions()[index];
+                    if let Some(code) = position.delivery_retry {
+                        if self.clock.now_ms() >= delivery_deadline(position, started_at) {
                             self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
                                 .await?;
                             continue;
                         }
                     }
-                    let output = match lane.output(task.kind, id).await {
-                        Ok(output) => output,
-                        Err(code) => {
-                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
-                                .await?;
-                            continue;
+                    let delivered = match lane.output(task.kind, id).await {
+                        Ok(output) => {
+                            self.deliver_output(&mut task, index, &output, &*lane.objects)
+                                .await
                         }
+                        Err(error) => Err(error),
                     };
-                    let delivered = self
-                        .deliver_output(&mut task, index, &output, &*lane.objects)
-                        .await;
                     match delivered {
                         Ok(()) => self.let_go(&task.positions()[index]).await,
                         Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
@@ -337,10 +422,14 @@ impl MediaTools {
                                 ScopeError::Unreadable => Code::EngineFailed,
                                 _ => Code::ArtifactUnavailable,
                             };
-                            if retry_delivery(&error) && self.clock.now_ms() < deadline {
-                                self.position_mut(&mut task, index)?.delivery_retry = Some(code);
-                                self.save_task(&mut task)?;
-                                delivery_pending = true;
+                            let now = self.clock.now_ms();
+                            let position = self.position_mut(&mut task, index)?;
+                            position.delivery_failed_at_ms.get_or_insert(now);
+                            if retry_delivery(&error)
+                                && now < delivery_deadline(position, started_at)
+                            {
+                                position.delivery_retry = Some(code);
+                                wait(RETRY_MS);
                             } else {
                                 self.record_outcome(
                                     &mut task,
@@ -354,8 +443,8 @@ impl MediaTools {
                 }
             }
         }
-        if delivery_pending {
-            return self.schedule_run(&mut task, RETRY_MS, deadline);
+        if let Some(pause) = pause {
+            return self.schedule_run(&mut task, pause);
         }
         if !live.is_empty() {
             if task.run.awaiting_job {
@@ -370,14 +459,11 @@ impl MediaTools {
         while let Some(index) = unsubmitted.next() {
             match self.submit_position(lane, &mut task, index, deadline).await {
                 Ok(Submission::Sent) => {
-                    if unsubmitted.as_slice().is_empty() {
-                        task.input = None;
-                    }
                     let job = task.positions()[index].client_job_id;
                     return self.await_jobs(&mut task, vec![job]);
                 }
                 Ok(Submission::Retry(delay)) => {
-                    return self.schedule_run(&mut task, delay, deadline)
+                    return self.wait_to_send(&mut task, delay, deadline)
                 }
                 Ok(Submission::Ended(outcome)) => {
                     self.record_outcome(&mut task, index, outcome).await?;
@@ -390,8 +476,8 @@ impl MediaTools {
                 }
                 Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                 Err(ScopeError::Store(code)) => return Err(code),
-                Err(error) => match self.retry_after(&error) {
-                    Some(delay) => return self.schedule_run(&mut task, delay, deadline),
+                Err(error) => match self.wait_for(&error, deadline) {
+                    Some(delay) => return self.wait_to_send(&mut task, delay, deadline),
                     None => {
                         self.record_outcome(
                             &mut task,
@@ -426,22 +512,34 @@ impl MediaTools {
         self.save_task(task)
     }
 
+    /// The next try to send comes after `delay`. At the deadline, if that is
+    /// earlier, the task says that its time is over.
+    fn wait_to_send(&self, task: &mut Task, delay: u64, deadline: u64) -> Result<(), Code> {
+        let left = deadline.saturating_sub(self.clock.now_ms());
+        self.schedule_run(task, delay.min(left))
+    }
+
     /// Wait for a time that has to survive a restart.
-    fn schedule_run(&self, task: &mut Task, delay: u64, deadline: u64) -> Result<(), Code> {
+    fn schedule_run(&self, task: &mut Task, delay: u64) -> Result<(), Code> {
         task.run.awaiting_job = false;
-        task.run.next_run_at_ms = Some(self.clock.now_ms().saturating_add(delay).min(deadline));
+        task.run.next_run_at_ms = Some(self.clock.now_ms().saturating_add(delay));
         self.save_task(task)?;
         self.forget_look(&task.id);
         Ok(())
     }
 
-    fn retry_after(&self, error: &ScopeError) -> Option<u64> {
+    /// How long to wait before a peer is asked again. `None` if it refused for good,
+    /// or if the time it names comes too late for this task. Then the task ends now,
+    /// and the agent that asked for it can choose another model.
+    pub(super) fn wait_for(&self, error: &ScopeError, deadline: u64) -> Option<u64> {
+        let now = self.clock.now_ms();
         match error {
             ScopeError::Unavailable => Some(RETRY_MS),
-            ScopeError::Peer(error) => peer_retry(error, self.clock.now_ms(), RETRY_MS),
+            ScopeError::Peer(error) => peer_retry(error, now, RETRY_MS),
             _ => None,
         }
         .map(|delay| delay.max(RETRY_MIN_MS))
+        .filter(|delay| *delay <= RETRY_MS || now.saturating_add(*delay) < deadline)
     }
 
     pub(super) async fn record_outcome(
@@ -573,6 +671,9 @@ impl MediaTools {
         let binding = match self.check_send(task) {
             Ok(binding) => binding,
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
+            Err(code) if self.waits_for_engine(task, code, deadline) => {
+                return Ok(Submission::Retry(RETRY_MS))
+            }
             Err(code) => return Ok(Submission::Stop(code)),
         };
         // A full lane refuses the job in any case, so it is asked before routing
@@ -587,7 +688,7 @@ impl MediaTools {
         let decision_id = match self.select(lane, task, client_id).await {
             Ok(decision) => decision,
             Err(error @ (ScopeError::Gone | ScopeError::Store(_))) => return Err(error),
-            Err(error) if self.retry_after(&error).is_some() => return Err(error),
+            Err(error) if self.wait_for(&error, deadline).is_some() => return Err(error),
             Err(error) => return Ok(Submission::Stop(reopen_code(&error))),
         };
         let input = task
@@ -597,7 +698,14 @@ impl MediaTools {
         let input = match input {
             Input::Job(input) => input,
             Input::Transcription(input) => match self
-                .reread_transcription(task, index, &input, &binding.engine, &*lane.objects)
+                .reread_transcription(
+                    task,
+                    index,
+                    &input,
+                    &binding.engine,
+                    &*lane.objects,
+                    deadline,
+                )
                 .await?
             {
                 Ok(input) => input,
@@ -619,18 +727,29 @@ impl MediaTools {
         let binding = match self.check_send(task) {
             Ok(binding) => binding,
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
+            Err(code) if self.waits_for_engine(task, code, deadline) => {
+                return Ok(Submission::Retry(RETRY_MS))
+            }
             Err(code) => return Ok(Submission::Ended(PositionOutcome::Failed(code))),
         };
         let price_check = self
             .price_check(task, &binding)
             .map_err(ScopeError::Store)?;
+        let clock = self.clock.clone();
         let send_check: SendCheck = Arc::new(move || {
-            price_check().map_err(|code| {
-                Failure::new(
-                    code.as_str().into(),
-                    RefusalClass::Permanent,
-                    code.message().into(),
-                )
+            // The job can have waited behind others for longer than the task had.
+            let checked = if clock.now_ms() < deadline {
+                price_check()
+            } else {
+                Err(Code::DeadlineExceeded)
+            };
+            checked.map_err(|code| {
+                let class = if catalog_may_return(code) {
+                    RefusalClass::Transient
+                } else {
+                    RefusalClass::Permanent
+                };
+                Failure::new(code.as_str().into(), class, code.message().into())
             })
         });
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
@@ -676,17 +795,40 @@ impl MediaTools {
                 return Ok(Submission::Sent);
             }
         };
-        if matches!(
-            refusal.code.as_str(),
-            "queue_full" | "lane_paused" | "route_unavailable"
-        ) && self.clock.now_ms() < deadline
-        {
-            Ok(retry_refused(&refusal))
-        } else {
-            Ok(Submission::Ended(PositionOutcome::SubmitRefused(
-                refusal.code,
-            )))
+        match refusal.code.as_str() {
+            "queue_full" | "lane_paused" => return Ok(retry_refused(&refusal)),
+            ROUTE_UNAVAILABLE => {}
+            _ => {
+                return Ok(Submission::Ended(PositionOutcome::SubmitRefused(
+                    refusal.code,
+                )))
+            }
         }
+        // The lane gives every refusal of routing the same code. This is the one
+        // that routing itself gave.
+        let detail = &refusal.detail;
+        let code = detail.members.get("routing_code").and_then(Value::as_str);
+        let code = match code {
+            // Routing didn't answer. It may still know the decision.
+            None | Some("routing_unavailable") => return Ok(retry_refused(&refusal)),
+            Some(code) => code.to_owned(),
+        };
+        // It answered, and won't take this decision again.
+        lane.forget_selection(client_id);
+        if matches!(code.as_str(), "unknown_decision" | "admission_lapsed") {
+            // Only the decision was refused: routing has started again since, or its
+            // answer came too late.
+            return Ok(Submission::Retry(RETRY_MS));
+        }
+        let mut members = json!(detail.members);
+        if let Some(ms) = detail.retry_after_ms {
+            members["retry_after_ms"] = json!(ms);
+        }
+        let answer = PeerError::Refused(json!({"code": code, "detail": members}));
+        Ok(match self.wait_for(&answer.into(), deadline) {
+            Some(delay) => Submission::Retry(delay),
+            None => Submission::Ended(PositionOutcome::SubmitRefused(code)),
+        })
     }
 }
 
@@ -706,7 +848,10 @@ fn reopen_code(error: &ScopeError) -> Code {
 fn retry_delivery(error: &ScopeError) -> bool {
     matches!(
         error,
-        ScopeError::Unavailable | ScopeError::Refused | ScopeError::Peer(PeerError::Unavailable)
+        ScopeError::Unavailable
+            | ScopeError::Refused
+            | ScopeError::Busy
+            | ScopeError::Peer(PeerError::Unavailable)
     )
 }
 
@@ -765,7 +910,7 @@ mod tests {
         budget::{Budget, Owner, Unanswered},
         clock::Clock,
         context::StubContext,
-        jobs::LaneOptions,
+        jobs::{mark_unsent, LaneOptions},
         objects::{not_implemented, Objects},
         routing::{RoutingService, StubRouting},
         store::Store,
@@ -1373,7 +1518,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_older_copy_of_the_store_ends_its_open_work_and_a_restart_goes_on_with_it() {
-        for case in ["restart", "copy", "copy and a stop", "raised"] {
+        for case in ["restart", "copy", "copy twice", "copy and a stop", "raised"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("media.sqlite");
             let backup = dir.path().join("backup.sqlite");
@@ -1433,6 +1578,10 @@ mod tests {
                 drop(usage);
                 std::fs::copy(&backup, &path).unwrap();
             }
+            if case == "copy twice" {
+                drop(started(&path).await);
+                std::fs::copy(&backup, &path).unwrap();
+            }
             if case == "copy and a stop" {
                 // This start gives the feed its new id and gets no further.
                 let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
@@ -1476,6 +1625,78 @@ mod tests {
             let (f, _tools) = started(&path).await;
             assert_eq!(job_status(&f, &job).await.status, JobStatus::Queued);
         }
+    }
+
+    /// What a start finds after an update, or after an older copy was put back.
+    fn mark_void(path: &std::path::Path) {
+        Store::open(path)
+            .unwrap()
+            .connection()
+            .execute("UPDATE usage_feed_identity SET unfinished_void=1", [])
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_delivers_what_is_finished_and_ends_only_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let (f, tools) = started(&path).await;
+        let task = f.seed(&tools, 4);
+        f.tick(&tools, 0).await;
+        let ids = |tools: &MediaTools| -> Vec<Uuid> {
+            let task = tools.tasks.get(&task.id).unwrap().unwrap();
+            task.positions().iter().map(|p| p.client_job_id).collect()
+        };
+        let jobs = ids(&tools);
+        f.done(jobs[0]).await;
+        f.tick(&tools, 1).await;
+        // The second one is finished, but nobody has collected it yet.
+        f.done(jobs[1]).await;
+        let mut cancelled = f.seed(&tools, 1);
+        cancelled.status = Status::Running;
+        cancelled.run.cancel_decided = true;
+        tools.save_task(&mut cancelled).unwrap();
+        drop((f, tools));
+        mark_void(&path);
+
+        let (f, tools) = started(&path).await;
+        f.tick(&tools, 2).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(ended.status, Status::Succeeded);
+        assert_eq!(ended.artifact_ids().len(), 2);
+        assert_eq!(f.calls("artifact.create").len(), 1);
+        for position in &ended.positions()[2..] {
+            assert!(matches!(
+                position.outcome,
+                Some(PositionOutcome::Failed(Code::Interrupted))
+            ));
+        }
+        assert_eq!(ids(&tools), jobs);
+        assert!(f.calls(ROUTE_SELECT).is_empty());
+        let told = f.calls("awaited_work.finish");
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0]["outcome"], "done");
+        let cancelled = tools.tasks.get(&cancelled.id).unwrap().unwrap();
+        assert_eq!(cancelled.status, Status::Cancelled);
+        assert_eq!(f.calls("awaited_work.cancel").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_failed_task_names_what_was_made() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 2);
+        f.tick(&tools, 0).await;
+        let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+        tools.position_mut(&mut running, 0).unwrap().outcome =
+            Some(PositionOutcome::Sealed("art_000000000000abcd".into()));
+        running.end(Status::Failed, Some(Code::Interrupted), 1);
+        tools.save_task(&mut running).unwrap();
+        f.tick(&tools, 1).await;
+        assert_eq!(
+            f.calls("awaited_work.finish")[0]["summary"],
+            "interrupted: Media generation was interrupted. Already made: art_000000000000abcd"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1587,6 +1808,39 @@ mod tests {
             assert_eq!(f.calls("awaited_work.finish").len(), 1);
             assert!(result.effect_acknowledged);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_task_that_could_not_be_saved_at_the_start_is_not_looked_at_for_ever() {
+        const DAY_MS: u64 = 86_400_000;
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.end(Status::Failed, Some(Code::EngineFailed), 0);
+        tools.save_task(&mut task).unwrap();
+        let sql = |sql: &str| {
+            let store = f.store.lock().unwrap();
+            store.connection().execute_batch(sql).unwrap();
+        };
+        sql(
+            "CREATE TEMP TRIGGER fixture_busy BEFORE UPDATE ON media_tasks
+             BEGIN SELECT RAISE(FAIL, 'fixture busy'); END;",
+        );
+        f.clock.0.store(DAY_MS, Ordering::SeqCst);
+        let tools = f.tools();
+        tools.recover().await.unwrap();
+        sql("DROP TRIGGER fixture_busy;");
+        let again = DAY_MS + 5_000;
+        assert_eq!(tools.next_timer().unwrap(), Some(again));
+        // Not even a look that some other way left behind keeps it due.
+        tools.look_later(&task.id, Vec::new());
+        f.tick(&tools, again).await;
+        let settled = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(settled.settled_at_ms, Some(again));
+        assert_eq!(tools.next_timer().unwrap(), Some(again + DAY_MS));
+        f.tick(&tools, again + DAY_MS).await;
+        assert!(tools.tasks.get(&task.id).unwrap().is_none());
+        assert_eq!(tools.next_timer().unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1730,6 +1984,11 @@ mod tests {
         }
         for (script, code) in [
             (select(named("no_route", json!({}))), Code::PinUnavailable),
+            // It comes back, but only after this task has run out of time.
+            (
+                select(named("pin_unavailable", json!({"reset_at_ms":RUN_MAX_MS}))),
+                Code::PinUnavailable,
+            ),
             (select(PeerError::InvalidReply), Code::PinUnavailable),
             (
                 open(0, refused("scope_not_carrier")),
@@ -1744,6 +2003,197 @@ mod tests {
             let ended = tools.tasks.get(&task.id).unwrap().unwrap();
             assert_eq!(ended.status, Status::Failed);
             assert_eq!(ended.code, Some(code));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_task_waits_after_a_start_until_its_engine_is_declared() {
+        let f = Fixture::new();
+        let declared = std::mem::take(&mut *f.bindings.write().unwrap());
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        tools.recover().await.unwrap();
+        f.tick(&tools, 0).await;
+        assert_eq!(tools.next_timer().unwrap(), Some(RETRY_MS));
+        f.tick(&tools, ENGINES_MS - 1).await;
+        let waiting = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(waiting.status, Status::Running);
+        assert!(f.calls(ROUTE_SELECT).is_empty());
+        *f.bindings.write().unwrap() = declared;
+        f.tick(&tools, ENGINES_MS - 1 + RETRY_MS).await;
+        assert_eq!(f.decisions(), ["decision-1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_failed_before_anything_was_sent_is_made_again_after_a_pause() {
+        let failure = |code: &str, class: &RefusalClass, unsent| {
+            let mut failure = Failure::new(code.into(), class.clone(), "fixture".into());
+            if unsent {
+                mark_unsent(&mut failure);
+            }
+            failure
+        };
+        let (permanent, transient) = (RefusalClass::Permanent, RefusalClass::Transient);
+        for (failure, code) in [
+            (failure("credential_unavailable", &transient, true), None),
+            (failure("catalog_withdrawn", &permanent, true), None),
+            (
+                failure("price_changed", &permanent, true),
+                Some(Code::PriceChanged),
+            ),
+            // It may have reached the provider.
+            (
+                failure("vendor_unavailable", &transient, false),
+                Some(Code::EngineFailed),
+            ),
+            (
+                failure("module_restarted", &transient, false),
+                Some(Code::Interrupted),
+            ),
+        ] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            let position = |tools: &MediaTools| {
+                let task = tools.tasks.get(&task.id).unwrap().unwrap();
+                task.positions()[0].client_job_id
+            };
+            let fail = |id: Uuid| {
+                let (job, _) = f.jobs.lookup_tool_job(id).unwrap().unwrap();
+                let (jobs, failure) = (f.jobs.clone(), failure.clone());
+                async move { jobs.finish(&job, Err(failure)).await.unwrap() }
+            };
+            f.tick(&tools, 0).await;
+            let mut now = 0;
+            let mut jobs = vec![position(&tools)];
+            for again in 1..=2 {
+                fail(jobs[again - 1]).await;
+                now += 1;
+                f.tick(&tools, now).await;
+                if let Some(code) = code {
+                    let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+                    assert_eq!(ended.status, Status::Failed);
+                    assert_eq!(ended.code, Some(code));
+                    assert_eq!(f.decisions().len(), 1);
+                    break;
+                }
+                // Each time it waits first, also the second time in a row.
+                assert_eq!(f.decisions().len(), again);
+                assert_eq!(tools.next_timer().unwrap(), Some(now + RETRY_MS));
+                now += RETRY_MS;
+                f.tick(&tools, now).await;
+                assert_eq!(f.decisions().len(), again + 1);
+                jobs.push(position(&tools));
+                assert_ne!(jobs[again], jobs[again - 1]);
+            }
+            if code.is_none() {
+                f.done(jobs[2]).await;
+                f.tick(&tools, now + 1).await;
+                let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+                assert_eq!(ended.status, Status::Succeeded);
+                assert!(ended.input.is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_stops_waiting_before_its_hold_runs_out_but_still_delivers() {
+        const LAST_MS: u64 = HOUR_MS - HOLD_MARGIN_MS;
+        for made in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let mut task = f.seed(&tools, 1);
+            task.hold_id = Some("fixture-hold".into());
+            task.run.hold_expires_at_ms = Some(HOUR_MS);
+            tools.save_task(&mut task).unwrap();
+            if !made {
+                let mut script = f.peer.script.lock().unwrap();
+                let absent = (ROUTE_SELECT, PeerError::Unavailable);
+                script.errors.extend([absent.clone(), absent]);
+            }
+            f.tick(&tools, 0).await;
+            if made {
+                let running = tools.tasks.get(&task.id).unwrap().unwrap();
+                f.done(running.positions()[0].client_job_id).await;
+            } else {
+                f.tick(&tools, LAST_MS - 1_000).await;
+                assert_eq!(tools.next_timer().unwrap(), Some(LAST_MS));
+            }
+            let asked = f.calls(ROUTE_SELECT).len();
+            f.tick(&tools, LAST_MS).await;
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(f.calls(ROUTE_SELECT).len(), asked);
+            assert_eq!(f.peer.script.lock().unwrap().releases, ["fixture-hold"]);
+            if made {
+                assert_eq!(ended.status, Status::Succeeded);
+            } else {
+                assert_eq!(ended.status, Status::Failed);
+                assert_eq!(ended.code, Some(Code::DeadlineExceeded));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_result_is_read_again_after_a_passing_error() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        let bytes = f.done_with_file(running.positions()[0].client_job_id).await;
+        let sql = |sql: &str| {
+            let store = f.store.lock().unwrap();
+            store.connection().execute_batch(sql).unwrap();
+        };
+        sql(
+            "CREATE TEMP TRIGGER fixture_busy BEFORE UPDATE ON object_values
+             BEGIN SELECT RAISE(FAIL, 'fixture busy'); END;",
+        );
+        f.tick(&tools, 100).await;
+        sql("DROP TRIGGER fixture_busy;");
+        assert!(f.calls("artifact.create").is_empty());
+        assert_eq!(tools.next_timer().unwrap(), Some(100 + RETRY_MS));
+        f.tick(&tools, 100 + RETRY_MS).await;
+        let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(ended.status, Status::Succeeded);
+        assert!(f.artifact() == bytes);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_result_gets_an_hour_of_tries_after_the_first_that_failed() {
+        for gives_up in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            f.tick(&tools, 0).await;
+            let running = tools.tasks.get(&task.id).unwrap().unwrap();
+            f.done(running.positions()[0].client_job_id).await;
+            // The computer was off for longer than the task had.
+            let back = 3 * RUN_MAX_MS;
+            let fail = || {
+                let mut script = f.peer.script.lock().unwrap();
+                script
+                    .errors
+                    .push_back(("artifact.create", PeerError::Unavailable));
+            };
+            fail();
+            f.tick(&tools, back).await;
+            assert_eq!(tools.next_timer().unwrap(), Some(back + RETRY_MS));
+            if gives_up {
+                fail();
+                f.tick(&tools, back + HOUR_MS - 1).await;
+                f.tick(&tools, back + HOUR_MS - 1 + RETRY_MS).await;
+            } else {
+                f.tick(&tools, back + RETRY_MS).await;
+            }
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(f.calls("artifact.create").len(), 2);
+            if gives_up {
+                assert_eq!(ended.status, Status::Failed);
+                assert_eq!(ended.code, Some(Code::ArtifactUnavailable));
+            } else {
+                assert_eq!(ended.status, Status::Succeeded);
+            }
         }
     }
 
@@ -1967,7 +2417,8 @@ mod tests {
         let running = tools.tasks.get(&task.id).unwrap().unwrap();
         f.done(running.positions()[0].client_job_id).await;
         f.bindings.write().unwrap().clear();
-        f.tick(&tools, 100).await;
+        // Long enough after the start for every engine to be declared.
+        f.tick(&tools, ENGINES_MS).await;
         let done = tools.tasks.get(&task.id).unwrap().unwrap();
         assert_eq!(done.status, Status::Succeeded);
         assert_eq!(done.artifact_ids(), ["art_0000000000000001"]);
@@ -2195,35 +2646,35 @@ mod tests {
         ] {
             let f = Fixture::new();
             f.bindings.write().unwrap()[0].engine.local = false;
-            if let Some(units) = price {
-                catalog::apply(
-                    &f.store.lock().unwrap(),
-                    "fixture",
-                    "example",
-                    &CatalogAnswer {
-                        trust_id: None,
-                        resolved_at_ms: None,
-                        value: CatalogValue::Entry(CatalogEntry {
-                            decommissioned: false,
-                            wire_api: None,
-                            price_states: Default::default(),
-                            pricing: Pricing {
-                                usd: [(
-                                    "rate.output_image.per_image".into(),
-                                    Rate {
-                                        units,
-                                        exponent: 9,
-                                        per: 1,
-                                    },
-                                )]
-                                .into(),
-                                ..Pricing::default()
-                            },
-                        }),
-                    },
-                )
-                .unwrap();
-            }
+            // The catalog has read the model, with or without a price. One that it
+            // hasn't read yet would be waited for.
+            let rate = |units| {
+                let rate = Rate {
+                    units,
+                    exponent: 9,
+                    per: 1,
+                };
+                ("rate.output_image.per_image".to_owned(), rate)
+            };
+            catalog::apply(
+                &f.store.lock().unwrap(),
+                "fixture",
+                "example",
+                &CatalogAnswer {
+                    trust_id: None,
+                    resolved_at_ms: None,
+                    value: CatalogValue::Entry(CatalogEntry {
+                        decommissioned: false,
+                        wire_api: None,
+                        price_states: Default::default(),
+                        pricing: Pricing {
+                            usd: price.into_iter().map(rate).collect(),
+                            ..Pricing::default()
+                        },
+                    }),
+                },
+            )
+            .unwrap();
             let mut tools = f.tools();
             let mut task = f.seed(&tools, 2);
             task.status = Status::Running;

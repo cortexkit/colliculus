@@ -56,6 +56,8 @@ mod transcription;
 const PROVIDER: &str = "fixture-provider";
 const MODEL: &str = "fixture-model";
 const PROMPT: &str = "A painted fox";
+/// Later than any task here still has something to send.
+const HOLD_ENDS_MS: u64 = 48 * 60 * 60 * 1000;
 
 #[derive(Default)]
 struct TestClock(AtomicU64);
@@ -106,7 +108,8 @@ struct Fake {
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
     takes_served: AtomicBool,
-    refuse_admission: AtomicBool,
+    /// What routing answers instead of an account, for as long as it's set.
+    admission_refusal: Mutex<Option<Value>>,
     choices_refusals: Mutex<VecDeque<Value>>,
     observed: Mutex<Vec<Value>>,
     choices: Mutex<Option<Vec<MediaEngineChoice>>>,
@@ -361,12 +364,10 @@ impl PeerTransport for Fake {
                 ))
                 .unwrap());
             }
-            "route.account_for" if self.refuse_admission.load(Ordering::SeqCst) => {
-                return Err(PeerError::Refused(
-                    json!({"code":"account_selection_unavailable"}),
-                ));
-            }
             "route.account_for" => {
+                if let Some(refusal) = self.admission_refusal.lock().unwrap().clone() {
+                    return Err(PeerError::Refused(refusal));
+                }
                 return Ok(reply_body(&fixture_admission(params)).unwrap());
             }
             "route.account_observe" => {
@@ -630,7 +631,7 @@ impl Fixture {
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
             takes_served: AtomicBool::new(false),
-            refuse_admission: AtomicBool::new(false),
+            admission_refusal: Mutex::default(),
             choices_refusals: Default::default(),
             observed: Default::default(),
             choices: Mutex::default(),
@@ -1042,7 +1043,7 @@ async fn agent_media_tools_v2_samples_replay_handler_and_peer_requests() {
         true,
         vec![
             filed(ask("budget-example"), "example-card"),
-            Verdict::allow_with_hold("fixture-hold", 60_000).into(),
+            Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into(),
         ],
     );
     let jobs = approved.attach_lane();
@@ -1219,7 +1220,7 @@ async fn restart_delivers_the_paid_output_but_rechecks_price_and_privacy_before_
             false,
             true,
             true,
-            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
         );
         let jobs = f.attach_lane();
         let (_, reply) = f.image().await;
@@ -1291,6 +1292,149 @@ async fn restart_delivers_the_paid_output_but_rechecks_price_and_privacy_before_
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_driver_notices_soon_that_the_computer_slept_or_that_its_clock_was_set_back() {
+    const HOUR_MS: u64 = 3_600_000;
+    for (now, due, then) in [
+        // The computer slept past the due time, which no timer counts.
+        (0, 3 * HOUR_MS, 3 * HOUR_MS),
+        // The clock was three days ahead when the time was written.
+        (72 * HOUR_MS, 72 * HOUR_MS + 5_000, 0),
+    ] {
+        let mut f = Fixture::new(true, false, false, vec![]);
+        let _jobs = f.attach_lane();
+        let state = Arc::get_mut(&mut f.handler.0).unwrap();
+        state.services.clock = f.clock.clone();
+        f.clock.0.store(now, Ordering::SeqCst);
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None, "{reply}");
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE media_tasks SET record=json_set(record,
+                     '$.next_run_at_ms', ?1, '$.due_at_ms', ?1)",
+                [due as i64],
+            )
+            .unwrap();
+        let asked = || f.events().contains(&"route.select".to_owned());
+        let watch = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!asked(), "it isn't due yet");
+            f.clock.0.store(then, Ordering::SeqCst);
+            while !asked() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        // Without the look at the clock, the driver would sleep for hours.
+        tokio::select! {
+            result = f.handler.drive_media_tasks() => panic!("the driver ended: {result:?}"),
+            _ = tokio::time::timeout(Duration::from_secs(120), watch) => {}
+        }
+        assert!(asked());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_account_ends_the_image_or_waits_as_routing_says_and_takes_a_new_decision() {
+    for (refusal, again) in [
+        (json!({"code":"account_not_authorized"}), None),
+        (
+            json!({"code":"account_hold", "detail":{"until_ms":9_000}}),
+            Some(9_000),
+        ),
+        // Routing has started again and doesn't know its earlier decisions.
+        (json!({"code":"unknown_decision"}), Some(5_000)),
+        // It comes too late for this task.
+        (
+            json!({"code":"account_hold", "detail":{"until_ms":HOLD_ENDS_MS}}),
+            None,
+        ),
+    ] {
+        let mut f = Fixture::new(
+            false,
+            true,
+            true,
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        );
+        let _jobs = f.attach_lane();
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None, "{reply}");
+        let task = reply["task_id"].as_str().unwrap();
+        *f.fake.admission_refusal.lock().unwrap() = Some(refusal.clone());
+        let selected = || {
+            let events = f.events();
+            events
+                .iter()
+                .filter(|event| *event == "route.select")
+                .count()
+        };
+        f.tick(0).await;
+        let Some(again) = again else {
+            let ended = sample_status(&f, task, "failed").await;
+            assert_eq!(ended["code"], refusal["code"]);
+            assert_eq!(selected(), 2, "each of the two images was tried once");
+            continue;
+        };
+        assert_eq!(f.handler.next_media_timer().unwrap(), Some(again));
+        assert_eq!(selected(), 1);
+        *f.fake.admission_refusal.lock().unwrap() = None;
+        f.tick(again).await;
+        assert_eq!(selected(), 2, "the refused decision isn't offered again");
+        sample_status(&f, task, "running").await;
+        assert_eq!(f.handler.next_media_timer().unwrap(), Some(again + 5_000));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_task_waits_for_as_long_as_the_model_catalog_is_not_trusted() {
+    use crate::catalog::fake::{trust, FIRST_TRUST_ID};
+    use fusiform_protocol::catalog_trust::CatalogTrustState;
+    for (withdrawn, declared) in [(true, true), (true, false), (false, false)] {
+        let mut f = Fixture::new(
+            false,
+            true,
+            true,
+            vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        );
+        let _jobs = f.attach_lane();
+        let (error, reply) = f.image().await;
+        assert_eq!(error, None, "{reply}");
+        let task = reply["task_id"].as_str().unwrap();
+        // The program starts while the catalog can't be used.
+        if withdrawn {
+            f.fake.trust.withdraw();
+        } else {
+            let unreadable = std::io::ErrorKind::PermissionDenied;
+            f.fake.trust.set_file(Err(unreadable));
+        }
+        let engines = f.bindings.read().unwrap().clone();
+        if !declared {
+            f.bindings.write().unwrap().clear();
+        }
+        let _jobs = f.attach_lane();
+        // Far longer than the engines need after a start.
+        const LATER_MS: u64 = 3 * 3_600_000;
+        for now in [0, LATER_MS] {
+            f.tick(now).await;
+            sample_status(&f, task, "running").await;
+        }
+        let verified = trust(CatalogTrustState::Verified, FIRST_TRUST_ID, 0);
+        f.fake.trust.set_file(Ok(verified));
+        // A look at the trust file is good for a second of real time, so a new
+        // module instance takes the place of waiting for that. Its engines are
+        // still missing for a moment.
+        let _jobs = f.attach_lane();
+        f.tick(LATER_MS + 5_000).await;
+        sample_status(&f, task, "running").await;
+        *f.bindings.write().unwrap() = engines;
+        f.tick(LATER_MS + 10_000).await;
+        assert!(f.events().contains(&"route.account_for".to_owned()));
+    }
+}
+
 fn normalize_sample_ids(value: &mut Value, ids: &[(&str, &str)]) {
     match value {
         Value::Array(values) => values
@@ -1313,7 +1457,7 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
     for (verdict, expected, card) in [
         (Verdict::allow().into(), "accepted", None),
         (
-            Verdict::allow_with_hold("first-hold", 60_000).into(),
+            Verdict::allow_with_hold("first-hold", HOLD_ENDS_MS).into(),
             "accepted",
             None,
         ),
@@ -1392,7 +1536,7 @@ async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
         true,
         vec![
             Reply::Withheld,
-            Verdict::allow_with_hold("replayed-hold", 60_000).into(),
+            Verdict::allow_with_hold("replayed-hold", HOLD_ENDS_MS).into(),
         ],
     );
     assert_eq!(
@@ -1446,7 +1590,7 @@ async fn timed_out_release_retries_until_an_acknowledgement_even_after_item_canc
         false,
         true,
         true,
-        vec![Verdict::allow_with_hold("retry-hold", 60_000).into()],
+        vec![Verdict::allow_with_hold("retry-hold", HOLD_ENDS_MS).into()],
     );
     let (_, reply) = f.image().await;
     let id = reply["task_id"].as_str().unwrap();
@@ -1516,7 +1660,7 @@ async fn aborted_open_retries_cancel_without_restart() {
 
 #[tokio::test(start_paused = true)]
 async fn checking_row_left_by_a_failed_save_reconciles_without_restart() {
-    let allow = Verdict::allow_with_hold("saved-by-tracker", 60_000);
+    let allow = Verdict::allow_with_hold("saved-by-tracker", HOLD_ENDS_MS);
     let f = Fixture::new(false, true, true, vec![allow.clone().into(), allow.into()]);
     f.fake
         .store
@@ -1613,7 +1757,7 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
             Reply::Absent,
             pending_without_card(),
             Reply::Withheld,
-            Verdict::allow_with_hold("approved-hold", 240_000).into(),
+            Verdict::allow_with_hold("approved-hold", HOLD_ENDS_MS).into(),
         ],
     );
     let (error, reply) = f.image().await;
@@ -1655,6 +1799,7 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
     let row = record(&f.fake.store, id).unwrap();
     assert_eq!(row["status"], "running");
     assert_eq!(row["hold_id"], "approved-hold");
+    assert_eq!(row["hold_expires_at_ms"], HOLD_ENDS_MS);
     assert!(row["card_id"].is_null());
     let requests = f.fake.requests.lock().unwrap();
     assert_eq!(requests.len(), 10);
@@ -1757,7 +1902,7 @@ async fn a_failed_or_lost_open_is_cancelled_and_releases_only_its_recorded_hold(
     for failure in [1, 2] {
         for allow in [true, false] {
             let verdict = if allow {
-                Verdict::allow_with_hold("handoff-hold", 60_000).into()
+                Verdict::allow_with_hold("handoff-hold", HOLD_ENDS_MS).into()
             } else {
                 filed(ask("budget-handoff"), "el_handoff")
             };

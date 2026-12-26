@@ -14,7 +14,8 @@ const FIRST_REASK_DELAY: Duration = Duration::from_secs(5);
 pub(super) const APPROVAL_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) enum Answer {
-    Allow(Option<String>),
+    /// With the id of the spending hold and the time when it runs out.
+    Allow(Option<String>, Option<u64>),
     Wait(Option<String>),
     Fail(Code),
     Unknown,
@@ -26,7 +27,11 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
             return Self::Unknown;
         };
         match reply.verdict {
-            Verdict::Allow { hold_id, .. } => Self::Allow(hold_id),
+            Verdict::Allow {
+                hold_id,
+                hold_expires_at_ms,
+                ..
+            } => Self::Allow(hold_id, hold_expires_at_ms),
             Verdict::Ask { .. } | Verdict::Pending { .. } => {
                 Self::Wait(reply.approval.map(|card| card.elicitation_id))
             }
@@ -60,7 +65,7 @@ pub(super) fn expired(task: &Task, now: u64) -> bool {
 }
 
 pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -> Result<(), Code> {
-    if let Answer::Allow(hold) = answer {
+    if let Answer::Allow(hold, expires_at_ms) = answer {
         let action = tools.actions.lock().await;
         let now = tools.clock.now_ms();
         let Some(mut current) = tools.tasks.get(&task.id)? else {
@@ -70,6 +75,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             current.status = Status::Running;
             current.run.started_at_ms = Some(now);
             current.hold_id = hold;
+            current.run.hold_expires_at_ms = expires_at_ms;
             let had_card = current.card_id.take().is_some();
             current.next_reask_at_ms = None;
             tools.save_task(&mut current)?;
@@ -113,7 +119,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             task.end(Status::Failed, Some(code), now);
             tools.tasks.save(task)?;
         }
-        Answer::Allow(_) | Answer::Wait(_) | Answer::Unknown => {}
+        Answer::Allow(..) | Answer::Wait(_) | Answer::Unknown => {}
     }
     Ok(())
 }
