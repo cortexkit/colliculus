@@ -58,7 +58,15 @@ fn provenance_rebuilds_after_commit_unstaged_edit_and_revert() {
         "[workspace]\nmembers = [\"crates/module\"]\nresolver = \"2\"\n",
     )
     .unwrap();
-    fs::write(module.join("Cargo.toml"), "[package]\nname = \"provenance-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"ck-colliculus\"\npath = \"src/main.rs\"\n").unwrap();
+    fs::write(
+        module.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"provenance-fixture\"\nversion = \"",
+            env!("CARGO_PKG_VERSION"),
+            "\"\nedition = \"2021\"\n[[bin]]\nname = \"ck-colliculus\"\npath = \"src/main.rs\"\n"
+        ),
+    )
+    .unwrap();
     fs::copy(source.join("build/provenance.rs"), module.join("build.rs")).unwrap();
     fs::OpenOptions::new()
         .append(true)
