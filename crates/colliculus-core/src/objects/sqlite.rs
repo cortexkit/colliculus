@@ -560,7 +560,10 @@ impl ObjectService for Objects {
             ] {
                 tx.execute(change, []).map_err(db_error)?;
             }
-            Ok(())
+            // A build that doesn't know this column may have used the store in
+            // between and closed references without setting it. Such an object
+            // would never expire.
+            set_due(tx, "due_at IS NULL", [])
         })?;
         self.fire_timer(self.clock.now_ms()).await
     }

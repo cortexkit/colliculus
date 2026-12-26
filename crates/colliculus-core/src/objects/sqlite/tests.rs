@@ -805,7 +805,17 @@ async fn stored_bytes_are_kept_for_whoever_needs_them() {
 
     let output = f.store_bytes(BYTES, StoredFor::Job("job")).await;
     assert!(f.service.referenced_by_job(&output, "job").unwrap());
+    f.service.startup().await.unwrap();
     assert_eq!(f.due().await, None);
+    // A reference that something else closed gets its due time at the next start.
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute("UPDATE object_job_references SET ended_at=5", [])
+        .unwrap();
+    f.service.startup().await.unwrap();
+    assert_eq!(f.due().await, Some(121 * MINUTE_MS));
 }
 
 #[tokio::test]

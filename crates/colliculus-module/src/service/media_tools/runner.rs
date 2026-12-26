@@ -1109,7 +1109,7 @@ mod tests {
             let bytes = f.done_with_file(id).await;
             assert_eq!(f.objects.next_timer_ms().await.unwrap(), None);
             if closed_at_the_jobs_end {
-                // As in a store that an earlier build wrote.
+                // Stores exist in which the job's end closed every reference.
                 let (job, _) = f.jobs.lookup_tool_job(id).unwrap().unwrap();
                 f.objects.job_ended(&job, 0).await.unwrap();
                 assert_eq!(f.objects.next_timer_ms().await.unwrap(), Some(HOUR_MS));
