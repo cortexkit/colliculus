@@ -1,0 +1,14 @@
+{
+  "request": {
+    "method": "models.download.cancel",
+    "params": {
+      "job_id": "job_002263790162b8d9a19a470b9367045f"
+    }
+  },
+  "response": {
+    "result": {
+      "job_id": "job_002263790162b8d9a19a470b9367045f",
+      "state": "cancelled"
+    }
+  }
+}

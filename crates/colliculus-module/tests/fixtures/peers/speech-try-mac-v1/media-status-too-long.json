@@ -1,0 +1,20 @@
+{
+  "response": {
+    "result": {
+      "failure": {
+        "class": "permanent",
+        "code": "input_too_large",
+        "detail": {
+          "duration_ms": 600048,
+          "field": "input.audio",
+          "limit": "max_duration_ms",
+          "max_duration_ms": 600000,
+          "max_encoder_frames": 7500,
+          "valid_encoder_frames": 7501
+        },
+        "message": "input_too_large"
+      },
+      "status": "failed"
+    }
+  }
+}

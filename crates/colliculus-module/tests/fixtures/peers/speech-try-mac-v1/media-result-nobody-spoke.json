@@ -1,0 +1,9 @@
+{
+  "response": {
+    "result": {
+      "no_speech": true,
+      "text": "",
+      "words": []
+    }
+  }
+}

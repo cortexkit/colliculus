@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "model.status",
+    "params": {
+      "job_id": "job_bf03969fdd44bfeba4fe984c45fa590f"
+    }
+  },
+  "response": {
+    "result": {
+      "download_bytes": 4703055333,
+      "job_id": "job_bf03969fdd44bfeba4fe984c45fa590f",
+      "kind": "models.download",
+      "state": "committed"
+    }
+  }
+}

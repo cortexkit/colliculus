@@ -1,0 +1,15 @@
+{
+  "request": {
+    "method": "models.download",
+    "params": {
+      "catalog_id": "qwen3-asr-1.7b"
+    }
+  },
+  "response": {
+    "result": {
+      "download_bytes": 4703055333,
+      "job_id": "job_bf03969fdd44bfeba4fe984c45fa590f",
+      "state": "queued"
+    }
+  }
+}

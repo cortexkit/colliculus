@@ -689,3 +689,81 @@ async fn a_slow_model_gets_five_times_its_measured_time() {
     speech.refresh().await;
     assert_eq!(limit(), Some(Duration::from_secs(5 * 1_200)));
 }
+
+/// What the real engine answered on a Mac with both models.
+fn real(name: &str) -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/peers/speech-try-mac-v1/"
+    );
+    let text = std::fs::read_to_string(format!("{path}{name}.json")).unwrap();
+    let recorded: Value = serde_json::from_str(&text).unwrap();
+    recorded["response"]["result"].clone()
+}
+
+#[test]
+fn both_models_of_the_real_engine_are_found_with_their_measured_speed() {
+    let catalog = real("models-catalog-both-measured");
+    let facts = some_facts();
+    for (model, speed) in [(QWEN, 2.3), (PARAKEET, 0.3)] {
+        let row = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == model);
+        let Found::Ready {
+            seconds_per_minute, ..
+        } = found(row, Some(&facts))
+        else {
+            panic!("{model} is ready")
+        };
+        assert_eq!(seconds_per_minute, Some(speed), "{model}");
+    }
+}
+
+fn some_facts() -> EngineFacts {
+    EngineFacts::new(
+        Kind::Transcribe,
+        PROVIDER.into(),
+        QWEN.into(),
+        true,
+        vec!["audio/wav".into()],
+        cortexkit_role_media::describe::LatencyClass::Interactive,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn jobs_end_as_the_real_engine_says() {
+    for (reply, code, detail) in [
+        (
+            "media-status-language-not-supported",
+            "language_not_supported",
+            json!({"language":"da"}),
+        ),
+        (
+            "media-status-too-long",
+            "input_too_large",
+            json!({"field":"input.audio","limit":"max_duration_ms"}),
+        ),
+    ] {
+        let f = Fixture::new(LocalSpeechModel::Qwen3Asr).await;
+        f.fake
+            .script([LocalJob::Failed(real(reply)["failure"].clone())]);
+        let id = f.submit(QWEN, recording()).await;
+        let failure = f.ended(&id).await.failure.unwrap();
+        assert_eq!(failure.code, code);
+        assert_eq!(failure.class, RefusalClass::Permanent, "{code}");
+        assert_eq!(serde_json::to_value(&failure.detail).unwrap(), detail);
+    }
+    for reply in ["media-result-turkish", "media-result-nobody-spoke"] {
+        let f = Fixture::new(LocalSpeechModel::Qwen3Asr).await;
+        let recorded = real(reply);
+        f.fake.script([LocalJob::Done(recorded.clone())]);
+        let id = f.submit(QWEN, recording()).await;
+        assert_eq!(f.ended(&id).await.status, JobStatus::Done, "{reply}");
+        let output = f.result(&id).await;
+        assert_eq!(output.text, recorded["text"], "{reply}");
+        assert_eq!(output.no_speech, recorded["no_speech"], "{reply}");
+        assert_eq!(output.language.as_deref(), recorded["language"].as_str());
+    }
+}

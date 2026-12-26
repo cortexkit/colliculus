@@ -1,0 +1,15 @@
+{
+  "response": {
+    "result": {
+      "failure": {
+        "class": "permanent",
+        "code": "language_not_supported",
+        "detail": {
+          "language": "da"
+        },
+        "message": "The recording is in Danish (da), which this model isn't tested for."
+      },
+      "status": "failed"
+    }
+  }
+}

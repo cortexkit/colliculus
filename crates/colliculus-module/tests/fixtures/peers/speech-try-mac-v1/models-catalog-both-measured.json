@@ -1,0 +1,186 @@
+{
+  "request": {
+    "method": "models.catalog",
+    "params": {
+      "task": "transcribe"
+    }
+  },
+  "response": {
+    "result": {
+      "catalog_revision": 2,
+      "models": [
+        {
+          "backends": [
+            {
+              "backend": "metal",
+              "fingerprint": "a9fd8c153e040e61e457d4c8e40b942e2d91310501c9ec56510c994db319dcf6",
+              "installed": true,
+              "lane_id": "parakeet-tdt-0.6b-v3-metal",
+              "max_duration_ms": 600000,
+              "reason": null,
+              "runnable": true,
+              "seconds_per_minute": 0.3,
+              "self_check": {
+                "check_id": "3845cf32799708ad02d31b3f18882cbacd5b0e492decadfd30415bd3b8b6b487",
+                "checked_at_ms": 1798293150602,
+                "reason": null,
+                "state": "passed"
+              }
+            },
+            {
+              "backend": "ane",
+              "fingerprint": "716c0d8eb47500d371fe218beaa0e89853c105530fb457e425653375139abc19",
+              "installed": false,
+              "lane_id": "parakeet-tdt-0.6b-v3-ane",
+              "max_duration_ms": 600000,
+              "reason": "worker_missing",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "cuda",
+              "fingerprint": "be2c2b674600f7230a853c7d7023ad5844b61a246525825c9bcec7d1c462e782",
+              "installed": false,
+              "lane_id": "parakeet-tdt-0.6b-v3-cuda",
+              "max_duration_ms": 600000,
+              "reason": "not_supported_on_platform",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "vulkan",
+              "fingerprint": "2db5308d1a3612e99e9e507c4ffe2fe85096cf8f8eeea5d6e15a8e0de85b9393",
+              "installed": false,
+              "lane_id": "parakeet-tdt-0.6b-v3-vulkan",
+              "max_duration_ms": 600000,
+              "reason": "not_supported_on_platform",
+              "runnable": false,
+              "self_check": null
+            }
+          ],
+          "default_for_task": true,
+          "description": "Batch speech transcription in 25 European languages with word timestamps.",
+          "download_bytes": 2509472233,
+          "id": "parakeet-tdt-0.6b-v3",
+          "install_state": "installed",
+          "languages": [
+            "bg",
+            "cs",
+            "da",
+            "de",
+            "el",
+            "en",
+            "es",
+            "et",
+            "fi",
+            "fr",
+            "hr",
+            "hu",
+            "it",
+            "lt",
+            "lv",
+            "mt",
+            "nl",
+            "pl",
+            "pt",
+            "ro",
+            "ru",
+            "sk",
+            "sl",
+            "sv",
+            "uk"
+          ],
+          "manifest_digest": "19e5cf4dbdd8038dc7cd009722ea0e48ad19e230d5753bd2052ef9182263460a",
+          "name": "Parakeet TDT 0.6B v3",
+          "note": "Smaller and faster, and the better choice for Czech, Danish, Finnish, Hungarian, Romanian and Swedish. Knows 25 European languages. It doesn’t notice any other language and writes wrong text then.",
+          "publisher": "NVIDIA",
+          "seconds_per_minute": 0.3,
+          "task": "transcribe",
+          "upstream": {
+            "hf_repo": "nvidia/parakeet-tdt-0.6b-v3",
+            "revision": "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
+          }
+        },
+        {
+          "backends": [
+            {
+              "backend": "metal",
+              "fingerprint": "411ce5158d375128851517fe0460e6e4dab7a8ac8343341acf69c80356b0dfa5",
+              "installed": true,
+              "lane_id": "qwen3-asr-1.7b-metal",
+              "max_duration_ms": 600000,
+              "reason": null,
+              "runnable": true,
+              "seconds_per_minute": 2.3,
+              "self_check": {
+                "check_id": "6426bc7e9d7c47b46e9f24f08b3c30014f2da2c9e8b3955f4f65e550ea384fac",
+                "checked_at_ms": 1798293296252,
+                "reason": null,
+                "state": "passed"
+              }
+            },
+            {
+              "backend": "cuda",
+              "fingerprint": "c5feb9f968f73192b14184b63962b671d1b71223a9c6ec5079433e00a372b6c5",
+              "installed": false,
+              "lane_id": "qwen3-asr-1.7b-cuda",
+              "max_duration_ms": 600000,
+              "reason": "not_supported_on_platform",
+              "runnable": false,
+              "self_check": null
+            },
+            {
+              "backend": "vulkan",
+              "fingerprint": "a5ff92fcdf7a5726c63c390995440f3caec528ef6b7029fcd653ada574b58f00",
+              "installed": false,
+              "lane_id": "qwen3-asr-1.7b-vulkan",
+              "max_duration_ms": 600000,
+              "reason": "not_supported_on_platform",
+              "runnable": false,
+              "self_check": null
+            }
+          ],
+          "default_for_task": false,
+          "description": "Batch speech transcription with an optional list of names or terms.",
+          "download_bytes": 4703055333,
+          "id": "qwen3-asr-1.7b",
+          "install_state": "installed",
+          "languages": [
+            "en",
+            "de",
+            "es",
+            "fr",
+            "it",
+            "nl",
+            "pl",
+            "ru",
+            "cs",
+            "pt",
+            "ro",
+            "tr",
+            "ar",
+            "zh",
+            "yue",
+            "ja",
+            "ko",
+            "hi",
+            "vi",
+            "th",
+            "id",
+            "ms"
+          ],
+          "manifest_digest": "889a774e6ceae4306d8970febd55b74bdf1a808b6020e65e980439d73acca2a3",
+          "name": "Qwen3-ASR 1.7B",
+          "note": "Recognizes the language itself and gets names right more often. Needs more memory.",
+          "publisher": "Qwen (Alibaba)",
+          "seconds_per_minute": 2.3,
+          "task": "transcribe",
+          "upstream": {
+            "hf_repo": "Qwen/Qwen3-ASR-1.7B",
+            "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5"
+          }
+        }
+      ]
+    }
+  }
+}
