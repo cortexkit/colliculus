@@ -192,6 +192,23 @@ async fn stream_started_during_outage_links_usage_only_after_first_allowance() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stream_is_cancelled_while_its_hold_is_being_extended() {
+    let fake = Fake::new([
+        Answer::Verdict(Verdict::allow_with_hold("stream-hold", 500_000)),
+        Answer::Slow,
+    ]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let mut call = f.open().await;
+    clock.0.store(61_000, Ordering::SeqCst);
+    fake.wait_for_calls(2).await;
+    call.cancel();
+    assert_cancelled_at_once(&mut call).await;
+    assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn dictation_without_a_known_price_asks_without_an_estimate() {
     let fake = Fake::new([
         Verdict::allow_with_hold("stream-hold", 500_000),

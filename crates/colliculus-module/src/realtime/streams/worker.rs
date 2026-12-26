@@ -1,5 +1,8 @@
 use super::*;
-use crate::{attempt::outcome, realtime::audio::too_large};
+use crate::{
+    attempt::outcome,
+    realtime::{admission_lapsed, audio::too_large, lapse_failure, routing_code},
+};
 use colliculus_core::{
     budget::{self, Attribution, LiveHold},
     jobs::PendingKey,
@@ -180,7 +183,7 @@ impl Streams {
             }
             // A lapsed admission reads no key; the check repeats before the vendor connection.
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
-                return Err(lapsed(None));
+                return Err(admission_lapsed());
             }
             self.permit_send(run.trust_id.as_deref()).await?;
             let credential = self
@@ -207,7 +210,7 @@ impl Streams {
             // a refused stream leaves none.
             self.permit_send(run.trust_id.as_deref()).await?;
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
-                return Err(lapsed(None));
+                return Err(admission_lapsed());
             }
             let now = self.inputs.clock.now_ms();
             let mut usage = UsageRecord::new(
@@ -247,57 +250,16 @@ impl Streams {
             let session = loop {
                 let now = self.inputs.clock.now_ms();
                 if now >= admission.pin.lease_valid_until_ms {
-                    return Err(lapsed(lease.last_code.as_deref()));
+                    return Err(refusal(lapse_failure(lease.last_code.as_deref())));
                 }
                 if now >= lease.renew_at {
-                    let mut renew = request
-                        .clone()
-                        .with_mode(AccountMode::Renew)
-                        .with_expected_pin(ExpectedPin {
-                            id: admission.pin.id.clone(),
-                            generation: admission.pin.generation,
-                        });
-                    renew.decision_id = None;
-                    lease.sequence += 1;
-                    renew.admission_id =
-                        format!("{}/renew/{}", request.admission_id, lease.sequence);
-                    let remaining = Duration::from_millis(
-                        admission.pin.lease_valid_until_ms.saturating_sub(now),
-                    );
-                    match tokio::time::timeout(remaining, self.inputs.routing.account_for(renew))
-                        .await
-                    {
-                        Ok(Ok(mut renewed))
-                            if renewed.account == admission.account
-                                && self.inputs.clock.now_ms()
-                                    < admission.pin.lease_valid_until_ms =>
-                        {
-                            renewed.admission.id = request.admission_id.clone();
-                            self.store.update_admission(
-                                &record.usage.record_id,
-                                renewed.clone(),
-                                lease.sequence,
-                            )?;
-                            admission = renewed;
-                            let sequence = lease.sequence;
-                            lease = Lease::new(&admission, self.inputs.clock.now_ms());
-                            lease.sequence = sequence;
-                        }
-                        Ok(Err(error)) => {
-                            lease.last_code = Some(
-                                error
-                                    .detail
-                                    .members
-                                    .get("routing_code")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or(&error.code)
-                                    .to_owned(),
-                            );
-                            lease.renew_at =
-                                now.saturating_add(self.inputs.config.renewal_retry_ms.max(1));
-                        }
-                        _ => return Err(lapsed(None)),
-                    }
+                    self.renew(
+                        &request,
+                        &record.usage.record_id,
+                        &mut admission,
+                        &mut lease,
+                    )
+                    .await?;
                     continue;
                 }
                 tokio::select! {
@@ -310,7 +272,7 @@ impl Streams {
                 }
             };
             if self.inputs.clock.now_ms() >= admission.pin.admission_valid_until_ms {
-                return Err(lapsed(None));
+                return Err(refusal(lapse_failure(lease.last_code.as_deref())));
             }
             self.store.mark_stream_started(&record.usage.record_id)?;
             Ok((record, session, lease))
@@ -504,7 +466,7 @@ impl Streams {
                 if stop_failure.is_some() {
                     return stop_failure;
                 }
-                return Some(outcome::refusal(lapsed(lease.last_code.as_deref())));
+                return Some(lapse_failure(lease.last_code.as_deref()));
             }
             if !ending {
                 let mut stop = self
@@ -517,7 +479,14 @@ impl Streams {
                     .as_mut()
                     .filter(|hold| stop.is_none() && hold.due(now))
                 {
-                    match hold.extend(now).await {
+                    // If the spending tracker grants a hold that nobody waits for any
+                    // more, that hold expires there by itself.
+                    let extension = hold.extend(now);
+                    let Some(extended) = unless_cancelled(&mut run.cancelled, extension).await
+                    else {
+                        return cancelled();
+                    };
+                    match extended {
                         Ok(Some(id)) => {
                             if let Err(error) = self
                                 .store
@@ -539,9 +508,10 @@ impl Streams {
                     run.live.audio.lock().unwrap().close();
                     let grace = self.timeout().min(Duration::from_secs(5));
                     let deadline = tokio::time::Instant::now() + grace;
+                    let end = tokio::time::timeout_at(deadline, session.end_input());
                     if !matches!(
-                        tokio::time::timeout_at(deadline, session.end_input()).await,
-                        Ok(Ok(()))
+                        unless_cancelled(&mut run.cancelled, end).await,
+                        Some(Ok(Ok(())))
                     ) {
                         return Some(failure);
                     }
@@ -550,57 +520,11 @@ impl Streams {
                 }
             }
             if stop_failure.is_none() && now >= lease.renew_at {
-                let mut renewal = request
-                    .clone()
-                    .with_mode(AccountMode::Renew)
-                    .with_expected_pin(ExpectedPin {
-                        id: admission.pin.id.clone(),
-                        generation: admission.pin.generation,
-                    });
-                lease.sequence += 1;
-                renewal.decision_id = None;
-                renewal.admission_id = format!("{}/renew/{}", request.admission_id, lease.sequence);
-                let remaining =
-                    Duration::from_millis(admission.pin.lease_valid_until_ms.saturating_sub(now));
-                match tokio::time::timeout(remaining, self.inputs.routing.account_for(renewal))
-                    .await
-                {
-                    Ok(Ok(mut renewed))
-                        if self.inputs.clock.now_ms() < admission.pin.lease_valid_until_ms
-                            && renewed.account == admission.account =>
-                    {
-                        renewed.admission.id = request.admission_id.clone();
-                        if let Err(error) = self.store.update_admission(
-                            &record.usage.record_id,
-                            renewed.clone(),
-                            lease.sequence,
-                        ) {
-                            return Some(outcome::refusal(error));
-                        }
-                        *admission = renewed;
-                        let sequence = lease.sequence;
-                        *lease = Lease::new(admission, self.inputs.clock.now_ms());
-                        lease.sequence = sequence;
-                    }
-                    result => {
-                        lease.last_code = match result {
-                            Ok(Err(error)) => Some(
-                                error
-                                    .detail
-                                    .members
-                                    .get("routing_code")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or(&error.code)
-                                    .to_owned(),
-                            ),
-                            _ => None,
-                        };
-                        lease.renew_at = self
-                            .inputs
-                            .clock
-                            .now_ms()
-                            .saturating_add(self.inputs.config.renewal_retry_ms.max(1));
-                    }
+                let renewal = self.renew(request, &record.usage.record_id, admission, lease);
+                match unless_cancelled(&mut run.cancelled, renewal).await {
+                    None => return cancelled(),
+                    Some(Err(error)) => return Some(outcome::refusal(error)),
+                    Some(Ok(())) => {}
                 }
                 continue;
             }
@@ -613,36 +537,32 @@ impl Streams {
             if let Some(frame) = frame {
                 let result = if let Some(limit) = frame.crossed {
                     Err(too_large(limit))
-                } else if let Some(data) = &frame.data {
-                    // A write that has begun is never cancelled for something
-                    // else: half a frame would break the provider's connection.
-                    tokio::time::timeout(self.timeout(), session.append_audio(data))
-                        .await
-                        .map_err(|_| unavailable())
-                        .and_then(|result| {
-                            result.map_err(|error| {
-                                refusal(run.vendor_failure(
-                                    admission,
-                                    &error,
-                                    self.inputs.clock.now_ms(),
-                                ))
-                            })
-                        })
                 } else {
-                    ending = true;
-                    end_deadline = Some(tokio::time::Instant::now() + self.timeout());
-                    tokio::time::timeout(self.timeout(), session.end_input())
-                        .await
-                        .map_err(|_| unavailable())
-                        .and_then(|result| {
-                            result.map_err(|error| {
-                                refusal(run.vendor_failure(
-                                    admission,
-                                    &error,
-                                    self.inputs.clock.now_ms(),
-                                ))
-                            })
-                        })
+                    let write = async {
+                        match &frame.data {
+                            Some(data) => session.append_audio(data).await,
+                            None => session.end_input().await,
+                        }
+                    };
+                    if frame.data.is_none() {
+                        ending = true;
+                        end_deadline = Some(tokio::time::Instant::now() + self.timeout());
+                    }
+                    // Only the caller's cancellation interrupts a write, because half a
+                    // frame breaks the provider's connection. A cancelled stream closes
+                    // it anyway; in every other case its last words still come over it.
+                    let write = tokio::time::timeout(self.timeout(), write);
+                    match unless_cancelled(&mut run.cancelled, write).await {
+                        None => return cancelled(),
+                        Some(Err(_)) => Err(unavailable()),
+                        Some(Ok(written)) => written.map_err(|error| {
+                            refusal(run.vendor_failure(
+                                admission,
+                                &error,
+                                self.inputs.clock.now_ms(),
+                            ))
+                        }),
+                    }
                 };
                 let failure = result.as_ref().err().cloned();
                 if let Some(reply) = frame.reply {
@@ -694,6 +614,56 @@ impl Streams {
         }
     }
 
+    /// Asks routing to renew the stream's permission. If it doesn't, the stream goes
+    /// on with the one it has, and asks again after the retry interval. Fails only
+    /// if a new permission can't be saved.
+    async fn renew(
+        &self,
+        request: &AccountForRequest,
+        record_id: &str,
+        admission: &mut AccountForAnswer,
+        lease: &mut Lease,
+    ) -> Result<(), Refusal> {
+        let valid_until = admission.pin.lease_valid_until_ms;
+        let mut renewal = request
+            .clone()
+            .with_mode(AccountMode::Renew)
+            .with_expected_pin(ExpectedPin {
+                id: admission.pin.id.clone(),
+                generation: admission.pin.generation,
+            });
+        lease.sequence += 1;
+        renewal.decision_id = None;
+        renewal.admission_id = format!("{}/renew/{}", request.admission_id, lease.sequence);
+        let remaining =
+            Duration::from_millis(valid_until.saturating_sub(self.inputs.clock.now_ms()));
+        let answer =
+            tokio::time::timeout(remaining, self.inputs.routing.account_for(renewal)).await;
+        let now = self.inputs.clock.now_ms();
+        match answer {
+            Ok(Ok(mut renewed)) if now < valid_until && renewed.account == admission.account => {
+                renewed.admission.id.clone_from(&request.admission_id);
+                self.store
+                    .update_admission(record_id, renewed.clone(), lease.sequence)?;
+                *admission = renewed;
+                *lease = Lease {
+                    sequence: lease.sequence,
+                    ..Lease::new(admission, now)
+                };
+                return Ok(());
+            }
+            // Kept until a renewal succeeds: if none does, this is why the stream ends.
+            Ok(Err(error)) => {
+                if let Some(code) = routing_code(&error) {
+                    lease.last_code = Some(code);
+                }
+            }
+            _ => {}
+        }
+        lease.renew_at = now.saturating_add(self.inputs.config.renewal_retry_ms.max(1));
+        Ok(())
+    }
+
     /// Passes on what the provider sent. Breaks with the failure, if any, when
     /// it was the last update. A stream this module ends itself, for
     /// `stop_failure`, keeps that failure whatever its provider says.
@@ -732,9 +702,22 @@ impl Streams {
     }
 }
 
+/// What `work` gives, or None as soon as the caller cancels the stream.
+async fn unless_cancelled<T>(
+    cancelled: &mut watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancelled.changed() => None,
+        result = work => Some(result),
+    }
+}
+
 struct Lease {
     renew_at: u64,
     sequence: u64,
+    /// Routing's reason for its last refusal to renew this permission.
     last_code: Option<String>,
 }
 impl Lease {
@@ -752,22 +735,5 @@ impl Lease {
 fn scope_mismatch(reason: &str) -> Refusal {
     let mut error = permanent("credential_scope_mismatch");
     error.detail.members.insert("reason".into(), reason.into());
-    error
-}
-
-fn lapsed(code: Option<&str>) -> Refusal {
-    let mut error = unavailable();
-    error.code = if code.is_some() {
-        "routing_refused"
-    } else {
-        "admission_lapsed"
-    }
-    .into();
-    if let Some(code) = code {
-        error
-            .detail
-            .members
-            .insert("routing_code".into(), code.into());
-    }
     error
 }

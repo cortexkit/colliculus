@@ -16,7 +16,10 @@ use cortexkit_role_media::{
     streams::Segment,
     usage::{Measure, Measurement, MeasurementRole as Role, Source, Unit},
 };
-use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use cortexkit_role_routing::{
+    account::AccountMode,
+    observe::{AccountObserveRequest, ObserveKind},
+};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::mpsc;
@@ -46,6 +49,9 @@ struct Peers {
     success: AtomicBool,
     served: crate::realtime::observations::fake::Script,
     failure: crate::realtime::observations::fake::Script,
+    renewal: crate::realtime::observations::fake::Script,
+    /// Renewals bring another account than the one that was admitted.
+    other_account: AtomicBool,
 }
 #[async_trait]
 impl RoutingService for Peers {
@@ -61,6 +67,13 @@ impl RoutingService for Peers {
             .lock()
             .unwrap()
             .push(("admit".into(), serde_json::to_value(&request).unwrap()));
+        let mut account = "invented-account";
+        if request.mode == Some(AccountMode::Renew) {
+            self.renewal.observe().await?;
+            if self.other_account.load(Ordering::SeqCst) {
+                account = "another-account";
+            }
+        }
         let valid_until = if self.expired_admission.load(Ordering::SeqCst) {
             0_u64
         } else {
@@ -75,7 +88,7 @@ impl RoutingService for Peers {
         };
         Ok(serde_json::from_value(json!({
             "admission":{"id":request.admission_id,"state":"active"},
-            "account":{"provider":request.provider,"account_id":"invented-account","credential_id":"invented-credential","method":"api_key"},
+            "account":{"provider":request.provider,"account_id":account,"credential_id":"invented-credential","method":"api_key"},
             "pin":{"id":"invented-pin","generation":1,"affinity_expires_at_ms":9999999999999_u64,"admission_valid_until_ms":valid_until,"lease_valid_until_ms":lease,"mode":"admit"},
             "reason":{"code":"headroom","decision_id":"invented-decision","policy_version":"1","quota_age_band":"fresh"}
         })).unwrap())
@@ -496,6 +509,23 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self.adapter.appends.load(Ordering::SeqCst) < count {
                 tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    /// Waits until routing was asked `count` times to renew the permission.
+    async fn renewals_asked(&self, count: usize) {
+        let asked = || {
+            let calls = self.peers.calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|(_, value)| value["mode"] == "renew")
+                .count()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while asked() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -992,20 +1022,132 @@ async fn a_cancelled_stream_forwards_none_of_the_frames_that_still_wait() {
         assert!(futures_util::poll!(frame).is_pending());
     }
     f.append_begun(1).await;
+    // The provider takes no more, so the write that has begun never ends.
     call.cancel();
-    // The write that has begun ends normally; any later one would go through.
-    f.adapter.blocked.store(false, Ordering::SeqCst);
-    f.adapter.block.notify_one();
-    let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
-        panic!("a cancelled stream succeeded")
-    };
-    assert_eq!(answer.failure.code, "cancelled");
-    assert_eq!(*f.adapter.writes.lock().unwrap(), [[0]]);
-    frames.remove(0).await.unwrap();
+    assert_cancelled_at_once(&mut call).await;
+    assert_eq!(f.adapter.appends.load(Ordering::SeqCst), 1);
     for frame in frames {
         assert_eq!(frame.await.unwrap_err().code, "stream_closed");
     }
+    assert_eq!(f.lane.in_use(), 0);
     f.streams.shutdown().await;
+}
+
+/// Lets no time pass, so that a limit on what the stream waits for can't end it.
+async fn assert_cancelled_at_once(call: &mut StreamCall) {
+    for _ in 0..1_000 {
+        if let Ok(answer) = call.answer.try_recv() {
+            let StreamAnswer::Failure(answer) = answer.unwrap() else {
+                panic!("a cancelled stream succeeded")
+            };
+            assert_eq!(answer.failure.code, "cancelled");
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the cancelled stream still waits");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_is_cancelled_while_routing_leaves_a_renewal_unanswered() {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers.lease.store(2000, Ordering::SeqCst);
+    f.peers.renewal.timed_out.store(1, Ordering::SeqCst);
+    let mut call = f.open().await;
+    clock.0.store(1500, Ordering::SeqCst);
+    f.renewals_asked(1).await;
+    call.cancel();
+    assert_cancelled_at_once(&mut call).await;
+    f.streams.shutdown().await;
+}
+
+/// Routing refuses the first renewal with this code, if there is one, and then
+/// can't be reached until the permission runs out.
+async fn assert_lapse(in_setup: bool, refused: Option<&str>, expected: (&str, RefusalClass)) {
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_clock(clock.clone());
+    f.peers.lease.store(2000, Ordering::SeqCst);
+    let first = refused
+        .map(|code| crate::realtime::observations::fake::refused_by_routing(code, json!({})));
+    f.peers.renewal.answers.lock().unwrap().extend(first);
+    f.peers.renewal.refused.store(usize::MAX, Ordering::SeqCst);
+    f.adapter.hang_setup.store(in_setup, Ordering::SeqCst);
+    let mut call = if in_setup {
+        let call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+        while f.adapter.opens.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        call
+    } else {
+        f.open().await
+    };
+    // Half of the time is over, then the retry interval has passed, then the rest.
+    clock.0.store(1500, Ordering::SeqCst);
+    f.renewals_asked(1).await;
+    clock.0.store(1600, Ordering::SeqCst);
+    f.renewals_asked(2).await;
+    clock.0.store(2000, Ordering::SeqCst);
+    let error = match (&mut call.answer).await.unwrap() {
+        Ok(StreamAnswer::Failure(answer)) => refusal(answer.failure),
+        Ok(_) => panic!("a stream without a permission succeeded"),
+        Err(error) => error,
+    };
+    assert_eq!((error.code.as_str(), error.detail.class), expected);
+    let code = error.detail.members.get("routing_code");
+    assert_eq!(code.and_then(Value::as_str), refused);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_loses_its_permission_says_why() {
+    use RefusalClass::{Permanent, Transient};
+    for in_setup in [false, true] {
+        for (refused, code, class) in [
+            (Some("policy_denied"), "routing_refused", Permanent),
+            (Some("account_hold"), "routing_refused", Transient),
+            (None, "admission_lapsed", Transient),
+        ] {
+            assert_lapse(in_setup, refused, (code, class)).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_granted_renewal_makes_a_stream_forget_an_earlier_refusal() {
+    for granted in [false, true] {
+        let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+        let f = Fixture::with_clock(clock.clone());
+        f.peers.lease.store(2000, Ordering::SeqCst);
+        let refused =
+            crate::realtime::observations::fake::refused_by_routing("policy_denied", json!({}));
+        f.peers.renewal.answers.lock().unwrap().push_back(refused);
+        let mut call = f.open().await;
+        clock.0.store(1500, Ordering::SeqCst);
+        f.renewals_asked(1).await;
+        // The second answer brings the same account, or one that can't be used.
+        f.peers.other_account.store(!granted, Ordering::SeqCst);
+        f.peers.lease.store(3000, Ordering::SeqCst);
+        clock.0.store(1600, Ordering::SeqCst);
+        f.renewals_asked(2).await;
+        let ends_at = if granted { 3000 } else { 2000 };
+        if granted {
+            f.peers.renewal.refused.store(usize::MAX, Ordering::SeqCst);
+            clock.0.store(2300, Ordering::SeqCst);
+            f.renewals_asked(3).await;
+        }
+        clock.0.store(ends_at, Ordering::SeqCst);
+        let StreamAnswer::Failure(answer) = (&mut call.answer).await.unwrap().unwrap() else {
+            panic!("a stream without a permission succeeded")
+        };
+        let expected = if granted {
+            "admission_lapsed"
+        } else {
+            "routing_refused"
+        };
+        assert_eq!(answer.failure.code, expected);
+        f.streams.shutdown().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

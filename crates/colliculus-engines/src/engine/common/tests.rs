@@ -113,3 +113,29 @@ fn failures_use_the_callers_kind_message_and_preserve_transcription_text() {
     };
     assert_eq!(message, "transcription provider did not return usable text");
 }
+
+#[test]
+fn an_amount_with_more_than_nine_decimals_is_rounded_and_not_dropped() {
+    for (sent, billed) in [
+        ("4.300000000000001", "4.3"),
+        ("0.30000000000000004", "0.3"),
+        ("1.0000000005", "1.000000001"),
+        ("1.0000000004999", "1"),
+        ("0.9999999999", "1"),
+        ("12345e-12", "0.000000012"),
+        ("5e-10", "0.000000001"),
+        ("4e-10", "0"),
+        ("1e-400", "0"),
+        ("1.123456789", "1.123456789"),
+        ("1.25e1", "12.5"),
+        ("7e2", "700"),
+        ("0.000", "0"),
+    ] {
+        assert_eq!(decimal(sent).as_deref(), Some(billed), "{sent}");
+        let number = crate::engine::http::exact_json(sent).unwrap();
+        assert_eq!(quantity(&number).as_deref(), Some(billed), "{sent}");
+    }
+    for not_an_amount in ["-1", "-0.00000000001", "1e19", "1e400"] {
+        assert_eq!(decimal(not_an_amount), None, "{not_an_amount}");
+    }
+}

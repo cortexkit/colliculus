@@ -181,9 +181,8 @@ impl fmt::Debug for Command {
 
 /// Cumulative voice usage, as `session.usage.updated` and `session.closed`
 /// report it (`{"active_seconds", "paused_seconds", "seconds"}`). Each value
-/// is the vendor's number written as a plain decimal string, so it can be
-/// recorded without rounding; a member that is absent, negative or not a
-/// number is `None`, and unknown members are ignored.
+/// is the vendor's number as a contract quantity; a member that is absent,
+/// negative or not a number is `None`, and unknown members are ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveUsage {
     pub active_seconds: Option<String>,

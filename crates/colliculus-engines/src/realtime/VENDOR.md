@@ -189,9 +189,13 @@ Sources: <https://developers.openai.com/api/docs/guides/realtime-conversations>;
   wait immediately; it is not a reason to wait for an acknowledgement that
   will never arrive. An error after an end commit but before its `committed`
   opens no new owed item; only previously owed items remain. A setup error
-  refuses `vendor_refused`; an error on an open stream after setup, or one
-  whose `error.event_id` names another event than an end commit, fails
-  `vendor_refused`, preserving prior finals.
+  refuses `vendor_refused`; an error on an open stream after setup fails
+  `vendor_refused`, preserving prior finals. After the end, an error is the
+  answer to an end commit only if its `error.event_id` names that commit, or if
+  it names no event and its `error.type` is `invalid_request_error`. Every other
+  one, such as a `server_error`, fails the stream too: the last words may still
+  be in the buffer. Our appends carry the `event_id` `audio`, so that the server
+  can name them.
   Carry `error.code`, when present, as `provider_code`, never the message.
 - **No pending audio:** the commit reference explicitly says an empty input
   buffer produces an error. An exact error code/payload is **not documented**

@@ -187,7 +187,8 @@ the audio cap is on decoded data, not its base64 representation.
   validation and lane reservation, not vendor readiness.
   Registration transfers the held frames into the existing setup buffer, which
   acknowledges held frames while the vendor connects, up to 4 MiB (4,194,304
-  decoded bytes) of answered audio that still waits. A frame beyond that is held
+  decoded bytes) of answered audio that still waits, where a frame counts for at
+  least 256 bytes. A frame beyond that is held
   too, but keeps its reply until there is room, so the caller's window of eight
   slows it down; audio that fits the stream's limits is never refused for want of
   room. The same bound covers frames answered ahead of a missing one. The open
@@ -297,7 +298,9 @@ character count on `text`. Include event type, segment, words/timings and JSON
 overhead. Drop an over-budget partial. Split a final at word boundaries into
 consecutive fitting segments, preserving text/words exactly. The kit explicitly
 requires every emitted final to fit that byte budget and an oversized terminal
-answer to be an application/json output object. Partials replace within a
+answer to be an application/json output object. A stream fails with
+`vendor_malformed_reply` if the provider's draft of one item grows past the
+budget. Partials replace within a
 segment, finals append; numbering starts at zero. Empty/whitespace finals close
 their segment with empty words but do not enter the nonempty answer segments.
 
@@ -315,7 +318,9 @@ that doesn't fit when it arrives keeps its reply until its turn: accepted frames
 before it still reach the vendor, frames after it never do. The contract adds no
 fixed overall stream duration independent of those engine facts. A caller ends
 with an ordinary audio request `{stream_id, seq, end: true}`; cancelling the
-open request closes the stream. Restart drops open streams without an answer
+open request closes the stream at once, also while a write to the provider, a
+renewal or an extension of the spending hold is on its way. A frame whose write
+is interrupted that way gets `stream_closed`. Restart drops open streams without an answer
 and remembers their ids.
 
 After acceptance a failure is a terminal RESPONSE with
@@ -324,6 +329,9 @@ After acceptance a failure is a terminal RESPONSE with
 `code`, `class`, `message`, optional `retry_after_ms` and code-specific `detail`.
 A caller that reads events slowly finds only the newest unsent partial of a
 segment, because a partial replaces the earlier ones; finals are all kept, in order.
+A stream whose permission runs out fails like a call (entry 12): `routing_refused`
+with the last `routing_code` since the latest granted permission and the class of
+that code, or `admission_lapsed` when routing gave none.
 No-speech success needs verified silence; without a speech check/verified
 silence an empty result fails `engine_empty_result`. Started remote streams
 write one usage record and release once, including `failed/module_restarted`

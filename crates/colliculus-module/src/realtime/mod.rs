@@ -134,8 +134,8 @@ pub(crate) fn permanent(code: &str) -> Refusal {
     )
 }
 
-/// The media contract lists `admission_lapsed` as transient: the call is over,
-/// but a new call under a new routing decision may succeed.
+/// The media contract lists `admission_lapsed` as transient: the call or dictation
+/// is over, but a new one under a new routing decision may succeed.
 pub(crate) fn admission_lapsed() -> Refusal {
     Refusal::new(
         "admission_lapsed".into(),
@@ -144,14 +144,14 @@ pub(crate) fn admission_lapsed() -> Refusal {
     )
 }
 
-/// Why a connected call ends when its permission runs out. `routing_code` is
-/// the last reason routing gave for not renewing it, if it gave one.
+/// Why a connected call or a live dictation ends when its permission runs out.
+/// `routing_code` is the last reason routing gave for not renewing it, if it gave one.
 fn lapse_failure(routing_code: Option<&str>) -> Failure {
     match routing_code {
         Some(code) => Failure::new(
             "routing_refused".into(),
             routing_refusal_class(code),
-            "routing did not renew the call's permission".into(),
+            "routing did not renew the permission".into(),
         )
         .with_detail([("routing_code".into(), code.into())].into()),
         None => crate::attempt::outcome::refusal(admission_lapsed()),

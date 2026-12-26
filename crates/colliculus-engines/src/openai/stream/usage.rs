@@ -246,7 +246,6 @@ mod tests {
         for body in [
             r#"{"type":"unknown","units":4,"note":"private input"}"#,
             r#"{"type":"duration","seconds":-1}"#,
-            r#"{"type":"duration","seconds":0.0000000001}"#,
             "null",
         ] {
             let usage = crate::engine::http::exact_json(body.as_bytes()).unwrap();

@@ -17,7 +17,9 @@ pub(crate) const ERROR_BYTES: usize = 64 * 1024;
 /// Transcripts, tickets, job states and other text. A transcript may come with
 /// the time of every word of a recording of many hours.
 pub(crate) const TEXT_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const SPEECH_BYTES: usize = 64 * 1024 * 1024;
+/// A bit more than an hour of WAV at 24 kHz. The longest text that a speech model
+/// takes in one request becomes about 40 minutes.
+pub(crate) const SPEECH_BYTES: usize = 192 * 1024 * 1024;
 pub(crate) const IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const VIDEO_JSON_BYTES: usize = 256 * 1024 * 1024;
 /// A video downloaded as a file.
@@ -155,7 +157,8 @@ pub(crate) async fn receive(
 
 /// Reads JSON whose numbers keep every digit, as the object that
 /// `common::quantity` understands: `serde_json` would round a vendor's billed
-/// decimal to the nearest float. None if it isn't valid JSON.
+/// decimal to the nearest float. None if it isn't valid JSON or has more than
+/// `NUMBERS_MAX` numbers.
 ///
 /// Give it the bytes themselves if they aren't needed later, so that a large
 /// body is gone before the parsed value takes its own memory.
@@ -165,6 +168,12 @@ pub(crate) fn exact_json(bytes: impl AsRef<[u8]>) -> Option<Value> {
     serde_json::from_slice(&quoted).ok()
 }
 
+/// The most numbers a reply may have. Two bytes of it, a digit and its comma,
+/// become an object of several hundred bytes, so the limits on a reply's length
+/// alone wouldn't bound the memory it takes. A transcript of ten hours with the
+/// times of every word has about half as many.
+const NUMBERS_MAX: usize = 1_000_000;
+
 /// Puts each number outside a string into `{"numeric_lexeme":"..."}`. It checks
 /// the numbers itself, since the parser then sees only text; everything else is
 /// left for the parser to check.
@@ -173,10 +182,15 @@ fn quote_numbers(bytes: &[u8]) -> Option<Vec<u8>> {
     // room keeps those numbers from doubling the buffer.
     let mut output = Vec::with_capacity(bytes.len() + 4 * 1024);
     let mut rest = bytes;
+    let mut numbers = 0;
     while let Some(byte) = rest.first() {
         let len = match byte {
             b'"' => string_len(rest)?,
             b'-' | b'0'..=b'9' => {
+                numbers += 1;
+                if numbers > NUMBERS_MAX {
+                    return None;
+                }
                 let (number, tail) = rest.split_at(number_len(rest)?);
                 output.extend_from_slice(b"{\"numeric_lexeme\":\"");
                 output.extend_from_slice(number);
