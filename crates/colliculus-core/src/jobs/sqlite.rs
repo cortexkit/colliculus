@@ -1,7 +1,7 @@
 use super::{
     accounting, audio,
     pending_budget::{self, PendingKey},
-    tool::{release_request, ToolJobs},
+    tool::{mark_unsent, release_request, ToolJobs},
     validate, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall,
     ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };
@@ -494,7 +494,10 @@ impl Jobs {
     ) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
         self.rows(query, params, |row| {
             let mut answer = StatusAnswer::new(JobStatus::new(row.get::<_, String>(1)?));
-            answer.failure = read_optional_json(row, 2)?;
+            // A job whose failure can't be read is over all the same. The caller
+            // must learn that instead of asking for ever.
+            answer.failure =
+                read_optional_json(row, 2).unwrap_or_else(|_| Some(failure("failure_unreadable")));
             Ok((row.get(0)?, answer))
         })
     }
@@ -710,12 +713,25 @@ impl Jobs {
         failure: Option<Failure>,
         output: Option<JobOutput>,
     ) -> Result<bool, Refusal> {
+        self.terminal_from(id, true, status, failure, output).await
+    }
+
+    /// `terminal`, but only for a job that no attempt has started, unless
+    /// `running` allows the others too.
+    async fn terminal_from(
+        &self,
+        id: &str,
+        running: bool,
+        status: &str,
+        failure: Option<Failure>,
+        output: Option<JobOutput>,
+    ) -> Result<bool, Refusal> {
         let now = self.0.clock.now_ms();
         let changed = {
             let call = self.0.tool_jobs.call(id);
             let _close = call.as_deref().map(ToolCall::lock).transpose()?;
             let store = self.0.store.lock().map_err(|_| storage())?;
-            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?]).map_err(db)? != 0
+            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND (status='queued' OR (?6 AND status='running'))", params![id, status, failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?, running]).map_err(db)? != 0
         };
         if changed {
             self.0.tool_jobs.finish(id, now);
@@ -996,7 +1012,17 @@ impl AdmissionWork for Jobs {
 
     async fn fail_admission(&self, job_id: &str, failure: Failure) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
-        if self.terminal(job_id, "failed", Some(failure), None).await? {
+        // An attempt marks its job running before it sends anything, so a job that
+        // ends out of the queue was never sent.
+        let mut ended = false;
+        if self.0.tool_jobs.call(job_id).is_some() {
+            let mut unsent = failure.clone();
+            mark_unsent(&mut unsent);
+            ended = self
+                .terminal_from(job_id, false, "failed", Some(unsent), None)
+                .await?;
+        }
+        if ended || self.terminal(job_id, "failed", Some(failure), None).await? {
             self.stop_task(job_id).await?;
         }
         // Routing settles before the job scheduler, so do not dispatch from a

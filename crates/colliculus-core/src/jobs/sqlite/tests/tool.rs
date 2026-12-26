@@ -427,6 +427,43 @@ async fn cleanup_or_refused_start_finishes_queued_job_and_releases_once() {
     }
 }
 
+#[tokio::test]
+async fn a_lapsed_admission_says_unsent_only_while_no_attempt_has_started() {
+    for started in [false, true] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let usage = usage(&f);
+        let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+        let jobs = lane(&f, f.router.clone(), Some(Arc::new(Runner(dispatch))));
+        let mut call = Call::new("lapsing-call");
+        let (id, grant) = call.submit(&jobs, submission(&f)).await;
+        let (_job, task, _resume) = next_dispatch(&mut dispatched).await;
+        if started {
+            usage
+                .attempt_started_tool(task.as_ref().unwrap(), 1, 25, Some(&grant))
+                .unwrap();
+        }
+        jobs.fail_admission(&id, failure("admission_lapsed"))
+            .await
+            .unwrap();
+        let ended = job_status(&jobs, &id);
+        assert_eq!(ended.status, JobStatus::Failed);
+        let lapsed = ended.failure.unwrap();
+        assert_eq!(lapsed.code, "admission_lapsed");
+        assert_eq!(crate::jobs::is_unsent(&lapsed), !started);
+
+        // A damaged failure doesn't hide that the job is over.
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute("UPDATE jobs SET failure='{' WHERE id=?1", [&id])
+            .unwrap();
+        let damaged = job_status(&jobs, &id);
+        assert_eq!(damaged.status, JobStatus::Failed);
+        assert!(!crate::jobs::is_unsent(&damaged.failure.unwrap()));
+    }
+}
+
 fn template(f: &Fixture, job: &str) -> Option<Value> {
     f.store
         .lock()
