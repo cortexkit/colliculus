@@ -213,27 +213,36 @@ echo 'ck-colliculus {VERSION} {REVISION} marker control'
         (release / "notes.txt").write_text("left over\n")
         self.assertIn("notes.txt", check().stderr)
 
-    def ask_for_tested_run(self, runs):
+    def ask_for_tested_run(self, *run_pages):
         """Asks for the tested run while GitHub knows these runs with packages."""
         answers = self.root / "answers"
         shutil.rmtree(answers, ignore_errors=True)
         answers.mkdir()
-        artifacts = [
-            {"expired": run.get("expired", False),
-             "workflow_run": {"id": number, "head_sha": run.get("commit", REVISION)}}
-            for number, run in runs.items()
+        pages = [
+            {"artifacts": [
+                {"expired": run.get("expired", False),
+                 "workflow_run": {"id": number, "head_sha": run.get("commit", REVISION)}}
+                for number, run in runs.items()
+            ]}
+            for runs in run_pages
         ]
-        (answers / "artifacts").write_text(json.dumps({"artifacts": artifacts}))
-        for number, run in runs.items():
-            (answers / str(number)).write_text(json.dumps({
-                "event": run.get("event", "workflow_dispatch"),
-                "conclusion": run.get("conclusion", "success"),
-                "path": ".github/workflows/release.yml@refs/heads/main",
-            }))
+        (answers / "artifacts").write_text(json.dumps(pages[0]))
+        (answers / "all-pages").write_text(json.dumps(pages))
+        for runs in run_pages:
+            for number, run in runs.items():
+                (answers / str(number)).write_text(json.dumps({
+                    "event": run.get("event", "workflow_dispatch"),
+                    "conclusion": run.get("conclusion", "success"),
+                    "path": ".github/workflows/release.yml@refs/heads/main",
+                }))
         tools = self.root / "bin"
         tools.mkdir(exist_ok=True)
         executable(tools / "gh", f'''name="${{2##*/}}"
-cat "{answers}/${{name%%\\?*}}"
+name="${{name%%\\?*}}"
+if [ "$name" = artifacts ] && [ "$3 $4" = '--paginate --slurp' ]; then
+    name=all-pages
+fi
+cat "{answers}/$name"
 ''')
         path = f"{tools}:{os.environ['PATH']}"
         return self.assets("tested-run", REVISION, PATH=path, GITHUB_REPOSITORY="cortexkit/colliculus")
@@ -245,6 +254,15 @@ cat "{answers}/${{name%%\\?*}}"
         self.assertEqual((result.returncode, result.stdout), (0, "5\n"), result.stderr)
         self.assertIn("no finished run", self.ask_for_tested_run({1: {"commit": "f" * 40}}).stderr)
         self.assertIn("runs [5, 6]", self.ask_for_tested_run({5: {}, 6: {}}).stderr)
+
+    def test_a_tag_rejects_fitting_runs_on_different_artifact_pages(self):
+        result = self.ask_for_tested_run({5: {}}, {6: {}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("runs [5, 6]", result.stderr)
+
+    def test_a_tag_finds_the_only_fitting_run_on_a_later_artifact_page(self):
+        result = self.ask_for_tested_run({5: {"commit": "f" * 40}}, {6: {}})
+        self.assertEqual((result.returncode, result.stdout), (0, "6\n"), result.stderr)
 
 
 if __name__ == "__main__":

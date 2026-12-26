@@ -200,8 +200,8 @@ def check_release(args):
         print(checksum(path).decode("ascii"), end="")
 
 
-def github(path):
-    return json.loads(subprocess.run(["gh", "api", path], check=True, stdout=subprocess.PIPE).stdout)
+def github(path, *flags):
+    return json.loads(subprocess.run(["gh", "api", path, *flags], check=True, stdout=subprocess.PIPE).stdout)
 
 
 def tested_run(args):
@@ -213,10 +213,11 @@ def tested_run(args):
     """
     validate_revision(args.revision)
     repository = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
-    artifacts = github(f"{repository}/artifacts?name=release-assets&per_page=100")["artifacts"]
+    pages = github(f"{repository}/artifacts?name=release-assets&per_page=100", "--paginate", "--slurp")
     ids = {
         artifact["workflow_run"]["id"]
-        for artifact in artifacts
+        for page in pages
+        for artifact in page["artifacts"]
         if not artifact["expired"] and artifact["workflow_run"]["head_sha"] == args.revision
     }
     runs = []
