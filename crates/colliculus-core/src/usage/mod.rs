@@ -94,6 +94,7 @@ pub trait UsageService: Send + Sync {
     }
     /// Commit the job outcome and immutable usage entry in one store transaction.
     /// A cancellation that already committed keeps its status and clears the record's failure.
+    /// An outcome that comes at the job's deadline or later is replaced by `deadline_exceeded`.
     /// Return the immutable committed record, including on a replay, not the proposed outcome.
     async fn finalize_attempt(
         &self,

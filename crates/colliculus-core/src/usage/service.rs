@@ -167,7 +167,7 @@ impl Usage {
             }
             return Err(refuse("attempt_already_started"));
         }
-        crate::jobs::start_in_transaction(&tx, job)?;
+        crate::jobs::start_in_transaction(&tx, job, started_at_ms)?;
         let mut record = UsageRecord::new(
             record_id(job, attempt),
             principal.to_owned(),
@@ -232,10 +232,12 @@ impl Usage {
                 .map_err(|_| storage())?;
             return serde_json::from_slice(&bytes).map_err(|_| storage());
         }
-        let was_running = accounting_snapshot_in_transaction(&tx, job)?.status == "running";
-        let snapshot = match outcome {
-            Some(outcome) => terminal_in_transaction(&tx, job, outcome, record.finished_at_ms)?,
-            None => accounting_snapshot_in_transaction(&tx, job)?,
+        let mut snapshot = accounting_snapshot_in_transaction(&tx, job)?;
+        let ended_now = match outcome {
+            Some(outcome) => {
+                terminal_in_transaction(&tx, job, &mut snapshot, outcome, record.finished_at_ms)?
+            }
+            None => false,
         };
         copy_terminal(&mut fixed, &snapshot)?;
         fixed.measurements = record.measurements;
@@ -260,7 +262,7 @@ impl Usage {
         insert(&tx, &fixed, self.clock.now_ms())?;
         tx.commit().map_err(|_| storage())?;
         store.checkpoint_usage_feed();
-        if was_running {
+        if ended_now {
             if let Some(failure) = &snapshot.failure {
                 crate::jobs::log_failure(
                     job,

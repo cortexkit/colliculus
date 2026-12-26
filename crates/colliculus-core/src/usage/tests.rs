@@ -2,7 +2,7 @@ use super::{Usage, UsageService};
 use crate::routing::ObserveDelivery as AccountObserveAnswer;
 use crate::{
     clock::Clock,
-    jobs::{JobRunner, JobService, Jobs, LaneOptions, RunJob},
+    jobs::{Attempt, JobRunner, JobService, Jobs, LaneOptions, RunJob},
     objects::{ObjectService, StubObjects},
     routing::{AdmissionWork, Routing, RoutingService, StubRouting},
     store::Store,
@@ -337,6 +337,83 @@ async fn failure_after_job_write_rolls_back_status_record_and_sequence() {
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].seq, 1);
     assert_eq!(page.entries[0].record.as_ref(), Some(&committed));
+}
+
+#[tokio::test]
+async fn the_deadline_ends_a_job_whose_result_comes_after_it_and_keeps_what_was_used() {
+    let f = Fixture::new();
+    // The record of a finished attempt says that it ended at 70.
+    for (id, deadline) in [("in-time", 71), ("late", 70)] {
+        f.seed(id, false, "running");
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE jobs SET deadline_at_ms=?2 WHERE id=?1",
+                params![id, deadline],
+            )
+            .unwrap();
+        assert_eq!(
+            f.usage
+                .attempt_started("alice", id, 1, deadline as u64)
+                .await
+                .unwrap_err()
+                .code,
+            "deadline_exceeded"
+        );
+        f.usage.attempt_started("alice", id, 1, 12).await.unwrap();
+    }
+    let in_time = f
+        .usage
+        .finalize_attempt(f.record("in-time"), Ok(output()))
+        .await
+        .unwrap();
+    assert_eq!(in_time.status, UsageStatus::Done);
+    assert_eq!(f.state("in-time").0, "done");
+
+    let late = f
+        .usage
+        .finalize_attempt(f.record("late"), Ok(output()))
+        .await
+        .unwrap();
+    assert_eq!(late.status, UsageStatus::Failed);
+    assert_eq!(late.failure.as_ref().unwrap().code, "deadline_exceeded");
+    assert_eq!(late.measurements, f.record("late").measurements);
+    let (status, failure, result) = f.state("late");
+    assert_eq!(status, "failed");
+    assert_eq!(
+        serde_json::from_str::<Failure>(&failure.unwrap()).ok(),
+        late.failure
+    );
+    assert!(result.is_none());
+    assert_eq!(f.page().await.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn accounting_does_not_read_the_result() {
+    let f = Fixture::new();
+    f.seed("job", true, "running");
+    f.usage
+        .attempt_started("alice", "job", 1, 12)
+        .await
+        .unwrap();
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE jobs SET status='done',output='unreadable',ended_at_ms=70",
+            [],
+        )
+        .unwrap();
+    f.usage.startup().await.unwrap();
+    let page = f.page().await;
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.entries[0].record.as_ref().unwrap().status,
+        UsageStatus::Done
+    );
 }
 
 fn request_characters() -> Measurement {
@@ -969,7 +1046,7 @@ impl JobRunner for AccountingRunner {
         Ok(output)
     }
 
-    async fn settle(&self, _dispatched: &[String]) -> Vec<String> {
+    async fn settle(&self, _dispatched: &[Arc<Attempt>]) -> Vec<String> {
         Vec::new()
     }
 }

@@ -43,16 +43,19 @@ pub struct EvaluationSubmission {
 }
 
 mod accounting;
+mod attempt;
 mod audio;
 mod pending_budget;
 mod sqlite;
 mod tool;
 mod tool_image;
 mod validate;
-pub use accounting::{
+pub use accounting::deadline_exceeded;
+pub(crate) use accounting::{
     accounting_snapshot_in_transaction, mark_budget_sent, start_in_transaction,
     terminal_in_transaction, AccountingSnapshot,
 };
+pub use attempt::{Attempt, Cleanup, Progress};
 pub use audio::duration_ms as audio_duration_ms;
 pub use pending_budget::PendingKey;
 pub use sqlite::{JobReaders, JobRunner, Jobs, LaneHealth, LaneOptions, RunJob};

@@ -309,16 +309,11 @@ impl JobService for ManagedJobs {
         self.jobs.startup().await
     }
     async fn settle(&self) -> Result<(), Refusal> {
-        // Two settles can snapshot the same running task. When its attempt
-        // ends, the first to join the task forgets its progress, and the other
-        // would then wait forever on a barrier for progress that no longer
-        // exists. Serializing settles keeps every snapshot alive until the
-        // settle that took it has finished with it.
+        // Two settles can wait for the same attempt, but only one of them joins
+        // its task. The other would return before the task's last writes.
         let _gate = self.settle_gate.lock().await;
         self.jobs.settle().await?;
-        self.runner.reap().await?;
-        self.runner.forget_joined();
-        Ok(())
+        self.runner.reap().await
     }
     async fn set_model_available(&self, model: &str, available: bool) -> Result<(), Refusal> {
         self.jobs.set_model_available(model, available).await
@@ -352,7 +347,7 @@ impl AdmissionWork for ManagedJobs {
         // Atomic accounting can expose terminal status while its failure
         // observation is still pending. Keep the job's routing admission until
         // that observation ends.
-        if self.runner.active(job) {
+        if self.runner.attempt(job).is_some() {
             return Ok(AdmissionState::Running);
         }
         self.jobs.admission_state(job).await
@@ -363,8 +358,8 @@ impl AdmissionWork for ManagedJobs {
         self.runner.interrupt_observations(job);
         self.jobs.fail_admission(job, failure).await?;
         self.runner.reap().await?;
-        if self.runner.active(job) {
-            self.runner.settle(&[job.to_owned()]).await;
+        if let Some(attempt) = self.runner.attempt(job) {
+            self.runner.settle(&[attempt]).await;
         }
         Ok(())
     }

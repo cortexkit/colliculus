@@ -166,6 +166,15 @@ fn snapshot(jobs: &Jobs, call: &ToolCall) -> Vec<(String, StatusAnswer)> {
         .collect()
 }
 
+fn job_status(jobs: &Jobs, id: &str) -> StatusAnswer {
+    jobs.status_of(TOOL_PRINCIPAL, id).unwrap()
+}
+
+fn slot(jobs: &Jobs, id: &str) -> Option<String> {
+    let live = jobs.live().unwrap();
+    live.into_iter().find(|row| row.job_id == id).unwrap().slot
+}
+
 #[tokio::test]
 async fn closing_while_submit_waits_for_the_gate_enqueues_no_admission() {
     let f = Fixture::new(LaneOptions::default(), false);
@@ -225,7 +234,7 @@ async fn refused_insert_hands_off_release_without_waiting_under_the_gate() {
             release.admission_id.as_deref(),
             Some(grant.admission.id.as_str())
         );
-        assert!(jobs.live_rows().unwrap().is_empty());
+        assert!(jobs.live().unwrap().is_empty());
         if !close {
             f.store
                 .lock()
@@ -254,12 +263,13 @@ async fn reused_client_id_refuses_identical_and_different_jobs_before_admission(
     let original = submission(&f);
     let client_job_id = original.client_job_id;
     let (id, _) = call.submit(&jobs, original).await;
-    let row = jobs.lookup(TOOL_PRINCIPAL, &id).unwrap();
+    let job = jobs.load(&id).unwrap().unwrap();
     assert_eq!(client_job_id.get_version_num(), 4);
-    assert_eq!(row.run.request.client_job_id, client_job_id.to_string());
-    assert_eq!(row.run.request.agent_id.as_deref(), Some("stamped-alfonso"));
-    assert_eq!(row.run.request.deadline_ms, None);
-    assert_eq!(row.deadline, None);
+    assert_eq!(job.principal, TOOL_PRINCIPAL);
+    assert_eq!(job.request.client_job_id, client_job_id.to_string());
+    assert_eq!(job.request.agent_id.as_deref(), Some("stamped-alfonso"));
+    assert_eq!(job.request.deadline_ms, None);
+    assert_eq!(job.deadline_at_ms, None);
     let mut another = Call::new("another-call");
     for prompt in ["a fox", "a wolf"] {
         let mut reused = submission(&f);
@@ -269,7 +279,7 @@ async fn reused_client_id_refuses_identical_and_different_jobs_before_admission(
         assert_eq!(refusal.code, "client_job_id_reuse");
     }
     assert!(another.admits.try_recv().is_err());
-    assert_eq!(jobs.live_rows().unwrap().len(), 1);
+    assert_eq!(jobs.live().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -288,7 +298,7 @@ async fn a_changed_binding_refuses_before_admission() {
         assert_eq!(refusal.code, "internal_error");
     }
     assert!(call.admits.try_recv().is_err());
-    assert!(jobs.live_rows().unwrap().is_empty());
+    assert!(jobs.live().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -310,11 +320,11 @@ async fn close_sees_the_insert_before_submit_returns_and_blocks_slot_debit() {
     assert!(Arc::ptr_eq(&jobs.tool_call(id).unwrap(), &call.call));
     drop(lane);
     assert_eq!(submit.await.unwrap().job_id, *id);
-    assert!(jobs.lookup(TOOL_PRINCIPAL, id).unwrap().slot.is_none());
+    assert!(slot(&jobs, id).is_none());
     assert!(f.snapshot()[1].is_empty());
     assert!(jobs.0.tasks.lock().unwrap().is_empty());
     jobs.cancel_queued_tool_jobs(&call.call).await.unwrap();
-    assert_eq!(jobs.lookup(TOOL_PRINCIPAL, id).unwrap().status, "cancelled");
+    assert_eq!(job_status(&jobs, id).status, JobStatus::Cancelled);
     call.releases.try_recv().unwrap().1.send(()).unwrap();
 }
 
@@ -350,7 +360,7 @@ impl JobRunner for Runner {
         self.pause(job, Some(task.clone())).await
     }
 
-    async fn settle(&self, _: &[String]) -> Vec<String> {
+    async fn settle(&self, _: &[Arc<Attempt>]) -> Vec<String> {
         vec![]
     }
 }
@@ -376,10 +386,7 @@ async fn cleanup_or_refused_start_finishes_queued_job_and_releases_once() {
         let (job, task, resume) = next_dispatch(&mut dispatched).await;
         let task = task.unwrap();
         assert_eq!(job.job_id, id);
-        assert_eq!(
-            jobs.lookup(TOOL_PRINCIPAL, &id).unwrap().slot.as_deref(),
-            Some("single")
-        );
+        assert_eq!(slot(&jobs, &id).as_deref(), Some("single"));
         assert_eq!(snapshot(&jobs, &call.call)[0].1.status, JobStatus::Queued);
         let refusal = usage
             .attempt_started_tool(&task, 1, 25, Some(&grant))
@@ -397,8 +404,8 @@ async fn cleanup_or_refused_start_finishes_queued_job_and_releases_once() {
             jobs.finish(&id, Err(failure(&refusal.code))).await.unwrap();
         }
         assert!(jobs.0.tasks.lock().unwrap().is_empty());
-        let status = jobs.lookup(TOOL_PRINCIPAL, &id).unwrap();
-        assert_eq!(status.status, "cancelled");
+        let status = job_status(&jobs, &id);
+        assert_eq!(status.status, JobStatus::Cancelled);
         assert!(status.failure.is_none());
         let (release, completion) = call.releases.try_recv().unwrap();
         assert_eq!(
@@ -480,7 +487,7 @@ async fn scoped_and_ordinary_remote_starts_write_the_same_usage_attribution() {
                 .unwrap();
             assert_eq!(snapshot(&jobs, &call.call)[0].1.status, JobStatus::Running);
             jobs.cancel_queued_tool_jobs(&call.call).await.unwrap();
-            assert_eq!(jobs.lookup(TOOL_PRINCIPAL, &id).unwrap().status, "running");
+            assert_eq!(job_status(&jobs, &id).status, JobStatus::Running);
             assert!(call.releases.try_recv().is_err());
         } else {
             usage
@@ -529,15 +536,9 @@ async fn restart_fails_only_tagged_queued_jobs_and_accounts_for_running_tool_onc
         .unwrap();
     f.now(121_000);
     jobs.dispatch().await.unwrap();
-    assert_eq!(
-        jobs.lookup(TOOL_PRINCIPAL, &running).unwrap().status,
-        "running"
-    );
+    assert_eq!(job_status(&jobs, &running).status, JobStatus::Running);
     let (queued, _) = call.submit(&jobs, submission(&f)).await;
-    assert_eq!(
-        jobs.lookup(TOOL_PRINCIPAL, &queued).unwrap().status,
-        "queued"
-    );
+    assert_eq!(job_status(&jobs, &queued).status, JobStatus::Queued);
 
     let mut ordinary = BTreeSet::new();
     for (client_id, kind, principal, agent) in [
@@ -672,7 +673,7 @@ async fn provider_cap_holds_tool_jobs_under_their_declared_account_provider() {
         let (id, _) = call.submit(&jobs, submission).await;
         if held {
             assert!(dispatched.try_recv().is_err());
-            assert!(jobs.lookup(TOOL_PRINCIPAL, &id).unwrap().slot.is_none());
+            assert!(slot(&jobs, &id).is_none());
             assert_eq!(jobs.next_timer_ms().await.unwrap(), Some(60_000));
             f.now(60_000);
             jobs.fire_timer(60_000).await.unwrap();

@@ -1,8 +1,8 @@
 use super::{
-    audio,
+    accounting, audio,
     pending_budget::{self, PendingKey},
     tool::{release_request, ToolJobs},
-    validate, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall,
+    validate, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService, ToolCall,
     ToolJobSnapshot, ToolJobTask, ToolSubmission, TOOL_PRINCIPAL,
 };
 use crate::{
@@ -23,6 +23,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::account::AccountForRequest;
 use rusqlite::{params, OptionalExtension, Params};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -33,7 +34,10 @@ use std::{
         Arc, Mutex, OnceLock, RwLock,
     },
 };
-use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    task::{JoinError, JoinHandle},
+};
 
 pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
@@ -84,9 +88,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     module: "jobs",
     version: 8,
     sql: "CREATE INDEX jobs_finished ON jobs(ended_at_ms) WHERE ended_at_ms IS NOT NULL;",
+}, Migration {
+    module: "jobs",
+    version: 9,
+    sql: include_str!("lane.sql"),
 }];
-
-const ROW_COLUMNS: &str = "rowid,id,principal,request,engine,decoded_duration_ms,status,lane_slot,deadline_at_ms,failure,output,ended_at_ms,objects_linked,objects_ended,origin,json_extract(admission,'$.account.provider'),EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id";
 const BUDGET_RELEASE_RETRY_MS: u64 = 30_000;
 /// A provider's requests per minute are counted over this long.
 const SEND_WINDOW_MS: u64 = 60_000;
@@ -128,6 +134,9 @@ pub struct RunJob {
     pub decoded_duration_ms: Option<u64>,
     pub origin: Option<JobOrigin>,
     pub budget_request_id: Option<String>,
+    pub deadline_at_ms: Option<u64>,
+    /// The lane tracks the progress of the run in here.
+    pub attempt: Arc<Attempt>,
 }
 
 /// The lane owns scheduling, not engine execution. A runner's barrier observes
@@ -135,8 +144,8 @@ pub struct RunJob {
 /// every other dispatched call has ended. The lane then joins the ended tasks
 /// so their final writes are complete before the barrier returns to its caller.
 /// Dispatch reserves capacity but keeps the job queued. Before sending, the
-/// runner persists its attempt start and calls `start_in_transaction` in that
-/// same transaction so running always implies a recoverable attempt.
+/// runner persists its attempt start, which marks the job running in that same
+/// transaction, so running always implies a recoverable attempt.
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure>;
@@ -144,10 +153,7 @@ pub trait JobRunner: Send + Sync {
     async fn run_tool(&self, _job: RunJob, _task: &ToolJobTask) -> Result<JobOutput, Failure> {
         Err(failure("call_closed"))
     }
-    async fn settle(&self, dispatched: &[String]) -> Vec<String>;
-    /// Jobs has removed this job's task from its task set and awaited it, so
-    /// no later barrier call can name the job again.
-    fn joined(&self, _job: &str) {}
+    async fn settle(&self, dispatched: &[Arc<Attempt>]) -> Vec<String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +170,15 @@ struct Health {
 
 struct Task {
     handle: JoinHandle<Result<(), Refusal>>,
+    attempt: Arc<Attempt>,
+}
+
+impl Task {
+    async fn join(self) -> Result<Result<(), Refusal>, JoinError> {
+        let joined = self.handle.await;
+        self.attempt.mark_joined();
+        joined
+    }
 }
 
 struct Inner {
@@ -192,67 +207,113 @@ struct Inner {
 #[derive(Clone)]
 pub struct Jobs(Arc<Inner>);
 
-#[derive(Clone)]
-struct Row {
+/// What the scheduler needs of a queued or running job. Nothing here may come
+/// from the table itself: see `lane.sql`.
+struct LaneRow {
     seq: i64,
-    run: RunJob,
+    job_id: String,
+    kind: Kind,
+    model: String,
+    account_provider: String,
+    local: bool,
     status: String,
     slot: Option<String>,
+    evaluation: bool,
+    decoded_duration_ms: Option<u64>,
     deadline: Option<u64>,
-    failure: Option<Failure>,
-    output: Option<JobOutput>,
-    ended_at: Option<u64>,
-    objects_linked: bool,
-    objects_ended: bool,
     tool_job: bool,
 }
 
-impl Row {
+const LIVE: &str = "SELECT rowid,id,kind,model,account_provider,local,status,lane_slot,
+        origin IS NOT NULL,decoded_duration_ms,deadline_at_ms,
+        EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)
+    FROM jobs INDEXED BY jobs_lane WHERE status IN ('queued','running') ORDER BY rowid";
+const STATUS_BY_JOB: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
+    WHERE id=?1 AND principal=?2";
+const STATUS_BY_CALL: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
+    WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1) ORDER BY rowid";
+const STATUS_BY_CLIENT_ID: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
+    WHERE id=(SELECT id FROM jobs WHERE principal=?1 AND client_job_id=?2)
+      AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)";
+
+impl LaneRow {
     fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let request: String = row.get(3)?;
-        let engine: String = row.get(4)?;
-        let failure: Option<String> = row.get(9)?;
-        let output: Option<String> = row.get(10)?;
-        let parse = |error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        };
-        let engine: Engine = serde_json::from_str(&engine).map_err(parse)?;
-        let account_provider = row
-            .get::<_, Option<String>>(15)?
-            .unwrap_or_else(|| engine.provider.clone());
         Ok(Self {
             seq: row.get(0)?,
-            run: RunJob {
-                job_id: row.get(1)?,
-                principal: row.get(2)?,
-                request: serde_json::from_str(&request).map_err(parse)?,
-                engine,
-                account_provider,
-                decoded_duration_ms: read_optional_u64(row, 5)?,
-                origin: row
-                    .get::<_, Option<String>>(14)?
-                    .map(|_| JobOrigin::OperatorEval),
-                budget_request_id: row.get(17)?,
-            },
+            job_id: row.get(1)?,
+            kind: Kind::new(row.get::<_, String>(2)?),
+            model: row.get(3)?,
+            account_provider: row.get(4)?,
+            local: row.get(5)?,
             status: row.get(6)?,
             slot: row.get(7)?,
-            deadline: read_optional_u64(row, 8)?,
-            failure: failure
-                .map(|value| serde_json::from_str(&value))
-                .transpose()
-                .map_err(parse)?,
-            output: output
-                .map(|value| serde_json::from_str(&value))
-                .transpose()
-                .map_err(parse)?,
-            ended_at: read_optional_u64(row, 11)?,
-            objects_linked: row.get(12)?,
-            objects_ended: row.get(13)?,
-            tool_job: row.get(16)?,
+            evaluation: row.get(8)?,
+            decoded_duration_ms: read_optional_u64(row, 9)?,
+            deadline: read_optional_u64(row, 10)?,
+            tool_job: row.get(11)?,
+        })
+    }
+}
+
+/// The lane slots in use. A dispatch pass reads them once and counts along.
+#[derive(Default)]
+struct Slots {
+    interactive: usize,
+    long: usize,
+    /// For each kind that runs one job at a time.
+    single: [usize; 4],
+}
+
+impl Slots {
+    fn take(&mut self, kind: &Kind, slot: &str) {
+        match (slot, index(kind)) {
+            ("interactive", _) => self.interactive += 1,
+            ("long", _) => self.long += 1,
+            (_, Some(index)) => self.single[index] += 1,
+            (_, None) => {}
+        }
+    }
+}
+
+/// A job whose stored files may still have to be tied to it, or let go.
+struct ObjectWork {
+    job_id: String,
+    principal: String,
+    client_job_id: String,
+    linked: bool,
+    ended: bool,
+    ended_at: Option<u64>,
+    tool_job: bool,
+}
+
+macro_rules! object_work {
+    ($scope:literal) => {
+        concat!(
+            "SELECT id,principal,client_job_id,objects_linked,objects_ended,ended_at_ms,
+                    EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)
+             FROM jobs ",
+            $scope
+        )
+    };
+}
+
+const OBJECT_WORK_BY_JOB: &str = object_work!("WHERE id=?1");
+// Scan the pending-only index: SQLite can otherwise scan all jobs to avoid sorting by rowid.
+const PENDING_OBJECT_WORK: &str = object_work!(
+    "INDEXED BY jobs_pending_objects
+     WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0) ORDER BY rowid"
+);
+
+impl ObjectWork {
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            job_id: row.get(0)?,
+            principal: row.get(1)?,
+            client_job_id: row.get(2)?,
+            linked: row.get(3)?,
+            ended: row.get(4)?,
+            ended_at: read_optional_u64(row, 5)?,
+            tool_job: row.get(6)?,
         })
     }
 }
@@ -336,111 +397,121 @@ impl Jobs {
         })
     }
 
-    fn select_rows(&self, scope: &str, params: impl Params) -> Result<Vec<Row>, Refusal> {
+    fn rows<T>(
+        &self,
+        query: &str,
+        params: impl Params,
+        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, Refusal> {
         let store = self.0.store.lock().map_err(|_| storage())?;
-        let mut statement = store
-            .connection()
-            .prepare_cached(&format!(
-                "SELECT {ROW_COLUMNS} FROM jobs {scope} ORDER BY rowid"
-            ))
-            .map_err(db)?;
+        let mut statement = store.connection().prepare_cached(query).map_err(db)?;
         let rows = statement
-            .query_map(params, Row::decode)
+            .query_map(params, decode)
             .map_err(db)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)?;
         Ok(rows)
     }
 
-    fn select_one(&self, predicate: &str, params: impl Params) -> Result<Option<Row>, Refusal> {
-        let store = self.0.store.lock().map_err(|_| storage())?;
-        let mut statement = store
-            .connection()
-            .prepare_cached(&format!("SELECT {ROW_COLUMNS} FROM jobs WHERE {predicate}"))
-            .map_err(db)?;
-        statement
-            .query_row(params, Row::decode)
-            .optional()
-            .map_err(db)
+    fn row<T>(
+        &self,
+        query: &str,
+        params: impl Params,
+        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>, Refusal> {
+        Ok(self.rows(query, params, decode)?.pop())
     }
 
-    fn live_rows(&self) -> Result<Vec<Row>, Refusal> {
-        self.select_rows("WHERE status IN ('queued','running')", [])
+    fn live(&self) -> Result<Vec<LaneRow>, Refusal> {
+        self.rows(LIVE, [], LaneRow::decode)
     }
 
-    fn pending_objects(&self) -> Result<Vec<Row>, Refusal> {
-        // A job can reach a terminal status before object retention is synced.
-        // Scan the pending-only index: SQLite can otherwise scan all jobs to avoid sorting by rowid.
-        self.select_rows(
-            "INDEXED BY jobs_pending_objects
-             WHERE objects_linked=0 OR (ended_at_ms IS NOT NULL AND objects_ended=0)",
-            [],
+    /// Everything an attempt needs of its job, with the request.
+    fn load(&self, id: &str) -> Result<Option<RunJob>, Refusal> {
+        self.row(
+            "SELECT principal,request,engine,account_provider,decoded_duration_ms,
+                    origin IS NOT NULL,budget_request_id,deadline_at_ms
+             FROM jobs WHERE id=?1",
+            [id],
+            |row| {
+                Ok(RunJob {
+                    job_id: id.into(),
+                    principal: row.get(0)?,
+                    request: read_json(row, 1)?,
+                    engine: read_json(row, 2)?,
+                    account_provider: row.get(3)?,
+                    decoded_duration_ms: read_optional_u64(row, 4)?,
+                    origin: row.get::<_, bool>(5)?.then_some(JobOrigin::OperatorEval),
+                    budget_request_id: row.get(6)?,
+                    deadline_at_ms: read_optional_u64(row, 7)?,
+                    attempt: Attempt::new(id.into()),
+                })
+            },
         )
     }
 
-    fn lookup(&self, principal: &str, id: &str) -> Result<Row, Refusal> {
-        self.select_one("id=?1 AND principal=?2", [id, principal])?
+    fn pending_objects(&self) -> Result<Vec<ObjectWork>, Refusal> {
+        // A job can reach a terminal status before object retention is synced.
+        self.rows(PENDING_OBJECT_WORK, [], ObjectWork::decode)
+    }
+
+    fn statuses(
+        &self,
+        query: &str,
+        params: impl Params,
+    ) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
+        self.rows(query, params, |row| {
+            let mut answer = StatusAnswer::new(JobStatus::new(row.get::<_, String>(1)?));
+            answer.failure = read_optional_json(row, 2)?;
+            Ok((row.get(0)?, answer))
+        })
+    }
+
+    fn status_of(&self, principal: &str, id: &str) -> Result<StatusAnswer, Refusal> {
+        self.statuses(STATUS_BY_JOB, [id, principal])?
+            .pop()
+            .map(|(_, answer)| answer)
             .ok_or_else(|| refusal("unknown_job", false))
     }
 
     fn refresh(&self) -> Result<(), Refusal> {
-        let rows = self.live_rows()?;
-        for (index, health) in self.0.health.iter().enumerate() {
-            health.queued.store(
-                rows.iter()
-                    .filter(|row| {
-                        self::index(&row.run.request.kind) == Some(index) && row.status == "queued"
-                    })
-                    .count(),
-                Ordering::Release,
-            );
-            health.running.store(
-                rows.iter()
-                    .filter(|row| {
-                        self::index(&row.run.request.kind) == Some(index) && row.status == "running"
-                    })
-                    .count(),
-                Ordering::Release,
-            );
+        let mut counts = [(0, 0); 4];
+        for row in self.live()? {
+            let Some(index) = index(&row.kind) else {
+                continue;
+            };
+            let (queued, running) = &mut counts[index];
+            if row.status == "queued" {
+                *queued += 1;
+            } else {
+                *running += 1;
+            }
+        }
+        for (health, (queued, running)) in self.0.health.iter().zip(counts) {
+            health.queued.store(queued, Ordering::Release);
+            health.running.store(running, Ordering::Release);
         }
         Ok(())
     }
 
-    fn interactive(&self, row: &Row) -> bool {
+    fn interactive(&self, row: &LaneRow) -> bool {
         // Reference evaluation must leave the reserved interactive slot free
         // even when its clips are short enough to qualify as phone work.
-        row.run.request.kind == Kind::Transcribe
-            && row.run.origin.is_none()
-            && row.run.decoded_duration_ms.is_some_and(|duration| {
+        row.kind == Kind::Transcribe
+            && !row.evaluation
+            && row.decoded_duration_ms.is_some_and(|duration| {
                 u128::from(duration) <= u128::from(self.0.options.interactive_max_s) * 1_000
             })
     }
 
-    fn slot(&self, row: &Row, rows: &[Row]) -> Option<&'static str> {
-        let running: Vec<_> = rows
-            .iter()
-            .filter(|other| {
-                matches!(other.status.as_str(), "queued" | "running")
-                    && other.slot.is_some()
-                    && other.run.request.kind == row.run.request.kind
-            })
-            .collect();
-        if row.run.request.kind != Kind::Transcribe {
-            return running.is_empty().then_some("single");
+    fn free_slot(&self, row: &LaneRow, slots: &Slots) -> Option<&'static str> {
+        if row.kind != Kind::Transcribe {
+            return (slots.single[index(&row.kind)?] == 0).then_some("single");
         }
-        if self.interactive(row)
-            && !running
-                .iter()
-                .any(|row| row.slot.as_deref() == Some("interactive"))
-        {
+        if self.interactive(row) && slots.interactive == 0 {
             return Some("interactive");
         }
-        (running
-            .iter()
-            .filter(|row| row.slot.as_deref() == Some("long"))
-            .count()
-            < self.0.options.transcribe_concurrency)
-            .then_some("long")
+        (slots.long < self.0.options.transcribe_concurrency).then_some("long")
     }
 
     /// The provider a remote send is counted and capped under. Caps are keyed by
@@ -450,15 +521,15 @@ impl Jobs {
     /// keeps no admission in its row, so its row falls back to the catalog
     /// provider; the in-memory registration holds the provider it was admitted
     /// under, the same one dispatch sends it under.
-    fn send_provider(&self, row: &Row) -> String {
+    fn send_provider(&self, row: &LaneRow) -> String {
         row.tool_job
-            .then(|| self.0.tool_jobs.account_provider(&row.run.job_id))
+            .then(|| self.0.tool_jobs.account_provider(&row.job_id))
             .flatten()
-            .unwrap_or_else(|| row.run.account_provider.clone())
+            .unwrap_or_else(|| row.account_provider.clone())
     }
 
-    fn rate_due(&self, row: &Row, now: u64) -> Result<Option<u64>, Refusal> {
-        if row.run.engine.local {
+    fn rate_due(&self, row: &LaneRow, now: u64) -> Result<Option<u64>, Refusal> {
+        if row.local {
             return Ok(None);
         }
         let provider = self.send_provider(row);
@@ -479,13 +550,19 @@ impl Jobs {
         })
     }
 
-    async fn sync_objects(&self, row: &Row) -> Result<(), Refusal> {
-        if !row.objects_linked {
-            for (_, value) in validate::media(&row.run.request) {
-                if let Some(id) = &value.object_id {
+    async fn sync_objects(&self, work: &ObjectWork) -> Result<(), Refusal> {
+        let id = work.job_id.as_str();
+        if !work.linked {
+            let request: SubmitRequest = self
+                .row("SELECT request FROM jobs WHERE id=?1", [id], |row| {
+                    read_json(row, 0)
+                })?
+                .ok_or_else(storage)?;
+            for (_, value) in validate::media(&request) {
+                if let Some(object) = &value.object_id {
                     self.0
                         .objects
-                        .reference_for_job(&row.run.principal, id, &row.run.job_id)
+                        .reference_for_job(&work.principal, object, id)
                         .await?;
                 }
             }
@@ -494,50 +571,49 @@ impl Jobs {
                 .lock()
                 .map_err(|_| storage())?
                 .connection()
-                .execute(
-                    "UPDATE jobs SET objects_linked=1 WHERE id=?1",
-                    [&row.run.job_id],
-                )
+                .execute("UPDATE jobs SET objects_linked=1 WHERE id=?1", [id])
                 .map_err(db)?;
         }
-        if let Some(ended_at) = row.ended_at.filter(|_| !row.objects_ended) {
-            let output = row.output.as_ref().map(output_objects).unwrap_or_default();
+        if let Some(ended_at) = work.ended_at.filter(|_| !work.ended) {
+            let output: Option<JobOutput> = self
+                .row("SELECT output FROM jobs WHERE id=?1", [id], |row| {
+                    read_optional_json(row, 0)
+                })?
+                .ok_or_else(storage)?;
+            let output = output.as_ref().map(output_objects).unwrap_or_default();
             for object in &output {
                 self.0
                     .objects
-                    .reference_for_job(&row.run.principal, object, &row.run.job_id)
+                    .reference_for_job(&work.principal, object, id)
                     .await?;
             }
-            if !output.is_empty() && self.output_unread(row)? {
+            if !output.is_empty() && self.output_unread(work)? {
                 self.0
                     .objects
-                    .job_ended_except(&row.run.job_id, ended_at, &output)
+                    .job_ended_except(id, ended_at, &output)
                     .await?;
             } else {
-                self.0.objects.job_ended(&row.run.job_id, ended_at).await?;
+                self.0.objects.job_ended(id, ended_at).await?;
             }
             self.0
                 .store
                 .lock()
                 .map_err(|_| storage())?
                 .connection()
-                .execute(
-                    "UPDATE jobs SET objects_ended=1 WHERE id=?1",
-                    [&row.run.job_id],
-                )
+                .execute("UPDATE jobs SET objects_ended=1 WHERE id=?1", [id])
                 .map_err(db)?;
         }
         Ok(())
     }
 
     /// Whether the media task behind this job still has to hand its result on.
-    fn output_unread(&self, row: &Row) -> Result<bool, Refusal> {
-        let Some(readers) = self.0.readers.get().filter(|_| row.tool_job) else {
+    fn output_unread(&self, work: &ObjectWork) -> Result<bool, Refusal> {
+        let Some(readers) = self.0.readers.get().filter(|_| work.tool_job) else {
             return Ok(false);
         };
         let store = self.0.store.lock().map_err(|_| storage())?;
         let unread = readers.unread(store.connection())?;
-        Ok(unread.contains(&row.run.request.client_job_id))
+        Ok(unread.contains(&work.client_job_id))
     }
 
     /// Builds that closed every reference at the job's end left results of
@@ -551,19 +627,18 @@ impl Jobs {
             readers.unread(store.connection())?
         };
         for client_job_id in unread {
-            let row = self.select_one(
-                "principal=?1 AND client_job_id=?2",
+            let row: Option<(String, Option<JobOutput>)> = self.row(
+                "SELECT id,output FROM jobs WHERE principal=?1 AND client_job_id=?2
+                   AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)",
                 [TOOL_PRINCIPAL, client_job_id.as_str()],
+                |row| Ok((row.get(0)?, read_optional_json(row, 1)?)),
             )?;
-            let Some(row) = row.filter(|row| row.tool_job) else {
+            let Some((id, Some(output))) = row else {
                 continue;
             };
-            let output = row.output.as_ref().map(output_objects).unwrap_or_default();
+            let output = output_objects(&output);
             if !output.is_empty() {
-                self.0
-                    .objects
-                    .reopen_for_job(&row.run.job_id, &output)
-                    .await?;
+                self.0.objects.reopen_for_job(&id, &output).await?;
             }
         }
         Ok(())
@@ -573,12 +648,8 @@ impl Jobs {
         let task = self.0.tasks.lock().map_err(|_| storage())?.remove(id);
         if let Some(task) = task {
             task.handle.abort();
-            let joined = task.handle.await;
-            self.joined(id);
-            if let Err(error) = joined {
-                if !error.is_cancelled() {
-                    return Err(storage());
-                }
+            if task.join().await.is_err_and(|error| !error.is_cancelled()) {
+                return Err(storage());
             }
         }
         Ok(())
@@ -596,23 +667,19 @@ impl Jobs {
             let call = self.0.tool_jobs.call(id);
             let _close = call.as_deref().map(ToolCall::lock).transpose()?;
             let store = self.0.store.lock().map_err(|_| storage())?;
-            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.map(|failure| serde_json::to_string(&failure)).transpose().map_err(|_| storage())?, output.map(|output| serde_json::to_string(&output)).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?]).map_err(db)? != 0
+            store.connection().execute("UPDATE jobs SET status=?2,failure=?3,output=?4,ended_at_ms=?5 WHERE id=?1 AND status IN ('queued','running')", params![id, status, failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?, i64::try_from(now).map_err(|_| storage())?]).map_err(db)? != 0
         };
         if changed {
             self.0.tool_jobs.finish(id, now);
             self.release_unused_budget(id).await?;
             self.refresh()?;
-            if let Some(row) = self.select_one("id=?1", [id])? {
-                if let Some(failure) = &row.failure {
-                    super::log_failure(
-                        id,
-                        &row.run.principal,
-                        &row.run.request,
-                        &row.run.engine,
-                        failure,
-                    );
+            if let Some(failure) = &failure {
+                if let Some(job) = self.load(id)? {
+                    super::log_failure(id, &job.principal, &job.request, &job.engine, failure);
                 }
-                self.sync_objects(&row).await?;
+            }
+            if let Some(work) = self.row(OBJECT_WORK_BY_JOB, [id], ObjectWork::decode)? {
+                self.sync_objects(&work).await?;
             }
         }
         Ok(changed)
@@ -625,21 +692,23 @@ impl Jobs {
         outcome: Result<JobOutput, Failure>,
     ) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
-        let row = self
-            .select_one("id=?1", [id])?
-            .ok_or_else(|| refusal("unknown_job", false))?;
-        if !matches!(row.status.as_str(), "queued" | "running") {
+        let now = self.0.clock.now_ms();
+        let live = self.live()?.into_iter().find(|row| row.job_id == id);
+        let Some(row) = live else {
             // Atomic accounting may already have fixed the outcome. Complete
             // object retention and schedule the next job without repeating that write.
-            self.0.tool_jobs.finish(id, self.0.clock.now_ms());
+            let work = self
+                .row(OBJECT_WORK_BY_JOB, [id], ObjectWork::decode)?
+                .ok_or_else(|| refusal("unknown_job", false))?;
+            self.0.tool_jobs.finish(id, now);
             self.release_unused_budget(id).await?;
-            self.sync_objects(&row).await?;
+            self.sync_objects(&work).await?;
             self.refresh()?;
             drop(_gate);
             self.dispatch().await?;
             return Ok(());
-        }
-        match outcome {
+        };
+        match accounting::in_time(row.deadline, now, outcome) {
             Ok(output) => {
                 self.terminal(id, "done", None, Some(output)).await?;
             }
@@ -654,12 +723,6 @@ impl Jobs {
         drop(_gate);
         self.dispatch().await?;
         Ok(())
-    }
-
-    fn joined(&self, id: &str) {
-        if let Some(runner) = &self.0.runner {
-            runner.joined(id);
-        }
     }
 
     async fn release_unused_budget(&self, id: &str) -> Result<(), Refusal> {
@@ -732,81 +795,83 @@ impl Jobs {
             if self.0.stopping.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            for row in self.pending_objects()? {
-                self.sync_objects(&row).await?;
+            for work in self.pending_objects()? {
+                self.sync_objects(&work).await?;
             }
             let now = self.0.clock.now_ms();
-            for row in self.select_rows(
-                "WHERE status IN ('queued','running') AND deadline_at_ms<=?1",
-                [i64::try_from(now).unwrap_or(i64::MAX)],
-            )? {
-                self.terminal(
-                    &row.run.job_id,
-                    "failed",
-                    Some(failure("deadline_exceeded")),
-                    None,
-                )
-                .await?;
-                self.stop_task(&row.run.job_id).await?;
+            let (late, live): (Vec<_>, Vec<_>) = self
+                .live()?
+                .into_iter()
+                .partition(|row| accounting::late(row.deadline, now));
+            for row in late {
+                let failure = Some(accounting::deadline_exceeded());
+                if self.terminal(&row.job_id, "failed", failure, None).await? {
+                    self.stop_task(&row.job_id).await?;
+                }
             }
             let Some(runner) = &self.0.runner else {
                 return Ok(0);
             };
-            let mut queued = self.select_rows("WHERE status='queued' AND lane_slot IS NULL", [])?;
+            let mut slots = Slots::default();
+            let mut queued = Vec::new();
+            for row in live {
+                match &row.slot {
+                    Some(slot) => slots.take(&row.kind, slot),
+                    None if row.status == "queued" => queued.push(row),
+                    None => {}
+                }
+            }
             queued.sort_by_key(|row| (!self.interactive(row), row.seq));
             let mut started = 0;
-            for mut row in queued {
+            for row in queued {
                 if self
                     .0
                     .unavailable
                     .lock()
                     .map_err(|_| storage())?
-                    .contains(&row.run.request.model)
+                    .contains(&row.model)
                 {
                     continue;
                 }
-                let _lane = self.0.lanes[index(&row.run.request.kind).ok_or_else(storage)?]
+                let _lane = self.0.lanes[index(&row.kind).ok_or_else(storage)?]
                     .lock()
                     .await;
-                let Some(slot) = self.slot(
-                    &row,
-                    &self.select_rows(
-                        "WHERE status IN ('queued','running') AND lane_slot IS NOT NULL",
-                        [],
-                    )?,
-                ) else {
+                let Some(slot) = self.free_slot(&row, &slots) else {
                     continue;
                 };
                 if self.rate_due(&row, now)?.is_some() {
                     continue;
                 }
-                let tool_task = if row.tool_job {
-                    let Some((task, provider)) = self.0.tool_jobs.attempt(&row.run.job_id) else {
-                        self.terminal(&row.run.job_id, "cancelled", None, None)
-                            .await?;
+                let tool = if row.tool_job {
+                    let Some(tool) = self.0.tool_jobs.attempt(&row.job_id) else {
+                        self.terminal(&row.job_id, "cancelled", None, None).await?;
                         continue;
                     };
-                    // The registration that rate_due read is the one the
-                    // attempt sends under, so the cap and the send agree.
-                    row.run.account_provider = provider;
-                    Some(task)
+                    Some(tool)
                 } else {
                     None
                 };
+                let mut job = self.load(&row.job_id)?.ok_or_else(storage)?;
+                let tool_task = tool.map(|(task, provider)| {
+                    // The registration that rate_due read is the one the
+                    // attempt sends under, so the cap and the send agree.
+                    job.account_provider = provider;
+                    task
+                });
                 let reserve = || {
                     let mut store = self.0.store.lock().map_err(|_| storage())?;
                     let tx = store.transaction().map_err(db)?;
                     tx.execute(
                         "UPDATE jobs SET lane_slot=?2 WHERE id=?1 AND status='queued'",
-                        params![row.run.job_id, slot],
+                        params![row.job_id, slot],
                     )
                     .map_err(db)?;
-                    if !row.run.engine.local {
+                    if !row.local {
                         expire_sends(&tx, now)?;
                         tx.execute(
                             "INSERT INTO job_provider_sends(provider,sent_at_ms) VALUES (?1,?2)",
                             params![
-                                row.run.account_provider,
+                                job.account_provider,
                                 i64::try_from(now).map_err(|_| storage())?
                             ],
                         )
@@ -822,16 +887,22 @@ impl Jobs {
                 } else {
                     reserve()?;
                 }
-                self.refresh()?;
+                slots.take(&row.kind, slot);
                 let service = self.clone();
                 let runner = runner.clone();
-                let id = row.run.job_id.clone();
-                let task_id = id.clone();
-                let handle = tokio::spawn(async move {
+                let id = row.job_id.clone();
+                let attempt = job.attempt.clone();
+                // The task owns this future before it is spawned, so an abort
+                // that comes before its first poll is recorded too.
+                let work = attempt.track(async move {
                     let outcome = match &tool_task {
-                        Some(task) => runner.run_tool(row.run, task).await,
-                        None => runner.run(row.run).await,
+                        Some(task) => runner.run_tool(job, task).await,
+                        None => runner.run(job).await,
                     };
+                    (outcome, tool_task)
+                });
+                let handle = tokio::spawn(async move {
+                    let (outcome, tool_task) = work.await;
                     let finished = service.finish(&id, outcome).await;
                     drop(tool_task);
                     finished
@@ -840,8 +911,11 @@ impl Jobs {
                     .tasks
                     .lock()
                     .map_err(|_| storage())?
-                    .insert(task_id, Task { handle });
+                    .insert(row.job_id, Task { handle, attempt });
                 started += 1;
+            }
+            if started > 0 {
+                self.refresh()?;
             }
             Ok(started)
         })
@@ -851,14 +925,11 @@ impl Jobs {
 #[async_trait]
 impl AdmissionWork for Jobs {
     async fn admission_state(&self, job_id: &str) -> Result<AdmissionState, Refusal> {
-        let store = self.0.store.lock().map_err(|_| storage())?;
-        let status: Option<String> = store
-            .connection()
-            .query_row("SELECT status FROM jobs WHERE id=?1", [job_id], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(db)?;
+        let status: Option<String> = self.row(
+            "SELECT status FROM jobs INDEXED BY jobs_status WHERE id=?1",
+            [job_id],
+            |row| row.get(0),
+        )?;
         Ok(match status.as_deref() {
             None => AdmissionState::Missing,
             Some("queued") => AdmissionState::Queued,
@@ -936,27 +1007,12 @@ impl Jobs {
         &self,
         client_job_id: uuid::Uuid,
     ) -> Result<Option<(String, StatusAnswer)>, Refusal> {
-        let store = self.0.store.lock().map_err(|_| storage())?;
-        let row: Option<(String, String, Option<String>)> = store
-            .connection()
-            .query_row(
-                "SELECT id,status,failure FROM jobs WHERE principal=?1 AND client_job_id=?2
-                   AND EXISTS (SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)",
+        Ok(self
+            .statuses(
+                STATUS_BY_CLIENT_ID,
                 params![TOOL_PRINCIPAL, client_job_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(db)?;
-        row.map(|(id, status, failure)| {
-            let mut answer = StatusAnswer::new(JobStatus::new(status));
-            answer.failure = failure
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|_| storage())?;
-            Ok((id, answer))
-        })
-        .transpose()
+            )?
+            .pop())
     }
 
     /// The media task has recorded what became of this job, or has ended: the
@@ -987,18 +1043,7 @@ impl Jobs {
     }
 
     fn tool_job_statuses(&self, call_id: &str) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
-        Ok(self
-            .select_rows(
-                "WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1)",
-                [call_id],
-            )?
-            .into_iter()
-            .map(|row| {
-                let mut status = StatusAnswer::new(JobStatus::new(row.status));
-                status.failure = row.failure;
-                (row.run.job_id, status)
-            })
-            .collect())
+        self.statuses(STATUS_BY_CALL, [call_id])
     }
 
     pub async fn cancel_queued_tool_jobs(&self, call: &ToolCall) -> Result<(), Refusal> {
@@ -1054,16 +1099,20 @@ impl Jobs {
     ) -> Result<SubmitAnswer, Refusal> {
         let gate = self.0.gate.lock().await;
         validate::shape(&request)?;
-        if let Some(row) = self.select_one(
-            "principal=?1 AND client_job_id=?2",
+        let earlier: Option<(String, bool, SubmitRequest)> = self.row(
+            "SELECT id,origin IS NOT NULL,request FROM jobs WHERE principal=?1 AND client_job_id=?2",
             [principal, request.client_job_id.as_str()],
-        )? {
+            |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?)),
+        )?;
+        if let Some((job_id, evaluation, earlier)) = earlier {
             if tool.is_some() {
                 return Err(field_error("client_job_id_reuse", "client_job_id"));
             }
-            if pinned.is_none() && row.run.origin.is_some() {
+            if pinned.is_none() && evaluation {
                 return Err(field_error("invalid_params", "decision_id"));
             }
+            let earlier = serde_json::to_value(&earlier).unwrap();
+            let request = serde_json::to_value(&request).unwrap();
             if let Some(field) = [
                 "kind",
                 "input",
@@ -1073,13 +1122,11 @@ impl Jobs {
                 "agent_id",
             ]
             .into_iter()
-            .find(|field| {
-                serde_json::to_value(&row.run.request).unwrap()[field]
-                    != serde_json::to_value(&request).unwrap()[field]
-            }) {
+            .find(|field| earlier[field] != request[field])
+            {
                 return Err(field_error("client_job_id_reuse", field));
             }
-            return Ok(SubmitAnswer::new(row.run.job_id));
+            return Ok(SubmitAnswer::new(job_id));
         }
         let engines = self.0.engines.read().map_err(|_| storage())?.clone();
         if let Some((_, chosen)) = tool {
@@ -1141,11 +1188,10 @@ impl Jobs {
             return Err(refusal("lane_paused", true));
         }
         if self
-            .select_rows("WHERE status='queued'", [])?
+            .live()?
             .iter()
-            .filter(|row| row.run.request.kind == request.kind)
+            .filter(|row| row.status == "queued" && row.kind == request.kind)
             .count()
-            >= self.0.options.queue_depth
         {
             let mut error = refusal("queue_full", true);
             error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
@@ -1372,9 +1418,7 @@ impl JobService for Jobs {
         principal: &str,
         submission: EvaluationSubmission,
     ) -> Result<SubmitAnswer, Refusal> {
-        if submission.input.audio.object_id.is_none()
-            || submission.origin != JobOrigin::OperatorEval
-        {
+        if submission.input.audio.object_id.is_none() {
             return Err(field_error("invalid_params", "input.audio"));
         }
         let request = SubmitRequest::new(
@@ -1399,16 +1443,19 @@ impl JobService for Jobs {
         principal: &str,
         request: StatusRequest,
     ) -> Result<StatusAnswer, Refusal> {
-        let row = self.lookup(principal, &request.job_id)?;
-        let mut answer = StatusAnswer::new(JobStatus::new(row.status));
-        answer.failure = row.failure;
-        Ok(answer)
+        self.status_of(principal, &request.job_id)
     }
 
     async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
-        let row = self.lookup(principal, &request.job_id)?;
-        if row.status == "done" {
-            let output = row.output.ok_or_else(storage)?;
+        let (status, output): (String, Option<JobOutput>) = self
+            .row(
+                "SELECT status,output FROM jobs WHERE id=?1 AND principal=?2",
+                [request.job_id.as_str(), principal],
+                |row| Ok((row.get(0)?, read_optional_json(row, 1)?)),
+            )?
+            .ok_or_else(|| refusal("unknown_job", false))?;
+        if status == "done" {
+            let output = output.ok_or_else(storage)?;
             let objects = output_objects(&output);
             if !objects.is_empty() {
                 self.0.objects.result_fetched(&objects).await?;
@@ -1418,10 +1465,10 @@ impl JobService for Jobs {
         Err(member(
             refusal(
                 "job_not_done",
-                matches!(row.status.as_str(), "queued" | "running"),
+                matches!(status.as_str(), "queued" | "running"),
             ),
             "status",
-            json!(row.status),
+            json!(status),
         ))
     }
 
@@ -1430,21 +1477,20 @@ impl JobService for Jobs {
         principal: &str,
         request: CancelRequest,
     ) -> Result<CancelAnswer, Refusal> {
-        let _gate = self.0.gate.lock().await;
-        let row = self.lookup(principal, &request.job_id)?;
-        let changed = self
+        let gate = self.0.gate.lock().await;
+        // Only the job's owner may cancel it.
+        self.status_of(principal, &request.job_id)?;
+        if self
             .terminal(&request.job_id, "cancelled", None, None)
-            .await?;
-        if changed {
+            .await?
+        {
             self.stop_task(&request.job_id).await?;
         }
-        drop(_gate);
+        // An attempt ends its job without the gate, so it can have been first.
+        let answer = self.status_of(principal, &request.job_id)?;
+        drop(gate);
         let _ = self.dispatch().await;
-        Ok(CancelAnswer::new(if changed {
-            JobStatus::Cancelled
-        } else {
-            JobStatus::new(row.status)
-        }))
+        Ok(CancelAnswer::new(answer.status))
     }
 
     async fn startup(&self) -> Result<(), Refusal> {
@@ -1456,12 +1502,12 @@ impl JobService for Jobs {
             }
             self.release_terminal_holds().await?;
         }
-        for row in self.select_rows(
-            "WHERE status='running' OR (status='queued' AND id IN (SELECT job_id FROM tool_jobs))",
-            [],
-        )? {
+        for row in self.live()? {
+            if row.status == "queued" && !row.tool_job {
+                continue;
+            }
             self.terminal(
-                &row.run.job_id,
+                &row.job_id,
                 "failed",
                 Some(failure("module_restarted")),
                 None,
@@ -1475,10 +1521,13 @@ impl JobService for Jobs {
             .lock()
             .map_err(|_| storage())?
             .connection()
-            .execute("UPDATE jobs SET lane_slot=NULL WHERE status='queued'", [])
+            .execute(
+                "UPDATE jobs SET lane_slot=NULL WHERE status='queued' AND lane_slot IS NOT NULL",
+                [],
+            )
             .map_err(db)?;
-        for row in self.pending_objects()? {
-            self.sync_objects(&row).await?;
+        for work in self.pending_objects()? {
+            self.sync_objects(&work).await?;
         }
         self.reopen_unread_outputs().await?;
         self.refresh()
@@ -1487,14 +1536,14 @@ impl JobService for Jobs {
     async fn settle(&self) -> Result<(), Refusal> {
         loop {
             let started = self.dispatch().await?;
-            let dispatched = self
+            let dispatched: Vec<_> = self
                 .0
                 .tasks
                 .lock()
                 .map_err(|_| storage())?
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
+                .values()
+                .map(|task| task.attempt.clone())
+                .collect();
             let paused = if let Some(runner) = &self.0.runner {
                 runner.settle(&dispatched).await
             } else {
@@ -1502,19 +1551,16 @@ impl JobService for Jobs {
             };
             let finished: Vec<_> = {
                 let mut tasks = self.0.tasks.lock().map_err(|_| storage())?;
-                let ids: Vec<_> = dispatched
-                    .into_iter()
-                    .filter(|id| !paused.contains(id))
-                    .collect();
-                ids.into_iter()
-                    .filter_map(|id| tasks.remove(&id).map(|task| (id, task)))
+                dispatched
+                    .iter()
+                    .map(|attempt| attempt.job_id())
+                    .filter(|id| !paused.iter().any(|paused| paused == id))
+                    .filter_map(|id| tasks.remove(id))
                     .collect()
             };
             let ended = finished.len();
-            for (id, task) in finished {
-                let joined = task.handle.await;
-                self.joined(&id);
-                joined.map_err(|_| storage())??;
+            for task in finished {
+                task.join().await.map_err(|_| storage())??;
             }
             if started == 0 && ended == 0 {
                 // Health is a best-effort snapshot. A paused attempt may have
@@ -1541,7 +1587,7 @@ impl JobService for Jobs {
     }
 
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
-        let rows = self.live_rows()?;
+        let rows = self.live()?;
         let mut due = rows
             .iter()
             .filter_map(|row| row.deadline)
@@ -1611,13 +1657,9 @@ impl JobService for Jobs {
             task.handle.abort();
         }
         drop(gate);
-        for (id, task) in tasks {
-            let joined = task.handle.await;
-            self.joined(&id);
-            if let Err(error) = joined {
-                if !error.is_cancelled() {
-                    return Err(storage());
-                }
+        for task in tasks.into_values() {
+            if task.join().await.is_err_and(|error| !error.is_cancelled()) {
+                return Err(storage());
             }
         }
         Ok(())
@@ -1674,6 +1716,24 @@ pub(super) fn field_error(code: &str, field: &str) -> Refusal {
 }
 pub(super) fn storage() -> Refusal {
     refusal("job_store_unavailable", true)
+}
+fn read_json<T: DeserializeOwned>(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<T> {
+    read_optional_json(row, column)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+fn read_optional_json<T: DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
 }
 pub(super) fn db(_: rusqlite::Error) -> Refusal {
     storage()
