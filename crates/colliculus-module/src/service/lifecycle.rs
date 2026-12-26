@@ -134,8 +134,6 @@ pub(super) fn write_backup_catalog(folder: &std::path::Path) -> std::io::Result<
 
 pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     let config_home = PathBuf::from(cortexkit_store_types::resolve_config_home());
-    config::migrate_legacy_settings(&config_home)
-        .map_err(|_| internal_error("could not migrate legacy settings"))?;
     let rows = compiled_rows().map_err(|_| internal_error("compiled engine rows do not parse"))?;
     let options = launch_call_options()?;
     let connection = connection_path()?;
@@ -411,8 +409,12 @@ enum Start {
     /// The daemon's answer was missing or useless this many times in a row.
     Unanswered { failures: u32, reason: String },
     /// The daemon answered, but without settings the module can use: a person has
-    /// to approve or correct them. The daemon says when they change.
-    Settings,
+    /// to approve or correct them. The daemon says when they change. The text says
+    /// what is wrong, if that's known.
+    Settings(Option<String>),
+    /// The daemon refused the settings file itself, for this reason. A person has
+    /// to correct it, so a restart wouldn't help. The question is repeated until then.
+    Refused(String),
     /// The settings are good, and the services are being built from them.
     Recovery,
     /// The services could not be built or recovered.
@@ -464,25 +466,25 @@ impl ManagedHandler {
         }))
     }
 
-    /// Asks for the settings again while the daemon doesn't answer, because the SDK
+    /// Asks for the settings again while the daemon doesn't give any, because the SDK
     /// asks again only when they change. Returns only when this process can't start
     /// any more. The daemon doesn't restart a module that says it is degraded, so
     /// the caller ends the program, and the daemon starts it anew.
     pub(super) async fn cannot_start(&self, handle: &ModuleHandle) -> Refusal {
         let mut start = self.0.start.subscribe();
         loop {
-            let unanswered = match &*start.borrow_and_update() {
+            let ask = match &*start.borrow_and_update() {
                 Start::Failed(error) => return error.clone(),
                 Start::Unanswered { failures, reason } if *failures >= UNANSWERED_LIMIT => {
                     return internal_error(&format!(
                         "the CortexKit service gave no settings after {failures} tries: {reason}"
                     ));
                 }
-                Start::Unanswered { .. } => true,
-                Start::Asked | Start::Settings | Start::Recovery => false,
+                Start::Unanswered { .. } | Start::Refused(_) => true,
+                Start::Asked | Start::Settings(_) | Start::Recovery => false,
             };
             let ask_again = async {
-                if unanswered {
+                if ask {
                     tokio::time::sleep(ASK_AGAIN_AFTER).await;
                     // This fails only when the connection is closing. Then the
                     // module ends, or its next connection declares and asks anew.
@@ -529,19 +531,46 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn on_config_state(&self, state: ConfigState) {
-        if matches!(
-            state,
-            ConfigState::Failed { .. } | ConfigState::ConfigGated { .. }
-        ) {
-            tracing::warn!(
-                status = state.as_str(),
-                "Voice and Media settings were not applied"
-            );
+        let problem = match &state {
+            ConfigState::Failed { reasons, .. } => Some(one_line(&reasons.join("; "))),
+            ConfigState::ConfigGated { refusal, .. } => Some(one_line(&refusal.message)),
+            _ => None,
+        };
+        if let Some(problem) = &problem {
+            not_applied(state.as_str(), problem);
         }
-        self.0.start.send_replace(Start::Settings);
+        self.0.start.send_replace(Start::Settings(problem));
     }
 
     async fn on_config_error(&self, error: ConfigError) {
+        if let ConfigError::Refused(refusal) = &error {
+            // Only these two codes are about the text of the settings file.
+            let problem = match refusal.code.as_str() {
+                "value_invalid" => Some(one_line(&config::refused_by_daemon(
+                    &self.0.module_id,
+                    &refusal.message,
+                ))),
+                "input_unavailable" => {
+                    Some("colliculus.jsonc can't be read or isn't valid JSON".to_owned())
+                }
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                if self.0.applied.get().is_some() {
+                    // The module goes on with the settings it started with.
+                    not_applied(&refusal.code, &problem);
+                    return;
+                }
+                self.0.start.send_modify(|start| {
+                    // The same answer comes every few seconds until someone acts.
+                    if !matches!(start, Start::Refused(known) if *known == problem) {
+                        not_applied(&refusal.code, &problem);
+                    }
+                    *start = Start::Refused(problem);
+                });
+                return;
+            }
+        }
         tracing::warn!(%error, "module configuration request failed");
         if self.0.applied.get().is_some() {
             return;
@@ -577,16 +606,16 @@ impl ModuleHandler for ManagedHandler {
             None => HealthReport {
                 status: HealthStatus::Degraded,
                 summary: Some("Starting up".into()),
-                detail: Some(
-                    match &*self.0.start.borrow() {
-                        Start::Asked | Start::Unanswered { .. } => {
-                            "Waiting for the CortexKit service to answer"
-                        }
-                        Start::Settings => "Waiting for settings",
-                        Start::Recovery | Start::Failed(_) => "Waiting for startup recovery",
+                detail: Some(match &*self.0.start.borrow() {
+                    Start::Asked | Start::Unanswered { .. } => {
+                        "Waiting for the CortexKit service to answer".into()
                     }
-                    .into(),
-                ),
+                    Start::Settings(None) => "Waiting for settings".into(),
+                    Start::Settings(Some(problem)) | Start::Refused(problem) => {
+                        format!("Waiting for settings: {problem}")
+                    }
+                    Start::Recovery | Start::Failed(_) => "Waiting for startup recovery".into(),
+                }),
                 metrics: None,
             },
         }
@@ -601,6 +630,21 @@ impl ModuleHandler for ManagedHandler {
             },
         }
     }
+}
+
+/// `problem` names settings and what is wrong with them, never their values.
+fn not_applied(status: &str, problem: &str) {
+    tracing::warn!(status, problem, "Voice and Media settings were not applied");
+}
+
+/// A reason names keys that a person wrote, so they can hold any characters and
+/// be of any length.
+fn one_line(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect()
 }
 
 /// The daemon's reason is the only clue when registration fails (for example

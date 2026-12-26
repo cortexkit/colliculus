@@ -51,12 +51,12 @@ serde_path_to_error.workspace = true
 sha2.workspace = true
 signal-hook.workspace = true
 subc-client-rs.workspace = true
+subc-config.workspace = true
 subc-jsonc.workspace = true
 subc-protocol.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 subc-os = "0.1.60"
@@ -74,7 +74,6 @@ proc-macro2 = "=1.0.107"
 syn = { version = "=2.0.119", features = ["full", "visit"] }
 cortexkit-role-llm-runner-conformance.workspace = true
 cortexkit-role-media-conformance.workspace = true
-subc-config.workspace = true
 tokio-tungstenite.workspace = true
 wiremock.workspace = true
 

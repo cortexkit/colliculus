@@ -21,8 +21,10 @@ use colliculus_core::{
     context::{Board, HeadSession, RecentLines, FRONT_RECENT_TOKENS},
     realtime::{OpenaiLiveChange, Record, Work},
 };
-use colliculus_engines::openai_live::{
-    Command, LiveConnection, LiveEvent, LiveSender, LiveUsage, OpenaiLiveEngine,
+use colliculus_engines::{
+    engine::{ClassifiedOutcome, EngineFailure},
+    openai::realtime_error_outcome,
+    openai_live::{Command, LiveConnection, LiveEvent, LiveSender, LiveUsage, OpenaiLiveEngine},
 };
 use cortexkit_role_media::realtime::{WatchEvent, WatchTool, WatchType};
 use serde_json::Value;
@@ -217,6 +219,8 @@ pub(super) struct Driver {
     last_delta: Instant,
     /// What `session.closed` carried, once it came.
     closed: Option<Option<LiveUsage>>,
+    /// OpenAI's last error about the account's credit, until the voice works again.
+    billing: Option<EngineFailure>,
     gathers: VecDeque<Gather>,
     requests: VecDeque<Request>,
     asking: Option<Task<(Request, Lookup)>>,
@@ -275,6 +279,7 @@ impl Driver {
             seen_order: VecDeque::new(),
             last_delta: Instant::now(),
             closed: None,
+            billing: None,
             gathers: VecDeque::new(),
             requests: VecDeque::new(),
             asking: None,
@@ -387,6 +392,12 @@ impl Driver {
                 },
             )
             .await;
+        // Someone who hangs up has ended the call themselves. Every other end
+        // that follows the credit running out follows from it.
+        let cause = match self.billing.take() {
+            Some(error) if !matches!(cause, EndCause::Phone) => EndCause::Billing(error),
+            _ => cause,
+        };
         let transcript = self.lines.message().map(|message| {
             let (lines, omitted) = self.lines.spoken();
             let passed_on = live.passed_on.lock().unwrap().values().cloned().collect();
@@ -582,6 +593,9 @@ impl Driver {
             _ => return,
         };
         self.last_delta = Instant::now();
+        if voice {
+            self.billing = None;
+        }
         let Some(text) = event.get("delta").and_then(Value::as_str) else {
             return;
         };
@@ -787,8 +801,10 @@ impl Driver {
         }
     }
 
-    /// A vendor error naming an append: retried once in halves, then
-    /// replaced or dropped. Only the code is logged, never the text.
+    /// A vendor error. One about the account's credit is remembered, because the
+    /// call may end from it without another word about the reason. One naming an
+    /// append retries that once in halves, then replaces or drops it. Only the
+    /// code is logged, never the text.
     async fn error(&mut self, event: &Value) {
         let error = event.get("error").unwrap_or(&Value::Null);
         let code = error
@@ -801,6 +817,14 @@ impl Driver {
             .and_then(Value::as_str)
             .and_then(|id| self.pending.remove(id));
         tracing::warn!(call_id = self.live.call_id, code, "GPT-Live vendor error");
+        if realtime_error_outcome(Some(code)) == Some(ClassifiedOutcome::Billing) {
+            self.billing = Some(EngineFailure::Classified {
+                outcome: ClassifiedOutcome::Billing,
+                message: String::new(),
+                provider_code: Some(code.to_owned()),
+                retry_after_ms: None,
+            });
+        }
         let Some(append) = append else {
             return;
         };

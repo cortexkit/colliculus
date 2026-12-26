@@ -6,7 +6,10 @@
 
 use super::{super::gemini::STORE_RETRY, binding, end::EndTranscript, token::close, *};
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveEnd, OpenaiLiveUsage};
-use colliculus_engines::openai_live::{LiveConnection, LiveEvent, LiveUsage};
+use colliculus_engines::{
+    engine::EngineFailure,
+    openai_live::{LiveConnection, LiveEvent, LiveUsage},
+};
 use cortexkit_role_media::{
     errors::Failure,
     usage::{Measure, Measurement, MeasurementRole, Source, Unit},
@@ -44,6 +47,10 @@ pub(super) enum EndCause {
     VendorClosed(Option<String>),
     /// The server connection was lost and could not be joined again.
     ConnectionLost,
+    /// OpenAI said that the account's credit is used up, and the voice hasn't
+    /// spoken since. It stands in for the cause that then ended the call,
+    /// because OpenAI's own end of the session doesn't name money.
+    Billing(EngineFailure),
     /// A progress write for the call failed.
     Storage,
     /// Startup found the call still running from before a restart.
@@ -67,12 +74,24 @@ impl EndCause {
             Self::Lapse(failure) | Self::SpendLimit(failure) => Some(failure.clone()),
             Self::CatalogWithdrawn => Some(crate::realtime::withdrawn_failure()),
             Self::ConnectionLost => Some(failure_of(unavailable())),
+            Self::Billing(error) => Some(outcome::failure(error)),
             Self::Storage => Some(failure_of(storage())),
             Self::Restart => Some(Failure::new(
                 "module_restarted".into(),
                 RefusalClass::Transient,
                 "module restarted during call".into(),
             )),
+        }
+    }
+
+    /// What routing has to know about the account before the call's admission is
+    /// released, so that it stops choosing a key without credit.
+    fn observation(&self, record: &Record, now_ms: u64) -> Option<AccountObserveRequest> {
+        match self {
+            Self::Billing(error) => {
+                outcome::account_failure(error, &record.admission.admission.id, now_ms)
+            }
+            _ => None,
         }
     }
 
@@ -87,6 +106,7 @@ impl EndCause {
             Self::CatalogWithdrawn => crate::catalog::WITHDRAWN_REASON,
             Self::VendorClosed(_) => "session_closed",
             Self::ConnectionLost => "connection_lost",
+            Self::Billing(_) => "vendor_billing",
             Self::Storage => "storage_unavailable",
             Self::Restart => "module_restarted",
         }
@@ -294,7 +314,7 @@ impl Calls {
                     failure: cause.failure(),
                     measurements,
                     incomplete,
-                    observation: None,
+                    observation: cause.observation(record, detached_ms),
                 };
                 add_camera_time(&mut end, &current, detached_ms)?;
                 let (ended, first) = self.store.end_openai_live(id, end, self.now())?;
@@ -508,6 +528,18 @@ mod tests {
         assert_eq!(
             code(EndCause::Storage).as_deref(),
             Some("storage_unavailable")
+        );
+        let billing = EndCause::Billing(EngineFailure::Classified {
+            outcome: colliculus_engines::engine::ClassifiedOutcome::Billing,
+            message: String::new(),
+            provider_code: Some("insufficient_quota".into()),
+            retry_after_ms: None,
+        });
+        let failure = billing.failure().unwrap();
+        cortexkit_role_media::errors::check_failure(&failure).unwrap();
+        assert_eq!(
+            (failure.code.as_str(), failure.class),
+            ("vendor_billing", RefusalClass::Permanent)
         );
         for (routing_code, expected, class) in [
             (None, "admission_lapsed", RefusalClass::Transient),
