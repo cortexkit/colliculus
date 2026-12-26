@@ -2156,7 +2156,7 @@ async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any
     preferred_published(&f.publisher, &preferred(&[])).await;
     assert_eq!(
         models().await,
-        (both.map(str::to_owned).to_vec(), serde_json::Value::Null)
+        (both.map(str::to_owned).to_vec(), preferred(&[]))
     );
     running.abort();
 }
