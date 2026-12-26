@@ -112,7 +112,7 @@ fn grant(request: AccountForRequest) -> AccountForAnswer {
     )
 }
 
-async fn pending<F: Future>(mut future: Pin<&mut F>) {
+pub(super) async fn pending<F: Future>(mut future: Pin<&mut F>) {
     poll_fn(|cx| {
         assert!(future.as_mut().poll(cx).is_pending());
         Poll::Ready(())

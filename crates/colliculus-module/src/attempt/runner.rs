@@ -667,6 +667,23 @@ impl AttemptRunner {
                 .usage
                 .finalize_attempt(record, outcome)
                 .await?;
+            if finalized.status != UsageStatus::Done {
+                // A job closes its file references when it ends, and its attempt
+                // is stopped only then. A file stored in between would stay for
+                // a day. Nothing is stored any more now, so close them again.
+                if let Err(error) = self
+                    .services
+                    .objects
+                    .job_ended(id, finalized.finished_at_ms)
+                    .await
+                {
+                    tracing::warn!(
+                        job_id = id,
+                        code = error.code,
+                        "files of an ended job were not let go"
+                    );
+                }
+            }
             // Only the durable job result tells us whether the deadline expired
             // or whether the task stopped for another reason, such as a lost routing lease.
             // An explicit cancel sends the vendor's cancel itself.

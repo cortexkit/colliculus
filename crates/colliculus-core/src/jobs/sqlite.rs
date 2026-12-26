@@ -616,9 +616,12 @@ impl Jobs {
         Ok(unread.contains(&work.client_job_id))
     }
 
-    /// Builds that closed every reference at the job's end left results of
-    /// unfinished media tasks to expire before the task could hand them on.
-    async fn reopen_unread_outputs(&self) -> Result<(), Refusal> {
+    /// Bring the files of ended tool jobs in line with what the media tasks
+    /// still have to hand on. Older versions of this module closed every
+    /// reference when the job ended, so a file could expire before its task had
+    /// handed it on. And a stop between handing a file on and letting go of it
+    /// leaves its reference open.
+    async fn sync_tool_outputs(&self) -> Result<(), Refusal> {
         let Some(readers) = self.0.readers.get() else {
             return Ok(());
         };
@@ -626,7 +629,7 @@ impl Jobs {
             let store = self.0.store.lock().map_err(|_| storage())?;
             readers.unread(store.connection())?
         };
-        for client_job_id in unread {
+        for client_job_id in &unread {
             let row: Option<(String, Option<JobOutput>)> = self.row(
                 "SELECT id,output FROM jobs WHERE principal=?1 AND client_job_id=?2
                    AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)",
@@ -639,6 +642,19 @@ impl Jobs {
             let output = output_objects(&output);
             if !output.is_empty() {
                 self.0.objects.reopen_for_job(&id, &output).await?;
+            }
+        }
+        let open: Vec<(String, String)> = self.rows(
+            "SELECT DISTINCT jobs.id,jobs.client_job_id
+             FROM object_job_references AS refs CROSS JOIN jobs ON jobs.id=refs.job_id
+             WHERE refs.ended_at IS NULL AND jobs.ended_at_ms IS NOT NULL
+               AND EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        for (id, client_job_id) in open {
+            if !unread.contains(&client_job_id) {
+                self.0.objects.job_ended(&id, self.0.clock.now_ms()).await?;
             }
         }
         Ok(())
@@ -1088,48 +1104,55 @@ impl Jobs {
         Ok(())
     }
 
-    async fn submit_request(
+    /// The answer to a repeated submit, if this client job id was accepted before.
+    fn accepted(
         &self,
         principal: &str,
-        request: SubmitRequest,
-        pinned: Option<&EvaluationSubmission>,
-        caller_device: Option<UsageDevice>,
-        tool: Option<(&Arc<ToolCall>, &EngineBinding)>,
-        attribution: Attribution,
-    ) -> Result<SubmitAnswer, Refusal> {
-        let gate = self.0.gate.lock().await;
-        validate::shape(&request)?;
+        request: &SubmitRequest,
+        pinned: bool,
+        tool: bool,
+    ) -> Result<Option<SubmitAnswer>, Refusal> {
         let earlier: Option<(String, bool, SubmitRequest)> = self.row(
             "SELECT id,origin IS NOT NULL,request FROM jobs WHERE principal=?1 AND client_job_id=?2",
             [principal, request.client_job_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?)),
         )?;
-        if let Some((job_id, evaluation, earlier)) = earlier {
-            if tool.is_some() {
-                return Err(field_error("client_job_id_reuse", "client_job_id"));
-            }
-            if pinned.is_none() && evaluation {
-                return Err(field_error("invalid_params", "decision_id"));
-            }
-            let earlier = serde_json::to_value(&earlier).unwrap();
-            let request = serde_json::to_value(&request).unwrap();
-            if let Some(field) = [
-                "kind",
-                "input",
-                "model",
-                "decision_id",
-                "deadline_ms",
-                "agent_id",
-            ]
-            .into_iter()
-            .find(|field| earlier[field] != request[field])
-            {
-                return Err(field_error("client_job_id_reuse", field));
-            }
-            return Ok(SubmitAnswer::new(job_id));
+        let Some((job_id, evaluation, earlier)) = earlier else {
+            return Ok(None);
+        };
+        if tool {
+            return Err(field_error("client_job_id_reuse", "client_job_id"));
         }
-        let engines = self.0.engines.read().map_err(|_| storage())?.clone();
-        if let Some((_, chosen)) = tool {
+        if !pinned && evaluation {
+            return Err(field_error("invalid_params", "decision_id"));
+        }
+        let earlier = serde_json::to_value(&earlier).unwrap();
+        let request = serde_json::to_value(request).unwrap();
+        match [
+            "kind",
+            "input",
+            "model",
+            "decision_id",
+            "deadline_ms",
+            "agent_id",
+        ]
+        .into_iter()
+        .find(|field| earlier[field] != request[field])
+        {
+            Some(field) => Err(field_error("client_job_id_reuse", field)),
+            None => Ok(Some(SubmitAnswer::new(job_id))),
+        }
+    }
+
+    /// The declared engine that the request asks for, if it can take it.
+    fn binding(
+        &self,
+        request: &SubmitRequest,
+        pinned: Option<&EvaluationSubmission>,
+        tool: Option<&EngineBinding>,
+    ) -> Result<EngineBinding, Refusal> {
+        let engines = self.0.engines.read().map_err(|_| storage())?;
+        if let Some(chosen) = tool {
             let mut matches = engines.iter().filter(|binding| {
                 binding.engine.kind == request.kind && binding.engine.model == request.model
             });
@@ -1141,16 +1164,28 @@ impl Jobs {
                 return Err(refusal("internal_error", false));
             }
         }
-        let binding = validate::matching(&request, &engines)?;
-        let engine = binding.engine;
+        let binding = validate::matching(request, &engines)?;
         if pinned.is_some_and(|pin| {
-            pin.provider != binding.account_provider || pin.model != engine.model || engine.local
+            pin.provider != binding.account_provider
+                || pin.model != binding.engine.model
+                || binding.engine.local
         }) {
             return Err(field_error("invalid_params", "model"));
         }
-        validate::limits(&request, &engine)?;
+        validate::limits(request, &binding.engine)?;
+        Ok(binding)
+    }
+
+    /// Check the files that the request names or holds, and measure a recording.
+    /// One that doesn't state its length is read through, which can take
+    /// seconds, so this holds neither the gate nor an async thread for it.
+    async fn measure(
+        &self,
+        principal: &str,
+        request: &SubmitRequest,
+    ) -> Result<Option<u64>, Refusal> {
         let mut decoded_duration_ms = None;
-        for (field, value) in validate::media(&request) {
+        for (field, value) in validate::media(request) {
             let bytes = if value.object_id.is_some() {
                 let (_, bytes) = self
                     .0
@@ -1162,12 +1197,42 @@ impl Jobs {
                 validate::inline(value)?
             };
             if request.kind == Kind::Transcribe {
-                decoded_duration_ms = Some(
-                    audio::duration_ms(bytes, &value.mime)
-                        .ok_or_else(|| field_error("invalid_params", "input.audio"))?,
-                );
+                let mime = value.mime.clone();
+                let duration =
+                    tokio::task::spawn_blocking(move || audio::duration_ms(bytes, &mime))
+                        .await
+                        .map_err(|_| storage())?;
+                decoded_duration_ms =
+                    Some(duration.ok_or_else(|| field_error("invalid_params", "input.audio"))?);
             }
         }
+        Ok(decoded_duration_ms)
+    }
+
+    async fn submit_request(
+        &self,
+        principal: &str,
+        request: SubmitRequest,
+        pinned: Option<&EvaluationSubmission>,
+        caller_device: Option<UsageDevice>,
+        tool: Option<(&Arc<ToolCall>, &EngineBinding)>,
+        attribution: Attribution,
+    ) -> Result<SubmitAnswer, Refusal> {
+        validate::shape(&request)?;
+        let accepted = || self.accepted(principal, &request, pinned.is_some(), tool.is_some());
+        let binding = || self.binding(&request, pinned, tool.map(|(_, chosen)| chosen));
+        if let Some(answer) = accepted()? {
+            return Ok(answer);
+        }
+        binding()?;
+        let decoded_duration_ms = self.measure(principal, &request).await?;
+        let gate = self.0.gate.lock().await;
+        // Meanwhile the same job may have been accepted, or the engines changed.
+        if let Some(answer) = accepted()? {
+            return Ok(answer);
+        }
+        let binding = binding()?;
+        let engine = binding.engine;
         if request
             .decision_id
             .as_ref()
@@ -1192,6 +1257,7 @@ impl Jobs {
             .iter()
             .filter(|row| row.status == "queued" && row.kind == request.kind)
             .count()
+            >= self.0.options.queue_depth
         {
             let mut error = refusal("queue_full", true);
             error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
@@ -1529,7 +1595,7 @@ impl JobService for Jobs {
         for work in self.pending_objects()? {
             self.sync_objects(&work).await?;
         }
-        self.reopen_unread_outputs().await?;
+        self.sync_tool_outputs().await?;
         self.refresh()
     }
 
