@@ -88,7 +88,8 @@ pub enum EngineFailure {
         retry_after_ms: Option<u64>,
     },
     /// The provider wasn't reached, and it's known why, such as a proxy that doesn't
-    /// answer. Callers get the answer for `Unavailable`; the reason is for the log.
+    /// answer. Callers get the answer for `Unavailable`. The log and the failure of a
+    /// job also name the reason.
     NoConnection(Fault),
     Passthrough(Failure),
 }
