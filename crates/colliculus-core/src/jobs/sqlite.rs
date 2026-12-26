@@ -501,17 +501,21 @@ impl Jobs {
                 .map_err(db)?;
         }
         if let Some(ended_at) = row.ended_at.filter(|_| !row.objects_ended) {
-            if let Some(output) = &row.output {
-                for value in validate::output_media(output) {
-                    if let Some(object) = &value.object_id {
-                        self.0
-                            .objects
-                            .reference_for_job(&row.run.principal, object, &row.run.job_id)
-                            .await?;
-                    }
-                }
+            let output = row.output.as_ref().map(output_objects).unwrap_or_default();
+            for object in &output {
+                self.0
+                    .objects
+                    .reference_for_job(&row.run.principal, object, &row.run.job_id)
+                    .await?;
             }
-            self.0.objects.job_ended(&row.run.job_id, ended_at).await?;
+            if !output.is_empty() && self.output_unread(row)? {
+                self.0
+                    .objects
+                    .job_ended_except(&row.run.job_id, ended_at, &output)
+                    .await?;
+            } else {
+                self.0.objects.job_ended(&row.run.job_id, ended_at).await?;
+            }
             self.0
                 .store
                 .lock()
@@ -522,6 +526,45 @@ impl Jobs {
                     [&row.run.job_id],
                 )
                 .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the media task behind this job still has to hand its result on.
+    fn output_unread(&self, row: &Row) -> Result<bool, Refusal> {
+        let Some(readers) = self.0.readers.get().filter(|_| row.tool_job) else {
+            return Ok(false);
+        };
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        let unread = readers.unread(store.connection())?;
+        Ok(unread.contains(&row.run.request.client_job_id))
+    }
+
+    /// Builds that closed every reference at the job's end left results of
+    /// unfinished media tasks to expire before the task could hand them on.
+    async fn reopen_unread_outputs(&self) -> Result<(), Refusal> {
+        let Some(readers) = self.0.readers.get() else {
+            return Ok(());
+        };
+        let unread = {
+            let store = self.0.store.lock().map_err(|_| storage())?;
+            readers.unread(store.connection())?
+        };
+        for client_job_id in unread {
+            let row = self.select_one(
+                "principal=?1 AND client_job_id=?2",
+                [TOOL_PRINCIPAL, client_job_id.as_str()],
+            )?;
+            let Some(row) = row.filter(|row| row.tool_job) else {
+                continue;
+            };
+            let output = row.output.as_ref().map(output_objects).unwrap_or_default();
+            if !output.is_empty() {
+                self.0
+                    .objects
+                    .reopen_for_job(&row.run.job_id, &output)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -914,6 +957,20 @@ impl Jobs {
             Ok((id, answer))
         })
         .transpose()
+    }
+
+    /// The media task has recorded what became of this job, or has ended: the
+    /// job's files expire like any other from now on.
+    pub async fn release_tool_output(&self, client_job_id: uuid::Uuid) -> Result<(), Refusal> {
+        let Some((id, answer)) = self.lookup_tool_job(client_job_id)? else {
+            return Ok(());
+        };
+        // A job that is still live needs its inputs, and closes everything
+        // itself when it ends.
+        if matches!(answer.status, JobStatus::Queued | JobStatus::Running) {
+            return Ok(());
+        }
+        self.0.objects.job_ended(&id, self.0.clock.now_ms()).await
     }
 
     /// Includes terminal jobs whose attempt or routing reports have not ended.
@@ -1351,7 +1408,12 @@ impl JobService for Jobs {
     async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
         let row = self.lookup(principal, &request.job_id)?;
         if row.status == "done" {
-            return row.output.ok_or_else(storage);
+            let output = row.output.ok_or_else(storage)?;
+            let objects = output_objects(&output);
+            if !objects.is_empty() {
+                self.0.objects.result_fetched(&objects).await?;
+            }
+            return Ok(output);
         }
         Err(member(
             refusal(
@@ -1418,6 +1480,7 @@ impl JobService for Jobs {
         for row in self.pending_objects()? {
             self.sync_objects(&row).await?;
         }
+        self.reopen_unread_outputs().await?;
         self.refresh()
     }
 
@@ -1572,6 +1635,14 @@ fn expire_sends(tx: &rusqlite::Transaction<'_>, now_ms: u64) -> Result<(), Refus
     )
     .map_err(db)?;
     Ok(())
+}
+
+/// The stored files that a result names.
+fn output_objects(output: &JobOutput) -> Vec<String> {
+    validate::output_media(output)
+        .into_iter()
+        .filter_map(|value| value.object_id.clone())
+        .collect()
 }
 
 fn index(kind: &Kind) -> Option<usize> {

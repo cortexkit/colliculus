@@ -242,8 +242,8 @@ impl Task {
     }
 }
 
-/// An unfinished task still turns its jobs' results into artifacts. An ended
-/// one holds artifact ids and never reads its jobs again.
+/// An unfinished task still turns its jobs' results into artifacts, until each
+/// position has an outcome. After that it never reads that job again.
 pub(super) struct UnfinishedTasks;
 
 impl JobReaders for UnfinishedTasks {
@@ -270,6 +270,7 @@ impl JobReaders for UnfinishedTasks {
             .flat_map(|task| {
                 task.positions()
                     .iter()
+                    .filter(|position| position.outcome.is_none())
                     .map(|position| position.client_job_id.to_string())
                     .collect::<Vec<_>>()
             })

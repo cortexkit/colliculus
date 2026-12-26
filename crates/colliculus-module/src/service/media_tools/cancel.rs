@@ -64,7 +64,6 @@ impl MediaTools {
             }
         }
         let (status, code) = if task.run.gone {
-            task.run.checked = None;
             (Status::Failed, Some(Code::ScopeUnavailable))
         } else {
             (Status::Cancelled, None)

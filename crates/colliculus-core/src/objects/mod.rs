@@ -2,6 +2,7 @@
 
 use crate::store::Migration;
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
     objects::*,
@@ -22,6 +23,19 @@ pub fn not_implemented(operation: &str) -> Refusal {
         format!("{operation} is not implemented"),
         RefusalDetail::new(RefusalClass::Permanent),
     )
+}
+
+/// Who needs an object that this process stores by itself.
+#[derive(Debug, Clone, Copy)]
+pub enum StoredFor<'a> {
+    /// Input for a job that is still to be submitted. It expires like an upload
+    /// unless a job refers to it.
+    Input,
+    /// Output of this running job. It is kept until the job lets go of it.
+    Job(&'a str),
+    /// An answer that the caller gets right now. It expires an hour after its
+    /// last read.
+    Answer,
 }
 
 /// The framed form deliberately has no base64 `data` member.
@@ -102,8 +116,30 @@ pub trait ObjectService: Send + Sync {
     ) -> Result<UploadCommitAnswer, Refusal> {
         Err(not_implemented("media.upload_commit"))
     }
-    async fn read(&self, _principal: &str, _request: ReadRequest) -> Result<ReadAnswer, Refusal> {
+    async fn read(&self, principal: &str, request: ReadRequest) -> Result<ReadAnswer, Refusal> {
+        let bytes = self.read_bytes(principal, request).await?;
+        Ok(ReadAnswer::new(STANDARD.encode(bytes)))
+    }
+    /// `media.read` for callers in this process, which don't need base64.
+    async fn read_bytes(
+        &self,
+        _principal: &str,
+        _request: ReadRequest,
+    ) -> Result<Vec<u8>, Refusal> {
         Err(not_implemented("media.read"))
+    }
+    /// Store bytes that are already complete as a committed object. `sha256` is
+    /// the digest that the caller has just taken of these bytes; it isn't
+    /// taken again.
+    async fn store_bytes(
+        &self,
+        _principal: &str,
+        _mime: &str,
+        _bytes: &[u8],
+        _sha256: String,
+        _stored_for: StoredFor<'_>,
+    ) -> Result<MediaValue, Refusal> {
+        Err(not_implemented("objects.store_bytes"))
     }
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("objects.startup"))
@@ -112,7 +148,8 @@ pub trait ObjectService: Send + Sync {
     async fn next_timer_ms(&self) -> Result<Option<u64>, Refusal> {
         Ok(None)
     }
-    /// Consume all object deadlines through `now_ms`, including their stored bytes.
+    /// Remove a batch of the objects that are due at `now_ms`, oldest first, with
+    /// their bytes. What is left stays due, so the timer comes back for it.
     async fn fire_timer(&self, _now_ms: u64) -> Result<(), Refusal> {
         Err(not_implemented("objects.fire_timer"))
     }
@@ -128,6 +165,26 @@ pub trait ObjectService: Send + Sync {
     /// Start retention after a job ends; later reads extend its objects' deadlines.
     async fn job_ended(&self, _job_id: &str, _ended_at_ms: u64) -> Result<(), Refusal> {
         Err(not_implemented("objects.job_ended"))
+    }
+    /// `job_ended` for a job whose results still have to be handed on: its
+    /// references to `kept` stay as they are until a later `job_ended`.
+    async fn job_ended_except(
+        &self,
+        _job_id: &str,
+        _ended_at_ms: u64,
+        _kept: &[String],
+    ) -> Result<(), Refusal> {
+        Err(not_implemented("objects.job_ended_except"))
+    }
+    /// Open an ended job's references to these objects again, as far as the
+    /// objects still exist.
+    async fn reopen_for_job(&self, _job_id: &str, _object_ids: &[String]) -> Result<(), Refusal> {
+        Err(not_implemented("objects.reopen_for_job"))
+    }
+    /// A caller was just given these ids in a job's result. That counts like a
+    /// read, so the caller has time to fetch them.
+    async fn result_fetched(&self, _object_ids: &[String]) -> Result<(), Refusal> {
+        Ok(())
     }
 }
 

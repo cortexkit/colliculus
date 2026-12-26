@@ -110,7 +110,8 @@ impl MediaTools {
                                 task,
                                 index,
                                 PositionOutcome::Failed(Code::Interrupted),
-                            )?;
+                            )
+                            .await?;
                         }
                     }
                 }

@@ -517,52 +517,25 @@ impl Streams {
     }
 
     async fn answer(&self, principal: &str, answer: StreamAnswer) -> Result<StreamAnswer, Refusal> {
-        use colliculus_core::objects::{ObjectService, UploadAppendHead};
-        use cortexkit_role_media::objects::{
-            MediaValue, OutputObject, UploadBeginRequest, UploadCommitRequest,
-        };
+        use colliculus_core::objects::{ObjectService, StoredFor};
+        use cortexkit_role_media::objects::OutputObject;
         let bytes = serde_json::to_vec(&answer).map_err(|_| unavailable())?;
         if bytes.len() <= cortexkit_role_media::MESSAGE_MAX {
             return Ok(answer);
         }
         // A long dictation must remain retrievable even when its final list no longer fits a reply.
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        let upload = self
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let stored = self
             .objects
-            .upload_begin(
+            .store_bytes(
                 principal,
-                UploadBeginRequest::new(
-                    "application/json".into(),
-                    bytes.len() as u64,
-                    hash.clone(),
-                ),
+                "application/json",
+                &bytes,
+                sha256,
+                StoredFor::Answer,
             )
             .await?;
-        for (index, chunk) in bytes
-            .chunks(cortexkit_role_media::CHUNK_MAX as usize)
-            .enumerate()
-        {
-            self.objects
-                .upload_append_framed(
-                    principal,
-                    UploadAppendHead {
-                        upload_id: upload.upload_id.clone(),
-                        offset: index as u64 * cortexkit_role_media::CHUNK_MAX,
-                    },
-                    chunk,
-                )
-                .await?;
-        }
-        self.objects
-            .upload_commit(
-                principal,
-                UploadCommitRequest::new(upload.upload_id.clone()),
-            )
-            .await?;
-        Ok(StreamAnswer::Object(OutputObject::new(
-            MediaValue::new("application/json".into(), bytes.len() as u64, hash)
-                .with_object_id(upload.upload_id),
-        )))
+        Ok(StreamAnswer::Object(OutputObject::new(stored)))
     }
 }
 

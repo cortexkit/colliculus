@@ -242,11 +242,14 @@ impl MediaTools {
                 Child::Recorded => {}
                 Child::Unsubmitted => unsubmitted.push(index),
                 Child::Live(_) => live = true,
-                Child::Outcome(outcome) => self.record_outcome(&mut task, index, outcome)?,
+                Child::Outcome(outcome) => {
+                    self.record_outcome(&mut task, index, outcome).await?;
+                }
                 Child::Done(id) => {
                     if let Some(code) = task.positions()[index].delivery_retry {
                         if self.clock.now_ms() >= deadline {
-                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                                .await?;
                             continue;
                         }
                     }
@@ -254,12 +257,16 @@ impl MediaTools {
                     let (mime, bytes) = match output {
                         Ok(data) => data,
                         Err(code) => {
-                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                                .await?;
                             continue;
                         }
                     };
                     match self.deliver_output(&mut task, index, &mime, &bytes).await {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            self.release_output(task.positions()[index].client_job_id)
+                                .await;
+                        }
                         Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                         Err(ScopeError::Store(code)) => return Err(code),
                         Err(error) => {
@@ -277,7 +284,8 @@ impl MediaTools {
                                     &mut task,
                                     index,
                                     PositionOutcome::Failed(code),
-                                )?;
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -324,18 +332,22 @@ impl MediaTools {
                             }
                             Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                             Err(ScopeError::Store(code)) => return Err(code),
-                            Err(error) => self.record_outcome(
-                                &mut task,
-                                index,
-                                PositionOutcome::Failed(reopen_code(&error)),
-                            )?,
+                            Err(error) => {
+                                self.record_outcome(
+                                    &mut task,
+                                    index,
+                                    PositionOutcome::Failed(reopen_code(&error)),
+                                )
+                                .await?;
+                            }
                         }
                     }
                 }
                 Err(Code::TaskUnavailable) => return Err(Code::TaskUnavailable),
                 Err(code) => {
                     for index in unsubmitted {
-                        self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                        self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                            .await?;
                     }
                 }
             }
@@ -363,7 +375,7 @@ impl MediaTools {
         self.save_task(task)
     }
 
-    pub(super) fn record_outcome(
+    pub(super) async fn record_outcome(
         &self,
         task: &mut Task,
         index: usize,
@@ -372,7 +384,19 @@ impl MediaTools {
         let position = self.position_mut(task, index)?;
         position.outcome = Some(outcome);
         position.delivery_retry = None;
-        self.save_task(task)
+        let client_job_id = position.client_job_id;
+        self.save_task(task)?;
+        self.release_output(client_job_id).await;
+        Ok(())
+    }
+
+    /// The task never reads this job's result again. If that can't be recorded,
+    /// the job's files are kept until the job itself is deleted.
+    async fn release_output(&self, client_job_id: Uuid) {
+        let Some(lane) = &self.lane else { return };
+        if let Err(error) = lane.jobs.release_tool_output(client_job_id).await {
+            tracing::warn!(code = %error.code, "could not let go of a media task's result");
+        }
     }
 
     pub(super) async fn finish_task(
@@ -381,11 +405,23 @@ impl MediaTools {
         status: Status,
         code: Option<Code>,
     ) -> Result<(), Code> {
+        let unread: Vec<_> = task
+            .positions()
+            .iter()
+            .filter(|position| position.outcome.is_none())
+            .map(|position| position.client_job_id)
+            .collect();
+        if task.run.gone {
+            task.run.checked = None;
+        }
         task.end(status, code, self.clock.now_ms());
         if let Some(lane) = &self.lane {
             lane.forget_selection(&task.id)?;
         }
         if self.tasks.save(task)? {
+            for client_job_id in unread {
+                self.release_output(client_job_id).await;
+            }
             self.settle_terminal(task).await?;
         }
         Ok(())
@@ -457,6 +493,7 @@ impl MediaTools {
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
             Err(code) => {
                 self.record_outcome(task, index, PositionOutcome::Failed(code))
+                    .await
                     .map_err(ScopeError::Store)?;
                 return Ok(Submission::Failed);
             }
@@ -474,6 +511,7 @@ impl MediaTools {
                 Ok(input) => input,
                 Err(code) => {
                     self.record_outcome(task, index, PositionOutcome::Failed(code))
+                        .await
                         .map_err(ScopeError::Store)?;
                     return Ok(Submission::Failed);
                 }
@@ -490,6 +528,7 @@ impl MediaTools {
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
             Err(code) => {
                 self.record_outcome(task, index, PositionOutcome::Failed(code))
+                    .await
                     .map_err(ScopeError::Store)?;
                 return Ok(Submission::Failed);
             }
@@ -548,6 +587,7 @@ impl MediaTools {
             ))
         } else {
             self.record_outcome(task, index, PositionOutcome::SubmitRefused(refusal.code))
+                .await
                 .map_err(ScopeError::Store)?;
             Ok(Submission::Failed)
         }
@@ -628,22 +668,17 @@ impl RunLane {
         if let Some(inline) = media.data {
             bytes = STANDARD.decode(inline).map_err(|_| Code::EngineFailed)?;
         } else if let Some(id) = media.object_id {
-            let mut offset = 0;
-            while offset < media.bytes {
-                let length = CHUNK_MAX.min(media.bytes - offset);
-                let answer = self
+            while (bytes.len() as u64) < media.bytes {
+                let request = ReadRequest::new(id.clone(), bytes.len() as u64, CHUNK_MAX);
+                let part = self
                     .objects
-                    .read(TOOL_PRINCIPAL, ReadRequest::new(id.clone(), offset, length))
+                    .read_bytes(TOOL_PRINCIPAL, request)
                     .await
                     .map_err(|_| Code::EngineFailed)?;
-                let part = STANDARD
-                    .decode(answer.data)
-                    .map_err(|_| Code::EngineFailed)?;
-                if part.len() as u64 != length {
+                if part.is_empty() {
                     return Err(Code::EngineFailed);
                 }
                 bytes.extend(part);
-                offset += length;
             }
         } else {
             return Err(Code::EngineFailed);

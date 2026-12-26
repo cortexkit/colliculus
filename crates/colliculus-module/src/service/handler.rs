@@ -820,6 +820,8 @@ impl Handler {
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
         services.routing.settle().await?;
+        // Expired files are removed from here on. The jobs' startup above has
+        // already kept those that unfinished media tasks still have to deliver.
         services.objects.startup().await?;
         if let Some(tools) = self.0.media_tools.get() {
             tools

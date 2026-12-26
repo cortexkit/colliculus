@@ -151,7 +151,8 @@ async fn a_deleted_job_leaves_no_rows_and_its_objects_still_expire() {
     // would keep the object for ever once the job is gone.
     f.execute(&format!(
         "INSERT INTO object_ids VALUES ('object','alice','committed',1);
-         INSERT INTO object_values VALUES ('object','{{}}',X'00',0,{DAY_MS});
+         INSERT INTO object_chunks VALUES ('object',0,X'00');
+         INSERT INTO object_values VALUES ('object','{{}}',0,{DAY_MS},NULL);
          INSERT INTO object_job_references VALUES ('object','job',NULL);
          INSERT INTO jobs_pending_budget(operation,principal,client_job_id,digest,job_id,budget_request_id,expires_at_ms)
              VALUES ('media.submit','alice','job',X'00','job','budget',0);
@@ -168,6 +169,7 @@ async fn a_deleted_job_leaves_no_rows_and_its_objects_still_expire() {
     );
     f.objects.fire_timer(DAY_MS + 3_600_000).await.unwrap();
     assert_eq!(f.count("object_values"), 0);
+    assert_eq!(f.count("object_chunks"), 0);
     assert_eq!(f.count("object_job_references"), 0);
 }
 
