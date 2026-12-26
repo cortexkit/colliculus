@@ -2,6 +2,12 @@ use super::*;
 use colliculus_core::store::{Migration, Store};
 use cortexkit_doctor::FixClass;
 
+const FUTURE: &[Migration] = &[Migration {
+    module: "jobs",
+    version: 1234,
+    sql: "CREATE TABLE future_jobs (id INTEGER)",
+}];
+
 fn scratch() -> (tempfile::TempDir, Location) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
@@ -47,68 +53,71 @@ fn missing_store_is_normal_and_creates_nothing() {
 }
 
 #[test]
-fn rollback_journal_reports_in_use_even_with_unreadable_store() {
-    let (_dir, location) = scratch();
-    fs::create_dir_all(&location.folder).unwrap();
-    fs::write(location.store(), b"not SQLite").unwrap();
-    fs::write(location.folder.join("media.sqlite-journal"), []).unwrap();
-    for mode in [Mode::Quick, Mode::Full] {
-        only(&location, mode, "store.in_use", Severity::Info);
-    }
-}
-
-#[test]
-fn active_rollback_writer_does_not_change_the_store_or_journal() {
-    let (_dir, location) = scratch();
-    let mut store = seed(&location);
-    let transaction = store.transaction().unwrap();
-    transaction
-        .execute_batch("CREATE TABLE write_in_progress (id INTEGER)")
-        .unwrap();
-    let journal = location.folder.join("media.sqlite-journal");
-    let before = fs::read(&journal).unwrap();
-    only(&location, Mode::Full, "store.in_use", Severity::Info);
-    assert_eq!(fs::read(journal).unwrap(), before);
-}
-
-#[test]
-fn wal_sidecars_alone_prevent_database_reads() {
+fn interrupted_rollback_journal_is_reported_without_recovery() {
     let (_dir, location) = scratch();
     drop(seed(&location));
-    for suffix in ["media.sqlite-wal", "media.sqlite-shm"] {
-        let sidecar = location.folder.join(suffix);
-        fs::write(&sidecar, []).unwrap();
-        only(&location, Mode::Quick, "store.in_use", Severity::Info);
-        fs::remove_file(sidecar).unwrap();
+    let database = fs::read(location.store()).unwrap();
+    let journal = location.folder.join("media.sqlite-journal");
+    let interrupted = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    fs::write(&journal, interrupted).unwrap();
+    for mode in [Mode::Quick, Mode::Full] {
+        let finding = only(&location, mode, "store.not_checked", Severity::Info);
+        assert!(finding
+            .summary()
+            .contains("last write to the store was interrupted"));
+    }
+    assert_eq!(fs::read(journal).unwrap(), interrupted);
+    assert_eq!(fs::read(location.store()).unwrap(), database);
+}
+
+#[test]
+fn stopped_store_is_checked_with_empty_sidecars() {
+    let (_dir, location) = scratch();
+    let mut store = seed(&location);
+    store.migrate(FUTURE).unwrap();
+    drop(store);
+    let database = fs::read(location.store()).unwrap();
+    let sidecars = SIDECARS.map(|name| location.folder.join(name));
+    for path in &sidecars {
+        fs::write(path, []).unwrap();
+    }
+    for mode in [Mode::Quick, Mode::Full] {
+        only(&location, mode, "store.newer_than_program", Severity::Error);
+    }
+    assert_eq!(fs::read(location.store()).unwrap(), database);
+    for path in &sidecars {
+        assert!(fs::read(path).unwrap().is_empty());
     }
 }
 
 #[test]
-fn non_database_is_unreadable_and_points_to_restore() {
+fn unreadable_store_explains_the_cost_of_starting_with_an_empty_store() {
     let (_dir, location) = scratch();
     fs::create_dir_all(&location.folder).unwrap();
-    fs::write(location.store(), b"not SQLite").unwrap();
-    let finding = only(&location, Mode::Quick, "store.unreadable", Severity::Error);
-    // The store is never part of a backup, so there is nothing to restore.
-    assert!(finding.summary().contains("starts with an empty store"));
+    let not_sqlite = [b'x'; 512];
+    for contents in [not_sqlite.as_slice(), &[]] {
+        fs::write(location.store(), contents).unwrap();
+        let finding = only(&location, Mode::Quick, "store.unreadable", Severity::Error);
+        let detail = finding.detail().unwrap();
+        assert!(detail.contains("starts with an empty store"));
+        assert!(detail.contains("jobs that were waiting"));
+        assert_eq!(finding.commands(), ["ck module restart colliculus"]);
+    }
 }
 
 #[test]
 fn store_newer_uses_each_owners_recorded_migrations() {
     let (_dir, location) = scratch();
-    let mut store = seed(&location);
+    let store = seed(&location);
     // The global SQLite header version does not record Colliculus migrations.
     store
         .connection()
         .pragma_update(None, "user_version", 42)
         .unwrap();
+    drop(store);
     assert!(check_at(&location, Mode::Quick).unwrap().is_empty());
 
-    const FUTURE: &[Migration] = &[Migration {
-        module: "jobs",
-        version: 1234,
-        sql: "CREATE TABLE future_jobs (id INTEGER)",
-    }];
+    let mut store = Store::open(location.store()).unwrap();
     store
         .connection()
         .pragma_update(None, "user_version", 0)
@@ -128,6 +137,7 @@ fn store_newer_uses_each_owners_recorded_migrations() {
         .collect();
     assert!(evidence.contains(&("store_part", EvidenceValue::Code("jobs".into()))));
     assert!(evidence.contains(&("stored_version", EvidenceValue::Count(1234))));
+    assert_eq!(finding.commands(), ["ck upgrade"]);
 }
 
 #[test]
@@ -174,6 +184,7 @@ fn integrity_check_is_full_only_and_reports_count_not_details() {
         .find(|value| value.name() == "problem_count")
         .unwrap();
     assert_eq!(evidence.value(), &EvidenceValue::Count(1));
+    assert_eq!(finding.commands(), ["ck module restart colliculus"]);
     assert!(!serde_json::to_string(&finding)
         .unwrap()
         .contains("damaged_example"));
@@ -195,7 +206,7 @@ fn mode_bits(path: &Path) -> u32 {
 #[test]
 fn permissions_fix_only_removes_access_and_leaves_no_journal() {
     let (_dir, location) = scratch();
-    let _idle_module = seed(&location);
+    drop(seed(&location));
     let before = fs::read(location.store()).unwrap();
     chmod(&location.folder, 0o555);
     chmod(&location.store(), 0o664);
@@ -203,8 +214,12 @@ fn permissions_fix_only_removes_access_and_leaves_no_journal() {
     assert_eq!(finding.fix().class(), FixClass::Safe);
     assert!(!finding.fix().needs_stop());
     assert_eq!(finding.evidence().len(), 2);
+    assert_eq!(finding.commands(), ["ck doctor --fix"]);
 
+    let idle =
+        Connection::open_with_flags(location.store(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
     assert_eq!(permissions::tighten(&location), Ok(()));
+    drop(idle);
     assert_eq!(mode_bits(&location.folder), 0o500);
     assert_eq!(mode_bits(&location.store()), 0o600);
     assert!(check_at(&location, Mode::Quick).unwrap().is_empty());
@@ -261,4 +276,22 @@ fn doctor_will_not_follow_a_store_link_outside_the_data_home() {
         Err(permissions::ApplyError::Changed)
     );
     assert_eq!(mode_bits(&outside.store()), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_will_not_follow_a_journal_link_outside_the_data_home() {
+    let (_dir, location) = scratch();
+    let (_outside_dir, outside) = scratch();
+    drop(seed(&location));
+    drop(seed(&outside));
+    std::os::unix::fs::symlink(
+        outside.store(),
+        location.folder.join("media.sqlite-journal"),
+    )
+    .unwrap();
+    let finding = only(&location, Mode::Full, "store.not_checked", Severity::Info);
+    assert!(finding
+        .summary()
+        .contains("couldn't tell whether the store is in use"));
 }

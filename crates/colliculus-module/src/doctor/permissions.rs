@@ -1,6 +1,8 @@
 use super::*;
 use rustix::fs::{open, openat, Mode as FileMode, OFlags};
 use std::{
+    fs::File,
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     time::Duration,
 };
@@ -37,6 +39,12 @@ pub(super) fn finding(
         evidence,
         fix,
     )
+    .and_then(|finding| {
+        finding.with_detail(
+            "Choose Fix it for this finding on the doctor page, or ask for fixes in the terminal.",
+        )
+    })
+    .and_then(|finding| finding.with_commands(vec!["ck doctor --fix".into()]))
     .map(Some)
     .map_err(|_| CheckError)
 }
@@ -79,8 +87,12 @@ pub(super) fn tighten(location: &Location) -> Result<(), ApplyError> {
     no_sidecars(location)?;
     // Applying a mode change must not recover a journal or create WAL sidecars.
     // Only the rollback-journal format used by Colliculus is eligible.
-    let header = header(&mut targets.store).map_err(|_| ApplyError::Changed)?;
-    if header[18..20] != [1, 1] {
+    let mut header = [0; 64];
+    targets
+        .store
+        .read_exact(&mut header)
+        .map_err(|_| ApplyError::Changed)?;
+    if !header.starts_with(b"SQLite format 3\0") || header[18..20] != [1, 1] {
         return Err(ApplyError::Changed);
     }
     no_sidecars(location)?;
