@@ -152,6 +152,22 @@ fn what_is_not_json_is_refused_although_numbers_are_read_apart() {
     }
 }
 
+#[test]
+fn a_reply_with_more_than_a_million_numbers_is_refused_before_it_is_parsed() {
+    let list = |numbers: usize| format!("[{}0]", "0,".repeat(numbers - 1));
+    assert!(quote_numbers(list(NUMBERS_MAX).as_bytes()).is_some());
+    assert!(quote_numbers(list(NUMBERS_MAX + 1).as_bytes()).is_none());
+    // Digits in text aren't numbers.
+    let text = format!("\"{}\"", "0,".repeat(NUMBERS_MAX + 1));
+    assert!(quote_numbers(text.as_bytes()).is_some());
+}
+
+#[test]
+fn forty_minutes_of_wav_speech_fit_in_a_reply() {
+    // 24,000 samples of two bytes for each second.
+    const { assert!(SPEECH_BYTES >= 40 * 60 * 24_000 * 2) };
+}
+
 /// Remembers the largest piece it was given.
 #[derive(Default)]
 struct Pieces {
