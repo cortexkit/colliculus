@@ -996,9 +996,10 @@ impl RealtimeStore {
                     }
                     None
                 }
-                GeminiEnd::Lapse(failure)
-                | GeminiEnd::SpendLimit(failure)
-                | GeminiEnd::CatalogWithdrawn(failure) => Some(failure),
+                GeminiEnd::Lapse(failure) => failure,
+                GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
+                    Some(failure)
+                }
                 GeminiEnd::Silence => None,
                 GeminiEnd::Restart => Some(restarted_call()),
             };

@@ -1,6 +1,6 @@
 //! What a stream has to tell its caller, kept until the caller's connection
-//! takes it. A caller that reads slowly finds one current draft of the segment
-//! being spoken instead of every draft there was.
+//! takes it. If a caller falls far behind, new drafts replace older ones, so that
+//! what waits for it can't grow without end.
 
 use std::{
     collections::VecDeque,
@@ -9,6 +9,9 @@ use std::{
 
 use cortexkit_role_media::streams::StreamEvent;
 use tokio::sync::{mpsc::error::TryRecvError, Notify};
+
+/// From this many unsent events on, a new draft replaces the one before it.
+const FAR_BEHIND: usize = 32;
 
 #[derive(Default)]
 struct Shared {
@@ -37,13 +40,14 @@ impl EventSender {
         // segment come after the final of the one before and before its own
         // final, so an unsent draft of the same segment can only be the newest
         // unsent event.
-        let superseded = matches!(
-            (unsent.events.back(), &event),
-            (
-                Some(StreamEvent::Partial { segment: old, .. }),
-                StreamEvent::Partial { segment: new, .. },
-            ) if old == new
-        );
+        let superseded = unsent.events.len() >= FAR_BEHIND
+            && matches!(
+                (unsent.events.back(), &event),
+                (
+                    Some(StreamEvent::Partial { segment: old, .. }),
+                    StreamEvent::Partial { segment: new, .. },
+                ) if old == new
+            );
         if superseded {
             unsent.events.pop_back();
         }
@@ -101,10 +105,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_reader_gets_the_newest_draft_and_every_final_in_order() {
+    async fn a_reader_far_behind_gets_the_newest_draft_and_every_final_in_order() {
         let (sender, mut events) = channel();
-        sender.send(draft(0, "a"));
-        assert_eq!(events.recv().await, Some(draft(0, "a")));
+        let drafts: Vec<_> = (0..FAR_BEHIND)
+            .map(|number| draft(0, &format!("a{number}")))
+            .collect();
+        for event in &drafts {
+            sender.send(event.clone());
+        }
         for event in [
             draft(0, "a b"),
             draft(0, "a b c"),
@@ -119,6 +127,9 @@ mod tests {
             sender.send(event);
         }
         drop(sender);
+        for event in &drafts[..FAR_BEHIND - 1] {
+            assert_eq!(events.recv().await.as_ref(), Some(event));
+        }
         for event in [
             draft(0, "a b c"),
             last(0, "A b c."),

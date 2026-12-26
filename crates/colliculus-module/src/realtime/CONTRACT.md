@@ -617,7 +617,8 @@ attached call that lapses ends with a failure on
 its `ended` event and every later ended answer (`media.admission.lapse`,
 `media.realtime.end`), on both protocols: `routing_refused` with routing's last
 `routing_code` since the latest granted permission, or `admission_lapsed` when
-routing gave none. The usage record stays `ended` without a failure. An end by
+routing gave none. A `gemini_live` call whose phone asked for no renewal since then
+carries none, because the phone has gone and nothing failed. The usage record stays `ended` without a failure. An end by
 the person or by silence carries none. The phone ends a silent `gemini_live` call
 after `call_silence_timeout_s`. In case it doesn't, the module ends the call after
 five minutes without a new transcript line, a new tool call or a message from the

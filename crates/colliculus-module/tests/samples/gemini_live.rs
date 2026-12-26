@@ -731,7 +731,7 @@ fn sent(subject: &Harness) -> String {
 
 /// A Duplex call: the answer waits for `check_replies` and never comes as `say`.
 async fn duplex_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
-    let subject = subject_for(DUPLEX, READER, None, 60_000).await;
+    let subject = subject_for(DUPLEX, READER, None, 120_000).await;
     enable_handoff(&subject);
     let (token_sample, token) = mint_for(&subject, "duplex_token_ok", DUPLEX).await;
     assert_eq!(token.model, DUPLEX);
@@ -814,6 +814,8 @@ async fn duplex_samples(ids: &mut Vec<(String, String)>) -> Vec<Exchange> {
         .unwrap()
         .ends_with("tell them now]\nThe release is ready."));
 
+    // As long as the seconds in the vendor's total.
+    subject.advance_clock(88_000).await.unwrap();
     let ended = exchange(
         &subject,
         "duplex_call_ended_final",

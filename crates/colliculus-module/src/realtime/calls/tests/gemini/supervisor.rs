@@ -178,10 +178,9 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     tick(&f, lease - 1).await;
     assert!(!f.vendor.row().terminal);
     tick(&f, lease).await;
-    // Nobody asked routing to renew, so there is no refusal to name.
-    let failure = closed(&mut watch).await.failure;
-    assert_eq!(failure.as_ref().unwrap().code, "admission_lapsed");
-    assert_eq!(end(&f).await.failure, failure);
+    // Nobody asked routing to renew, so there is no failure to name.
+    assert!(closed(&mut watch).await.failure.is_none());
+    assert!(end(&f).await.failure.is_none());
     assert!(f.vendor.row().usage.failure.is_none());
     assert_eq!(f.vendor.row().usage.finished_at_ms, lease);
     assert!(!f.vendor.row().usage.incomplete);
@@ -237,8 +236,7 @@ async fn a_refusal_before_a_granted_renewal_is_not_the_reason_of_a_later_lapse()
     f.token(request()).await.unwrap();
     let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
     tick(&f, lease).await;
-    let failure = closed(&mut watch).await.failure.unwrap();
-    assert_eq!(failure.code, "admission_lapsed");
+    assert!(closed(&mut watch).await.failure.is_none());
     f.f.calls.shutdown().await;
 }
 

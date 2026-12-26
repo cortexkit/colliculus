@@ -11,7 +11,14 @@ pub(in crate::realtime::calls) type RenewalGate = Arc<Renewals>;
 #[derive(Default)]
 pub(in crate::realtime::calls) struct Renewals {
     gate: tokio::sync::Mutex<()>,
-    refused: Mutex<Option<String>>,
+    failed: Mutex<Option<Failed>>,
+}
+
+/// That the permission a call has now was not renewed when the phone asked, and the
+/// last reason that routing gave.
+#[derive(Clone, Default)]
+pub(super) struct Failed {
+    pub(super) code: Option<String>,
 }
 
 impl Renewals {
@@ -22,9 +29,9 @@ impl Renewals {
         self.gate.lock().await
     }
 
-    /// Routing's last code for not renewing the permission the call has now.
-    pub(super) fn refused(&self) -> Option<String> {
-        self.refused.lock().unwrap().clone()
+    /// `None` if nobody has asked for a renewal since the last one was granted.
+    pub(super) fn failed(&self) -> Option<Failed> {
+        self.failed.lock().unwrap().clone()
     }
 }
 
@@ -80,6 +87,7 @@ impl Calls {
             generation: record.admission.pin.generation,
         })
         .with_hold_wait_max_s(0);
+        gate.failed.lock().unwrap().get_or_insert_default();
         let reply = tokio::time::timeout(
             self.timeout()
                 .min(Duration::from_millis(bound.saturating_sub(self.now()))),
@@ -90,7 +98,7 @@ impl Calls {
             Ok(Ok(mut admission)) if admission.account == record.admission.account => {
                 admission.admission.id.clone_from(original_id);
                 if let Some(renewed) = self.save_gemini_renewal(&record, admission, bound)? {
-                    *gate.refused.lock().unwrap() = None;
+                    *gate.failed.lock().unwrap() = None;
                     if let Some(live) = self.gemini_live.lock().unwrap().get(id) {
                         live.renewed.notify_one();
                     }
@@ -100,7 +108,7 @@ impl Calls {
             }
             Ok(Err(refusal)) => {
                 if let Some(code) = crate::realtime::routing_code(&refusal) {
-                    *gate.refused.lock().unwrap() = Some(code);
+                    *gate.failed.lock().unwrap() = Some(Failed { code: Some(code) });
                 }
                 renewal_refusal(refusal, self.now())
             }

@@ -434,7 +434,8 @@ pub struct GeminiVoiceCleanup {
 pub enum GeminiEnd<'a> {
     Phone(&'a CallEndedRequest),
     /// The routing admission ran out before a repeat of the token request renewed it.
-    Lapse(Failure),
+    /// Without a failure if nobody asked for that.
+    Lapse(Option<Failure>),
     SpendLimit(Failure),
     /// Model Catalog withdrew the data the call was opened with.
     CatalogWithdrawn(Failure),
