@@ -17,8 +17,9 @@ const BATCH_BYTES: i64 = 16 * 1024 * 1024;
 
 /// Work outside this crate that reads a finished tool job's result later.
 pub trait JobReaders: Send + Sync {
-    /// The client job ids whose results are still to be read. Implementations
-    /// must use this connection, not lock their store again.
+    /// The client job ids whose results are still to be read. Their rows are not
+    /// deleted, and the files they name don't expire. Implementations must use
+    /// this connection, not lock their store again.
     fn unread(&self, connection: &Connection) -> Result<HashSet<String>, Refusal>;
 }
 

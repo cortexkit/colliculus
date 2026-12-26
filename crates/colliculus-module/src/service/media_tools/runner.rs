@@ -245,11 +245,14 @@ impl MediaTools {
                 Child::Recorded => {}
                 Child::Unsubmitted => unsubmitted.push(index),
                 Child::Live(_) => live = true,
-                Child::Outcome(outcome) => self.record_outcome(&mut task, index, outcome)?,
+                Child::Outcome(outcome) => {
+                    self.record_outcome(&mut task, index, outcome).await?;
+                }
                 Child::Done(id) => {
                     if let Some(code) = task.positions()[index].delivery_retry {
                         if self.clock.now_ms() >= deadline {
-                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                                .await?;
                             continue;
                         }
                     }
@@ -257,12 +260,16 @@ impl MediaTools {
                     let (mime, bytes) = match output {
                         Ok(data) => data,
                         Err(code) => {
-                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                            self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                                .await?;
                             continue;
                         }
                     };
                     match self.deliver_output(&mut task, index, &mime, &bytes).await {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            self.release_output(task.positions()[index].client_job_id)
+                                .await;
+                        }
                         Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                         Err(ScopeError::Store(code)) => return Err(code),
                         Err(error) => {
@@ -280,7 +287,8 @@ impl MediaTools {
                                     &mut task,
                                     index,
                                     PositionOutcome::Failed(code),
-                                )?;
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -327,18 +335,22 @@ impl MediaTools {
                             }
                             Err(ScopeError::Gone) => return self.mark_gone(&mut task).await,
                             Err(ScopeError::Store(code)) => return Err(code),
-                            Err(error) => self.record_outcome(
-                                &mut task,
-                                index,
-                                PositionOutcome::Failed(reopen_code(&error)),
-                            )?,
+                            Err(error) => {
+                                self.record_outcome(
+                                    &mut task,
+                                    index,
+                                    PositionOutcome::Failed(reopen_code(&error)),
+                                )
+                                .await?;
+                            }
                         }
                     }
                 }
                 Err(Code::TaskUnavailable) => return Err(Code::TaskUnavailable),
                 Err(code) => {
                     for index in unsubmitted {
-                        self.record_outcome(&mut task, index, PositionOutcome::Failed(code))?;
+                        self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                            .await?;
                     }
                 }
             }
@@ -366,7 +378,7 @@ impl MediaTools {
         self.save_task(task)
     }
 
-    pub(super) fn record_outcome(
+    pub(super) async fn record_outcome(
         &self,
         task: &mut Task,
         index: usize,
@@ -375,7 +387,19 @@ impl MediaTools {
         let position = self.position_mut(task, index)?;
         position.outcome = Some(outcome);
         position.delivery_retry = None;
-        self.save_task(task)
+        let client_job_id = position.client_job_id;
+        self.save_task(task)?;
+        self.release_output(client_job_id).await;
+        Ok(())
+    }
+
+    /// The task never reads this job's result again. If that can't be recorded,
+    /// the job's files are kept until the job itself is deleted.
+    async fn release_output(&self, client_job_id: Uuid) {
+        let Some(lane) = &self.lane else { return };
+        if let Err(error) = lane.jobs.release_tool_output(client_job_id).await {
+            tracing::warn!(code = %error.code, "could not let go of a media task's result");
+        }
     }
 
     pub(super) async fn finish_task(
@@ -384,11 +408,23 @@ impl MediaTools {
         status: Status,
         code: Option<Code>,
     ) -> Result<(), Code> {
+        let unread: Vec<_> = task
+            .positions()
+            .iter()
+            .filter(|position| position.outcome.is_none())
+            .map(|position| position.client_job_id)
+            .collect();
+        if task.run.gone {
+            task.run.checked = None;
+        }
         task.end(status, code, self.clock.now_ms());
         if let Some(lane) = &self.lane {
             lane.forget_selection(&task.id)?;
         }
         if self.tasks.save(task)? {
+            for client_job_id in unread {
+                self.release_output(client_job_id).await;
+            }
             self.settle_terminal(task).await?;
         }
         Ok(())
@@ -460,6 +496,7 @@ impl MediaTools {
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
             Err(code) => {
                 self.record_outcome(task, index, PositionOutcome::Failed(code))
+                    .await
                     .map_err(ScopeError::Store)?;
                 return Ok(Submission::Failed);
             }
@@ -477,6 +514,7 @@ impl MediaTools {
                 Ok(input) => input,
                 Err(code) => {
                     self.record_outcome(task, index, PositionOutcome::Failed(code))
+                        .await
                         .map_err(ScopeError::Store)?;
                     return Ok(Submission::Failed);
                 }
@@ -511,6 +549,7 @@ impl MediaTools {
             Err(Code::TaskUnavailable) => return Err(ScopeError::Store(Code::TaskUnavailable)),
             Err(code) => {
                 self.record_outcome(task, index, PositionOutcome::Failed(code))
+                    .await
                     .map_err(ScopeError::Store)?;
                 return Ok(Submission::Failed);
             }
@@ -569,6 +608,7 @@ impl MediaTools {
             ))
         } else {
             self.record_outcome(task, index, PositionOutcome::SubmitRefused(refusal.code))
+                .await
                 .map_err(ScopeError::Store)?;
             Ok(Submission::Failed)
         }
@@ -649,22 +689,17 @@ impl RunLane {
         if let Some(inline) = media.data {
             bytes = STANDARD.decode(inline).map_err(|_| Code::EngineFailed)?;
         } else if let Some(id) = media.object_id {
-            let mut offset = 0;
-            while offset < media.bytes {
-                let length = CHUNK_MAX.min(media.bytes - offset);
-                let answer = self
+            while (bytes.len() as u64) < media.bytes {
+                let request = ReadRequest::new(id.clone(), bytes.len() as u64, CHUNK_MAX);
+                let part = self
                     .objects
-                    .read(TOOL_PRINCIPAL, ReadRequest::new(id.clone(), offset, length))
+                    .read_bytes(TOOL_PRINCIPAL, request)
                     .await
                     .map_err(|_| Code::EngineFailed)?;
-                let part = STANDARD
-                    .decode(answer.data)
-                    .map_err(|_| Code::EngineFailed)?;
-                if part.len() as u64 != length {
+                if part.is_empty() {
                     return Err(Code::EngineFailed);
                 }
                 bytes.extend(part);
-                offset += length;
             }
         } else {
             return Err(Code::EngineFailed);
@@ -680,30 +715,36 @@ mod tests {
     use crate::{
         catalog::{CatalogClient, CatalogService},
         config::Config,
-        peers::PeerTransport,
+        peers::{PeerTransport, RoutingPeer},
         service::{
             image_tool::Peers,
             media_tools::{
                 admission::{Inputs, Subject},
                 scope::ScopeDescription,
             },
+            Handler, Services,
         },
     };
     use async_trait::async_trait;
     use colliculus_core::{
         budget::{Budget, Owner, Unanswered},
         clock::Clock,
+        context::StubContext,
         jobs::LaneOptions,
-        objects::Objects,
-        routing::StubRouting,
+        objects::{not_implemented, Objects},
+        routing::{RoutingService, StubRouting},
         store::Store,
+        usage::UsageService,
     };
     use cortexkit_role_budget::{ReleaseReply, ReleaseRequest, Verdict, VerdictRequest};
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
+        errors::Refusal,
         jobs::{ImageInput, ImageOutput},
     };
-    use cortexkit_role_routing::{select_engine::SelectedEngine, wire::reply_body};
+    use cortexkit_role_routing::{
+        describe::RoleDescribe, select_engine::SelectedEngine, wire::reply_body,
+    };
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{
@@ -802,7 +843,16 @@ mod tests {
                 }
                 "artifact.create" => {
                     script.artifacts += 1;
-                    json!({"result":{"artifact_id":format!("art_{:016x}", script.artifacts),"sealed":true}})
+                    let id = format!("art_{:016x}", script.artifacts);
+                    if params.get("size").is_some() {
+                        json!({"result":{"artifact_id":id,"chunk_bytes":1_048_576}})
+                    } else {
+                        json!({"result":{"artifact_id":id,"sealed":true}})
+                    }
+                }
+                "artifact.append" => json!({"result":{"landed_offset":params["offset"]}}),
+                "artifact.seal" => {
+                    json!({"result":{"artifact_id":params["artifact_id"],"sealed":true}})
                 }
                 "awaited_work.sync" => json!({"lost":[],"unknown":[]}),
                 "awaited_work.finish" | "awaited_work.cancel" => {
@@ -827,6 +877,30 @@ mod tests {
         async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
             self.script.lock().unwrap().releases.push(request.hold_id);
             Ok(ReleaseReply::new(true))
+        }
+    }
+
+    /// Services with nothing to recover.
+    struct Idle;
+    #[async_trait]
+    impl RoutingService for Idle {
+        async fn startup(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+        async fn settle(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl RoutingPeer for Idle {
+        async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
+            Err(not_implemented("role.describe"))
+        }
+    }
+    #[async_trait]
+    impl UsageService for Idle {
+        async fn startup(&self) -> Result<(), Refusal> {
+            Ok(())
         }
     }
 
@@ -974,6 +1048,29 @@ mod tests {
                 .collect()
         }
 
+        /// Finish the job with a result too large to stay inline.
+        async fn done_with_file(&self, id: Uuid) -> Vec<u8> {
+            let (id, _) = self.jobs.lookup_tool_job(id).unwrap().unwrap();
+            let bytes: Vec<u8> = (0..CHUNK_MAX + 1).map(|i| (i % 251) as u8).collect();
+            let image = MediaValue::new(
+                "image/png".into(),
+                bytes.len() as u64,
+                format!("{:x}", Sha256::digest(&bytes)),
+            )
+            .with_data(STANDARD.encode(&bytes));
+            let output = self
+                .objects
+                .prepare_output(
+                    TOOL_PRINCIPAL,
+                    &id,
+                    JobOutput::Image(ImageOutput::new(vec![image])),
+                )
+                .await
+                .unwrap();
+            self.jobs.finish(&id, Ok(output)).await.unwrap();
+            bytes
+        }
+
         async fn done(&self, id: Uuid) {
             let (id, status) = self.jobs.lookup_tool_job(id).unwrap().unwrap();
             assert_eq!(status.status, cortexkit_role_media::jobs::JobStatus::Queued);
@@ -1017,6 +1114,105 @@ mod tests {
         f.clock.0.store(recheck, Ordering::SeqCst);
         f.jobs.fire_timer(recheck).await.unwrap();
         assert!(f.jobs.lookup_tool_job(id).unwrap().is_none());
+    }
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_survives_an_outage_until_its_task_has_delivered_it() {
+        for closed_at_the_jobs_end in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            f.tick(&tools, 0).await;
+            let running = tools.tasks.get(&task.id).unwrap().unwrap();
+            let id = running.positions()[0].client_job_id;
+            let bytes = f.done_with_file(id).await;
+            assert_eq!(f.objects.next_timer_ms().await.unwrap(), None);
+            if closed_at_the_jobs_end {
+                // Stores exist in which the job's end closed every reference.
+                let (job, _) = f.jobs.lookup_tool_job(id).unwrap().unwrap();
+                f.objects.job_ended(&job, 0).await.unwrap();
+                assert_eq!(f.objects.next_timer_ms().await.unwrap(), Some(HOUR_MS));
+            }
+            drop(tools);
+
+            f.clock.0.store(2 * HOUR_MS, Ordering::SeqCst);
+            let tools = Arc::new(f.tools());
+            let handler = Handler::new(Services {
+                calls: None,
+                streams: None,
+                objects: f.objects.clone(),
+                jobs: f.jobs.clone(),
+                usage: Arc::new(Idle),
+                context: Arc::new(StubContext),
+                routing: Arc::new(Idle),
+                clock: f.clock.clone(),
+            })
+            .with_media_tools(tools.clone());
+            handler.recover().await.unwrap();
+            f.tick(&tools, 2 * HOUR_MS).await;
+
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(ended.status, Status::Succeeded);
+            let delivered: Vec<u8> = f
+                .calls("artifact.append")
+                .iter()
+                .flat_map(|call| {
+                    STANDARD
+                        .decode(call["bytes_b64"].as_str().unwrap())
+                        .unwrap()
+                })
+                .collect();
+            assert!(delivered == bytes, "the artifact holds the original bytes");
+            assert_eq!(f.calls("artifact.seal").len(), 1);
+            assert_eq!(f.calls(ROUTE_SELECT).len(), 1, "nothing was made again");
+            assert_eq!(f.objects.next_timer_ms().await.unwrap(), Some(3 * HOUR_MS));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delivered_file_expires_while_the_task_still_works_on_the_next_one() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 2);
+        f.tick(&tools, 0).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        f.done_with_file(running.positions()[0].client_job_id).await;
+        assert_eq!(f.objects.next_timer_ms().await.unwrap(), None);
+        f.tick(&tools, 101).await;
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(running.status, Status::Running);
+        assert_eq!(running.artifact_ids().len(), 1);
+        assert_eq!(
+            f.objects.next_timer_ms().await.unwrap(),
+            Some(HOUR_MS + 101)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_ends_without_delivery_lets_go_of_its_file() {
+        for gone in [false, true] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            f.tick(&tools, 0).await;
+            let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
+            f.done_with_file(running.positions()[0].client_job_id).await;
+            assert_eq!(f.objects.next_timer_ms().await.unwrap(), None);
+            running.run.cancel_decided = !gone;
+            running.run.gone = gone;
+            running.run.effect_abandoned = gone;
+            tools.save_task(&mut running).unwrap();
+            f.tick(&tools, 500).await;
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert!(ended.status.terminal());
+            assert!(f.calls("artifact.create").is_empty());
+            assert_eq!(
+                f.objects.next_timer_ms().await.unwrap(),
+                Some(HOUR_MS + 500)
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
