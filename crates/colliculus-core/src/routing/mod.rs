@@ -117,13 +117,13 @@ pub trait ScopedRouting: RoutingService {
 
 /// Takes a renewal only if it extends the hold on the account chosen at
 /// admission. The cost is recorded for that account and its key is what the
-/// job reads, so an answer that names another account, key or pin counts as a
-/// refusal without a reason.
+/// job reads, so an answer that names another account or key counts as a
+/// refusal without a reason. The pin itself may be a new one.
 pub fn check_renewal(
     held: &AccountForAnswer,
     renewed: AccountForAnswer,
 ) -> Result<AccountForAnswer, Refusal> {
-    if renewed.account == held.account && renewed.pin.id == held.pin.id {
+    if renewed.account == held.account {
         return Ok(renewed);
     }
     Err(Refusal::new(

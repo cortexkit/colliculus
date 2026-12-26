@@ -1197,11 +1197,10 @@ async fn an_admission_without_a_job_goes_once_its_release_is_settled() {
 }
 
 #[tokio::test]
-async fn a_renewal_that_names_another_account_key_or_pin_leaves_the_old_pin() {
+async fn a_renewal_that_names_another_account_or_key_leaves_the_old_pin() {
     for (place, value) in [
         ("/account/account_id", "another-account"),
         ("/account/credential_id", "another-key"),
-        ("/pin/id", "another-pin"),
     ] {
         let f = Fixture::new(100);
         let id = f.submit(false).await.unwrap();

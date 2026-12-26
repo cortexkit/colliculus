@@ -643,11 +643,10 @@ async fn a_finish_waits_for_the_reports_that_routing_cannot_take_yet() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_renewal_that_names_another_account_key_or_pin_leaves_the_old_pin() {
-    let changes: [fn(&mut AccountForAnswer); 3] = [
+async fn a_renewal_that_names_another_account_or_key_leaves_the_old_pin() {
+    let changes: [fn(&mut AccountForAnswer); 2] = [
         |answer| answer.account.account_id = "account-b".into(),
         |answer| answer.account.credential_id = "reference-b".into(),
-        |answer| answer.pin.id = "pin-b".into(),
     ];
     for change in changes {
         let mut h = Harness::new();
