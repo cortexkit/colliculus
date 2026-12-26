@@ -11,9 +11,12 @@ pub(crate) use calls::reply::VoiceReply;
 pub use calls::{CallWatch, Calls, VoiceFrontInputs};
 pub use checks::DirectoryTokenChecks;
 pub use lane::{Lane, Permit};
-pub use streams::{StreamCall, StreamInputs, Streams};
+pub use streams::{StreamCall, StreamEvents, StreamInputs, Streams};
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use colliculus_core::realtime::Work;
 use cortexkit_role_media::{
     errors::{self, Refusal, RefusalClass, RefusalDetail},
     realtime::TokenRequest,
@@ -26,6 +29,28 @@ pub trait TokenChecks: Send + Sync {
     async fn authorize(&self, principal: &str, agent_id: &str) -> Result<(), Refusal>;
     async fn call_available(&self, principal: &str, call_id: &str) -> Result<(), Refusal>;
     async fn members(&self, agent_id: &str) -> Result<(), Refusal>;
+}
+
+/// Recovers dictation and calls before callers are admitted. They keep their
+/// records in one store, which holds up to 30 days of them, so with both
+/// assembled the store is read once and each gets its own records, in order.
+pub(crate) async fn recover(
+    streams: Option<&Streams>,
+    calls: Option<&Arc<Calls>>,
+) -> Result<(), Refusal> {
+    match (streams, calls) {
+        (Some(streams), Some(calls)) => {
+            let (dictation, live_calls) = streams
+                .read_unfinished()?
+                .into_iter()
+                .partition(|record| matches!(record.work, Work::Stream { .. }));
+            streams.resume(dictation).await;
+            calls.resume(live_calls).await
+        }
+        (Some(streams), None) => streams.recover().await,
+        (None, Some(calls)) => calls.recover().await,
+        (None, None) => Ok(()),
+    }
 }
 
 /// Until a token runtime supplies its owner directory, fail closed without reading context.

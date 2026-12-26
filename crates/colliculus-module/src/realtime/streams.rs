@@ -33,12 +33,12 @@ use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Notify},
+    sync::{oneshot, watch, Notify},
     time::Instant,
 };
 
 use super::{
-    audio::{invalid, Audio, Input},
+    audio::{invalid, Audio, Input, Limits},
     observations::StartReport,
     permanent, Lane, Permit,
 };
@@ -48,9 +48,11 @@ use crate::{
     peers::RoutingPeer,
     vault::{effective_key, VaultService},
 };
+mod events;
 #[cfg(all(test, feature = "test-fakes"))]
 mod tests;
 mod worker;
+pub use events::StreamEvents;
 
 pub struct StreamInputs {
     pub store: Arc<Mutex<Store>>,
@@ -108,7 +110,7 @@ impl Pending {
 /// Dropping the open call closes its stream, including during vendor setup.
 pub struct StreamCall {
     pub accepted: oneshot::Receiver<Result<(), Refusal>>,
-    pub events: mpsc::UnboundedReceiver<StreamEvent>,
+    pub events: StreamEvents,
     pub answer: oneshot::Receiver<Result<StreamAnswer, Refusal>>,
     cancel: watch::Sender<bool>,
 }
@@ -280,7 +282,7 @@ impl Streams {
         let permit = lane.acquire()?;
         let state = Arc::new(Live {
             ready: AtomicBool::new(false),
-            audio: Mutex::default(),
+            audio: Mutex::new(Audio::new(Limits::new(&binding.engine, &request.format))),
             changed: Notify::new(),
         });
         live.insert(key.clone(), state.clone());
@@ -288,7 +290,7 @@ impl Streams {
         // vendor readiness is a later signal and keeps the existing setup buffer.
         self.accept_pending(&key, &state);
         drop(live);
-        let (events, receive_events) = mpsc::unbounded_channel();
+        let (events, receive_events) = events::channel();
         let (answer, receive_answer) = oneshot::channel();
         let (accepted, receive_accepted) = oneshot::channel();
         let (cancel, cancelled) = watch::channel(false);
@@ -492,8 +494,22 @@ impl Streams {
         }
     }
 
+    /// Recovers dictation where it is assembled without calls. With both,
+    /// [`super::recover`] reads the records they share once.
     pub async fn recover(&self) -> Result<(), Refusal> {
-        for record in self.store.recover(self.inputs.clock.now_ms())? {
+        let records = self.read_unfinished()?;
+        self.resume(records).await;
+        Ok(())
+    }
+
+    /// Every record in the shared store that start-up still has work for, calls
+    /// included.
+    pub(super) fn read_unfinished(&self) -> Result<Vec<Record>, Refusal> {
+        self.store.recover(self.inputs.clock.now_ms())
+    }
+
+    pub(super) async fn resume(&self, records: Vec<Record>) {
+        for record in records {
             if matches!(record.work, Work::Stream { .. }) {
                 let delivery = super::observations::Observations::new(&self.inputs);
                 let release = delivery.begin_release(&record, None).await;
@@ -504,7 +520,6 @@ impl Streams {
                 });
             }
         }
-        Ok(())
     }
 
     fn release(

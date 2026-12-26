@@ -810,12 +810,7 @@ impl Handler {
         // Streams and calls make one bounded finish report per unfinished
         // record before callers are admitted; failed reports retry in the
         // background.
-        if let Some(streams) = &services.streams {
-            streams.recover().await?;
-        }
-        if let Some(calls) = &services.calls {
-            calls.recover().await?;
-        }
+        crate::realtime::recover(services.streams.as_deref(), services.calls.as_ref()).await?;
         // Routing startup reports finished jobs to release their router admissions.
         // Only then may settle restore renewal and expiry timers for queued jobs.
         services.routing.startup().await?;
@@ -1459,12 +1454,14 @@ impl ModuleHandler for Handler {
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
                         return loop {
                             tokio::select! {
+                                // A cancellation comes first: events that keep
+                                // coming would otherwise put it off.
                                 biased;
+                                _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
                                 Some(event) = call.events.recv() => {
                                     ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("stream event encoding"))?).await.map_err(|_| internal_error("stream caller closed"))?;
                                 },
                                 answer = &mut call.answer => break encode(answer.map_err(|_| internal_error("stream stopped"))??),
-                                _ = ctx.cancelled() => break Err(internal_error("stream caller closed")),
                             }
                         };
                     }
