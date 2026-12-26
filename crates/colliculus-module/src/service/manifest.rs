@@ -153,11 +153,14 @@ pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
     },
 ];
 
-/// Connected Devices grants these operations to a paired phone running a
-/// release build of the app (a simulator or development build gets none) and
-/// to a desktop app paired from another computer, so the person never has to
-/// approve each one by hand.
-fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
+/// What this module tells two others about itself.
+///
+/// Connected Devices grants the phone operations to a paired phone running a
+/// release build of the app (a simulator or development build gets none) and to
+/// a desktop app paired from another computer, so the person never has to
+/// approve each one by hand. The vault learns which keys this module has to
+/// read, so removing that permission by accident can't cut it off.
+fn provider_declarations() -> subc_protocol::provider_declarations::ProviderDeclarations {
     let operations = PHONE_OPERATIONS
         .iter()
         .map(|operation| {
@@ -172,7 +175,16 @@ fn phone_declarations() -> subc_protocol::provider_declarations::ProviderDeclara
     else {
         unreachable!()
     };
-    [("callosum".to_owned(), callosum)].into()
+    let serde_json::Value::Object(claustrum) = serde_json::json!({
+        "v": 1, "grants": [{"category": "media-provider", "operation": "read"}],
+    }) else {
+        unreachable!()
+    };
+    [
+        ("callosum".to_owned(), callosum),
+        ("claustrum".to_owned(), claustrum),
+    ]
+    .into()
 }
 
 pub fn manifest() -> Result<ModuleManifest, Refusal> {
@@ -215,7 +227,7 @@ pub(super) fn manifest_for(
             .registration_channel(true)
             // Colliculus loads no plugins or other third-party code in its process.
             .hosts_third_party_code(false)
-            .provider_declarations(Some(phone_declarations()))
+            .provider_declarations(Some(provider_declarations()))
             .provides(vec![
                 ProviderRole::ManagementSurface {
                     operations,

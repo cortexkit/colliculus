@@ -601,7 +601,8 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
             "hosts_third_party_code":false,
             // Exactly the operations Connected Devices granted the phone and
             // the desktop app by hand.
-            "provider_declarations":{"callosum":{"version":1, "phone_operations":phone}},
+            "provider_declarations":{"callosum":{"version":1, "phone_operations":phone},
+                "claustrum":{"v":1, "grants":[{"category":"media-provider", "operation":"read"}]}},
             "provides":[{"role":"management_surface", "operations":operations, "config_schema":{},
                 "observability":[], "identity_scope":[], "concurrency":"module_managed"},
                 {"role":"tool_provider", "tools":tools, "identity_scope":[], "concurrency":"module_managed",
