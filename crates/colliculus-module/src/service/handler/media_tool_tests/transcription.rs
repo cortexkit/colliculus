@@ -128,7 +128,8 @@ fn args(id: &str) -> Value {
     json!({"action":"generate","kind":"transcription","provider":PROVIDER,"model":MODEL,"artifact_id":id})
 }
 
-fn wav_header(sample_bytes: u32) -> Vec<u8> {
+/// Silence that takes `sample_bytes`.
+fn silent_wav(sample_bytes: u32) -> Vec<u8> {
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + sample_bytes).to_le_bytes());
     wav.extend(b"WAVEfmt ");
@@ -141,6 +142,7 @@ fn wav_header(sample_bytes: u32) -> Vec<u8> {
     wav.extend(16_u16.to_le_bytes());
     wav.extend(b"data");
     wav.extend(sample_bytes.to_le_bytes());
+    wav.resize(wav.len() + sample_bytes as usize, 0);
     wav
 }
 
@@ -148,7 +150,7 @@ fn wav_header(sample_bytes: u32) -> Vec<u8> {
 async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted() {
     let pcm_bytes = cortexkit_role_media::CHUNK_MAX as usize + 32_000;
     for (id, mime, bytes, duration_ms) in [
-        (OWN, "audio/wav", wav_header(16_000), 1_000),
+        (OWN, "audio/wav", silent_wav(16_000), 1_000),
         (PROJECT, PCM, vec![0; pcm_bytes], pcm_bytes as u64 / 32),
     ] {
         let mut f = fixture(
@@ -310,7 +312,7 @@ async fn transcription_refuses_unavailable_input_before_spend() {
         ("art_0000000000000033", vec![], 0, 1),
         (OWN, vec![], 25 * 1024 * 1024 + 1, 1),
         (OWN, b"not audio".to_vec(), 9, 2),
-        (OWN, wav_header(0), 44, 2),
+        (OWN, silent_wav(0), 44, 2),
     ] {
         if id == OWN {
             f.fake.audio.files.lock().unwrap().insert(
@@ -330,7 +332,7 @@ async fn transcription_refuses_unavailable_input_before_spend() {
     }
     for limit in [None, Some(43)] {
         let f = fixture(vec![], limit);
-        f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
+        f.fake.audio.set(OWN, "audio/wav", silent_wav(16_000));
         let (error, detail) = if limit.is_some() {
             f.head("media", args(OWN)).await
         } else {
@@ -353,7 +355,7 @@ async fn transcription_refuses_unavailable_input_before_spend() {
 #[tokio::test(start_paused = true)]
 async fn transcription_refuses_a_read_past_preflight_before_spend() {
     let f = fixture(vec![], None);
-    f.fake.audio.set(OWN, "audio/wav", wav_header(16_000));
+    f.fake.audio.set(OWN, "audio/wav", silent_wav(16_000));
     f.fake.audio.stall_range.store(true, Ordering::SeqCst);
     let start = tokio::time::Instant::now();
     let (error, _) = f.head("media", args(OWN)).await;

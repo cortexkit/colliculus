@@ -35,7 +35,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
+    sync::{Mutex as AsyncMutex, Notify, Semaphore},
     task::{JoinError, JoinHandle},
 };
 
@@ -93,6 +93,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[Migration {
     version: 9,
     sql: include_str!("lane.sql"),
 }];
+/// A recording is in memory while it is measured, and some take two gigabytes.
+const MEASURED_AT_ONCE: usize = 2;
 const BUDGET_RELEASE_RETRY_MS: u64 = 30_000;
 /// A provider's requests per minute are counted over this long.
 const SEND_WINDOW_MS: u64 = 60_000;
@@ -193,6 +195,8 @@ struct Inner {
     next_budget_release_ms: Mutex<Option<u64>>,
     estimator: Option<Arc<dyn BatchEstimator>>,
     gate: AsyncMutex<()>,
+    /// A place for each recording that is measured. Closed when the lane stops.
+    measuring: Arc<Semaphore>,
     lanes: [AsyncMutex<()>; 4],
     health: [Health; 4],
     tasks: Mutex<HashMap<String, Task>>,
@@ -365,6 +369,7 @@ impl Jobs {
             next_budget_release_ms: Mutex::default(),
             estimator: None,
             gate: AsyncMutex::new(()),
+            measuring: Arc::new(Semaphore::new(MEASURED_AT_ONCE)),
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
             health: std::array::from_fn(|_| Health::default()),
             tasks: Mutex::default(),
@@ -1226,6 +1231,17 @@ impl Jobs {
     ) -> Result<Option<u64>, Refusal> {
         let mut decoded_duration_ms = None;
         for (field, value) in validate::media(request) {
+            let place = if request.kind == Kind::Transcribe {
+                let places = self.0.measuring.clone();
+                Some(
+                    places
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| refusal("lane_paused", true))?,
+                )
+            } else {
+                None
+            };
             let bytes = if value.object_id.is_some() {
                 let (_, bytes) = self
                     .0
@@ -1236,12 +1252,16 @@ impl Jobs {
             } else {
                 validate::inline(value)?
             };
-            if request.kind == Kind::Transcribe {
+            if let Some(place) = place {
                 let mime = value.mime.clone();
-                let duration =
-                    tokio::task::spawn_blocking(move || audio::duration_ms(bytes, &mime))
-                        .await
-                        .map_err(|_| storage())?;
+                let duration = tokio::task::spawn_blocking(move || {
+                    // The measurement goes on if the caller leaves, so it holds the
+                    // place itself.
+                    let _place = place;
+                    audio::duration_ms(bytes, &mime)
+                })
+                .await
+                .map_err(|_| storage())?;
                 decoded_duration_ms =
                     Some(duration.ok_or_else(|| field_error("invalid_params", "input.audio"))?);
             }
@@ -1747,6 +1767,8 @@ impl JobService for Jobs {
     }
 
     async fn shutdown(&self) -> Result<(), Refusal> {
+        // A measurement can take long, so whoever waits for one gives up.
+        self.0.measuring.close();
         let gate = self.0.gate.lock().await;
         self.0.stopping.store(true, Ordering::Release);
         let tasks = std::mem::take(&mut *self.0.tasks.lock().map_err(|_| storage())?);
