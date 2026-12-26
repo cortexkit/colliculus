@@ -35,7 +35,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Notify},
     task::{JoinError, JoinHandle},
 };
 
@@ -197,6 +197,7 @@ struct Inner {
     health: [Health; 4],
     tasks: Mutex<HashMap<String, Task>>,
     tool_jobs: Arc<ToolJobs>,
+    tool_job_ended: Notify,
     unavailable: Mutex<BTreeSet<String>>,
     sweep: SweepTimer,
     readers: OnceLock<Arc<dyn JobReaders>>,
@@ -368,6 +369,7 @@ impl Jobs {
             health: std::array::from_fn(|_| Health::default()),
             tasks: Mutex::default(),
             tool_jobs: Arc::default(),
+            tool_job_ended: Notify::new(),
             unavailable: Mutex::default(),
             sweep: SweepTimer::new(sweep::KEEP_MS),
             readers: OnceLock::new(),
@@ -386,6 +388,36 @@ impl Jobs {
     /// call wins; there is one owner of media tasks.
     pub fn bind_readers(&self, readers: Arc<dyn JobReaders>) {
         let _ = self.0.readers.set(readers);
+    }
+
+    /// Completes once a tool job has ended, also if that was since the last call.
+    /// There is one listener, the driver of media tasks.
+    pub async fn tool_job_ended(&self) {
+        self.0.tool_job_ended.notified().await;
+    }
+
+    /// The reports that routing takes over this module's own route.
+    pub async fn routing_groups(&self) -> Option<Vec<String>> {
+        self.0.routing.capability_groups().await
+    }
+
+    /// Whether the lane would take another job of this kind now. A caller asks
+    /// before it prepares a costly input; submitting the job checks it again.
+    pub fn room_for(&self, kind: &Kind) -> Result<(), Refusal> {
+        if self.0.stopping.load(Ordering::Acquire) {
+            return Err(refusal("lane_paused", true));
+        }
+        let waiting = self
+            .live()?
+            .iter()
+            .filter(|row| row.status == "queued" && row.kind == *kind)
+            .count();
+        if waiting >= self.0.options.queue_depth {
+            let mut error = refusal("queue_full", true);
+            error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Health never acquires the store, admission gate or a lane lock.
@@ -696,9 +728,16 @@ impl Jobs {
             }
             if let Some(work) = self.row(OBJECT_WORK_BY_JOB, [id], ObjectWork::decode)? {
                 self.sync_objects(&work).await?;
+                self.announce_end(&work);
             }
         }
         Ok(changed)
+    }
+
+    fn announce_end(&self, work: &ObjectWork) {
+        if work.tool_job {
+            self.0.tool_job_ended.notify_one();
+        }
     }
 
     /// First terminal status wins, including a cancel that beats the runner's reply.
@@ -719,6 +758,7 @@ impl Jobs {
             self.0.tool_jobs.finish(id, now);
             self.release_unused_budget(id).await?;
             self.sync_objects(&work).await?;
+            self.announce_end(&work);
             self.refresh()?;
             drop(_gate);
             self.dispatch().await?;
@@ -1249,20 +1289,7 @@ impl Jobs {
         if pinned.is_none() {
             self.0.options.privacy.check(&request.kind, engine.local)?;
         }
-        if self.0.stopping.load(Ordering::Acquire) {
-            return Err(refusal("lane_paused", true));
-        }
-        if self
-            .live()?
-            .iter()
-            .filter(|row| row.status == "queued" && row.kind == request.kind)
-            .count()
-            >= self.0.options.queue_depth
-        {
-            let mut error = refusal("queue_full", true);
-            error.detail.retry_after_ms = Some(self.0.options.queue_full_retry_ms);
-            return Err(error);
-        }
+        self.room_for(&request.kind)?;
         let budget = &self.0.budget;
         let mut id = uuid::Uuid::new_v4().to_string();
         let mut budget_id = tool

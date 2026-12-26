@@ -20,7 +20,7 @@ use cortexkit_role_media::{
 
 const READER: &str = "fixture-usage-reader";
 
-struct ReplyAdapter(JobOutput);
+struct ReplyAdapter(JobOutput, Arc<AtomicU64>);
 
 #[async_trait]
 impl Adapter for ReplyAdapter {
@@ -29,6 +29,7 @@ impl Adapter for ReplyAdapter {
     }
 
     async fn run(&self, _: EngineRequest) -> Result<EngineReport, Refusal> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(EngineReport::new(Ok(self.0.clone()), None, None, 1_000))
     }
 }
@@ -42,12 +43,21 @@ fn media(mime: &str, data: &[u8]) -> MediaValue {
     .with_data(STANDARD.encode(data))
 }
 
-async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
+struct Paid {
+    jobs: Arc<Jobs>,
+    usage: Arc<Usage>,
+    /// How many requests reached the provider.
+    sent: Arc<AtomicU64>,
+}
+
+/// Give the fixture a lane whose attempts really run and are accounted for.
+async fn attach_paid_lane(f: &mut Fixture, output: JobOutput) -> Paid {
     let store = f.fake.store.clone();
     crate::service::migrate(&mut store.lock().unwrap()).unwrap();
     let usage = Arc::new(Usage::new(store.clone(), READER.into()));
     let objects = Arc::new(Objects::new(store.clone(), f.clock.clone()));
     let vault = Arc::new(RecordingVault::new());
+    let sent = Arc::<AtomicU64>::default();
     let mut row = compiled_rows()
         .unwrap()
         .into_iter()
@@ -67,7 +77,7 @@ async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
         },
         [(
             row.key(),
-            Arc::new(ReplyAdapter(output)) as Arc<dyn Adapter>,
+            Arc::new(ReplyAdapter(output, sent.clone())) as Arc<dyn Adapter>,
         )]
         .into(),
         vec![row],
@@ -89,6 +99,11 @@ async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
     ));
     let lane = media_tools::runner::RunLane::new(jobs.clone(), jobs.clone(), objects);
     f.handler = f.handler_with_lane(Config::default(), Some(lane));
+    Paid { jobs, usage, sent }
+}
+
+async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
+    let Paid { jobs, usage, sent } = attach_paid_lane(f, output).await;
     let (error, reply) = f.head("media", args).await;
     assert_eq!(error, None, "{reply}");
     assert_eq!(reply["status"], "accepted");
@@ -110,6 +125,7 @@ async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
     };
     let record = entry.record.as_ref().unwrap();
     assert_eq!(record.status, UsageStatus::Done);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
     assert_eq!(record.budget_request_id.as_deref(), Some(task_id));
     assert!(jobs
         .result(
@@ -152,6 +168,84 @@ fn remote(kind: Kind, mime: &str, rate: &str) -> Fixture {
         )),
         vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
     )
+}
+
+#[tokio::test]
+async fn a_price_that_rises_while_the_job_waits_ends_it_before_anything_is_sent() {
+    for (units, outcome) in [(125, None), (126, Some("price_changed"))] {
+        let mut f = remote(Kind::Synthesize, "audio/wav", "rate.input.per_character");
+        let audio = media("audio/wav", b"fixture sound").with_duration_ms(1_000);
+        let output = JobOutput::Synthesize(SynthesizeOutput::new(audio));
+        let Paid { jobs, usage, sent } = attach_paid_lane(&mut f, output).await;
+        // Like a lane that is busy with another job.
+        jobs.set_model_available(MODEL, false).await.unwrap();
+        let (error, reply) = f
+            .head(
+                "media",
+                json!({"action":"generate","kind":"speech","provider":PROVIDER,"model":MODEL,
+                    "text":"Read this","voice":"fixture-voice"}),
+            )
+            .await;
+        assert_eq!(error, None, "{reply}");
+        let task = reply["task_id"].as_str().unwrap();
+        f.tick(0).await;
+        let queued: i64 = f
+            .fake
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE status='queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, 1);
+        let rate = Rate {
+            units,
+            exponent: 9,
+            per: 1,
+        };
+        let price = PriceEntry {
+            decommissioned: false,
+            wire_api: Some("http://127.0.0.1".into()),
+            price_states: Default::default(),
+            pricing: Pricing {
+                usd: [("rate.input.per_character".into(), rate)].into(),
+                ..Pricing::default()
+            },
+        };
+        catalog::apply(
+            &f.fake.store.lock().unwrap(),
+            PROVIDER,
+            MODEL,
+            &CatalogAnswer {
+                trust_id: None,
+                resolved_at_ms: None,
+                value: CatalogValue::Entry(price),
+            },
+        )
+        .unwrap();
+        jobs.set_model_available(MODEL, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), jobs.settle())
+            .await
+            .unwrap()
+            .unwrap();
+        f.tick(100).await;
+        let status = if outcome.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        let status = sample_status(&f, task, status).await;
+        assert_eq!(status["code"].as_str(), outcome);
+        let requests = u64::from(outcome.is_none());
+        assert_eq!(sent.load(Ordering::SeqCst), requests);
+        let usage = usage.read(READER, UsageReadRequest::new(10)).await.unwrap();
+        assert_eq!(usage.entries.len() as u64, requests);
+        assert!(f.events().contains(&"release:fixture-hold".to_owned()));
+    }
 }
 
 #[tokio::test]

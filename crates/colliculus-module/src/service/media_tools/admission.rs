@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -32,7 +33,7 @@ use subc_protocol::{
     scope::{ScopeKind, ScopeSelector, ScopeStamp, ScopeStatus, SCOPE_ON_BEHALF_OF_CAPABILITY},
     ErrorBody,
 };
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 use crate::{
     catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue, TrustCheck},
@@ -43,8 +44,9 @@ use crate::{
 use super::{
     codes::Code,
     inputs, models, pricing,
+    restart::Look,
     runner::RunLane,
-    scope::ScopeError,
+    scope::{peer_retry, ScopeError},
     store::{Input, Status, Task, Tasks},
     transcribe,
     verdict::{self, Answer},
@@ -56,6 +58,9 @@ const PREFLIGHT: Duration = Duration::from_secs(10);
 pub(super) const PEER_BOUND: Duration = Duration::from_secs(5);
 pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const CLEANUP_RETRY_MS: u64 = 30_000;
+/// How long to wait before asking routing for its engines a second time, if it
+/// refused for the moment without saying for how long. A Fonso waits meanwhile.
+const CHOICES_RETRY_MS: u64 = 500;
 const RECONCILE_MAX_MS: u64 = 30 * 60 * 1000;
 const ARTIFACT_MAKER: &str = "artifact-module-maker/v1";
 
@@ -136,14 +141,15 @@ pub(in crate::service) struct MediaTools {
     pub(super) tasks: Tasks,
     pub(super) budget: Budget,
     pub(super) bindings: Arc<RwLock<Vec<EngineBinding>>>,
-    catalog: Arc<CatalogService>,
+    pub(super) catalog: Arc<CatalogService>,
     pub(super) peers: Arc<dyn Peers>,
     pub(super) synced: tokio::sync::Mutex<bool>,
     pub(super) next_sync_at_ms: Mutex<Option<u64>>,
     pub(super) reasks: tokio::sync::Mutex<()>,
     pub(super) lane: Option<RunLane>,
     pub(super) actions: tokio::sync::Mutex<()>,
-    pub(super) step_retries: Mutex<std::collections::HashMap<String, u64>>,
+    pub(super) step_retries: Mutex<HashMap<String, u64>>,
+    pub(super) looks: Mutex<HashMap<String, Look>>,
 }
 
 pub(in crate::service) struct Inputs {
@@ -269,6 +275,7 @@ impl MediaTools {
             lane: None,
             actions: Default::default(),
             step_retries: Default::default(),
+            looks: Default::default(),
         })
     }
 
@@ -322,7 +329,7 @@ impl MediaTools {
                     self.privacy(kind),
                     |choice| self.runnable(kind, choice).map(|engine| engine.provider),
                     // Prices that may not be used are left out of the list.
-                    |provider, model| self.entry(provider, model).ok().flatten(),
+                    |provider, model| entry(&self.catalog, provider, model).ok().flatten(),
                 );
                 Ok(json!({"kind":kind,"models":models}))
             }
@@ -370,21 +377,6 @@ impl MediaTools {
                     && binding.engine.local == choice.local
             })
             .map(|binding| binding.engine.clone())
-    }
-
-    /// The priced entry, if any. Refused as an unavailable engine while the
-    /// catalog's trust doesn't allow its data to be used.
-    pub(super) fn entry(&self, provider: &str, model: &str) -> Result<Option<CatalogEntry>, Code> {
-        match self.catalog.record(provider, model) {
-            Ok(Some(record)) => Ok(match record.value {
-                CatalogValue::Entry(entry) => Some(entry),
-                CatalogValue::Tombstone => None,
-            }),
-            Ok(None) | Err(CatalogError::StoreUnavailable) => Ok(None),
-            Err(CatalogError::Withdrawn) => Err(Code::CatalogWithdrawn),
-            Err(CatalogError::TrustUnknown) => Err(Code::CatalogUnchecked),
-            Err(_) => Err(Code::EngineUnavailable),
-        }
     }
 
     /// Fill in the project of a call made from a code program. Spending rules
@@ -462,7 +454,7 @@ impl MediaTools {
         let entry = if engine.local {
             None
         } else {
-            self.entry(&engine.provider, &model)?
+            entry(&self.catalog, &engine.provider, &model)?
         };
         let quote = pricing::quote_task(entry.as_ref(), &engine, &input, count)
             .map_err(|_| Code::PriceUnknown)?;
@@ -583,6 +575,25 @@ impl MediaTools {
     }
 }
 
+/// The priced entry, if any. Refused as an unavailable engine while the
+/// catalog's trust doesn't allow its data to be used.
+pub(super) fn entry(
+    catalog: &CatalogService,
+    provider: &str,
+    model: &str,
+) -> Result<Option<CatalogEntry>, Code> {
+    match catalog.record(provider, model) {
+        Ok(Some(record)) => Ok(match record.value {
+            CatalogValue::Entry(entry) => Some(entry),
+            CatalogValue::Tombstone => None,
+        }),
+        Ok(None) | Err(CatalogError::StoreUnavailable) => Ok(None),
+        Err(CatalogError::Withdrawn) => Err(Code::CatalogWithdrawn),
+        Err(CatalogError::TrustUnknown) => Err(Code::CatalogUnchecked),
+        Err(_) => Err(Code::EngineUnavailable),
+    }
+}
+
 impl MediaTools {
     async fn choices(
         &self,
@@ -591,10 +602,10 @@ impl MediaTools {
         deadline: Instant,
         cancelled: &Cancel,
         handoff: bool,
-    ) -> Result<(bool, MediaChoicesAnswer), Code> {
+    ) -> Result<(bool, MediaChoicesAnswer), ErrorBody> {
         let modules = tokio::select! {
             biased;
-            _ = cancelled.wait() => return Err(Code::RouteUnavailable),
+            _ = cancelled.wait() => return Err(Code::RouteUnavailable.into()),
             modules = timeout_at(deadline, self.peers.catalog()) => modules.ok().and_then(Result::ok).ok_or(Code::RouteUnavailable)?,
         };
         let has = |module: &str, tag: &str| {
@@ -613,16 +624,16 @@ impl MediaTools {
                 || (kind == MediaKind::Transcription
                     && !has("prefrontal", transcribe::READ_CAPABILITY)))
         {
-            return Err(Code::ArtifactUnavailable);
+            return Err(Code::ArtifactUnavailable.into());
         }
         if !has("striatum", SCOPE_ON_BEHALF_OF_CAPABILITY) {
-            return Err(Code::RouteUnavailable);
+            return Err(Code::RouteUnavailable.into());
         }
         // Check that a finished task can wake its chat before anything is spent.
         let card_capable = handoff
             && tokio::select! {
                 biased;
-                _ = cancelled.wait() => return Err(Code::RouteUnavailable),
+                _ = cancelled.wait() => return Err(Code::RouteUnavailable.into()),
                 cards = self.wake_accepts_cards(&owner.scope, deadline) => cards?,
             };
         let request = MediaChoicesRequest::new(kind.consumer(), kind.choices_kind());
@@ -642,10 +653,21 @@ impl MediaTools {
                         .ok_or(PeerError::Unavailable)
                 });
             described.map_err(|error| (ROLE_DESCRIBE, error))?;
-            let answer: MediaChoicesAnswer =
-                routing_call(&*routing, ROUTE_MEDIA_CHOICES, request.clone(), deadline)
-                    .await
-                    .map_err(|error| (ROUTE_MEDIA_CHOICES, error))?;
+            let ask = || routing_call(&*routing, ROUTE_MEDIA_CHOICES, request.clone(), deadline);
+            let mut asked: Result<MediaChoicesAnswer, _> = ask().await;
+            let wait = asked
+                .as_ref()
+                .err()
+                .and_then(|error| peer_retry(error, self.clock.now_ms(), CHOICES_RETRY_MS));
+            // Only if another full try still fits into this call.
+            if let Some(again) = wait
+                .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)))
+                .filter(|again| *again + PEER_BOUND <= deadline)
+            {
+                sleep_until(again).await;
+                asked = ask().await;
+            }
+            let answer = asked.map_err(|error| (ROUTE_MEDIA_CHOICES, error))?;
             check_media_choices(&request, &answer)
                 .map_err(|_| (ROUTE_MEDIA_CHOICES, PeerError::InvalidReply))?;
             Ok(answer)
@@ -657,12 +679,14 @@ impl MediaTools {
                     error => super::scope::refusal(error).unwrap_or("unavailable"),
                 };
                 tracing::warn!(step, code, "routing didn't list media engines");
-                Code::RouteUnavailable
+                let passing = step == ROUTE_MEDIA_CHOICES
+                    && peer_retry(&error, self.clock.now_ms(), 0).is_some();
+                Code::RouteUnavailable.refusal(passing)
             })
         };
         let answer = tokio::select! {
             biased;
-            _ = cancelled.wait() => return Err(Code::RouteUnavailable),
+            _ = cancelled.wait() => return Err(Code::RouteUnavailable.into()),
             answer = listing => answer?,
         };
         Ok((card_capable, answer))

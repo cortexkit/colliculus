@@ -386,6 +386,84 @@ async fn transcription_requires_the_runtime_read_capability() {
     assert_eq!(f.rows(), 0);
 }
 
+/// How many recordings the module holds, whether a job refers to them or not.
+fn stored(f: &Fixture) -> i64 {
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT count(*) FROM object_values", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_transcription_reads_nothing_while_the_lane_is_full_and_keeps_one_copy() {
+    for ends_well in [true, false] {
+        let mut f = fixture(
+            vec![Verdict::allow_with_hold("fixture-hold", 60_000).into()],
+            None,
+        );
+        let full = LaneOptions {
+            queue_depth: 0,
+            ..LaneOptions::default()
+        };
+        f.attach_lane_with_options(Config::default(), full);
+        let audio = vec![0; 2 * cortexkit_role_media::CHUNK_MAX as usize];
+        f.fake.audio.set(OWN, PCM, audio);
+        let (error, accepted) = f.head("media", args(OWN)).await;
+        assert_eq!(error, None, "{accepted}");
+        let task = accepted["task_id"].as_str().unwrap();
+        let reads = || f.fake.audio.reads.lock().unwrap().len();
+        let approved = reads();
+        for turn in 0..10 {
+            f.tick(turn * 5_000).await;
+        }
+        assert_eq!(reads(), approved);
+        assert!(f.fake.audio.selections.lock().unwrap().is_empty());
+        assert_eq!(stored(&f), 0);
+
+        // The lane has room now, but routing admits nothing for a while.
+        let jobs = f.attach_lane();
+        let tools = f.handler.0.media_tools.get().unwrap().clone();
+        tools.recover().await.unwrap();
+        f.fake.refuse_admission.store(true, Ordering::SeqCst);
+        for turn in 10..20 {
+            f.tick(turn * 5_000).await;
+        }
+        let reads = f.fake.audio.reads.lock().unwrap().len();
+        assert_eq!(reads, 11 * approved, "every try reads the recording again");
+        assert_eq!(stored(&f), 1);
+        assert_eq!(f.fake.audio.selections.lock().unwrap().len(), 1);
+
+        if ends_well {
+            f.fake.refuse_admission.store(false, Ordering::SeqCst);
+            f.tick(100_000).await;
+            let (job, _) = child(&f, task).expect("the job was not submitted");
+            assert_eq!(stored(&f), 1);
+            jobs.finish(
+                &job,
+                Ok(JobOutput::Transcribe(TranscribeOutput::new(
+                    "Sample transcript".into(),
+                    vec![],
+                    false,
+                ))),
+            )
+            .await
+            .unwrap();
+            f.tick(100_001).await;
+            sample_status(&f, task, "succeeded").await;
+        } else {
+            f.fake.audio.set(OWN, PCM, vec![1; 32_000]);
+            f.tick(100_000).await;
+            let ended = sample_status(&f, task, "failed").await;
+            assert_eq!(ended["code"], "input_unavailable");
+            assert!(child(&f, task).is_none());
+        }
+        assert_eq!(stored(&f), 0, "the copy goes when its position is over");
+    }
+}
+
 #[tokio::test]
 async fn transcription_rejects_changed_or_unreadable_audio_before_submission() {
     for change in [

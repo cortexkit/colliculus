@@ -79,5 +79,6 @@ is retained for 24 hours after delivery and hold settlement.
 ## Failure messages
 
 Call refusals can carry a `detail.field` for invalid input. The lines marked
-retryable are call refusals you can try again after the service recovers. A
-terminal failure does not retry the generation for you.
+retryable are call refusals you can try again after the service recovers; so is
+any other refusal whose `detail.retryable` is `true`. A terminal failure does not
+retry the generation for you.

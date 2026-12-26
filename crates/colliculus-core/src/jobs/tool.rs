@@ -1,7 +1,7 @@
 use super::{sqlite::refusal, EngineBinding};
 use crate::routing::ScopedRouting;
 use cortexkit_role_media::{
-    errors::Refusal,
+    errors::{Failure, Refusal},
     jobs::{ImageInput, JobInput, StatusAnswer},
 };
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
@@ -59,12 +59,16 @@ impl ToolSubmission {
     }
 }
 
+/// See [`ToolCall::with_send_check`].
+pub type SendCheck = Arc<dyn Fn() -> Result<(), Failure> + Send + Sync>;
+
 pub struct ToolCall {
     id: String,
     state: Mutex<CallState>,
     routing: Arc<dyn ScopedRouting>,
     budget_project: Option<String>,
     budget_request_id: Option<String>,
+    send_check: Option<SendCheck>,
 }
 
 #[derive(Default)]
@@ -94,6 +98,7 @@ impl ToolCall {
             routing,
             budget_project: None,
             budget_request_id: None,
+            send_check: None,
         }
     }
 
@@ -115,6 +120,18 @@ impl ToolCall {
 
     pub(super) fn budget_request_id(&self) -> Option<&str> {
         self.budget_request_id.as_deref()
+    }
+
+    /// A job can wait in the queue long after it was approved. The attempt asks
+    /// this at the last moment before it sends anything to a provider, and ends
+    /// the job with the failure it gets.
+    pub fn with_send_check(mut self, check: SendCheck) -> Self {
+        self.send_check = Some(check);
+        self
+    }
+
+    pub fn check_send(&self) -> Result<(), Failure> {
+        self.send_check.as_ref().map_or(Ok(()), |check| check())
     }
 
     pub fn id(&self) -> &str {

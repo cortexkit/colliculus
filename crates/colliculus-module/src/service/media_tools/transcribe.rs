@@ -3,12 +3,12 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     jobs::{audio_duration_ms, TOOL_PRINCIPAL},
-    objects::{ObjectService, UploadAppendHead},
+    objects::{ObjectService, StoredFor},
 };
 use cortexkit_role_media::{
     describe::{language_matches, mime_matches, Engine},
     jobs::{check_input, JobInput, TranscribeInput},
-    objects::{MediaValue, UploadBeginRequest, UploadCommitRequest},
+    objects::{MediaValue, UploadState, UploadStatusRequest},
     CHUNK_MAX,
 };
 use serde::{Deserialize, Serialize};
@@ -90,47 +90,6 @@ impl Input {
     pub(super) fn facts(&self) -> JobInput {
         self.job_input(self.media_facts())
     }
-
-    async fn for_lane(
-        &self,
-        objects: &dyn ObjectService,
-        bytes: Vec<u8>,
-    ) -> Result<JobInput, Code> {
-        let audio = self.media_facts();
-        if audio.bytes <= CHUNK_MAX {
-            return Ok(self.job_input(audio.with_data(STANDARD.encode(bytes))));
-        }
-        // The job lane pins the committed object when it accepts the job. If it
-        // refuses, the unreferenced upload expires under normal object retention.
-        let upload = objects
-            .upload_begin(
-                TOOL_PRINCIPAL,
-                UploadBeginRequest::new(audio.mime.clone(), audio.bytes, audio.sha256.clone()),
-            )
-            .await
-            .map_err(|_| Code::EngineFailed)?;
-        for (index, chunk) in bytes.chunks(CHUNK_MAX as usize).enumerate() {
-            objects
-                .upload_append_framed(
-                    TOOL_PRINCIPAL,
-                    UploadAppendHead {
-                        upload_id: upload.upload_id.clone(),
-                        offset: index as u64 * CHUNK_MAX,
-                    },
-                    chunk,
-                )
-                .await
-                .map_err(|_| Code::EngineFailed)?;
-        }
-        objects
-            .upload_commit(
-                TOOL_PRINCIPAL,
-                UploadCommitRequest::new(upload.upload_id.clone()),
-            )
-            .await
-            .map_err(|_| Code::EngineFailed)?;
-        Ok(self.job_input(audio.with_object_id(upload.upload_id)))
-    }
 }
 
 impl MediaTools {
@@ -176,9 +135,14 @@ impl MediaTools {
         Ok(input)
     }
 
+    /// Read the recording again, check that it is still what was approved, and
+    /// prepare it for the lane. A long one is stored first. A position keeps that
+    /// copy for its next try, so a lane that refuses it again and again doesn't
+    /// leave a copy each time.
     pub(super) async fn reread_transcription(
         &self,
         task: &mut Task,
+        index: usize,
         input: &Input,
         engine: &Engine,
         objects: &dyn ObjectService,
@@ -194,15 +158,43 @@ impl MediaTools {
                 .map_err(|_| PeerError::Unavailable)?
             })
             .await;
-        match result {
-            Ok((artifact, bytes)) if artifact == input.artifact => {
-                Ok(input.for_lane(objects, bytes).await)
-            }
+        let bytes = match result {
+            Ok((artifact, bytes)) if artifact == input.artifact => bytes,
             Ok(_) | Err(ScopeError::Peer(_) | ScopeError::Artifact) => {
-                Ok(Err(Code::InputUnavailable))
+                return Ok(Err(Code::InputUnavailable))
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let audio = input.media_facts();
+        if audio.bytes <= CHUNK_MAX {
+            return Ok(Ok(input.job_input(audio.with_data(STANDARD.encode(bytes)))));
         }
+        let position = self.position_mut(task, index).map_err(ScopeError::Store)?;
+        if let Some(copy) = position.input_copy.clone() {
+            // The content was just compared with what the copy was made from. Only
+            // the copy itself can have expired since.
+            let status = objects
+                .upload_status(TOOL_PRINCIPAL, UploadStatusRequest::new(copy.clone()))
+                .await;
+            if status.is_ok_and(|status| status.state == UploadState::Committed) {
+                return Ok(Ok(input.job_input(audio.with_object_id(copy))));
+            }
+        }
+        let stored = objects
+            .store_bytes(
+                TOOL_PRINCIPAL,
+                &audio.mime,
+                &bytes,
+                audio.sha256.clone(),
+                StoredFor::Input,
+            )
+            .await;
+        let Some(copy) = stored.ok().and_then(|stored| stored.object_id) else {
+            return Ok(Err(Code::EngineFailed));
+        };
+        position.input_copy = Some(copy.clone());
+        self.save_task(task).map_err(ScopeError::Store)?;
+        Ok(Ok(input.job_input(audio.with_object_id(copy))))
     }
 }
 

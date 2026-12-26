@@ -43,6 +43,12 @@ codes! {
 }
 
 impl Code {
+    /// The refusal with this code, where it depends on the cause whether another
+    /// try can succeed.
+    pub(super) fn refusal(self, retryable: bool) -> ErrorBody {
+        ErrorBody::new(self.as_str(), self.message()).with_detail(json!({"retryable": retryable}))
+    }
+
     pub(super) fn field(field: &str) -> ErrorBody {
         let code = Self::InvalidParams;
         ErrorBody::new(code.as_str(), code.message())
@@ -52,6 +58,6 @@ impl Code {
 
 impl From<Code> for ErrorBody {
     fn from(code: Code) -> Self {
-        Self::new(code.as_str(), code.message()).with_detail(json!({"retryable": code.retryable()}))
+        code.refusal(code.retryable())
     }
 }

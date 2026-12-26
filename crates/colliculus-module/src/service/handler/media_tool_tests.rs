@@ -106,6 +106,8 @@ struct Fake {
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
     takes_served: AtomicBool,
+    refuse_admission: AtomicBool,
+    choices_refusals: Mutex<VecDeque<Value>>,
     observed: Mutex<Vec<Value>>,
     choices: Mutex<Option<Vec<MediaEngineChoice>>>,
     trust: Arc<crate::catalog::fake::ScriptedTrust>,
@@ -333,6 +335,9 @@ impl PeerTransport for Fake {
                     _ => panic!("unsupported fixture engine"),
                 };
                 assert_eq!(params, json!({"consumer":consumer,"kind":kind}));
+                if let Some(refusal) = self.choices_refusals.lock().unwrap().pop_front() {
+                    return Err(PeerError::Refused(refusal));
+                }
                 let mut answer = MediaChoicesAnswer::new("fixture", consumer, kind);
                 answer.engines.push(MediaEngineChoice::new(
                     &self.engine.provider,
@@ -355,6 +360,11 @@ impl PeerTransport for Fake {
                     SelectedEngine::new("colliculus", &self.engine),
                 ))
                 .unwrap());
+            }
+            "route.account_for" if self.refuse_admission.load(Ordering::SeqCst) => {
+                return Err(PeerError::Refused(
+                    json!({"code":"account_selection_unavailable"}),
+                ));
             }
             "route.account_for" => {
                 return Ok(reply_body(&fixture_admission(params)).unwrap());
@@ -620,6 +630,8 @@ impl Fixture {
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
             takes_served: AtomicBool::new(false),
+            refuse_admission: AtomicBool::new(false),
+            choices_refusals: Default::default(),
             observed: Default::default(),
             choices: Mutex::default(),
             trust: crate::catalog::fake::ScriptedTrust::verified(),
@@ -683,6 +695,10 @@ impl Fixture {
     }
 
     fn attach_lane_with_config(&mut self, config: Config) -> Arc<Jobs> {
+        self.attach_lane_with_options(config, LaneOptions::default())
+    }
+
+    fn attach_lane_with_options(&mut self, config: Config, options: LaneOptions) -> Arc<Jobs> {
         let store = &self.fake.store;
         for migrations in [
             colliculus_core::jobs::migrations(),
@@ -695,7 +711,7 @@ impl Fixture {
             store.clone(),
             self.clock.clone(),
             self.bindings.clone(),
-            LaneOptions::default(),
+            options,
             objects.clone(),
             Arc::new(StubRouting),
             None,
@@ -2008,6 +2024,42 @@ async fn routing_without_media_choices_is_not_asked_for_them() {
         .await;
     assert_eq!(code.as_deref(), Some("route_unavailable"));
     assert_eq!(f.events(), ["catalog", "bind:striatum", "role.describe"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_passing_refusal_to_list_engines_gets_one_more_try_within_the_call() {
+    let busy = json!({"code":"routing_not_ready","detail":{"retry_after_ms":40}});
+    let slow = json!({"code":"routing_not_ready","detail":{"retry_after_ms":9_000}});
+    let final_refusal = json!({"code":"unknown_consumer","detail":{}});
+    for (refusals, asked, refused) in [
+        (vec![busy.clone()], 2, None),
+        (vec![busy.clone(), busy], 2, Some(true)),
+        (vec![slow], 1, Some(true)),
+        (vec![final_refusal], 1, Some(false)),
+    ] {
+        let f = Fixture::new(false, true, true, vec![]);
+        f.fake
+            .choices_refusals
+            .lock()
+            .unwrap()
+            .extend(refusals.iter().cloned());
+        let (code, answer) = f
+            .head("media", json!({"action":"models","kind":"image"}))
+            .await;
+        let asks = f
+            .events()
+            .iter()
+            .filter(|event| *event == "route.media_choices")
+            .count();
+        assert_eq!(asks, asked, "{refusals:?}");
+        match refused {
+            None => assert_eq!(answer["models"].as_array().unwrap().len(), 1),
+            Some(retryable) => {
+                assert_eq!(code.as_deref(), Some("route_unavailable"));
+                assert_eq!(answer["retryable"], retryable, "{refusals:?}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
