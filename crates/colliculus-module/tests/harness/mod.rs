@@ -575,6 +575,13 @@ impl MediaSubject for Harness {
         .map_err(setup_error)
     }
 
+    async fn declares_preferred(&self) -> SubjectResult<bool> {
+        let manifest = self.instance.lock().await.manifest().map_err(setup_error)?;
+        let manifest = serde_json::to_value(manifest).map_err(setup_error)?;
+        Ok(manifest["role_declarations"]["media-provider/v1"]
+            .get("preferred")
+            .is_some())
+    }
     async fn configure_peers(
         &self,
         routing: RecordingRoutingPeer,
