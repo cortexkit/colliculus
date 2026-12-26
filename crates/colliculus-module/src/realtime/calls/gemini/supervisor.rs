@@ -95,7 +95,9 @@ impl Calls {
                         .lease_valid_until_ms
                         .saturating_sub(self.now());
                     if remaining == 0 {
-                        match self.commit_gemini_end(&current, GeminiEnd::Lapse) {
+                        let refused = live.renewing.refused();
+                        let failure = crate::realtime::lapse_failure(refused.as_deref());
+                        match self.commit_gemini_end(&current, GeminiEnd::Lapse(failure)) {
                             Ok(Some(_)) => return,
                             Ok(None) => continue, // A renewal won the race with the timer.
                             Err(_) => self.gemini_end_retry_ms(),

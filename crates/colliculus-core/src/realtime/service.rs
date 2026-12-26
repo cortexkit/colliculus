@@ -910,8 +910,7 @@ impl RealtimeStore {
                 return Ok((Some((record, false)), false));
             }
             let failure = match cause {
-                GeminiEnd::Lapse if now_ms < bound => return Ok((None, false)),
-                GeminiEnd::Lapse => None,
+                GeminiEnd::Lapse(_) if now_ms < bound => return Ok((None, false)),
                 GeminiEnd::Phone(request) => {
                     request.validate().map_err(|error| {
                         invalid_field(error.field.as_deref().unwrap_or("params"))
@@ -931,9 +930,9 @@ impl RealtimeStore {
                     }
                     None
                 }
-                GeminiEnd::SpendLimit(failure) | GeminiEnd::CatalogWithdrawn(failure) => {
-                    Some(failure)
-                }
+                GeminiEnd::Lapse(failure)
+                | GeminiEnd::SpendLimit(failure)
+                | GeminiEnd::CatalogWithdrawn(failure) => Some(failure),
                 GeminiEnd::Restart => Some(restarted_call()),
             };
             let (measurements, incomplete) = read_usage(&binding.reports);

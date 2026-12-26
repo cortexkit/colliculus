@@ -190,8 +190,12 @@ the audio cap is on decoded data, not its base64 representation.
   deadlines. For audio grace, acceptance is registration after synchronous
   validation and lane reservation, not vendor readiness.
   Registration transfers the held frames into the existing setup buffer, which
-  acknowledges held frames while the vendor connects. The open call's separate
-  `accepted` signal still reports vendor readiness. Later setup failures retain
+  acknowledges held frames while the vendor connects, up to 4 MiB (4,194,304
+  decoded bytes) of answered audio that still waits. A frame beyond that is held
+  too, but keeps its reply until there is room, so the caller's window of eight
+  slows it down; audio that fits the stream's limits is never refused for want of
+  room. The same bound covers frames answered ahead of a missing one. The open
+  call's separate `accepted` signal still reports vendor readiness. Later setup failures retain
   their existing failure handling; only pre-registration refusals reject the
   pre-open held requests as `stream_closed`.
 - Invalid audio (`media.stream.audio`, `CONTRACT.md:398-410`): a frame above
@@ -305,7 +309,13 @@ the eight-frame window from zero (entry 5). Cumulative decoded bytes count again
 `max_input_bytes`; decoded PCM duration counts against `max_duration_ms`.
 A frame crossing either cumulative limit is refused in its own audio reply,
 is not transcribed and ends the open request with
-`input_too_large {field: "audio", limit}` and prior finals. The contract adds no
+`input_too_large {field: "audio", limit}` and prior finals. The limits count
+every accepted frame (`media.stream.limits`), and a frame ahead of a missing one
+is accepted when it is answered: its bytes count from then on, once. So a success
+answer is never taken back, and the crossing frame can be the missing one, with
+the lower seq, when it no longer fits beside the frames already accepted. A frame
+that doesn't fit when it arrives keeps its reply until its turn: accepted frames
+before it still reach the vendor, frames after it never do. The contract adds no
 fixed overall stream duration independent of those engine facts. A caller ends
 with an ordinary audio request `{stream_id, seq, end: true}`; cancelling the
 open request closes the stream. Restart drops open streams without an answer
@@ -315,6 +325,8 @@ After acceptance a failure is a terminal RESPONSE with
 `{"result":{"segments":[prior nonempty finals],"failure":failure}}`, no
 `no_speech`; it is not a late ERROR discarding delivered finals. Failure has
 `code`, `class`, `message`, optional `retry_after_ms` and code-specific `detail`.
+A caller that reads events slowly finds only the newest unsent partial of a
+segment, because a partial replaces the earlier ones; finals are all kept, in order.
 No-speech success needs verified silence; without a speech check/verified
 silence an empty result fails `engine_empty_result`. Started remote streams
 write one usage record and release once, including `failed/module_restarted`
@@ -570,7 +582,12 @@ reports count, and without completed totals usage is incomplete.
 
 **End and recovery.** An end while pending commits its reason and cleanup
 duties, answers `ended` and writes no usage. A lapse before `call_started` is such
-an end, without a failure. Later token requests get `call_id_reuse`; only a
+an end, without a failure. An attached call that lapses ends with a failure on
+its `ended` event and every later ended answer (`media.admission.lapse`,
+`media.realtime.end`), on both protocols: `routing_refused` with routing's last
+`routing_code` since the latest granted permission, or `admission_lapsed` when
+routing gave none. The usage record stays `ended` without a failure. An end by
+the person or by silence carries none. Later token requests get `call_id_reuse`; only a
 request that was being answered when the admission lapsed gets `admission_lapsed`.
 For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke

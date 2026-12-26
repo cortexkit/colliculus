@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use colliculus_core::realtime::Work;
 use cortexkit_role_media::{
-    errors::{self, Refusal, RefusalClass, RefusalDetail},
+    errors::{self, routing_refusal_class, Failure, Refusal, RefusalClass, RefusalDetail},
     realtime::TokenRequest,
 };
 
@@ -121,7 +121,7 @@ pub(crate) fn unsupported() -> Refusal {
 }
 
 /// Why a running call or live dictation ends when Model Catalog withdraws its data.
-fn withdrawn_failure() -> cortexkit_role_media::errors::Failure {
+fn withdrawn_failure() -> Failure {
     crate::attempt::outcome::refusal(crate::catalog::unavailable(
         crate::catalog::WITHDRAWN_REASON,
     ))
@@ -143,6 +143,26 @@ pub(crate) fn admission_lapsed() -> Refusal {
         "admission lapsed".into(),
         RefusalDetail::new(RefusalClass::Transient),
     )
+}
+
+/// Why a connected call ends when its permission runs out. `routing_code` is
+/// the last reason routing gave for not renewing it, if it gave one.
+fn lapse_failure(routing_code: Option<&str>) -> Failure {
+    match routing_code {
+        Some(code) => Failure::new(
+            "routing_refused".into(),
+            routing_refusal_class(code),
+            "routing did not renew the call's permission".into(),
+        )
+        .with_detail([("routing_code".into(), code.into())].into()),
+        None => crate::attempt::outcome::refusal(admission_lapsed()),
+    }
+}
+
+/// Routing's own code in a refusal. A request that routing didn't answer has none.
+fn routing_code(refusal: &Refusal) -> Option<String> {
+    let code = refusal.detail.members.get("routing_code")?;
+    code.as_str().map(str::to_owned)
 }
 
 #[cfg(test)]

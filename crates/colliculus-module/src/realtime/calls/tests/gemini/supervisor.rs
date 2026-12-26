@@ -178,7 +178,11 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     tick(&f, lease - 1).await;
     assert!(!f.vendor.row().terminal);
     tick(&f, lease).await;
-    assert!(closed(&mut watch).await.failure.is_none());
+    // Nobody asked routing to renew, so there is no refusal to name.
+    let failure = closed(&mut watch).await.failure;
+    assert_eq!(failure.as_ref().unwrap().code, "admission_lapsed");
+    assert_eq!(end(&f).await.failure, failure);
+    assert!(f.vendor.row().usage.failure.is_none());
     assert_eq!(f.vendor.row().usage.finished_at_ms, lease);
     assert!(!f.vendor.row().usage.incomplete);
     assert_eq!(counts(&f.vendor.row().usage.measurements), billed);
@@ -188,6 +192,53 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     );
     torn_down(&f).await;
     assert_eq!(vendor.revokes.load(Ordering::SeqCst), 0);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_lapse_after_a_refused_renewal_names_routing_s_last_code() {
+    for refused_before_attach in [false, true] {
+        let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow()]));
+        let pass = f.token(request()).await.unwrap();
+        let refuse = || async {
+            f.f.routing.refuse_renewals(true);
+            assert_eq!(
+                f.token(request()).await.unwrap_err().code,
+                "routing_refused"
+            );
+            f.f.routing.refuse_renewals(false);
+        };
+        if refused_before_attach {
+            refuse().await;
+        }
+        let mut watch = attach(&f, &pass).await;
+        if !refused_before_attach {
+            refuse().await;
+        }
+        let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
+        tick(&f, lease).await;
+        let failure = closed(&mut watch).await.failure;
+        let named = failure.clone().unwrap();
+        assert_eq!(named.code, "routing_refused");
+        assert_eq!(named.detail.unwrap()["routing_code"], "account_hold");
+        assert_eq!(end(&f).await.failure, failure);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_before_a_granted_renewal_is_not_the_reason_of_a_later_lapse() {
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow()]));
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    f.f.routing.refuse_renewals(true);
+    f.token(request()).await.unwrap_err();
+    f.f.routing.refuse_renewals(false);
+    f.token(request()).await.unwrap();
+    let lease = f.vendor.row().admission.pin.lease_valid_until_ms;
+    tick(&f, lease).await;
+    let failure = closed(&mut watch).await.failure.unwrap();
+    assert_eq!(failure.code, "admission_lapsed");
     f.f.calls.shutdown().await;
 }
 
