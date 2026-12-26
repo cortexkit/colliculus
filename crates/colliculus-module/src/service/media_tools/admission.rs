@@ -877,7 +877,10 @@ impl MediaTools {
             match self.reopen(task, "prefrontal").await {
                 Err(ScopeError::Gone) => return self.mark_gone(task).await,
                 Err(ScopeError::Store(code)) => return Err(code),
-                _ => {}
+                // Work that starts now might end with nobody to hand it to. An approval
+                // stays valid, so it is still there at the next question.
+                Err(_) => return Ok(()),
+                Ok(_) => {}
             }
         }
         let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;

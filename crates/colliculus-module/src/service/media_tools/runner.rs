@@ -2194,6 +2194,65 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_code_of_a_newer_version_leaves_the_task_and_its_result_readable() {
+        use colliculus_core::jobs::JobReaders;
+
+        let f = Fixture::new();
+        let tools = f.tools();
+        let task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        let set = |field: &str| {
+            let store = f.store.lock().unwrap();
+            let sql = "UPDATE media_tasks SET record=json_set(record, ?1, 'invented_later')";
+            assert_eq!(store.connection().execute(sql, [field]).unwrap(), 1);
+        };
+        set("$.checked.positions[0].delivery_retry");
+        let running = tools.tasks.get(&task.id).unwrap().unwrap();
+        let job = running.positions()[0].client_job_id.to_string();
+        let unread = UnfinishedTasks
+            .unread(f.store.lock().unwrap().connection())
+            .unwrap();
+        assert!(unread.contains(&job), "its result has to be kept");
+
+        let mut ended = running;
+        ended.end(Status::Failed, Some(Code::EngineFailed), 0);
+        tools.save_task(&mut ended).unwrap();
+        set("$.code");
+        let reply = tools.tasks.get(&task.id).unwrap().unwrap().reply();
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["code"], "unknown");
+        assert_eq!(reply["message"], Code::Unknown.message());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_approval_waits_while_the_chat_cannot_be_reached() {
+        let f = Fixture::new();
+        *f.peer.script.lock().unwrap() = Script {
+            open_errors: [("prefrontal", PeerError::Unavailable)].into(),
+            hold: Some("approved-hold"),
+            ..Script::default()
+        };
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        task.status = Status::WaitingApproval;
+        asks_first(&mut task);
+        task.next_reask_at_ms = Some(0);
+        tools.save_task(&mut task).unwrap();
+
+        f.tick(&tools, 0).await;
+        let waiting = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(waiting.status, Status::WaitingApproval);
+        assert!(f.calls("budget.verdict").is_empty());
+        assert_eq!(tools.next_timer().unwrap(), Some(30_000));
+
+        f.tick(&tools, 30_000).await;
+        let approved = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(approved.status, Status::Running);
+        assert_eq!(approved.hold_id.as_deref(), Some("approved-hold"));
+        assert_eq!(f.calls("budget.verdict").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_approved_task_waits_for_routing_and_the_wait_survives_a_restart() {
         let named =
             |code: &str, detail: Value| PeerError::Refused(json!({"code":code, "detail":detail}));
