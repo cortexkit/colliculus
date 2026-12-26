@@ -36,8 +36,8 @@ pub(super) enum Input {
 
 /// Names the commits at the end of the input in the provider's error replies.
 pub(super) const COMMIT_ID: &str = "end_of_input";
-/// Names the audio we send in the provider's error replies, so that an error
-/// about audio is never taken for the answer to a commit.
+/// The event id of the audio we send. The provider's error replies name it, so an
+/// error about audio isn't taken for the answer to a commit.
 pub(super) const AUDIO_ID: &str = "audio";
 
 #[derive(Default)]
@@ -158,8 +158,8 @@ impl State {
                     return Err(super::event_failure(code));
                 }
                 // A refused commit opens no item, but the items from before it are
-                // still owed. Several answers can come, because the provider's own
-                // commits make us send more than it takes.
+                // still owed. Several answers can come, because we send one more
+                // commit for each that the provider makes at a pause by itself.
                 self.input = Input::Empty;
             }
             _ => {}
