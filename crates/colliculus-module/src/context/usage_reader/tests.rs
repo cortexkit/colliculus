@@ -89,6 +89,31 @@ async fn prunes_old_unacknowledged_usage_when_reader_is_absent() {
 }
 
 #[tokio::test]
+async fn an_incomplete_catalog_cannot_prune_unread_usage() {
+    let peers = RecordingContextInputs::new();
+    peers.script(
+        "catalog_list",
+        vec![
+            Ok(json!({"modules": [], "catalog_complete": false})),
+            Ok(json!({"modules": [], "catalog_complete": true})),
+        ],
+    );
+    peers.script("supervisor_list", vec![Ok(json!({"modules": []}))]);
+    let usage = usage_with_entries(
+        &peers,
+        "INSERT INTO usage_entries(bytes,written_at_ms) VALUES (x'ff',1);",
+    )
+    .await;
+
+    usage.fire_timer(SWEEP_MS).await.unwrap();
+    assert_eq!(read(&usage, 0).await.last_seq, Some(1));
+
+    usage.fire_timer(SWEEP_MS + DAY_MS).await.unwrap();
+    assert!(read(&usage, 0).await.entries.is_empty());
+    assert_eq!(calls(&peers), ["catalog_list", "catalog_list"]);
+}
+
+#[tokio::test]
 async fn each_due_sweep_checks_if_the_reader_is_still_installed() {
     let peers = RecordingContextInputs::new();
     let none = json!({"modules": []});

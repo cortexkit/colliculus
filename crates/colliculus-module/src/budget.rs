@@ -98,11 +98,15 @@ impl Owner for SpendingTracker {
         // What a module provides is known only once it has registered. A tracker that is
         // stopped, or has just been started, is found by its id alone.
         let provided = self.transport.installed().await;
-        if provided.map_err(|_| Unanswered::Unavailable)? {
+        if matches!(provided, Ok(true)) {
             return Ok(true);
         }
         let listed = self.presence.is_installed(SPENDING_TRACKER).await;
-        listed.ok_or(Unanswered::Unavailable)
+        match (provided, listed) {
+            (_, Some(true)) => Ok(true),
+            (Ok(false), Some(false)) => Ok(false),
+            _ => Err(Unanswered::Unavailable),
+        }
     }
 
     async fn warm(&self) {

@@ -75,12 +75,20 @@ pub(crate) trait CapabilityDirectory: Send + Sync {
 
 pub(super) struct DaemonCatalog(pub(super) Arc<SubcConsumer>);
 
+struct ModuleCatalog {
+    entries: Vec<CatalogEntry>,
+    complete: bool,
+}
+
 impl DaemonCatalog {
-    async fn entries(&self) -> Result<Vec<CatalogEntry>, PeerError> {
+    async fn snapshot(&self) -> Result<ModuleCatalog, PeerError> {
         self.0
-            .catalog_list()
+            .catalog_snapshot(None)
             .await
-            .map(|list| list.modules)
+            .map(|list| ModuleCatalog {
+                entries: list.modules,
+                complete: list.catalog_complete != Some(false),
+            })
             .map_err(|_| PeerError::Unavailable)
     }
 }
@@ -88,16 +96,30 @@ impl DaemonCatalog {
 #[async_trait]
 impl CapabilityDirectory for DaemonCatalog {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
-        Ok(capability_providers(self.entries().await?, capability))
+        Ok(capability_providers(
+            self.snapshot().await?.entries,
+            capability,
+        ))
     }
 
     async fn installed(&self, capability: &str) -> Result<bool, PeerError> {
-        Ok(capability_installed(&self.entries().await?, capability))
+        let snapshot = self.snapshot().await?;
+        capability_installed(&snapshot.entries, snapshot.complete, capability)
     }
 }
 
-fn capability_installed(entries: &[CatalogEntry], capability: &str) -> bool {
-    entries.iter().any(|entry| declares(entry, capability))
+fn capability_installed(
+    entries: &[CatalogEntry],
+    complete: bool,
+    capability: &str,
+) -> Result<bool, PeerError> {
+    if entries.iter().any(|entry| declares(entry, capability)) {
+        Ok(true)
+    } else if complete {
+        Ok(false)
+    } else {
+        Err(PeerError::Unavailable)
+    }
 }
 
 #[derive(Debug)]
@@ -237,7 +259,7 @@ fn live_owner<'a>(
     }
 }
 
-fn call_delivery_route(entries: &[CatalogEntry]) -> call_delivery::Route {
+fn call_delivery_route(entries: &[CatalogEntry], complete: bool) -> call_delivery::Route {
     use call_delivery::Route;
     let head = live_owner(entries, HEAD_CAPABILITY);
     let display = live_owner(entries, NOTICE_RECORD_DISPLAY_CAPABILITY);
@@ -249,6 +271,7 @@ fn call_delivery_route(entries: &[CatalogEntry]) -> call_delivery::Route {
     match (head, display) {
         (Ok(Some(head)), Ok(Some(_))) => Route::Coordinate(head.module_id.clone()),
         (Err(_), _) | (_, Err(_)) => Route::Wait,
+        _ if !complete => Route::Wait,
         _ => Route::Direct,
     }
 }
@@ -274,8 +297,8 @@ impl VoiceCallDeliveryTransport {
 #[async_trait]
 impl CallDeliveryPeer for VoiceCallDeliveryTransport {
     async fn discover(&self) -> call_delivery::Route {
-        match self.catalog.entries().await {
-            Ok(entries) => call_delivery_route(&entries),
+        match self.catalog.snapshot().await {
+            Ok(snapshot) => call_delivery_route(&snapshot.entries, snapshot.complete),
             Err(_) => call_delivery::Route::Wait,
         }
     }
@@ -536,7 +559,8 @@ impl PeerTransport for LocalAiTransport {
 #[async_trait]
 impl LocalSpeechPeer for LocalAiTransport {
     async fn presence(&self) -> Result<Presence, PeerError> {
-        Ok(presence(self.catalog.entries().await?, LOCAL_AI_CAPABILITY))
+        let snapshot = self.catalog.snapshot().await?;
+        presence(snapshot.entries, snapshot.complete, LOCAL_AI_CAPABILITY)
     }
 
     async fn watch(&self, changed: &Notify) {
@@ -551,14 +575,18 @@ impl LocalSpeechPeer for LocalAiTransport {
     }
 }
 
-fn presence(entries: Vec<CatalogEntry>, capability: &str) -> Presence {
-    if !capability_installed(&entries, capability) {
+fn presence(
+    entries: Vec<CatalogEntry>,
+    complete: bool,
+    capability: &str,
+) -> Result<Presence, PeerError> {
+    Ok(if !capability_installed(&entries, complete, capability)? {
         Presence::Absent
     } else if capability_providers(entries, capability).is_empty() {
         Presence::Stopped
     } else {
         Presence::Running
-    }
+    })
 }
 
 #[cfg(test)]
@@ -702,17 +730,27 @@ mod tests {
         let legacy_owner = module("owner", &[HEAD_CAPABILITY]);
         let legacy_display = module("old-views", &[NOTICE_RECORD_DISPLAY_CAPABILITY]);
         let decoy = module("decoy", &[call_delivery::DELIVERY, call_delivery::WAKE]);
-        assert_eq!(call_delivery_route(&[]), call_delivery::Route::Direct);
+        assert_eq!(call_delivery_route(&[], true), call_delivery::Route::Direct);
         assert_eq!(
-            call_delivery_route(&[owner.clone(), display.clone()]),
+            call_delivery_route(std::slice::from_ref(&owner), false),
+            call_delivery::Route::Wait,
+            "Chat Views might still register"
+        );
+        assert_eq!(
+            call_delivery_route(std::slice::from_ref(&display), false),
+            call_delivery::Route::Wait,
+            "Agent Coordination might still register"
+        );
+        assert_eq!(
+            call_delivery_route(&[owner.clone(), display.clone()], false),
             call_delivery::Route::Coordinate("coordination".into())
         );
         assert_eq!(
-            call_delivery_route(&[legacy_owner, display.clone(), decoy.clone()]),
+            call_delivery_route(&[legacy_owner, display.clone(), decoy.clone()], true),
             call_delivery::Route::Direct
         );
         assert_eq!(
-            call_delivery_route(&[owner.clone(), legacy_display, decoy]),
+            call_delivery_route(&[owner.clone(), legacy_display, decoy], true),
             call_delivery::Route::Direct
         );
         let mut stopped = display.clone();
@@ -720,11 +758,11 @@ mod tests {
         let mut unverified = owner.clone();
         unverified.nonce_verified = false;
         assert_eq!(
-            call_delivery_route(&[owner, stopped]),
+            call_delivery_route(&[owner, stopped], true),
             call_delivery::Route::Wait
         );
         assert_eq!(
-            call_delivery_route(&[unverified, display]),
+            call_delivery_route(&[unverified, display], true),
             call_delivery::Route::Wait
         );
     }
@@ -742,13 +780,20 @@ mod tests {
             ));
             entry.state = Some(state);
             entry.nonce_verified = verified;
-            presence(vec![entry], LOCAL_AI_CAPABILITY)
+            presence(vec![entry], false, LOCAL_AI_CAPABILITY).unwrap()
         };
         assert_eq!(listed(CatalogState::Running, true), Presence::Running);
         assert_eq!(listed(CatalogState::Running, false), Presence::Stopped);
         assert_eq!(listed(CatalogState::Starting, true), Presence::Stopped);
         let other = CatalogEntry::new("other", vec![], vec![]);
-        assert_eq!(presence(vec![other], LOCAL_AI_CAPABILITY), Presence::Absent);
+        assert!(matches!(
+            presence(vec![other.clone()], false, LOCAL_AI_CAPABILITY),
+            Err(PeerError::Unavailable)
+        ));
+        assert_eq!(
+            presence(vec![other], true, LOCAL_AI_CAPABILITY).unwrap(),
+            Presence::Absent
+        );
     }
 
     #[tokio::test]
@@ -891,12 +936,23 @@ mod tests {
                 must_never_reach: vec![],
             }));
         entry.state = Some(subc_client_rs::CatalogState::Starting);
-        assert!(capability_installed(std::slice::from_ref(&entry), CONTRACT));
+        assert!(capability_installed(std::slice::from_ref(&entry), false, CONTRACT).unwrap());
         assert!(capability_providers(vec![entry], CONTRACT).is_empty());
         assert!(!capability_installed(
             &[CatalogEntry::new("other", vec![], vec![])],
+            true,
             CONTRACT
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn an_incomplete_catalog_cannot_establish_routing_is_absent() {
+        assert!(matches!(
+            capability_installed(&[], false, ROUTING_CAPABILITY),
+            Err(PeerError::Unavailable)
         ));
+        assert!(!capability_installed(&[], true, ROUTING_CAPABILITY).unwrap());
     }
 
     #[tokio::test]
