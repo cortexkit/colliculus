@@ -94,7 +94,8 @@ impl Calls {
     /// Does `work` with permission to send into the agent's session after the
     /// call's own permission is over. Reading the agent's board for the call
     /// grants it, as at the call's start, and it is given back afterwards. `None`
-    /// when it was refused, and then nothing was done.
+    /// when it was refused, and then nothing was done. An agent has one lease at a
+    /// time, so while a newer call holds it, that one serves.
     pub(super) async fn with_permission<T>(
         &self,
         agent: &str,
@@ -102,6 +103,9 @@ impl Calls {
         work: impl std::future::Future<Output = T>,
     ) -> Option<T> {
         let front = self.front.as_ref()?;
+        if self.on_a_call(agent) {
+            return Some(work.await);
+        }
         let granted = front.directory.board(agent, call);
         let granted = tokio::time::timeout(self.timeout(), granted).await;
         if !matches!(granted, Ok(Ok(_))) {
@@ -110,6 +114,19 @@ impl Calls {
         let result = work.await;
         self.end_lease(agent, call).await;
         Some(result)
+    }
+
+    /// Whether a call with this agent is running or being set up.
+    fn on_a_call(&self, agent: &str) -> bool {
+        // One lock at a time: other code takes these in an order of its own.
+        let pending = self.gemini_pending.lock().unwrap();
+        let mut found = pending.values().any(|call| call.fork.head.agent == agent);
+        drop(pending);
+        let gemini = self.gemini_live.lock().unwrap();
+        found |= gemini.values().any(|call| call.fork.agent == agent);
+        drop(gemini);
+        let openai = self.openai_live.lock().unwrap();
+        found | openai.values().any(|call| call.fork.agent == agent)
     }
 
     pub(super) async fn locate_head(&self, agent: &str) -> Result<HeadSession, Refusal> {

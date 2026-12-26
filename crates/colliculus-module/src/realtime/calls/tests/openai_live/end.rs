@@ -1282,6 +1282,25 @@ async fn the_first_send_precedes_the_end_of_the_lease_and_later_tries_take_their
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_later_try_uses_the_lease_of_a_newer_call_and_leaves_it_alone() {
+    let f = joined().await;
+    let live = f.calls.openai_live.lock().unwrap().values().next().cloned();
+    hung_up(&f, vec![receipt("pending")]).await;
+    // Stands for the next call with the same Fonso.
+    let newer = "invented-newer-record".to_owned();
+    let mut calls = f.calls.openai_live.lock().unwrap();
+    calls.insert(newer, live.unwrap());
+    drop(calls);
+    f.runner
+        .script("session.send_status", vec![receipt("active")]);
+    later(&f, 5_000).await;
+    assert_eq!(asked(&f), 1);
+    assert_eq!(leases(&f), ["grant", "end"]);
+    assert!(!f.record().unwrap().cleanup_pending);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn without_a_head_the_message_waits_and_goes_to_the_next_one() {
     let f = joined().await;
     let head = |session: &str| {
