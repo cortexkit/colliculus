@@ -49,7 +49,7 @@ ck synapse models download parakeet-tdt-0.6b-v3
 - **Qwen3-ASR** (`qwen3-asr-1.7b`) is the default. It takes up to 30 names of your Fonsos, projects and modules while transcribing, so it gets names right more often. If a recording is in a language that it doesn't know, it says so, and the app can use another engine.
 - **Parakeet** (`parakeet-tdt-0.6b-v3`) knows more European languages. With Parakeet, Voice and Media compares the finished text with your names to fix likely misspellings. Parakeet doesn't notice a language that it doesn't know, and writes nonsense then. So Voice and Media uses it only if you choose it under `/local_speech_model`, even if it's installed. If Qwen3-ASR is installed too, it stands by.
 
-Qwen3-ASR needs Parakeet too, so its download includes it. The page of the Local AI Engine lists the languages, the sizes and the memory that each model needs.
+The page of the Local AI Engine lists the languages, the sizes and the memory that each model needs.
 
 Voice and Media notices a new model by itself within a minute. It uses the model first for voice messages once the Local AI Engine has measured that it needs at most 15 seconds for a minute of sound on your computer. A slower model is still offered, but a cloud engine goes first. If the model can't do a recording, for example because the graphics memory is full, the app can use another engine instead.
 
