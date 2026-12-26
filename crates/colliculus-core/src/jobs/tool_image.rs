@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_media::{
+    describe::mime_matches,
     jobs::{ImageInput, JobOutput},
     objects::verify_object,
 };
@@ -32,7 +33,7 @@ pub fn normalize_tool_image(input: &ImageInput, output: &mut JobOutput) -> Optio
         || input
             .format
             .as_ref()
-            .is_some_and(|wanted| wanted != &image.mime)
+            .is_some_and(|wanted| !mime_matches(&image.mime, wanted))
     {
         return None;
     }
@@ -104,6 +105,11 @@ mod tests {
             assert_eq!(normalize(mime, bytes, "3:2", mime), Some((2, 1)), "{mime}");
             assert_eq!(normalize(mime, bytes, "1024x1536", mime), None, "{mime}");
         }
+        // A request may spell the type in its own way.
+        assert_eq!(
+            normalize("image/png", &png, "3:2", "Image/PNG"),
+            Some((2, 1))
+        );
         assert_eq!(normalize("image/jpeg", &png, "3:2", "image/jpeg"), None);
         assert_eq!(normalize("image/jpeg", jpeg, "3:2", "image/webp"), None);
     }

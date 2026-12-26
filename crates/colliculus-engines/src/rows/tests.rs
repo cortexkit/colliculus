@@ -566,3 +566,176 @@ fn gpt_live_row_is_a_remote_openai_session() {
         );
     }
 }
+
+fn media_file(kind: &str) -> &'static [u8] {
+    // One second of a 440 Hz tone each, made with ffmpeg; the clip also has pictures.
+    match kind {
+        "audio/wav" | "audio/x-wav" => {
+            include_bytes!("../../tests/fixtures/media/tone.wav")
+        }
+        "audio/aiff" => include_bytes!("../../tests/fixtures/media/tone.aiff"),
+        "audio/mpeg" | "audio/mp3" => include_bytes!("../../tests/fixtures/media/tone.mp3"),
+        "audio/mp4" | "audio/m4a" => include_bytes!("../../tests/fixtures/media/tone.m4a"),
+        "video/mp4" => include_bytes!("../../tests/fixtures/media/clip.mp4"),
+        "audio/aac" => include_bytes!("../../tests/fixtures/media/tone.aac"),
+        "audio/flac" => include_bytes!("../../tests/fixtures/media/tone.flac"),
+        "audio/ogg" | "audio/opus" => include_bytes!("../../tests/fixtures/media/tone.ogg"),
+        "audio/webm" => include_bytes!("../../tests/fixtures/media/tone.webm"),
+        // Little-endian samples at 8 kHz.
+        "audio/l16" => include_bytes!("../../tests/fixtures/media/tone.pcm"),
+        _ => panic!("add a small real file for the declared type {kind}"),
+    }
+}
+
+#[test]
+fn every_audio_type_that_a_transcription_row_declares_can_be_measured() {
+    let mut measured = BTreeSet::new();
+    for row in compiled_rows().unwrap() {
+        if !matches!(row.engine.kind, Kind::Transcribe | Kind::StreamTranscribe) {
+            continue;
+        }
+        for mime in &row.engine.formats {
+            let (bytes, mime) = if mime.contains("rate=24000") {
+                (vec![0; 48_000], mime.clone())
+            } else if mime == "audio/l16" {
+                (
+                    media_file(mime).to_vec(),
+                    format!("{mime};rate=8000;channels=1"),
+                )
+            } else {
+                (media_file(mime).to_vec(), mime.clone())
+            };
+            let duration = colliculus_core::jobs::audio_duration_ms(bytes, &mime);
+            // Lossy codecs add some padding around the second of sound.
+            assert!(
+                duration.is_some_and(|ms| (950..=1_100).contains(&ms)),
+                "{} declares {mime}, which measures {duration:?}",
+                row.engine.model
+            );
+            measured.insert(mime);
+        }
+    }
+    assert!(measured.contains("audio/webm") && measured.contains("audio/ogg"));
+}
+
+#[test]
+fn a_browser_recording_without_a_total_is_measured_and_a_broken_file_is_not() {
+    let recorded = include_bytes!("../../tests/fixtures/media/tone-recorded.webm");
+    let duration = |bytes: &[u8]| {
+        colliculus_core::jobs::audio_duration_ms(bytes.to_vec(), "audio/webm;codecs=opus")
+    };
+    assert!(duration(recorded).is_some_and(|ms| (950..=1_100).contains(&ms)));
+    // The unit of all times in the file, in nanoseconds. With zero, the container
+    // reader panics.
+    let mut broken = recorded.to_vec();
+    let unit = broken
+        .windows(7)
+        .position(|bytes| bytes == [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40])
+        .unwrap();
+    broken[unit + 4..unit + 7].fill(0);
+    assert_eq!(duration(&broken), None);
+    assert_eq!(duration(&recorded[..40]), None);
+}
+
+/// Keeps the input that reaches the adapter.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<JobInput>>);
+
+#[async_trait]
+impl Engine for Recorder {
+    async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        self.0.lock().unwrap().push(request.request.input);
+        Ok(EngineReport::new(
+            Err(crate::engine::common::failure(
+                crate::engine::ClassifiedOutcome::Unavailable,
+                None,
+                None,
+                "",
+            )),
+            None,
+            None,
+            0,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_adapter_sees_media_types_as_its_row_spells_them() {
+    async fn dispatched(formats: &[&str], input: Value) -> Value {
+        let recorder = Arc::new(Recorder::default());
+        let engine = Dispatched {
+            formats: formats.iter().map(|format| (*format).into()).collect(),
+            reference_formats: vec!["image/png".into()],
+            adapter: recorder.clone(),
+        };
+        let mut request = crate::openai::tests::request("http://127.0.0.1", "gpt-transcribe", &[]);
+        request.request.input = serde_json::from_value(input).unwrap();
+        engine
+            .run_with_cancel(request, &CancelSlot::default())
+            .await
+            .unwrap();
+        let seen = recorder.0.lock().unwrap().pop().unwrap();
+        serde_json::to_value(seen).unwrap()
+    }
+    let media = |mime: &str| {
+        let mut media =
+            serde_json::to_value(crate::engine::common::inline_media("audio/wav", b"abc")).unwrap();
+        media["mime"] = json!(mime);
+        media
+    };
+    for (row, sent, seen) in [
+        ("audio/wav", "Audio/WAV", "audio/wav"),
+        ("audio/webm", "audio/webm;codecs=opus", "audio/webm"),
+        (
+            "audio/l16",
+            "AUDIO/L16; Rate=16000; channels=\"1\"",
+            "audio/l16;rate=16000;channels=1",
+        ),
+        // Not a type of this row: the adapter refuses it as it came.
+        ("audio/wav", "Audio/Midi", "Audio/Midi"),
+    ] {
+        let input = dispatched(&["audio/flac", row], json!({"audio": media(sent)})).await;
+        assert_eq!(input["audio"]["mime"], seen);
+    }
+    let speech = json!({"text":"hello", "voice":"astra", "format":"Audio/WAV"});
+    let input = dispatched(&["audio/wav"], speech).await;
+    assert_eq!(input["format"], "audio/wav");
+    let image = json!({"prompt":"a fox", "format":"IMAGE/JPEG", "references":[media("Image/PNG")]});
+    let input = dispatched(&["image/jpeg"], image).await;
+    assert_eq!(input["format"], "image/jpeg");
+    assert_eq!(input["references"][0]["mime"], "image/png");
+}
+
+#[tokio::test]
+async fn a_type_in_another_spelling_reaches_the_vendor_from_the_compiled_rows() {
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+    for (mime, seen) in [
+        ("Audio/WAV", "audio/wav"),
+        (
+            "audio/L16; rate=16000; channels=1",
+            "audio/l16;rate=16000;channels=1",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut request =
+            crate::openai::tests::request(&server.uri(), "gemini-3.5-transcribe", &[]);
+        let JobInput::Transcribe(input) = &mut request.request.input else {
+            unreachable!()
+        };
+        input.audio.mime = mime.into();
+        let rows = compiled_rows().unwrap();
+        selected(&rows, "google", "gemini-3.5-transcribe")
+            .adapter(Duration::from_secs(5))
+            .run(request)
+            .await
+            .unwrap();
+        let sent = &server.received_requests().await.unwrap()[0];
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(body["input"][0]["mime_type"], seen);
+    }
+}

@@ -3,15 +3,32 @@
 pub mod reservation;
 
 use crate::{
-    assemblyai::AssemblyAi, bfl::Bfl, bria::Bria, deepgram::Deepgram, direct_video::DirectVideo,
-    elevenlabs::Elevenlabs, engine::Engine, fal::Fal, fish_audio::FishAudio, gemini::Gemini,
-    gemini_interactions::GeminiInteractions, ideogram::Ideogram, inworld::Inworld, murf::Murf,
-    openai::OpenAi, recraft::Recraft, replicate::Replicate, revai::RevAi, rime::Rime,
+    assemblyai::AssemblyAi,
+    bfl::Bfl,
+    bria::Bria,
+    deepgram::Deepgram,
+    direct_video::DirectVideo,
+    elevenlabs::Elevenlabs,
+    engine::{CancelSlot, Engine, EngineReport, EngineRequest},
+    fal::Fal,
+    fish_audio::FishAudio,
+    gemini::Gemini,
+    gemini_interactions::GeminiInteractions,
+    ideogram::Ideogram,
+    inworld::Inworld,
+    murf::Murf,
+    openai::OpenAi,
+    recraft::Recraft,
+    replicate::Replicate,
+    revai::RevAi,
+    rime::Rime,
     speechmatics::Speechmatics,
 };
+use async_trait::async_trait;
 use cortexkit_role_media::{
     bias::BiasTerm,
-    describe::{Engine as Fact, Kind},
+    describe::{mime_matches, Engine as Fact, Kind},
+    errors::Refusal,
     jobs::JobInput,
 };
 use serde::{Deserialize, Serialize};
@@ -199,6 +216,14 @@ impl EngineRow {
     }
 
     pub fn adapter(&self, timeout: Duration) -> Arc<dyn Engine> {
+        Arc::new(Dispatched {
+            formats: self.engine.formats.clone(),
+            reference_formats: self.engine.reference_formats.clone().unwrap_or_default(),
+            adapter: self.family_adapter(timeout),
+        })
+    }
+
+    fn family_adapter(&self, timeout: Duration) -> Arc<dyn Engine> {
         match self.family {
             Family::Openai => Arc::new(OpenAi::new().with_timeout(timeout)),
             Family::Gemini => Arc::new(
@@ -259,6 +284,76 @@ impl EngineRow {
         (self.family == Family::OpenaiLive && self.engine.kind == Kind::Realtime)
             .then(|| Arc::new(crate::openai_live::OpenaiLive::new(timeout)) as Arc<_>)
     }
+}
+
+/// An adapter that gets media types as its row spells them. A request may write
+/// `Audio/WAV` or add parameters; the adapters compare plain strings.
+struct Dispatched {
+    formats: Vec<String>,
+    reference_formats: Vec<String>,
+    adapter: Arc<dyn Engine>,
+}
+
+impl Dispatched {
+    fn respelled(&self, mut request: EngineRequest) -> EngineRequest {
+        let (format, references) = match &mut request.request.input {
+            JobInput::Transcribe(input) => (Some(&mut input.audio.mime), None),
+            JobInput::Synthesize(input) => (Some(&mut input.format), None),
+            JobInput::Image(input) => (input.format.as_mut(), input.references.as_mut()),
+            JobInput::Video(input) => (input.format.as_mut(), input.references.as_mut()),
+            _ => (None, None),
+        };
+        if let Some(mime) = format {
+            respell(&self.formats, mime);
+        }
+        for reference in references.into_iter().flatten() {
+            respell(&self.reference_formats, &mut reference.mime);
+        }
+        request
+    }
+}
+
+#[async_trait]
+impl Engine for Dispatched {
+    async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
+        self.adapter.decoded_duration_ms(request).await
+    }
+
+    async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
+        self.adapter.run(self.respelled(request)).await
+    }
+
+    async fn run_with_cancel(
+        &self,
+        request: EngineRequest,
+        cancel: &CancelSlot,
+    ) -> Result<EngineReport, Refusal> {
+        self.adapter
+            .run_with_cancel(self.respelled(request), cancel)
+            .await
+    }
+}
+
+fn respell(declared: &[String], mime: &mut String) {
+    let Some(row) = declared.iter().find(|row| mime_matches(row, mime)) else {
+        return;
+    };
+    let mut spelled = row.split(';').next().unwrap_or(row).trim().to_owned();
+    // Raw PCM is the one type without a header: only its parameters say how to
+    // read it, so they go along to the vendor.
+    if spelled.eq_ignore_ascii_case("audio/l16") {
+        for (name, value) in mime
+            .split(';')
+            .skip(1)
+            .filter_map(|parameter| parameter.split_once('='))
+        {
+            spelled.push(';');
+            spelled.push_str(&name.trim().to_ascii_lowercase());
+            spelled.push('=');
+            spelled.push_str(value.trim().trim_matches('"'));
+        }
+    }
+    *mime = spelled;
 }
 
 pub fn parse_rows(sources: &[&str]) -> Result<Vec<EngineRow>, String> {
