@@ -162,7 +162,7 @@ Voice and Media has no `ck` commands of its own. To check on it:
 ## Troubleshooting
 
 - `ck doctor` checks Voice and Media's store on disk without changing it. If the store may be in use, try again later. If the check reports an interrupted write, Voice and Media will undo the write the next time it starts.
-  - **"Can't read its store" or "Failed its integrity check" (with `--full`):** with Voice and Media stopped, rename `media.sqlite` in its data folder and keep the old file. Then run `ck module restart colliculus`. It starts with an empty store: you lose access to the jobs that were waiting, results from the last 24 hours that no app has fetched, and costs that Spending Tracker hasn't read yet.
+  - **"Can't read its store" or "Failed its integrity check" (with `--full`):** stop Voice and Media with `ck module stop colliculus`, rename `media.sqlite` in its data folder and keep the old file. Then run `ck module start colliculus`. It begins with an empty store: you lose access to the jobs that were waiting, results from the last 24 hours that no app has fetched, and costs that Spending Tracker hasn't read yet.
   - **"Saved by a newer version":** run `ck upgrade` to install the newest release.
   - **The data folder or store can be read by other accounts (Linux and macOS):** choose Fix it beside the finding on the doctor page, or run `ck doctor --fix` and follow the instructions. The fix makes them readable only by you.
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI or a Google key, and that `/privacy/transcribe/media` isn't `local_only`.

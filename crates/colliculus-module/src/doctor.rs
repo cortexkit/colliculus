@@ -303,9 +303,12 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
 fn with_recovery(finding: Finding) -> Result<Finding, CheckError> {
     finding
         .with_detail(
-            "With Voice and Media stopped, rename media.sqlite in its data folder and keep the old file. Then restart Voice and Media: it starts with an empty store. You lose access to jobs that were waiting, recent results no app has fetched, and costs Spending Tracker hasn't read yet.",
+            "Stop Voice and Media, rename media.sqlite in its data folder and keep the old file. Then start Voice and Media again: it begins with an empty store. You lose access to jobs that were waiting, recent results no app has fetched, and costs Spending Tracker hasn't read yet.",
         )
-        .and_then(|finding| finding.with_commands(vec!["ck module restart colliculus".into()]))
+        .and_then(|finding| finding.with_commands(vec![
+                "ck module stop colliculus".into(),
+                "ck module start colliculus".into(),
+            ]))
         .map_err(|_| CheckError)
 }
 

@@ -2,6 +2,8 @@ use super::*;
 use colliculus_core::store::{Migration, Store};
 use cortexkit_doctor::FixClass;
 
+const STOP_AND_START: [&str; 2] = ["ck module stop colliculus", "ck module start colliculus"];
+
 const FUTURE: &[Migration] = &[Migration {
     module: "jobs",
     version: 1234,
@@ -99,9 +101,9 @@ fn unreadable_store_explains_the_cost_of_starting_with_an_empty_store() {
         fs::write(location.store(), contents).unwrap();
         let finding = only(&location, Mode::Quick, "store.unreadable", Severity::Error);
         let detail = finding.detail().unwrap();
-        assert!(detail.contains("starts with an empty store"));
+        assert!(detail.contains("begins with an empty store"));
         assert!(detail.contains("jobs that were waiting"));
-        assert_eq!(finding.commands(), ["ck module restart colliculus"]);
+        assert_eq!(finding.commands(), STOP_AND_START);
     }
 }
 
@@ -184,7 +186,7 @@ fn integrity_check_is_full_only_and_reports_count_not_details() {
         .find(|value| value.name() == "problem_count")
         .unwrap();
     assert_eq!(evidence.value(), &EvidenceValue::Count(1));
-    assert_eq!(finding.commands(), ["ck module restart colliculus"]);
+    assert_eq!(finding.commands(), STOP_AND_START);
     assert!(!serde_json::to_string(&finding)
         .unwrap()
         .contains("damaged_example"));
