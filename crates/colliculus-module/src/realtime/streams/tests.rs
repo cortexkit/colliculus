@@ -844,7 +844,7 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", language, &fixture.lane)
+            .open("direct", language, &fixture.lane, Attribution::default())
             .err()
             .unwrap()
             .code,
@@ -856,7 +856,7 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", bias, &fixture.lane)
+            .open("direct", bias, &fixture.lane, Attribution::default())
             .err()
             .unwrap()
             .code,
@@ -866,7 +866,12 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", fixture.request(), &fixture.lane)
+            .open(
+                "direct",
+                fixture.request(),
+                &fixture.lane,
+                Attribution::default()
+            )
             .err()
             .unwrap()
             .code,
@@ -1386,7 +1391,12 @@ async fn lapsed_admission_reads_no_key_and_opens_no_vendor_session() {
         .store(true, Ordering::SeqCst);
     let mut call = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .unwrap();
     assert_eq!(
         (&mut call.answer).await.unwrap().unwrap_err().code,
@@ -1404,7 +1414,12 @@ async fn bounded_setup_releases_and_remembers_no_refused_id() {
     fixture.adapter.hang_setup.store(true, Ordering::SeqCst);
     let mut call = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .unwrap();
     assert_eq!(
         (&mut call.answer).await.unwrap().unwrap_err().code,
@@ -1493,7 +1508,12 @@ async fn restart_records_only_persisted_usage_and_releases_once() {
         assert_eq!(fixture.releases(), 1);
         assert!(fixture
             .streams
-            .open("direct", fixture.request(), &fixture.lane)
+            .open(
+                "direct",
+                fixture.request(),
+                &fixture.lane,
+                Attribution::default()
+            )
             .is_err());
     }
 }
@@ -1565,7 +1585,12 @@ async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed
     .unwrap();
     let error = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .err()
         .unwrap();
     assert_eq!(error.code, "engine_unavailable");
