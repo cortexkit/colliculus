@@ -586,6 +586,7 @@ async fn two_restarts_sweep_only_persisted_starts_and_copy_the_job_failure() {
     let persisted_failure: Value = serde_json::from_str(&f.state("started").1.unwrap()).unwrap();
     f.usage.startup().await.unwrap();
     routing.startup().await.unwrap();
+    routing.settle().await.unwrap();
     let calls = peer.0.calls();
     assert_eq!(calls.len(), 7);
     assert!(calls[4..]
@@ -635,6 +636,7 @@ async fn two_restarts_sweep_only_persisted_starts_and_copy_the_job_failure() {
     f.jobs.startup().await.unwrap();
     f.usage.startup().await.unwrap();
     routing.startup().await.unwrap();
+    routing.settle().await.unwrap();
     assert_eq!(peer.0.calls(), calls);
     assert_eq!(f.page().await.entries, page.entries[1..]);
     assert_eq!(
