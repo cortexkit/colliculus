@@ -208,7 +208,11 @@ impl Store {
     /// store that a newer version wrote and leaves it as it is.
     pub fn upgrade(&mut self, all: &[Migration]) -> Result<(), UpgradeError> {
         if let Some(newer) = newer_than(&self.connection, all)? {
-            tracing::error!("{newer}");
+            tracing::error!(
+                stored = newer.stored,
+                known = newer.known,
+                "the store was written by a newer version of Voice and Media"
+            );
             return Err(UpgradeError::Newer(newer));
         }
         self.migrate(all)?;
