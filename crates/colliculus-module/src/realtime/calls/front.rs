@@ -91,6 +91,27 @@ impl Calls {
         }
     }
 
+    /// Does `work` with permission to send into the agent's session after the
+    /// call's own permission is over. Reading the agent's board for the call
+    /// grants it, as at the call's start, and it is given back afterwards. `None`
+    /// when it was refused, and then nothing was done.
+    pub(super) async fn with_permission<T>(
+        &self,
+        agent: &str,
+        call: &str,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let front = self.front.as_ref()?;
+        let granted = front.directory.board(agent, call);
+        let granted = tokio::time::timeout(self.timeout(), granted).await;
+        if !matches!(granted, Ok(Ok(_))) {
+            return None;
+        }
+        let result = work.await;
+        self.end_lease(agent, call).await;
+        Some(result)
+    }
+
     pub(super) async fn locate_head(&self, agent: &str) -> Result<HeadSession, Refusal> {
         let inputs = self
             .front

@@ -1,7 +1,7 @@
 use super::{
-    gemini_applied_lines, CallBinding, ForkRecord, GeminiBinding, GeminiCancel, GeminiCheck,
-    GeminiDuty, GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState, GeminiPass,
-    GeminiPendingEnd, GeminiReply, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer,
+    gemini_applied_lines, CallBinding, EndMessage, ForkRecord, GeminiBinding, GeminiCancel,
+    GeminiCheck, GeminiDuty, GeminiEnd, GeminiHandOff, GeminiHandOffAttempt, GeminiHandOffState,
+    GeminiPass, GeminiPendingEnd, GeminiReply, GeminiSetup, GeminiVoiceCleanup, OpenaiLiveAnswer,
     OpenaiLiveAttach, OpenaiLiveBinding, OpenaiLiveChange, OpenaiLiveDuty, OpenaiLiveEnd,
     OpenaiLiveSetup, Record, TokenReferenceKey, Work, OPENAI_LIVE_DELEGATIONS_MAX,
     RETIRED_PROTOCOL,
@@ -290,8 +290,9 @@ impl RealtimeStore {
             let attached = binding.attached.is_some();
             binding.ended_answer = Some(answer.clone());
             binding.lease_end_pending = true;
-            // Only an attached call had a conversation to report.
-            binding.transcript_pending = attached;
+            let message = end.message.filter(|_| attached).map(Box::new);
+            binding.transcript_pending = message.is_some();
+            record.end_message = message;
             remember_end(tx, &record.usage.principal, &answer, now_ms)?;
             save_openai_live(tx, &mut record)?;
             let wrote_usage = if attached {
@@ -319,7 +320,10 @@ impl RealtimeStore {
             match duty {
                 OpenaiLiveDuty::Hold => binding.hold_id = None,
                 OpenaiLiveDuty::LeaseEnd => binding.lease_end_pending = false,
-                OpenaiLiveDuty::Transcript => binding.transcript_pending = false,
+                OpenaiLiveDuty::Transcript => {
+                    binding.transcript_pending = false;
+                    record.end_message = None;
+                }
             }
             save_openai_live(tx, &mut record)?;
             Ok(record)
@@ -562,6 +566,9 @@ impl RealtimeStore {
         self.change_gemini(record_id, now_ms, |record| {
             if !record.terminal {
                 return Err(invalid());
+            }
+            if matches!(duty, GeminiDuty::Transcript) {
+                record.end_message = None;
             }
             let binding = gemini(record)?;
             match duty {
@@ -910,21 +917,34 @@ impl RealtimeStore {
         })
     }
 
-    /// Pin the destination before sending so a restart reuses the same queue
-    /// and send identity even if the agent has moved on to another head.
-    pub fn pin_gemini_transcript_target(
+    /// Saves how far an ended call's message got, before each send and after each
+    /// answer, so a restart goes on from there. Refused once the message's duty
+    /// is done.
+    pub fn save_end_message(
         &self,
         record_id: &str,
-        target: crate::context::HeadSession,
+        message: &EndMessage,
         now_ms: u64,
-    ) -> Result<Record, Refusal> {
-        self.change_gemini(record_id, now_ms, |record| {
-            let cleanup = gemini(record)?.voice_cleanup.as_mut().ok_or_else(invalid)?;
-            if !cleanup.transcript_pending || !cleanup.handoffs_frozen {
+    ) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let mut record = by_id(tx, record_id)?;
+            let pending = match &mut record.work {
+                Work::OpenaiLive(binding) => binding.transcript_pending,
+                Work::Gemini(binding) => binding.voice_cleanup.as_mut().is_some_and(|cleanup| {
+                    if let Some(first) = message.sends.first() {
+                        cleanup
+                            .transcript_target
+                            .get_or_insert_with(|| first.target.clone());
+                    }
+                    cleanup.transcript_pending && cleanup.handoffs_frozen
+                }),
+                _ => false,
+            };
+            if !pending {
                 return Err(invalid());
             }
-            cleanup.transcript_target.get_or_insert(target);
-            Ok(())
+            record.end_message = Some(Box::new(message.clone()));
+            save_at(tx, &mut record, now_ms)
         })
     }
 
@@ -1504,6 +1524,7 @@ fn new_record(
         admission_served: false,
         admission_failure: None,
         forks: Vec::new(),
+        end_message: None,
     })
 }
 

@@ -126,7 +126,8 @@ pub struct OpenaiLiveBinding {
     /// on, newest last, so a replayed request is never acted on twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<String>,
-    /// The end-of-call transcript still has to be sent to the Fonso.
+    /// The end-of-call message still has to reach the Fonso. The record's
+    /// [`EndMessage`] says what it is and how far it got.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transcript_pending: bool,
 }
@@ -212,6 +213,55 @@ pub struct OpenaiLiveEnd {
     pub measurements: Vec<cortexkit_role_media::usage::Measurement>,
     pub incomplete: bool,
     pub observation: Option<AccountObserveRequest>,
+    /// What the call has to tell the Fonso. Only an attached call had a
+    /// conversation, so any other end leaves it out.
+    pub message: Option<EndMessage>,
+}
+
+/// The message that brings an ended call to its agent, with what it takes to try
+/// until it has arrived. Its texts are deleted with it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndMessage {
+    pub text: String,
+    /// The record behind the call's card, which is shown for this message.
+    pub card: serde_json::Value,
+    /// The card's record still has to be written for the newest send.
+    pub card_due: bool,
+    /// Every send tried so far, newest last.
+    pub sends: Vec<EndSend>,
+    /// Questions about the newest send, and tries that failed for certain. Each
+    /// lengthens the pause before the next one.
+    pub asks: u32,
+    pub failures: u32,
+    /// When to go on, and from when on nobody tries any more.
+    pub next_at_ms: u64,
+    pub until_ms: u64,
+}
+
+/// One send of an [`EndMessage`], recorded before it goes out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndSend {
+    pub send_id: String,
+    pub target: crate::context::HeadSession,
+    /// Why it certainly did not arrive.
+    pub failure: Option<String>,
+}
+
+impl EndMessage {
+    /// The send whose outcome isn't known yet.
+    pub fn outstanding(&self) -> Option<&EndSend> {
+        self.sends.last().filter(|send| send.failure.is_none())
+    }
+}
+
+impl std::fmt::Debug for EndMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndMessage")
+            .field("sends", &self.sends)
+            .field("next_at_ms", &self.next_at_ms)
+            .field("until_ms", &self.until_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 fn voice_front() -> RealtimePurpose {
@@ -365,6 +415,8 @@ pub struct GeminiVoiceCleanup {
     pub purge_pending: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handoffs_frozen: bool,
+    /// Where the first send of the end-of-call message went. Kept for an older
+    /// build, which asks there before it sends again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_target: Option<crate::context::HeadSession>,
 }
@@ -488,6 +540,10 @@ pub struct Record {
     pub admission_failure: Option<AccountObserveRequest>,
     #[serde(default)]
     pub forks: Vec<ForkRecord>,
+    /// Only on an ended call whose message to the agent is still under way. An
+    /// older build ignores this member, and its next write of the record drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_message: Option<Box<EndMessage>>,
 }
 
 /// Principal is part of the identity because callers choose call ids in their own scope.

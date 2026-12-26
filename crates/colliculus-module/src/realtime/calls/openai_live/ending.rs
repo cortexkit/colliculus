@@ -22,8 +22,8 @@ pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// How long a call that Voice and Media ended itself waits for the phone's
 /// `call_ended`, which carries the camera time.
 pub(super) const PHONE_WAIT: Duration = Duration::from_secs(30);
-/// The whole end-of-call transcript after a restart: transcript lines are
-/// kept in memory only.
+/// The whole end-of-call transcript of a call that a restart ended: until the
+/// end, transcript lines are kept in memory only.
 pub(super) const TRANSCRIPT_LOST: &str =
     "The call transcript was lost when Voice and Media restarted.";
 
@@ -308,16 +308,22 @@ impl Calls {
                     .store
                     .openai_live_binding(&record.usage.principal, call_id)?
                     .ok_or_else(storage)?;
-                let (measurements, incomplete) =
-                    measurements(closed.as_ref(), binding(&current)?.usage.as_ref());
+                let now = self.now();
+                let live = binding(&current)?;
+                let (measurements, incomplete) = measurements(closed.as_ref(), live.usage.as_ref());
+                let mut usage = current.usage.clone();
+                usage.finished_at_ms = now;
                 let mut end = OpenaiLiveEnd {
                     failure: cause.failure(),
                     measurements,
                     incomplete,
                     observation: cause.observation(record, detached_ms),
+                    message: transcript
+                        .as_ref()
+                        .map(|transcript| transcript.keep(&usage, live.video_ms)),
                 };
                 add_camera_time(&mut end, &current, detached_ms)?;
-                let (ended, first) = self.store.end_openai_live(id, end, self.now())?;
+                let (ended, first) = self.store.end_openai_live(id, end, now)?;
                 Ok::<_, Refusal>((ended, first, first.then(|| calls.remove(id)).flatten()))
             })();
             match committed {
@@ -360,7 +366,7 @@ impl Calls {
         );
         if first {
             let started = live.as_ref().map(|live| live.started.clone());
-            self.resume_openai_live_teardown(ended, transcript, started);
+            self.resume_openai_live_teardown(ended, started);
         }
     }
 }

@@ -176,10 +176,15 @@ async fn gemini_reply_replays_until_a_durable_report_acknowledges_it() {
 async fn gemini_replays_only_the_newest_progress_and_none_after_the_answer() {
     let f = TokenFixture::new(1, BudgetFake::new([allow()]));
     attach(&f).await;
-    let live = {
-        let attached = f.f.calls.gemini_live.lock().unwrap();
-        attached.values().next().unwrap().clone()
-    };
+    let live =
+        f.f.calls
+            .gemini_live
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
     // The agent answers the first send and its resend alike.
     let sends = ["invented-send", "invented-send-r2"];
     for send in sends {

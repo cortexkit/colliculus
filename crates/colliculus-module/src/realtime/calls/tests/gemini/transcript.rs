@@ -251,7 +251,7 @@ async fn gemini_transcript_freezes_unconfirmed_when_a_send_outlives_the_vendor_t
     let release = Arc::new(Notify::new());
     runner.script(
         "session.send",
-        vec![held(&entered, &release, pending()), pending()],
+        vec![held(&entered, &release, pending()), arrived()],
     );
     let tool = tokio::spawn(handoff(f.f.calls.clone()));
     tokio::time::timeout(Duration::from_secs(1), entered.notified())
@@ -281,27 +281,27 @@ async fn gemini_transcript_freezes_unconfirmed_when_a_send_outlives_the_vendor_t
 
 pub(super) fn restart(f: &TokenFixture, store: Arc<Mutex<Store>>) -> Arc<Calls> {
     let inputs = &f.f.calls.inputs;
-    Arc::new(
-        Calls::new(StreamInputs {
-            store,
-            clock: inputs.clock.clone(),
-            routing: inputs.routing.clone(),
-            vault: inputs.vault.clone(),
-            catalog: inputs.catalog.clone(),
-            declared: inputs.declared.clone(),
-            rows: inputs.rows.clone(),
-            config: inputs.config.clone(),
-        })
-        .unwrap()
-        .with_voice_front(f.f.calls.front.clone())
-        .with_budget(f.budget.client()),
-    )
+    let calls = Calls::new(StreamInputs {
+        store,
+        clock: inputs.clock.clone(),
+        routing: inputs.routing.clone(),
+        vault: inputs.vault.clone(),
+        catalog: inputs.catalog.clone(),
+        declared: inputs.declared.clone(),
+        rows: inputs.rows.clone(),
+        config: inputs.config.clone(),
+    })
+    .unwrap()
+    .with_voice_front(f.f.calls.front.clone())
+    .with_budget(f.budget.client());
+    *calls.gemini_adapter.lock().unwrap() = Some(f.vendor.clone());
+    Arc::new(calls)
 }
 
 #[tokio::test(start_paused = true)]
 async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_without_resending() {
     let (mut f, head) = fixture();
-    let display = RunnerFake::new();
+    let display = display();
     let front = Arc::get_mut(&mut f.f.calls).unwrap().front.as_mut();
     front.unwrap().notice_display = Arc::new(display.clone());
     let next_head = RunnerFake::new();
@@ -373,7 +373,7 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
         "session.send_status",
         vec![RunnerReply::Refused(json!({"code":"unknown_send"}))],
     );
-    head.script("session.send", vec![pending()]);
+    head.script("session.send", vec![arrived()]);
     next_head.script("session.send_status", vec![arrived()]);
     let restarted = restart(&f, f.f.calls.inputs.store.clone());
     f.f.clock.0.store(
@@ -465,6 +465,19 @@ impl GeminiLiveEngine for BusyCancel {
     }
 }
 
+/// A runner that checks something before each end of a fork.
+struct ForkEnds(RunnerFake, Arc<dyn Fn() + Send + Sync>);
+
+#[async_trait]
+impl crate::peers::PeerTransport for ForkEnds {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, crate::peers::PeerError> {
+        if method == "session.fork_end" {
+            (self.1)();
+        }
+        self.0.call(method, params).await
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purged() {
     for model in LiveModel::ALL {
@@ -496,24 +509,26 @@ async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purg
     let setup = Arc::get_mut(&mut f.f.calls).unwrap();
     *setup.gemini_adapter.get_mut().unwrap() = Some(vendor.clone());
     let front = setup.front.as_mut().unwrap();
-    let original = front.runner.clone();
     let routing = f.f.routing.clone();
     let durable = RealtimeStore::new(setup.inputs.store.clone());
-    front.runner = Arc::new(move |head| {
-        if let Some(record) = durable.gemini_binding(PRINCIPAL, CALL).unwrap() {
-            assert!(
-                record.admission_released,
-                "fork end must wait for durable routing release"
-            );
-            assert_eq!(count_route(&routing, "run_finished"), 1);
-        }
-        original(head)
+    let released = Arc::new(move || {
+        let record = durable.gemini_binding(PRINCIPAL, CALL).unwrap().unwrap();
+        assert!(
+            record.admission_released,
+            "fork end must wait for durable routing release"
+        );
+        assert_eq!(count_route(&routing, "run_finished"), 1);
+    });
+    let transport = runner.clone();
+    front.runner = Arc::new(move |_| {
+        let peer = ForkEnds(transport.clone(), released.clone());
+        crate::peers::runner::RunnerClient::new(Arc::new(peer), Duration::from_secs(30))
     });
     attach(&f).await;
     f.token(request_for(model)).await.unwrap();
     assert_eq!(binding(&f.vendor.row()).passes.len(), 2);
     report(&f);
-    runner.script("session.send", vec![host_refused(), pending()]);
+    runner.script("session.send", vec![host_refused(), arrived()]);
     assert!(handoff(f.f.calls.clone()).await.is_error);
     let done = CallReportBody::new(
         2,
@@ -598,4 +613,148 @@ async fn gemini_transcript_purges_while_cancel_is_busy_and_restart_keeps_it_purg
     assert_eq!(lease_ends(&f).len(), 1);
     assert_eq!(sends(&runner).len(), 2);
     restarted.shutdown().await;
+}
+
+/// Moves the clock on and lets everything that is due by then happen.
+async fn later(f: &TokenFixture, ms: u64) {
+    f.f.clock.0.fetch_add(ms, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+fn permit(f: &TokenFixture, tries: usize) {
+    let board = || Ok(json!({"result": {"board_seq": 2, "lanes": []}}));
+    let boards = (0..tries).map(|_| board()).collect();
+    f.f.inputs.script("head_reader.board", boards);
+    let ended = || Ok(json!({"result": {"ended": true}}));
+    let ends = (0..=tries).map(|_| ended()).collect();
+    f.f.inputs.script("head_reader.end", ends);
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arrives() {
+    for (status, run, _) in super::super::openai_live::delegation::never_got_in() {
+        for restarts in [false, true] {
+            let (f, runner) = fixture();
+            attach(&f).await;
+            report(&f);
+            permit(&f, 2);
+            runner.script("session.send", vec![pending(), arrived()]);
+            runner.script(
+                "session.send_status",
+                vec![RunnerReply::Answer(status.clone())],
+            );
+            let runs = run.iter().cloned().map(RunnerReply::Answer);
+            runner.script("run.status", runs.collect());
+            end(&f).await;
+            later(&f, 0).await;
+            assert_eq!(sends(&runner).len(), 1);
+            // The lease has ended, and only the message keeps the call's texts.
+            assert_eq!(lease_ends(&f).len(), 1);
+            let row = f.vendor.row();
+            assert!(row.admission_released && row.forks.is_empty());
+            assert!(row.end_message.is_some());
+
+            let mut calls = f.f.calls.clone();
+            if restarts {
+                calls.shutdown().await;
+                calls = restart(&f, calls.inputs.store.clone());
+                calls.recover().await.unwrap();
+            }
+            later(&f, 5_000).await;
+            assert_eq!(statuses(&runner).len(), 1);
+            later(&f, 59_999).await;
+            assert_eq!(sends(&runner).len(), 1);
+            later(&f, 1).await;
+            let sent = sends(&runner);
+            assert_eq!(sent.len(), 2);
+            let first = sent[0]["send_id"].as_str().unwrap();
+            assert!(first.ends_with("-end"));
+            assert_eq!(sent[1]["send_id"], format!("{first}-2"));
+            assert_eq!(sent[0]["prompt"], sent[1]["prompt"]);
+            assert_purged(&f.vendor.row());
+            assert!(f.vendor.row().end_message.is_none());
+            assert_eq!(lease_ends(&f).len(), 3);
+
+            later(&f, 24 * 60 * 60_000).await;
+            assert_eq!(sends(&runner).len(), 2);
+            calls.shutdown().await;
+            f.f.calls.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_message_of_unknown_fate_is_not_repeated_and_one_nobody_takes_goes_after_a_day() {
+    let (f, runner) = fixture();
+    attach(&f).await;
+    report(&f);
+    permit(&f, 1);
+    let unknown = json!({"state": "active", "delivered": {"as": "unknown"}});
+    runner.script(
+        "session.send",
+        vec![RunnerReply::Answer(unknown), arrived()],
+    );
+    end(&f).await;
+    later(&f, 0).await;
+    assert_purged(&f.vendor.row());
+    later(&f, 24 * 60 * 60_000).await;
+    assert_eq!(sends(&runner).len(), 1);
+    f.f.calls.shutdown().await;
+
+    // The runner keeps it, but the agent never gets it.
+    let (f, runner) = fixture();
+    attach(&f).await;
+    report(&f);
+    permit(&f, 1);
+    runner.script("session.send", vec![pending()]);
+    end(&f).await;
+    later(&f, 24 * 60 * 60_000 - 1).await;
+    let kept = serde_json::to_string(&f.vendor.row()).unwrap();
+    assert!(kept.contains(PERSON));
+    later(&f, 1).await;
+    assert_purged(&f.vendor.row());
+    assert!(f.vendor.row().end_message.is_none());
+    assert_eq!(sends(&runner).len(), 1);
+    f.f.calls.shutdown().await;
+}
+
+/// Before the message was kept on the record, only the session it was sent to was.
+#[tokio::test(start_paused = true)]
+async fn gemini_message_an_older_version_sent_is_asked_for_before_it_is_sent_again() {
+    let (f, runner) = fixture();
+    attach(&f).await;
+    report(&f);
+    let row = f.vendor.row();
+    let store = &f.f.calls.store;
+    let now = f.f.calls.now();
+    store
+        .end_attached_gemini(&row.usage.record_id, GeminiEnd::Restart, now, |_| {
+            (vec![], true)
+        })
+        .unwrap();
+    f.f.calls.shutdown().await;
+    let raw = f.f.calls.inputs.store.clone();
+    let target = json!(row.forks[0].target).to_string();
+    raw.lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE realtime_records SET body=CAST(json_set(CAST(body AS TEXT),
+             '$.work.Gemini.voice_cleanup.handoffs_frozen', json('true'),
+             '$.work.Gemini.voice_cleanup.transcript_target', json(?1)) AS BLOB)",
+            [target],
+        )
+        .unwrap();
+    runner.script("session.send_status", vec![arrived()]);
+    let calls = restart(&f, raw);
+    calls.recover().await.unwrap();
+    until(Duration::from_secs(3), || {
+        binding(&f.vendor.row()).voice_cleanup.is_none()
+    })
+    .await;
+    let [asked] = statuses(&runner).try_into().unwrap();
+    assert!(asked["send_id"].as_str().unwrap().ends_with("-end"));
+    assert!(sends(&runner).is_empty());
+    assert_purged(&f.vendor.row());
+    calls.shutdown().await;
 }

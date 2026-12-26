@@ -39,7 +39,7 @@ impl Calls {
             let service = self.clone();
             let cleanup = record.clone();
             let live = live.clone();
-            self.spawn(async move { service.finish_gemini_voice(&cleanup, live.as_deref()).await });
+            self.spawn(async move { service.finish_gemini_voice(&cleanup, live).await });
         }
         let service = self.clone();
         self.spawn(async move {
@@ -88,34 +88,44 @@ impl Calls {
         });
     }
 
-    async fn finish_gemini_voice(&self, record: &Record, live: Option<&GeminiLive>) {
+    /// Ends the call's lease and brings its message to the agent.
+    async fn finish_gemini_voice(&self, record: &Record, live: Option<Arc<GeminiLive>>) {
         let Work::Gemini(binding) = &record.work else {
             return;
         };
         let Some(cleanup) = &binding.voice_cleanup else {
             return;
         };
+        let mut message = None;
         if cleanup.transcript_pending {
-            if self.send_gemini_transcript(record, live).await.is_err() {
-                tracing::warn!(
-                    code = "storage_unavailable",
-                    "Gemini transcript checkpoint not saved"
-                );
-                return;
+            match self.gemini_end_message(record, live.as_deref()).await {
+                Ok(Some(kept)) => message = Some(kept),
+                // Nobody said anything.
+                Ok(None) => self.finish_end_message(record).await,
+                Err(_) => {
+                    tracing::warn!(
+                        code = "storage_unavailable",
+                        "Gemini transcript checkpoint not saved"
+                    );
+                    return;
+                }
             }
-            self.complete_gemini_duty(record, GeminiDuty::Transcript);
-        }
-        if cleanup.purge_pending {
+        } else if cleanup.purge_pending {
             self.complete_gemini_duty(record, GeminiDuty::Purge);
         }
-        if let Some(call_id) = record
-            .usage
-            .call_id
-            .as_deref()
-            .filter(|_| cleanup.lease_end_pending)
-        {
+        drop(live);
+        if cleanup.lease_end_pending {
+            // The lease is what lets the module send, so the first try goes first.
+            // Later ones take a lease of their own.
+            if let Some(first) = message.take() {
+                message = self.try_end_message(record, first, false).await;
+            }
+            let call_id = record.usage.call_id.as_deref().unwrap_or_default();
             self.end_lease(&binding.agent_id, call_id).await;
             self.complete_gemini_duty(record, GeminiDuty::LeaseEnd);
+        }
+        if let Some(message) = message {
+            self.follow_end_message(record, message).await;
         }
     }
 

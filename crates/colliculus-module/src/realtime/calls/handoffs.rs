@@ -67,18 +67,20 @@ async fn write_notice(
     }
 }
 
-/// Writes an ended call's card record under the id its end-of-call message
-/// is about to be sent with.
+/// Writes an ended call's card record under the id its end-of-call message is sent
+/// with. False when that failed.
 pub(super) async fn write_call_record(
     display: Option<&Arc<dyn crate::peers::PeerTransport>>,
     target: &HeadSession,
     call_id: &str,
     send_id: &str,
     record: &NoticeBody,
-) {
-    if let Err(code) = write_notice(display, target, send_id, record).await {
+) -> bool {
+    let written = write_notice(display, target, send_id, record).await;
+    if let Err(code) = written {
         tracing::warn!(call_id, send_id, code, "voice call record write failed");
     }
+    written.is_ok()
 }
 
 enum DeliveryCall<'a> {
@@ -121,7 +123,12 @@ pub(super) async fn send_transcript(
         .send(request().with_delivery_order(&next_step()))
         .await
     {
-        Err(error) if error.refusal_code().is_some() => {
+        Err(error)
+            if error.refusal_code().is_some_and(|code| {
+                // These two say nothing about the delivery that was asked for.
+                !matches!(code, errors::SCOPE_OWNER_MISMATCH | errors::SEND_ID_REUSE)
+            }) =>
+        {
             runner.send(request().with_delivery(Delivery::Queue)).await
         }
         answer => answer,

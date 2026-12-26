@@ -8,7 +8,11 @@ use super::{
     tools::runner,
     transcript::restart,
 };
-use crate::{budget::tests::Fake as BudgetFake, peers::fake::RunnerReply, realtime::calls::*};
+use crate::{
+    budget::tests::Fake as BudgetFake,
+    peers::fake::{RunnerFake, RunnerReply},
+    realtime::calls::*,
+};
 use colliculus_core::{
     realtime::{GeminiHandOffAttempt, GeminiReply},
     store::Store,
@@ -32,9 +36,10 @@ async fn fixture_on(model: LiveModel) -> TokenFixture {
         BudgetFake::new([allow()]),
     ))
     .await
+    .0
 }
 
-async fn prepared(mut f: TokenFixture) -> TokenFixture {
+async fn prepared(mut f: TokenFixture) -> (TokenFixture, RunnerFake) {
     let runner = runner(&mut f, vec![], true);
     runner.script(
         "session.send",
@@ -43,7 +48,7 @@ async fn prepared(mut f: TokenFixture) -> TokenFixture {
             .collect(),
     );
     attach(&f).await;
-    f
+    (f, runner)
 }
 
 fn say_line(f: &TokenFixture, seq: u64) {
@@ -358,11 +363,20 @@ async fn a_check_that_cannot_give_messages_out_keeps_them() {
 
 #[tokio::test(start_paused = true)]
 async fn after_the_end_nothing_is_held_or_given_out_and_the_texts_are_deleted() {
-    let f = fixture_on(LiveModel::Duplex1).await;
+    let (f, runner) = prepared(TokenFixture::for_model(
+        LiveModel::Duplex1,
+        1,
+        BudgetFake::new([allow()]),
+    ))
+    .await;
     let send_id = pass_on(&f, 1).await;
     reply(&f, &send_id, "key-1", false, "Told answer.");
     assert_eq!(check(&f, "told").await, answered("Told answer."));
     reply(&f, &send_id, "key-2", false, "Untold answer.");
+    runner.script(
+        "session.send",
+        vec![RunnerReply::Answer(json!({"state":"active"}))],
+    );
     // The check and the end take the same lock, so a check that starts while
     // the call ends either gives the message out before the end or none after.
     let end =
@@ -404,7 +418,7 @@ async fn held_messages_survive_a_restart_which_ends_the_call() {
         budget.client(),
         Store::open(&path).unwrap(),
     );
-    let f = prepared(TokenFixture::from_live(1, budget, live)).await;
+    let (f, _) = prepared(TokenFixture::from_live(1, budget, live)).await;
     let send_id = pass_on(&f, 1).await;
     reply(&f, &send_id, "key-1", false, "First answer.");
     check(&f, "told").await;

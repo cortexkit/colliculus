@@ -82,7 +82,7 @@ impl CleanupFixture {
                 assert_eq!(peers.finish.acknowledged.load(Ordering::SeqCst), 1);
                 transport.client(Duration::from_secs(1))
             }),
-            notice_display: Arc::new(RunnerFake::new()),
+            notice_display: Arc::new(display()),
         });
         Self {
             f,
