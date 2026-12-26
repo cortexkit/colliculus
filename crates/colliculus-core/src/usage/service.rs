@@ -17,6 +17,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -56,6 +57,38 @@ pub struct Usage {
     reader_presence: Option<Arc<dyn UsageReaderPresence>>,
     clock: Arc<dyn Clock>,
     stopped: Mutex<bool>,
+}
+
+/// The encoded size of a feed page, kept as entries are added so that each of
+/// them is encoded only once. It leaves out the digits of the read position,
+/// which change with every entry.
+pub(super) struct PageSize(usize);
+
+impl PageSize {
+    /// `answer` is the page before its first entry.
+    pub(super) fn new(answer: &UsageReadAnswer) -> Result<Self, Refusal> {
+        let zero = encoded_len(&answer.clone().with_last_seq(0))?;
+        // Take off the digit of that position, and the comma that `add` counts
+        // for every entry but the first one doesn't have.
+        Ok(Self(zero - 2))
+    }
+
+    /// Counts the entry in if the page with it still fits one message.
+    pub(super) fn add(&mut self, seq: u64, entry: &impl Serialize) -> Result<bool, Refusal> {
+        let digits = seq.checked_ilog10().map_or(1, |power| power as usize + 1);
+        let size = self.0 + 1 + encoded_len(entry)?;
+        let fits = size + digits <= MESSAGE_MAX;
+        if fits {
+            self.0 = size;
+        }
+        Ok(fits)
+    }
+}
+
+fn encoded_len(value: &impl Serialize) -> Result<usize, Refusal> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| storage())
 }
 
 enum AttemptAdmission<'a> {
@@ -403,6 +436,7 @@ impl UsageService for Usage {
         let Ok(after) = i64::try_from(request.after_seq.unwrap_or(0).max(watermark)) else {
             return Ok(answer);
         };
+        let mut size = PageSize::new(&answer)?;
         let limit = i64::try_from(request.limit).map_err(|_| storage())?;
         let mut statement = conn
             .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
@@ -414,13 +448,12 @@ impl UsageService for Usage {
             .map_err(|_| storage())?;
         for row in rows {
             let (seq, bytes) = row.map_err(|_| storage())?;
-            answer.entries.push(entry(seq, bytes));
-            answer.last_seq = Some(seq);
-            if serde_json::to_vec(&answer).map_err(|_| storage())?.len() > MESSAGE_MAX {
-                answer.entries.pop();
-                answer.last_seq = answer.entries.last().map(|entry| entry.seq);
+            let entry = entry(seq, bytes);
+            if !size.add(seq, &entry)? {
                 break;
             }
+            answer.entries.push(entry);
+            answer.last_seq = Some(seq);
         }
         drop(statement);
         if answer.last_seq.unwrap_or(0) > store.usage_witness.witnessed_through(&feed) {

@@ -14,7 +14,7 @@ use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
     jobs::*,
     usage::*,
-    USAGE_RECORD_MAX,
+    MESSAGE_MAX, USAGE_RECORD_MAX,
 };
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 use cortexkit_role_routing::{
@@ -729,6 +729,73 @@ async fn raw_entries_preserve_bytes_and_page_budget_including_exact_size_boundar
         })
         .unwrap();
     assert_eq!(stored, oversize);
+}
+
+#[tokio::test]
+async fn a_page_takes_the_entry_that_fills_the_message_and_leaves_one_that_is_a_byte_longer() {
+    // Three filler bytes take four in Base64; the id makes up single bytes. The
+    // tenth entry also lengthens the read position by a digit.
+    async fn page(filler: usize, id: usize) -> (Fixture, UsageReadAnswer) {
+        let f = Fixture::new();
+        for _ in 0..8 {
+            f.usage
+                .seed_usage_entry(vec![0xff; USAGE_RECORD_MAX])
+                .await
+                .unwrap();
+        }
+        f.usage.seed_usage_entry(vec![0xff; filler]).await.unwrap();
+        let last = f.record("last").with_decision_id("d".repeat(id));
+        f.usage
+            .seed_usage_entry(serde_json::to_vec(&last).unwrap())
+            .await
+            .unwrap();
+        let page = f.page().await;
+        (f, page)
+    }
+    let size = |page: &UsageReadAnswer| serde_json::to_vec(page).unwrap().len();
+
+    let (_, small) = page(3, 1).await;
+    assert_eq!(small.entries.len(), 10);
+    let room = MESSAGE_MAX - size(&small);
+    for (added, entries) in [(room - 1, 10), (room, 10), (room + 1, 9)] {
+        let (f, page) = page(3 + added / 4 * 3, 1 + added % 4).await;
+        assert_eq!(page.entries.len(), entries);
+        assert_eq!(page.last_seq, Some(entries as u64));
+        check_usage_answer(&page).unwrap();
+        if entries == 10 {
+            assert_eq!(size(&page), size(&small) + added);
+            assert!(page.entries[9].record.is_some());
+            continue;
+        }
+        // The entry that didn't fit comes with the next page.
+        let next = f
+            .usage
+            .read("reader", UsageReadRequest::new(1000).with_after_seq(9))
+            .await
+            .unwrap();
+        assert_eq!(next.last_seq, Some(10));
+        let mut whole = page;
+        whole.entries.extend(next.entries);
+        whole.last_seq = next.last_seq;
+        assert_eq!(size(&whole), MESSAGE_MAX + 1);
+    }
+}
+
+#[test]
+fn a_page_encodes_each_entry_once_however_many_came_before() {
+    struct Counted(std::cell::Cell<usize>);
+    impl serde::Serialize for Counted {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.set(self.0.get() + 1);
+            serializer.serialize_str("entry")
+        }
+    }
+    let entries: Vec<_> = (0..1_000).map(|_| Counted(Default::default())).collect();
+    let mut size = super::service::PageSize::new(&UsageReadAnswer::new(vec![])).unwrap();
+    for (seq, entry) in (1..).zip(&entries) {
+        assert!(size.add(seq, entry).unwrap());
+    }
+    assert!(entries.iter().all(|entry| entry.0.get() == 1));
 }
 
 #[tokio::test]

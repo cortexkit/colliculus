@@ -1,4 +1,4 @@
-use cortexkit_role_media::errors::Refusal;
+use cortexkit_role_media::{describe::Engine, errors::Refusal};
 use serde_json::Value;
 
 /// Keep only diagnostic identifiers, never the request or a peer's error message.
@@ -46,6 +46,27 @@ impl RequestLog {
             },
             purpose: text("purpose"),
             ..Self::default()
+        }
+    }
+
+    /// Names the kind and provider of the engine that serves the requested model.
+    /// `engines` pairs each engine with the provider it is declared under. When
+    /// none has the requested kind, the first engine with the model is named, so
+    /// a refusal can say that the kind is what doesn't fit.
+    pub fn describe_engine<'a>(&mut self, engines: impl Iterator<Item = (&'a Engine, &'a String)>) {
+        let mut found = None;
+        for (engine, provider) in engines.filter(|(engine, _)| engine.model == self.model) {
+            let requested = engine.kind.as_str() == self.requested_kind;
+            if requested || found.is_none() {
+                found = Some((engine, provider));
+            }
+            if requested {
+                break;
+            }
+        }
+        if let Some((engine, provider)) = found {
+            self.engine_kind = engine.kind.as_str().to_owned();
+            self.provider.clone_from(provider);
         }
     }
 
@@ -117,6 +138,55 @@ pub(crate) mod tests {
         sync::{Arc, Mutex},
     };
     use tracing_subscriber::{layer::Context, Layer};
+
+    #[test]
+    fn the_requested_kind_names_the_engine_and_the_first_with_the_model_stands_in() {
+        use super::{Engine, RequestLog};
+        use cortexkit_role_media::describe::{Kind, LatencyClass};
+        let engine = |kind, model: &str| {
+            Engine::new(
+                kind,
+                "catalog-provider".into(),
+                model.into(),
+                false,
+                vec![],
+                LatencyClass::Batch,
+            )
+        };
+        let engines = [
+            (
+                engine(Kind::Transcribe, "other"),
+                "other-account".to_owned(),
+            ),
+            (
+                engine(Kind::Synthesize, "shared"),
+                "first-account".to_owned(),
+            ),
+            (
+                engine(Kind::Transcribe, "shared"),
+                "second-account".to_owned(),
+            ),
+            (
+                engine(Kind::Transcribe, "shared"),
+                "third-account".to_owned(),
+            ),
+        ];
+        for (kind, model, expected) in [
+            ("transcribe", "shared", ("transcribe", "second-account")),
+            ("video", "shared", ("synthesize", "first-account")),
+            ("transcribe", "unknown", ("", "stated-by-caller")),
+        ] {
+            let params =
+                serde_json::json!({"kind": kind, "model": model, "provider": "stated-by-caller"});
+            let mut log = RequestLog::new("media.submit", "direct", &params);
+            log.describe_engine(engines.iter().map(|entry| (&entry.0, &entry.1)));
+            assert_eq!(
+                (log.engine_kind.as_str(), log.provider.as_str()),
+                expected,
+                "{kind} {model}"
+            );
+        }
+    }
 
     type LogFields = BTreeMap<String, String>;
 

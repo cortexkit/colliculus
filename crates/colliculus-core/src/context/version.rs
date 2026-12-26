@@ -1,6 +1,9 @@
 use cortexkit_role_media::bias::{BiasPack, FrontPack, Privacy};
 use sha2::{Digest, Sha256};
 
+/// Every version is a SHA-256 digest in hexadecimal.
+pub(super) const LEN: usize = 64;
+
 fn string(value: &str) -> String {
     serde_json::to_string(value).expect("string JSON")
 }
