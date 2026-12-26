@@ -1,0 +1,18 @@
+{
+  "reply": {
+    "error": {
+      "code": "agent_gone",
+      "message": "This agent is retired, archived or merged into another one."
+    }
+  },
+  "request": {
+    "method": "voice.call_deliver",
+    "params": {
+      "agent_id": "agent_example_retired",
+      "call_id": "call_example_1",
+      "said_at_ms": 1798000000000,
+      "send_id": "send_example_7",
+      "text": "You: Is the release out?\nYou said: It went out at noon."
+    }
+  }
+}

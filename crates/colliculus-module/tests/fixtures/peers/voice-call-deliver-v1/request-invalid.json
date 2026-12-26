@@ -1,0 +1,21 @@
+{
+  "reply": {
+    "error": {
+      "code": "request_invalid",
+      "detail": {
+        "field": "text"
+      },
+      "message": "A member of the request is missing or wrong."
+    }
+  },
+  "request": {
+    "method": "voice.call_deliver",
+    "params": {
+      "agent_id": "agent_example_called",
+      "call_id": "call_example_1",
+      "said_at_ms": 1798000000000,
+      "send_id": "send_example_6",
+      "text": ""
+    }
+  }
+}

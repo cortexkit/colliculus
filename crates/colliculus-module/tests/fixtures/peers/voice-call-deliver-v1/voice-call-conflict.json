@@ -1,0 +1,18 @@
+{
+  "reply": {
+    "error": {
+      "code": "voice_call_conflict",
+      "message": "This send_id was used before with another text."
+    }
+  },
+  "request": {
+    "method": "voice.call_deliver",
+    "params": {
+      "agent_id": "agent_example_called",
+      "call_id": "call_example_1",
+      "said_at_ms": 1798000000000,
+      "send_id": "send_example_2",
+      "text": "Another text."
+    }
+  }
+}

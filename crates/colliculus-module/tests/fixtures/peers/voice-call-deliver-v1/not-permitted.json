@@ -1,0 +1,18 @@
+{
+  "reply": {
+    "error": {
+      "code": "not_permitted",
+      "message": "Only a module on its own route can hand over a call."
+    }
+  },
+  "request": {
+    "method": "voice.call_deliver",
+    "params": {
+      "agent_id": "agent_example_called",
+      "call_id": "call_example_1",
+      "said_at_ms": 1798000000000,
+      "send_id": "send_example_3",
+      "text": "You: Is the release out?\nYou said: It went out at noon."
+    }
+  }
+}

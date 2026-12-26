@@ -1,0 +1,17 @@
+{
+  "items": [
+    {
+      "at": 1798000000000,
+      "excerpt": "You: Is the release out?",
+      "kind": "notice",
+      "refs": {
+        "family": "voice_call",
+        "title": "Voice call"
+      }
+    }
+  ],
+  "notice_record": {
+    "id": "card_example",
+    "writer": "example-voice"
+  }
+}
