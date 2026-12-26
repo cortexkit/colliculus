@@ -55,7 +55,8 @@ price when names go along. Use `action: "status"` to see the amounts for your ac
   maximum is twice the estimate, and the provider bills what it actually made,
   which can rarely exceed the maximum.
 - A remote model listed without an estimate can't be used yet (`price_unknown`).
-- A local model costs nothing and needs no spending decision.
+- A local model costs nothing and needs no spending decision. A transcription model
+  with `provider` `local` works on this computer, so the recording doesn't leave it.
 
 When Spending Tracker is installed, the person's spending rules decide whether
 a task starts at once or waits for approval. If the Tracker is installed but

@@ -1269,6 +1269,18 @@ async fn every_unsupported_declared_fact_refuses_before_admission_without_writes
 }
 
 #[tokio::test]
+async fn names_for_a_local_engine_that_takes_none_do_not_refuse_the_job() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    assert!(f.engines[0].local && f.engines[0].bias_limit.is_none());
+    let mut named = serde_json::to_value(request("named", Kind::Transcribe, 10)).unwrap();
+    named["input"]["bias"] = json!({"terms":[{"text":"Aster","weight":1.0}]});
+    let named: SubmitRequest = serde_json::from_value(named).unwrap();
+    let id = f.jobs.submit("alice", named.clone()).await.unwrap().job_id;
+    // The attempt still sees them, so its result can say that they were left out.
+    assert_eq!(f.jobs.load(&id).unwrap().unwrap().request, named);
+}
+
+#[tokio::test]
 async fn stated_byte_and_duration_limits_precede_decode_decision_and_capacity() {
     let mut f = Fixture::new(
         LaneOptions {

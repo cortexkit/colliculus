@@ -1,0 +1,23 @@
+{
+  "answer": {
+    "result": {
+      "failure": {
+        "class": "permanent",
+        "code": "engine_unavailable",
+        "detail": {
+          "reason": "model_not_installed"
+        },
+        "message": "The speech model isn't installed on this computer any more."
+      },
+      "status": "failed"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.status",
+    "params": {
+      "job_id": "example-job-status-model-not-installed"
+    }
+  },
+  "tag": "status_model_not_installed"
+}

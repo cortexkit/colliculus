@@ -330,8 +330,9 @@ pub(super) fn role_declarations(
     call_model: &str,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
 {
-    let declaration =
-        serde_json::to_value(&catalog.facts).map_err(|_| internal_error("describe encoding"))?;
+    let declaration = catalog
+        .declaration()
+        .map_err(|_| internal_error("describe encoding"))?;
     let consumers = serde_json::to_value(consumer_declarations(call_model))
         .map_err(|_| internal_error("consumer encoding"))?;
     let object = |value: serde_json::Value, what| {

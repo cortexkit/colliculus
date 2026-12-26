@@ -298,6 +298,8 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
         ("call_voice_gemini", "simple"),
         ("call_voice_gemini_duplex", "simple"),
         ("call_voice_gpt_live", "simple"),
+        ("voice_message_order", "simple"),
+        ("local_speech_model", "simple"),
         ("provider_rate_per_min", "expert"),
         ("transcribe_concurrency", "expert"),
         ("realtime_concurrency", "expert"),
@@ -324,14 +326,18 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        14
+        16
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
         if let Some(fields) = schema["properties"].as_object() {
             for (key, node) in fields {
                 let path = format!("{parent}/{key}");
-                assert_eq!(node["x-ck-apply"], "module_restart", "{path}");
+                let apply = match path.as_str() {
+                    "/voice_message_order" | "/local_speech_model" => "live",
+                    _ => "module_restart",
+                };
+                assert_eq!(node["x-ck-apply"], apply, "{path}");
                 assert_eq!(node["x-ck-layers"], json!(["user"]), "{path}");
                 // The desktop Settings page shows the title, not the key.
                 assert!(
@@ -505,6 +511,90 @@ fn review_reports_a_populated_map_and_escapes_its_keys_as_json_pointers() {
         subc_client_rs::config::RecordedValue::new(json!(3))
     );
     assert_eq!(entry.apply, ApplyKind::ModuleRestart);
+}
+
+#[test]
+fn local_speech_settings_are_titled_pickers_that_count_at_once() {
+    let properties = &schema::checked().normalized()["properties"];
+    for (key, title, choices) in [
+        (
+            "voice_message_order",
+            "Voice messages",
+            json!([
+                {"const":"local_first","title":"On this computer first"},
+                {"const":"online_first","title":"Online first"},
+            ]),
+        ),
+        (
+            "local_speech_model",
+            "Speech model on this computer",
+            json!([
+                {"const":"qwen3-asr-1.7b","title":"Qwen3-ASR"},
+                {"const":"parakeet-tdt-0.6b-v3","title":"Parakeet"},
+            ]),
+        ),
+    ] {
+        assert_eq!(properties[key]["title"], title);
+        assert_eq!(properties[key]["oneOf"], choices);
+        assert_eq!(properties[key]["default"], choices[0]["const"]);
+        let refusal = validate_document(&json!({key: "invented"}), MODULE).unwrap_err();
+        assert_eq!(refusal.paths, [format!("/{key}")]);
+    }
+    let reply = review_text(
+        r#"{"voice_message_order":"online_first","local_speech_model":"parakeet-tdt-0.6b-v3",
+            "queue_depth":7}"#,
+        Some(view(json!({}))),
+    );
+    let applies: Vec<_> = reply
+        .fields
+        .iter()
+        .map(|field| (field.path.as_str(), field.apply))
+        .collect();
+    assert_eq!(
+        applies,
+        [
+            ("/local_speech_model", ApplyKind::Live),
+            ("/queue_depth", ApplyKind::ModuleRestart),
+            ("/voice_message_order", ApplyKind::Live),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_running_module_takes_new_local_speech_settings_and_refuses_the_others() {
+    let active = Applied::default();
+    let never_build = |_| async { panic!("the services run already") };
+    let first = active
+        .apply(view(json!({})), |_| async {})
+        .await
+        .unwrap()
+        .local_speech();
+    assert_eq!(
+        first,
+        LocalSpeechSettings {
+            order: VoiceMessageOrder::LocalFirst,
+            model: LocalSpeechModel::Qwen3Asr,
+        }
+    );
+    let changed = json!({
+        "voice_message_order":"online_first","local_speech_model":"parakeet-tdt-0.6b-v3"
+    });
+    let now = active
+        .apply(view(changed.clone()), never_build)
+        .await
+        .unwrap()
+        .local_speech();
+    assert_eq!(
+        now,
+        LocalSpeechSettings {
+            order: VoiceMessageOrder::OnlineFirst,
+            model: LocalSpeechModel::Parakeet,
+        }
+    );
+    let mut both = changed;
+    both["queue_depth"] = json!(7);
+    let refused = active.apply(view(both), never_build).await.unwrap_err();
+    assert!(refused[0].contains("restart"));
 }
 
 #[test]

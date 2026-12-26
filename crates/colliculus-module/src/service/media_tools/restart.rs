@@ -134,6 +134,7 @@ pub(super) fn failed(failure: &Failure) -> Child {
             Code::RateLimited,
             Code::ProviderUnavailable,
             Code::TooLarge,
+            Code::LanguageUnknown,
         ]
         .into_iter()
         .find(|known| known.as_str() == code)

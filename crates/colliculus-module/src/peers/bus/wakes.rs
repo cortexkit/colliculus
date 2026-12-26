@@ -15,6 +15,9 @@ pub enum Wake {
     },
     Memory,
     Turn(String),
+    /// A model of the Local AI Engine was installed or removed, or its speed is known
+    /// now. The event isn't acted on; the engine is asked.
+    LocalModels,
 }
 
 impl Wake {
@@ -73,13 +76,15 @@ impl Wake {
                     .ok_or("session_ref")?;
                 Ok(Self::Turn(reference.clone()))
             }
+            // Versions of the engine without the first event still tell about downloads.
+            ("synapse", "models_changed" | "download_state") => Ok(Self::LocalModels),
             _ => Err("unknown_subject"),
         }
     }
 
     pub fn matches(&self, agent: &str, head: &HeadSession) -> bool {
         match self {
-            Self::Catalog | Self::CatalogTrust => false,
+            Self::Catalog | Self::CatalogTrust | Self::LocalModels => false,
             Self::Board { agent: changed, .. } => changed == agent,
             Self::Memory => true,
             Self::Turn(reference) => {

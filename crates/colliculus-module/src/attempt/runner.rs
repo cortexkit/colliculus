@@ -1424,7 +1424,8 @@ impl AttemptRunner {
                         due = now.saturating_add(AFTER_WAKING_MS);
                         continue;
                     }
-                    break Ok(EngineReport::new(Err(outcome::timed_out()), None, None, duration));
+                    let failure = engine.timed_out().unwrap_or_else(outcome::timed_out);
+                    break Ok(EngineReport::new(Err(failure), None, None, duration));
                 }
             }
         };

@@ -1,4 +1,7 @@
-use crate::peers::{PeerError, PeerTransport, SubcPeerTransport};
+use crate::peers::{
+    local_speech::{LocalSpeechPeer, Presence},
+    PeerError, PeerTransport, SubcPeerTransport,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{
@@ -10,7 +13,7 @@ use subc_client_rs::{
     CatalogEntry,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
-use tokio::time::Instant;
+use tokio::{sync::Notify, time::Instant};
 
 /// Routing is whichever module declares this capability, never a module id.
 /// The routing module has been renamed once already; finding it in the catalog
@@ -18,6 +21,11 @@ use tokio::time::Instant;
 /// route to an id that no longer serves.
 const ROUTING_CAPABILITY: &str = "routing/v1";
 pub(crate) const HEAD_CAPABILITY: &str = "agent-orchestrator/v1";
+/// Names the Local AI Engine. It declares the media role too, but so does this module.
+const LOCAL_AI_CAPABILITY: &str = "local-embed-rerank/v1";
+/// The feed of catalog changes ends when the connection does, and an older daemon has
+/// none.
+const WATCH_RETRY: Duration = Duration::from_secs(30);
 
 // The pinned SDK retries some route-open refusals internally until this budget
 // runs out. Keep it short so a module that stopped serving (target_unavailable)
@@ -429,6 +437,63 @@ impl PeerTransport for RoutingTransport {
     }
 }
 
+/// The Local AI Engine of this computer.
+pub(super) struct LocalAiTransport {
+    calls: CapabilityTransport,
+    catalog: DaemonCatalog,
+}
+
+impl LocalAiTransport {
+    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+        let deadline = options.route_retry_deadline.min(options.timeout);
+        Self {
+            calls: CapabilityTransport::new(
+                consumer.clone(),
+                LOCAL_AI_CAPABILITY,
+                BindIdentity::new("colliculus", "peers"),
+                route_options(options),
+                deadline,
+            ),
+            catalog: DaemonCatalog(consumer),
+        }
+    }
+}
+
+#[async_trait]
+impl PeerTransport for LocalAiTransport {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        self.calls.call(method, params).await
+    }
+}
+
+#[async_trait]
+impl LocalSpeechPeer for LocalAiTransport {
+    async fn presence(&self) -> Result<Presence, PeerError> {
+        Ok(presence(self.catalog.entries().await?, LOCAL_AI_CAPABILITY))
+    }
+
+    async fn watch(&self, changed: &Notify) {
+        loop {
+            if let Ok(mut generations) = self.catalog.0.catalog_watch().await {
+                while let Ok(Some(_)) = generations.next().await {
+                    changed.notify_one();
+                }
+            }
+            tokio::time::sleep(WATCH_RETRY).await;
+        }
+    }
+}
+
+fn presence(entries: Vec<CatalogEntry>, capability: &str) -> Presence {
+    if !capability_installed(&entries, capability) {
+        Presence::Absent
+    } else if capability_providers(entries, capability).is_empty() {
+        Presence::Stopped
+    } else {
+        Presence::Running
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +610,28 @@ mod tests {
             ),
             ["striatum"]
         );
+    }
+
+    #[test]
+    fn the_local_ai_engine_runs_only_as_a_verified_module() {
+        use subc_client_rs::CatalogState;
+        let listed = |state: CatalogState, verified: bool| {
+            let mut entry = CatalogEntry::new("synapse", vec![], vec![]).with_capabilities(Some(
+                CapabilityDeclarations {
+                    provides: vec![LOCAL_AI_CAPABILITY.into(), "media-provider/v1".into()],
+                    requires: vec![],
+                    must_never_reach: vec![],
+                },
+            ));
+            entry.state = Some(state);
+            entry.nonce_verified = verified;
+            presence(vec![entry], LOCAL_AI_CAPABILITY)
+        };
+        assert_eq!(listed(CatalogState::Running, true), Presence::Running);
+        assert_eq!(listed(CatalogState::Running, false), Presence::Stopped);
+        assert_eq!(listed(CatalogState::Starting, true), Presence::Stopped);
+        let other = CatalogEntry::new("other", vec![], vec![]);
+        assert_eq!(presence(vec![other], LOCAL_AI_CAPABILITY), Presence::Absent);
     }
 
     #[tokio::test]

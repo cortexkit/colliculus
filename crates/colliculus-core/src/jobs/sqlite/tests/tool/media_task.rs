@@ -124,7 +124,9 @@ async fn task_submissions_accept_all_four_media_inputs() {
         if engine.kind == Kind::Transcribe {
             assert_eq!(job.decoded_duration_ms, Some(32));
         }
-        assert_eq!(budget_fields(&f, &id), (Some(TASK_REQUEST_ID.into()), None));
+        // These engines are local, so the job belongs to no spending decision, although
+        // its call carries the task's id.
+        assert_eq!(budget_fields(&f, &id), (None, None));
         assert_lookup(&f.jobs, client_id, &id, JobStatus::Queued, None);
     }
 }

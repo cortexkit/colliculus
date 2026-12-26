@@ -1,0 +1,17 @@
+{
+  "answer": {
+    "result": {
+      "no_speech": true,
+      "text": "",
+      "words": []
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.result",
+    "params": {
+      "job_id": "example-job-result-no-speech"
+    }
+  },
+  "tag": "result_no_speech"
+}

@@ -6,7 +6,7 @@ use crate::{
     catalog::{CatalogClient, CatalogService, TrustReader},
     config::{self, Applied, Config},
     describe::EngineCatalog,
-    peers::RoutingClient,
+    peers::{local_speech::LocalSpeech, RoutingClient},
     vault::ScopedVault,
 };
 use async_trait::async_trait;
@@ -196,6 +196,7 @@ struct Bootstrap {
     vault: Arc<ScopedVault>,
     catalog: Arc<CatalogService>,
     sets: Arc<EngineSets>,
+    local_speech: Arc<LocalSpeech>,
     declared: EngineCatalog,
     publisher: Arc<LivePublisher>,
 }
@@ -203,6 +204,7 @@ struct Bootstrap {
 struct Running {
     handler: Handler,
     routing: Arc<RoutingClient>,
+    local_speech: Arc<LocalSpeech>,
 }
 
 impl Bootstrap {
@@ -242,12 +244,21 @@ impl Bootstrap {
             .with_rows(&rows),
         );
         let publisher = Arc::new(LivePublisher::default());
-        let sets = Arc::new(EngineSets::new(
-            rows.clone(),
-            vault.clone(),
-            catalog.clone(),
-            publisher.clone(),
-        ));
+        let local_speech = Arc::new(LocalSpeech::new(Arc::new(
+            super::routing_transport::LocalAiTransport::with_consumer(
+                consumer.clone(),
+                options.clone(),
+            ),
+        )));
+        let sets = Arc::new(
+            EngineSets::new(
+                rows.clone(),
+                vault.clone(),
+                catalog.clone(),
+                publisher.clone(),
+            )
+            .with_local_speech(local_speech.clone()),
+        );
         sets.set_module_handle(handle.clone());
         sets.initialize().await?;
         let declared = sets.declare().await?;
@@ -261,6 +272,7 @@ impl Bootstrap {
             vault,
             catalog,
             sets,
+            local_speech,
             declared,
             publisher,
         })
@@ -277,6 +289,7 @@ impl Bootstrap {
             vault,
             catalog,
             sets,
+            local_speech,
             declared,
             publisher: _,
         } = self;
@@ -294,6 +307,7 @@ impl Bootstrap {
         let engines: BTreeMap<_, _> = rows
             .iter()
             .map(|row| (row.key(), row.adapter(timeout)))
+            .chain(local_speech.engines())
             .collect();
         let core = Arc::new(crate::context::SubcContextInputs::new(
             consumer.clone(),
@@ -396,7 +410,11 @@ impl Bootstrap {
         } else {
             handler
         };
-        Ok(Running { handler, routing })
+        Ok(Running {
+            handler,
+            routing,
+            local_speech: local_speech.clone(),
+        })
     }
 }
 
@@ -523,7 +541,7 @@ impl ModuleHandler for ManagedHandler {
 
     async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
         let registration = &self.0;
-        registration
+        let config = registration
             .applied
             .apply(view, |config| async move {
                 registration.start.send_replace(Start::Recovery);
@@ -538,7 +556,11 @@ impl ModuleHandler for ManagedHandler {
                     }
                 }
             })
-            .await
+            .await?;
+        if let Some(running) = registration.applied.get() {
+            running.local_speech.configure(config.local_speech());
+        }
+        Ok(())
     }
 
     async fn on_config_state(&self, state: ConfigState) {

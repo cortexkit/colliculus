@@ -320,6 +320,10 @@ impl BusSession {
                     let _ = trust.send(settlement);
                     continue;
                 }
+                Ok(Wake::LocalModels) => {
+                    handler.local_models_wake();
+                    settlement.ack().await
+                }
                 Ok(wake) => {
                     handler.call_wake(&wake);
                     settlement.ack().await

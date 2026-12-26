@@ -1,0 +1,23 @@
+{
+  "answer": {
+    "result": {
+      "failure": {
+        "class": "permanent",
+        "code": "language_not_supported",
+        "detail": {
+          "language": "tr"
+        },
+        "message": "The speech model doesn't know the language of this recording."
+      },
+      "status": "failed"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "media.status",
+    "params": {
+      "job_id": "example-job-status-language-not-supported"
+    }
+  },
+  "tag": "status_language_not_supported"
+}

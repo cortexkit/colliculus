@@ -342,7 +342,7 @@ impl MediaTools {
                     &choices,
                     &kind.kind(),
                     self.privacy(kind),
-                    |choice| self.runnable(kind, choice).map(|engine| engine.provider),
+                    |choice| self.runnable(kind, choice),
                     // Prices that may not be used are left out of the list.
                     |provider, model| entry(&self.catalog, provider, model).ok().flatten(),
                 );
