@@ -46,8 +46,10 @@ pub(super) fn insert(calls: &Calls, principal: &str, call: &str) {
         .clone();
     row["principal"] = json!(principal);
     row["work_id"] = json!(call);
-    row["body"]["usage"]["principal"] = json!(principal);
-    row["body"]["usage"]["call_id"] = json!(call);
+    for usage in ["usage", "transcription_usage"] {
+        row["body"][usage]["principal"] = json!(principal);
+        row["body"][usage]["call_id"] = json!(call);
+    }
     row["body"]["work"]["Call"]["binding"]["request"]["call_id"] = json!(call);
     row["body"]["work"]["Call"]["binding"]["answer"]["call_id"] = json!(call);
     insert_record(&calls.inputs.store.lock().unwrap(), &row);

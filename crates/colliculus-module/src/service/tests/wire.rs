@@ -1345,6 +1345,17 @@ async fn read_startup_routing_frame(stream: &mut TcpStream) -> Frame {
                 )
                 .await;
             }
+            // An older daemon has no feed of catalog changes.
+            Some("catalog.watch") => {
+                write_frame(
+                    stream,
+                    FrameType::Error,
+                    0,
+                    frame.header.corr,
+                    json!({"code":"unknown_op", "message":"unknown op"}),
+                )
+                .await;
+            }
             _ => return frame,
         }
     }

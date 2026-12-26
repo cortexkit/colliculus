@@ -159,8 +159,16 @@ async fn a_job_goes_on_if_the_question_about_its_key_gets_no_answer() {
         let engine = transcribing();
         let f = fixture(engine.clone(), &fake, false).await;
         add_second_key(&f).await;
-        f.submit().await;
-        f.settle().await;
+        let id = f.submit().await;
+        // The job waits for the answer in real time, which settling doesn't.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while f.status(&id).await.status.as_str() != "done" {
+                f.settle().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(fake.asked().len(), 2);
         assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
         let entries = f.entries().await;

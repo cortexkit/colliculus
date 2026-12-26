@@ -984,9 +984,10 @@ impl crate::peers::PeerTransport for ChangingOffer {
             return Err(crate::peers::PeerError::Unavailable);
         };
         let mut describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false);
-        // Without its operation the group makes the whole answer invalid.
+        // Without their operations the groups make the whole answer invalid.
         if offered.iter().any(|group| group == "engine_reports") {
-            describe.ops.push("route.engine_report".into());
+            let ops = ["route.select_engine", "route.engine_report"];
+            describe.ops.extend(ops.map(String::from));
         }
         describe.capabilities = offered;
         cortexkit_role_routing::wire::reply_body(&describe)
@@ -1024,6 +1025,7 @@ async fn reports_follow_what_routing_offers_and_outlast_a_failed_refresh() {
     let both = || {
         Some(vec![
             "account_observe_success".to_owned(),
+            "select_engine".to_owned(),
             "engine_reports".to_owned(),
         ])
     };
@@ -1056,7 +1058,12 @@ async fn reports_follow_what_routing_offers_and_outlast_a_failed_refresh() {
         fixture.settle().await;
         assert_eq!(fixture.status(&id).await.status.as_str(), "done");
         if reports {
-            fixture.routing_fake.measurement_finished().await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                fixture.routing_fake.measurement_finished(),
+            )
+            .await
+            .expect("no report about the engine");
         } else {
             for _ in 0..10 {
                 tokio::task::yield_now().await;
