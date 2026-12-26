@@ -21,10 +21,18 @@ a provider and the short lists of formats and languages are examples.
 - `declaration_without.json`: no local model is installed. `preferred` is left out when it
   would be empty.
 
-## Jobs
-
 Each other file is one exchange: `request` is the body sent, `frame` names the reply
 frame and `answer` is its body as on the wire.
+
+## Transcription order
+
+- `context_for_agent_local_first.json`: `privacy.transcribe.order` tells an app
+  to try the local model first when one is available and fast enough.
+- `context_for_agent_online_first.json`: the setting changed without a restart.
+  Even with the previous `if_version`, the app gets the full pack and its new
+  version. The order does not change where the app is allowed to send audio or names.
+
+## Jobs
 
 - `result_done.json`: a finished voice message. `words` is empty: an engine on the
   computer may give no times for the words.

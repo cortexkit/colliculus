@@ -1,0 +1,55 @@
+{
+  "answer": {
+    "result": {
+      "built_at_ms": 0,
+      "privacy": {
+        "image": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
+        "realtime": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
+        "stream_transcribe": {
+          "bias_remote": true,
+          "media": "remote_allowed"
+        },
+        "synthesize": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        },
+        "transcribe": {
+          "bias_remote": true,
+          "media": "remote_allowed",
+          "order": "online_first"
+        },
+        "video": {
+          "bias_remote": false,
+          "media": "remote_allowed"
+        }
+      },
+      "terms": [
+        {
+          "text": "example-agent",
+          "weight": 1.0
+        },
+        {
+          "text": "example-colleague",
+          "weight": 0.4
+        }
+      ],
+      "version": "133bae094fdda5dbe56afce587a91fa9a8667e3cbfc86b45bbc2b40ff7e33f5e"
+    }
+  },
+  "frame": "response",
+  "request": {
+    "method": "context.for_agent",
+    "params": {
+      "agent_id": "example-agent",
+      "if_version": "d54e1d0c437e21645ab9dc91afdb2680cb8f66d7cee54a293203e08b13ecb07d",
+      "purpose": "bias"
+    }
+  },
+  "tag": "context_for_agent_online_first"
+}
