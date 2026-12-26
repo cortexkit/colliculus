@@ -295,7 +295,8 @@ impl MediaTools {
 
     /// Go on with the jobs that providers accepted from a process before this one, and
     /// end the others that it left under way. The jobs of a task that was stopped go on
-    /// too: its next step cancels them, and their provider can then be told.
+    /// too: its next step cancels them, and their provider is told if their attempt has
+    /// begun by then.
     async fn take_up_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
         for (index, child) in lane.children(task)?.into_iter().enumerate() {
             let Child::Live(id) = child else { continue };

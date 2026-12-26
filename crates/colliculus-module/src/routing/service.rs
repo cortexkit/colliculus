@@ -608,7 +608,9 @@ impl Service {
         let Some(row) = self
             .admissions
             .get_mut(id)
-            .filter(|row| row.release.is_none() && now < row.expires_at())
+            // An answer that was on its way when the permission ran out comes too late:
+            // the job goes on without one, and the row only waits for its reports.
+            .filter(|row| row.release.is_none() && !row.outlived && now < row.expires_at())
         else {
             return;
         };
