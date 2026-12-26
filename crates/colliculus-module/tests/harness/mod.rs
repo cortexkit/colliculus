@@ -18,7 +18,7 @@ use colliculus_module::{
 };
 use cortexkit_role_media::{
     bias::{MediaPrivacy, PrivacyRule},
-    describe::{Engine, Kind},
+    describe::{Engine, Kind, PreferredEngine},
     errors::Refusal,
 };
 use cortexkit_role_media_conformance::{
@@ -527,6 +527,7 @@ impl MediaSubject for Harness {
             .with_jobs_survive_restart(true)
             .with_retries_transient(false)
             .with_has_speech_check(false)
+            .with_vendor_job_kind(Kind::Transcribe)
             .with_openai_live_model("gpt-live-1.2");
         match self.gemini_model {
             Some(model) => capabilities.with_gemini_live_model(model.name()),
@@ -549,6 +550,27 @@ impl MediaSubject for Harness {
         let manifest = serde_json::to_value(manifest).map_err(setup_error)?;
         serde_json::from_value(
             manifest["role_declarations"]["media-provider/v1"]["engines"].clone(),
+        )
+        .map_err(setup_error)
+    }
+
+    async fn configure_preferred(&self, preferred: Vec<PreferredEngine>) -> SubjectResult<()> {
+        let mut instance = self.instance.lock().await;
+        instance.shutdown().await.map_err(setup_error)?;
+        {
+            let mut catalog = self.fixtures.catalog.write().unwrap();
+            *catalog = EngineCatalog::new(catalog.facts.clone().with_preferred(preferred));
+        }
+        *instance = Self::start(&self.fixtures, &self.factory).await?;
+        *self.orchestrated.lock().unwrap() = false;
+        Ok(())
+    }
+
+    async fn preferred_declaration(&self) -> SubjectResult<Vec<PreferredEngine>> {
+        let manifest = self.instance.lock().await.manifest().map_err(setup_error)?;
+        let manifest = serde_json::to_value(manifest).map_err(setup_error)?;
+        serde_json::from_value(
+            manifest["role_declarations"]["media-provider/v1"]["preferred"].clone(),
         )
         .map_err(setup_error)
     }

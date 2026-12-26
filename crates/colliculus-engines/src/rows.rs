@@ -489,7 +489,9 @@ pub fn seed_wire_api(provider: &str) -> Option<&'static str> {
 pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBases>) {
     let rows: Vec<_> = facts
         .iter()
-        .filter(|fact| !fact.local)
+        // The stream harness uses an injected adapter and the normal stream setup
+        // even for a test fact marked local. Production has no local stream row.
+        .filter(|fact| !fact.local || fact.kind == Kind::StreamTranscribe)
         .map(|fact| EngineRow {
             engine: fact.clone(),
             family: Family::Openai,

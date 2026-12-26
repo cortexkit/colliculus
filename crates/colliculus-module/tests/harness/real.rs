@@ -30,6 +30,9 @@ fn services_with_options(
     let config = fixtures.config.read().unwrap().clone();
     let clock: Arc<dyn Clock> = Arc::new(fixtures.clock.clone());
     let facts = fixtures.catalog.read().unwrap().facts.engines.clone();
+    fixtures
+        .engine
+        .set_vendor(fixtures.vendor.read().unwrap().clone());
     let engine: Arc<dyn EngineAdapter> = fixtures.engine.clone();
     let mut engines: BTreeMap<_, _> = facts
         .iter()
