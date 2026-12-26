@@ -732,10 +732,10 @@ fn a_recording_in_parts_is_measured_without_decoding_it() {
     }
     assert_eq!(parts, 3);
     for file in [FRAGMENTED.to_vec(), undecodable] {
-        // 45 packets of 1,024 samples at 44,100 Hz.
+        // 44 packets of 1,024 samples at 44,100 Hz and a shorter one.
         assert_eq!(
             colliculus_core::jobs::audio_duration_ms(file, "audio/mp4"),
-            Some(1_044)
+            Some(1_023)
         );
     }
 }
