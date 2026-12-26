@@ -1,7 +1,4 @@
-use super::{
-    outcome,
-    tracking::{Activity, Progress, Tracked},
-};
+use super::outcome;
 use crate::{
     catalog::CatalogService,
     config::Config,
@@ -15,7 +12,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
     catalog::CatalogValue,
     clock::Clock,
-    jobs::{normalize_tool_image, JobOrigin, JobRunner, RunJob, ToolJobTask},
+    jobs::{
+        deadline_exceeded, normalize_tool_image, Attempt, JobOrigin, JobRunner, Progress, RunJob,
+        ToolJobTask,
+    },
     objects::ObjectService,
     privacy::MediaRules,
     routing::{RoutingService, REPORT_WAIT_MS},
@@ -39,7 +39,7 @@ use cortexkit_role_routing::{
     observe::{AccountObserveRequest, ObserveKind},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -207,6 +207,7 @@ mod identity_tests {
         for row in rows {
             let job = RunJob {
                 job_id: row.engine.provider.clone(), principal: "fixture".into(),
+                attempt: Attempt::new(row.engine.provider.clone()), deadline_at_ms: None,
                 request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
                 account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
@@ -283,6 +284,7 @@ mod identity_tests {
         );
         let job = RunJob {
             job_id: "future-provider-job".into(), principal: "fixture".into(),
+            attempt: Attempt::new("future-provider-job".into()), deadline_at_ms: None,
             request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
             account_provider: row.engine.provider.clone(),
             engine: row.engine, decoded_duration_ms: Some(1), origin: None,
@@ -325,7 +327,6 @@ struct Pending {
     speed: Option<Speed>,
     report_attempted: bool,
     vendor_cancel: Option<Arc<CancelSlot>>,
-    joined: Arc<Notify>,
 }
 
 impl Pending {
@@ -346,7 +347,6 @@ impl Pending {
             speed: None,
             report_attempted: false,
             vendor_cancel: Some(vendor_cancel),
-            joined: Arc::default(),
         }
     }
 }
@@ -365,11 +365,9 @@ pub struct AttemptRunner {
     catalog: Arc<CatalogService>,
     privacy: MediaRules,
     config: Config,
+    /// The attempts that have begun and not ended. An aborted one stays here
+    /// until its accounting is finished.
     pending: Mutex<BTreeMap<String, Pending>>,
-    progress: Arc<Progress>,
-    // Jobs whose task Jobs has joined but whose progress is still kept, because
-    // accounting has not yet marked an aborted attempt ended.
-    joined_jobs: Mutex<BTreeSet<String>>,
     stopped: AtomicBool,
     reports: Mutex<JoinSet<()>>,
     cancel_slots: Mutex<BTreeMap<String, Weak<CancelSlot>>>,
@@ -392,8 +390,6 @@ impl AttemptRunner {
             privacy: config.privacy.clone().into(),
             config,
             pending: Mutex::default(),
-            progress: Arc::default(),
-            joined_jobs: Mutex::default(),
             stopped: AtomicBool::new(false),
             reports: Mutex::new(JoinSet::new()),
             cancel_slots: Mutex::default(),
@@ -440,7 +436,7 @@ impl AttemptRunner {
         self.spawn_vendor_cancel(job_id, slot, None);
     }
 
-    fn spawn_vendor_cancel(&self, job_id: &str, slot: &CancelSlot, joined: Option<Arc<Notify>>) {
+    fn spawn_vendor_cancel(&self, job_id: &str, slot: &CancelSlot, aborted: Option<Arc<Attempt>>) {
         let Some(work) = slot.take() else { return };
         let mut tasks = self.cancel_tasks.lock().unwrap();
         if self.stopped.load(Ordering::Acquire) {
@@ -449,8 +445,8 @@ impl AttemptRunner {
         let job_id = job_id.to_owned();
         tasks.spawn(async move {
             let cancel = async {
-                if let Some(joined) = joined {
-                    joined.notified().await;
+                if let Some(attempt) = aborted {
+                    attempt.joined().await;
                 }
                 work.await
             };
@@ -470,37 +466,13 @@ impl AttemptRunner {
         });
     }
 
-    /// Drop progress only for attempts whose task Jobs has joined. An ended
-    /// attempt whose task Jobs still owns stays tracked: the next barrier call
-    /// will name it, and a missing entry would read as a task not yet polled,
-    /// so that call would wait for progress that never comes.
-    pub fn forget_joined(&self) {
-        let mut joined = self.joined_jobs.lock().unwrap();
-        let mut progress = self.progress.jobs.lock().unwrap();
-        let mut pending = self.pending.lock().unwrap();
-        joined.retain(|id| {
-            // An aborted attempt stays until reaping finishes its accounting.
-            if progress.get(id).is_some_and(|state| !state.ended) {
-                return true;
-            }
-            progress.remove(id);
-            pending.remove(id);
-            false
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracks(&self, job: &str) -> bool {
-        self.progress.jobs.lock().unwrap().contains_key(job)
-    }
-
-    pub fn active(&self, job: &str) -> bool {
-        self.progress
-            .jobs
+    /// The job's attempt, from its first step until its accounting is finished.
+    pub fn attempt(&self, job: &str) -> Option<Arc<Attempt>> {
+        self.pending
             .lock()
             .unwrap()
             .get(job)
-            .is_some_and(|state| !state.ended)
+            .map(|value| value.job.attempt.clone())
     }
 
     pub fn interrupt_observations(&self, job: &str) {
@@ -676,11 +648,7 @@ impl AttemptRunner {
         eprintln!("routing failure observation was not acknowledged");
     }
 
-    async fn complete(
-        &self,
-        id: &str,
-        aborted_cancel: Option<Arc<CancelSlot>>,
-    ) -> Result<(), Refusal> {
+    async fn complete(&self, id: &str, aborted: bool) -> Result<(), Refusal> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(colliculus_core::objects::not_implemented("stopped attempt"));
         }
@@ -699,16 +667,34 @@ impl AttemptRunner {
                 .usage
                 .finalize_attempt(record, outcome)
                 .await?;
+            if finalized.status != UsageStatus::Done {
+                // A job closes its file references when it ends, and its attempt
+                // is stopped only then. A file stored in between would stay for
+                // a day. Nothing is stored any more now, so close them again.
+                if let Err(error) = self
+                    .services
+                    .objects
+                    .job_ended(id, finalized.finished_at_ms)
+                    .await
+                {
+                    tracing::warn!(
+                        job_id = id,
+                        code = error.code,
+                        "files of an ended job were not let go"
+                    );
+                }
+            }
             // Only the durable job result tells us whether the deadline expired
             // or whether the task stopped for another reason, such as a lost routing lease.
-            if let Some(slot) = aborted_cancel {
+            // An explicit cancel sends the vendor's cancel itself.
+            if let Some(slot) = value.vendor_cancel.as_ref().filter(|_| aborted) {
                 if finalized
                     .failure
                     .as_ref()
                     .is_some_and(|failure| failure.code == "deadline_exceeded")
                 {
-                    // Reaping can notice an abort before the scheduler has joined the task.
-                    self.spawn_vendor_cancel(id, &slot, Some(value.joined.clone()));
+                    // The scheduler may not have joined the aborted task yet.
+                    self.spawn_vendor_cancel(id, slot, Some(value.job.attempt.clone()));
                 }
             }
             if !value.job.engine.local && finalized.status == UsageStatus::Done {
@@ -825,34 +811,31 @@ impl AttemptRunner {
             let mut tasks = self.cancel_tasks.lock().unwrap();
             while tasks.try_join_next().is_some() {}
         }
-        let aborted: Vec<_> = self
-            .progress
-            .jobs
+        let attempts: Vec<_> = self
+            .pending
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(_, state)| state.aborted && !state.ended)
-            .map(|(id, _)| id.clone())
+            .values()
+            .map(|value| value.job.attempt.clone())
             .collect();
-        for id in aborted {
-            // Explicit cancel already owns a reference if it is waiting for
-            // core to join. Only the deadline path can send from reaping.
-            let slot = self
-                .pending
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .and_then(|value| value.vendor_cancel.take());
-            self.complete(&id, slot).await?;
-            self.forget_tool_task(&id);
-            self.progress
-                .jobs
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .unwrap()
-                .ended = true;
+        for attempt in attempts {
+            self.clean_up(&attempt).await?;
         }
+        Ok(())
+    }
+
+    /// Finish an aborted attempt, or wait until the caller that has already
+    /// begun with it is done.
+    async fn clean_up(&self, attempt: &Arc<Attempt>) -> Result<(), Refusal> {
+        if attempt.progress() != Progress::Aborted {
+            return Ok(());
+        }
+        let Some(cleanup) = attempt.clean_up().await else {
+            return Ok(());
+        };
+        self.complete(attempt.job_id(), true).await?;
+        self.pending.lock().unwrap().remove(attempt.job_id());
+        cleanup.finish();
         Ok(())
     }
 
@@ -876,7 +859,7 @@ impl AttemptRunner {
             value.outcome = Some(result.clone());
             tool
         };
-        if self.complete(&job.job_id, None).await.is_err() {
+        if self.complete(&job.job_id, false).await.is_err() {
             if tool {
                 // Never publish an unaccounted success. Startup recovers the
                 // usage record from the durable start and the failure Jobs::finish commits.
@@ -892,12 +875,6 @@ impl AttemptRunner {
             std::future::pending::<()>().await;
         }
         result
-    }
-
-    fn forget_tool_task(&self, id: &str) {
-        if let Some(value) = self.pending.lock().unwrap().get_mut(id) {
-            value.tool = None;
-        }
     }
 
     /// The vendor address, and the trust period of the catalog that named it.
@@ -960,6 +937,16 @@ impl AttemptRunner {
             .permit_send(trust_id)
             .await
             .map_err(|error| engine_unavailable(error.reason()))
+    }
+
+    /// Nothing was sent, so the started attempt must leave no usage.
+    fn discard_unsent(&self, id: &str) -> Result<(), Failure> {
+        self.services
+            .usage
+            .discard_attempt(id)
+            .map_err(outcome::refusal)?;
+        self.pending.lock().unwrap().get_mut(id).unwrap().record = None;
+        Ok(())
     }
 
     async fn send(&self, job: &RunJob) -> Result<JobOutput, Failure> {
@@ -1203,14 +1190,16 @@ impl AttemptRunner {
                 .await
                 .map_err(outcome::refusal)?;
             if let Err(failure) = self.permit_send(trust_id.as_deref()).await {
-                // Nothing was sent, so the started attempt must leave no usage.
-                self.services
-                    .usage
-                    .discard_attempt(&job.job_id)
-                    .map_err(outcome::refusal)?;
-                let mut pending = self.pending.lock().unwrap();
-                pending.get_mut(&job.job_id).unwrap().record = None;
+                self.discard_unsent(&job.job_id)?;
                 return Err(failure);
+            }
+            // Routing and the catalog can take longer than the job has left.
+            if job
+                .deadline_at_ms
+                .is_some_and(|deadline| deadline <= self.services.clock.now_ms())
+            {
+                self.discard_unsent(&job.job_id)?;
+                return Err(deadline_exceeded());
             }
         }
         let duration = request.decoded_duration_ms;
@@ -1384,18 +1373,8 @@ impl AttemptRunner {
             .lock()
             .unwrap()
             .insert(job.job_id.clone(), Pending::new(&job, tool, vendor_cancel));
-        self.progress
-            .jobs
-            .lock()
-            .unwrap()
-            .insert(job.job_id.clone(), Activity::default());
-        let result = Tracked {
-            future: Box::pin(self.execute(&job)),
-            progress: self.progress.clone(),
-            job: job.job_id.clone(),
-        }
-        .await;
-        self.forget_tool_task(&job.job_id);
+        let result = self.execute(&job).await;
+        self.pending.lock().unwrap().remove(&job.job_id);
         result
     }
 }
@@ -1437,40 +1416,21 @@ impl JobRunner for AttemptRunner {
         self.run_job(job, Some(task)).await
     }
 
-    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+    async fn settle(&self, dispatched: &[Arc<Attempt>]) -> Vec<String> {
         loop {
-            let changed = self.progress.changed.notified();
             self.reap()
                 .await
                 .expect("attempt accounting requires recovery");
-            let paused = {
-                let jobs = self.progress.jobs.lock().unwrap();
-                if dispatched.iter().all(|id| {
-                    jobs.get(id)
-                        .is_some_and(|state| state.ended || state.paused)
-                }) {
-                    Some(
-                        dispatched
-                            .iter()
-                            .filter(|id| jobs.get(*id).is_some_and(|state| !state.ended))
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    None
-                }
-            };
-            if let Some(paused) = paused {
-                return paused;
+            let progress = Attempt::rest(dispatched).await;
+            if progress.contains(&Progress::Aborted) {
+                continue;
             }
-            changed.await;
+            return dispatched
+                .iter()
+                .zip(progress)
+                .filter(|(_, progress)| *progress == Progress::Paused)
+                .map(|(attempt, _)| attempt.job_id().to_owned())
+                .collect();
         }
-    }
-
-    fn joined(&self, job: &str) {
-        if let Some(value) = self.pending.lock().unwrap().get(job) {
-            value.joined.notify_one();
-        }
-        self.joined_jobs.lock().unwrap().insert(job.to_owned());
     }
 }

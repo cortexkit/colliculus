@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
+mod measure;
 mod pending_price;
 mod sweep;
 mod tool;
@@ -151,17 +152,20 @@ impl JobRunner for PausedRunner {
         self.changed.notify_waiters();
         std::future::pending().await
     }
-    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+    async fn settle(&self, dispatched: &[Arc<Attempt>]) -> Vec<String> {
         loop {
             let changed = self.changed.notified();
-            if dispatched.iter().all(|id| {
+            if dispatched.iter().all(|attempt| {
                 self.started
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|(started, _)| started == id)
+                    .any(|(started, _)| started == attempt.job_id())
             }) {
-                return dispatched.to_vec();
+                return dispatched
+                    .iter()
+                    .map(|attempt| attempt.job_id().to_owned())
+                    .collect();
             }
             changed.await;
         }
@@ -220,19 +224,23 @@ impl JobRunner for ControlledRunner {
             10,
         )))))
     }
-    async fn settle(&self, dispatched: &[String]) -> Vec<String> {
+    async fn settle(&self, dispatched: &[Arc<Attempt>]) -> Vec<String> {
         loop {
             let changed = self.changed.notified();
             let paused = {
                 let states = self.states.lock().unwrap();
                 dispatched
                     .iter()
-                    .all(|id| states.get(id).is_some_and(|state| *state != 1))
+                    .all(|attempt| {
+                        states
+                            .get(attempt.job_id())
+                            .is_some_and(|state| *state != 1)
+                    })
                     .then(|| {
                         dispatched
                             .iter()
-                            .filter(|id| states[*id] == 0)
-                            .cloned()
+                            .map(|attempt| attempt.job_id().to_owned())
+                            .filter(|id| states[id] == 0)
                             .collect()
                     })
             };
@@ -440,12 +448,161 @@ async fn dispatch_settle_and_status_ignore_synced_finished_payloads() {
     f.jobs.settle().await.unwrap();
     assert_eq!(f.status(&id).await.status, JobStatus::Running);
     assert_eq!(f.jobs.health(&Kind::Transcribe).unwrap().running, 1);
-    let error = f
+    let past = f
         .jobs
         .status("history", StatusRequest::new("past-0".into()))
         .await
-        .unwrap_err();
-    assert_eq!(error.code, "job_store_unavailable");
+        .unwrap();
+    assert_eq!(past.status, JobStatus::Done);
+}
+
+#[tokio::test]
+async fn only_a_job_that_starts_has_its_request_read() {
+    let f = Fixture::new(LaneOptions::default(), true);
+    let running = f.submit("running", Kind::Video, 0).await;
+    let mut waiting = request("waiting", Kind::Video, 0);
+    waiting.deadline_ms = Some(100);
+    let waiting = f.jobs.submit("alice", waiting).await.unwrap().job_id;
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE jobs SET request=json_set(request,'$.input','unreadable'),output='unreadable'",
+            [],
+        )
+        .unwrap();
+
+    f.jobs.settle().await.unwrap();
+    assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(100));
+    assert_eq!(
+        f.jobs.health(&Kind::Video),
+        Some(LaneHealth {
+            queued: 1,
+            running: 1
+        })
+    );
+    assert_eq!(f.status(&running).await.status, JobStatus::Running);
+    assert_eq!(f.status(&waiting).await.status, JobStatus::Queued);
+    let other = f.submit("other-lane", Kind::Image, 0).await;
+    assert_eq!(f.status(&other).await.status, JobStatus::Running);
+    f.jobs.shutdown().await.unwrap();
+}
+
+/// A long request lies between the columns before it and those after it, and
+/// SQLite walks through all of it to reach the latter.
+#[test]
+fn scheduling_and_status_queries_read_nothing_from_the_table_behind_the_request() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let store = f.store.lock().unwrap();
+    let connection = store.connection();
+    let table: i64 = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='jobs'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let request: i64 = connection
+        .query_row(
+            "SELECT cid FROM pragma_table_info('jobs') WHERE name='request'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for query in [LIVE, STATUS_BY_JOB, STATUS_BY_CALL, STATUS_BY_CLIENT_ID] {
+        let mut explain = connection.prepare(&format!("EXPLAIN {query}")).unwrap();
+        let unbound = vec![rusqlite::types::Null; explain.parameter_count()];
+        let steps: Vec<(String, i64, i64)> = explain
+            .query_map(rusqlite::params_from_iter(unbound), |row| {
+                Ok((row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let cursors: Vec<i64> = steps
+            .iter()
+            .filter(|(step, _, root)| step == "OpenRead" && *root == table)
+            .map(|(_, cursor, _)| *cursor)
+            .collect();
+        for (step, cursor, column) in &steps {
+            assert_ne!(step, "Function", "{query}");
+            assert!(
+                step != "Column" || !cursors.contains(cursor) || *column < request,
+                "{query}: column {column} of the table"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_pass_counts_the_slots_it_fills() {
+    let mut f = Fixture::new(
+        LaneOptions {
+            interactive_max_s: 1,
+            ..LaneOptions::default()
+        },
+        false,
+    );
+    for (id, kind, ms) in [
+        ("long-1", Kind::Transcribe, 2_000),
+        ("long-2", Kind::Transcribe, 2_000),
+        ("short-1", Kind::Transcribe, 100),
+        ("short-2", Kind::Transcribe, 100),
+        ("video-1", Kind::Video, 0),
+        ("video-2", Kind::Video, 0),
+    ] {
+        f.submit(id, kind, ms).await;
+    }
+    f.jobs = Jobs::new(
+        f.store.clone(),
+        f.clock.clone(),
+        f.engines.clone(),
+        f.options.clone(),
+        f.objects.clone(),
+        f.router.clone(),
+        Some(f.runner.clone()),
+    );
+    f.jobs.settle().await.unwrap();
+    let started: Vec<_> = f
+        .runner
+        .started
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, client)| client.clone())
+        .collect();
+    assert_eq!(started, ["short-1", "short-2", "long-1", "video-1"]);
+    f.jobs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_answers_with_the_end_that_was_stored_first() {
+    for status in ["done", "failed"] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let id = f.submit("job", Kind::Image, 0).await;
+        // The attempt stores its end after the cancel has looked the job up.
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TRIGGER attempt_first BEFORE UPDATE OF status ON jobs
+                     WHEN NEW.status='cancelled'
+                 BEGIN
+                     UPDATE jobs SET status='{status}',ended_at_ms=1 WHERE id=NEW.id;
+                     SELECT RAISE(IGNORE);
+                 END;"
+            ))
+            .unwrap();
+        let answer = f
+            .jobs
+            .cancel("alice", CancelRequest::new(id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(answer.status.as_str(), status);
+        assert_eq!(f.status(&id).await.status, answer.status);
+    }
 }
 
 #[tokio::test]
@@ -577,13 +734,70 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
     store.migrate(MIGRATIONS).unwrap();
     let (version, indexes, rows): (u32, u32, u32) = store.connection().query_row(
         "SELECT (SELECT max(version) FROM colliculus_migrations WHERE module='jobs'),
-                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry','jobs_finished')),
+                (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jobs_live','jobs_lane','jobs_status','jobs_pending_objects','tool_jobs_by_call','jobs_pending_budget_expiry','jobs_finished')),
                 (SELECT count(*) FROM jobs WHERE id='past-0' AND status='done'
                  AND caller_device IS NULL AND budget_request_id IS NULL AND budget_hold_id IS NULL)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (8, 5, 1));
+    assert_eq!((version, indexes, rows), (9, 6, 1));
+}
+
+#[test]
+fn a_job_that_an_older_version_wrote_has_its_scheduling_facts() {
+    let engine = |provider: &str, local| {
+        let engine = Engine::new(
+            Kind::Image,
+            provider.into(),
+            "model".into(),
+            local,
+            vec!["image/png".into()],
+            LatencyClass::Batch,
+        );
+        serde_json::to_string(&engine).unwrap()
+    };
+    let insert = |store: &Store, id: &str, engine: String, admission: Option<&str>| {
+        store
+            .connection()
+            .execute(
+                "INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,status,admission,origin)
+                 VALUES (?1,'alice',?1,?2,?3,7,0,'queued',?4,'operator_eval')",
+                params![
+                    id,
+                    serde_json::to_string(&request(id, Kind::Image, 0)).unwrap(),
+                    engine,
+                    admission
+                ],
+            )
+            .unwrap();
+    };
+    let mut store = Store::in_memory().unwrap();
+    store.migrate(&MIGRATIONS[..8]).unwrap();
+    let admission = r#"{"account":{"provider":"openai-platform"}}"#;
+    insert(&store, "before", engine("openai", false), Some(admission));
+    store.migrate(MIGRATIONS).unwrap();
+    // The older version can open the store again and write to it.
+    insert(&store, "after", engine("on-device", true), None);
+
+    let f = Fixture::with_store(store, LaneOptions::default(), false);
+    let rows: Vec<_> = f
+        .jobs
+        .live()
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            assert_eq!((row.kind, row.model.as_str()), (Kind::Image, "image"));
+            assert_eq!((row.evaluation, row.decoded_duration_ms), (true, Some(7)));
+            (row.job_id, row.account_provider, row.local)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("before".to_owned(), "openai-platform".to_owned(), false),
+            ("after".to_owned(), "on-device".to_owned(), true)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -628,7 +842,7 @@ async fn shared_facts_admit_new_engines_and_replay_jobs_after_removal() {
 fn persist_test_start(store: &Mutex<Store>, id: &str) {
     let mut store = store.lock().unwrap();
     let tx = store.transaction().unwrap();
-    crate::jobs::start_in_transaction(&tx, id).unwrap();
+    crate::jobs::start_in_transaction(&tx, id, 0).unwrap();
     tx.commit().unwrap();
 }
 
@@ -1459,6 +1673,21 @@ async fn deadline_timer_includes_queue_time_and_is_consumed() {
     );
     // Only the ended job's own deletion is left.
     assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(150 + DAY_MS));
+}
+
+#[tokio::test]
+async fn a_result_that_comes_at_the_deadline_is_late_even_before_the_timer_fires() {
+    for (now, expected) in [(99, None), (100, Some("deadline_exceeded"))] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let request = request("deadline", Kind::Transcribe, 10).with_deadline_ms(100);
+        let id = f.jobs.submit("alice", request).await.unwrap().job_id;
+        f.now(now);
+        f.jobs.finish(&id, Ok(output())).await.unwrap();
+        let failure = f.status(&id).await.failure;
+        assert_eq!(failure.map(|failure| failure.code).as_deref(), expected);
+        let result = f.jobs.result("alice", ResultRequest::new(id)).await;
+        assert_eq!(result.is_ok(), expected.is_none());
+    }
 }
 
 #[tokio::test]

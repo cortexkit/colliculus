@@ -122,15 +122,44 @@ async fn an_entry_that_the_feed_may_have_pruned_does_not_keep_its_job() {
     assert_eq!(f.count("usage_attempts"), 0);
 }
 
+struct Reader(Mutex<HashSetOfIds>);
+type HashSetOfIds = std::collections::HashSet<String>;
+impl JobReaders for Reader {
+    fn unread(&self, _: &rusqlite::Connection) -> Result<HashSetOfIds, Refusal> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+/// A media task handed the first file on, and the module stopped before it
+/// could let go of it. The task behind the second job isn't finished.
+#[tokio::test]
+async fn startup_lets_go_of_the_files_that_were_handed_on() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    f.jobs
+        .bind_readers(Arc::new(Reader(Mutex::new(["owed".into()].into()))));
+    let text = serde_json::to_string(&output()).unwrap();
+    for id in ["delivered", "owed"] {
+        seed(&f.store.lock().unwrap(), id, 0, &text);
+        f.execute(&format!(
+            "INSERT INTO tool_jobs VALUES ('{id}','call');
+             INSERT INTO object_ids VALUES ('{id}-file','alice','committed',0);
+             INSERT INTO object_values VALUES ('{id}-file','{{}}',0,0,NULL);
+             INSERT INTO object_job_references VALUES ('{id}-file','{id}',NULL);"
+        ));
+    }
+    f.now(60_000);
+    f.jobs.startup().await.unwrap();
+    assert_eq!(
+        f.objects.next_timer_ms().await.unwrap(),
+        Some(60_000 + 3_600_000)
+    );
+    f.objects.fire_timer(60_000 + 3_600_000).await.unwrap();
+    assert_eq!(f.count("object_values"), 1);
+    assert_eq!(f.count("object_values WHERE id='owed-file'"), 1);
+}
+
 #[tokio::test]
 async fn a_tool_job_waits_for_its_reader() {
-    struct Reader(Mutex<HashSetOfIds>);
-    type HashSetOfIds = std::collections::HashSet<String>;
-    impl JobReaders for Reader {
-        fn unread(&self, _: &rusqlite::Connection) -> Result<HashSetOfIds, Refusal> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-    }
     let f = Fixture::new(LaneOptions::default(), false);
     let reader = Arc::new(Reader(Mutex::new(["job".into()].into())));
     f.jobs.bind_readers(reader.clone());

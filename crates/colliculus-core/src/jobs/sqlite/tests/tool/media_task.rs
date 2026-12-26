@@ -118,11 +118,11 @@ async fn task_submissions_accept_all_four_media_inputs() {
             .await
             .unwrap()
             .job_id;
-        let row = f.jobs.lookup(TOOL_PRINCIPAL, &id).unwrap();
-        assert_eq!(row.run.request.kind, engine.kind);
-        assert_eq!(row.run.request.input, input);
+        let job = f.jobs.load(&id).unwrap().unwrap();
+        assert_eq!(job.request.kind, engine.kind);
+        assert_eq!(job.request.input, input);
         if engine.kind == Kind::Transcribe {
-            assert_eq!(row.run.decoded_duration_ms, Some(32));
+            assert_eq!(job.decoded_duration_ms, Some(32));
         }
         assert_eq!(budget_fields(&f, &id), (Some(TASK_REQUEST_ID.into()), None));
         assert_lookup(&f.jobs, client_id, &id, JobStatus::Queued, None);
@@ -271,7 +271,7 @@ async fn media_task_failed_insert_and_dropped_submit_do_not_release_spend() {
     }
     tokio::task::yield_now().await;
     assert!(jobs.lookup_tool_job(dropped_id).unwrap().is_none());
-    assert_eq!(jobs.live_rows().unwrap().len(), 1);
+    assert_eq!(jobs.live().unwrap().len(), 1);
     assert_eq!(
         budget_fields(&f, &first),
         (Some(TASK_REQUEST_ID.into()), None)
