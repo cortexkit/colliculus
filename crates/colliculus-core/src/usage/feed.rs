@@ -18,7 +18,7 @@ pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
 }
 
 /// Stores that tests set up only in part don't have the feed's row.
-fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
+pub(crate) fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_feed_identity')
                        WHERE name='unfinished_void')",
@@ -31,12 +31,11 @@ fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
 /// It may have been done and paid for since, by a program that worked on another
 /// copy of the store.
 pub(crate) fn unfinished_is_void(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(has_mark(conn)?
-        && conn.query_row(
-            "SELECT unfinished_void FROM usage_feed_identity WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )?)
+    conn.query_row(
+        "SELECT unfinished_void FROM usage_feed_identity WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )
 }
 
 pub(crate) fn void_unfinished(conn: &Connection) -> rusqlite::Result<()> {

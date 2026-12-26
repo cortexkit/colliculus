@@ -64,7 +64,7 @@ const REPORT_WAIT: Duration = Duration::from_millis(REPORT_WAIT_MS);
 /// from the describe its peer keeps current, and asks routing when it holds
 /// none yet: routing admitted the job, so it is up, and a report must not be
 /// skipped just because the describe asked for at startup had not landed. A
-/// tool call's route answers from the describe read when it was opened. Empty
+/// tool call's route answers from what was found out when it was opened. Empty
 /// when neither gives an answer in time.
 async fn offered(routing: &dyn RoutingService) -> Vec<String> {
     tokio::time::timeout(REPORT_WAIT, routing.capability_groups())

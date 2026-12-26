@@ -29,8 +29,8 @@ pub async fn read_result(
             if stored.bytes > WHOLE_MAX {
                 return Err(unreadable());
             }
-            // The store compares the owner and all facts, and the digest covers
-            // the bytes themselves.
+            // The store checks that the object belongs to this caller and has the
+            // type, length and digest named here. The bytes are hashed below.
             let (_, bytes) = objects
                 .resolve_input(principal, &stored, "output_object")
                 .await?;

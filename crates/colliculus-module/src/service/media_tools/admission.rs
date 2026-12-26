@@ -59,7 +59,8 @@ pub(super) const PEER_BOUND: Duration = Duration::from_secs(5);
 pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const CLEANUP_RETRY_MS: u64 = 30_000;
 /// How long to wait before asking routing for its engines a second time, if it
-/// refused for the moment without saying for how long. A Fonso waits meanwhile.
+/// refused for the moment without saying for how long. The agent's tool call is open
+/// meanwhile, so this is short.
 const CHOICES_RETRY_MS: u64 = 500;
 const RECONCILE_MAX_MS: u64 = 30 * 60 * 1000;
 const ARTIFACT_MAKER: &str = "artifact-module-maker/v1";

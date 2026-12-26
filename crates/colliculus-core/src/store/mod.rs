@@ -112,7 +112,12 @@ impl Store {
 
     /// Whether recovery must end the work that is unfinished in this store. The
     /// store can be an older copy of the one in which that work was done and paid.
-    pub fn unfinished_is_void(&self) -> StoreResult<bool> {
+    pub fn unfinished_is_void(&mut self) -> StoreResult<bool> {
+        if !feed::has_mark(&self.connection)? {
+            return Ok(false);
+        }
+        // This is what notices an older copy.
+        self.prepare_usage_feed()?;
         feed::unfinished_is_void(&self.connection)
     }
 
@@ -228,7 +233,7 @@ mod tests {
         assert!(!open(&[]).unfinished_is_void().unwrap());
         assert!(open(MIGRATIONS).unfinished_is_void().unwrap());
         // It holds until recovery has dealt with it.
-        let store = open(MIGRATIONS);
+        let mut store = open(MIGRATIONS);
         assert!(store.unfinished_is_void().unwrap());
         feed::unfinished_is_settled(store.connection()).unwrap();
         drop(store);

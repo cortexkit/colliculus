@@ -188,7 +188,7 @@ impl MediaTools {
             .and_then(|request| request.max_cost_nanos);
         let engine = binding.engine.clone();
         let catalog = self.catalog.clone();
-        Ok(Arc::new(move || {
+        Ok(Arc::new(move || -> Result<(), Code> {
             if !priced {
                 return Ok(());
             }
@@ -772,7 +772,7 @@ mod tests {
         usage::{Usage, UsageService},
     };
     use cortexkit_role_budget::{
-        ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest,
+        MediaSpend, MediaUse, ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest,
     };
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
@@ -1394,11 +1394,19 @@ mod tests {
             let mut asked = f.seed(&tools, 1);
             asked.status = Status::WaitingApproval;
             asked.priced = true;
-            asked.verdict_request = Some(VerdictRequest::new(
-                &asked.id,
-                cortexkit_role_budget::Kind::Media,
-                10,
-            ));
+            let spend = MediaSpend::new(
+                MediaKind::Image.budget_kind(),
+                MediaUse::Alfonso,
+                "fixture",
+                "example",
+                "1 image",
+            );
+            asked.verdict_request = Some(
+                VerdictRequest::new(&asked.id, cortexkit_role_budget::Kind::Media, 10)
+                    .with_max_cost_nanos(10)
+                    .with_agent_id("fixture-agent")
+                    .with_media(spend),
+            );
             asked.next_reask_at_ms = Some(0);
             tools.save_task(&mut asked).unwrap();
             drop((f, tools));

@@ -1590,8 +1590,6 @@ impl JobService for Jobs {
         let _gate = self.0.gate.lock().await;
         let void = {
             let mut store = self.0.store.lock().map_err(|_| storage())?;
-            // This is what notices an older copy of the store.
-            store.prepare_usage_feed().map_err(db)?;
             store.unfinished_is_void().map_err(db)?
         };
         if self.0.budget.enabled() {
