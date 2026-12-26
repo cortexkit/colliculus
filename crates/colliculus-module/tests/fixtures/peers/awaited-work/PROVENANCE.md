@@ -1,1 +1,0 @@
-Source: published crate `cortexkit-role-agent-orchestrator` 0.3.0, `test-vectors/awaited-work-v1/`. These are the contract's own vectors. Replace them with prefrontal's real-handler samples when ALF tags them.

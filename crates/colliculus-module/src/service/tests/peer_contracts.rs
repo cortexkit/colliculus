@@ -74,34 +74,6 @@ fn spending_tracker_media_decoder_preserves_filed_approval_ids() {
     assert_eq!(ask.approval.unwrap().elicitation_id, "el_2");
 }
 
-#[test]
-fn routing_media_choices_samples_decode_and_match_their_requests() {
-    let vectors: Value =
-        serde_json::from_slice(peer_sample!("route-media-choices/route-media-choices.json"))
-            .unwrap();
-    let requests = vectors["requests"].as_array().unwrap();
-    let answers = vectors["answers"].as_array().unwrap();
-    assert_eq!(answers.len(), 3);
-    for case in answers {
-        let request = requests
-            .iter()
-            .find(|r| r["name"] == case["request"])
-            .unwrap();
-        let request: MediaChoicesRequest = parse_media_choices_request(&request["params"]).unwrap();
-        let answer: MediaChoicesAnswer = serde_json::from_value(case["answer"].clone()).unwrap();
-        check_media_choices(&request, &answer).unwrap();
-    }
-    let refused = vectors["refused"].as_array().unwrap();
-    assert!(!refused.is_empty());
-    for case in refused {
-        let refusal = parse_media_choices_request(&case["params"]).unwrap_err();
-        assert_eq!(
-            refusal.code.as_str(),
-            case["refusal"]["code"].as_str().unwrap()
-        );
-    }
-}
-
 /// Routing's real handler, recorded byte for byte. Each reply must decode,
 /// pass the contract check against its own request, and project into the
 /// tool listing without a catalog (the listing then shows no estimates).
@@ -193,42 +165,6 @@ fn media_choices_requests_and_reply_bodies_match_what_routing_serves() {
     }
 }
 
-#[test]
-fn awaited_work_samples_decode_all_operations_and_preserve_card_ids() {
-    let requests: Value =
-        serde_json::from_slice(peer_sample!("awaited-work/requests.json")).unwrap();
-    let decode_request = |sample: &Value| {
-        let request: Request = serde_json::from_value(sample.clone()).unwrap();
-        request.validate().unwrap();
-        request
-    };
-    let methods: Vec<_> = requests["valid"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|sample| decode_request(sample).method())
-        .collect();
-    assert_eq!(methods, cortexkit_role_agent_orchestrator::REQUIRED_OPS);
-    assert!(matches!(
-        decode_request(&requests["open_card_id"]),
-        Request::Open(params) if params.card_id.as_deref() == Some("card!7~")
-    ));
-    assert!(matches!(
-        decode_request(&requests["progress_card_id"]),
-        Request::Progress(params) if params.card_id.as_deref() == Some("card!7~")
-    ));
-
-    let replies: Value = serde_json::from_slice(peer_sample!("awaited-work/replies.json")).unwrap();
-    let items: Vec<ItemReply> = serde_json::from_value(replies["item"].clone()).unwrap();
-    let sync: Vec<SyncReply> = serde_json::from_value(replies["sync"].clone()).unwrap();
-    let list: Vec<ListReply> = serde_json::from_value(replies["list"].clone()).unwrap();
-    assert!(items
-        .iter()
-        .any(|entry| entry.item.card_id.as_deref() == Some("card!7~")));
-    assert_eq!(sync[0].lost, ["work!42~"]);
-    assert_eq!(list[0].items[0].key, "work!42~");
-}
-
 /// Prefrontal's real handler (tag `awaited-work-v1.0`), recorded byte for byte:
 /// every request decodes and validates, and every reply decodes as the type
 /// Voice and Media reads for that operation, keeping `card_id` where served.
@@ -268,4 +204,10 @@ fn awaited_work_served_samples_decode_with_the_pinned_contract() {
             None
         ]
     );
+}
+
+#[test]
+fn awaited_work_sync_reply_preserves_lost_keys() {
+    let reply: SyncReply = serde_json::from_str(r#"{"lost":["work!42~"],"unknown":[]}"#).unwrap();
+    assert_eq!(reply.lost, ["work!42~"]);
 }

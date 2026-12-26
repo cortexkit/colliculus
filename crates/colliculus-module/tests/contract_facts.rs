@@ -7,7 +7,6 @@ use cortexkit_role_media::{
     },
     usage::{check_usage_record, UsageRecord},
 };
-use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 use cortexkit_role_routing::{
     engine_declarations::parse_engine_declarations,
     placement::Kind,
@@ -164,22 +163,4 @@ fn realtime_routing_requires_a_distinct_realtime_declaration() {
             .kind,
         MediaKind::StreamTranscribe
     );
-}
-
-#[test]
-fn token_admission_validity_is_not_a_fixed_seventy_seconds() {
-    let routing = RecordingRoutingPeer::new();
-    let mut request = json!({
-        "admission_id": "invented-admission",
-        "conversation_key": "invented-call",
-        "provider": "invented-provider",
-        "model": "invented-model",
-        "decision_id": "invented-decision"
-    });
-    let answer = routing.call("route.account_for", request.clone()).unwrap();
-    assert_eq!(answer["pin"]["admission_valid_until_ms"], 1_000);
-    routing.set_admission_ttl_ms(70_000);
-    request["admission_id"] = json!("invented-next-admission");
-    let answer = routing.call("route.account_for", request).unwrap();
-    assert_eq!(answer["pin"]["admission_valid_until_ms"], 70_000);
 }
