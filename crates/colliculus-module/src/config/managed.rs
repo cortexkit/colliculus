@@ -37,13 +37,16 @@ impl<T> Default for Applied<T> {
 }
 
 impl<T> Applied<T> {
+    /// Every error returned here means that a person has to change the settings.
+    /// `boot` can't return an error, so its caller has to end the program instead
+    /// when the services fail for another reason.
     pub(crate) async fn apply<F>(
         &self,
         view: ConfigView,
         boot: impl FnOnce(Config) -> F,
     ) -> Result<(), Vec<String>>
     where
-        F: Future<Output = Result<T, String>>,
+        F: Future<Output = T>,
     {
         if view.project_id.is_some()
             || view
@@ -61,11 +64,11 @@ impl<T> Applied<T> {
             validate_document(&view.effective, "colliculus").map_err(|refusal| refusal.reasons)?;
         let (running, _) = self
             .running
-            .get_or_try_init(|| async {
-                let services = boot(config.clone()).await.map_err(|reason| vec![reason])?;
-                Ok::<_, Vec<String>>((config.clone(), services))
+            .get_or_init(|| async {
+                let services = boot(config.clone()).await;
+                (config.clone(), services)
             })
-            .await?;
+            .await;
         if running != &config {
             return Err(vec![
                 "Settings changed; restart Voice and Media to apply them".into(),

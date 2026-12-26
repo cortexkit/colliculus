@@ -599,10 +599,7 @@ async fn apply_builds_once_and_preserves_running_services_on_bad_or_changed_view
     assert!(active.get().is_none());
 
     active
-        .apply(
-            initial.clone(),
-            |config| async move { Ok(config.queue_depth) },
-        )
+        .apply(initial.clone(), |config| async move { config.queue_depth })
         .await
         .unwrap();
     assert_eq!(active.wait().await, &7);

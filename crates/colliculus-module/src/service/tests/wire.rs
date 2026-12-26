@@ -40,9 +40,22 @@ async fn serve_handler(
     tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
     Frame,
 ) {
+    serve_module(handler.manifest().unwrap(), handler, ops, &[]).await
+}
+
+async fn serve_module(
+    manifest: subc_protocol::manifest::ModuleManifest,
+    handler: impl ModuleHandler,
+    ops: &[&str],
+    capabilities: &[&str],
+) -> (
+    subc_client_rs::ModuleHandle,
+    TcpStream,
+    tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+    Frame,
+) {
     use subc_client_rs::ServeOptions;
     let daemon = Daemon::new().await;
-    let manifest = handler.manifest().unwrap();
     let connecting = tokio::spawn({
         let path = daemon.path.clone();
         async move {
@@ -57,7 +70,7 @@ async fn serve_handler(
     let hello = read_frame(&mut stream).await;
     assert_eq!(hello.header.ty, FrameType::Hello);
     write_frame(&mut stream, FrameType::HelloAck, 0, hello.header.corr, json!({
-        "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":ops, "subc_capabilities":[],
+        "negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":ops, "subc_capabilities":capabilities,
     })).await;
     let (handle, serving) = connecting.await.unwrap();
     (handle, stream, tokio::spawn(serving), hello)
@@ -299,8 +312,8 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
             handler
                 .recover_managed(handle, &publisher, &catalog)
                 .await
-                .map_err(|error| error.message)?;
-            Ok(handler)
+                .unwrap();
+            handler
         },
     );
     tokio::pin!(startup);
@@ -1560,18 +1573,20 @@ async fn supervised_child() {
     let Ok(mode) = std::env::var("COLLICULUS_SERVICE_CHILD") else {
         return;
     };
-    if matches!(mode.as_str(), "real" | "real-no-gate") {
+    if matches!(mode.as_str(), "real" | "real-no-gate" | "real-broken-store") {
         use colliculus_core::clock::{Clock, SystemClock};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let result = lifecycle::startup(SystemClock.now_ms()).await;
-        if mode == "real-no-gate" {
-            assert_eq!(
+        match mode.as_str() {
+            "real-no-gate" => assert_eq!(
                 result.unwrap_err().message,
                 "daemon is missing config.gate; upgrade the CortexKit daemon"
-            );
-        } else {
-            result.unwrap();
+            ),
+            "real-broken-store" => {
+                assert_eq!(result.unwrap_err().code, "job_store_unavailable");
+            }
+            _ => result.unwrap(),
         }
         return;
     }
@@ -1641,11 +1656,175 @@ async fn supervised_startup_refuses_a_daemon_without_config_gate() {
     exit_success(&mut child).await;
 }
 
+/// Registers a module that can't start yet, on a daemon with managed settings.
+/// The task ends when the module gives up, with its reason.
+async fn serve_unstarted() -> (
+    TcpStream,
+    tokio::task::JoinHandle<cortexkit_role_media::errors::Refusal>,
+) {
+    let module =
+        lifecycle::ManagedHandler::new("target/scratch".into(), "colliculus-fixture".into());
+    let (handle, stream, _serving, _) = serve_module(
+        super::super::manifest().unwrap(),
+        module.clone(),
+        &[],
+        &["config.gate"],
+    )
+    .await;
+    let ended = tokio::spawn(async move { module.cannot_start(&handle).await });
+    (stream, ended)
+}
+
+/// Reads the next frame, which must be this settings request, and returns the
+/// number its answer needs.
+async fn settings_request(stream: &mut TcpStream, op: &str) -> u64 {
+    let request = read_frame(stream).await;
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["op"], op);
+    request.header.corr
+}
+
+async fn accept_declaration(stream: &mut TcpStream) {
+    let corr = settings_request(stream, "config.declare").await;
+    let body = json!({"op":"config.declare"});
+    write_frame(stream, FrameType::Response, 0, corr, body).await;
+}
+
+async fn answer_settings(stream: &mut TcpStream, corr: u64, effective: Value) {
+    use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView};
+    let view = ConfigView::new(
+        1,
+        effective,
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    let body = json!(ConfigGetReply::new(Some(view), None));
+    write_frame(stream, FrameType::Response, 0, corr, body).await;
+}
+
+async fn refuse_until_approved(stream: &mut TcpStream, corr: u64) {
+    let body = json!({"code":"config_gated", "message":"invented approval pending"});
+    write_frame(stream, FrameType::Error, 0, corr, body).await;
+}
+
+async fn announce_changed_settings(stream: &mut TcpStream) {
+    let body = json!({"op":"config.changed", "generation":2, "fields":[]});
+    write_frame(stream, FrameType::Push, 0, 0, body).await;
+}
+
+/// What the module says it waits for. By the second answer it has also dealt with
+/// whatever arrived or came due before the first question.
+async fn waits_for(stream: &mut TcpStream) -> Value {
+    health(stream).await;
+    let report = health(stream).await;
+    assert_eq!(report["summary"], "Starting up");
+    report["detail"].clone()
+}
+
+/// Moves the clock ahead at once. A clock that stays paused would also run ahead
+/// while a socket is being waited for, and so time out healthy requests.
+async fn skip(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn startup_asks_again_when_the_settings_question_got_no_answer() {
+    let (mut stream, ended) = serve_unstarted().await;
+    accept_declaration(&mut stream).await;
+    settings_request(&mut stream, "config.get").await;
+    // The SDK gives up on the question after ten seconds.
+    skip(Duration::from_secs(11)).await;
+    assert_eq!(
+        waits_for(&mut stream).await,
+        "Waiting for the CortexKit service to answer"
+    );
+    skip(lifecycle::ASK_AGAIN_AFTER).await;
+    let again = settings_request(&mut stream, "config.get").await;
+    answer_settings(&mut stream, again, json!({})).await;
+    assert_eq!(waits_for(&mut stream).await, "Waiting for startup recovery");
+    // With the settings there, nothing is asked and nothing gives up any more.
+    skip(Duration::from_secs(600)).await;
+    waits_for(&mut stream).await;
+    assert!(!ended.is_finished());
+}
+
+#[tokio::test]
+async fn startup_gives_up_with_the_reason_when_the_declaration_stays_refused() {
+    let (mut stream, ended) = serve_unstarted().await;
+    for asked in 1..=lifecycle::UNANSWERED_LIMIT {
+        // The SDK declares only once per connection; after that it can only ask.
+        let op = if asked == 1 {
+            "config.declare"
+        } else {
+            "config.get"
+        };
+        let corr = settings_request(&mut stream, op).await;
+        assert!(!ended.is_finished());
+        write_frame(
+            &mut stream,
+            FrameType::Error,
+            0,
+            corr,
+            json!({"code":"declaration_refused", "message":"invented schema fault"}),
+        )
+        .await;
+        if asked < lifecycle::UNANSWERED_LIMIT {
+            assert_eq!(
+                waits_for(&mut stream).await,
+                "Waiting for the CortexKit service to answer"
+            );
+            skip(lifecycle::ASK_AGAIN_AFTER).await;
+        }
+    }
+    let reason = timeout(Duration::from_secs(5), ended)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    assert!(
+        reason.contains("declaration_refused: invented schema fault"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn startup_waits_for_a_person_to_approve_or_correct_the_settings() {
+    let (mut stream, ended) = serve_unstarted().await;
+    accept_declaration(&mut stream).await;
+    for unusable in [false, true] {
+        let get = settings_request(&mut stream, "config.get").await;
+        if unusable {
+            answer_settings(&mut stream, get, json!({"queue_depth":0})).await;
+        } else {
+            refuse_until_approved(&mut stream, get).await;
+        }
+        assert_eq!(waits_for(&mut stream).await, "Waiting for settings");
+        // A question sent meanwhile would be read here instead of the health report.
+        skip(Duration::from_secs(600)).await;
+        assert_eq!(waits_for(&mut stream).await, "Waiting for settings");
+        assert!(!ended.is_finished());
+        announce_changed_settings(&mut stream).await;
+    }
+    let get = settings_request(&mut stream, "config.get").await;
+    answer_settings(&mut stream, get, json!({})).await;
+    assert_eq!(waits_for(&mut stream).await, "Waiting for startup recovery");
+}
+
 #[tokio::test]
 async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
-    use subc_client_rs::config::{
-        ConfigDeclareRequest, ConfigGetReply, ConfigStatus, ConfigView, Schema,
-    };
+    supervised_startup(false).await;
+}
+
+#[tokio::test]
+async fn supervised_startup_builds_its_services_once_the_settings_are_approved() {
+    supervised_startup(true).await;
+}
+
+async fn supervised_startup(approval_pending: bool) {
+    use subc_client_rs::config::{ConfigDeclareRequest, Schema};
 
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("real").await;
@@ -1696,23 +1875,16 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
         serde_json::from_slice::<Value>(&early_bind.body).unwrap()["code"],
         "not_ready"
     );
+    let get = if approval_pending {
+        refuse_until_approved(&mut module, get.header.corr).await;
+        announce_changed_settings(&mut module).await;
+        settings_request(&mut module, "config.get").await
+    } else {
+        get.header.corr
+    };
     let mut effective = schema.defaults();
     effective["realtime_concurrency"] = json!(9);
-    let view = ConfigView::new(
-        1,
-        effective,
-        Default::default(),
-        vec![],
-        ConfigStatus::Active,
-    );
-    write_frame(
-        &mut module,
-        FrameType::Response,
-        0,
-        get.header.corr,
-        json!(ConfigGetReply::new(Some(view), None)),
-    )
-    .await;
+    answer_settings(&mut module, get, effective).await;
     let open = read_startup_routing_frame(&mut consumer).await;
     let body: Value = serde_json::from_slice(&open.body).unwrap();
     assert_eq!(body["target"]["module_id"], "striatum");
@@ -1804,49 +1976,49 @@ async fn supervised_startup_builds_real_durable_services_instead_of_stubs() {
     exit_success(&mut child).await;
 }
 
+/// Registers the module and gives it its default settings.
+async fn register_with_settings(module: &mut TcpStream) {
+    let hello = read_frame(module).await;
+    write_frame(module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
+    accept_declaration(module).await;
+    let get = settings_request(module, "config.get").await;
+    answer_settings(module, get, json!({})).await;
+}
+
 /// The settings arrive while the module still connects to the others. When that
 /// fails, waiting for it must not keep the module alive.
 #[tokio::test]
 async fn supervised_startup_stops_when_the_other_modules_cant_be_reached() {
-    use subc_client_rs::config::{
-        ConfigDeclareRequest, ConfigGetReply, ConfigStatus, ConfigView, Schema,
-    };
-
     let daemon = Daemon::new().await;
     let mut child = daemon.spawn("real").await;
     let (mut module, _) = daemon.accept().await;
-    let hello = read_frame(&mut module).await;
-    write_frame(&mut module, FrameType::HelloAck, 0, hello.header.corr, json!({"negotiated_ver":subc_protocol::PROTOCOL_VERSION, "subc_ops":[], "subc_capabilities":["config.gate"]})).await;
-    let declare = read_frame(&mut module).await;
-    let declaration: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
-    let settings = Schema::new(declaration.schema).unwrap().defaults();
-    write_frame(
-        &mut module,
-        FrameType::Response,
-        0,
-        declare.header.corr,
-        json!({"op":"config.declare"}),
-    )
-    .await;
-    let get = read_frame(&mut module).await;
-    let view = ConfigView::new(
-        1,
-        settings,
-        Default::default(),
-        vec![],
-        ConfigStatus::Active,
-    );
-    write_frame(
-        &mut module,
-        FrameType::Response,
-        0,
-        get.header.corr,
-        json!(ConfigGetReply::new(Some(view), None)),
-    )
-    .await;
+    register_with_settings(&mut module).await;
     // The second connection opens, but nobody answers on it.
     let status = timeout(Duration::from_secs(30), child.wait()).await;
     assert!(!status.expect("the module must stop").unwrap().success());
+}
+
+/// The daemon restarts a program that ended, but not one that says it is degraded.
+#[tokio::test]
+async fn supervised_startup_ends_with_the_error_when_recovery_fails() {
+    let daemon = Daemon::new().await;
+    let mut child = daemon.spawn("real-broken-store").await;
+    let (mut module, _) = daemon.accept().await;
+    // The module opened and migrated its store before it connected. Recovery is the
+    // first to read this table.
+    let store = daemon
+        .directory
+        .path()
+        .join("data/cortexkit/colliculus/media.sqlite");
+    rusqlite::Connection::open(store)
+        .unwrap()
+        .execute_batch("DROP TABLE tool_jobs")
+        .unwrap();
+    register_with_settings(&mut module).await;
+    let _consumer = accept_without_vault(&daemon).await;
+    // The child checks the error itself and then exits successfully.
+    let status = timeout(Duration::from_secs(30), child.wait()).await;
+    assert!(status.expect("the module must stop").unwrap().success());
 }
 
 #[cfg(unix)]

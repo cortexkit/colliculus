@@ -19,13 +19,13 @@ use cortexkit_role_media::errors::Refusal;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use subc_client_rs::{
     config::{
-        ConfigDeclareRequest, ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView,
-        CONFIG_GATE_CAPABILITY,
+        ConfigDeclareRequest, ConfigError, ConfigReviewReply, ConfigReviewRequest, ConfigState,
+        ConfigView, CONFIG_GATE_CAPABILITY,
     },
     consumer::{CallOptions, ConsumerOptions, SubcConsumer},
     BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandle, ModuleHandler,
@@ -158,13 +158,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     )?;
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
-    let module = ManagedHandler(Arc::new(Registration {
-        config_home,
-        module_id,
-        boot: watch::Sender::new(None),
-        handle: OnceLock::new(),
-        applied: Applied::default(),
-    }));
+    let module = ManagedHandler::new(config_home, module_id);
     let launch = Launch {
         connection,
         options,
@@ -174,7 +168,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     };
     let result = serve_managed(manifest, module.clone(), launch).await;
     let boot = module.0.boot.borrow().clone();
-    if let Some(Ok(boot)) = boot {
+    if let Some(boot) = boot {
         boot.consumer.close().await;
     }
     result
@@ -190,6 +184,7 @@ struct Launch {
 }
 
 struct Bootstrap {
+    handle: ModuleHandle,
     consumer: Arc<SubcConsumer>,
     options: CallOptions,
     bus: Arc<crate::peers::bus::BusSession>,
@@ -211,7 +206,7 @@ impl Bootstrap {
     /// Connects to the other modules, reads which engines can run and declares them.
     /// The caller keeps polling the module's own connection meanwhile: the daemon's
     /// proof for this one comes over it.
-    async fn connect(launch: Launch, handle: &ModuleHandle) -> Result<Self, Refusal> {
+    async fn connect(launch: Launch, handle: ModuleHandle) -> Result<Self, Refusal> {
         let Launch {
             connection,
             options,
@@ -254,6 +249,7 @@ impl Bootstrap {
         sets.initialize().await?;
         let declared = sets.declare().await?;
         Ok(Self {
+            handle,
             consumer,
             options,
             bus,
@@ -267,8 +263,9 @@ impl Bootstrap {
         })
     }
 
-    fn assemble(&self, config: Config, handle: &ModuleHandle) -> Result<Running, Refusal> {
+    fn assemble(&self, config: Config) -> Result<Running, Refusal> {
         let Self {
+            handle,
             consumer,
             options,
             bus,
@@ -396,29 +393,110 @@ impl Bootstrap {
     }
 }
 
+/// How long the module waits before it asks for its settings again.
+pub(super) const ASK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// How many questions for the settings may go wrong in a row before the module
+/// ends. The SDK declares the settings once per connection and doesn't say
+/// whether the declaration or a later question failed. After a refused
+/// declaration every further question on this connection can fail as well, and
+/// only a restart declares again. Five give a busy daemon about twenty seconds
+/// when it refuses, and over a minute when it doesn't answer at all.
+pub(super) const UNANSWERED_LIMIT: u32 = 5;
+
+/// What the start waits for until the services run.
+enum Start {
+    /// The settings are declared, and the daemon hasn't answered yet.
+    Asked,
+    /// The daemon's answer was missing or useless this many times in a row.
+    Unanswered { failures: u32, reason: String },
+    /// The daemon answered, but without settings the module can use: a person has
+    /// to approve or correct them. The daemon says when they change.
+    Settings,
+    /// The settings are good, and the services are being built from them.
+    Recovery,
+    /// The services could not be built or recovered.
+    Failed(Refusal),
+}
+
 struct Registration {
     config_home: PathBuf,
     module_id: String,
-    boot: watch::Sender<Option<Result<Arc<Bootstrap>, String>>>,
-    handle: OnceLock<ModuleHandle>,
+    boot: watch::Sender<Option<Arc<Bootstrap>>>,
+    start: watch::Sender<Start>,
     applied: Applied<Running>,
 }
 
 impl Registration {
-    /// Waits for the connections to the other modules. If they can't be made, the
-    /// module stops, and the error keeps nothing waiting for them.
-    async fn boot(&self) -> Result<Arc<Bootstrap>, String> {
+    /// Waits for the connections to the other modules. If they can't be made, this
+    /// never returns: the module stops then, and the SDK drops whoever waits here.
+    async fn boot(&self) -> Arc<Bootstrap> {
         let mut boot = self.boot.subscribe();
         let ready = boot.wait_for(Option::is_some).await;
         let ready = ready.expect("the sender belongs to this registration");
         ready.clone().expect("waited until it was there")
+    }
+
+    async fn run(&self, config: Config) -> Result<Running, Refusal> {
+        let boot = self.boot().await;
+        let running = boot.assemble(config)?;
+        running
+            .handler
+            .recover_managed(boot.handle.clone(), &boot.publisher, &boot.declared)
+            .await?;
+        Ok(running)
     }
 }
 
 // The daemon sends the settings view only after registration. Until it arrives
 // and the services built from it recover, there is no media handler to delegate to.
 #[derive(Clone)]
-struct ManagedHandler(Arc<Registration>);
+pub(super) struct ManagedHandler(Arc<Registration>);
+
+impl ManagedHandler {
+    pub(super) fn new(config_home: PathBuf, module_id: String) -> Self {
+        Self(Arc::new(Registration {
+            config_home,
+            module_id,
+            boot: watch::Sender::new(None),
+            start: watch::Sender::new(Start::Asked),
+            applied: Applied::default(),
+        }))
+    }
+
+    /// Asks for the settings again while the daemon doesn't answer, because the SDK
+    /// asks again only when they change. Returns only when this process can't start
+    /// any more. The daemon doesn't restart a module that says it is degraded, so
+    /// the caller ends the program, and the daemon starts it anew.
+    pub(super) async fn cannot_start(&self, handle: &ModuleHandle) -> Refusal {
+        let mut start = self.0.start.subscribe();
+        loop {
+            let unanswered = match &*start.borrow_and_update() {
+                Start::Failed(error) => return error.clone(),
+                Start::Unanswered { failures, reason } if *failures >= UNANSWERED_LIMIT => {
+                    return internal_error(&format!(
+                        "the CortexKit service gave no settings after {failures} tries: {reason}"
+                    ));
+                }
+                Start::Unanswered { .. } => true,
+                Start::Asked | Start::Settings | Start::Recovery => false,
+            };
+            let ask_again = async {
+                if unanswered {
+                    tokio::time::sleep(ASK_AGAIN_AFTER).await;
+                    // This fails only when the connection is closing. Then the
+                    // module ends, or its next connection declares and asks anew.
+                    handle.refresh_config();
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = start.changed() => {},
+                () = ask_again => {},
+            }
+        }
+    }
+}
 
 #[async_trait]
 impl ModuleHandler for ManagedHandler {
@@ -431,20 +509,21 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
-        self.0
+        let registration = &self.0;
+        registration
             .applied
             .apply(view, |config| async move {
-                let handle = self.0.handle.get().ok_or("missing module handle")?;
-                let boot = self.0.boot().await?;
-                let running = boot
-                    .assemble(config, handle)
-                    .map_err(|error| error.message)?;
-                running
-                    .handler
-                    .recover_managed(handle.clone(), &boot.publisher, &boot.declared)
-                    .await
-                    .map_err(|error| error.message)?;
-                Ok(running)
+                registration.start.send_replace(Start::Recovery);
+                match registration.run(config).await {
+                    Ok(running) => running,
+                    Err(error) => {
+                        // Nothing is wrong with the settings, so the daemon must not
+                        // hear that they failed. The module ends with this error
+                        // instead, and that drops the wait here.
+                        registration.start.send_replace(Start::Failed(error));
+                        std::future::pending().await
+                    }
+                }
             })
             .await
     }
@@ -459,6 +538,24 @@ impl ModuleHandler for ManagedHandler {
                 "Voice and Media settings were not applied"
             );
         }
+        self.0.start.send_replace(Start::Settings);
+    }
+
+    async fn on_config_error(&self, error: ConfigError) {
+        tracing::warn!(%error, "module configuration request failed");
+        if self.0.applied.get().is_some() {
+            return;
+        }
+        self.0.start.send_modify(|start| {
+            let earlier = match start {
+                Start::Unanswered { failures, .. } => *failures,
+                _ => 0,
+            };
+            *start = Start::Unanswered {
+                failures: earlier + 1,
+                reason: error.to_string(),
+            };
+        });
     }
 
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
@@ -480,7 +577,16 @@ impl ModuleHandler for ManagedHandler {
             None => HealthReport {
                 status: HealthStatus::Degraded,
                 summary: Some("Starting up".into()),
-                detail: Some("Waiting for settings and startup recovery".into()),
+                detail: Some(
+                    match &*self.0.start.borrow() {
+                        Start::Asked | Start::Unanswered { .. } => {
+                            "Waiting for the CortexKit service to answer"
+                        }
+                        Start::Settings => "Waiting for settings",
+                        Start::Recovery | Start::Failed(_) => "Waiting for startup recovery",
+                    }
+                    .into(),
+                ),
                 metrics: None,
             },
         }
@@ -526,17 +632,20 @@ async fn serve_managed(
             "daemon is missing config.gate; upgrade the CortexKit daemon",
         ));
     }
-    let _ = module.0.handle.set(handle.clone());
+    let started = async {
+        let boot = Arc::new(Bootstrap::connect(launch, handle.clone()).await?);
+        module.0.boot.send_replace(Some(boot.clone()));
+        tokio::select! {
+            result = drive(&module.0) => result,
+            () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => Ok(()),
+        }
+    };
     let result = tokio::select! {
         result = &mut serving => result.map_err(connection_failed),
         result = async {
-            let boot = Bootstrap::connect(launch, &handle).await.map(Arc::new);
-            let known = boot.as_ref().map(Arc::clone).map_err(|error| error.message.clone());
-            module.0.boot.send_replace(Some(known));
-            let boot = boot?;
             tokio::select! {
-                result = drive(&module.0) => result,
-                () = super::bus::connect(boot.bus.clone(), boot.consumer.clone(), &SystemClock) => Ok(()),
+                result = started => result,
+                error = module.cannot_start(&handle) => Err(error),
             }
         } => {
             stop.stop();
