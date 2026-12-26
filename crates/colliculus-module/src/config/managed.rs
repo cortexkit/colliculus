@@ -11,6 +11,7 @@ use subc_client_rs::config::{
     ConfigStatus, ConfigView, FieldChange, Layer, LayerValue, RecordedValue, Schema,
     ValidationContext,
 };
+use subc_config::{Refusal, RefusalRule};
 use tokio::sync::{Notify, OnceCell};
 
 pub(crate) fn declaration(config_home: &Path) -> ConfigDeclareRequest {
@@ -107,19 +108,10 @@ pub(super) fn validate_with_schema(
     schema
         .validate_layer(Layer::User, value, &ValidationContext::new(module_id, None))
         .map_err(|refusal| {
-            let path = refusal.path;
-            // The first path segment may be an unrecognized key supplied by the user.
-            let field = path
-                .split('/')
-                .nth(1)
-                .filter(|key| schema.normalized()["properties"].get(*key).is_some());
-            let reason = field.map_or_else(
-                || "Settings do not match the schema".into(),
-                |key| format!("/{key}: value does not match the settings schema"),
-            );
-            ConfigReviewRefusal::new("value_invalid", vec![path], vec![reason])
+            let reason = reason(&refusal);
+            ConfigReviewRefusal::new("value_invalid", vec![refusal.path], vec![reason])
         })?;
-    Config::from_document(value).map_err(|_| {
+    Config::from_document(value).map_err(|error| {
         // A supplied transcription rule must have both fields, even when the schema could fill defaults.
         let paths = value["privacy"]
             .as_object()
@@ -131,13 +123,61 @@ pub(super) fn validate_with_schema(
             })
             .map(|(kind, _)| format!("/privacy/{kind}"))
             .collect::<Vec<_>>();
-        let reason = if paths.is_empty() {
-            "Invalid Voice and Media settings"
+        let reasons = if paths.is_empty() {
+            vec![error.to_string()]
         } else {
-            "A transcription privacy rule must set both media and bias_remote"
+            paths
+                .iter()
+                .map(|path| format!("{path}: needs both media and bias_remote"))
+                .collect()
         };
-        ConfigReviewRefusal::new("value_invalid", paths, vec![reason.into()])
+        ConfigReviewRefusal::new("value_invalid", paths, reasons)
     })
+}
+
+/// What to tell a person when the daemon refused the settings file. For a refused
+/// setting it gives only the path, so whether that is a setting at all comes from
+/// our own schema.
+pub(crate) fn refused_by_daemon(module_id: &str, message: &str) -> String {
+    let message = message
+        .strip_prefix(module_id)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(message);
+    // Text after a colon is a reason that the daemon gave itself.
+    let Some(pointer) = message
+        .strip_prefix('/')
+        .filter(|_| !message.contains(": "))
+    else {
+        return message.into();
+    };
+    let key = pointer.split('/').next().unwrap_or_default();
+    if schema::checked().normalized()["properties"]
+        .get(key)
+        .is_some()
+    {
+        format!("{message}: this setting or its value isn't allowed")
+    } else {
+        format!("{message}: {UNDECLARED}")
+    }
+}
+
+const UNDECLARED: &str = "there is no such setting";
+
+/// Names the refused setting and the rule it broke. A reason is also logged and
+/// shown in health, so it never holds the refused value.
+fn reason(refusal: &Refusal) -> String {
+    let path = &refusal.path;
+    match refusal.rule.as_deref() {
+        Some(RefusalRule::Undeclared) => format!("{path}: {UNDECLARED}"),
+        Some(RefusalRule::Required { .. }) => format!("{path}: is missing"),
+        Some(RefusalRule::Type { expected }) => {
+            format!("{path}: must be of type {}", expected.join(" or "))
+        }
+        Some(RefusalRule::Minimum { bound, .. }) => format!("{path}: must be at least {bound}"),
+        Some(RefusalRule::Maximum { bound, .. }) => format!("{path}: must be at most {bound}"),
+        Some(RefusalRule::Enum { .. }) => format!("{path}: isn't one of the choices"),
+        _ => format!("{path}: value isn't allowed"),
+    }
 }
 
 pub(crate) fn review(module_id: &str, request: ConfigReviewRequest) -> ConfigReviewReply {

@@ -14,7 +14,7 @@ use std::{
 mod managed;
 mod schema;
 
-pub(crate) use managed::{declaration, review, Applied};
+pub(crate) use managed::{declaration, refused_by_daemon, review, Applied};
 
 pub(crate) const DEFAULT_CALL_MODEL: &str = GPT_LIVE_CALL_MODEL;
 pub(crate) const GEMINI_CALL_MODEL: &str = "google/gemini-live-1";

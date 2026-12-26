@@ -24,7 +24,10 @@ fn removed_settings_are_rejected_like_other_unknown_fields() {
         let refusal = validate_document(&document, MODULE).unwrap_err();
         assert_eq!(refusal.code, unknown.code);
         assert_eq!(refusal.paths, [format!("/{key}")]);
-        assert_eq!(refusal.reasons, unknown.reasons);
+        assert_eq!(
+            refusal.reasons,
+            [format!("/{key}: there is no such setting")]
+        );
         assert!(Config::from_document(&document).is_err());
     }
 }

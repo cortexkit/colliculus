@@ -17,6 +17,7 @@ use subc_client_rs::{HealthStatus, ModuleHandler};
 mod bus_health;
 mod peer_contracts;
 mod realtime;
+mod settings;
 
 #[cfg(feature = "test-fakes")]
 #[tokio::test]

@@ -1794,19 +1794,53 @@ async fn startup_gives_up_with_the_reason_when_the_declaration_stays_refused() {
 async fn startup_waits_for_a_person_to_approve_or_correct_the_settings() {
     let (mut stream, ended) = serve_unstarted().await;
     accept_declaration(&mut stream).await;
-    for unusable in [false, true] {
+    for (unusable, waiting) in [
+        (false, "Waiting for settings: invented approval pending"),
+        (
+            true,
+            "Waiting for settings: /queue_depth: must be at least 1",
+        ),
+    ] {
         let get = settings_request(&mut stream, "config.get").await;
         if unusable {
             answer_settings(&mut stream, get, json!({"queue_depth":0})).await;
         } else {
             refuse_until_approved(&mut stream, get).await;
         }
-        assert_eq!(waits_for(&mut stream).await, "Waiting for settings");
+        assert_eq!(waits_for(&mut stream).await, waiting);
         // A question sent meanwhile would be read here instead of the health report.
         skip(Duration::from_secs(600)).await;
-        assert_eq!(waits_for(&mut stream).await, "Waiting for settings");
+        assert_eq!(waits_for(&mut stream).await, waiting);
         assert!(!ended.is_finished());
         announce_changed_settings(&mut stream).await;
+    }
+    let get = settings_request(&mut stream, "config.get").await;
+    answer_settings(&mut stream, get, json!({})).await;
+    assert_eq!(waits_for(&mut stream).await, "Waiting for startup recovery");
+}
+
+#[tokio::test]
+async fn startup_keeps_asking_while_the_service_refuses_a_setting_and_names_it() {
+    let (mut stream, ended) = serve_unstarted().await;
+    accept_declaration(&mut stream).await;
+    // A restart can't correct the file, so the module outlasts the limit for a
+    // service that doesn't answer.
+    for _ in 0..=lifecycle::UNANSWERED_LIMIT {
+        let get = settings_request(&mut stream, "config.get").await;
+        write_frame(
+            &mut stream,
+            FrameType::Error,
+            0,
+            get,
+            json!({"code":"value_invalid", "message":"colliculus-fixture: /call_voice_openai"}),
+        )
+        .await;
+        assert_eq!(
+            waits_for(&mut stream).await,
+            "Waiting for settings: /call_voice_openai: there is no such setting"
+        );
+        assert!(!ended.is_finished());
+        skip(lifecycle::ASK_AGAIN_AFTER).await;
     }
     let get = settings_request(&mut stream, "config.get").await;
     answer_settings(&mut stream, get, json!({})).await;
