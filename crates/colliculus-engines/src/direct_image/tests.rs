@@ -87,12 +87,19 @@ pub(crate) fn assert_image(
     assert_eq!(image.width.zip(image.height), Some(dimensions));
     assert_eq!(report.vendor_request_id.as_deref(), Some(id));
     assert_eq!(json!(report.selectors), selectors);
-    assert_eq!(
-        json!(report.measurements),
-        json!([
-            {"role":"output_image", "unit":"image", "quantity":"1", "measure":"billed", "source":"request_derived"}
-        ])
-    );
+    assert_eq!(json!(report.measurements), one_billed_image());
+}
+
+pub(crate) fn one_billed_image() -> Value {
+    json!([
+        {"role":"output_image", "unit":"image", "quantity":"1", "measure":"billed", "source":"request_derived"}
+    ])
+}
+
+/// The provider made the image, and then it couldn't be fetched or read.
+pub(crate) fn assert_lost_image(mut report: EngineReport, expected: Outcome) {
+    assert_eq!(json!(report.measurements.take()), one_billed_image());
+    assert_failure(report, expected, None);
 }
 
 pub(crate) fn assert_failure(report: EngineReport, expected: Outcome, retry: Option<u64>) {

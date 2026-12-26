@@ -132,6 +132,7 @@ impl Engine for Replicate {
             )
         })?;
         let mut vendor_id = None;
+        let mut done = false;
         let outcome = async {
             let url = self
                 .predict(
@@ -143,14 +144,15 @@ impl Engine for Replicate {
                     &mut vendor_id,
                 )
                 .await?;
+            // The generation is billed even if the separate download fails.
+            done = true;
             let bytes =
                 polled::answer(self.poll_interval, self.timeout, || self.download(&url)).await?;
             video_output(&bytes).ok_or_else(|| prediction::failure(Outcome::MalformedReply))
         }
         .await;
-        let measurements = outcome
-            .is_ok()
-            .then(|| vec![billed(MeasurementRole::OutputVideo, Unit::new("video"), 1)]);
+        let measurements =
+            done.then(|| vec![billed(MeasurementRole::OutputVideo, Unit::new("video"), 1)]);
         let mut report = EngineReport::new(
             outcome,
             measurements,

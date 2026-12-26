@@ -136,6 +136,7 @@ impl Engine for Ideogram {
             "prompt": input.prompt, "size": size, "quality": quality, "async": true, "num_images": 1,
         });
         let mut vendor_id = None;
+        let mut done = false;
         let result = async {
             let credential = request
                 .credential
@@ -184,6 +185,7 @@ impl Engine for Ideogram {
                 },
             )
             .await?;
+            done = true;
             polled::answer(self.0.poll_interval, self.0.timeout, || {
                 self.0.download(&url, PNG, RESULT_HOSTS)
             })
@@ -193,6 +195,7 @@ impl Engine for Ideogram {
         Ok(direct_image::report(
             &request,
             Family::Ideogram,
+            done,
             result,
             vendor_id,
         ))

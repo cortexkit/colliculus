@@ -253,7 +253,8 @@ async fn refuses_foreign_download_hosts_before_send() {
                 ..
             })
         ));
-        assert!(report.measurements.is_none());
+        // The video was made, and is billed whether or not it can be fetched.
+        assert_eq!(report.measurements.map(|made| made.len()), Some(1));
         let calls = server.received_requests().await.unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].url.path(), CREATE);

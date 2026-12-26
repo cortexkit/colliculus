@@ -179,6 +179,41 @@ async fn kling_explicitly_sets_and_prices_audio_and_bills_requested_seconds() {
 }
 
 #[tokio::test]
+async fn a_finished_generation_is_billed_although_its_file_is_unusable() {
+    for (model, kind, input, result, mime) in [
+        (
+            FLUX,
+            Kind::Image,
+            json!({"prompt":"a fern", "aspect_ratio":"1:1"}),
+            json!({"images":[{"url":format!("https://fal.media{FILE}")}]}),
+            "image/jpeg",
+        ),
+        (
+            KLING,
+            Kind::Video,
+            json!({"prompt":"a fern", "duration_s":5}),
+            json!({"video":{"url":format!("https://fal.media{FILE}")}}),
+            "video/mp4",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        queue(&server, model, result, b"unusable".to_vec(), mime).await;
+        let report = adapter(&server)
+            .run(generation(model, kind, input))
+            .await
+            .unwrap();
+        assert!(matches!(
+            report.outcome,
+            Err(EngineFailure::Classified {
+                outcome: ClassifiedOutcome::MalformedReply,
+                ..
+            })
+        ));
+        assert_eq!(report.measurements.map(|made| made.len()), Some(1));
+    }
+}
+
+#[tokio::test]
 async fn visual_adapters_refuse_unsupported_inputs_before_send() {
     let server = MockServer::start().await;
     let adapter = adapter(&server);

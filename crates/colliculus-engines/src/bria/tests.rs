@@ -141,7 +141,7 @@ async fn bria_refuses_a_foreign_result_host_before_send() {
         2,
         "the result download must not be sent"
     );
-    assert_failure(report, Outcome::MalformedReply, None);
+    assert_lost_image(report, Outcome::MalformedReply);
 }
 
 #[tokio::test]

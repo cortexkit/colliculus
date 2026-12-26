@@ -81,6 +81,7 @@ impl Engine for Bria {
             "output_type": format, "sync": false,
         });
         let mut vendor_id = None;
+        let mut done = false;
         let result = async {
             let credential = request
                 .credential
@@ -131,6 +132,7 @@ impl Engine for Bria {
                 },
             )
             .await?;
+            done = true;
             polled::answer(self.0.poll_interval, self.0.timeout, || {
                 self.0.download(&image_url, mime, RESULT_HOSTS)
             })
@@ -140,6 +142,7 @@ impl Engine for Bria {
         Ok(direct_image::report(
             &request,
             Family::Bria,
+            done,
             result,
             vendor_id,
         ))

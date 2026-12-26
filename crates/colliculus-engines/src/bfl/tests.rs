@@ -177,6 +177,8 @@ async fn refuses_foreign_download_host_before_send() {
             2,
             "no download may be sent"
         );
+        // The image was made, and is billed whether or not it can be fetched.
+        assert_eq!(report.measurements.map(|made| made.len()), Some(1));
         assert!(matches!(
             report.outcome,
             Err(EngineFailure::Classified {
