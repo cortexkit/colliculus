@@ -79,6 +79,25 @@ pub fn is_unsent(failure: &Failure) -> bool {
         .is_some_and(|detail| detail.contains_key(UNSENT))
 }
 
+const NOT_STARTED: &str = "not_started";
+
+/// Say that a start of this program ended the job before anything of it was sent.
+/// Unlike an unsent job, it isn't made again by itself.
+pub(super) fn mark_not_started(failure: &mut Failure) {
+    failure
+        .detail
+        .get_or_insert_default()
+        .insert("reason".into(), NOT_STARTED.into());
+}
+
+pub fn is_not_started(failure: &Failure) -> bool {
+    failure
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"))
+        .is_some_and(|reason| reason == NOT_STARTED)
+}
+
 /// See [`ToolCall::with_send_check`].
 pub type SendCheck = Arc<dyn Fn() -> Result<(), Failure> + Send + Sync>;
 

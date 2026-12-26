@@ -9,6 +9,7 @@ use colliculus_core::{
 use cortexkit_role_media::{
     bias::Bias,
     describe::{language_matches, mime_matches, Engine, Kind},
+    errors::RefusalClass,
     jobs::{check_input, JobInput, TranscribeInput},
     objects::{MediaValue, UploadState, UploadStatusRequest},
     CHUNK_MAX,
@@ -140,7 +141,7 @@ impl MediaTools {
                 return Err(wrong_kind_of_file(engine));
             }
             if stat.size > cap {
-                return Err(Code::InputUnavailable.into());
+                return Err(too_large(cap));
             }
             read_artifact(peer, stat, READ_BOUND)
                 .await
@@ -154,11 +155,11 @@ impl MediaTools {
                 result.map_err(|_| Code::ArtifactUnavailable)??
             }
         };
-        if engine
+        if let Some(max) = engine
             .max_duration_ms
-            .is_some_and(|max| artifact.duration_ms > max)
+            .filter(|max| artifact.duration_ms > *max)
         {
-            return Err(Code::field("artifact_id"));
+            return Err(too_long(max));
         }
         let input = Input {
             artifact,
@@ -259,7 +260,16 @@ impl MediaTools {
                 StoredFor::Input,
             )
             .await;
-        let Some(copy) = stored.ok().and_then(|stored| stored.object_id) else {
+        let copy = match stored {
+            Ok(stored) => stored.object_id,
+            // The disk may be full, or the store in use. That passes, and the task has
+            // been approved already.
+            Err(refusal) if refusal.detail.class == RefusalClass::Transient => {
+                return Err(ScopeError::Busy)
+            }
+            Err(_) => None,
+        };
+        let Some(copy) = copy else {
             return Ok(Err(Code::EngineFailed));
         };
         position.input_copy = Some(copy.clone());
@@ -311,6 +321,48 @@ fn wrong_kind_of_file(engine: &Engine) -> ErrorBody {
         format!("This model can't read this kind of file. It takes: {kinds}."),
     )
     .with_detail(json!({"retryable":false,"field":"artifact_id","formats":engine.formats}))
+}
+
+fn too_large(limit_bytes: u64) -> ErrorBody {
+    let code = Code::TooLarge;
+    ErrorBody::new(
+        code.as_str(),
+        format!(
+            "This file is too large for this model, which takes at most {}. Choose a model \
+             that takes larger files, or split the file.",
+            megabytes(limit_bytes)
+        ),
+    )
+    .with_detail(json!({"retryable":false,"field":"artifact_id","max_input_bytes":limit_bytes}))
+}
+
+fn too_long(limit_ms: u64) -> ErrorBody {
+    let code = Code::TooLong;
+    ErrorBody::new(
+        code.as_str(),
+        format!(
+            "This recording is too long for this model, which takes at most {}. Choose a model \
+             that takes longer recordings, or split the recording.",
+            minutes(limit_ms)
+        ),
+    )
+    .with_detail(json!({"retryable":false,"field":"artifact_id","max_duration_ms":limit_ms}))
+}
+
+/// Rounded down, so nobody splits a file into parts that are refused again.
+fn megabytes(bytes: u64) -> String {
+    match bytes / (1024 * 1024) {
+        0 => format!("{bytes} bytes"),
+        whole => format!("{whole} MB"),
+    }
+}
+
+fn minutes(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => format!("{} seconds", ms / 1_000),
+        1 => "1 minute".into(),
+        whole => format!("{whole} minutes"),
+    }
 }
 
 fn read_cap(engine: &Engine) -> u64 {

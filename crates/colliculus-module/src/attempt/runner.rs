@@ -14,7 +14,7 @@ use colliculus_core::{
     clock::Clock,
     jobs::{
         deadline_exceeded, mark_unsent, normalize_tool_image, Attempt, JobOrigin, JobRunner,
-        Progress, RunJob, ToolJobTask,
+        Progress, RunJob, ToolJobTask, VendorWork,
     },
     objects::ObjectService,
     privacy::MediaRules,
@@ -23,7 +23,7 @@ use colliculus_core::{
 };
 use colliculus_engines::engine::{
     CancelError, CancelSlot, ClassifiedOutcome, Engine, EngineCredential, EngineFailure,
-    EngineReport, EngineRequest, InvalidKeyRule,
+    EngineReport, EngineRequest, InvalidKeyRule, VendorJob,
 };
 use colliculus_engines::rows::{request_url, EngineKey, EngineRow};
 use cortexkit_role_media::{
@@ -35,6 +35,7 @@ use cortexkit_role_media::{
     },
 };
 use cortexkit_role_routing::{
+    account::AccountForAnswer,
     engine_measurements::{EngineIdentity, EngineInput, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
 };
@@ -59,6 +60,13 @@ pub struct RunnerServices {
 }
 
 const REPORT_WAIT: Duration = Duration::from_millis(REPORT_WAIT_MS);
+/// A timer that comes later than this has waited for a computer that slept.
+const OVERSLEPT_MS: u64 = 10_000;
+/// How long an accepted job is asked about at least after the computer woke up, or after
+/// this program started: ten minutes, and one for the pause before the first question.
+const AFTER_WAKING_MS: u64 = 11 * 60 * 1_000;
+/// Right after a start the vault may not answer yet.
+const KEY_RETRY_MS: u64 = 5_000;
 
 /// The optional reports that routing takes now. The ordinary route answers
 /// from the describe its peer keeps current, and asks routing when it holds
@@ -211,7 +219,7 @@ mod identity_tests {
                 request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
                 account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
-                budget_request_id: None,
+                budget_request_id: None, vendor_work: None,
             };
             runner
                 .pending
@@ -288,7 +296,7 @@ mod identity_tests {
             request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
             account_provider: row.engine.provider.clone(),
             engine: row.engine, decoded_duration_ms: Some(1), origin: None,
-            budget_request_id: None,
+            budget_request_id: None, vendor_work: None,
         };
         runner
             .pending
@@ -329,7 +337,17 @@ struct Pending {
     /// The adapter has got the request. Whatever fails from then on may have
     /// reached the provider.
     sent: bool,
+    /// The provider has the job, and what it takes to ask about it is saved. So a
+    /// later process can go on with it.
+    accepted: Arc<AtomicBool>,
     vendor_cancel: Option<Arc<CancelSlot>>,
+}
+
+/// A provider's key as it was read for one attempt.
+struct ReadKey {
+    credential: EngineCredential,
+    record_version: String,
+    invalid_key: InvalidKeyRule,
 }
 
 impl Pending {
@@ -349,7 +367,10 @@ impl Pending {
             observations_interrupted: Arc::new(AtomicBool::new(false)),
             speed: None,
             report_attempted: false,
-            sent: false,
+            // A job that is taken up again was sent long ago. Taking it for unsent
+            // would have it made, and paid, a second time.
+            sent: job.vendor_work.is_some(),
+            accepted: Arc::new(AtomicBool::new(job.vendor_work.is_some())),
             vendor_cancel: Some(vendor_cancel),
         }
     }
@@ -412,10 +433,21 @@ impl AttemptRunner {
     }
 
     pub async fn shutdown_work(&self) {
-        for value in self.pending.lock().unwrap().values_mut() {
-            if let Some(slot) = value.vendor_cancel.take() {
-                slot.take();
-            }
+        // The next start goes on with the jobs that it can ask about. The others are
+        // lost, so their providers needn't finish them.
+        let lost: Vec<_> = self
+            .pending
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|(id, value)| {
+                let slot = value.vendor_cancel.take()?;
+                (!value.accepted.load(Ordering::Acquire)).then(|| (id.clone(), slot))
+            })
+            .collect();
+        for (id, slot) in lost {
+            let mut tasks = self.cancel_tasks.lock().unwrap();
+            Self::spawn_cancel(&mut tasks, &id, &slot, None);
         }
         let mut reports = std::mem::take(&mut *self.reports.lock().unwrap());
         reports.shutdown().await;
@@ -441,11 +473,20 @@ impl AttemptRunner {
     }
 
     fn spawn_vendor_cancel(&self, job_id: &str, slot: &CancelSlot, aborted: Option<Arc<Attempt>>) {
-        let Some(work) = slot.take() else { return };
         let mut tasks = self.cancel_tasks.lock().unwrap();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
+        // The shutdown decides about the cancels that are left then.
+        if !self.stopped.load(Ordering::Acquire) {
+            Self::spawn_cancel(&mut tasks, job_id, slot, aborted);
         }
+    }
+
+    fn spawn_cancel(
+        tasks: &mut JoinSet<()>,
+        job_id: &str,
+        slot: &CancelSlot,
+        aborted: Option<Arc<Attempt>>,
+    ) {
+        let Some(work) = slot.take() else { return };
         let job_id = job_id.to_owned();
         tasks.spawn(async move {
             let cancel = async {
@@ -580,6 +621,18 @@ impl AttemptRunner {
         if job.engine.local {
             return;
         }
+        if value.accepted.load(Ordering::Acquire)
+            && matches!(
+                error,
+                EngineFailure::Classified {
+                    outcome: ClassifiedOutcome::RateLimited,
+                    ..
+                }
+            )
+        {
+            // This limit is for questions about a job. New jobs aren't held back by it.
+            return;
+        }
         let ordinary_admission = format!("{}/1", job.job_id);
         let admission = value.admission_id.as_deref().unwrap_or(&ordinary_admission);
         let Some(request) =
@@ -688,18 +741,11 @@ impl AttemptRunner {
                     );
                 }
             }
-            // Only the durable job result tells us whether the deadline expired
-            // or whether the task stopped for another reason, such as a lost routing lease.
-            // An explicit cancel sends the vendor's cancel itself.
+            // Nobody waits for the provider's work any more. An explicit cancel may
+            // have emptied the slot already.
             if let Some(slot) = value.vendor_cancel.as_ref().filter(|_| aborted) {
-                if finalized
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.code == "deadline_exceeded")
-                {
-                    // The scheduler may not have joined the aborted task yet.
-                    self.spawn_vendor_cancel(id, slot, Some(value.job.attempt.clone()));
-                }
+                // The scheduler may not have joined the aborted task yet.
+                self.spawn_vendor_cancel(id, slot, Some(value.job.attempt.clone()));
             }
             if !value.job.engine.local && finalized.status == UsageStatus::Done {
                 // The job and its usage are already committed. Failing to mark
@@ -844,13 +890,29 @@ impl AttemptRunner {
     }
 
     async fn execute(&self, job: &RunJob) -> Result<JobOutput, Failure> {
-        let mut result = self.send(job).await;
+        let mut result = match &job.vendor_work {
+            Some(work) => self.take_up(job, work).await,
+            None => self.send(job).await,
+        };
+        let stopped = self.stopped.load(Ordering::Acquire);
+        // While the program stops, the shutdown decides about the cancel.
+        let slot = (result.is_ok() || !stopped)
+            .then(|| {
+                let mut pending = self.pending.lock().unwrap();
+                pending.get_mut(&job.job_id).unwrap().vendor_cancel.take()
+            })
+            .flatten();
+        if let Some(slot) = slot {
+            if result.is_err() {
+                // The provider may still be working on it.
+                self.cancel_vendor(&job.job_id, &slot);
+            } else {
+                slot.take();
+            }
+        }
         let tool = {
             let mut pending = self.pending.lock().unwrap();
             let value = pending.get_mut(&job.job_id).unwrap();
-            if let Some(slot) = value.vendor_cancel.take() {
-                slot.take();
-            }
             let tool = value.tool.is_some();
             if tool
                 && value.record.is_none()
@@ -869,7 +931,9 @@ impl AttemptRunner {
             tool
         };
         if self.complete(&job.job_id, false).await.is_err() {
-            if tool {
+            // While the program stops, nothing is decided: the next start goes on with
+            // the job, or ends it.
+            if tool && !self.stopped.load(Ordering::Acquire) {
                 // Never publish an unaccounted success. Startup recovers the
                 // usage record from the durable start and the failure Jobs::finish commits.
                 return Err(Failure::new(
@@ -971,11 +1035,7 @@ impl AttemptRunner {
             .check(&job.request.kind, job.engine.local)
             .map_err(outcome::refusal)?;
         let routing = self.routing(tool.as_ref());
-        let key = (
-            job.request.kind.clone(),
-            job.engine.provider.clone(),
-            job.request.model.clone(),
-        );
+        let key = engine_key(job);
         let engine = self.engines.get(&key).ok_or_else(|| {
             outcome::refusal(colliculus_core::objects::not_implemented("engine model"))
         })?;
@@ -1015,25 +1075,7 @@ impl AttemptRunner {
             decoded_duration_ms: job.decoded_duration_ms.unwrap_or(0),
             vendor_job: None,
         };
-        let mut applied = None;
-        if let JobInput::Transcribe(input) = &mut request.request.input {
-            if let Some(bias) = input.bias.take() {
-                // Operator evaluation compares runs with and without names, so
-                // it can send bias independently of the feature's privacy rule.
-                let allowed = job.origin == Some(JobOrigin::OperatorEval)
-                    || job.engine.local
-                    || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
-                let used = if allowed {
-                    let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
-                    let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
-                    request.terms = bias.terms.into_iter().take(trimmed.terms_used).collect();
-                    trimmed
-                } else {
-                    BiasApplied::new(0, bias.terms.len(), false)
-                };
-                applied = Some(used);
-            }
-        }
+        let applied = self.choose_names(job, &mut request);
         request.decoded_duration_ms = engine
             .decoded_duration_ms(&request)
             .await
@@ -1065,50 +1107,12 @@ impl AttemptRunner {
                 .await
                 .map_err(outcome::refusal)?;
             self.permit_send(trust_id.as_deref()).await?;
-            let credential = self
-                .services
-                .vault
-                .get_scoped(&live.account.credential_id)
-                .await
-                .inspect_err(|refusal| {
-                    let mut log = crate::logging::RequestLog::new(
-                        "media.job_vault_read",
-                        &job.principal,
-                        &serde_json::json!({
-                            "job_id": job.job_id, "decision_id": job.request.decision_id,
-                            "provider": job.engine.provider, "model": job.engine.model,
-                            "kind": job.request.kind,
-                        }),
-                    );
-                    log.engine_kind = job.engine.kind.as_str().to_owned();
-                    log.credential_id.clone_from(&live.account.credential_id);
-                    log.refusal(refusal);
-                })
-                .map_err(outcome::refusal)?;
-            let policy =
-                effective_key(&job.engine.provider, &credential.descriptor).map_err(|reason| {
-                    scope_mismatch(match reason {
-                        ScopeMismatch::NoHosts => "no_hosts",
-                        ScopeMismatch::NoAuth => "no_auth",
-                    })
-                })?;
-            let allowed = reqwest::Url::parse(&request.url)
-                .ok()
-                .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)));
-            if !allowed {
-                return Err(scope_mismatch("host_not_allowed"));
-            }
-            let credential = credential.credential;
-            invalid_key = Some(policy.invalid_key.clone());
-            request.credential = Some(
-                EngineCredential::new(
-                    credential.expose().to_vec(),
-                    policy.auth,
-                    policy.invalid_key,
-                )
-                .with_hosts(policy.hosts),
-            );
-            version = Some(credential.record_version.clone());
+            let key = self
+                .read_key(job, &live.account.credential_id, &request.url)
+                .await?;
+            request.credential = Some(key.credential);
+            version = Some(key.record_version);
+            invalid_key = Some(key.invalid_key);
             admission = Some(live);
             // A vault read can outlive its admission. Never persist a start or
             // send with an account whose admission expired during that read.
@@ -1142,27 +1146,7 @@ impl AttemptRunner {
             .as_ref()
             .filter(|_| tool.is_some())
             .map(|live| live.admission.id.clone());
-        let mut record = UsageRecord::new(
-            format!("{}/1", job.job_id),
-            job.principal.clone(),
-            job.engine.provider.clone(),
-            job.engine.model.clone(),
-            if job.engine.local {
-                ChargeBasis::Local
-            } else {
-                ChargeBasis::Vendor
-            },
-            UsageStatus::Cancelled,
-        )
-        .with_job_id(job.job_id.clone())
-        .with_times(started, started);
-        // Selectors name price variants, and Astrocyte prices a selected record only
-        // at a matching selector rate. Evaluation jobs cost the same as any other
-        // job, so their record carries no evaluation-specific selector; with one,
-        // their usage would go unpriced.
-        if let Some(live) = &admission {
-            record.credential_ref = Some(live.account.credential_id.clone());
-        }
+        let record = started_record(job, started, admission.as_ref());
         {
             let mut pending = self.pending.lock().unwrap();
             let value = pending.get_mut(&job.job_id).unwrap();
@@ -1214,47 +1198,253 @@ impl AttemptRunner {
                 return Err(failure);
             }
         }
-        let duration = request.decoded_duration_ms;
+        if job.budget_request_id.is_some() {
+            self.services
+                .usage
+                .mark_budget_sent(&job.job_id)
+                .map_err(outcome::refusal)?;
+        }
         let mut input = EngineInput::default();
         if matches!(job.request.input, JobInput::Transcribe(_)) {
-            input.duration_ms = Some(duration);
+            input.duration_ms = Some(request.decoded_duration_ms);
             input.bytes = Some(request.media.len() as u64);
+        }
+        let now = self.services.clock.now_ms();
+        let due = now.saturating_add(self.time_limit_ms(&**engine, &request));
+        let accepted = {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            value.speed = Some(Speed {
+                started_at_ms: now,
+                wall_ms: None,
+                input,
+            });
+            value.accepted.clone()
+        };
+        if let Some(admission) = admission {
+            let work = VendorWork {
+                reference: String::new(),
+                url: request.url.clone(),
+                admission,
+                started_at_ms: started,
+            };
+            let usage = self.services.usage.clone();
+            let id = job.job_id.clone();
+            request = request.with_vendor_job(VendorJob::new(None, move |reference| {
+                let work = VendorWork {
+                    reference: reference.to_owned(),
+                    ..work.clone()
+                };
+                usage.save_vendor_work(&id, &work)?;
+                accepted.store(true, Ordering::Release);
+                Ok(())
+            }));
         }
         self.pending
             .lock()
             .unwrap()
             .get_mut(&job.job_id)
             .unwrap()
-            .speed = Some(Speed {
-            started_at_ms: self.services.clock.now_ms(),
-            wall_ms: None,
-            input,
-        });
-        let due = self
-            .services
-            .clock
-            .now_ms()
-            .saturating_add(self.config.vendor_timeout_s.saturating_mul(1_000));
-        let cancel = self.pending.lock().unwrap()[&job.job_id]
-            .vendor_cancel
-            .clone()
-            .unwrap();
-        let reply = tokio::select! {
-            result = async {
-                if job.budget_request_id.is_some() {
-                    self.services.usage.mark_budget_sent(&job.job_id)?;
-                }
-                self.pending.lock().unwrap().get_mut(&job.job_id).unwrap().sent = true;
-                engine.run_with_cancel(request, &cancel).await
-            } => result,
-            _ = self.wait_until(&job.job_id, due) => {
-                self.cancel_vendor(&job.job_id, &cancel);
-                Ok(EngineReport::new(Err(EngineFailure::Classified {
-                    outcome: ClassifiedOutcome::Unavailable, message: "vendor reply timed out".into(), provider_code: None, retry_after_ms: Some(5_000),
-                }), None, None, duration))
-            },
+            .sent = true;
+        self.receive(job, tool.as_ref(), &**engine, request, applied, due)
+            .await
+    }
+
+    /// Goes on with a job that its provider accepted from an earlier process. It asks
+    /// under the same number and the same permission, and sends nothing new: no media,
+    /// no spending check and no question to routing or the catalog.
+    async fn take_up(&self, job: &RunJob, work: &VendorWork) -> Result<JobOutput, Failure> {
+        let account = &work.admission.account;
+        let tool = {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            value.record = Some(started_record(
+                job,
+                work.started_at_ms,
+                Some(&work.admission),
+            ));
+            value.admission_id = value
+                .tool
+                .is_some()
+                .then(|| work.admission.admission.id.clone());
+            value.tool.clone()
         };
-        if let (Some(task), Ok(report)) = (&tool, &reply) {
+        let engine = self.engines.get(&engine_key(job)).ok_or_else(|| {
+            Failure::new(
+                "module_restarted".into(),
+                RefusalClass::Transient,
+                "this version no longer has the engine".into(),
+            )
+        })?;
+        let mut request = EngineRequest {
+            url: work.url.clone(),
+            request: job.request.clone(),
+            media: vec![],
+            terms: vec![],
+            credential: None,
+            decoded_duration_ms: job.decoded_duration_ms.unwrap_or(0),
+            // It is never saved again.
+            vendor_job: Some(VendorJob::new(Some(work.reference.clone()), |_| Ok(()))),
+        };
+        let applied = self.choose_names(job, &mut request);
+        let now = || self.services.clock.now_ms();
+        let due = work
+            .started_at_ms
+            .saturating_add(self.time_limit_ms(&**engine, &request))
+            .max(now().saturating_add(AFTER_WAKING_MS));
+        let key = loop {
+            match self
+                .read_key(job, &account.credential_id, &request.url)
+                .await
+            {
+                Ok(key) => break key,
+                Err(failure) => {
+                    let again = now().saturating_add(KEY_RETRY_MS);
+                    if failure.class != RefusalClass::Transient || again >= due {
+                        return Err(failure);
+                    }
+                    self.wait_until(&job.job_id, again).await;
+                }
+            }
+        };
+        self.clear_timer(&job.job_id);
+        request.credential = Some(key.credential);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let value = pending.get_mut(&job.job_id).unwrap();
+            value.record_version = Some(key.record_version);
+            value.invalid_key = Some(key.invalid_key);
+        }
+        self.receive(job, tool.as_ref(), &**engine, request, applied, due)
+            .await
+    }
+
+    /// Takes the names out of the request and gives the engine those it may get.
+    fn choose_names(&self, job: &RunJob, request: &mut EngineRequest) -> Option<BiasApplied> {
+        let JobInput::Transcribe(input) = &mut request.request.input else {
+            return None;
+        };
+        let bias = input.bias.take()?;
+        // Operator evaluation compares runs with and without names, so it can send
+        // bias independently of the feature's privacy rule.
+        let allowed = job.origin == Some(JobOrigin::OperatorEval)
+            || job.engine.local
+            || privacy_for(&self.config.privacy, &job.request.kind).bias_remote;
+        if !allowed {
+            return Some(BiasApplied::new(0, bias.terms.len(), false));
+        }
+        let max = job.engine.bias_limit.as_ref().map_or(0, |limit| limit.max);
+        let trimmed = trim_bias(&vec![1; bias.terms.len()], None, max);
+        request.terms = bias.terms.into_iter().take(trimmed.terms_used).collect();
+        Some(trimmed)
+    }
+
+    /// Reads the key and checks that it may go to this address.
+    async fn read_key(
+        &self,
+        job: &RunJob,
+        credential_id: &str,
+        url: &str,
+    ) -> Result<ReadKey, Failure> {
+        let credential = self
+            .services
+            .vault
+            .get_scoped(credential_id)
+            .await
+            .inspect_err(|refusal| {
+                let mut log = crate::logging::RequestLog::new(
+                    "media.job_vault_read",
+                    &job.principal,
+                    &serde_json::json!({
+                        "job_id": job.job_id, "decision_id": job.request.decision_id,
+                        "provider": job.engine.provider, "model": job.engine.model,
+                        "kind": job.request.kind,
+                    }),
+                );
+                log.engine_kind = job.engine.kind.as_str().to_owned();
+                log.credential_id = credential_id.to_owned();
+                log.refusal(refusal);
+            })
+            .map_err(outcome::refusal)?;
+        let policy =
+            effective_key(&job.engine.provider, &credential.descriptor).map_err(|reason| {
+                scope_mismatch(match reason {
+                    ScopeMismatch::NoHosts => "no_hosts",
+                    ScopeMismatch::NoAuth => "no_auth",
+                })
+            })?;
+        let allowed = reqwest::Url::parse(url)
+            .ok()
+            .is_some_and(|url| url.host_str().is_some_and(|host| policy.allows_host(host)));
+        if !allowed {
+            return Err(scope_mismatch("host_not_allowed"));
+        }
+        let credential = credential.credential;
+        Ok(ReadKey {
+            record_version: credential.record_version.clone(),
+            invalid_key: policy.invalid_key.clone(),
+            credential: EngineCredential::new(
+                credential.expose().to_vec(),
+                policy.auth,
+                policy.invalid_key,
+            )
+            .with_hosts(policy.hosts),
+        })
+    }
+
+    fn time_limit_ms(&self, engine: &dyn Engine, request: &EngineRequest) -> u64 {
+        engine.time_limit(request).map_or(
+            self.config.vendor_timeout_s.saturating_mul(1_000),
+            |limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+        )
+    }
+
+    /// Runs the engine until it has a reply or the time is up. A job that its provider
+    /// has accepted isn't given up only because the computer slept meanwhile.
+    async fn reply(
+        &self,
+        id: &str,
+        engine: &dyn Engine,
+        request: EngineRequest,
+        mut due: u64,
+    ) -> Result<EngineReport, Refusal> {
+        let duration = request.decoded_duration_ms;
+        let (cancel, accepted) = {
+            let pending = self.pending.lock().unwrap();
+            let value = &pending[id];
+            (value.vendor_cancel.clone().unwrap(), value.accepted.clone())
+        };
+        let mut run = std::pin::pin!(engine.run_with_cancel(request, &cancel));
+        let reply = loop {
+            tokio::select! {
+                reply = &mut run => break reply,
+                _ = self.wait_until(id, due) => {
+                    let now = self.services.clock.now_ms();
+                    if accepted.load(Ordering::Acquire) && now.saturating_sub(due) > OVERSLEPT_MS {
+                        due = now.saturating_add(AFTER_WAKING_MS);
+                        continue;
+                    }
+                    break Ok(EngineReport::new(Err(outcome::timed_out()), None, None, duration));
+                }
+            }
+        };
+        self.clear_timer(id);
+        reply
+    }
+
+    /// Gets the reply and turns it into the job's result and its usage.
+    async fn receive(
+        &self,
+        job: &RunJob,
+        tool: Option<&ToolJobTask>,
+        engine: &dyn Engine,
+        request: EngineRequest,
+        applied: Option<BiasApplied>,
+        due: u64,
+    ) -> Result<JobOutput, Failure> {
+        let duration = request.decoded_duration_ms;
+        let reply = self.reply(&job.job_id, engine, request, due).await;
+        if let (Some(task), Ok(report)) = (tool, &reply) {
             if !job.engine.local
                 && matches!(
                     report.outcome,
@@ -1269,7 +1459,6 @@ impl AttemptRunner {
                 task.mark_remote_reply();
             }
         }
-        self.clear_timer(&job.job_id);
         {
             let mut pending = self.pending.lock().unwrap();
             let value = pending.get_mut(&job.job_id).unwrap();
@@ -1298,7 +1487,7 @@ impl AttemptRunner {
         if let Ok(mut output) = report.outcome {
             // Validate transcript semantics before an oversized answer becomes
             // an opaque JSON object. Media limits are checked after externalizing.
-            let checked = match (&job.request.input, &tool) {
+            let checked = match (&job.request.input, tool) {
                 (JobInput::Image(input), Some(_)) => normalize_tool_image(input, &mut output)
                     .ok_or_else(|| EngineFailure::Classified {
                         outcome: ClassifiedOutcome::MalformedReply,
@@ -1364,7 +1553,7 @@ impl AttemptRunner {
                 provider_code: Some(code),
                 ..
             }),
-        ) = (&tool, &report.outcome)
+        ) = (tool, &report.outcome)
         {
             task.record_classified_provider_code(code);
         }
@@ -1377,7 +1566,7 @@ impl AttemptRunner {
             record.vendor_request_id = report.vendor_request_id;
         }
         value.error = report.outcome.as_ref().err().cloned();
-        report.outcome.map_err(|error| outcome::failure(&error))
+        report.outcome.map_err(|error| outcome::job_failure(&error))
     }
 
     async fn run_job(&self, job: RunJob, tool: Option<&ToolJobTask>) -> Result<JobOutput, Failure> {
@@ -1390,6 +1579,41 @@ impl AttemptRunner {
         self.pending.lock().unwrap().remove(&job.job_id);
         result
     }
+}
+
+fn engine_key(job: &RunJob) -> EngineKey {
+    (
+        job.request.kind.clone(),
+        job.engine.provider.clone(),
+        job.request.model.clone(),
+    )
+}
+
+/// The attempt's usage while nothing is known about it but that it started. Selectors
+/// name price variants, and Astrocyte prices a selected record only at a matching
+/// selector rate. Evaluation jobs cost the same as any other job, so their record
+/// carries no evaluation-specific selector; with one, their usage would go unpriced.
+fn started_record(
+    job: &RunJob,
+    started_at_ms: u64,
+    admission: Option<&AccountForAnswer>,
+) -> UsageRecord {
+    let mut record = UsageRecord::new(
+        format!("{}/1", job.job_id),
+        job.principal.clone(),
+        job.engine.provider.clone(),
+        job.engine.model.clone(),
+        if job.engine.local {
+            ChargeBasis::Local
+        } else {
+            ChargeBasis::Vendor
+        },
+        UsageStatus::Cancelled,
+    )
+    .with_job_id(job.job_id.clone())
+    .with_times(started_at_ms, started_at_ms);
+    record.credential_ref = admission.map(|live| live.account.credential_id.clone());
+    record
 }
 
 fn engine_unavailable(reason: &str) -> Failure {

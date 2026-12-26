@@ -1,5 +1,8 @@
 use super::*;
-use crate::{store::read_u64, usage::RETENTION_MS};
+use crate::{
+    store::{read_u64, Void},
+    usage::RETENTION_MS,
+};
 use std::{
     fs,
     path::Path,
@@ -400,7 +403,8 @@ async fn store_rollback_rotates_id_and_exposes_lower_head() {
 
     let restored = open(&path);
     restored.usage.startup().await.unwrap();
-    assert!(restored.store.lock().unwrap().unfinished_is_void().unwrap());
+    let void = restored.store.lock().unwrap().unfinished_is_void().unwrap();
+    assert_eq!(void, Some(Void::Elsewhere));
     let page = read(&restored, old_cursor, 10).await;
     assert!(page.entries.is_empty());
     let feed = page.feed.unwrap();
@@ -420,7 +424,8 @@ async fn store_rollback_rotates_id_and_exposes_lower_head() {
 }
 
 fn void(f: &Fixture) -> bool {
-    f.store.lock().unwrap().unfinished_is_void().unwrap()
+    let void = f.store.lock().unwrap().unfinished_is_void();
+    void.unwrap().is_some()
 }
 
 #[tokio::test]

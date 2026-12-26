@@ -21,6 +21,10 @@ pub const ADMISSION_ANSWER: Duration = Duration::from_secs(5);
 /// unanswered try the report is sent again.
 pub const REPORT_WAIT_MS: u64 = 5_000;
 
+/// Routing takes reports about an admission for seven days after it gave it, also when
+/// the permission has long run out.
+pub const LATE_REPORTS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 pub fn migrations() -> &'static [Migration] {
     service::MIGRATIONS
 }

@@ -1,5 +1,6 @@
 //! SQLite storage with ordered, transactional migrations supplied by each module.
 
+pub use crate::usage::feed::Void;
 use crate::usage::feed::{self, Witness};
 use rusqlite::{params, Connection, Row, Transaction};
 use std::path::Path;
@@ -128,11 +129,11 @@ impl Store {
         self.usage_witness.committed(&self.connection, false);
     }
 
-    /// Whether recovery must end the work that is unfinished in this store. The
-    /// store can be an older copy of the one in which that work was done and paid.
-    pub fn unfinished_is_void(&mut self) -> StoreResult<bool> {
+    /// Whether recovery must end the work that is unfinished in this store, and why.
+    /// The store can be an older copy of the one in which that work was done and paid.
+    pub fn unfinished_is_void(&mut self) -> StoreResult<Option<Void>> {
         if !feed::has_mark(&self.connection)? {
-            return Ok(false);
+            return Ok(None);
         }
         // This is what notices an older copy.
         self.prepare_usage_feed()?;
@@ -168,7 +169,7 @@ impl Store {
         // that was unfinished at the copy must therefore not go on here, or both
         // programs would pay for it.
         if raised {
-            feed::void_unfinished(&tx)?;
+            feed::void_unfinished(&tx, Void::Updated)?;
         }
         tx.commit()
     }
@@ -246,16 +247,17 @@ mod tests {
             store
         };
         // A brand-new store, although its parts are set up one after the other.
-        assert!(!open(&[]).unfinished_is_void().unwrap());
+        assert_eq!(open(&[]).unfinished_is_void().unwrap(), None);
         // An ordinary restart.
-        assert!(!open(&[]).unfinished_is_void().unwrap());
-        assert!(open(MIGRATIONS).unfinished_is_void().unwrap());
+        assert_eq!(open(&[]).unfinished_is_void().unwrap(), None);
+        let raised = open(MIGRATIONS).unfinished_is_void().unwrap();
+        assert_eq!(raised, Some(Void::Updated));
         // It holds until recovery has dealt with it.
         let mut store = open(MIGRATIONS);
-        assert!(store.unfinished_is_void().unwrap());
+        assert_eq!(store.unfinished_is_void().unwrap(), Some(Void::Updated));
         feed::unfinished_is_settled(store.connection()).unwrap();
         drop(store);
-        assert!(!open(MIGRATIONS).unfinished_is_void().unwrap());
+        assert_eq!(open(MIGRATIONS).unfinished_is_void().unwrap(), None);
     }
 
     #[test]

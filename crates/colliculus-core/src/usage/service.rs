@@ -3,7 +3,7 @@ use crate::{
     clock::{Clock, SystemClock},
     jobs::{
         accounting_snapshot_in_transaction, terminal_in_transaction, AccountingSnapshot,
-        ToolJobTask, TOOL_PRINCIPAL,
+        ToolJobTask, VendorWork, TOOL_PRINCIPAL,
     },
     store::{read_u64, Migration, Store},
 };
@@ -408,6 +408,11 @@ impl UsageService for Usage {
         let store = self.store.lock().map_err(|_| storage())?;
         crate::jobs::mark_budget_sent(store.connection(), job)
     }
+    fn save_vendor_work(&self, job: &str, work: &VendorWork) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        crate::jobs::save_vendor_work(store.connection(), job, work)
+    }
     fn discard_attempt(&self, job: &str) -> Result<(), Refusal> {
         let _lease = self.lease()?;
         let store = self.store.lock().map_err(|_| storage())?;
@@ -622,10 +627,7 @@ impl UsageService for Usage {
             if row.ended_at_ms.is_some_and(|ended| ended < cutoff) {
                 continue;
             }
-            let mut record = template(&tx, &job)?.ok_or_else(storage)?;
-            copy_terminal(&mut record, &row)?;
-            insert(&tx, &record, now)?;
-            inserted = true;
+            inserted |= insert_ended(&tx, &job, &row, now)?;
         }
         tx.commit().map_err(|_| storage())?;
         if inserted {
@@ -679,6 +681,40 @@ fn template(tx: &Transaction<'_>, job: &str) -> Result<Option<UsageRecord>, Refu
     bytes
         .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| storage()))
         .transpose()
+}
+
+/// Writes the entry of an attempt that nobody runs any more, from what was known when
+/// it started. False if it already has one, or if it never started.
+fn insert_ended(
+    tx: &Transaction<'_>,
+    job: &str,
+    row: &AccountingSnapshot,
+    now_ms: u64,
+) -> Result<bool, Refusal> {
+    let Some(mut record) = template(tx, job)? else {
+        return Ok(false);
+    };
+    if recorded(tx, &record.record_id)? {
+        return Ok(false);
+    }
+    copy_terminal(&mut record, row)?;
+    insert(tx, &record, now_ms)?;
+    Ok(true)
+}
+
+/// Like the start does for all jobs that ended without their entry, for one that ends
+/// later without an attempt of this process.
+pub(crate) fn record_ended(store: &mut Store, job: &str, now_ms: u64) -> Result<(), Refusal> {
+    store.prepare_usage_feed().map_err(|_| storage())?;
+    let tx = store.transaction().map_err(|_| storage())?;
+    let row = accounting_snapshot_in_transaction(&tx, job)?;
+    let inserted = insert_ended(&tx, job, &row, now_ms)?;
+    tx.commit().map_err(|_| storage())?;
+    if inserted {
+        store.checkpoint_usage_feed();
+        store.notify_usage_committed();
+    }
+    Ok(())
 }
 
 fn recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, Refusal> {

@@ -1,10 +1,11 @@
-use super::{lapsed, route_refusal, unavailable};
+use super::{lapsed, route_refusal, unavailable, Groups};
 use crate::peers::RoutingClient;
 use colliculus_core::{
     clock::Clock,
     routing::{
-        check_renewal, report_refusal, served_observation, AdmissionWork, ObserveDelivery,
-        ReportRefusal, RoutingService, ADMISSION_ANSWER, REPORT_WAIT_MS,
+        check_renewal, report_refusal, served_observation, AdmissionState, AdmissionWork,
+        ObserveDelivery, ReportRefusal, RoutingService, ADMISSION_ANSWER, LATE_REPORTS_MS,
+        REPORT_WAIT_MS,
     },
 };
 use cortexkit_role_media::errors::{routing_refusal_class, Failure, Refusal, RefusalClass};
@@ -25,6 +26,10 @@ use tokio::{
     time::{self, Instant},
 };
 
+/// How long the last reports about a job are tried whose permission ran out before the
+/// job ended. Nothing else ends the tries then, and nobody waits for them.
+const LAST_REPORTS_MS: u64 = 10 * 60 * 1_000;
+
 pub(super) type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 type Grant = Result<AccountForAnswer, Refusal>;
 
@@ -43,7 +48,7 @@ pub(super) struct Settings {
     pub clock: Arc<dyn Clock>,
     pub work: Option<Weak<dyn AdmissionWork>>,
     pub renewal_retry_ms: u64,
-    pub observe_success: bool,
+    pub groups: Groups,
 }
 
 async fn bounded<T>(
@@ -60,6 +65,14 @@ impl Settings {
         let limit = Duration::from_millis(REPORT_WAIT_MS);
         bounded(limit, self.client.account_observe(request)).await
     }
+
+    async fn takes_success(&self) -> bool {
+        if matches!(self.groups, Groups::Ask(_)) {
+            let limit = Duration::from_millis(REPORT_WAIT_MS);
+            let _ = time::timeout(limit, self.groups.list()).await;
+        }
+        self.groups.support_success()
+    }
 }
 
 type Tasks<T> = FuturesUnordered<BoxFuture<'static, T>>;
@@ -68,6 +81,8 @@ enum Done {
     Admit(Box<AccountForRequest>, Reply<AccountForAnswer>, Box<Grant>),
     Unknown(BoxFuture<'static, ()>),
     Renew(String, Box<Grant>),
+    /// The permission ran out. True means that the job goes on without it.
+    Lapsed(String, bool),
     Release(String),
     Other,
 }
@@ -83,6 +98,10 @@ struct Admission {
     renewing: bool,
     renewals: u64,
     last_refusal: Option<String>,
+    /// The permission has run out, and the job owner is told.
+    lapsing: bool,
+    /// The provider has accepted the job, so only reports are left to send.
+    outlived: bool,
     release: Option<Vec<oneshot::Sender<()>>>,
     /// Ends when the latest report no longer keeps back the one after it.
     last_report: Option<oneshot::Receiver<()>>,
@@ -109,11 +128,23 @@ impl Admission {
             renewing: false,
             renewals: 0,
             last_refusal: None,
+            lapsing: false,
+            outlived: false,
             release: None,
             last_report: None,
         };
         row.schedule_renewal();
         row
+    }
+
+    /// Keeps the admission for the reports about a job that goes on without it.
+    fn outlive(&mut self, now: u64) {
+        self.lapsing = false;
+        self.outlived = true;
+        self.started = true;
+        self.renew_at = None;
+        self.validity
+            .send_replace(now.saturating_add(LATE_REPORTS_MS));
     }
 
     fn expires_at(&self) -> u64 {
@@ -169,6 +200,7 @@ pub(super) async fn run(
     mut inbox: mpsc::UnboundedReceiver<Command>,
     finished: watch::Sender<bool>,
     settings: Settings,
+    accepted: Option<(AccountForRequest, AccountForAnswer)>,
 ) {
     let mut service = Service {
         settings: Arc::new(settings),
@@ -177,6 +209,13 @@ pub(super) async fn run(
         late: Tasks::new(),
         closing: false,
     };
+    if let Some((request, answer)) = accepted {
+        let now = service.settings.clock.now_ms();
+        let id = answer.admission.id.clone();
+        let mut row = Admission::new(request, answer, now);
+        row.outlive(now);
+        service.admissions.insert(id, row);
+    }
     let mut disconnected = false;
     loop {
         // If the last sender disappears, no job can use these admissions.
@@ -257,7 +296,9 @@ impl Service {
                     .values()
                     .find(|row| row.request.conversation_key == job)
                     .filter(|row| {
-                        row.release.is_none() && settings.clock.now_ms() < row.expires_at()
+                        row.release.is_none()
+                            && !row.outlived
+                            && settings.clock.now_ms() < row.expires_at()
                     })
                     .map(|row| row.answer.clone())
                     .ok_or_else(lapsed);
@@ -359,6 +400,16 @@ impl Service {
             },
             Done::Unknown(late) => self.late.push(late),
             Done::Renew(id, result) => self.renewed(&id, *result),
+            Done::Lapsed(id, goes_on) => {
+                let now = self.settings.clock.now_ms();
+                if goes_on {
+                    if let Some(row) = self.admissions.get_mut(&id) {
+                        row.outlive(now);
+                    }
+                } else {
+                    self.admissions.remove(&id);
+                }
+            }
             Done::Release(id) => {
                 if let Some(mut row) = self.admissions.remove(&id) {
                     for waiter in row.release.take().unwrap_or_default() {
@@ -408,7 +459,12 @@ impl Service {
             let _ = reply.send(Err(lapsed()));
             return;
         };
-        if self.settings.observe_success && !row.served {
+        let offers = match &self.settings.groups {
+            Groups::Held(_) => self.settings.groups.support_success(),
+            // It is asked below, when the report's turn has come.
+            Groups::Ask(_) => true,
+        };
+        if offers && !row.served {
             row.served = true;
             let settings = self.settings.clone();
             let validity = row.validity.subscribe();
@@ -416,7 +472,9 @@ impl Service {
             let turn = row.turn();
             self.active.push(
                 async move {
-                    deliver(settings, request, validity, None, turn).await;
+                    if settings.takes_success().await {
+                        deliver(settings, request, validity, None, turn).await;
+                    }
                     Done::Other
                 }
                 .boxed(),
@@ -430,10 +488,19 @@ impl Service {
             .admission_id
             .clone()
             .expect("release requests carry an admission id");
+        let now = self.settings.clock.now_ms();
+        if self.admissions.get(&id).is_some_and(|row| row.lapsing) {
+            // The job ends because its permission ran out. Routing knows about that.
+            self.admissions.remove(&id);
+        }
         let Some(row) = self.admissions.get_mut(&id) else {
             let _ = reply.send(());
             return;
         };
+        if row.outlived && row.release.is_none() {
+            row.validity
+                .send_replace(now.saturating_add(LAST_REPORTS_MS));
+        }
         if let Some(waiters) = &mut row.release {
             waiters.push(reply);
             return;
@@ -454,7 +521,7 @@ impl Service {
     fn next_timer(&self, allow_renewal: bool) -> Option<u64> {
         self.admissions
             .values()
-            .filter(|row| row.release.is_none())
+            .filter(|row| row.release.is_none() && !row.lapsing)
             .map(|row| {
                 if row.renewing || !allow_renewal {
                     row.expires_at()
@@ -467,35 +534,45 @@ impl Service {
 
     fn run_due(&mut self, allow_renewal: bool) {
         let now = self.settings.clock.now_ms();
-        self.admissions.retain(|_, row| {
-            if row.release.is_some() || now < row.expires_at() {
+        let work = self.settings.work.as_ref().and_then(Weak::upgrade);
+        self.admissions.retain(|id, row| {
+            if row.release.is_some() || row.lapsing || now < row.expires_at() {
                 return true;
             }
-            if let Some(work) = self.settings.work.as_ref().and_then(Weak::upgrade) {
-                let job_id = row.request.conversation_key.clone();
-                let failure = row.lapse_failure();
-                // Job finalization may take the lane gate and hand a release
-                // back to us. Keep the coordinator responsive during it.
-                self.active.push(
-                    async move {
-                        if let Err(error) = work.fail_admission(&job_id, failure).await {
-                            tracing::warn!(
-                                code = error.code,
-                                "could not fail a job with an expired admission"
-                            );
-                        }
-                        Done::Other
+            let Some(work) = work.clone().filter(|_| !row.outlived) else {
+                return false;
+            };
+            row.lapsing = true;
+            let id = id.clone();
+            let job_id = row.request.conversation_key.clone();
+            let failure = row.lapse_failure();
+            // Job finalization may take the lane gate and hand a release back to us.
+            // Keep the coordinator responsive during it.
+            self.active.push(
+                async move {
+                    let ended = work.fail_admission(&job_id, failure).await;
+                    if let Err(error) = &ended {
+                        tracing::warn!(
+                            code = error.code,
+                            "could not fail a job with an expired admission"
+                        );
                     }
-                    .boxed(),
-                );
-            }
-            false
+                    let state = work.admission_state(&job_id).await;
+                    Done::Lapsed(id, matches!(state, Ok(AdmissionState::Accepted)))
+                }
+                .boxed(),
+            );
+            true
         });
         if !allow_renewal {
             return;
         }
         for (id, row) in &mut self.admissions {
-            if row.release.is_some() || row.renewing || row.renew_at.is_none_or(|due| now < due) {
+            if row.release.is_some()
+                || row.lapsing
+                || row.renewing
+                || row.renew_at.is_none_or(|due| now < due)
+            {
                 continue;
             }
             row.renew_at = None;

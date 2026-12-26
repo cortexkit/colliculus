@@ -67,10 +67,44 @@ pub(crate) fn refusal(value: Refusal) -> Failure {
     failure
 }
 
+const TIMED_OUT: &str = "timed_out";
+
+/// The provider had the job for longer than it may take. Who asks for the job later
+/// can't tell that from a provider that can't be reached, so the reason says it.
+pub(super) fn timed_out() -> EngineFailure {
+    EngineFailure::Passthrough(
+        Failure::new(
+            "vendor_unavailable".into(),
+            RefusalClass::Transient,
+            "The provider took too long.".into(),
+        )
+        .with_retry_after_ms(5_000)
+        .with_detail([("reason".into(), TIMED_OUT.into())].into()),
+    )
+}
+
+/// Whether this is the failure of a job that `timed_out`.
+pub(crate) fn is_timed_out(reason: Option<&str>) -> bool {
+    reason == Some(TIMED_OUT)
+}
+
+/// What the job itself ends with. It names whose fault it was that the provider wasn't
+/// reached, because a person has to do something about a proxy or a wrong clock.
+pub(super) fn job_failure(error: &EngineFailure) -> Failure {
+    let mut failure = failure(error);
+    if let Some(fault) = error.fault() {
+        failure
+            .detail
+            .get_or_insert_default()
+            .insert("reason".into(), fault.into());
+    }
+    failure
+}
+
 pub(crate) fn failure(error: &EngineFailure) -> Failure {
     match error {
         EngineFailure::Passthrough(failure) => failure.clone(),
-        // `add_fault` gives the reason to the log.
+        // `add_fault` gives the reason to the log, `job_failure` to the job.
         EngineFailure::NoConnection(_) => failure(&EngineFailure::Classified {
             outcome: ClassifiedOutcome::Unavailable,
             message: String::new(),
@@ -145,7 +179,7 @@ pub(crate) fn failure(error: &EngineFailure) -> Failure {
 }
 
 /// Adds to a refusal that is only logged whose fault it was that the provider wasn't
-/// reached, if it's known. The caller's answer never says it.
+/// reached, if it's known.
 pub(crate) fn add_fault(logged: &mut Refusal, error: &EngineFailure) {
     if let Some(fault) = error.fault() {
         logged.detail.members.insert("reason".into(), fault.into());

@@ -35,15 +35,36 @@ codes! {
     Declined => ("declined", "The media request was declined.", false),
     TaskUnavailable => ("task_unavailable", "The media task could not be opened.", true),
     ApprovalExpired => ("approval_expired", "The media approval expired.", false),
-    PinUnavailable => ("pin_unavailable", "The requested engine pin is unavailable.", false),
+    PinUnavailable => ("pin_unavailable", "This model isn't available right now. List the models and choose another.", false),
     PriceChanged => ("price_changed", "The price increased after approval.", false),
     DeadlineExceeded => ("deadline_exceeded", "The media task ran out of time.", false),
     ScopeUnavailable => ("scope_unavailable", "The Fonso session is unavailable.", false),
     EngineFailed => ("engine_failed", "The media engine could not complete the request.", false),
-    Interrupted => ("interrupted", "Media generation was interrupted.", false),
+    Interrupted => ("interrupted", "Voice and Media restarted or stopped while the provider was making this. The provider may still charge for it. Ask before you try again.", false),
+    NotStarted => ("ended_before_start", "Voice and Media was updated or restarted before this began. Nothing was spent. Ask again.", false),
+    ModelWithdrawn => ("model_withdrawn", "This model isn't offered any more. List the models and choose another.", false),
+    NoCredit => ("vendor_billing", "The provider account has no credit left, or its payment failed. Ask the person to add credit there, or choose a model of another provider.", false),
+    KeyRefused => ("credential_invalid", "The provider refused its key, or there is no usable key for it. Ask the person to check the key in Credential Vault, or choose a model of another provider.", false),
+    RateLimited => ("vendor_rate_limited", "The provider takes no more requests from this account for now. Wait a few minutes and try again, or choose another model.", false),
+    ProviderUnavailable => ("vendor_unavailable", "The provider can't be reached, or it has a fault. Try again in a few minutes, or choose a model of another provider.", false),
+    ProxyUnreachable => ("proxy_unreachable", "The provider can't be reached because the proxy on this computer's network doesn't answer. Ask the person to check the proxy.", false),
+    ProxyRefused => ("proxy_refused", "The proxy on this computer's network doesn't allow connections to this provider. Ask the person to allow them, or choose a model of another provider.", false),
+    ProxyWantsSignIn => ("proxy_wants_sign_in", "The proxy on this computer's network wants a sign-in. Ask the person to check the proxy settings.", false),
+    ConnectionUntrusted => ("connection_untrusted", "The connection to the provider isn't safe, because its certificate can't be trusted. Ask the person to check this computer's clock and proxy.", false),
+    TookTooLong => ("vendor_timeout", "The provider took too long, so Voice and Media stopped waiting. The provider may still charge for it. Ask before you try again.", false),
+    TooLarge => ("input_too_large", "This file is too large for this model. Choose a model that takes larger files, or split the file.", false),
+    TooLong => ("input_too_long", "This recording is too long for this model. Choose a model that takes longer recordings, or split the recording.", false),
 }
 
 impl Code {
+    /// The code of a stored reason, if the reason has a sentence of its own.
+    pub(super) fn known(code: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == code)
+    }
+
     /// The refusal with this code, where it depends on the cause whether another
     /// try can succeed.
     pub(super) fn refusal(self, retryable: bool) -> ErrorBody {

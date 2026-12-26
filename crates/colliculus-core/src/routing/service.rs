@@ -1,6 +1,6 @@
 use super::{
     check_renewal, report_refusal, ObserveDelivery as AccountObserveAnswer, ReportRefusal,
-    RoutingService, ADMISSION_ANSWER, REPORT_WAIT_MS,
+    RoutingService, ADMISSION_ANSWER, LATE_REPORTS_MS, REPORT_WAIT_MS,
 };
 use crate::{
     clock::Clock,
@@ -34,7 +34,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("due.sql"),
     },
+    Migration {
+        module: "routing",
+        version: 3,
+        sql: include_str!("late_reports.sql"),
+    },
 ];
+
+/// How soon a report is sent again when the permission has already run out. There are
+/// days left for it then.
+const LATE_REPORT_RETRY_MS: u64 = 60_000;
 
 const BY_ADMISSION: &str = "SELECT state FROM routing_admissions WHERE admission_id = ?1";
 const BY_JOB: &str = "SELECT state FROM routing_admissions WHERE job_id = ?1";
@@ -52,6 +61,8 @@ pub enum AdmissionState {
     Missing,
     Queued,
     Running,
+    /// Running, and its provider has accepted it. It goes on without a permission.
+    Accepted,
     Terminal,
 }
 
@@ -90,6 +101,10 @@ struct Admission {
     /// When the first of them is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     waiting_due_ms: Option<u64>,
+    /// The permission has run out while the provider worked on the job, so only the
+    /// reports about it are left, until this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reports_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -101,7 +116,9 @@ struct WaitingReport {
 
 impl Admission {
     fn validity(&self) -> u64 {
-        if self.started {
+        if let Some(until) = self.reports_until_ms {
+            until
+        } else if self.started {
             self.answer.pin.lease_valid_until_ms
         } else {
             self.answer.pin.admission_valid_until_ms
@@ -397,20 +414,31 @@ impl Routing {
                 row.finish_due_ms = None;
                 self.save(row)?;
             }
-            Err(error) => {
-                if let ReportRefusal::Later(Some(wait)) = report_refusal(error) {
+            Err(error) => match report_refusal(error) {
+                ReportRefusal::Later(Some(wait)) => {
                     row.finish_due_ms = self.retry_due(row, Some(wait));
                     self.save(row)?;
                 }
-            }
+                // Asking on for days would change nothing.
+                ReportRefusal::Final if row.reports_until_ms.is_some() => {
+                    row.finish_due_ms = None;
+                    row.reports_until_ms = Some(self.clock.now_ms());
+                    self.save(row)?;
+                }
+                _ => {}
+            },
         }
         Ok(answer)
     }
 
     fn retry_due(&self, row: &Admission, wait: Option<u64>) -> Option<u64> {
+        let unnamed = match row.reports_until_ms {
+            Some(_) => LATE_REPORT_RETRY_MS,
+            None => REPORT_WAIT_MS,
+        };
         self.clock
             .now_ms()
-            .checked_add(wait.unwrap_or(REPORT_WAIT_MS))
+            .checked_add(wait.unwrap_or(unnamed))
             .filter(|due| *due < row.validity())
     }
 
@@ -632,6 +660,29 @@ impl Routing {
             .map(|((_, kind, _), row)| (kind, row)))
     }
 
+    /// Whether the job goes on although its permission has run out, because its provider
+    /// has accepted it. The admission is then kept for the reports about the job, but
+    /// it is never renewed again. This holds the coordinator's mutex, so
+    /// `admission_state` must never wait for routing.
+    async fn outlives(
+        &self,
+        work: &dyn AdmissionWork,
+        row: &mut Admission,
+        now: u64,
+    ) -> Result<bool, Refusal> {
+        if row.reports_until_ms.is_some()
+            || work.admission_state(&row.request.conversation_key).await?
+                != AdmissionState::Accepted
+        {
+            return Ok(false);
+        }
+        row.lapsed = true;
+        row.renew_at_ms = None;
+        row.reports_until_ms = Some(now.saturating_add(LATE_REPORTS_MS));
+        self.save(row)?;
+        Ok(true)
+    }
+
     async fn fire(&self, now: u64) -> Result<bool, Refusal> {
         let gate = self.gate.lock().await;
         let Some((kind, mut row)) = self.next_due(now)? else {
@@ -650,8 +701,11 @@ impl Routing {
                 // that idempotent transition, never a fresh account allocation.
                 row.lapsed = true;
                 row.renew_at_ms = None;
-                self.save(&row)?;
                 let work = self.work()?;
+                if self.outlives(&*work, &mut row, now).await? {
+                    return Ok(true);
+                }
+                self.save(&row)?;
                 // The lifecycle lease still lets shutdown wait for this callback.
                 // Release the coordinator mutex before Jobs, which may await routing.
                 drop(gate);
@@ -673,6 +727,10 @@ impl Routing {
                     return Ok(true);
                 };
                 row = current;
+                // The provider can have accepted the job in the meantime.
+                if self.outlives(&*work, &mut row, now).await? {
+                    return Ok(true);
+                }
                 self.release(&mut row, now)?;
                 self.deliver_finish(&mut row, now).await?;
             }
@@ -768,6 +826,7 @@ impl RoutingService for Routing {
             served_at_ms: None,
             waiting: Vec::new(),
             waiting_due_ms: None,
+            reports_until_ms: None,
         };
         row.schedule();
         self.insert(&row)?;

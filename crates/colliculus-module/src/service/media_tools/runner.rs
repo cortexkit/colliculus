@@ -31,7 +31,7 @@ use super::{
     codes::Code,
     pricing,
     restart::Child,
-    scope::{peer_retry, ScopeError},
+    scope::{peer_retry, ReportRoute, ScopeError},
     store::{Checked, Input, Position, PositionOutcome, Status, Task, UnfinishedTasks},
 };
 use crate::{
@@ -543,7 +543,7 @@ impl MediaTools {
     pub(super) fn wait_for(&self, error: &ScopeError, deadline: u64) -> Option<u64> {
         let now = self.clock.now_ms();
         match error {
-            ScopeError::Unavailable => Some(RETRY_MS),
+            ScopeError::Unavailable | ScopeError::Busy => Some(RETRY_MS),
             ScopeError::Peer(error) => peer_retry(error, now, RETRY_MS),
             _ => None,
         }
@@ -763,7 +763,7 @@ impl MediaTools {
         });
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
         let router = ScopedRoutingHandle::new(
-            route,
+            Arc::new(ReportRoute::new(self.peers.clone(), task, Some(route))),
             self.clock.clone(),
             Some(Arc::downgrade(&work)),
             self.config.renewal_retry_ms,
@@ -1620,7 +1620,13 @@ mod tests {
             assert_eq!(status.failure.unwrap().code, "module_restarted");
             for task in [&accepted, &asked] {
                 assert_eq!(task.status, Status::Failed, "{case}");
-                assert_eq!(task.code, Some(Code::Interrupted));
+                let code = if case == "raised" {
+                    // Nothing of it was sent, and no other copy worked on it.
+                    Code::NotStarted
+                } else {
+                    Code::Interrupted
+                };
+                assert_eq!(task.code, Some(code), "{case}");
                 assert!(task.effect_acknowledged);
             }
             assert!(f.calls("budget.verdict").is_empty());
@@ -1705,7 +1711,10 @@ mod tests {
         f.tick(&tools, 1).await;
         assert_eq!(
             f.calls("awaited_work.finish")[0]["summary"],
-            "interrupted: Media generation was interrupted. Already made: art_000000000000abcd"
+            format!(
+                "interrupted: {} Already made: art_000000000000abcd",
+                Code::Interrupted.message()
+            )
         );
     }
 
@@ -2054,7 +2063,7 @@ mod tests {
             // It may have reached the provider.
             (
                 failure("vendor_unavailable", &transient, false),
-                Some(Code::EngineFailed),
+                Some(Code::ProviderUnavailable),
             ),
             (
                 failure("module_restarted", &transient, false),
@@ -2550,7 +2559,7 @@ mod tests {
         ));
         assert!(matches!(
             result.positions()[2].outcome,
-            Some(PositionOutcome::Failed(Code::Interrupted))
+            Some(PositionOutcome::Failed(Code::NotStarted))
         ));
         assert!(f.jobs.lookup_tool_job(ids[1]).unwrap().is_none());
         assert_eq!(result.reply()["failed_count"], 2);

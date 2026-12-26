@@ -5,7 +5,7 @@ use std::{
 
 use colliculus_core::{
     jobs::JobReaders,
-    store::{Migration, Store},
+    store::{Migration, Store, Void},
     usage::trials,
 };
 use cortexkit_role_budget::VerdictRequest;
@@ -218,7 +218,8 @@ impl Task {
             .filter_map(|pos| match &pos.outcome {
                 Some(PositionOutcome::Failed(code)) => Some((code.as_str(), code.message())),
                 Some(PositionOutcome::SubmitRefused(code)) => {
-                    Some((code.as_str(), Code::EngineFailed.message()))
+                    let known = Code::known(code).unwrap_or(Code::EngineFailed);
+                    Some((code.as_str(), known.message()))
                 }
                 Some(PositionOutcome::Cancelled) => {
                     Some((Code::Interrupted.as_str(), Code::Interrupted.message()))
@@ -464,9 +465,8 @@ impl Tasks {
         trials::switched_off(store.connection(), provider, model).map_err(|_| Code::TaskUnavailable)
     }
 
-    /// Whether everything unfinished in this store may have been finished, and
-    /// paid, somewhere else.
-    pub fn unfinished_is_void(&self) -> Result<bool, Code> {
+    /// Whether everything unfinished in this store has to end, and why.
+    pub fn unfinished_is_void(&self) -> Result<Option<Void>, Code> {
         self.0
             .lock()
             .map_err(|_| Code::TaskUnavailable)?

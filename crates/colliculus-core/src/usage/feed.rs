@@ -28,22 +28,42 @@ pub(crate) fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// Whether work that is unfinished in this store must end instead of going on.
-/// It may have been done and paid for since, by a program that worked on another
-/// copy of the store.
-pub(crate) fn unfinished_is_void(conn: &Connection) -> rusqlite::Result<bool> {
+/// Why unfinished work of a store has to end instead of going on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Void {
+    /// It may have been done and paid for since, by a program that worked on another
+    /// copy of the store.
+    Elsewhere,
+    /// An update raised this store. Nobody has worked on it meanwhile, but undoing the
+    /// update would bring back a copy in which the same work is unfinished.
+    Updated,
+}
+
+pub(crate) fn unfinished_is_void(conn: &Connection) -> rusqlite::Result<Option<Void>> {
     conn.query_row(
         "SELECT unfinished_void FROM usage_feed_identity WHERE singleton=1",
         [],
-        |row| row.get(0),
+        |row| {
+            Ok(match row.get::<_, i64>(0)? {
+                0 => None,
+                2 => Some(Void::Updated),
+                _ => Some(Void::Elsewhere),
+            })
+        },
     )
 }
 
-pub(crate) fn void_unfinished(conn: &Connection) -> rusqlite::Result<()> {
-    if has_mark(conn)? {
-        conn.execute("UPDATE usage_feed_identity SET unfinished_void=1", [])?;
+/// The version before knows only 0 and any other number.
+pub(crate) fn void_unfinished(conn: &Connection, void: Void) -> rusqlite::Result<()> {
+    if !has_mark(conn)? {
+        return Ok(());
     }
-    Ok(())
+    // An update says less than the news of another copy, so it never replaces it.
+    let sql = match void {
+        Void::Elsewhere => "UPDATE usage_feed_identity SET unfinished_void=1",
+        Void::Updated => "UPDATE usage_feed_identity SET unfinished_void=2 WHERE unfinished_void=0",
+    };
+    conn.execute(sql, []).map(|_| ())
 }
 
 pub(crate) fn unfinished_is_settled(conn: &Connection) -> rusqlite::Result<()> {
@@ -128,7 +148,7 @@ impl Witness {
                 // Another store ran here last, or this one before it got its
                 // present id: a copy that is put back a second time still has the
                 // id that was replaced the first time.
-                void_unfinished(conn)?;
+                void_unfinished(conn, Void::Elsewhere)?;
                 tracing::warn!("another usage store ran here last; ending unfinished work");
             } else if written.is_ahead_of(&mark) {
                 // Commit the new identity before publishing it to the witness.
