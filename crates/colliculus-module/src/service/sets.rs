@@ -5,6 +5,7 @@ use crate::{
     catalog::{CatalogError, CatalogService, CatalogValue, TrustCheck},
     config::DEFAULT_CALL_MODEL,
     describe::EngineCatalog,
+    peers::local_speech::{LocalSpeech, Offer},
     vault::{InventorySnapshot, VaultInventory, VaultService},
 };
 use async_trait::async_trait;
@@ -14,7 +15,7 @@ use colliculus_engines::{
     rows::{request_url, EngineRow},
 };
 use cortexkit_role_media::{
-    describe::{Engine, Kind},
+    describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
 };
 use serde::Serialize;
@@ -39,7 +40,7 @@ pub enum PublishResult {
 /// Publication must acknowledge the complete replacement before facts switch.
 #[async_trait]
 pub trait EngineSetPublisher: Send + Sync {
-    async fn publish(&self, engines: Vec<Engine>) -> PublishResult;
+    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult;
     fn set_handle(&self, _handle: ModuleHandle) {}
     /// Whether something beside the engines still has to be declared.
     fn unannounced(&self) -> bool {
@@ -144,9 +145,8 @@ impl EngineSetPublisher for LivePublisher {
         self.unannounced_call_model().is_some()
     }
 
-    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
-        self.publish_catalog(&EngineCatalog::from_engines(engines))
-            .await
+    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult {
+        self.publish_catalog(catalog).await
     }
 }
 
@@ -154,7 +154,7 @@ pub struct UnsupportedPublisher;
 
 #[async_trait]
 impl EngineSetPublisher for UnsupportedPublisher {
-    async fn publish(&self, _engines: Vec<Engine>) -> PublishResult {
+    async fn publish(&self, _catalog: &EngineCatalog) -> PublishResult {
         PublishResult::NotSupported
     }
 }
@@ -169,6 +169,8 @@ pub struct UnpricedEngine {
 
 pub struct EngineSetSnapshot {
     pub runnable: Vec<EngineBinding>,
+    /// The local models that a voice message should go to first, the best one first.
+    pub preferred: Vec<String>,
     pub unpriced: Vec<UnpricedEngine>,
     /// Each compiled engine that is not runnable now, as `provider/model` with
     /// the first reason found, so an operator can tell from health alone why an
@@ -186,6 +188,10 @@ pub struct EngineSets {
     vault: Arc<dyn VaultService>,
     publisher: Arc<dyn EngineSetPublisher>,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
+    /// What was declared as preferred together with `declared`. It is read and written
+    /// only while that is locked.
+    preferred: RwLock<Vec<String>>,
+    local_speech: Option<Arc<LocalSpeech>>,
     unsupported: tokio::sync::Mutex<bool>,
     /// The verified trust id the rows were last read for.
     read_for: Mutex<Option<String>>,
@@ -205,8 +211,22 @@ impl EngineSets {
             publisher,
             inventory: VaultInventory::default(),
             declared: Arc::default(),
+            preferred: RwLock::default(),
+            local_speech: None,
             unsupported: tokio::sync::Mutex::new(false),
             read_for: Mutex::default(),
+        }
+    }
+
+    /// Declares the speech models of this computer beside the compiled engines.
+    pub fn with_local_speech(mut self, local_speech: Arc<LocalSpeech>) -> Self {
+        self.local_speech = Some(local_speech);
+        self
+    }
+
+    pub(super) fn look_at_local_models(&self) {
+        if let Some(local_speech) = &self.local_speech {
+            local_speech.look_again();
         }
     }
 
@@ -232,13 +252,26 @@ impl EngineSets {
             .into_iter()
             .map(|row| self.catalog.trigger(row).wait());
         futures_util::future::join_all(reads).await;
-        let engines = self.snapshot()?.runnable;
-        let facts = engines.iter().map(EngineBinding::declaration).collect();
-        *self
-            .declared
-            .write()
-            .map_err(|_| internal_error("declared facts unavailable"))? = engines;
-        Ok(EngineCatalog::from_engines(facts))
+        let snapshot = self.snapshot()?;
+        self.accept(&snapshot)?;
+        self.declared_catalog()
+    }
+
+    fn accept(&self, snapshot: &EngineSetSnapshot) -> Result<(), Refusal> {
+        let unavailable = || internal_error("declared facts unavailable");
+        let mut declared = self.declared.write().map_err(|_| unavailable())?;
+        let mut preferred = self.preferred.write().map_err(|_| unavailable())?;
+        declared.clone_from(&snapshot.runnable);
+        preferred.clone_from(&snapshot.preferred);
+        Ok(())
+    }
+
+    /// What the daemon has accepted.
+    pub(super) fn declared_catalog(&self) -> Result<EngineCatalog, Refusal> {
+        let unavailable = || internal_error("declared facts unavailable");
+        let declared = self.declared.read().map_err(|_| unavailable())?;
+        let preferred = self.preferred.read().map_err(|_| unavailable())?;
+        Ok(catalog_of(&declared, &preferred))
     }
 
     /// Declares what [`Self::initialize`] found, for a module that registered without
@@ -250,12 +283,7 @@ impl EngineSets {
             .map_err(|_| internal_error("declared facts unavailable"))?
             .clear();
         self.recompute().await?;
-        let declared = self
-            .declared
-            .read()
-            .map_err(|_| internal_error("declared facts unavailable"))?;
-        let facts = declared.iter().map(EngineBinding::declaration).collect();
-        Ok(EngineCatalog::from_engines(facts))
+        self.declared_catalog()
     }
 
     pub fn declared(&self) -> Arc<RwLock<Vec<EngineBinding>>> {
@@ -407,11 +435,33 @@ impl EngineSets {
                 skip("no key allows the wire.api host");
             }
         }
+        let Offer {
+            engines,
+            preferred,
+            missing,
+        } = self
+            .local_speech
+            .as_ref()
+            .map(|local_speech| local_speech.offer())
+            .unwrap_or_default();
+        for engine in engines {
+            let trial = trials.get(&(engine.provider.clone(), engine.model.clone()));
+            if trial == Some(&Trial::SwitchedOff) {
+                unavailable.push((
+                    format!("{}/{}", engine.provider, engine.model),
+                    SWITCHED_OFF,
+                ));
+            } else {
+                runnable.push(engine.into());
+            }
+        }
+        unavailable.extend(missing);
         unpriced.sort_by(|a, b| {
             (&a.provider, &a.model, &a.billing_unit).cmp(&(&b.provider, &b.model, &b.billing_unit))
         });
         Ok(EngineSetSnapshot {
             runnable,
+            preferred,
             unpriced,
             unavailable,
             untried,
@@ -423,25 +473,16 @@ impl EngineSets {
         // newer set. The facts lock itself is never held across the RPC.
         let mut unsupported = self.unsupported.lock().await;
         let snapshot = self.snapshot()?;
-        let changed = *self
-            .declared
-            .read()
-            .map_err(|_| internal_error("declared facts unavailable"))?
-            != snapshot.runnable;
+        let changed = {
+            let unavailable = || internal_error("declared facts unavailable");
+            let declared = self.declared.read().map_err(|_| unavailable())?;
+            let preferred = self.preferred.read().map_err(|_| unavailable())?;
+            *declared != snapshot.runnable || *preferred != snapshot.preferred
+        };
         if !*unsupported && (changed || self.publisher.unannounced()) {
-            let facts = snapshot
-                .runnable
-                .iter()
-                .map(EngineBinding::declaration)
-                .collect();
-            match self.publisher.publish(facts).await {
-                PublishResult::Accepted => {
-                    *self
-                        .declared
-                        .write()
-                        .map_err(|_| internal_error("declared facts unavailable"))? =
-                        snapshot.runnable.clone();
-                }
+            let catalog = catalog_of(&snapshot.runnable, &snapshot.preferred);
+            match self.publisher.publish(&catalog).await {
+                PublishResult::Accepted => self.accept(&snapshot)?,
                 PublishResult::NotSupported => *unsupported = true,
                 PublishResult::Retry => {}
             }
@@ -520,6 +561,10 @@ impl EngineSets {
         let switched_off = self.catalog.engine_switched_off();
         let mut trust = self.catalog.trust_changes();
         trust.mark_unchanged();
+        let mut local_changes = self
+            .local_speech
+            .as_ref()
+            .map(|local_speech| local_speech.changes());
         let hour = Duration::from_secs(3_600);
         let mut hourly = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
         hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -549,6 +594,9 @@ impl EngineSets {
                     () = switched_off.notified() => {
                         self.recompute().await?;
                     }
+                    () = local_change(&mut local_changes) => {
+                        self.recompute().await?;
+                    }
                     _ = hourly.tick() => self.refresh_all(),
                     _ = unread.tick() => {
                         self.refresh_unread();
@@ -571,11 +619,34 @@ impl EngineSets {
                 .await;
             }
         };
+        let watch_local_models = async {
+            match &self.local_speech {
+                Some(local_speech) => local_speech.run().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             result = monitor => result,
             () = watch_trust => Ok(()),
+            () = watch_local_models => Ok(()),
             _ = self.inventory.run(self.vault.clone()) => Ok(()),
         }
+    }
+}
+
+fn catalog_of(engines: &[EngineBinding], preferred: &[String]) -> EngineCatalog {
+    EngineCatalog::from_engines(engines.iter().map(EngineBinding::declaration).collect())
+        .with_preferred(preferred.to_vec())
+}
+
+/// Never comes back if there is no Local AI Engine to watch.
+async fn local_change(changes: &mut Option<tokio::sync::watch::Receiver<()>>) {
+    let changed = match changes {
+        Some(changes) => changes.changed().await,
+        None => std::future::pending().await,
+    };
+    if changed.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

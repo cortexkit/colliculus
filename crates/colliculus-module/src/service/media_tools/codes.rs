@@ -59,6 +59,7 @@ codes! {
     TookTooLong => ("vendor_timeout", "The provider took too long, so Voice and Media stopped waiting. The provider may still charge for it. Ask before you try again.", false),
     TooLarge => ("input_too_large", "This file is too large for this model. Choose a model that takes larger files, or split the file.", false),
     TooLong => ("input_too_long", "This recording is too long for this model. Choose a model that takes longer recordings, or split the recording.", false),
+    LanguageUnknown => ("language_not_supported", "This model doesn't know the language of the recording. Choose another model.", false),
     Unknown => ("unknown", "The media task ended for a reason that this version of Voice and Media doesn't know.", false),
 }
 

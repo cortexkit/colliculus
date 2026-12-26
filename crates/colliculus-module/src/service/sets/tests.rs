@@ -15,6 +15,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{clock::SystemClock, context::StubContext, store::Store};
 use colliculus_engines::{engine::fake::ScriptedEngine, rows::compiled_rows};
+use cortexkit_role_media::describe::Engine;
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
 use serde::Deserialize;
 use serde_json::json;
@@ -336,6 +337,8 @@ fn present_batch1_rows() -> Vec<(EngineRow, CatalogEngine)> {
 
 struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
+    /// The member `preferred` of each of these declarations, null if it was left out.
+    preferred: Mutex<Vec<serde_json::Value>>,
     changed: watch::Sender<usize>,
     result: Mutex<PublishResult>,
     unannounced: std::sync::atomic::AtomicBool,
@@ -345,6 +348,7 @@ impl Default for Publisher {
     fn default() -> Self {
         Self {
             calls: Mutex::default(),
+            preferred: Mutex::default(),
             changed: watch::channel(0).0,
             result: Mutex::new(PublishResult::Accepted),
             unannounced: Default::default(),
@@ -358,10 +362,14 @@ impl EngineSetPublisher for Publisher {
         self.unannounced.load(Ordering::Acquire)
     }
 
-    async fn publish(&self, engines: Vec<Engine>) -> PublishResult {
+    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult {
+        self.preferred
+            .lock()
+            .unwrap()
+            .push(catalog.declaration().unwrap()["preferred"].clone());
         let count = {
             let mut calls = self.calls.lock().unwrap();
-            calls.push(engines);
+            calls.push(catalog.facts.engines.clone());
             calls.len()
         };
         self.changed.send_replace(count);
@@ -1296,7 +1304,7 @@ async fn inventory_retry_without_another_notice_reaches_catalog_and_publisher() 
 async fn unsupported_publisher_reports_no_wire_support() {
     assert_eq!(
         UnsupportedPublisher
-            .publish(crate::describe::engines())
+            .publish(&EngineCatalog::default())
             .await,
         PublishResult::NotSupported
     );

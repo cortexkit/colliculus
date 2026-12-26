@@ -1482,7 +1482,9 @@ impl Jobs {
         self.room_for(&request.kind)?;
         let budget = &self.0.budget;
         let mut id = uuid::Uuid::new_v4().to_string();
+        // A local engine costs nothing, so its job belongs to no spending decision.
         let mut budget_id = tool
+            .filter(|_| !engine.local)
             .and_then(|(call, _)| call.budget_request_id())
             .map(str::to_owned);
         let mut reservation = None;

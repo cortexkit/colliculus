@@ -1,4 +1,5 @@
 use super::*;
+use crate::describe::EngineCatalog;
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use subc_protocol::{decode_header, Flags, Frame, FrameType, Priority, HEADER_LEN};
@@ -157,13 +158,13 @@ async fn operator_app_bind_marks_the_route_as_the_desktop_app() {
 async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     use super::super::{EngineSetPublisher, PublishResult};
     let (publisher, mut stream, serving) = live_publisher(true).await;
-    let engines = vec![crate::describe::engines()[0].clone()];
+    let catalog = EngineCatalog::from_engines(vec![crate::describe::engines()[0].clone()]);
     let expected = json!({"op":"catalog.update_role_declarations", "role_declarations":{
-        "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
+        "media-provider/v1":catalog.facts,
         // The update replaces the whole map, so it must carry the routing names too.
         "routing/v1":super::expected_consumer_slot(),
     }});
-    let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
+    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(update.header.ty, FrameType::Request);
         assert_eq!(update.header.channel, 0);
@@ -181,7 +182,7 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
         .await;
     });
     assert_eq!(result, PublishResult::Retry);
-    let (result, ()) = tokio::join!(publisher.publish(engines), async {
+    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(
             serde_json::from_slice::<Value>(&update.body).unwrap(),
@@ -199,7 +200,12 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     assert_eq!(result, PublishResult::Accepted);
     drop(stream);
     serving.await.unwrap().unwrap();
-    assert_eq!(publisher.publish(vec![]).await, PublishResult::Retry);
+    assert_eq!(
+        publisher
+            .publish(&EngineCatalog::from_engines(vec![]))
+            .await,
+        PublishResult::Retry
+    );
 }
 
 #[cfg(feature = "test-fakes")]
@@ -234,7 +240,8 @@ async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
 
     let publisher = LivePublisher::default();
     publisher.set_handle(handle);
-    let (result, ()) = tokio::join!(publisher.publish(engines), async {
+    let catalog = EngineCatalog::from_engines(engines);
+    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(update.header.ty, FrameType::Request);
         assert_eq!(update.header.channel, 0);
@@ -394,14 +401,14 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
         assert!(changed.await.unwrap_err()[0].contains("restart"));
     }
     if advertised {
-        let engines = vec![crate::describe::engines()[0].clone()];
-        let (result, ()) = tokio::join!(publisher.publish(engines.clone()), async {
+        let one = EngineCatalog::from_engines(vec![crate::describe::engines()[0].clone()]);
+        let (result, ()) = tokio::join!(publisher.publish(&one), async {
             let frame = read_frame(&mut stream).await;
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert_eq!(
                 body,
                 json!({"op":"catalog.update_role_declarations", "role_declarations":{
-                    "media-provider/v1":crate::describe::EngineCatalog::from_engines(engines.clone()).facts,
+                    "media-provider/v1":one.facts,
                     "routing/v1":expected,
                 }})
             );
@@ -418,7 +425,12 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
         assert_eq!(running.health().await.status, HealthStatus::Ok);
         assert_eq!(token().await.code, "unsupported");
     } else {
-        assert_eq!(publisher.publish(vec![]).await, PublishResult::NotSupported);
+        assert_eq!(
+            publisher
+                .publish(&EngineCatalog::from_engines(vec![]))
+                .await,
+            PublishResult::NotSupported
+        );
         assert_eq!(token().await.code, "engine_unavailable");
     }
     drop(stream);
@@ -449,7 +461,12 @@ async fn calls_are_refused_until_the_chosen_model_is_announced() {
 async fn live_sdk_publisher_sends_nothing_without_hello_ack_operation() {
     use super::super::{EngineSetPublisher, PublishResult};
     let (publisher, mut stream, serving) = live_publisher(false).await;
-    assert_eq!(publisher.publish(vec![]).await, PublishResult::NotSupported);
+    assert_eq!(
+        publisher
+            .publish(&EngineCatalog::from_engines(vec![]))
+            .await,
+        PublishResult::NotSupported
+    );
     // A control response is a wire barrier: an accidentally sent update would
     // be read here instead of the response, even with no data-plane callers.
     let report = health(&mut stream).await;

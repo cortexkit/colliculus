@@ -22,7 +22,8 @@ pub(crate) fn declaration(config_home: &Path) -> ConfigDeclareRequest {
     )
 }
 
-/// A running module owns a single configuration for its whole lifetime.
+/// A running module keeps the configuration it started with. Only the settings that
+/// count without a restart can change, and `apply` hands them out.
 pub(crate) struct Applied<T> {
     running: OnceCell<(Config, T)>,
     ready: Notify,
@@ -41,11 +42,13 @@ impl<T> Applied<T> {
     /// Every error returned here means that a person has to change the settings.
     /// `boot` can't return an error, so its caller has to end the program instead
     /// when the services fail for another reason.
+    ///
+    /// Returns the configuration that counts from now on.
     pub(crate) async fn apply<F>(
         &self,
         view: ConfigView,
         boot: impl FnOnce(Config) -> F,
-    ) -> Result<(), Vec<String>>
+    ) -> Result<Config, Vec<String>>
     where
         F: Future<Output = T>,
     {
@@ -70,13 +73,13 @@ impl<T> Applied<T> {
                 (config.clone(), services)
             })
             .await;
-        if running != &config {
+        if !running.changes_only_live_settings(&config) {
             return Err(vec![
                 "Settings changed; restart Voice and Media to apply them".into(),
             ]);
         }
         self.ready.notify_one();
-        Ok(())
+        Ok(config)
     }
 
     pub(crate) fn get(&self) -> Option<&T> {
@@ -264,18 +267,26 @@ fn review_fields(
         if old_value == new_value && old_source == new_source {
             continue;
         }
+        let apply = apply_kind(schema, &path);
         let mut field = FieldChange::new(
             module_id,
             path,
             RecordedValue::new(old_value.cloned().unwrap_or(Value::Null)),
             RecordedValue::new(new_value.cloned().unwrap_or(Value::Null)),
-            ApplyKind::ModuleRestart,
+            apply,
         );
         field.old_source = old_source;
         field.new_source = new_source;
         fields.push(field);
     }
     Ok(fields)
+}
+
+/// When a change of the setting at `path` counts, as its top-level setting declares.
+fn apply_kind(schema: &Schema, path: &str) -> ApplyKind {
+    let setting = path.split('/').nth(1).unwrap_or_default();
+    let declared = &schema.normalized()["properties"][setting]["x-ck-apply"];
+    serde_json::from_value(declared.clone()).unwrap_or(ApplyKind::ModuleRestart)
 }
 
 fn leaf_paths(value: &Value, path: &str, paths: &mut BTreeSet<String>) {

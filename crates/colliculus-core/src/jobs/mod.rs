@@ -102,6 +102,7 @@ pub(crate) fn log_failure(
         failure.code.as_str(),
         "invalid_params"
             | "input_too_large"
+            | "language_not_supported"
             | "deadline_exceeded"
             | "admission_lapsed"
             | "credential_missing"

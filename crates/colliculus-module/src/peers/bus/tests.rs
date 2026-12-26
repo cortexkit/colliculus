@@ -340,6 +340,24 @@ async fn missing_bus_does_not_consume_usage() {
 }
 
 #[test]
+fn news_about_local_models_is_a_wake_and_other_events_of_that_engine_are_not() {
+    let event = |name: &str| Event {
+        module: "synapse".into(),
+        event: name.into(),
+        version: 1,
+        body: b"{}".to_vec(),
+        headers: Default::default(),
+    };
+    for name in ["models_changed", "download_state"] {
+        assert_eq!(Wake::decode(&event(name)), Ok(Wake::LocalModels));
+    }
+    assert_eq!(
+        Wake::decode(&event("findings_changed")),
+        Err("unknown_subject")
+    );
+}
+
+#[test]
 fn a_trust_event_wakes_only_with_a_body_the_protocol_knows() {
     use wakes::Wake;
     let event = |version, body: &str| Event {

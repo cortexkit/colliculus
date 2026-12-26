@@ -220,7 +220,14 @@ impl Handler {
         match wake {
             Wake::Catalog => sets.refresh_from_bus().await,
             Wake::CatalogTrust => sets.trust_from_bus().await,
-            Wake::Board { .. } | Wake::Memory | Wake::Turn(_) => {}
+            Wake::Board { .. } | Wake::Memory | Wake::Turn(_) | Wake::LocalModels => {}
+        }
+    }
+
+    /// Has the models of the Local AI Engine looked up again. It never waits.
+    pub(crate) fn local_models_wake(&self) {
+        if let Some(sets) = self.0.sets.get() {
+            sets.look_at_local_models();
         }
     }
 
@@ -431,14 +438,7 @@ impl Handler {
 
     fn catalog(&self) -> Result<EngineCatalog, Refusal> {
         match self.0.sets.get() {
-            Some(sets) => Ok(EngineCatalog::from_engines(
-                sets.declared()
-                    .read()
-                    .map_err(|_| internal_error("declared facts unavailable"))?
-                    .iter()
-                    .map(colliculus_core::jobs::EngineBinding::declaration)
-                    .collect(),
-            )),
+            Some(sets) => sets.declared_catalog(),
             None => Ok(self.0.catalog.clone()),
         }
     }
@@ -1099,7 +1099,10 @@ impl Handler {
                     encode(serde_json::json!({"run_id":run_id}))
                 }
             }
-            "role.describe" => encode(&self.catalog()?.facts),
+            "role.describe" => self
+                .catalog()?
+                .declaration()
+                .map_err(|_| internal_error("describe encoding")),
             "colliculus.unpriced_engines" => {
                 let engines = self
                     .0

@@ -1,4 +1,7 @@
-use super::{DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GEMINI_DUPLEX_CALL_MODEL, GPT_LIVE_CALL_MODEL};
+use super::{
+    LocalSpeechModel, DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GEMINI_DUPLEX_CALL_MODEL,
+    GPT_LIVE_CALL_MODEL,
+};
 use colliculus_engines::{gemini_live, openai_live};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -14,7 +17,9 @@ pub(super) fn document() -> Value {
         "title": "Voice and Media",
         "type": "object",
         "unevaluatedProperties": false,
-        "x-ck-apply": "module_restart",
+        // A setting can't count at once if the group around it needs a restart. So each
+        // of the others says below that it does.
+        "x-ck-apply": "live",
         "x-ck-layers": ["user"],
         "properties": {
             "privacy": {
@@ -68,6 +73,21 @@ pub(super) fn document() -> Value {
             "call_voice_gpt_live": voice_picker(
                 openai_live::DEFAULT_VOICE, openai_live::CALL_VOICES, GPT_LIVE_CALL_MODEL,
             ),
+            "voice_message_order": live(picker(
+                "Voice messages",
+                "Choose whether a voice message is turned into text on this computer first, which is free and keeps the recording here, or by an online service first.",
+                "local_first",
+                &[("local_first", "On this computer first"), ("online_first", "Online first")],
+            )),
+            "local_speech_model": live(picker(
+                "Speech model on this computer",
+                "Choose the model that turns speech into text on this computer: Qwen3-ASR can be told the names of your Fonsos and notices a language it doesn't know, and Parakeet does neither.",
+                LocalSpeechModel::Qwen3Asr.id(),
+                &[
+                    (LocalSpeechModel::Qwen3Asr.id(), "Qwen3-ASR"),
+                    (LocalSpeechModel::Parakeet.id(), "Parakeet"),
+                ],
+            )),
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
                 "title": "Provider request caps",
@@ -96,7 +116,22 @@ pub(super) fn document() -> Value {
     );
     images["properties"]["media"]["title"] = json!("Images");
     document["properties"]["privacy"]["properties"]["image"] = images;
+    for setting in document["properties"]
+        .as_object_mut()
+        .expect("the settings are an object")
+        .values_mut()
+    {
+        if setting.get("x-ck-apply").is_none() {
+            setting["x-ck-apply"] = json!("module_restart");
+        }
+    }
     document
+}
+
+/// Marks a setting that counts at once, also for a module that runs.
+fn live(mut setting: Value) -> Value {
+    setting["x-ck-apply"] = json!("live");
+    setting
 }
 
 fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Value {

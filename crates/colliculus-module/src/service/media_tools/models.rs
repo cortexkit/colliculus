@@ -41,15 +41,15 @@ pub(crate) struct Model {
 /// Project a checked routing answer into the tool listing. Routing determines
 /// availability; the local catalog supplies the same prices used to estimate jobs.
 ///
-/// `catalog_provider` names the provider an engine is priced and described
-/// under, which can differ from the account provider routing lists it by. It
-/// returns `None` for an engine this module doesn't run: routing also lists
+/// `declared` gives the engine as this module declares it. Its provider is the one it is
+/// priced and described under, which can differ from the account provider routing lists
+/// it by. It returns `None` for an engine this module doesn't run: routing also lists
 /// other modules' local engines, and a task on one of those could only fail.
 pub(crate) fn list(
     choices: &MediaChoicesAnswer,
     kind: &Kind,
     privacy: MediaPrivacy,
-    catalog_provider: impl Fn(&MediaEngineChoice) -> Option<String>,
+    declared: impl Fn(&MediaEngineChoice) -> Option<Engine>,
     mut catalog_entry: impl FnMut(&str, &str) -> Option<CatalogEntry>,
 ) -> Vec<Model> {
     choices
@@ -57,8 +57,9 @@ pub(crate) fn list(
         .iter()
         .filter(|choice| choice.local || privacy != MediaPrivacy::LocalOnly)
         .filter_map(|choice| {
-            let provider = catalog_provider(choice)?;
-            let row = engine_row(kind, &provider, &choice.model);
+            let engine = declared(choice)?;
+            // A local transcription model has no compiled row.
+            let row = engine_row(kind, &engine.provider, &choice.model);
             let voices = row.and_then(|row| row.engine.voices.as_ref()).cloned();
             if *kind == Kind::Synthesize && voices.as_ref().is_none_or(Vec::is_empty) {
                 return None;
@@ -66,7 +67,7 @@ pub(crate) fn list(
             let entry = if choice.local {
                 None
             } else {
-                catalog_entry(&provider, &choice.model).filter(|entry| !entry.decommissioned)
+                catalog_entry(&engine.provider, &choice.model).filter(|entry| !entry.decommissioned)
             };
             let typical_output = row.and_then(|row| TypicalOutput::new(row, &choice.facts));
             let quote = row
@@ -92,9 +93,7 @@ pub(crate) fn list(
                 } else {
                     None
                 },
-                formats: row
-                    .filter(|_| *kind == Kind::Transcribe)
-                    .map(|row| row.engine.formats.clone()),
+                formats: (*kind == Kind::Transcribe).then_some(engine.formats),
                 typical_output,
                 quote,
             })
@@ -284,11 +283,19 @@ impl TypicalOutput {
 mod tests {
     use super::*;
     use colliculus_core::catalog::Pricing;
+    use cortexkit_role_media::describe::LatencyClass;
     use cortexkit_role_routing::media_choices::MediaBilling;
     use serde_json::json;
 
-    fn same(choice: &MediaEngineChoice) -> Option<String> {
-        Some(choice.provider.clone())
+    fn same(choice: &MediaEngineChoice) -> Option<Engine> {
+        Some(Engine::new(
+            Kind::Transcribe,
+            choice.provider.clone(),
+            choice.model.clone(),
+            choice.local,
+            vec!["audio/wav".into()],
+            LatencyClass::Batch,
+        ))
     }
 
     fn answer(kind: &Kind, provider: &str, model: &str) -> MediaChoicesAnswer {
@@ -571,6 +578,26 @@ mod tests {
         assert_eq!(allowed[1]["prices"], json!({}));
         assert!(allowed[1].get("est_cost_nanos").is_none());
         assert!(allowed[1].get("max_cost_nanos").is_none());
+    }
+
+    #[test]
+    fn a_local_transcription_model_is_listed_free_with_the_files_it_reads() {
+        let kind = Kind::Transcribe;
+        let mut choices = answer(&kind, "openai", "gpt-transcribe");
+        choices.engines = vec![MediaEngineChoice::new(
+            "local",
+            "qwen3-asr-1.7b",
+            true,
+            MediaBilling::Free,
+        )];
+        let listed = list(&choices, &kind, MediaPrivacy::LocalOnly, same, |_, _| {
+            panic!("no price read")
+        });
+        assert_eq!(
+            serde_json::to_value(listed).unwrap(),
+            json!([{"provider":"local","model":"qwen3-asr-1.7b","local":true,
+                "prices":{},"limits":{},"formats":["audio/wav"]}])
+        );
     }
 
     #[test]

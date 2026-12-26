@@ -144,6 +144,11 @@ pub trait Engine: Send + Sync {
     fn time_limit(&self, _request: &EngineRequest) -> Option<Duration> {
         None
     }
+    /// What a job ends with that took longer than its time limit, if this adapter has
+    /// something better to say than that its provider took too long.
+    fn timed_out(&self) -> Option<EngineFailure> {
+        None
+    }
     async fn run(&self, _request: EngineRequest) -> Result<EngineReport, Refusal> {
         Err(not_implemented("engine.run"))
     }

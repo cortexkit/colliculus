@@ -10,6 +10,7 @@ pub use routing::{PeerError, PeerTransport, RoutingClient, RoutingPeer, SubcPeer
 mod inputs;
 pub use inputs::ContextInputs;
 pub(crate) use inputs::UsageCatalogInputs;
+pub mod local_speech;
 pub mod runner;
 
 #[cfg(feature = "test-fakes")]

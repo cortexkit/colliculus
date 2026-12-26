@@ -1,4 +1,5 @@
-//! Immutable startup configuration supplied by the daemon.
+//! Configuration supplied by the daemon. It stays as it was at the start, except for
+//! the settings about transcription on this computer.
 
 use cortexkit_role_media::{
     bias::{MediaPrivacy, Privacy, PrivacyRule},
@@ -21,6 +22,43 @@ pub(crate) const GEMINI_CALL_MODEL: &str = "google/gemini-live-1";
 pub(crate) const GEMINI_DUPLEX_CALL_MODEL: &str = "google/gemini-live-duplex-1";
 pub(crate) const GPT_LIVE_CALL_MODEL: &str = "openai/gpt-live-1.2";
 
+/// Where a voice message is transcribed first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMessageOrder {
+    LocalFirst,
+    OnlineFirst,
+}
+
+/// The speech models of the Local AI Engine that this module can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum LocalSpeechModel {
+    #[serde(rename = "qwen3-asr-1.7b")]
+    Qwen3Asr,
+    #[serde(rename = "parakeet-tdt-0.6b-v3")]
+    Parakeet,
+}
+
+impl LocalSpeechModel {
+    pub const ALL: [Self; 2] = [Self::Qwen3Asr, Self::Parakeet];
+
+    /// The id in the Local AI Engine's catalog.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr => "qwen3-asr-1.7b",
+            Self::Parakeet => "parakeet-tdt-0.6b-v3",
+        }
+    }
+}
+
+/// The settings about transcription on this computer. They are the only ones that
+/// count without a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSpeechSettings {
+    pub order: VoiceMessageOrder,
+    pub model: LocalSpeechModel,
+}
+
 fn user_file(config_home: &Path) -> PathBuf {
     config_home.join("cortexkit").join("colliculus.jsonc")
 }
@@ -36,6 +74,8 @@ pub struct Config {
     pub call_voice_gemini: String,
     pub call_voice_gemini_duplex: String,
     pub call_voice_gpt_live: String,
+    pub voice_message_order: VoiceMessageOrder,
+    pub local_speech_model: LocalSpeechModel,
     pub queue_depth: usize,
     pub queue_full_retry_ms: u64,
     pub provider_rate_per_min: BTreeMap<String, u64>,
@@ -113,6 +153,8 @@ impl Default for Config {
             call_voice_gemini: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gemini_duplex: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gpt_live: colliculus_engines::openai_live::DEFAULT_VOICE.into(),
+            voice_message_order: VoiceMessageOrder::LocalFirst,
+            local_speech_model: LocalSpeechModel::Qwen3Asr,
             queue_depth: 32,
             queue_full_retry_ms: 5000,
             provider_rate_per_min: BTreeMap::new(),
@@ -129,6 +171,21 @@ impl Default for Config {
 pub struct ConfigError(String);
 
 impl Config {
+    pub(crate) fn local_speech(&self) -> LocalSpeechSettings {
+        LocalSpeechSettings {
+            order: self.voice_message_order,
+            model: self.local_speech_model,
+        }
+    }
+
+    /// Whether this module can go on with `next` without a restart.
+    fn changes_only_live_settings(&self, next: &Self) -> bool {
+        let mut same = self.clone();
+        same.voice_message_order = next.voice_message_order;
+        same.local_speech_model = next.local_speech_model;
+        same == *next
+    }
+
     /// Resolve image tool privacy before opening any peer routes.
     /// An unset image rule is independent of the settings for voice messages.
     pub fn image_tool_privacy(&self, has_local_image_engine: bool) -> Result<PrivacyRule, Refusal> {
