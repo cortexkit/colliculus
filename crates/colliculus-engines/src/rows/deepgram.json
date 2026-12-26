@@ -9,6 +9,7 @@
     "formats": ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/aac", "audio/flac", "audio/m4a"],
     "latency_class": "interactive",
     "max_input_bytes": 2000000000,
+    "max_duration_ms": 14400000,
     "languages": [
       "ab", "ady", "af", "af-ZA", "ak", "sq", "am", "ar", "ar-AE", "ar-SA", "ar-QA", "ar-KW", "ar-SY", "ar-LB", "ar-PS", "ar-JO", "ar-EG", "ar-SD", "ar-TD", "ar-MA", "ar-DZ", "ar-TN", "ar-IQ", "ar-IR",
       "hy", "as", "as-IN", "az", "eu", "be", "bn", "brx", "bs", "bg", "ca", "ckb", "zh-HK", "zh", "zh-CN", "zh-Hans", "zh-TW", "zh-Hant", "hr", "cs", "cs-CZ", "da", "da-DK", "dv", "nl", "mhr",

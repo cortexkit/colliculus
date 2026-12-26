@@ -592,6 +592,20 @@ fn media_file(kind: &str) -> &'static [u8] {
     }
 }
 
+/// Routing leaves out an engine that doesn't name a limit when an app says how long and
+/// how large its recording is, and apps always do. Deepgram names no longest recording,
+/// only ten minutes of work for one, so its limit is ours.
+#[test]
+fn every_transcription_row_names_its_longest_and_largest_recording() {
+    for row in compiled_rows().unwrap() {
+        if row.engine.kind == Kind::Transcribe {
+            let name = &row.engine.model;
+            assert!(row.engine.max_duration_ms.is_some(), "{name}");
+            assert!(row.engine.max_input_bytes.is_some(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn every_audio_type_that_a_transcription_row_declares_can_be_measured() {
     let mut measured = BTreeSet::new();

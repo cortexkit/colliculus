@@ -2,12 +2,18 @@
   "call_silence_timeout_s": 60,
   "engines": [
     {
+      "bias_limit": {
+        "max": 50,
+        "unit": "phrase"
+      },
       "formats": [
         "audio/wav"
       ],
       "kind": "transcribe",
       "latency_class": "interactive",
       "local": false,
+      "max_duration_ms": 1500000,
+      "max_input_bytes": 26214400,
       "model": "gpt-transcribe",
       "provider": "openai"
     },

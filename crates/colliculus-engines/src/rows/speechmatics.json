@@ -15,6 +15,7 @@
     ],
     "latency_class": "batch",
     "max_input_bytes": 999999999,
+    "max_duration_ms": 7200000,
     "bias_limit": {"unit": "phrase", "max": 20000},
     "rate_keys": ["rate.input_audio.per_second"]
   }

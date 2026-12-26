@@ -12,7 +12,10 @@ use colliculus_module::{
         local_speech::LocalSpeech,
     },
 };
-use cortexkit_role_media::describe::{Engine, Kind, LatencyClass};
+use cortexkit_role_media::{
+    bias::{BiasLimit, BiasUnit},
+    describe::{Engine, Kind, LatencyClass},
+};
 use cortexkit_role_media_conformance::subject::{Agent, MediaSubject};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -102,7 +105,7 @@ impl Subject {
     async fn declaration(&self) -> Vec<u8> {
         self.speech.refresh().await;
         let offer = self.speech.offer();
-        let cloud = Engine::new(
+        let mut cloud = Engine::new(
             Kind::Transcribe,
             "openai".into(),
             "gpt-transcribe".into(),
@@ -110,6 +113,9 @@ impl Subject {
             vec!["audio/wav".into()],
             LatencyClass::Interactive,
         );
+        cloud.max_duration_ms = Some(1_500_000);
+        cloud.max_input_bytes = Some(26_214_400);
+        cloud.bias_limit = Some(BiasLimit::new(BiasUnit::Phrase, 50));
         let engines = [cloud].into_iter().chain(offer.engines).collect();
         *self.harness.fixtures.catalog.write().unwrap() =
             EngineCatalog::from_engines(engines).with_preferred(offer.preferred);
