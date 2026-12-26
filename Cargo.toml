@@ -59,7 +59,6 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # features turn on, without the certificate list that each of them adds. A `wss://`
 # connection without our TLS settings then trusts nobody and fails.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "__rustls-tls"] }
-toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 uuid = { version = "1", features = ["v4", "serde"] }
