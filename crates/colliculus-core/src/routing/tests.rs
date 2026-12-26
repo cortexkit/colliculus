@@ -300,6 +300,22 @@ async fn admission_refusal_converts_absolute_retry_hint_at_the_module_clock() {
 }
 
 #[tokio::test]
+async fn routing_startup_and_withdrawal_refusals_are_retryable_without_a_delay_hint() {
+    let f = Fixture::new(5_000);
+    for code in ["routing_not_ready", "catalog_withdrawn"] {
+        f.peer
+            .recording
+            .refuse_next(json!({"code":code,"detail":{}}));
+        let error = f.submit(false).await.unwrap_err();
+        assert_eq!(error.code, "routing_refused");
+        assert_eq!(error.detail.class, RefusalClass::Transient);
+        assert_eq!(error.detail.members["routing_code"], code);
+        assert_eq!(error.detail.retry_after_ms, None);
+    }
+    assert!(f.submit(false).await.is_ok());
+}
+
+#[tokio::test]
 async fn acceptance_uses_job_keys_and_persists_all_admission_state() {
     let f = Fixture::new(5000);
     let id = f.submit(false).await.unwrap();
