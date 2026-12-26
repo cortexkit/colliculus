@@ -28,6 +28,30 @@ fn busy_error(error: &Value) -> bool {
     error["code"] == "invalid_request" && error["message"].as_str().is_some_and(busy_reason)
 }
 
+/// Google refuses a call that is over or unknown with one of these codes. Any
+/// other error leaves open whether the call still runs.
+fn event_failure(error: &Value) -> EngineFailure {
+    failure(match error["code"].as_str() {
+        Some("invalid_request" | "not_found") => Outcome::Refused,
+        _ => Outcome::Unavailable,
+    })
+}
+
+fn close_failure(code: Option<CloseCode>) -> EngineFailure {
+    failure(match code {
+        Some(
+            CloseCode::Invalid
+            | CloseCode::Policy
+            | CloseCode::Protocol
+            | CloseCode::Unsupported
+            | CloseCode::Size,
+        ) => Outcome::Refused,
+        // The server restarts, is overloaded, has a fault of its own or gives no
+        // reason. None of that says whether the call still runs.
+        _ => Outcome::Unavailable,
+    })
+}
+
 impl GeminiLive {
     pub(super) async fn cancel_socket(
         &self,
@@ -119,19 +143,19 @@ impl GeminiLive {
                         Some("error") if !connected && busy_error(&event["error"]) => {
                             return Ok(CancelOutcome::Busy)
                         }
-                        Some("error") => return Err(failure(Outcome::Refused)),
+                        Some("error") => return Err(event_failure(&event["error"])),
                         _ => {}
                     }
                 }
                 Message::Close(frame) => {
                     if !connected
-                        && frame.is_some_and(|frame| {
+                        && frame.as_ref().is_some_and(|frame| {
                             frame.code == CloseCode::Invalid && busy_reason(&frame.reason)
                         })
                     {
                         return Ok(CancelOutcome::Busy);
                     }
-                    return Err(failure(Outcome::Refused));
+                    return Err(close_failure(frame.map(|frame| frame.code)));
                 }
                 _ => {}
             }

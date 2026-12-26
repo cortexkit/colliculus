@@ -24,7 +24,7 @@ There is nothing to start or configure for the common tasks:
 - **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
 - **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer. On Google Gemini Live Duplex 1, ask whether there is an answer yet.
 
-A call ends by itself after a minute in which nobody says anything. On OpenAI GPT-Live 1.2, it waits three minutes instead while the Fonso works on something you asked for. If the call ends before the answer comes, the answer waits in the Fonso's chat.
+A call ends by itself after a minute in which nobody says anything. On OpenAI GPT-Live 1.2, it waits three minutes instead while the Fonso works on something you asked for. On the Google models the phone app counts that minute. If it doesn't, your computer ends the call after five minutes in which nobody says anything and the Fonso does nothing on the call. If the call ends before the answer comes, the answer waits in the Fonso's chat.
 
 If your Fonso's account is used up during a call, the voice says that your request didn't reach the Fonso. Ask again later.
 
@@ -115,7 +115,7 @@ Whether a cloud engine may handle the media: `remote_allowed` or `local_only`. W
 
 ### `/call_model`
 
-Choose the model for calls with a Fonso: OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`, the default), Google Gemini Live 1 (`google/gemini-live-1`) or Google Gemini Live Duplex 1 (`google/gemini-live-duplex-1`). The chosen model needs a provider key, a price and an allowed address. For GPT-Live 1.2 and Gemini Live Duplex 1 the price must cover both call audio and the camera. This setting does not change dictation.
+Choose the model for calls with a Fonso: OpenAI GPT-Live 1.2 (`openai/gpt-live-1.2`, the default), Google Gemini Live 1 (`google/gemini-live-1`) or Google Gemini Live Duplex 1 (`google/gemini-live-duplex-1`). The chosen model needs a provider key, a price and an allowed address. The price must cover everything that the model can use, the camera included. This setting does not change dictation.
 
 Gemini Live Duplex 1 is good for calls about what your camera shows: it watches all the time, not only when you speak, and can react to what it sees. Its limit: it can't tell you by itself when the Fonso's answer to a request has come. Ask for it, for example "Anything back yet?". The answer is also in the Fonso's chat. As of December 2026 it costs $0.09 per minute, and $0.105 per minute while the camera is on, plus a small amount for text and thinking.
 

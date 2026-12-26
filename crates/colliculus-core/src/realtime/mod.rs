@@ -269,6 +269,9 @@ pub struct GeminiBinding {
     pub interaction_id: Option<String>,
     pub hold_id: Option<String>,
     pub passes: Vec<GeminiPass>,
+    /// When the first pass was minted. An older build ignores this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_pass_at_ms: Option<u64>,
     /// Keep the recorded `call_started` request and answer for idempotent replays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached: Option<Box<CallBinding>>,
@@ -292,6 +295,21 @@ pub struct GeminiBinding {
     pub ended_answer: Option<CallEndedAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_cleanup: Option<GeminiVoiceCleanup>,
+}
+
+/// How long after its first pass a call may go on without `call_started`. The
+/// phone can already talk by then, and nothing counts what that costs.
+const GEMINI_UNSTARTED_MAX_MS: u64 = 120_000;
+
+impl GeminiBinding {
+    /// When the call ends if the phone doesn't report it as started, under a
+    /// permission until `admitted_until_ms`. Repeats of the token request renew the
+    /// permission, but can't move the end past the time after the first pass.
+    pub fn unstarted_until_ms(&self, admitted_until_ms: u64) -> u64 {
+        self.first_pass_at_ms.map_or(admitted_until_ms, |first| {
+            admitted_until_ms.min(first.saturating_add(GEMINI_UNSTARTED_MAX_MS))
+        })
+    }
 }
 
 /// Keep each line's first applied body, then display those lines by sequence and position.
@@ -420,6 +438,8 @@ pub enum GeminiEnd<'a> {
     SpendLimit(Failure),
     /// Model Catalog withdrew the data the call was opened with.
     CatalogWithdrawn(Failure),
+    /// Nobody has said anything for a long time.
+    Silence,
     Restart,
 }
 

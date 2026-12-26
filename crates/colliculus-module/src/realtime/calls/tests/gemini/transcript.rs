@@ -364,7 +364,7 @@ async fn gemini_transcript_recovery_checks_each_attempt_at_its_recorded_head_wit
         )
         .unwrap();
     let (committed, _) = store
-        .end_attached_gemini(record_id, GeminiEnd::Restart, now, |_| (vec![], true))
+        .end_attached_gemini(record_id, GeminiEnd::Restart, now, |_, _| (vec![], true))
         .unwrap()
         .unwrap();
     f.f.calls.shutdown().await;
@@ -721,7 +721,7 @@ async fn gemini_start_long_after_the_call_asks_nothing_and_deletes_the_texts() {
     let now = f.f.calls.now();
     f.f.calls
         .store
-        .end_attached_gemini(&id, GeminiEnd::Restart, now, |_| (vec![], true))
+        .end_attached_gemini(&id, GeminiEnd::Restart, now, |_, _| (vec![], true))
         .unwrap();
     f.f.calls.shutdown().await;
     let asked = statuses(&runner).len();
@@ -774,7 +774,7 @@ async fn gemini_message_an_older_version_sent_is_asked_for_before_it_is_sent_aga
     let store = &f.f.calls.store;
     let now = f.f.calls.now();
     store
-        .end_attached_gemini(&row.usage.record_id, GeminiEnd::Restart, now, |_| {
+        .end_attached_gemini(&row.usage.record_id, GeminiEnd::Restart, now, |_, _| {
             (vec![], true)
         })
         .unwrap();

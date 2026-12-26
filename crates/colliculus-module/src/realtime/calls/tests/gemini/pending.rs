@@ -656,6 +656,10 @@ async fn gemini_lifecycle_logs_keep_only_diagnostics() {
     for (message, code) in [
         ("Gemini pass revoke", "revoked"),
         ("Gemini interaction cancel", "cancelled"),
+        (
+            "Gemini call ended without having been reported as started",
+            "spend_unknown",
+        ),
     ] {
         assert!(logs
             .iter()

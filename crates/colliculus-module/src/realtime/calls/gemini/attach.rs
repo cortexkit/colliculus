@@ -106,6 +106,7 @@ impl Calls {
             answer.call_id.clone(),
             Arc::new(fork),
             resources.renewing,
+            now,
         ));
         live_calls.insert(id.clone(), live.clone());
         Ok((answer, Some((attached, live, resources.hold))))

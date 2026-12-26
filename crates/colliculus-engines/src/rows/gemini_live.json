@@ -9,7 +9,17 @@
     "formats": ["audio/L16;rate=24000;channels=1"],
     "latency_class": "realtime",
     "max_duration_ms": 3600000,
-    "rate_keys": ["rate.input", "rate.input_audio", "rate.output", "rate.output_audio"]
+    "rate_keys": [
+      "rate.input",
+      "rate.input_audio",
+      "rate.input_video",
+      "rate.cache_read",
+      "rate.cached_input_audio",
+      "rate.cached_input_video",
+      "rate.output",
+      "rate.output_audio",
+      "rate.reasoning"
+    ]
   },
   {
     "provider": "google",

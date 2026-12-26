@@ -477,8 +477,13 @@ reports, tool calls and timers never do. The renewal uses mode renew, the pin of
 routing's latest answer, no `decision_id`, and the id `<admission_id>/renew/<n>`
 counted from 1. The number is stored before the request goes out, so a refused or
 unanswered renewal uses it up. The bound is `admission_valid_until_ms` of the
-latest answer before attach and `lease_valid_until_ms` after it, never a fixed
-time.
+latest answer before attach and `lease_valid_until_ms` after it. A call that the
+phone never reports as started has a fixed end as well: two minutes after its first
+pass it ends like one whose admission lapsed, whatever the caller repeats. By then
+the phone can already talk to Google, and nothing counts or limits what that costs.
+The media contract lets the provider end a call (`media.realtime.lapse`), and none of
+the test cases in `cortexkit-role-media-conformance` keeps an unstarted call longer
+than a few seconds.
 
 If routing refuses the renewal, answers another account or credential, or doesn't
 answer in time, the repeat gets `routing_refused` and no pass, and the call goes on
@@ -497,8 +502,10 @@ pass still usable during the fractional-second gap can be revoked. Do not start
 minting at or after the exact bound (`admission_lapsed`). Pass expiry limits
 connects, not an already open call.
 
-**Live 1 pricing.** The budget hold and its extensions are priced from the
-`google/gemini-live-1` row alone.
+**Live 1 pricing.** The model is offered only with a price for everything that it
+can use, the camera's pictures included: `rate_keys` of its row name all nine rates.
+The budget hold and its extensions are priced from the `google/gemini-live-1` row
+alone and count the camera as on.
 
 **Two models.** `google/gemini-live-1` and `google/gemini-live-duplex-1` share
 everything in this section except what is named here. `LiveModel` in the
@@ -554,7 +561,11 @@ output tokens without one are not billed, and cached tokens of an unnamed kind
 count as cached text, up to the text there was. A usage report without either
 seconds total isn't a total for the call and is skipped, so such an end report
 leaves the record on the newest running total, marked incomplete. Seconds are
-summed exactly in nanoseconds, the nine decimals a quantity can carry.
+summed exactly in nanoseconds, the nine decimals a quantity can carry. They come
+from Google, but through the phone. So a quantity of seconds is cut to the length of
+the call plus five seconds, because the phone connects a moment before it reports the
+start, and a record with a cut quantity is marked incomplete. The source stays
+`vendor_reply`, as `media.realtime.report` and `media.usage.decimal` have it.
 
 The model is offered only with all six rates priced. Its minute estimate counts
 60 seconds of sound with the camera on, plus the token quantities in
@@ -566,7 +577,9 @@ admit only the recorded principal of a `gemini_live` voice-front call; they
 return `unknown_call` for a pending binding. `realtime.tool_call` replays by
 `tool_call_id` and the original name and arguments, without extending the
 first request's deadline. `realtime.call_report` (262,144 encoded bytes)
-acknowledges `seq` and applies an unseen sequence once, even out of order.
+acknowledges `seq` and applies an unseen sequence once, even out of order. The
+phone sends one about every ten seconds during the call, with the lines finished
+since the last.
 Conflicting applied bodies are refused. Transcript lines deduplicate by
 `line_id`, retaining the first applied text and speaker. Watch replays
 unacknowledged `say` events until a report lists their ids in `said` or the
@@ -585,15 +598,29 @@ usage if present, otherwise the last usage-bearing `interaction.status_update`
 by sequence and position, otherwise sum `usage_update` deltas. Only applied
 reports count, and without completed totals usage is incomplete.
 
+**A request of unknown fate.** `hand_off` answers "Passed on" as soon as the runner
+has taken the request, before the agent's session has it. If nobody can tell later
+whether it arrived, the voice is told "Delivery not confirmed." On Live 1 a `say`
+event brings it, unless the agent has replied to the request meanwhile. On Duplex
+`check_replies` counts the request as not confirmed. A request that arrived stays
+"Passed on", also when its run can't be read afterwards.
+
 **End and recovery.** An end while pending commits its reason and cleanup
 duties, answers `ended` and writes no usage. A lapse before `call_started` is such
-an end, without a failure. An attached call that lapses ends with a failure on
+an end, without a failure. If the phone had been given a pass, one log line with the
+ids and the code `spend_unknown` says that nobody here knows whether it was used. An
+attached call that lapses ends with a failure on
 its `ended` event and every later ended answer (`media.admission.lapse`,
 `media.realtime.end`), on both protocols: `routing_refused` with routing's last
 `routing_code` since the latest granted permission, or `admission_lapsed` when
 routing gave none. The usage record stays `ended` without a failure. An end by
-the person or by silence carries none. Later token requests get `call_id_reuse`; only a
-request that was being answered when the admission lapsed gets `admission_lapsed`.
+the person or by silence carries none. The phone ends a silent `gemini_live` call
+after `call_silence_timeout_s`. In case it doesn't, the module ends the call after
+five minutes without a new transcript line, a new tool call or a message from the
+agent. Usage events don't count, because they can come during silence, too. A
+phone that can't reach the computer loses its permission long before that. Later token
+requests get `call_id_reuse`; only a request that was being answered when the admission
+lapsed gets `admission_lapsed`.
 An `openai_live` call can lose the account's credit while it runs. OpenAI's error
 event with `insufficient_quota` or `credit_balance_exhausted` is then remembered
 until the voice speaks again. A call that ends before that, for any reason but
@@ -604,7 +631,11 @@ none of its requests has a member for a vendor's error.
 For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
-has a separate cancel duty with a persisted retry-window anchor. Attached
+has a separate cancel duty with a persisted retry-window anchor. Success or a clear
+refusal by Google settles a cancel or a revoke. After anything else, such as `busy`,
+a timeout, a lost connection, a 429 or 5xx, or a key that can't be read now, it is
+tried again 30 seconds later: a cancel until its window of an hour has passed, a
+revoke until the pass has expired by itself. Attached
 teardown brings the message about the call to the agent, then ends the voice-front
 lease. Restart
 ends nonterminal bindings and calls in the module, and every ended answer of such

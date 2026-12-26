@@ -2,7 +2,7 @@ use super::{
     super::*,
     attach::start,
     binding::binding,
-    front::{request, request_for, CALL, PRINCIPAL},
+    front::{request, request_for, AGENT, CALL, PRINCIPAL},
     token::{allow, count_route, routed_token, TokenFixture, EXTENDED_TTL, HOLD, INTERACTION, NOW},
     usage::{counts, probe, probe_for, PROBE_COUNTS},
 };
@@ -370,6 +370,109 @@ async fn gemini_lapse_that_was_not_saved_is_saved_a_second_later_whatever_the_re
     sql("DROP TRIGGER fail_end");
     // `closed` stops waiting long before the renewal wait would end.
     closed(&mut watch).await;
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_duplex_call_is_not_billed_for_more_seconds_than_it_lasted() {
+    // The phone reports 88 seconds of sound, 69 of them with the camera on.
+    for (lasted_ms, sound, camera, incomplete) in
+        [(84_000, "88", "69", false), (60_500, "65.5", "65.5", true)]
+    {
+        let model = LiveModel::Duplex1;
+        let f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow(), allow()]));
+        let pass = f.token(request_for(model)).await.unwrap();
+        attach(&f, &pass).await;
+        tick(&f, NOW + lasted_ms).await;
+        let (report, billed) = probe_for(model, 1);
+        let request =
+            CallEndedRequest::new(CALL.into()).with_final_report(FinalReport::new(vec![report]));
+        f.f.calls.ended(PRINCIPAL, request).await.unwrap();
+        let usage = f.vendor.row().usage;
+        assert_eq!(
+            counts(&usage.measurements)[..2],
+            [("input_audio", sound), ("input_video", camera)]
+        );
+        assert_eq!(counts(&usage.measurements)[2..], billed[2..]);
+        assert!(usage
+            .measurements
+            .iter()
+            .all(|m| m.source == cortexkit_role_media::usage::Source::VendorReply));
+        assert_eq!(usage.incomplete, incomplete);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_minutes_without_a_word_a_tool_call_or_an_answer_end_a_call() {
+    const SILENCE: u64 = 300_000;
+    let f = TokenFixture::new(1, BudgetFake::new((0..30).map(|_| allow())));
+    f.f.routing.set_admission_ttl_ms(10 * SILENCE);
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    let report = |seq, usage, lines: &[&str]| {
+        let line = |id: &&str| {
+            TranscriptLine::new((*id).into(), TranscriptSpeaker::Person, "Hello.".into())
+        };
+        let lines = lines.iter().map(line).collect();
+        let request = CallReportRequest::new(CALL.into(), seq, usage, lines, vec![]);
+        f.f.calls.gemini_call_report(PRINCIPAL, request).unwrap();
+    };
+
+    // Each of these puts the end off by five minutes from then on.
+    tick(&f, NOW + 200_000).await;
+    report(1, vec![], &["line-1"]);
+    tick(&f, NOW + 400_000).await;
+    assert!(!f.vendor.row().terminal);
+    let tool = ToolCallRequest::new(
+        CALL.into(),
+        "tool-1".into(),
+        WatchTool::new("wait_for_user"),
+        json!({}),
+        0,
+    );
+    f.f.calls.gemini_tool_call(PRINCIPAL, tool).await.unwrap();
+    tick(&f, NOW + 600_000).await;
+    assert!(!f.vendor.row().terminal);
+    let live =
+        f.f.calls
+            .gemini_live
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+    live.reports.lock().unwrap().reply_targets.insert(
+        "invented-send".into(),
+        (AGENT.into(), "invented-head".into()),
+    );
+    let reply = json!({
+        "agent_id":AGENT, "session":"invented-head", "send_id":"invented-send",
+        "mid":"invented-mid", "call_key":"invented-reply", "text":"Done.",
+        "has_media":false, "level":"chat"
+    });
+    let reply = serde_json::from_value(reply).unwrap();
+    assert_eq!(f.f.calls.voice_reply(reply), "accepted");
+    assert_eq!(
+        watch.events.recv().await.unwrap().event_type,
+        WatchType::Say
+    );
+
+    // Reports go on while nobody speaks, and a line can come twice.
+    tick(&f, NOW + 850_000).await;
+    let running =
+        json!({"event_type":"interaction.status_update","usage":{"total_input_tokens":1}});
+    report(2, vec![running], &["line-1"]);
+    tick(&f, NOW + 600_000 + SILENCE - 1).await;
+    assert!(!f.vendor.row().terminal);
+    tick(&f, NOW + 600_000 + SILENCE).await;
+    assert!(closed(&mut watch).await.failure.is_none());
+    assert!(end(&f).await.failure.is_none());
+    let row = f.vendor.row();
+    assert_eq!(row.usage.finished_at_ms, NOW + 600_000 + SILENCE);
+    assert_eq!(counts(&row.usage.measurements), [("input", "1")]);
     torn_down(&f).await;
     f.f.calls.shutdown().await;
 }

@@ -1,4 +1,4 @@
-use super::{super::*, GeminiLive};
+use super::{super::*, relay::voice_front_binding, GeminiLive};
 use colliculus_engines::gemini_live::LiveModel;
 use std::collections::{HashSet, VecDeque};
 
@@ -57,6 +57,13 @@ impl RelayReports {
         let _ = live.events.send(event);
     }
 
+    /// Whether the agent has replied to a hand-off, whichever of its sends it named.
+    fn replied(&self, hand_off: &str) -> bool {
+        self.seen_replies
+            .iter()
+            .any(|(send_id, _)| self.requests.get(send_id).map(String::as_str) == Some(hand_off))
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
@@ -79,10 +86,21 @@ impl Calls {
         let live = attached.get(&record.usage.record_id).ok_or_else(storage)?;
         let body = request.into_body();
         let said = body.said.clone();
+        let reports = &voice_front_binding(&record)?.reports;
+        let new_line = body.transcript.iter().any(|line| {
+            let mut known = reports.iter().flat_map(|report| &report.transcript);
+            !line.text.trim().is_empty() && known.all(|known| known.line_id != line.line_id)
+        });
+        let now = self.now();
         if self
             .store
-            .apply_gemini_report(&record.usage.record_id, body, self.now())?
+            .apply_gemini_report(&record.usage.record_id, body, now)?
         {
+            // Usage events can come while nobody speaks, too, so only what was said
+            // shows that the call is in use.
+            if new_line {
+                live.active(now);
+            }
             live.reports.lock().unwrap().acknowledge(said);
         }
         Ok(ack)
@@ -116,6 +134,7 @@ impl Calls {
                     Some("already_answered"),
                 ));
             }
+            live.active(self.now());
             if live.model == LiveModel::Duplex1 {
                 // Nothing can be sent into this call, so the message waits for
                 // the voice's next check. One that can't be saved isn't marked
@@ -173,6 +192,22 @@ impl Calls {
             return;
         }
         let mut reports = live.reports.lock().unwrap();
+        reports.say(live, self.now(), text, None);
+    }
+
+    /// Tells the voice that a request it called passed on may not have arrived.
+    /// Duplex takes nothing into a running call; there the next check of the replies
+    /// counts the request as not confirmed. A reply proves that the agent has it.
+    pub(super) fn doubt_gemini_hand_off(&self, record_id: &str, send_id: &str) {
+        let attached = self.gemini_live.lock().unwrap();
+        let Some(live) = attached.get(record_id) else {
+            return;
+        };
+        let mut reports = live.reports.lock().unwrap();
+        if live.model == LiveModel::Duplex1 || reports.replied(send_id) {
+            return;
+        }
+        let text = reply::gemini_doubt(HAND_OFF_TIMEOUT_RESULT);
         reports.say(live, self.now(), text, None);
     }
 }

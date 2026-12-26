@@ -1,9 +1,9 @@
 use super::super::{Calls, KeyUse};
-use super::{renewal::RenewalGate, GeminiLive, STORE_RETRY};
+use super::{cancel::RETRY_MS, renewal::RenewalGate, GeminiLive, STORE_RETRY};
 use crate::realtime::observations::Observations;
 use colliculus_core::realtime::{GeminiDuty, GeminiPass, Record, Work};
-use colliculus_engines::gemini_live::{GeminiLiveEngine, InteractionRequest, RevokeId};
-use std::sync::Arc;
+use colliculus_engines::gemini_live::{is_refusal, GeminiLiveEngine, InteractionRequest, RevokeId};
+use std::{sync::Arc, time::Duration};
 
 impl Calls {
     pub(super) fn resume_gemini_duties(
@@ -77,11 +77,19 @@ impl Calls {
             };
             let revokes = async {
                 if let (Some(engine), Some(interaction_id)) = (&engine, &binding.interaction_id) {
+                    // Side by side, so that one that has to be tried again doesn't
+                    // hold up the others.
+                    let mut tries = Vec::new();
                     for pass in &binding.passes {
-                        service
-                            .revoke_gemini_pass(&record, interaction_id, engine.as_ref(), pass)
-                            .await;
+                        let engine = engine.as_ref();
+                        tries.push(service.revoke_gemini_pass(
+                            &record,
+                            interaction_id,
+                            engine,
+                            pass,
+                        ));
                     }
+                    futures_util::future::join_all(tries).await;
                 }
             };
             tokio::join!(release, hold, revokes);
@@ -136,61 +144,73 @@ impl Calls {
         }
     }
 
-    /// Also used for a pass minted while the end was committing.
-    pub(in crate::realtime::calls) async fn revoke_gemini_pass(
+    /// Tries until Google has revoked the pass or clearly refuses to, or the pass
+    /// has expired by itself. Also used for a pass minted while the end was committing.
+    pub(super) async fn revoke_gemini_pass(
         &self,
         record: &Record,
         interaction_id: &str,
         engine: &dyn GeminiLiveEngine,
         pass: &GeminiPass,
     ) {
-        let mut fault = None;
-        let attempt = async {
-            let Some(revoke_id) = RevokeId::from_suffix(pass.revoke_suffix()) else {
-                return "invalid_revoke_id";
-            };
-            if self.now() >= pass.vendor_expires_at_ms {
-                return "expired";
-            }
-            let Ok(credential) = self
-                .credential(
-                    &record.usage.provider,
-                    &record.admission.account.credential_id,
-                    &record.base_url,
-                    None,
-                    KeyUse::Cleanup,
-                )
+        loop {
+            let mut fault = None;
+            let attempt =
+                self.revoke_gemini_attempt(record, interaction_id, engine, pass, &mut fault);
+            let (code, again) = tokio::time::timeout(self.timeout(), attempt)
                 .await
-            else {
-                return "credential_unavailable";
-            };
-            if self.now() >= pass.vendor_expires_at_ms {
-                return "expired";
+                .unwrap_or(("timeout", true));
+            tracing::info!(code, reason = fault, "Gemini pass revoke");
+            if !again {
+                self.complete_gemini_duty(record, GeminiDuty::Revoke(pass));
+                return;
             }
-            match engine
-                .revoke(
-                    InteractionRequest {
-                        base_url: &record.base_url,
-                        credential: &credential,
-                        interaction_id,
-                    },
-                    &revoke_id,
-                )
-                .await
-            {
-                Ok(()) => "revoked",
-                Err(error) => {
-                    fault = error.fault();
-                    "revoke_failed"
-                }
-            }
+            let left = pass.vendor_expires_at_ms.saturating_sub(self.now());
+            tokio::time::sleep(Duration::from_millis(left.min(RETRY_MS))).await;
+        }
+    }
+
+    /// One attempt: its code for the log, and whether to try again.
+    async fn revoke_gemini_attempt(
+        &self,
+        record: &Record,
+        interaction_id: &str,
+        engine: &dyn GeminiLiveEngine,
+        pass: &GeminiPass,
+        fault: &mut Option<&'static str>,
+    ) -> (&'static str, bool) {
+        let Some(revoke_id) = RevokeId::from_suffix(pass.revoke_suffix()) else {
+            return ("invalid_revoke_id", false);
         };
-        let code = tokio::time::timeout(self.timeout(), attempt)
+        if self.now() >= pass.vendor_expires_at_ms {
+            return ("expired", false);
+        }
+        let Ok(credential) = self
+            .credential(
+                &record.usage.provider,
+                &record.admission.account.credential_id,
+                &record.base_url,
+                None,
+                KeyUse::Cleanup,
+            )
             .await
-            .unwrap_or("timeout");
-        tracing::info!(code, reason = fault, "Gemini pass revoke");
-        if matches!(code, "revoked" | "expired") {
-            self.complete_gemini_duty(record, GeminiDuty::Revoke(pass));
+        else {
+            return ("credential_unavailable", true);
+        };
+        if self.now() >= pass.vendor_expires_at_ms {
+            return ("expired", false);
+        }
+        let request = InteractionRequest {
+            base_url: &record.base_url,
+            credential: &credential,
+            interaction_id,
+        };
+        match engine.revoke(request, &revoke_id).await {
+            Ok(()) => ("revoked", false),
+            Err(error) => {
+                *fault = error.fault();
+                ("revoke_failed", !is_refusal(&error))
+            }
         }
     }
 

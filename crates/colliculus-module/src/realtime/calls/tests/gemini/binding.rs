@@ -24,15 +24,22 @@ pub(super) struct CleanupFixture {
     pub budget: Arc<BudgetFake>,
     pub runner: RunnerFake,
     pub vault_ids: Arc<Mutex<Vec<String>>>,
+    pub vault_locked: Arc<AtomicBool>,
 }
 
-struct RecordedVault(Arc<Mutex<Vec<String>>>);
+struct RecordedVault {
+    ids: Arc<Mutex<Vec<String>>>,
+    locked: Arc<AtomicBool>,
+}
 
 #[async_trait]
 impl VaultService for RecordedVault {
     async fn get_scoped(&self, id: &str) -> Result<ScopedCredential, Refusal> {
-        self.0.lock().unwrap().push(id.into());
+        self.ids.lock().unwrap().push(id.into());
         assert_eq!(id, CREDENTIAL, "cleanup must not use the current default");
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(unavailable());
+        }
         Ok(ScopedCredential {
             credential: cortexkit_claustrum_client::ResolvedCredential::new(
                 vec![],
@@ -70,7 +77,11 @@ impl CleanupFixture {
             &calls.inputs.config,
         ));
         let vault_ids = Arc::new(Mutex::new(Vec::new()));
-        calls.inputs.vault = Arc::new(RecordedVault(vault_ids.clone()));
+        let vault_locked = Arc::new(AtomicBool::new(false));
+        calls.inputs.vault = Arc::new(RecordedVault {
+            ids: vault_ids.clone(),
+            locked: vault_locked.clone(),
+        });
         let peers = f.peers.clone();
         let transport = runner.clone();
         calls.front = Some(VoiceFrontInputs {
@@ -89,6 +100,7 @@ impl CleanupFixture {
             budget,
             runner,
             vault_ids,
+            vault_locked,
         }
     }
 

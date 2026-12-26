@@ -506,23 +506,22 @@ pub fn dictation_minute(entry: &CatalogEntry) -> Option<u64> {
     estimate(entry, INPUT_AUDIO_SECONDS, 60, 1)
 }
 
+/// One minute of a Live 1 call with the camera on.
 pub fn live_minute(entry: &CatalogEntry) -> Option<u64> {
     use colliculus_engines::gemini_live::live_minute as tokens;
 
     [
         (INPUT_TEXT, tokens::INPUT),
         (INPUT_AUDIO, tokens::INPUT_AUDIO),
+        ("rate.input_video", tokens::INPUT_VIDEO),
         (OUTPUT_AUDIO, tokens::OUTPUT_AUDIO),
         // Google bills thought tokens at the text output rate.
         ("rate.output", tokens::OUTPUT + tokens::REASONING),
     ]
     .into_iter()
-    // The tracker leaves camera usage unpriced if the row has no camera rate;
-    // reserve only what it will charge.
-    .try_fold(
-        estimate(entry, "rate.input_video", tokens::INPUT_VIDEO, 1).unwrap_or(0),
-        |total, (rate, quantity)| add(Some(total), estimate(entry, rate, quantity, 1)),
-    )
+    .try_fold(0, |total, (rate, quantity)| {
+        add(Some(total), estimate(entry, rate, quantity, 1))
+    })
 }
 
 /// One minute of a Duplex call with the camera on. Google bills its sound and

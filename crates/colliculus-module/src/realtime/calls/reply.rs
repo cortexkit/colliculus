@@ -60,6 +60,13 @@ pub(super) fn gemini_correction(text: &str) -> String {
     format!("[your full self didn't get the request you passed on{GEMINI_NOT_THE_PERSON}]\n{text}")
 }
 
+/// Tells a Gemini voice that nobody can say whether a request arrived.
+pub(super) fn gemini_doubt(text: &str) -> String {
+    format!(
+        "[your full self may not have got the request you passed on{GEMINI_NOT_THE_PERSON}]\n{text}"
+    )
+}
+
 impl VoiceReply {
     /// A final reply answers the hand-off; a keyed reply not marked done is
     /// a progress note.

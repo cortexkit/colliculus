@@ -145,7 +145,7 @@ pub(super) async fn run(
         send_id,
         deadline,
         result,
-        accepted: AtomicBool::new(false),
+        arrived: AtomicBool::new(false),
         saved_acceptance: AtomicBool::new(false),
         saved_arrival: AtomicBool::new(false),
     };
@@ -186,7 +186,8 @@ pub(in crate::realtime::calls) struct Delivery {
     send_id: String,
     deadline: Instant,
     result: ResultSender,
-    accepted: AtomicBool,
+    /// The agent's session has the message.
+    arrived: AtomicBool,
     saved_acceptance: AtomicBool,
     saved_arrival: AtomicBool,
 }
@@ -255,7 +256,7 @@ impl Delivery {
 
     /// The runner took the attempt `id`. `arrived` once the agent's session has it.
     pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
-        self.accepted.store(true, Relaxed);
+        self.arrived.fetch_or(arrived, Relaxed);
         if arrived && !self.saved_arrival.load(Relaxed) {
             if self.observe(id, None) {
                 self.saved_acceptance.store(true, Relaxed);
@@ -277,7 +278,7 @@ impl Delivery {
     }
 
     pub(in crate::realtime::calls) fn attempt_failed(&self, id: &str, reason: &str) -> bool {
-        self.accepted.store(false, Relaxed);
+        self.arrived.store(false, Relaxed);
         self.saved_acceptance.store(false, Relaxed);
         self.saved_arrival.store(false, Relaxed);
         self.observe(id, Some(reason))
@@ -301,8 +302,9 @@ impl Delivery {
     fn finish(&self, outcome: Outcome) {
         use GeminiHandOffState::{Failed, Passed, Unconfirmed};
         let state = match outcome {
+            // Only the run after a message that arrived can be unobservable.
             Outcome::Clean | Outcome::Unobservable => Passed,
-            Outcome::Unknown if self.accepted.load(Relaxed) => Passed,
+            Outcome::Unknown if self.arrived.load(Relaxed) => Passed,
             Outcome::Unknown => Unconfirmed,
             Outcome::Failed | Outcome::NotReached { .. } => Failed,
         };
@@ -335,7 +337,16 @@ impl Delivery {
                         .correct_gemini_voice(&self.record_id, &self.send_id, correction);
                 }
             }
-            Unconfirmed => self.answer(HAND_OFF_TIMEOUT_RESULT, true),
+            Unconfirmed => {
+                let result = self.result.borrow().clone();
+                if result.is_some_and(|told| !told.is_error) {
+                    // The runner had taken the request, so the voice called it passed on.
+                    self.service
+                        .doubt_gemini_hand_off(&self.record_id, &self.send_id);
+                } else {
+                    self.answer(HAND_OFF_TIMEOUT_RESULT, true);
+                }
+            }
             GeminiHandOffState::Sending => unreachable!(),
         }
     }

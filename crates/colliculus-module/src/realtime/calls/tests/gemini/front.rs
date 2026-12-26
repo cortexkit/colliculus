@@ -54,8 +54,12 @@ impl LiveFixture {
                 &[
                     ("rate.input", 3),
                     ("rate.input_audio", 5),
+                    ("rate.cache_read", 2),
+                    ("rate.cached_input_audio", 4),
+                    ("rate.cached_input_video", 6),
                     ("rate.output", 7),
                     ("rate.output_audio", 11),
+                    ("rate.reasoning", 7),
                 ],
                 "rate.input_video",
             ),
@@ -351,53 +355,48 @@ Your board (open lanes and items):
   - [open] Review the outline";
 
 #[tokio::test]
-async fn live_minute_reserves_only_live_1_rates_with_or_without_a_camera_price() {
-    // Amounts in nanos: documented tokens per minute at the distinct fixture rates.
-    let audio_and_text = 45_000 * 3 + 1_500 * 5 + (50 + 500) * 7 + 750 * 11;
-    for (camera, expected) in [
-        (Some(13), audio_and_text + 800 * 13),
-        (None, audio_and_text),
-    ] {
-        let budget = BudgetFake::new([Verdict::allow_with_hold("invented-hold", expected)]);
-        let fixture = LiveFixture::new(camera, budget.client());
-        let entry = fixture
-            .calls
-            .inputs
-            .catalog
-            .record("google", MODEL)
-            .unwrap()
-            .unwrap();
-        let CatalogValue::Entry(entry) = entry.value else {
+async fn live_minute_reserves_the_camera_too_and_needs_its_price() {
+    let entry = |fixture: &LiveFixture| {
+        let record = fixture.calls.inputs.catalog.record("google", MODEL);
+        let CatalogValue::Entry(entry) = record.unwrap().unwrap().value else {
             panic!("missing Live 1 fixture price row");
         };
+        entry
+    };
+    let without_camera = LiveFixture::new(None, Budget::default());
+    assert_eq!(crate::budget::live_minute(&entry(&without_camera)), None);
 
-        assert_eq!(crate::budget::live_minute(&entry), Some(expected));
-        let hold = fixture
-            .calls
-            .reserve_gemini_budget(
-                PRINCIPAL,
-                LiveModel::Live1,
-                &request(),
-                &Attribution::default(),
-                &entry,
-                None,
-            )
-            .await
-            .unwrap()
-            .expect("budgets enabled");
-        {
-            let requests = budget.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].est_cost_nanos, expected);
-            assert_eq!(
-                requests[0].decision_id.as_deref(),
-                Some("invented-decision")
-            );
-            assert_eq!(hold.usage_id(), Some(requests[0].request_id.as_str()));
-        }
-        hold.release().await;
-        assert_eq!(*budget.releases.lock().unwrap(), ["invented-hold"]);
+    // Amounts in nanos: documented tokens per minute at the distinct fixture rates.
+    let expected = 45_000 * 3 + 1_500 * 5 + 800 * 13 + (50 + 500) * 7 + 750 * 11;
+    let budget = BudgetFake::new([Verdict::allow_with_hold("invented-hold", expected)]);
+    let fixture = LiveFixture::new(Some(13), budget.client());
+    let entry = entry(&fixture);
+    assert_eq!(crate::budget::live_minute(&entry), Some(expected));
+    let hold = fixture
+        .calls
+        .reserve_gemini_budget(
+            PRINCIPAL,
+            LiveModel::Live1,
+            &request(),
+            &Attribution::default(),
+            &entry,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("budgets enabled");
+    {
+        let requests = budget.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].est_cost_nanos, expected);
+        assert_eq!(
+            requests[0].decision_id.as_deref(),
+            Some("invented-decision")
+        );
+        assert_eq!(hold.usage_id(), Some(requests[0].request_id.as_str()));
     }
+    hold.release().await;
+    assert_eq!(*budget.releases.lock().unwrap(), ["invented-hold"]);
 }
 
 #[tokio::test]

@@ -90,7 +90,9 @@ impl Calls {
             .map_or(google, |engine| engine.usage_reader(google));
         let Some((committed, first)) =
             self.store
-                .end_attached_gemini(id, cause, self.now(), read_usage)?
+                .end_attached_gemini(id, cause, self.now(), |reports, call_ms| {
+                    usage::cap_seconds(read_usage(reports), call_ms)
+                })?
         else {
             return Ok(None);
         };

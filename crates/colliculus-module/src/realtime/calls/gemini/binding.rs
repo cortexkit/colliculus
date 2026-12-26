@@ -33,6 +33,16 @@ impl Calls {
         // it does not wait for routing, the fork, the vault, or a busy cancel.
         drop(permit.take());
         if let Some(record) = record {
+            if matches!(&record.work, Work::Gemini(binding) if binding.first_pass_at_ms.is_some()) {
+                // With a pass the phone could talk to Google without telling this
+                // computer, and nobody here can find out whether it did.
+                tracing::info!(
+                    call_id = record.usage.call_id.as_deref(),
+                    record_id = record.usage.record_id,
+                    code = "spend_unknown",
+                    "Gemini call ended without having been reported as started"
+                );
+            }
             self.resume_ended_gemini_duties(record, engine, None, renewing);
         }
         Ok(())

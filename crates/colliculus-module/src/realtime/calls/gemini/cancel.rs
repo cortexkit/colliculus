@@ -1,9 +1,12 @@
 use super::super::{Calls, KeyUse};
 use colliculus_core::realtime::{GeminiDuty, Record, Work};
-use colliculus_engines::gemini_live::{CancelOutcome, GeminiLiveEngine, InteractionRequest};
+use colliculus_engines::gemini_live::{
+    is_refusal, CancelOutcome, GeminiLiveEngine, InteractionRequest,
+};
 use std::{sync::Arc, time::Duration};
 
-const RETRY_MS: u64 = 30_000;
+/// How long a cancel or a revoke that didn't get through waits for its next try.
+pub(super) const RETRY_MS: u64 = 30_000;
 const WINDOW_MS: u64 = 3_600_000;
 
 impl Calls {
@@ -36,8 +39,8 @@ impl Calls {
             let until = cancel.window_start_ms.saturating_add(WINDOW_MS);
             let now = self.now();
             let mut fault = None;
-            let code = if now >= until {
-                "window_elapsed"
+            let (code, again) = if now >= until {
+                ("window_elapsed", false)
             } else if now < cancel.next_attempt_at_ms {
                 let wait = cancel.next_attempt_at_ms.min(until) - now;
                 tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -54,7 +57,7 @@ impl Calls {
                 .await
             };
             tracing::info!(code, reason = fault, "Gemini interaction cancel");
-            if code != "busy" {
+            if !again {
                 self.complete_gemini_duty(&record, GeminiDuty::Cancel);
                 return;
             }
@@ -77,6 +80,9 @@ impl Calls {
         }
     }
 
+    /// One attempt: its code for the log, and whether to try again. Only success
+    /// and Google's clear refusal settle it. The phone talks to Google without this
+    /// computer, so a call that isn't stopped goes on costing money.
     async fn cancel_gemini_attempt(
         &self,
         record: &Record,
@@ -85,7 +91,7 @@ impl Calls {
         remaining_ms: u64,
         until: u64,
         fault: &mut Option<&'static str>,
-    ) -> &'static str {
+    ) -> (&'static str, bool) {
         let bound = self.timeout().min(Duration::from_millis(remaining_ms));
         let attempt = async {
             let Ok(credential) = self
@@ -98,10 +104,10 @@ impl Calls {
                 )
                 .await
             else {
-                return "credential_unavailable";
+                return ("credential_unavailable", true);
             };
             if self.now() >= until {
-                return "window_elapsed";
+                return ("window_elapsed", false);
             }
             // This adapter operation connects and cancels over WebSocket; a
             // REST cancel cannot stop a live interaction.
@@ -113,16 +119,16 @@ impl Calls {
                 })
                 .await
             {
-                Ok(CancelOutcome::Cancelled) => "cancelled",
-                Ok(CancelOutcome::Busy) => "busy",
+                Ok(CancelOutcome::Cancelled) => ("cancelled", false),
+                Ok(CancelOutcome::Busy) => ("busy", true),
                 Err(error) => {
                     *fault = error.fault();
-                    "cancel_failed"
+                    ("cancel_failed", !is_refusal(&error))
                 }
             }
         };
         tokio::time::timeout(bound, attempt)
             .await
-            .unwrap_or("timeout")
+            .unwrap_or(("timeout", true))
     }
 }

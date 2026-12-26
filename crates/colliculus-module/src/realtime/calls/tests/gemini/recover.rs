@@ -201,6 +201,12 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
             )
             .await
             .unwrap();
+        // The call lasts as long as the seconds that the Duplex report counts. Its
+        // first pass has expired by then, so the phone has asked for another.
+        let ended_at = NOW + 88_000;
+        f.f.routing.advance_clock(ended_at - NOW);
+        f.f.clock.0.store(ended_at, Ordering::SeqCst);
+        f.token(request_for(model)).await.unwrap();
         let (report, billed) = probe_for(model, 9);
         let mut usage = report.usage;
         if !completed {
@@ -230,20 +236,23 @@ async fn gemini_startup_ends_attached_calls_with_the_shared_usage_reader() {
         assert_eq!(f.usage_count(), 1);
         let answer = binding(&committed).ended_answer.as_ref().unwrap();
         assert_eq!(answer.failure.as_ref().unwrap().code, "module_restarted");
-        watch_ended(&calls, answer, NOW);
+        watch_ended(&calls, answer, ended_at);
 
         until(|| {
             let row = f.vendor.row();
-            binding(&row).cancel.unwrap().next_attempt_at_ms == NOW + RETRY_MS
+            binding(&row).cancel.unwrap().next_attempt_at_ms == ended_at + RETRY_MS
                 && row.forks.is_empty()
                 && binding(&row).passes.is_empty()
         })
         .await;
         assert!(f.lane.acquire().is_ok());
-        f.f.clock.0.store(NOW + RETRY_MS, Ordering::SeqCst);
+        f.f.clock.0.store(ended_at + RETRY_MS, Ordering::SeqCst);
         tokio::time::advance(Duration::from_millis(RETRY_MS)).await;
         until(|| !f.vendor.row().cleanup_pending).await;
-        assert_eq!(*vendor.cancels.lock().unwrap(), [NOW, NOW + RETRY_MS]);
+        assert_eq!(
+            *vendor.cancels.lock().unwrap(),
+            [ended_at, ended_at + RETRY_MS]
+        );
         vendor.assert_revoked(&before);
         assert_eq!(count_route(&f.f.routing, "run_finished"), 1);
         assert_eq!(f.forks("session.fork_end"), 1);

@@ -3,20 +3,24 @@ use super::{
     binding::{binding, mint, CleanupFixture, BASE, INTERACTION},
 };
 use colliculus_core::realtime::GeminiPendingEnd;
+use colliculus_engines::engine::ClassifiedOutcome as Outcome;
 use colliculus_engines::gemini_live::{
     CancelOutcome, CreateError, CreateRequest, GeminiLiveEngine, InteractionRequest, MintedPass,
     PassLifetime, RevokeId,
 };
+use std::collections::VecDeque;
 
 const ANCHOR: u64 = 2_000;
 const RETRY: u64 = 30_000;
 const WINDOW: u64 = 3_600_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Reply {
     Busy,
     Cancelled,
     Refused,
+    Fails(Outcome),
+    Hangs,
 }
 
 pub(super) struct Vendor {
@@ -24,11 +28,21 @@ pub(super) struct Vendor {
     reply: Mutex<Reply>,
     calls: Mutex<Vec<u64>>,
     pub revokes: Mutex<Vec<u8>>,
-    fail_revoke: AtomicBool,
+    /// How the next revokes fail; without one they succeed.
+    revoke_failures: Mutex<VecDeque<EngineFailure>>,
 }
 
 fn failure() -> EngineFailure {
     EngineFailure::Passthrough(outcome::refusal(permanent("refused")))
+}
+
+fn trouble(outcome: Outcome) -> EngineFailure {
+    EngineFailure::Classified {
+        outcome,
+        message: "invented trouble".into(),
+        provider_code: None,
+        retry_after_ms: None,
+    }
 }
 
 fn check(request: InteractionRequest<'_>) {
@@ -44,7 +58,7 @@ impl Vendor {
             reply: Mutex::new(Reply::Cancelled),
             calls: Mutex::default(),
             revokes: Mutex::default(),
-            fail_revoke: AtomicBool::new(false),
+            revoke_failures: Mutex::default(),
         }
     }
 }
@@ -73,11 +87,8 @@ impl GeminiLiveEngine for Vendor {
             .lock()
             .unwrap()
             .push(suffix.expose().as_bytes()[0]);
-        if self.fail_revoke.swap(false, Ordering::SeqCst) {
-            Err(failure())
-        } else {
-            Ok(())
-        }
+        let failure = self.revoke_failures.lock().unwrap().pop_front();
+        failure.map_or(Ok(()), Err)
     }
 
     async fn cancel(
@@ -86,10 +97,13 @@ impl GeminiLiveEngine for Vendor {
     ) -> Result<CancelOutcome, EngineFailure> {
         check(request);
         self.calls.lock().unwrap().push(self.clock.now_ms());
-        match *self.reply.lock().unwrap() {
+        let reply = self.reply.lock().unwrap().clone();
+        match reply {
             Reply::Busy => Ok(CancelOutcome::Busy),
             Reply::Cancelled => Ok(CancelOutcome::Cancelled),
             Reply::Refused => Err(failure()),
+            Reply::Fails(outcome) => Err(trouble(outcome)),
+            Reply::Hangs => std::future::pending().await,
         }
     }
 }
@@ -123,7 +137,7 @@ async fn gemini_busy_cancel_does_not_block_teardown_and_resumes_after_restart() 
     let f = CleanupFixture::new();
     let vendor = Arc::new(Vendor::new(f.f.peers.now.clone()));
     *vendor.reply.lock().unwrap() = Reply::Busy;
-    vendor.fail_revoke.store(true, Ordering::SeqCst);
+    *vendor.revoke_failures.lock().unwrap() = [trouble(Outcome::Unavailable)].into();
     f.f.peers.finish.refused.store(1, Ordering::SeqCst);
     let pending = f.interaction(&f.pending(Some("original-hold".into())));
     mint(&f, &pending, "a", 59_100, 60_000);
@@ -252,4 +266,66 @@ async fn gemini_non_busy_cancel_refusal_clears_the_duty() {
         .recover(f.f.calls.now())
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_cancel_is_tried_again_after_anything_but_a_clear_refusal() {
+    for (reply, key_locked) in [
+        (Reply::Fails(Outcome::Unavailable), false),
+        (Reply::Fails(Outcome::RateLimited), false),
+        (Reply::Fails(Outcome::MalformedReply), false),
+        (Reply::Hangs, false),
+        (Reply::Cancelled, true),
+    ] {
+        let f = CleanupFixture::new();
+        let vendor = Arc::new(Vendor::new(f.f.peers.now.clone()));
+        *vendor.reply.lock().unwrap() = reply;
+        f.vault_locked.store(key_locked, Ordering::SeqCst);
+        let pending = f.interaction(&f.pending(None));
+        start(&f, &pending, vendor.clone());
+        until(|| {
+            f.row().forks.is_empty()
+                && binding(&f.row()).cancel.unwrap().next_attempt_at_ms == ANCHOR + RETRY
+        })
+        .await;
+        assert_eq!(binding(&f.row()).cancel.unwrap().window_start_ms, ANCHOR);
+        let mut attempts = if key_locked { vec![] } else { vec![ANCHOR] };
+        assert_eq!(*vendor.calls.lock().unwrap(), attempts);
+
+        *vendor.reply.lock().unwrap() = Reply::Cancelled;
+        f.vault_locked.store(false, Ordering::SeqCst);
+        tick(&f, ANCHOR + RETRY).await;
+        until(|| !f.row().cleanup_pending).await;
+        attempts.push(ANCHOR + RETRY);
+        assert_eq!(*vendor.calls.lock().unwrap(), attempts);
+        f.f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_revoke_is_tried_until_it_gets_through_is_refused_or_the_pass_has_expired() {
+    const EXPIRES: u64 = ANCHOR + 2 * RETRY + 500;
+    let unavailable = || trouble(Outcome::Unavailable);
+    for (failures, attempts) in [
+        (vec![unavailable(), unavailable()], 3),
+        (vec![unavailable(), unavailable(), unavailable()], 3),
+        (vec![trouble(Outcome::Refused)], 1),
+    ] {
+        let f = CleanupFixture::new();
+        let vendor = Arc::new(Vendor::new(f.f.peers.now.clone()));
+        *vendor.revoke_failures.lock().unwrap() = failures.into();
+        let pending = f.interaction(&f.pending(None));
+        mint(&f, &pending, "a", EXPIRES, EXPIRES);
+        start(&f, &pending, vendor.clone());
+        let tried = || vendor.revokes.lock().unwrap().len();
+        for attempt in 1..=attempts {
+            tick(&f, ANCHOR + (attempt as u64 - 1) * RETRY).await;
+            until(|| tried() == attempt).await;
+        }
+        tick(&f, EXPIRES).await;
+        until(|| !f.row().cleanup_pending).await;
+        assert!(binding(&f.row()).passes.is_empty());
+        assert_eq!(tried(), attempts);
+        f.f.calls.shutdown().await;
+    }
 }

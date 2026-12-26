@@ -16,6 +16,7 @@ enum Reply {
     Close(CloseCode, &'static str),
     Gone,
     Expired,
+    Trouble,
 }
 
 async fn cancel_exchange(reply: Reply, name: &'static str) -> Result<CancelOutcome, EngineFailure> {
@@ -78,6 +79,9 @@ async fn cancel_exchange(reply: Reply, name: &'static str) -> Result<CancelOutco
             Reply::Expired => {
                 json!({"event_type":"error","error":{"code":"invalid_request","message":"Interaction expired."}})
             }
+            Reply::Trouble => {
+                json!({"event_type":"error","error":{"code":"invented_trouble","message":"Try again."}})
+            }
         };
         socket.send(Message::text(event.to_string())).await.unwrap();
     };
@@ -122,5 +126,20 @@ async fn cancel_marks_only_busy_attach_refusals_and_closes_retryable() {
     ] {
         let error = cancel_exchange(terminal, HEADER).await.unwrap_err();
         expect_failure(&error, Outcome::Refused);
+        assert!(is_refusal(&error));
+    }
+}
+
+#[tokio::test]
+async fn cancel_takes_trouble_on_googles_side_for_no_refusal() {
+    for reply in [
+        Reply::Trouble,
+        Reply::Close(CloseCode::Error, "Internal error."),
+        Reply::Close(CloseCode::Restart, ""),
+        Reply::Close(CloseCode::Again, "Overloaded."),
+        Reply::Close(CloseCode::Away, ""),
+    ] {
+        let error = cancel_exchange(reply, HEADER).await.unwrap_err();
+        assert!(!is_refusal(&error), "{error:?}");
     }
 }
