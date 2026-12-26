@@ -24,6 +24,8 @@ There is nothing to start or configure for the common tasks:
 - **Send a voice message:** record it in the phone app's chat. The transcript appears in the chat.
 - **Call a Fonso:** start a call from the Fonso's chat in the phone app. Speak naturally; you can interrupt. Ask the Fonso to do something and it is passed on; stay on the line to hear the answer. On Google Gemini Live Duplex 1, ask whether there is an answer yet.
 
+A call ends by itself after a minute in which nobody says anything. On OpenAI GPT-Live 1.2, it waits three minutes instead while the Fonso works on something you asked for. If the call ends before the answer comes, the answer waits in the Fonso's chat.
+
 What you need:
 
 - A provider key in Credential Vault. An OpenAI or a Google key covers voice messages and calls; live dictation needs an OpenAI key. Fonsos can also make images, video and speech with keys from other providers, such as ElevenLabs, fal or Replicate. An engine is offered only when a key, a price and an allowed address exist for it.
@@ -37,16 +39,28 @@ What you need:
 - **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 or Google Gemini Live Duplex 1 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models your keys allow for that kind, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request starts at once or asks you first. With no rule set, every request asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
-- **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending spelling hints (the names of Fonsos, projects and modules) raised correct names from about 50% to between 91% and 100%, depending on the engine.
+- **Your approval needs Spending Tracker:** if Spending Tracker isn't installed, a Fonso's media tasks start without asking you, and nothing limits what they spend.
+- **Accuracy on names:** in tests on 20 spoken recordings in November 2026, sending spelling hints (the names of Fonsos, projects and modules) raised correct names from about 50% to between 91% and 100%, depending on the engine. Other names, such as those of your colleagues or customers, aren't sent as hints, and you can't add them.
+- **Longest recordings:** each provider takes recordings only up to a certain length and file size. The whole transcription must also finish within the time in `/vendor_timeout_s`, so raise that setting for long recordings.
+
+| Provider | Longest recording | Largest file |
+|---|---|---|
+| OpenAI | 25 minutes | 25 MB |
+| Google, Gemini 3.5 Transcribe | 1 hour | 70 MB |
+| Google, Gemini 4 Hydrogen | 1 hour | 14 MB |
+| AssemblyAI | 10 hours | 2.2 GB |
+| Deepgram | no fixed length | 2 GB |
+| Rev AI | 17 hours | 2 GB |
+| Speechmatics | no fixed length | 1 GB |
 
 ## Security
 
 - **What it can reach:** your provider keys, read from Credential Vault for each request and held only in memory, never written to disk or logged. Each key is used only for the address Credential Vault allows it, and is checked again just before sending.
-- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your Fonsos, projects and modules go to a cloud engine that accepts names. If you choose "Keep on my devices" for a kind of media, Voice and Media itself refuses to send that kind to a cloud engine, whichever app asks. If Voice and Media doesn't know who issued a provider's certificate, it accepts an issuer on your computer's own certificate list. So it also works where an antivirus program or a company network inspects encrypted connections, and that program or network can then read what is sent. If a proxy is set in your computer's network settings, or as `proxy` in the CortexKit service's settings file `daemon.jsonc`, Voice and Media reaches providers through it, and never goes around it when it doesn't answer. Automatic proxy configuration scripts (PAC) and proxies that ask for a Windows sign-in aren't supported.
+- **What leaves your computer:** the audio, text or prompt of a job goes to the provider that runs it. Your privacy choice for each speech feature determines whether the names of your Fonsos, projects and modules go to a cloud engine that accepts names. If you choose "Keep on my devices" for a kind of media, Voice and Media itself refuses to send that kind to a cloud engine, whichever app asks. If Voice and Media doesn't know who issued a provider's certificate, it accepts an issuer on your computer's own certificate list. So it also works where an antivirus program or a company network inspects encrypted connections, and that program or network can then read what is sent. If a proxy is set in your computer's network settings, or as `proxy` in the CortexKit service's settings file `daemon.jsonc`, Voice and Media reaches providers through it, and never goes around it when it doesn't answer. Automatic proxy configuration scripts (PAC) and proxies that ask for a Windows sign-in aren't supported. On a call, the sound and the camera picture go directly between your phone and the provider, not through your computer or its proxy.
 - **What it stores, and where:** jobs, uploads, usage records and call records in `media.sqlite` in Voice and Media's data folder, readable only by your user. Recordings and other uploads are deleted about an hour after the job ends and they were last read. Texts and generated files are deleted 24 hours after the job ends; large files go sooner, about an hour after they were last read. Prompts and spelling hints go with their job. For the costs, one line per job or call stays for 30 days, or longer until Spending Tracker has read it. Records of calls and dictation hold no spoken text and are deleted after 30 days; a call's conversation is kept with the Fonso's chat instead. A job or call that still has something to finish, such as reporting its end to AI Model Routing, stays until that is done. Logs record codes and ids, never keys, audio or transcript text. Backup and Restore leaves this folder out of its backups, so no recording ends up in one.
 - **Who can use it:** the phone, desktop apps on your other computers through Connected Devices, the Alfonso desktop app on this computer, local programs on the computer, and your Fonsos through their media tools. A Fonso can read and cancel only its own media tasks, and can transcribe only its own or its project's files. Live dictation streams are refused from the phone and from other computers. A call key is issued only for a Fonso that exists, and by default only through Connected Devices.
 - **During a call:** the phone grants a short, renewable permission to read the Fonso's chat and to send into it, for that call only. It ends when the call ends.
-- **Known limits:** speech providers receive what you say. Calls cost more than voice messages: as of December 2026, a call on OpenAI GPT-Live 1.2 costs 5 cents a minute, or 7 cents with the camera on, against about a tenth of a cent for a 30-second voice message.
+- **Known limits:** speech providers receive what you say. Calls cost more than voice messages: as of December 2026, a call on OpenAI GPT-Live 1.2 costs 5 cents a minute, or 7 cents with the camera on, against about a tenth of a cent for a 30-second voice message. If a job is interrupted after it was sent, for example by a restart or because it took too long, the provider may still charge for it. That cost isn't in Voice and Media's records, so it can be missing in Spending Tracker too.
 - **What providers keep:** as of December 2026, OpenAI says it uses nothing sent through its API for training; it keeps nothing of voice messages, and dictation and calls for up to 30 days to detect abuse. Google keeps paid use for 55 days for the same reason. With a Google key without billing, outside the European Economic Area, Switzerland and the United Kingdom, Google may use what you send to improve its products, and people may read it. Add billing to such a key before you use it for voice.
 
 ## Settings
@@ -139,7 +153,7 @@ Clips up to this length, in seconds, count as interactive: a slot is kept free f
 
 ### `/vendor_timeout_s`
 
-How long a provider request may take, in seconds. Default: 300.
+How long a whole job may take at the provider, in seconds: sending the file, waiting for its turn, the work itself and fetching the result. The same limit holds for every kind of job, so a long recording or a video may need more. Default: 300, which is five minutes.
 
 ### `/renewal_retry_ms`
 
@@ -166,8 +180,12 @@ Voice and Media has no `ck` commands of its own. To check on it:
 - **Voice messages are transcribed on the phone, not by a cloud engine:** no speech engine is available. Check that Credential Vault holds an OpenAI or a Google key, and that `/privacy/transcribe/media` isn't `local_only`.
 - **Dictation, a call or a job is refused with `privacy_local_only`:** you chose to keep that kind of media on your devices, and only a cloud engine could handle it. Change the choice under Privacy if you want to use a cloud engine.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
-- **Names come out wrong:** check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
-- **Health says it is starting up:** the health details name what it is waiting for. Voice and Media's own clean-up after a restart normally takes well under a second. When it waits for settings, check in the desktop app's Settings page whether a change needs your approval or a correction.
+- **Every provider is unavailable:** check your internet connection and, if you use one, the proxy, because Voice and Media never goes around a proxy that doesn't answer. `ck module logs colliculus` shows the reason if it's known.
+- **A call has no sound, but other jobs work:** the phone reaches the provider directly. The network your phone is on may block that; try another network.
+- **A call ends with `vendor_billing`:** the credit on your provider account is used up. Add credit there, then call again.
+- **Names come out wrong:** only the names of your Fonsos, projects and modules are sent as spelling hints. For those, check that `/privacy/transcribe/bias_remote` (voice messages) or `/privacy/stream_transcribe/bias_remote` (live dictation) is `true` and that the speech engine accepts names.
+- **Health says it is starting up:** the health details name what it is waiting for. Voice and Media's own clean-up after a restart normally takes well under a second. When it waits for settings, check in the desktop app's Settings page whether a change needs your approval.
+- **Health says "Waiting for settings" and names a setting:** Voice and Media can't start with that setting, for example because it no longer exists or its value isn't allowed. `ck health colliculus --verbose` shows the name and the reason. Open Settings in the desktop app and choose another value, or remove that line from `cortexkit/colliculus.jsonc` under your configuration home. Voice and Media then starts by itself.
 - **A Fonso's media request is waiting:** it is waiting for your answer on its approval card. Answer the card, or give that Fonso an allowance in Spending Tracker so later requests start at once.
 - **A Fonso's media request fails with `price_unknown`:** Model Catalog has no price for that model yet, so the spend can't be checked. The Fonso can pick another model.
 - **A job fails with a rate limit:** the provider is limiting your account. AI Model Routing holds that key for a while and uses another key for the same provider if you have one; otherwise wait and try again.
