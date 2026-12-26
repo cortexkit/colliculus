@@ -105,9 +105,15 @@ impl Store {
         self.usage_witness.prepare(&self.connection)
     }
 
-    /// Call after a usage transaction commits, while still holding the store lock.
+    /// Call after a usage transaction commits, or the start of a paid attempt, while still holding the store lock.
     pub(crate) fn checkpoint_usage_feed(&mut self) {
-        self.usage_witness.committed(&self.connection);
+        self.usage_witness.committed(&self.connection, true);
+    }
+
+    /// Try again to write the mark that `checkpoint_usage_feed` already logged as
+    /// failed.
+    pub(crate) fn retry_usage_checkpoint(&mut self) {
+        self.usage_witness.committed(&self.connection, false);
     }
 
     /// Whether recovery must end the work that is unfinished in this store. The

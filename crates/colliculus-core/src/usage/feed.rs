@@ -2,6 +2,7 @@ use crate::store::read_u64;
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_media::usage::UsageFeed;
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, Read},
@@ -53,11 +54,54 @@ pub(crate) fn unfinished_is_settled(conn: &Connection) -> rusqlite::Result<()> {
     .map(|_| ())
 }
 
+/// A paid attempt starts. Its number is in the mark beside the store before
+/// anything is sent.
+pub(crate) fn count_paid_attempt(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE usage_feed_identity SET paid_attempts=paid_attempts+1 WHERE singleton=1",
+        [],
+    )
+    .map(|_| ())
+}
+
+/// How far a store has come. A copy of it is written beside the store, to tell an
+/// older copy of the store from the one that ran here last.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Mark {
+    id: String,
+    head_seq: u64,
+    /// Marks of older versions don't have it. Then it says nothing about the store.
+    paid_attempts: Option<u64>,
+}
+
+impl Mark {
+    fn of(conn: &Connection) -> rusqlite::Result<Self> {
+        let feed = head(conn)?;
+        let paid_attempts = conn.query_row(
+            "SELECT paid_attempts FROM usage_feed_identity WHERE singleton=1",
+            [],
+            |row| read_u64(row, 0),
+        )?;
+        Ok(Self {
+            id: feed.id,
+            head_seq: feed.head_seq,
+            paid_attempts: Some(paid_attempts),
+        })
+    }
+
+    fn is_ahead_of(&self, store: &Self) -> bool {
+        self.head_seq > store.head_seq
+            || self
+                .paid_attempts
+                .is_some_and(|started| Some(started) > store.paid_attempts)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Witness {
     path: Option<PathBuf>,
     prepared: bool,
-    written: Option<UsageFeed>,
+    written: Option<Mark>,
     pub(crate) stale: bool,
     #[cfg(test)]
     pub(crate) fail_writes: bool,
@@ -78,9 +122,15 @@ impl Witness {
             return Ok(());
         };
         self.written = read(path);
-        let mut feed = head(conn)?;
+        let mut mark = Mark::of(conn)?;
         if let Some(written) = &self.written {
-            if written.id == feed.id && written.head_seq > feed.head_seq {
+            if written.id != mark.id {
+                // Another store ran here last, or this one before it got its
+                // present id: a copy that is put back a second time still has the
+                // id that was replaced the first time.
+                void_unfinished(conn)?;
+                tracing::warn!("another usage store ran here last; ending unfinished work");
+            } else if written.is_ahead_of(&mark) {
                 // Commit the new identity before publishing it to the witness.
                 // The next start compares equal ids again, so the finding itself
                 // has to be saved too, for a stop before recovery acts on it.
@@ -91,22 +141,22 @@ impl Witness {
                     [&id],
                 )?;
                 tracing::warn!(
-                    store_head_seq = feed.head_seq,
+                    store_head_seq = mark.head_seq,
                     witness_head_seq = written.head_seq,
                     "usage store rolled back; rotated feed identity"
                 );
-                feed.id = id;
+                mark.id = id;
             }
         }
         self.prepared = true;
-        self.refresh(&feed, true);
+        self.refresh(mark, true);
         Ok(())
     }
 
-    pub(crate) fn committed(&mut self, conn: &Connection) {
+    pub(crate) fn committed(&mut self, conn: &Connection, log_failure: bool) {
         if self.path.is_some() {
-            match head(conn) {
-                Ok(feed) => self.refresh(&feed, true),
+            match Mark::of(conn) {
+                Ok(mark) => self.refresh(mark, log_failure),
                 Err(_) => {
                     self.stale = true;
                     tracing::warn!("could not read the committed usage feed head");
@@ -125,37 +175,37 @@ impl Witness {
             .map_or(0, |written| written.head_seq)
     }
 
-    pub(crate) fn refresh(&mut self, feed: &UsageFeed, log_failure: bool) {
+    fn refresh(&mut self, mark: Mark, log_failure: bool) {
         let Some(path) = &self.path else { return };
-        if self.written.as_ref() == Some(feed) {
+        if self.written.as_ref() == Some(&mark) {
             self.stale = false;
             return;
         }
-        self.stale = self.write(path, feed).is_err();
+        self.stale = self.write(path, &mark).is_err();
         if !self.stale {
-            self.written = Some(feed.clone());
+            self.written = Some(mark);
         } else if log_failure {
             tracing::warn!(
-                store_head_seq = feed.head_seq,
-                witness_head_seq = self.witnessed_through(feed),
+                store_head_seq = mark.head_seq,
+                store_paid_attempts = mark.paid_attempts,
                 "could not persist the usage feed high-water mark"
             );
         }
     }
 
-    fn write(&self, path: &Path, feed: &UsageFeed) -> io::Result<()> {
+    fn write(&self, path: &Path, mark: &Mark) -> io::Result<()> {
         #[cfg(test)]
         if self.fail_writes {
             return Err(io::Error::other("injected witness write failure"));
         }
         // The replacement flushes the file and the rename before a read can use it.
         AtomicFile::new(path, AllowOverwrite)
-            .write(|file| serde_json::to_writer(file, feed).map_err(io::Error::from))
+            .write(|file| serde_json::to_writer(file, mark).map_err(io::Error::from))
             .map_err(io::Error::from)
     }
 }
 
-fn read(path: &Path) -> Option<UsageFeed> {
+fn read(path: &Path) -> Option<Mark> {
     const MAX_BYTES: u64 = 256;
     let mut bytes = Vec::new();
     File::open(path)

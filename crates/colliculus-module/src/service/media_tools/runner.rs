@@ -1373,7 +1373,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_older_copy_of_the_store_ends_its_open_work_and_a_restart_goes_on_with_it() {
-        for case in ["restart", "copy", "copy and a stop", "raised"] {
+        for case in ["restart", "copy", "copy twice", "copy and a stop", "raised"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("media.sqlite");
             let backup = dir.path().join("backup.sqlite");
@@ -1431,6 +1431,10 @@ mod tests {
                 let usage = Usage::new(store, "reader".into());
                 usage.seed_usage_entry(vec![0xff]).await.unwrap();
                 drop(usage);
+                std::fs::copy(&backup, &path).unwrap();
+            }
+            if case == "copy twice" {
+                drop(started(&path).await);
                 std::fs::copy(&backup, &path).unwrap();
             }
             if case == "copy and a stop" {
