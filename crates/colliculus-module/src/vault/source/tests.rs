@@ -30,6 +30,16 @@ fn only_explicit_hosts_select_descriptor_mode_including_empty_hosts() {
         assert!(policy.allows_host("INVENTED.invalid"));
         assert!(!policy.allows_host("suffix.invented.invalid"));
         assert!(!policy.allows_host("invented.invalid.evil"));
+        assert!(policy.allows_url("https://invented.invalid/v1"));
+        assert!(policy.allows_url("wss://invented.invalid/v1"));
+        for url in [
+            "http://invented.invalid/v1",
+            "ws://invented.invalid/v1",
+            "https://other.invalid/v1",
+            "invented.invalid",
+        ] {
+            assert!(!policy.allows_url(url), "{url}");
+        }
     }
     descriptor.hosts = Some(vec![]);
     let policy = effective_key("openai", &descriptor).unwrap();

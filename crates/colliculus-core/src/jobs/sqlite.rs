@@ -1492,13 +1492,7 @@ impl Jobs {
             if let Some((call, _)) = tool {
                 call.while_open(|| Ok(()))?;
             }
-            let key = PendingKey::new(
-                "media.submit",
-                principal,
-                &request.client_job_id,
-                &request,
-                &attribution,
-            )?;
+            let key = PendingKey::job(principal, &request)?;
             let retained = {
                 let store = self.0.store.lock().map_err(|_| storage())?;
                 pending_budget::expire(&store, self.0.clock.now_ms())?;
@@ -1662,6 +1656,10 @@ impl Jobs {
 impl JobService for Jobs {
     fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
         self.0.options.privacy.check(kind, local)
+    }
+
+    fn allows_names(&self, kind: &Kind) -> bool {
+        self.0.options.privacy.allows_names(kind)
     }
 
     fn health(&self) -> LaneHealth {

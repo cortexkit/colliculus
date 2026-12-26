@@ -60,10 +60,11 @@ impl Fixture {
     }
 
     async fn with_additional_engines(hold: bool, additional: Vec<Engine>) -> Self {
-        Self::with_media(hold, additional, MediaPrivacy::RemoteAllowed).await
+        let rule = PrivacyRule::new(MediaPrivacy::RemoteAllowed, true);
+        Self::with_privacy(hold, additional, rule).await
     }
 
-    async fn with_media(hold: bool, additional: Vec<Engine>, media: MediaPrivacy) -> Self {
+    async fn with_privacy(hold: bool, additional: Vec<Engine>, rule: PrivacyRule) -> Self {
         std::fs::create_dir_all("target/scratch").unwrap();
         let directory = tempfile::tempdir_in("target/scratch").unwrap();
         std::fs::create_dir(directory.path().join("audio")).unwrap();
@@ -88,10 +89,7 @@ impl Fixture {
         let routing = RoutingPeerFake::new(peer.clone());
         routing.declare_engine_measurements(true);
         let mut config = Config::default();
-        // Never allow names, so the tests exercise the evaluation exception.
-        config
-            .privacy
-            .insert(Kind::Transcribe, PrivacyRule::new(media, false));
+        config.privacy.insert(Kind::Transcribe, rule);
         let engine = Arc::new(ScriptedEngine::new());
         let mut facts: Vec<_> = ["model-a", "model-b"]
             .into_iter()
@@ -453,7 +451,8 @@ async fn admitted_eval_jobs_finish_with_operator_usage_and_one_evaluation_per_en
 
 #[tokio::test]
 async fn an_evaluation_is_refused_while_the_persons_audio_stays_on_their_devices() {
-    let fixture = Fixture::with_media(false, vec![], MediaPrivacy::LocalOnly).await;
+    let rule = PrivacyRule::new(MediaPrivacy::LocalOnly, false);
+    let fixture = Fixture::with_privacy(false, vec![], rule).await;
     let started = fixture
         .call("direct", "colliculus.eval_start", fixture.start_params())
         .await;
@@ -565,7 +564,34 @@ async fn biased_evaluation_requires_a_nonempty_single_line_bias_file() {
 }
 
 #[tokio::test]
-async fn eval_bias_reaches_engine_with_remote_bias_disabled_and_respects_limit() {
+async fn a_comparison_with_names_is_refused_while_the_person_sends_no_spelling_hints() {
+    let rule = PrivacyRule::new(MediaPrivacy::RemoteAllowed, false);
+    let fixture = Fixture::with_privacy(false, vec![], rule).await;
+    std::fs::write(fixture.directory.path().join("bias.txt"), "Juniper\n").unwrap();
+    let mut params = fixture.start_params();
+    params["bias"] = json!(true);
+    let started = fixture
+        .call("direct", "colliculus.eval_start", params)
+        .await;
+    assert_eq!(started.unwrap_err(), "eval_names_not_allowed");
+    assert!(!fixture.directory.path().join("results.tsv").exists());
+    assert!(fixture.peer.calls().is_empty());
+    fixture.handler.shutdown().await.unwrap();
+}
+
+/// A program that anybody can install must not pay for a comparison at the word of any
+/// local program.
+#[test]
+fn released_programs_are_built_without_the_comparison() {
+    let manifest = include_str!("../../Cargo.toml");
+    assert!(manifest.lines().any(|line| line.trim() == "default = []"));
+    let release = include_str!("../../../../scripts/release-build.sh");
+    assert!(release.contains("--bin ck-colliculus"));
+    assert!(!release.contains("features"));
+}
+
+#[tokio::test]
+async fn eval_bias_reaches_the_engine_and_respects_its_limit() {
     let fixture = Fixture::new(false).await;
     std::fs::write(
         fixture.directory.path().join("bias.txt"),
@@ -632,7 +658,8 @@ async fn eval_bias_reaches_engine_with_remote_bias_disabled_and_respects_limit()
 
 #[tokio::test]
 async fn wire_bias_stays_blocked_with_forwarding_off() {
-    let fixture = Fixture::new(false).await;
+    let rule = PrivacyRule::new(MediaPrivacy::RemoteAllowed, false);
+    let fixture = Fixture::with_privacy(false, vec![], rule).await;
     let audio = wav();
     let answer = fixture
         .call(

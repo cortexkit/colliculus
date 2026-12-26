@@ -123,6 +123,7 @@ impl Fal {
             )
         })?;
         let mut vendor_id = None;
+        let mut done = false;
         let outcome = async {
             let reply = self
                 .queue(
@@ -138,6 +139,8 @@ impl Fal {
                 .pointer(generation.result_url)
                 .and_then(Value::as_str)
                 .ok_or_else(|| failure(Outcome::MalformedReply))?;
+            // The generation is billed even if the separate download fails.
+            done = true;
             let bytes = polled::answer(self.poll_interval, self.timeout, || {
                 self.download(url, generation.mime, generation.cap)
             })
@@ -151,7 +154,7 @@ impl Fal {
             output.ok_or_else(|| failure(Outcome::MalformedReply))
         }
         .await;
-        let measurements = outcome.is_ok().then(|| vec![generation.measurement]);
+        let measurements = done.then(|| vec![generation.measurement]);
         let mut report = EngineReport::new(
             outcome,
             measurements,

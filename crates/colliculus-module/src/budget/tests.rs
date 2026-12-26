@@ -642,7 +642,9 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         Verdict::Refuse { limit: limit() }.into(),
     ]);
     let client = fake.client();
-    let mut hold = LiveHold::start(&client, priced("base")).await.unwrap();
+    let mut hold = LiveHold::start(&client, priced("base"), false)
+        .await
+        .unwrap();
     hold.check_key("fixture-credential-id").await.unwrap();
     hold.admitted(0);
     assert!(!hold.due(59_999));
@@ -685,7 +687,7 @@ async fn the_first_question_is_repeated_only_for_a_key_that_it_did_not_name() {
     ]);
     let client = fake.client();
     let first = priced("base").with_key(Some("named-key".into()));
-    let mut hold = LiveHold::start(&client, first).await.unwrap();
+    let mut hold = LiveHold::start(&client, first, false).await.unwrap();
     hold.check_key("named-key").await.unwrap();
     assert_eq!(fake.asked().len(), 1);
     hold.check_key("chosen-key").await.unwrap();

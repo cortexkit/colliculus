@@ -1,6 +1,6 @@
 use super::*;
 use colliculus_engines::engine::{
-    allows_host, legacy_descriptor, AuthDescriptor, InvalidKeyRule, KeyDescriptor,
+    allows_host, legacy_descriptor, may_carry_key, AuthDescriptor, InvalidKeyRule, KeyDescriptor,
 };
 use futures_util::Stream;
 use std::pin::Pin;
@@ -85,6 +85,13 @@ pub struct EffectiveKey {
 }
 
 impl EffectiveKey {
+    /// Whether the key may be sent to this address.
+    pub fn allows_url(&self, url: &str) -> bool {
+        reqwest::Url::parse(url).is_ok_and(|url| {
+            may_carry_key(&url) && url.host_str().is_some_and(|host| self.allows_host(host))
+        })
+    }
+
     pub fn allows_host(&self, host: &str) -> bool {
         allows_host(&self.hosts, host)
     }

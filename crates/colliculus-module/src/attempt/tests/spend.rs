@@ -246,7 +246,13 @@ async fn only_matching_pending_batch_retries_reuse_the_budget_id() {
     let f = fixture(engine.clone(), &fake, false).await;
     let original = request();
     let mut changed = original.clone();
-    changed.deadline_ms = Some(5_000);
+    let JobInput::Transcribe(input) = &mut changed.input else {
+        panic!("expected a recording");
+    };
+    let mut other = wav();
+    *other.last_mut().unwrap() = 1;
+    input.audio.sha256 = format!("{:x}", Sha256::digest(&other));
+    input.audio.data = Some(STANDARD.encode(other));
     for req in [original.clone(), changed.clone(), changed] {
         assert_eq!(
             f.services.jobs.submit("alice", req).await.unwrap_err().code,

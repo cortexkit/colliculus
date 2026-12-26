@@ -316,6 +316,8 @@ async fn refuses_foreign_result_media_before_send() {
         3,
         "no download request may be sent"
     );
+    // The speech was made, and is billed whether or not it can be fetched.
+    assert_eq!(report.measurements.map(|made| made.len()), Some(1));
     assert!(matches!(
         report.outcome,
         Err(EngineFailure::Classified {

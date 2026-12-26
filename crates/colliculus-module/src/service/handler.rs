@@ -15,8 +15,9 @@ use colliculus_core::{
     objects::{ObjectService, UploadAppendHead},
     usage::UsageService,
 };
+#[cfg(feature = "operator-eval")]
+use cortexkit_role_media::describe::Kind;
 use cortexkit_role_media::{
-    describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
     usage::UsageDevice,
 };
@@ -90,6 +91,7 @@ struct State {
     bus: OnceLock<Arc<crate::peers::bus::BusSession>>,
     changed: tokio::sync::Notify,
     media_changed: tokio::sync::Notify,
+    #[cfg(feature = "operator-eval")]
     evaluator: crate::eval::Evaluator,
 }
 
@@ -277,6 +279,7 @@ impl Handler {
             bus: OnceLock::new(),
             changed: tokio::sync::Notify::new(),
             media_changed: tokio::sync::Notify::new(),
+            #[cfg(feature = "operator-eval")]
             evaluator: crate::eval::Evaluator::default(),
         }))
     }
@@ -743,6 +746,7 @@ impl Handler {
         self.0.ready.store(false, Ordering::Release);
         self.stop_background();
         let services = &self.0.services;
+        #[cfg(feature = "operator-eval")]
         self.0.evaluator.shutdown().await;
         if let Some(streams) = &services.streams {
             streams.shutdown().await;
@@ -1048,9 +1052,11 @@ impl Handler {
                     Err(crate::realtime::unsupported())
                 }
             }
+            #[cfg(feature = "operator-eval")]
             "colliculus.eval_start" | "colliculus.eval_status" => {
-                // The daemon maps an authenticated local operator to Direct.
-                // Reserved modules and agents never inherit filesystem access.
+                // `direct` is any program of this user that can read the daemon's
+                // connection key. It doesn't prove that a person asks. Modules and
+                // other devices never get at files by way of a path they name.
                 if principal != "direct" {
                     return Err(crate::eval::refusal("not_allowed"));
                 }
@@ -1186,7 +1192,12 @@ impl Handler {
     ) -> Result<crate::realtime::StreamCall, Refusal> {
         crate::realtime::check_local(principal, scope)?;
         if let Some(streams) = &self.0.services.streams {
-            streams.open(principal, request, &self.0.realtime_lane)
+            streams.open(
+                principal,
+                request,
+                &self.0.realtime_lane,
+                crate::budget::attribution(scope),
+            )
         } else {
             check_id(&request.stream_id, "stream_id")?;
             let _permit = self.0.realtime_lane.acquire()?;
@@ -1517,7 +1528,11 @@ impl ModuleHandler for Handler {
         let principal = match &req.principal {
             Some(Principal::Reserved { module_id }) => format!("reserved:{module_id}"),
             Some(Principal::Direct) => "direct".into(),
-            Some(Principal::Unverified) => "unverified".into(),
+            // Nothing says who this is. All such callers would share one name, and with
+            // it each other's jobs.
+            Some(Principal::Unverified) => {
+                return BindDecision::reject("not_admitted", "caller principal is unverified")
+            }
             None => return BindDecision::reject("not_admitted", "caller principal is absent"),
         };
         self.0.principals.lock().unwrap().insert(

@@ -165,14 +165,15 @@ impl Witness {
         };
         self.written = read(path);
         let mark = Mark::of(conn)?;
-        if let Some(written) = &self.written {
-            if written.id != mark.id {
-                // Another store ran here last, or this one before it got its
-                // present id: a copy that is put back a second time still has the
-                // id that was replaced the first time.
+        match &self.written {
+            // Another store ran here last, or this one before it got its present
+            // id: if a person puts the same backup of the store in its place a
+            // second time, it still has the id that was replaced the first time.
+            Some(written) if written.id != mark.id => {
                 void_unfinished(conn, Void::Elsewhere)?;
                 tracing::warn!("another usage store ran here last; ending unfinished work");
-            } else if written.is_ahead_of(&mark) {
+            }
+            Some(written) if written.is_ahead_of(&mark) => {
                 // Commit the new identity before publishing it to the witness.
                 // The next start compares equal ids again, so the finding itself
                 // has to be saved too, for a stop before recovery acts on it.
@@ -188,6 +189,17 @@ impl Witness {
                     "usage store rolled back; rotated feed identity"
                 );
             }
+            Some(_) => {}
+            // The mark gets the number of a paid attempt before anything is sent. If a
+            // store has such a number and no mark, only the store may have been moved
+            // here, and it can be older than the one that ran last.
+            None if mark.paid_attempts > Some(0) => {
+                void_unfinished(conn, Void::Elsewhere)?;
+                tracing::warn!(
+                    "the usage mark beside the store is missing or unreadable; ending unfinished work"
+                );
+            }
+            None => {}
         }
         Ok(())
     }

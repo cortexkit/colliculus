@@ -60,7 +60,7 @@ const UNEXPECTED_VERDICT_MESSAGE: &str =
 /// tell a missing owner from a refusal or an unreadable answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unanswered {
-    /// The catalog confirmed there is no installed owner.
+    /// Every list of modules was read, and none has an installed owner.
     NotInstalled,
     /// No owner reachable, or the call failed in transport.
     Unavailable,
@@ -90,6 +90,8 @@ impl Unanswered {
 
 #[async_trait]
 pub trait Owner: Send + Sync {
+    /// `Ok(false)` lets a Fonso's order go ahead without an approval, so an owner that
+    /// may only be stopped or still starting has to count as installed, or as an error.
     async fn installed(&self) -> Result<bool, Unanswered> {
         Ok(true)
     }
@@ -464,6 +466,10 @@ impl SpendCheck {
     /// The same question about the key that routing has chosen, or `None` if it
     /// named that key already. It keeps its id: the owner then checks only the
     /// key's limits. Under a new id it would place a second hold.
+    ///
+    /// The owner never answers this question with an approval card. As it names a key,
+    /// the owner only allows it or refuses it, so no card has to be remembered here for
+    /// a later attempt.
     pub(crate) fn for_key(&self, credential_id: &str) -> Option<Self> {
         (self.credential_id.as_deref() != Some(credential_id))
             .then(|| self.clone().with_key(Some(credential_id.to_owned())))

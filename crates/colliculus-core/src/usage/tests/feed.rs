@@ -545,6 +545,44 @@ async fn missing_unreadable_or_stale_witness_does_not_rotate() {
 }
 
 #[tokio::test]
+async fn a_paid_store_without_its_mark_counts_as_an_older_copy_once() {
+    for (local, mark, old) in [
+        (false, None, true),
+        (false, Some("broken"), true),
+        // Nothing was ever paid for in this store.
+        (true, None, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("media.sqlite");
+        let f = open(&path);
+        f.usage.startup().await.unwrap();
+        f.seed("under-way", local, "running");
+        f.usage
+            .attempt_started("alice", "under-way", 1, 12)
+            .await
+            .unwrap();
+        drop(f);
+        let witness = directory.path().join(WITNESS);
+        match mark {
+            Some(bytes) => fs::write(&witness, bytes).unwrap(),
+            None => fs::remove_file(&witness).unwrap(),
+        }
+
+        let restarted = open(&path);
+        restarted.usage.startup().await.unwrap();
+        let void = restarted.store.lock().unwrap().unfinished_is_void();
+        assert_eq!(void.unwrap(), old.then_some(Void::Elsewhere));
+        restarted.usage.recovery_finished().await.unwrap();
+        drop(restarted);
+        // The start wrote the mark again, so the next one is an ordinary one.
+        let restarted = open(&path);
+        restarted.usage.startup().await.unwrap();
+        let void = restarted.store.lock().unwrap().unfinished_is_void();
+        assert_eq!(void.unwrap(), None);
+    }
+}
+
+#[tokio::test]
 async fn lagging_same_id_witness_does_not_rotate() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("media.sqlite");

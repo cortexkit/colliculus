@@ -202,7 +202,7 @@ async fn start(
     minute: Option<u64>,
 ) -> Result<LiveHold, Refusal> {
     let scope = Attribution::default();
-    let key = PendingKey::new("fixture", "reader", "call", &"same request", &scope).unwrap();
+    let key = PendingKey::live("fixture", "reader", None, "model").unwrap();
     let check = scope.request(colliculus_core::budget::mint_request_id(), minute, None);
     let clock: &dyn Clock = &SystemClock;
     key.start_live(store, clock, client, check).await
@@ -260,7 +260,7 @@ async fn live_work_repeats_its_first_question_and_extends_at_the_current_price()
 #[tokio::test]
 async fn an_unpriced_minute_extends_a_hold_placed_without_an_estimate() {
     let fake = Fake::new([hold("live-hold"), hold("live-hold")]).taking_unpriced();
-    let mut live = LiveHold::start(&fake.client(), unknown("base"))
+    let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
         .await
         .unwrap();
     live.extend(60_000).await.unwrap();
@@ -289,7 +289,9 @@ async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with
         let lines = Lines::default();
         let _logs =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
-        let mut live = LiveHold::start(&client, unknown("base")).await.unwrap();
+        let mut live = LiveHold::start(&client, unknown("base"), false)
+            .await
+            .unwrap();
         assert!(live.extend(60_000).await.unwrap().is_none());
         released(&fake, &[]).await;
         live.extend(120_000).await.unwrap();
@@ -323,7 +325,7 @@ async fn the_last_minutes_own_hold_is_released_with_the_work() {
     for dropped in [false, true] {
         let fake = Fake::new([hold("live-hold"), hold("minute")]);
         *fake.capabilities.lock().unwrap() = vec![UNPRICED];
-        let mut live = LiveHold::start(&fake.client(), unknown("base"))
+        let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
             .await
             .unwrap();
         live.extend(60_000).await.unwrap();

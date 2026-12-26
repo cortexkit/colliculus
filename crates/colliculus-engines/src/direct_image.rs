@@ -255,16 +255,17 @@ pub(crate) fn request_id(value: &Value, credential: &EngineCredential) -> Option
     Some(id.to_owned())
 }
 
+/// `done` if the provider said that the image was made.
 pub(crate) fn report(
     request: &EngineRequest,
     family: Family,
+    done: bool,
     result: Result<MediaValue, EngineFailure>,
     vendor_id: Option<String>,
 ) -> EngineReport {
-    // Both endpoints produce one image for this request and bill per image.
-    let measurements = result
-        .is_ok()
-        .then(|| vec![billed(MeasurementRole::OutputImage, Unit::Image, 1)]);
+    // Both endpoints produce one image for this request and bill per image, also if
+    // the separate download fails.
+    let measurements = done.then(|| vec![billed(MeasurementRole::OutputImage, Unit::Image, 1)]);
     let mut report = EngineReport::new(
         result.map(|image| JobOutput::Image(ImageOutput::new(vec![image]))),
         measurements,

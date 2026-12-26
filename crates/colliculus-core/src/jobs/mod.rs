@@ -129,6 +129,12 @@ pub trait JobService: Send + Sync {
     fn check_privacy(&self, _kind: &Kind, _local: bool) -> Result<(), Refusal> {
         Err(not_implemented("jobs.check_privacy"))
     }
+    /// Whether the person lets spelling hints go to a cloud engine with this kind of
+    /// media. A job leaves them out by itself where they aren't allowed. A caller asks
+    /// if its work means nothing without them.
+    fn allows_names(&self, _kind: &Kind) -> bool {
+        false
+    }
     /// How many jobs wait and run. This never waits for the store, the admission gate
     /// or a lane, because the daemon takes a late answer for a module that hangs.
     fn health(&self) -> LaneHealth {

@@ -62,8 +62,9 @@ pub trait ContextService: Send + Sync {
         Err(not_implemented("context.for_agent"))
     }
     /// The spelling hints for work that this module does for an agent, best first:
-    /// the terms that `for_agent` gives an app for a voice message to it. No
-    /// reader is admitted, because nothing leaves this module here.
+    /// the terms that `for_agent` gives an app for a voice message to it. They
+    /// are private names, and they go to the provider with the recording. The caller has
+    /// to check first that the person allows this for the engine it uses.
     async fn spelling_hints(&self, _agent_id: &str) -> Result<Vec<BiasTerm>, Refusal> {
         Err(not_implemented("context.spelling_hints"))
     }

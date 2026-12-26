@@ -1,8 +1,11 @@
 # Operator speech reference evaluation
 
-Evaluation runs inside the normal colliculus service. Do not swap binaries,
-edit the daemon entry, stop phone service, or supply credential ids. This is
-**live, billable** work; no live run starts during builds or gates.
+Evaluation is a tool for the owner of this module. It pays for every recording
+without an approval card, and any program of the same user can start it. So
+released programs don't have it: build `ck-colliculus` with
+`--features operator-eval` to get it. In such a build, evaluation runs inside the
+normal service; there is no need to edit the daemon entry or supply credential
+ids. This is **live, billable** work; no live run starts during builds or gates.
 
 ## Start once, then poll
 
@@ -13,7 +16,8 @@ Use the daemon's local management caller to send this request to colliculus:
 ```
 
 Only the daemon's `Principal::Direct` caller is admitted (the handler names it
-`direct`), representing the local operator. Reserved modules, including
+`direct`). That is any local program that can read the daemon's connection key;
+it doesn't prove that a person asks. Reserved modules, including
 Callosum, agents, and unverified callers receive `not_allowed` for both eval
 operations. These are module management operations, not media role operations.
 
@@ -79,9 +83,9 @@ clips (20 phrases × 5 voices). Transcription uses English.
 
 With `bias: true`, `bias.txt` must contain one comma-separated line of terms.
 Terms are trimmed, empty entries are dropped, and each term has weight 1.0.
-A missing file or no remaining terms receives `eval_invalid_set`. Operator
-evaluation can send these terms regardless of the feature's `bias_remote` setting
-so that the operator can compare runs with and without names. While the
+A missing file or no remaining terms receives `eval_invalid_set`. While the
+feature's `bias_remote` setting is off, `bias: true` receives
+`eval_names_not_allowed`: these names go to cloud engines like any others. While the
 feature's `media` setting is `local_only`, `colliculus.eval_start` receives
 `privacy_local_only`, because every evaluated engine runs in the cloud. Jobs submitted
 through `media.submit` send audio and names to local engines, and to cloud

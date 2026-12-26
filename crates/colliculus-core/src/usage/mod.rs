@@ -23,6 +23,9 @@ pub fn migrations() -> &'static [Migration] {
     service::MIGRATIONS
 }
 
+/// The module id of Spending Tracker.
+pub const SPENDING_TRACKER: &str = "astrocyte";
+
 #[async_trait]
 pub trait UsageReaderPresence: Send + Sync {
     /// Returns `Some(false)` only for confirmed absence; `None` means unknown.

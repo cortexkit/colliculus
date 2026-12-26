@@ -870,6 +870,35 @@ async fn offer_refusals_hold_nothing_and_leave_the_call_id_free() {
 }
 
 #[tokio::test]
+async fn an_approval_counts_for_the_next_attempt_at_the_call() {
+    let pending = |card: &str| Verdict::Pending {
+        limit: limit(),
+        card_id: card.into(),
+    };
+    let f = LiveFixture::new(BudgetFake::new([
+        pending("fixture-card"),
+        pending("other-card"),
+        allow(),
+    ]));
+    let mut first = request(Some(OTHER_OFFER));
+    first.call_id = "first-attempt".into();
+    first.decision_id = "first-decision".into();
+    let error = f.token(first.clone()).await.unwrap_err();
+    assert_eq!(error.detail.members["card_id"], "fixture-card");
+    // A call to another Fonso isn't what the card asks about.
+    first.agent_id = "other-agent".into();
+    let error = f.token(first).await.unwrap_err();
+    assert_eq!(error.detail.members["card_id"], "other-card");
+
+    // An app starts every attempt with a new id, offer and decision.
+    f.token(request(Some(OFFER))).await.unwrap();
+    let asked = f.budget.asked();
+    assert_eq!(asked[2]["request_id"], asked[0]["request_id"]);
+    assert_ne!(asked[1]["request_id"], asked[0]["request_id"]);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test]
 async fn refused_spend_fork_slot_or_admission_creates_no_session() {
     // Spend limit: no fork, no admission.
     let f = LiveFixture::new(BudgetFake::new([Verdict::Pending {

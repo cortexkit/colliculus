@@ -86,12 +86,11 @@ impl Calls {
         Ok(if self.budget.enabled() {
             // Two overlapping mints must not both consume one card approval.
             let _gate = self.token_budget_gate.lock().await;
-            let pending = PendingKey::new(
+            let pending = PendingKey::live(
                 "realtime.token",
                 principal,
-                &request.call_id,
-                request,
-                attribution,
+                Some(&request.agent_id),
+                &request.model,
             )?;
             let check = attribution
                 .request(

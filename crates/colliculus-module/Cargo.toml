@@ -14,8 +14,16 @@ path = "src/main.rs"
 name = "doctor_conformance"
 harness = false
 
+[[test]]
+name = "operator_eval"
+required-features = ["operator-eval"]
+
 [features]
 default = []
+# A tool for the owner of this module: it compares cloud speech engines, and pays for
+# every recording without an approval card. Any program of the same user could start it,
+# so released programs are built without it.
+operator-eval = []
 test-fakes = ["dep:cortexkit-role-media-conformance", "colliculus-engines/test-fakes"]
 
 [dependencies]

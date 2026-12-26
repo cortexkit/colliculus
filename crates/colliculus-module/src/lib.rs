@@ -8,6 +8,7 @@ pub mod context;
 pub mod describe;
 #[doc(hidden)]
 pub mod doctor;
+#[cfg(feature = "operator-eval")]
 pub mod eval;
 mod logging;
 pub mod peers;

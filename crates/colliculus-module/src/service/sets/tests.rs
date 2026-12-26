@@ -1391,6 +1391,12 @@ async fn decommissioned_engine_is_undeclared_refused_and_restored() {
 /// post-install check sees why an engine is missing without reading the store.
 #[tokio::test]
 async fn health_names_each_undeclared_engine_and_why() {
+    for address in [None, Some("http://api.openai.com/v1")] {
+        health_names_an_engine_without_a_usable_address(address).await;
+    }
+}
+
+async fn health_names_an_engine_without_a_usable_address(address: Option<&str>) {
     let f = Fixture::new();
     f.keys(vec![key("openai"), key("google")]);
     let (openai, google) = (&f.rows[0], &f.rows[1]);
@@ -1398,7 +1404,7 @@ async fn health_names_each_undeclared_engine_and_why() {
     let CatalogValue::Entry(entry) = &mut no_base.value else {
         unreachable!()
     };
-    entry.wire_api = None;
+    entry.wire_api = address.map(str::to_owned);
     f.source
         .set(&openai.engine.provider, &openai.engine.model, no_base);
     f.source.set(
@@ -1416,7 +1422,7 @@ async fn health_names_each_undeclared_engine_and_why() {
     assert_eq!(
         f.sets.snapshot().unwrap().unavailable,
         vec![
-            (id(openai), "catalog serves no wire.api"),
+            (id(openai), "catalog serves no https wire.api"),
             (id(google), "catalog has no such model"),
         ]
     );
@@ -1424,7 +1430,7 @@ async fn health_names_each_undeclared_engine_and_why() {
     assert!(detail.contains("0 engines declared"), "{detail}");
     assert!(
         detail.contains(&format!(
-            "{} unavailable: catalog serves no wire.api",
+            "{} unavailable: catalog serves no https wire.api",
             id(openai)
         )),
         "{detail}"

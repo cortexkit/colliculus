@@ -66,6 +66,12 @@ impl MediaRules {
         Ok(())
     }
 
+    /// Whether spelling hints may go to a cloud engine with this kind of media.
+    pub fn allows_names(&self, kind: &Kind) -> bool {
+        let rules = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        rule_for(&rules, kind).bias_remote
+    }
+
     /// Set one kind's rule, or remove it, for every holder of these rules.
     /// Only tests and the conformance kit do this.
     pub fn set(&self, kind: Kind, rule: Option<PrivacyRule>) {

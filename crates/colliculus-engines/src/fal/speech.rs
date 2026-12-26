@@ -54,6 +54,7 @@ impl Fal {
             "output_format": "url"
         });
         let mut vendor_id = None;
+        let mut done = false;
         let outcome = async {
             let reply = self
                 .queue(
@@ -69,6 +70,8 @@ impl Fal {
                 .pointer("/audio/url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| failure(Outcome::MalformedReply))?;
+            // The speech is billed even if the separate download fails.
+            done = true;
             let bytes = polled::answer(self.poll_interval, self.timeout, || {
                 self.download(url, &input.format, SPEECH_BYTES)
             })
@@ -78,7 +81,7 @@ impl Fal {
             )))
         }
         .await;
-        let measurements = outcome.is_ok().then(|| {
+        let measurements = done.then(|| {
             vec![Measurement::new(
                 MeasurementRole::Input,
                 Unit::Character,

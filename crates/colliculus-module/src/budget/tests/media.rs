@@ -66,6 +66,74 @@ fn transcription(row: &EngineRow, language: Option<&str>, names: bool) -> Submit
     job(row, input)
 }
 
+/// The answer to a Fonso's order while nothing in the catalog provides a budget, with
+/// what the catalog and the supervisor list otherwise.
+async fn order_without_a_provider(
+    catalog: Result<Value, PeerError>,
+    supervisor: Result<Value, PeerError>,
+) -> Unanswered {
+    use crate::{context::UsageReaderCatalog, peers::fake::RecordingContextInputs};
+    use cortexkit_role_budget::{MediaKind, MediaSpend, MediaUse};
+
+    struct NoProvider;
+    #[async_trait]
+    impl CapabilityDirectory for NoProvider {
+        async fn modules(&self, _: &str) -> Result<Vec<String>, PeerError> {
+            Ok(vec![])
+        }
+        async fn installed(&self, capability: &str) -> Result<bool, PeerError> {
+            assert_eq!(capability, CONTRACT);
+            Ok(false)
+        }
+    }
+    let connect = || {
+        Arc::new(CapabilityTransport::over_peer(
+            CONTRACT,
+            Arc::new(NoProvider),
+            Fake::new(Vec::<Verdict>::new()),
+            MEDIA_BOUND,
+        ))
+    };
+    let lists = RecordingContextInputs::new();
+    lists.script("catalog_list", vec![catalog]);
+    lists.script("supervisor_list", vec![supervisor]);
+    let budget = Budget::new(Arc::new(SpendingTracker {
+        transport: connect(),
+        media: Some(connect()),
+        presence: Arc::new(UsageReaderCatalog(Arc::new(lists))),
+    }));
+    let request = VerdictRequest::new("fixture-order", cortexkit_role_budget::Kind::Media, 10)
+        .with_agent_id("fixture-agent")
+        .with_media(MediaSpend::new(
+            MediaKind::Image,
+            MediaUse::Alfonso,
+            "fixture-provider",
+            "fixture-model",
+            "one image",
+        ));
+    budget.media_verdict(request).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn the_tracker_counts_as_not_installed_only_if_no_list_has_it() {
+    let list = |ids: &[&str]| {
+        let modules: Vec<_> = ids.iter().map(|id| json!({"module_id": id})).collect();
+        Ok(json!({"modules": modules}))
+    };
+    for (catalog, supervisor) in [
+        // It has just been started, and its entry doesn't say yet what it provides.
+        (list(&["astrocyte"]), list(&[])),
+        (list(&["other"]), list(&["other", "astrocyte"])),
+        (list(&[]), Err(PeerError::Unavailable)),
+        (Err(PeerError::Unavailable), list(&[])),
+    ] {
+        let answer = order_without_a_provider(catalog, supervisor).await;
+        assert_eq!(answer, Unanswered::Unavailable);
+    }
+    let answer = order_without_a_provider(list(&["other"]), list(&["other"])).await;
+    assert_eq!(answer, Unanswered::NotInstalled);
+}
+
 #[tokio::test]
 async fn estimates_recorded_deepgram_variants() {
     let row = row("deepgram", "nova-3", Kind::Transcribe);

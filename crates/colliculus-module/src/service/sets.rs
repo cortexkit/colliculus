@@ -9,7 +9,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use colliculus_core::{jobs::EngineBinding, usage::trials::Trial};
-use colliculus_engines::rows::{request_url, EngineRow};
+use colliculus_engines::{
+    engine::may_carry_key,
+    rows::{request_url, EngineRow},
+};
 use cortexkit_role_media::{
     describe::{Engine, Kind},
     errors::{Refusal, RefusalClass, RefusalDetail},
@@ -363,13 +366,18 @@ impl EngineSets {
                 continue;
             }
             let Some(base) = entry.wire_api else {
-                skip("catalog serves no wire.api");
+                skip(NO_HTTPS_ADDRESS);
                 continue;
             };
             let Ok(url) = reqwest::Url::parse(&request_url(&base, row)) else {
                 skip("catalog wire.api is not a valid URL");
                 continue;
             };
+            // A copy that an older version saved can still hold such an address.
+            if !may_carry_key(&url) {
+                skip(NO_HTTPS_ADDRESS);
+                continue;
+            }
             let catalog_provider = row.engine.provider.as_str();
             let account_provider = url.host_str().and_then(|host| {
                 inventory
@@ -573,6 +581,7 @@ impl EngineSets {
 
 /// Why an engine isn't offered whose replies this version can't read.
 pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and nothing on this computer shows that it ever gave a result; it is off until Voice and Media is updated";
+const NO_HTTPS_ADDRESS: &str = "catalog serves no https wire.api";
 const WITHDRAWN: &str = "model catalog withdrawn";
 const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
 

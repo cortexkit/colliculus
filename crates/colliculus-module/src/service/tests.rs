@@ -874,6 +874,31 @@ async fn health_reports_a_stale_usage_witness_without_removing_readiness() {
 }
 
 #[tokio::test]
+async fn a_caller_that_nobody_vouches_for_gets_no_route() {
+    use subc_client_rs::{RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+
+    let handler = fake_handler();
+    handler.recover().await.unwrap();
+    for (principal, admitted) in [
+        (Some(Principal::Direct), true),
+        (Some(Principal::Unverified), false),
+        (None, false),
+    ] {
+        let mut request = RouteBindRequest::new(
+            RouteHandle::detached(7, 1),
+            RouteTarget::ManagementSurface {
+                module_id: "colliculus".into(),
+            },
+            BindIdentity::new("fixture", "media"),
+        );
+        request.principal = principal;
+        let decision = format!("{:?}", handler.on_bind(&request).await);
+        assert_eq!(!decision.contains("not_admitted"), admitted, "{decision}");
+    }
+}
+
+#[tokio::test]
 async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
     for (index, hook) in OWNER_HOOKS.iter().enumerate() {
         let recording = Arc::new(Recording::default());

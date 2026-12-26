@@ -115,7 +115,7 @@ async fn ideogram_refuses_a_foreign_result_host_before_send() {
         2,
         "the result download must not be sent"
     );
-    assert_failure(report, Outcome::MalformedReply, None);
+    assert_lost_image(report, Outcome::MalformedReply);
 }
 
 #[tokio::test]
@@ -136,7 +136,7 @@ async fn ideogram_rejects_an_invalid_png_even_with_the_expected_content_type() {
         .run(job(input()))
         .await
         .unwrap();
-    assert_failure(report, Outcome::MalformedReply, None);
+    assert_lost_image(report, Outcome::MalformedReply);
 }
 
 #[tokio::test]

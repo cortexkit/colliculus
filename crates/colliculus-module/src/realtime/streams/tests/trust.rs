@@ -25,7 +25,10 @@ fn usage_entries(f: &Fixture) -> i64 {
 async fn a_withdrawal_refuses_a_new_dictation_at_every_step_before_the_connection() {
     let (f, fake) = fixture();
     f.trust.withdraw();
-    let Err(error) = f.streams.open("direct", f.request(), &f.lane) else {
+    let Err(error) = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+    else {
         panic!("a withdrawn catalog names no usable address");
     };
     assert_eq!(error.detail.members["reason"], "catalog_withdrawn");
@@ -33,7 +36,10 @@ async fn a_withdrawal_refuses_a_new_dictation_at_every_step_before_the_connectio
 
     for during_key_read in [false, true] {
         let (f, fake) = fixture();
-        let mut call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+        let mut call = f
+            .streams
+            .open("direct", f.request(), &f.lane, Attribution::default())
+            .unwrap();
         let trust = f.trust.clone();
         if during_key_read {
             *f.peers.on_vault_read.lock().unwrap() = Some(Box::new(move || trust.withdraw()));

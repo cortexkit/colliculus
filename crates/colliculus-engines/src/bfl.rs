@@ -160,6 +160,7 @@ impl Bfl {
         job: &Reference,
         mime: &str,
         credential: &EngineCredential,
+        done: &mut bool,
     ) -> Result<JobOutput, EngineFailure> {
         let url = polled::until_over(
             self.poll_interval,
@@ -185,6 +186,7 @@ impl Bfl {
             },
         )
         .await?;
+        *done = true;
         let bytes = polled::answer(self.poll_interval, self.http.timeout, || {
             self.http.download_bytes(&url, delivery_host, failure)
         })
@@ -206,6 +208,7 @@ impl Engine for Bfl {
         };
         let (body, mime) = generation(input)?;
         let mut vendor_id = None;
+        let mut done = false;
         let outcome = async {
             let credential = request.credential.as_ref().ok_or_else(scope_mismatch)?;
             let vendor_job = request.vendor_job.as_ref();
@@ -215,14 +218,13 @@ impl Engine for Bfl {
             };
             vendor_id.clone_from(&job.id);
             job.save(vendor_job, credential.expose());
-            self.finish(&job, mime, credential).await
+            self.finish(&job, mime, credential, &mut done).await
         }
         .await;
         // BFL's cost field is credits (which can include discounts), not an
-        // image count. Each successful generation is billed for one image.
-        let measurements = outcome
-            .is_ok()
-            .then(|| vec![billed(MeasurementRole::OutputImage, Unit::Image, 1)]);
+        // image count. Each finished generation is billed for one image, also if the
+        // separate download fails.
+        let measurements = done.then(|| vec![billed(MeasurementRole::OutputImage, Unit::Image, 1)]);
         let mut report = EngineReport::new(
             outcome,
             measurements,

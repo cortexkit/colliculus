@@ -298,7 +298,7 @@ impl JobReaders for UnfinishedTasks {
                     RefusalDetail::new(RefusalClass::Transient),
                 )
             })?;
-        // A task whose record can't be read never runs again.
+        // This version never runs a task whose record it can't read.
         Ok(records
             .iter()
             .filter_map(|record| serde_json::from_str::<Task>(record).ok())
@@ -329,7 +329,7 @@ fn encode(task: &Task) -> Result<String, Code> {
     serde_json::to_string(&record).map_err(|_| Code::TaskUnavailable)
 }
 
-/// A stored record that this version can't read. The task never runs again.
+/// A stored record that this version can't read, so it never runs the task.
 pub(super) struct Unreadable;
 
 type Row = (String, Result<Task, Unreadable>);

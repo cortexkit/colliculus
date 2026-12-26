@@ -1,12 +1,12 @@
 use colliculus_core::budget;
 use cortexkit_role_media::errors::{Failure, RefusalClass};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use subc_protocol::ErrorBody;
 
 macro_rules! codes {
     ($($name:ident => ($code:literal, $message:expr, $retry:literal)),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
         pub(crate) enum Code { $(#[serde(rename = $code)] $name),+ }
 
         impl Code {
@@ -59,6 +59,17 @@ codes! {
     TookTooLong => ("vendor_timeout", "The provider took too long, so Voice and Media stopped waiting. The provider may still charge for it. Ask before you try again.", false),
     TooLarge => ("input_too_large", "This file is too large for this model. Choose a model that takes larger files, or split the file.", false),
     TooLong => ("input_too_long", "This recording is too long for this model. Choose a model that takes longer recordings, or split the recording.", false),
+    Unknown => ("unknown", "The media task ended for a reason that this version of Voice and Media doesn't know.", false),
+}
+
+/// A task's record can hold a code that a newer version of Voice and Media wrote before
+/// the person went back to this one. The rest of the record is still good, so the task
+/// keeps its results and its place.
+impl<'de> Deserialize<'de> for Code {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Ok(Self::known(&code).unwrap_or(Self::Unknown))
+    }
 }
 
 impl Code {

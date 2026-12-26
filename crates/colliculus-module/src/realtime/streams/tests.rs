@@ -316,7 +316,10 @@ fn timed_word_splits_preserve_non_separator_whitespace_and_words() {
 async fn pending_setup_holds_and_acknowledges_only_the_bounded_audio_window() {
     let f = Fixture::new();
     f.adapter.hang_setup.store(true, Ordering::SeqCst);
-    let mut call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
     for seq in (0..8).rev() {
         tokio::time::timeout(Duration::from_millis(100), f.audio(seq))
             .await
@@ -482,7 +485,10 @@ impl Fixture {
         self.open_with(self.request()).await
     }
     async fn open_with(&self, request: StreamRequest) -> StreamCall {
-        let call = self.streams.open("direct", request, &self.lane).unwrap();
+        let call = self
+            .streams
+            .open("direct", request, &self.lane, Attribution::default())
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if self
@@ -694,7 +700,9 @@ async fn refused_opens_close_held_frames_without_consuming_the_id() {
         if refusal == "validation" {
             request.language = Some("en".into());
         }
-        let result = f.streams.open("direct", request, &f.lane);
+        let result = f
+            .streams
+            .open("direct", request, &f.lane, Attribution::default());
         match result {
             Ok(mut call) => assert!((&mut call.answer).await.unwrap().is_err()),
             Err(error) => assert!(matches!(
@@ -836,7 +844,7 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", language, &fixture.lane)
+            .open("direct", language, &fixture.lane, Attribution::default())
             .err()
             .unwrap()
             .code,
@@ -848,7 +856,7 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", bias, &fixture.lane)
+            .open("direct", bias, &fixture.lane, Attribution::default())
             .err()
             .unwrap()
             .code,
@@ -858,7 +866,12 @@ async fn validation_and_full_lane_have_no_admission_or_vendor_work() {
     assert_eq!(
         fixture
             .streams
-            .open("direct", fixture.request(), &fixture.lane)
+            .open(
+                "direct",
+                fixture.request(),
+                &fixture.lane,
+                Attribution::default()
+            )
             .err()
             .unwrap()
             .code,
@@ -980,7 +993,10 @@ async fn audio_window_holds_reordered_frames_and_waits_for_contiguous_writes() {
 async fn audio_past_the_room_during_setup_waits_for_its_answer_and_is_not_lost() {
     let f = Fixture::new();
     f.adapter.hang_setup.store(true, Ordering::SeqCst);
-    let _call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+    let _call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
     const FULL: usize = cortexkit_role_media::CHUNK_MAX as usize;
     for seq in 0..2 {
         f.sized_audio(seq, FULL).await.unwrap();
@@ -1081,7 +1097,10 @@ async fn assert_lapse(in_setup: bool, refused: Option<&str>, expected: (&str, Re
     f.peers.renewal.refused.store(usize::MAX, Ordering::SeqCst);
     f.adapter.hang_setup.store(in_setup, Ordering::SeqCst);
     let mut call = if in_setup {
-        let call = f.streams.open("direct", f.request(), &f.lane).unwrap();
+        let call = f
+            .streams
+            .open("direct", f.request(), &f.lane, Attribution::default())
+            .unwrap();
         while f.adapter.opens.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1372,7 +1391,12 @@ async fn lapsed_admission_reads_no_key_and_opens_no_vendor_session() {
         .store(true, Ordering::SeqCst);
     let mut call = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .unwrap();
     assert_eq!(
         (&mut call.answer).await.unwrap().unwrap_err().code,
@@ -1390,7 +1414,12 @@ async fn bounded_setup_releases_and_remembers_no_refused_id() {
     fixture.adapter.hang_setup.store(true, Ordering::SeqCst);
     let mut call = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .unwrap();
     assert_eq!(
         (&mut call.answer).await.unwrap().unwrap_err().code,
@@ -1479,7 +1508,12 @@ async fn restart_records_only_persisted_usage_and_releases_once() {
         assert_eq!(fixture.releases(), 1);
         assert!(fixture
             .streams
-            .open("direct", fixture.request(), &fixture.lane)
+            .open(
+                "direct",
+                fixture.request(),
+                &fixture.lane,
+                Attribution::default()
+            )
             .is_err());
     }
 }
@@ -1551,7 +1585,12 @@ async fn refreshed_unpriced_stream_refuses_even_after_its_declaration_is_removed
     .unwrap();
     let error = fixture
         .streams
-        .open("direct", fixture.request(), &fixture.lane)
+        .open(
+            "direct",
+            fixture.request(),
+            &fixture.lane,
+            Attribution::default(),
+        )
         .err()
         .unwrap();
     assert_eq!(error.code, "engine_unavailable");
