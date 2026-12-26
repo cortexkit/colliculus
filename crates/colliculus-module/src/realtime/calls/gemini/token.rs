@@ -13,7 +13,7 @@ use colliculus_engines::{
     },
     rows::Family,
 };
-use cortexkit_role_media::usage::UsageCaller;
+use cortexkit_role_media::usage::{UsageCaller, UsagePurpose};
 use cortexkit_role_routing::account::AccountPin;
 
 /// How often a call that hasn't started looks at its bound.
@@ -194,10 +194,10 @@ impl Calls {
             )
             .with_call_id(request.call_id.clone())
             .with_decision_id(request.decision_id.clone())
-            .with_caller(UsageCaller::new(
-                Some(request.agent_id.clone()),
-                input.device.clone(),
-            ))
+            .with_caller(
+                UsageCaller::new(Some(request.agent_id.clone()), input.device.clone())
+                    .with_purpose(UsagePurpose::VoiceCall),
+            )
             .with_credential_ref(admission.account.credential_id.clone())
             .with_times(now, now);
             usage.budget_request_id = hold

@@ -235,8 +235,11 @@ impl Streams {
             .with_decision_id(run.request.decision_id.clone().unwrap_or_default())
             .with_credential_ref(admission.account.credential_id.clone())
             .with_times(now, now);
-            usage.caller =
-                colliculus_core::usage::caller_attribution(run.request.agent_id.clone(), None);
+            usage.caller = colliculus_core::usage::caller_attribution(
+                run.request.agent_id.clone(),
+                None,
+                Some(cortexkit_role_media::usage::UsagePurpose::Dictation),
+            );
             usage.budget_request_id = run
                 .budget_hold
                 .as_ref()

@@ -231,6 +231,7 @@ async fn usage_page(subject: &Harness) -> (Vec<u8>, UsageRecord) {
                 assert_eq!(record.principal, PRINCIPAL);
                 assert_eq!(record.status, UsageStatus::Ended);
                 let caller = record.caller.as_ref().unwrap();
+                assert_eq!(caller.purpose.as_ref().unwrap().as_str(), "voice_call");
                 assert_eq!(caller.agent_id.as_deref(), Some(AGENT));
                 assert_eq!(caller.device.as_ref().unwrap().class, "phone");
                 break (bytes, record);
@@ -360,7 +361,7 @@ async fn token_refusals(served: &mut Served) {
 
 /// The camera was on for less time than the call was attached, so the
 /// reported time is billed as it stands.
-async fn camera_call(served: &mut Served) {
+async fn camera_call(served: &mut Served) -> UsageRecord {
     let subject = subject().await;
     mint(&subject, "camera_setup", offer("1")).await;
     subject.advance_clock(2_000).await.unwrap();
@@ -376,6 +377,15 @@ async fn camera_call(served: &mut Served) {
     served
         .astrocyte
         .push(("call_with_camera.json".into(), page));
+    record
+}
+
+pub(super) async fn voice_call_usage_record() -> UsageRecord {
+    camera_call(&mut Served {
+        phone: vec![],
+        astrocyte: vec![],
+    })
+    .await
 }
 
 /// Without a report the camera may have been on, so the record is incomplete.

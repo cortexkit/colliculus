@@ -47,7 +47,8 @@
     "call_id": "invented-call",
     "caller": {
       "agent_id": "invented-agent",
-      "device": null
+      "device": null,
+      "purpose": "voice_call"
     },
     "charge_basis": "vendor",
     "credential_ref": "fixture-credential",

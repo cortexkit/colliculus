@@ -283,11 +283,11 @@ impl JobService for ManagedJobs {
         &self,
         principal: &str,
         request: SubmitRequest,
-        device: Option<cortexkit_role_media::usage::UsageDevice>,
+        caller: Option<cortexkit_role_media::usage::UsageCaller>,
         budget: Attribution,
     ) -> Result<SubmitAnswer, Refusal> {
         self.jobs
-            .submit_from_route(principal, request, device, budget)
+            .submit_from_route(principal, request, caller, budget)
             .await
     }
     async fn status(

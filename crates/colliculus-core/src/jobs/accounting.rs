@@ -5,7 +5,7 @@ use cortexkit_role_media::{
     describe::Engine,
     errors::{truncate_failure_message, Failure, Refusal, RefusalClass},
     jobs::{JobOutput, SubmitRequest},
-    usage::UsageDevice,
+    usage::{UsageDevice, UsagePurpose},
 };
 use cortexkit_role_routing::account::AccountForAnswer;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -17,6 +17,7 @@ pub(crate) struct AccountingSnapshot {
     pub(crate) principal: String,
     pub(crate) request: SubmitRequest,
     pub(crate) caller_device: Option<UsageDevice>,
+    pub(crate) caller_purpose: Option<UsagePurpose>,
     pub(crate) engine: Engine,
     pub(crate) admission: Option<AccountForAnswer>,
     pub(crate) tool_job: bool,
@@ -33,11 +34,11 @@ pub(crate) fn accounting_snapshot_in_transaction(
 ) -> Result<AccountingSnapshot, Refusal> {
     let raw = tx.query_row(
         "SELECT principal,request,engine,admission,status,failure,deadline_at_ms,ended_at_ms,caller_device,
-                EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id FROM jobs WHERE id=?1",
+                EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),budget_request_id,caller_purpose FROM jobs WHERE id=?1",
         [job_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
-            read_optional_u64(row, 6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?, row.get(10)?)),
+            read_optional_u64(row, 6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?, row.get(10)?, row.get::<_, Option<String>>(11)?)),
     ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
@@ -48,6 +49,7 @@ pub(crate) fn accounting_snapshot_in_transaction(
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| storage())?,
+        caller_purpose: raw.11.map(UsagePurpose::new),
         engine: serde_json::from_str(&raw.2).map_err(|_| storage())?,
         admission: raw
             .3

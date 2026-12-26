@@ -25,7 +25,8 @@ const PRINCIPAL: &str = "reserved:callosum";
 const AGENT: &str = "example-agent";
 const MODEL: &str = "gpt-transcribe";
 const USAGE_READER: &str = "example-usage-reader";
-const WAV: &str = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
+pub(super) const WAV: &str =
+    "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
 const BIAS_LIMIT: usize = 1;
 
 fn directory() -> PathBuf {
@@ -350,7 +351,7 @@ async fn attributed_job(
     assert_eq!(record["status"], "done");
     assert_eq!(
         record["caller"],
-        json!({"agent_id":AGENT, "device": {
+        json!({"agent_id":AGENT, "purpose":"voice_message", "device": {
             "class":"phone", "fingerprint":"a".repeat(32), "pairing_id":"example-pairing", "name":"Example Phone"
         }})
     );

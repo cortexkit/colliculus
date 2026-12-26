@@ -1,6 +1,11 @@
 {
   "auth_method": "api_key",
   "budget_request_id": "colliculus-00000000-0000-4000-8000-000000000103",
+  "caller": {
+    "agent_id": null,
+    "device": null,
+    "purpose": "dictation"
+  },
   "charge_basis": "vendor",
   "credential_ref": "invented-credential",
   "decision_id": "invented-decision",
