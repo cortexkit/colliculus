@@ -16,8 +16,8 @@ impl UsageReaderPresence for UsageReaderCatalog {
         if lists_module(self.0.catalog_list().await.ok()?, module_id)? {
             return Some(true);
         }
-        // The catalog doesn't list stopped modules. The supervisor still lists
-        // them, including disabled modules, so only a miss in both proves absence.
+        // Not every daemon's catalog lists stopped modules. The supervisor always
+        // lists them, disabled ones too, so only a miss in both proves absence.
         lists_module(self.0.supervisor_list().await.ok()?, module_id)
     }
 }

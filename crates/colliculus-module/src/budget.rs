@@ -4,9 +4,12 @@ use crate::{
     service::routing_transport::CapabilityTransport,
 };
 use async_trait::async_trait;
-use colliculus_core::budget::{
-    unpriced_capability, Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND,
-    MEDIA_BOUND, WARM_BOUND,
+use colliculus_core::{
+    budget::{
+        unpriced_capability, Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND,
+        MEDIA_BOUND, WARM_BOUND,
+    },
+    usage::{UsageReaderPresence, SPENDING_TRACKER},
 };
 use colliculus_engines::rows::{
     compiled_rows, price_selectors,
@@ -50,9 +53,14 @@ struct SpendingTracker {
     transport: Arc<CapabilityTransport>,
     /// Carries a Fonso's media verdicts, which may take longer than others.
     media: Option<Arc<CapabilityTransport>>,
+    presence: Arc<dyn UsageReaderPresence>,
 }
 
-pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Budget {
+pub fn with_consumer(
+    consumer: Arc<SubcConsumer>,
+    mut options: CallOptions,
+    presence: Arc<dyn UsageReaderPresence>,
+) -> Budget {
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
     let connect = |options| {
@@ -69,6 +77,7 @@ pub fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> B
     Budget::new(Arc::new(SpendingTracker {
         transport: connect(options),
         media: Some(connect(media_options)),
+        presence,
     }))
 }
 
@@ -77,16 +86,23 @@ fn over(transport: CapabilityTransport) -> Budget {
     Budget::new(Arc::new(SpendingTracker {
         transport: Arc::new(transport),
         media: None,
+        presence: Arc::new(crate::context::UsageReaderCatalog(Arc::new(
+            crate::peers::fake::RecordingContextInputs::new(),
+        ))),
     }))
 }
 
 #[async_trait]
 impl Owner for SpendingTracker {
     async fn installed(&self) -> Result<bool, Unanswered> {
-        self.transport
-            .installed()
-            .await
-            .map_err(|_| Unanswered::Unavailable)
+        // What a module provides is known only once it has registered. A tracker that is
+        // stopped, or has just been started, is found by its id alone.
+        let provided = self.transport.installed().await;
+        if provided.map_err(|_| Unanswered::Unavailable)? {
+            return Ok(true);
+        }
+        let listed = self.presence.is_installed(SPENDING_TRACKER).await;
+        listed.ok_or(Unanswered::Unavailable)
     }
 
     async fn warm(&self) {

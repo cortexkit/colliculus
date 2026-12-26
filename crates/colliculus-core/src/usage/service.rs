@@ -1,4 +1,4 @@
-use super::{feed, trials, UsageReaderPresence, UsageService, RETENTION_MS};
+use super::{feed, trials, UsageReaderPresence, UsageService, RETENTION_MS, SPENDING_TRACKER};
 use crate::{
     clock::{Clock, SystemClock},
     jobs::{
@@ -24,8 +24,6 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
 };
 
-// Spending Tracker is the only module that reads and acknowledges the usage feed.
-const USAGE_READER: &str = "reserved:astrocyte";
 const PRUNE_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 const PRUNE_BATCH: usize = 1_000;
 
@@ -116,8 +114,9 @@ enum AttemptAdmission<'a> {
 }
 
 impl Usage {
+    /// Spending Tracker is the only module that reads and acknowledges the usage feed.
     pub fn for_spending_tracker(store: Arc<Mutex<Store>>) -> Self {
-        Self::new(store, USAGE_READER.into())
+        Self::new(store, format!("reserved:{SPENDING_TRACKER}"))
     }
 
     pub fn new(store: Arc<Mutex<Store>>, usage_reader: String) -> Self {
