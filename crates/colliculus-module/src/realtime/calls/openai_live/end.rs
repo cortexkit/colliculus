@@ -30,7 +30,7 @@ impl EndTranscript {
         }
     }
 
-    /// What the call's record keeps until the Fonso has it.
+    /// What the call's record keeps while the message is on its way to the Fonso.
     pub(super) fn keep(&self, usage: &UsageRecord, video_ms: Option<u64>) -> EndMessage {
         let camera = video_ms.map(|ms| ms > 0);
         let card = notice::from_call(usage, camera, &self.conversation);
@@ -98,9 +98,9 @@ impl Calls {
     }
 
     /// Closes the quick-question session, releases the spend hold and the
-    /// routing admission, ends the head-reader lease and brings the end-of-call
-    /// message to the Fonso. The usage record was written with the end. The steps
-    /// don't wait on each other's failures.
+    /// routing admission, brings the end-of-call message to the Fonso and then
+    /// ends the head-reader lease, which allowed that. The usage record was written
+    /// with the end. The steps don't wait on each other's failures.
     pub(super) fn resume_openai_live_teardown(
         self: &Arc<Self>,
         record: Record,
@@ -131,19 +131,13 @@ impl Calls {
                 service.end_openai_live_forks(&record).await;
             };
             let message = async {
-                let mut message = record.end_message.as_deref().cloned();
+                if let Some(message) = record.end_message.as_deref().cloned() {
+                    service.finish_end_message(&record, message).await;
+                }
                 if binding.lease_end_pending {
-                    // The lease is what lets the module send, so the first try goes
-                    // first. Later ones take a lease of their own.
-                    if let Some(first) = message.take() {
-                        message = service.try_end_message(&record, first, false).await;
-                    }
                     let call_id = record.usage.call_id.as_deref().unwrap_or_default();
                     service.end_lease(&binding.agent_id, call_id).await;
                     service.complete_openai_live_duty(&record, OpenaiLiveDuty::LeaseEnd);
-                }
-                if let Some(message) = message {
-                    service.follow_end_message(&record, message).await;
                 }
             };
             tokio::join!(hold, release, message);

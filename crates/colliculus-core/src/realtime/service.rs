@@ -917,9 +917,8 @@ impl RealtimeStore {
         })
     }
 
-    /// Saves how far an ended call's message got, before each send and after each
-    /// answer, so a restart goes on from there. Refused once the message's duty
-    /// is done.
+    /// Saves an ended call's message before each send, so a restart asks about that
+    /// send first. Refused once the message's duty is done.
     pub fn save_end_message(
         &self,
         record_id: &str,

@@ -447,19 +447,24 @@ impl LiveFixture {
             .count()
     }
 
-    /// The hold, the routing admission, the quick-question session and the
-    /// head-reader lease are all released, and the call slot is free. None of them
-    /// waits for the end-of-call message, which may still be under way.
+    /// The hold, the routing admission and the quick-question session are released,
+    /// and the call slot is free. The head-reader lease has ended too, unless the
+    /// end-of-call message is still under way and needs it.
     pub(super) async fn torn_down(&self) {
         until(|| {
             self.budget.releases.lock().unwrap().as_slice() == [HOLD]
                 && self.routes("run_finished") == 1
                 && self.runner_calls("session.fork_end") == 1
-                && self.input_calls("head_reader.end") == 1
                 && self.record().is_some_and(|record| {
                     let binding = live(&record);
                     let released = record.admission_released && record.forks.is_empty();
-                    released && binding.hold_id.is_none() && !binding.lease_end_pending
+                    let leases_ended = self.input_calls("head_reader.end");
+                    let lease = if record.end_message.is_some() {
+                        binding.lease_end_pending && leases_ended == 0
+                    } else {
+                        !binding.lease_end_pending && leases_ended == 1
+                    };
+                    released && binding.hold_id.is_none() && lease
                 })
         })
         .await;

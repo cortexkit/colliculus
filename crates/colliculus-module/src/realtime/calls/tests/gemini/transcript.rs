@@ -621,74 +621,61 @@ async fn later(f: &TokenFixture, ms: u64) {
     tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
-fn permit(f: &TokenFixture, tries: usize) {
-    let board = || Ok(json!({"result": {"board_seq": 2, "lanes": []}}));
-    let boards = (0..tries).map(|_| board()).collect();
-    f.f.inputs.script("head_reader.board", boards);
-    let ended = || Ok(json!({"result": {"ended": true}}));
-    let ends = (0..=tries).map(|_| ended()).collect();
-    f.f.inputs.script("head_reader.end", ends);
+/// The message was never handed to a host, for example because it restarted.
+fn dropped() -> RunnerReply {
+    RunnerReply::Answer(json!({"state":"not_delivered","reason":"handover_failed"}))
 }
 
 #[tokio::test(start_paused = true)]
-async fn gemini_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arrives() {
-    for (status, run, _) in super::super::openai_live::delegation::never_got_in() {
-        for restarts in [false, true] {
-            let (f, runner) = fixture();
-            attach(&f).await;
-            report(&f);
-            permit(&f, 2);
-            runner.script("session.send", vec![pending(), arrived()]);
-            runner.script(
-                "session.send_status",
-                vec![RunnerReply::Answer(status.clone())],
-            );
-            let runs = run.iter().cloned().map(RunnerReply::Answer);
-            runner.script("run.status", runs.collect());
-            end(&f).await;
-            later(&f, 0).await;
-            assert_eq!(sends(&runner).len(), 1);
-            // The lease has ended, and only the message keeps the call's texts.
-            assert_eq!(lease_ends(&f).len(), 1);
-            let row = f.vendor.row();
-            assert!(row.admission_released && row.forks.is_empty());
-            assert!(row.end_message.is_some());
+async fn gemini_message_that_a_restarting_host_dropped_is_sent_once_more_within_the_lease() {
+    for restarts in [false, true] {
+        let (f, runner) = fixture();
+        attach(&f).await;
+        report(&f);
+        runner.script("session.send", vec![pending(), arrived()]);
+        runner.script("session.send_status", vec![dropped(), dropped()]);
+        end(&f).await;
+        later(&f, 0).await;
+        assert_eq!(sends(&runner).len(), 1);
+        // Only the message is left, and it keeps the call's texts and its lease.
+        assert!(lease_ends(&f).is_empty());
+        let row = f.vendor.row();
+        assert!(row.admission_released && row.forks.is_empty());
+        assert!(row.end_message.is_some());
 
-            let mut calls = f.f.calls.clone();
-            if restarts {
-                calls.shutdown().await;
-                calls = restart(&f, calls.inputs.store.clone());
-                calls.recover().await.unwrap();
-            }
-            later(&f, 5_000).await;
-            assert_eq!(statuses(&runner).len(), 1);
-            later(&f, 59_999).await;
-            assert_eq!(sends(&runner).len(), 1);
-            later(&f, 1).await;
-            let sent = sends(&runner);
-            assert_eq!(sent.len(), 2);
-            let first = sent[0]["send_id"].as_str().unwrap();
-            assert!(first.ends_with("-end"));
-            assert_eq!(sent[1]["send_id"], format!("{first}-2"));
-            assert_eq!(sent[0]["prompt"], sent[1]["prompt"]);
-            assert_purged(&f.vendor.row());
-            assert!(f.vendor.row().end_message.is_none());
-            assert_eq!(lease_ends(&f).len(), 3);
-
-            later(&f, 24 * 60 * 60_000).await;
-            assert_eq!(sends(&runner).len(), 2);
+        later(&f, 5_000).await;
+        assert_eq!(statuses(&runner).len(), 1);
+        let mut calls = f.f.calls.clone();
+        if restarts {
             calls.shutdown().await;
-            f.f.calls.shutdown().await;
+            calls = restart(&f, calls.inputs.store.clone());
+            calls.recover().await.unwrap();
+            later(&f, 0).await;
+            assert_eq!(statuses(&runner).len(), 2);
         }
+        later(&f, 4_999).await;
+        assert_eq!(sends(&runner).len(), 1);
+        assert!(lease_ends(&f).is_empty());
+        later(&f, 1).await;
+        let sent = sends(&runner);
+        assert_eq!(sent.len(), 2);
+        let first = sent[0]["send_id"].as_str().unwrap();
+        assert!(first.ends_with("-end"));
+        assert_eq!(sent[1]["send_id"], format!("{first}-2"));
+        assert_eq!(sent[0]["prompt"], sent[1]["prompt"]);
+        assert_purged(&f.vendor.row());
+        assert!(f.vendor.row().end_message.is_none());
+        assert_eq!(lease_ends(&f).len(), 1);
+        calls.shutdown().await;
+        f.f.calls.shutdown().await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn gemini_message_of_unknown_fate_is_not_repeated_and_one_nobody_takes_goes_after_a_day() {
+async fn gemini_message_of_unknown_fate_is_not_repeated_and_one_nobody_confirms_is_given_up() {
     let (f, runner) = fixture();
     attach(&f).await;
     report(&f);
-    permit(&f, 1);
     let unknown = json!({"state": "active", "delivered": {"as": "unknown"}});
     runner.script(
         "session.send",
@@ -705,16 +692,75 @@ async fn gemini_message_of_unknown_fate_is_not_repeated_and_one_nobody_takes_goe
     let (f, runner) = fixture();
     attach(&f).await;
     report(&f);
-    permit(&f, 1);
     runner.script("session.send", vec![pending()]);
+    runner.script("session.send_status", (0..4).map(|_| pending()).collect());
     end(&f).await;
-    later(&f, 24 * 60 * 60_000 - 1).await;
-    let kept = serde_json::to_string(&f.vendor.row()).unwrap();
-    assert!(kept.contains(PERSON));
-    later(&f, 1).await;
+    later(&f, 0).await;
+    for pause in [5_000, 10_000, 20_000, 40_000] {
+        let kept = serde_json::to_string(&f.vendor.row()).unwrap();
+        assert!(kept.contains(PERSON));
+        assert!(lease_ends(&f).is_empty());
+        later(&f, pause).await;
+    }
+    assert_eq!(statuses(&runner).len(), 4);
     assert_purged(&f.vendor.row());
     assert!(f.vendor.row().end_message.is_none());
-    assert_eq!(sends(&runner).len(), 1);
+    assert_eq!((sends(&runner).len(), lease_ends(&f).len()), (1, 1));
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_start_long_after_the_call_asks_nothing_and_deletes_the_texts() {
+    let (f, runner) = fixture();
+    attach(&f).await;
+    report(&f);
+    // A request that was still on its way when the module stopped.
+    runner.script("session.send", vec![pending(), arrived()]);
+    assert!(!handoff(f.f.calls.clone()).await.is_error);
+    let id = f.vendor.row().usage.record_id;
+    let now = f.f.calls.now();
+    f.f.calls
+        .store
+        .end_attached_gemini(&id, GeminiEnd::Restart, now, |_| (vec![], true))
+        .unwrap();
+    f.f.calls.shutdown().await;
+    let asked = statuses(&runner).len();
+    f.f.clock.0.fetch_add(90_000, Ordering::SeqCst);
+    let calls = restart(&f, f.f.calls.inputs.store.clone());
+    calls.recover().await.unwrap();
+    until(Duration::from_secs(3), || {
+        binding(&f.vendor.row()).voice_cleanup.is_none()
+    })
+    .await;
+    assert_eq!((sends(&runner).len(), statuses(&runner).len()), (1, asked));
+    assert_purged(&f.vendor.row());
+    assert_eq!(lease_ends(&f).len(), 1);
+    calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_message_does_not_spend_its_time_waiting_for_a_request_nobody_answers() {
+    let (mut f, runner) = fixture();
+    let calls = Arc::get_mut(&mut f.f.calls).unwrap();
+    calls.inputs.config.vendor_timeout_s = 300;
+    attach(&f).await;
+    report(&f);
+    let entered = Arc::new(Notify::new());
+    let never = Arc::new(Notify::new());
+    runner.script(
+        "session.send",
+        vec![held(&entered, &never, pending()), arrived()],
+    );
+    let tool = tokio::spawn(handoff(f.f.calls.clone()));
+    entered.notified().await;
+    end(&f).await;
+    // The runner's client would wait for its answer for half a minute.
+    until(Duration::from_secs(12), || sends(&runner).len() == 2).await;
+    assert!(sends(&runner)[1]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("> the person [not confirmed]: {PERSON}")));
+    assert!(tool.await.unwrap().is_error);
     f.f.calls.shutdown().await;
 }
 

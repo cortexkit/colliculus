@@ -43,9 +43,10 @@ impl Calls {
             record
         } else {
             let mut handoffs = bound.handoffs.clone();
-            if live.is_none() {
-                // The recovery budget is fresh even for a terminal commit long in the past.
-                let deadline = Instant::now() + self.timeout();
+            // Once the message comes too late, nobody needs its marks any more.
+            if live.is_none() && self.now() < end_message::until_ms(&record.usage) {
+                // The recovery budget is fresh, however long the module was away.
+                let deadline = Instant::now() + self.timeout().min(end_message::REQUESTS_MAX);
                 if let Some(front) = &self.front {
                     let mut reads = handoffs
                         .iter_mut()

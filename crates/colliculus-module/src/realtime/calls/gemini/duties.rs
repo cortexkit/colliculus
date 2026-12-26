@@ -88,7 +88,7 @@ impl Calls {
         });
     }
 
-    /// Ends the call's lease and brings its message to the agent.
+    /// Brings the call's message to its agent, then ends the lease that allowed it.
     async fn finish_gemini_voice(&self, record: &Record, live: Option<Arc<GeminiLive>>) {
         let Work::Gemini(binding) = &record.work else {
             return;
@@ -96,12 +96,13 @@ impl Calls {
         let Some(cleanup) = &binding.voice_cleanup else {
             return;
         };
-        let mut message = None;
         if cleanup.transcript_pending {
-            match self.gemini_end_message(record, live.as_deref()).await {
-                Ok(Some(kept)) => message = Some(kept),
+            let message = self.gemini_end_message(record, live.as_deref()).await;
+            drop(live);
+            match message {
+                Ok(Some(message)) => self.finish_end_message(record, message).await,
                 // Nobody said anything.
-                Ok(None) => self.finish_end_message(record).await,
+                Ok(None) => self.delete_end_message(record).await,
                 Err(_) => {
                     tracing::warn!(
                         code = "storage_unavailable",
@@ -113,19 +114,10 @@ impl Calls {
         } else if cleanup.purge_pending {
             self.complete_gemini_duty(record, GeminiDuty::Purge);
         }
-        drop(live);
         if cleanup.lease_end_pending {
-            // The lease is what lets the module send, so the first try goes first.
-            // Later ones take a lease of their own.
-            if let Some(first) = message.take() {
-                message = self.try_end_message(record, first, false).await;
-            }
             let call_id = record.usage.call_id.as_deref().unwrap_or_default();
             self.end_lease(&binding.agent_id, call_id).await;
             self.complete_gemini_duty(record, GeminiDuty::LeaseEnd);
-        }
-        if let Some(message) = message {
-            self.follow_end_message(record, message).await;
         }
     }
 

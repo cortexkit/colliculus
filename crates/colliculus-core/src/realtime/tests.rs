@@ -1194,15 +1194,11 @@ fn end_message() -> EndMessage {
     EndMessage {
         text: SPOKEN.into(),
         card: serde_json::json!({"lines": [SPOKEN]}),
-        card_due: true,
         sends: vec![EndSend {
             send_id: "invented-end".into(),
             target: live_fork().target,
             failure: None,
         }],
-        asks: 0,
-        failures: 0,
-        next_at_ms: 20,
         until_ms: 30,
     }
 }

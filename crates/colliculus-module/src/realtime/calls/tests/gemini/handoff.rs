@@ -463,10 +463,8 @@ async fn gemini_handoff_commit_allows_the_outstanding_receipt_but_prevents_a_new
 #[tokio::test(start_paused = true)]
 async fn gemini_takes_back_a_request_that_never_got_in() {
     const NO_ROOM: &str = "It didn't reach your full self, because your account has no room \
-                           right now. It's in the notes of this call, which your full self gets \
-                           as soon as it can work again.";
-    const NOT_REACHED: &str = "It didn't reach your full self. It's in the notes of this call, \
-                               which your full self gets as soon as it can work again.";
+                           right now. The person can ask again later.";
+    const NOT_REACHED: &str = "It didn't reach your full self. The person can ask again later.";
     const LABEL: &str = "[your full self didn't get the request you passed on; the person \
                          didn't say this and hasn't heard it: tell them now]";
     for model in LiveModel::ALL {

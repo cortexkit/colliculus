@@ -20,9 +20,9 @@ const PASSED_ON_REQUEST: &str =
 const FAILED: &str = "Delivery failed.";
 /// What became of a request whose run ended before it got in, in the words the
 /// call's instructions use for the agent.
-const NOT_REACHED: &str = "It didn't reach your full self. It's in the notes of this call, which your full self gets as soon as it can work again.";
+const NOT_REACHED: &str = "It didn't reach your full self. The person can ask again later.";
 /// The same when the agent's account is the reason.
-const NO_ROOM: &str = "It didn't reach your full self, because your account has no room right now. It's in the notes of this call, which your full self gets as soon as it can work again.";
+const NO_ROOM: &str = "It didn't reach your full self, because your account has no room right now. The person can ask again later.";
 /// Corrects an earlier "Passed on".
 const NOT_THROUGH: &str = "It didn't reach your full self after all, so nothing was started.";
 
@@ -63,7 +63,7 @@ impl HandOffs {
             .lock()
             .unwrap()
             .expect("terminal commit precedes freeze")
-            + service.timeout();
+            + service.timeout().min(end_message::REQUESTS_MAX);
         let record = loop {
             let changed = self.changed.notified();
             {

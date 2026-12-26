@@ -1,6 +1,6 @@
 //! Deletes the records of ended calls and dictation streams after 30 days.
 //! They hold no spoken text: a call's transcript is erased once the agent has it,
-//! at the latest a day after the call.
+//! at the latest 90 seconds after the call or when the module next starts.
 
 use super::{
     service::{decode, published, storage},

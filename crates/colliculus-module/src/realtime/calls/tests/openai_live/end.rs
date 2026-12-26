@@ -1043,7 +1043,7 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gpt_live_call_once_with_its_us
     f.calls.shutdown().await;
 }
 
-const HOUR: u64 = 60 * 60_000;
+const DAY: u64 = 24 * 60 * 60_000;
 const SAID: &str = "restart the build";
 
 /// Every send of the end-of-call message, whatever its id.
@@ -1091,27 +1091,52 @@ async fn hung_up(f: &LiveFixture, sends: Vec<RunnerReply>) {
     later(f, 0).await;
 }
 
-/// What the directory was asked for the call's lease since it began: a grant for
-/// each read of the board, and each end.
-fn leases(f: &LiveFixture) -> Vec<&'static str> {
+/// Stops the module and starts it again.
+async fn restarted(f: &LiveFixture) {
+    f.calls.shutdown().await;
+    f.calls.recover().await.unwrap();
+    later(f, 0).await;
+}
+
+/// What the directory was asked for the leases, with the call each was for: a grant
+/// for each read of the board, and each end.
+fn leases(f: &LiveFixture) -> Vec<(&'static str, String)> {
     let calls = f.inputs.calls().into_iter();
     calls
-        .filter_map(|call| match call.method.as_str() {
-            "head_reader.board" => {
-                assert_eq!(call.params, json!({"agent_id": AGENT, "call_id": CALL}));
-                Some("grant")
-            }
-            "head_reader.end" => {
-                assert_eq!(call.params["call_id"], CALL);
-                Some("end")
-            }
-            _ => None,
+        .filter_map(|call| {
+            let what = match call.method.as_str() {
+                "head_reader.board" => "grant",
+                "head_reader.end" => "end",
+                _ => return None,
+            };
+            assert_eq!(call.params["agent_id"], AGENT);
+            Some((what, call.params["call_id"].as_str().unwrap().to_owned()))
         })
         .collect()
 }
 
+/// The message is under way, within the call's own lease.
+fn under_way(f: &LiveFixture) {
+    assert!(keeps_words(f) && f.record().unwrap().cleanup_pending);
+    assert_eq!(leases(f), [("grant", CALL.to_owned())]);
+}
+
+/// Nothing is left to do: the words are deleted and the call's one lease is over.
+fn finished(f: &LiveFixture) {
+    assert!(!keeps_words(f) && !f.record().unwrap().cleanup_pending);
+    assert_eq!(
+        leases(f),
+        [("grant", CALL.to_owned()), ("end", CALL.to_owned())]
+    );
+}
+
+/// The message was never handed to a host, for example because it restarted.
+fn dropped() -> RunnerReply {
+    RunnerReply::Answer(json!({"state": "not_delivered", "reason": "handover_failed"}))
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arrives() {
+async fn a_message_the_account_has_no_room_for_is_not_sent_again() {
     for (status, run, _) in never_got_in() {
         for restart in [false, true] {
             let f = LiveFixture::new(BudgetFake::new([allow()]));
@@ -1124,29 +1149,52 @@ async fn a_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arriv
             );
             let runs = run.iter().cloned().map(RunnerReply::Answer);
             f.runner.script("run.status", runs.collect());
-            // A pending message isn't there yet, whatever else is finished.
-            assert_eq!(messages(&f).len(), 1);
-            assert!(keeps_words(&f) && f.record().unwrap().cleanup_pending);
 
             later(&f, 4_999).await;
             assert_eq!(asked(&f), 0);
             later(&f, 1).await;
             assert_eq!(asked(&f), 1);
+            // A pending message isn't there yet.
+            under_way(&f);
             if restart {
-                f.calls.shutdown().await;
-                f.calls.recover().await.unwrap();
+                restarted(&f).await;
+            } else {
+                later(&f, 9_999).await;
+                assert_eq!(asked(&f), 1);
+                later(&f, 1).await;
             }
-            later(&f, 9_999).await;
+            assert_eq!((messages(&f).len(), asked(&f)), (1, 2));
+            finished(&f);
+
+            later(&f, DAY).await;
+            assert_eq!((messages(&f).len(), asked(&f)), (1, 2));
+            f.calls.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_a_restarting_host_dropped_is_sent_once_more_under_a_new_id() {
+    for dropped_again in [false, true] {
+        for restart in [false, true] {
+            let f = joined().await;
+            let second = if dropped_again {
+                dropped()
+            } else {
+                receipt("active")
+            };
+            hung_up(&f, vec![receipt("pending"), second, receipt("active")]).await;
+            f.runner
+                .script("session.send_status", vec![dropped(), dropped()]);
+            later(&f, 5_000).await;
             assert_eq!(asked(&f), 1);
-            later(&f, 1).await;
-            assert_eq!(asked(&f), 2);
-            assert_eq!(messages(&f).len(), 1, "refused, so the next try waits");
             if restart {
-                f.calls.shutdown().await;
-                f.calls.recover().await.unwrap();
+                restarted(&f).await;
+                assert_eq!(asked(&f), 2);
             }
-            later(&f, 59_999).await;
-            assert_eq!(messages(&f).len(), 1);
+            later(&f, 4_999).await;
+            assert_eq!(messages(&f).len(), 1, "the host gets a moment");
+            under_way(&f);
             later(&f, 1).await;
 
             let sent = messages(&f);
@@ -1158,12 +1206,10 @@ async fn a_message_that_never_got_in_is_sent_again_under_a_new_id_until_it_arriv
             assert_eq!(cards.len(), 2);
             assert_eq!([&cards[0].0, &cards[1].0], [&end_ids(2)[0], &end_ids(2)[1]]);
             assert_eq!(cards[0].1, cards[1].1);
-            assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
-            // The call's own lease, then one for each try and none in between.
-            assert_eq!(leases(&f), ["grant", "end"].repeat(4));
+            finished(&f);
 
-            later(&f, 24 * HOUR).await;
-            assert_eq!((messages(&f).len(), asked(&f)), (2, 2));
+            later(&f, DAY).await;
+            assert_eq!(messages(&f).len(), 2);
             f.calls.shutdown().await;
         }
     }
@@ -1178,8 +1224,8 @@ async fn a_message_that_may_have_arrived_or_that_the_host_refuses_is_never_repea
     ] {
         let f = joined().await;
         hung_up(&f, vec![RunnerReply::Answer(reply), receipt("active")]).await;
-        assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
-        later(&f, 24 * HOUR).await;
+        finished(&f);
+        later(&f, DAY).await;
         assert_eq!((messages(&f).len(), asked(&f)), (1, 0));
         f.calls.shutdown().await;
     }
@@ -1192,11 +1238,9 @@ async fn a_lost_answer_is_asked_for_by_the_same_id_before_anything_is_sent_again
     hung_up(&f, vec![RunnerReply::Unavailable]).await;
     f.runner
         .script("session.send_status", vec![receipt("active")]);
-    f.calls.shutdown().await;
-    f.calls.recover().await.unwrap();
-    later(&f, 5_000).await;
+    restarted(&f).await;
     assert_eq!((messages(&f).len(), asked(&f)), (1, 1));
-    assert!(!f.record().unwrap().cleanup_pending);
+    finished(&f);
     f.calls.shutdown().await;
 
     // It never got one, so the id is still free.
@@ -1210,39 +1254,73 @@ async fn a_lost_answer_is_asked_for_by_the_same_id_before_anything_is_sent_again
     let sent = messages(&f);
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0], sent[1]);
-    assert!(!f.record().unwrap().cleanup_pending);
+    finished(&f);
     f.calls.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_message_nobody_takes_is_given_up_and_deleted_after_a_day() {
+async fn a_message_that_stays_on_its_way_is_asked_about_four_times_and_then_deleted() {
     let f = joined().await;
-    // One refusal after another. The board can be read for the first tries only.
-    let refused = || RunnerReply::Refused(json!({"code": "session_held_elsewhere"}));
-    hung_up(&f, (0..200).map(|_| refused()).collect()).await;
-    let first = messages(&f).len();
-    for (pause, tries) in [(60_000, 1), (120_000, 2), (240_000, 3)] {
+    hung_up(&f, vec![receipt("pending")]).await;
+    let pending = || receipt("pending");
+    f.runner
+        .script("session.send_status", (0..9).map(|_| pending()).collect());
+    for (before, pause) in [5_000, 10_000, 20_000, 40_000].into_iter().enumerate() {
+        under_way(&f);
         later(&f, pause - 1).await;
-        assert_eq!(messages(&f).len(), first * tries);
+        assert_eq!(asked(&f), before);
         later(&f, 1).await;
-        assert_eq!(messages(&f).len(), first * (tries + 1));
+        assert_eq!(asked(&f), before + 1);
     }
-    assert_eq!(messages(&f).last().unwrap()["send_id"], end_ids(4)[3]);
-    let sent = messages(&f).len();
-    later(&f, 23 * HOUR).await;
-    assert!(keeps_words(&f));
-    assert_eq!(
-        messages(&f).len(),
-        sent,
-        "without permission nothing is sent"
-    );
-    later(&f, HOUR).await;
-    assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+    finished(&f);
+    later(&f, DAY).await;
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 4));
     f.calls.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_first_send_precedes_the_end_of_the_lease_and_later_tries_take_their_own() {
+async fn a_minute_and_a_half_after_the_call_nothing_is_asked_or_sent_and_the_words_are_deleted() {
+    // The computer sleeps, or the module is away.
+    for restart in [false, true] {
+        let f = joined().await;
+        hung_up(&f, vec![receipt("pending"), receipt("active")]).await;
+        f.runner.script("session.send_status", vec![dropped()]);
+        if restart {
+            f.calls.shutdown().await;
+            f.advance(90_000);
+            assert!(keeps_words(&f));
+            f.calls.recover().await.unwrap();
+        } else {
+            f.advance(90_000);
+        }
+        later(&f, 0).await;
+        assert_eq!((messages(&f).len(), asked(&f)), (1, 0));
+        finished(&f);
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_calls_permission_the_message_is_given_up() {
+    let stranger = || RunnerReply::Refused(json!({"code": "scope_owner_mismatch"}));
+    // Refused at once, or when the runner is asked about it.
+    for (sent, questions) in [(stranger(), 0), (receipt("pending"), 1)] {
+        let f = joined().await;
+        hung_up(&f, vec![sent, receipt("active")]).await;
+        f.runner
+            .script("session.send_status", vec![stranger(), receipt("active")]);
+        later(&f, 5_000).await;
+        finished(&f);
+        later(&f, DAY).await;
+        assert_eq!((messages(&f).len(), asked(&f)), (1, questions));
+        finished(&f);
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lease_lasts_until_the_message_is_done_and_its_end_spares_a_newer_call() {
+    const NEXT: &str = "invented-next-call";
     let f = joined().await;
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     f.runner.script(
@@ -1257,48 +1335,34 @@ async fn the_first_send_precedes_the_end_of_the_lease_and_later_tries_take_their
     spawn_end(&f, None).await.unwrap();
     entered.notified().await;
     until(|| *f.budget.releases.lock().unwrap() == [HOLD]).await;
-    assert_eq!(leases(&f), ["grant"], "the send still needs the lease");
+    under_way(&f);
     release.notify_one();
-    f.torn_down().await;
     later(&f, 0).await;
+    under_way(&f);
 
-    // A refused grant says nothing about the message, so nobody asks about it.
-    let board = || Ok(json!({"result": {"board_seq": 2, "lanes": []}}));
-    let refusal = Err(PeerError::Refused(json!({"code": "invented"})));
-    f.inputs
-        .script("head_reader.board", vec![refusal, board(), board()]);
-    later(&f, 5_000).await;
-    assert_eq!(leases(&f), ["grant", "end", "grant"]);
-    assert_eq!(asked(&f), 0);
-    // Nor does the runner's word that the module is no sender any more.
-    let stranger = RunnerReply::Refused(json!({"code": "scope_owner_mismatch"}));
-    f.runner
-        .script("session.send_status", vec![stranger, receipt("active")]);
-    later(&f, 10_000).await;
-    assert_eq!(asked(&f), 1);
-    assert!(keeps_words(&f));
-    later(&f, 20_000).await;
-    assert_eq!((messages(&f).len(), asked(&f)), (1, 2));
-    assert!(!f.record().unwrap().cleanup_pending);
-    f.calls.shutdown().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_later_try_uses_the_lease_of_a_newer_call_and_leaves_it_alone() {
-    let f = joined().await;
-    let live = f.calls.openai_live.lock().unwrap().values().next().cloned();
-    hung_up(&f, vec![receipt("pending")]).await;
-    // Stands for the next call with the same Fonso.
-    let newer = "invented-newer-record".to_owned();
-    let mut calls = f.calls.openai_live.lock().unwrap();
-    calls.insert(newer, live.unwrap());
-    drop(calls);
+    // The next call with the same Fonso takes the lease as it reads its context.
+    let agent = colliculus_core::context::RegisteredAgent {
+        agent_id: AGENT.into(),
+        display_name: "Aster".into(),
+        workspace_id: None,
+    };
+    f.calls
+        .front_context(PRINCIPAL, &agent, NEXT)
+        .await
+        .unwrap();
+    let not_current = json!({"result": {"outcome": "not_current_call"}});
+    f.inputs.script("head_reader.end", vec![Ok(not_current)]);
     f.runner
         .script("session.send_status", vec![receipt("active")]);
     later(&f, 5_000).await;
-    assert_eq!(asked(&f), 1);
-    assert_eq!(leases(&f), ["grant", "end"]);
-    assert!(!f.record().unwrap().cleanup_pending);
+    assert_eq!((messages(&f).len(), asked(&f)), (1, 1));
+    assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+    // Agent Coordination ends a lease only for the call that holds it.
+    let expected = [("grant", CALL), ("grant", NEXT), ("end", CALL)];
+    assert_eq!(
+        leases(&f),
+        expected.map(|(what, call)| (what, call.to_owned()))
+    );
     f.calls.shutdown().await;
 }
 
@@ -1316,12 +1380,12 @@ async fn without_a_head_the_message_waits_and_goes_to_the_next_one() {
         .script("runner_head.locate", vec![gone, head("next-head")]);
     hung_up(&f, vec![receipt("active")]).await;
     assert!(messages(&f).is_empty());
-    later(&f, 60_000).await;
+    later(&f, 5_000).await;
     // Nothing was sent before, so no id was used up.
     assert_eq!(ids(&messages(&f)), end_ids(1));
     let card = f.display.calls().pop().unwrap();
     assert_eq!(card.params["session"], "next-head");
-    assert!(!f.record().unwrap().cleanup_pending);
+    finished(&f);
     f.calls.shutdown().await;
 }
 
@@ -1342,7 +1406,42 @@ async fn a_card_that_failed_alone_is_written_once_more() {
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0], cards[1]);
         assert_eq!(messages(&f).len(), 1);
-        assert!(!keeps_words(&f) && !f.record().unwrap().cleanup_pending);
+        finished(&f);
         f.calls.shutdown().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_did_not_arrive_leaves_one_log_line_with_the_reason_and_no_words() {
+    use crate::logging::tests::{in_fresh_process, Capture};
+    use tracing_subscriber::prelude::*;
+
+    if !in_fresh_process(&format!(
+        "{}::a_message_that_did_not_arrive_leaves_one_log_line_with_the_reason_and_no_words",
+        module_path!().split_once("::").unwrap().1
+    )) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let f = joined().await;
+    let refused = json!({"state": "not_delivered", "reason": "routing_refused"});
+    hung_up(&f, vec![RunnerReply::Answer(refused)]).await;
+    finished(&f);
+    f.calls.shutdown().await;
+    let logs = std::mem::take(&mut *capture.0.lock().unwrap());
+    let failed: Vec<_> = logs
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("message")
+                .is_some_and(|message| message == "voice call message not known to have arrived")
+        })
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["code"], "routing_refused");
+    assert_eq!(failed[0]["call_id"], CALL);
+    let mut values = logs.iter().flat_map(|entry| entry.values());
+    assert!(values.all(|value| !value.contains(SAID)));
 }
