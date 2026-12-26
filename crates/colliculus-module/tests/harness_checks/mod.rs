@@ -404,7 +404,7 @@ async fn engine_controls_vault_and_context_input_fakes_are_wired() {
                 url: String::new(),
                 request: serde_json::from_value(json!({"client_job_id":"fixture-job", "kind":"synthesize", "model":"fixture-model",
                     "input":{"text":"fixture", "voice":"fixture", "format":"audio/wav"}})).unwrap(),
-                media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0,
+                media: vec![], terms: vec![], credential: None, decoded_duration_ms: 0, vendor_job: None,
             }).await.unwrap()
         }
     });
