@@ -10,6 +10,10 @@ provider ids on a live computer also include values such as
 `openai-platform`, `fal` and `replicate`.
 
 A Settings reader takes the distinct `engines[].provider` values whose
-`local` is false. `SHA256SUMS` covers the file. The test
+`local` is false. The `preferred` list is present even when empty, telling routers
+that local engines without a bias limit can accept work with vocabulary hints and
+report that they dropped those hints. The `word_times`
+group means callers can request word times without excluding engines that have
+none. `SHA256SUMS` covers the file. The test
 `media_provider_declaration_sample_matches_the_manifest` fails if the
 manifest code stops producing these bytes.

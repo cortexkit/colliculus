@@ -18,8 +18,13 @@ a provider and the short lists of formats and languages are examples.
   `engines`, with `local: true`.
 - `declaration_listed.json`: the model is installed, but its speed isn't known yet, it is
   too slow, or the person chose "Online first". It can still be chosen by name.
-- `declaration_without.json`: no local model is installed. `preferred` is left out when it
-  would be empty.
+- `declaration_without.json`: no local model is installed.
+
+Both `declaration_listed.json` and `declaration_without.json` carry `preferred: []`.
+The member is present even when no engine goes first. It tells the router that a local
+engine without a bias limit can transcribe a request with vocabulary hints and report
+that it dropped them. All three declare `word_times`: a caller can request word times,
+and an engine that has none returns `words: []`.
 
 Each other file is one exchange: `request` is the body sent, `frame` names the reply
 frame and `answer` is its body as on the wire.
