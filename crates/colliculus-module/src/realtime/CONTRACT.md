@@ -605,7 +605,7 @@ For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
 has a separate cancel duty with a persisted retry-window anchor. Attached
-teardown tries to send the message about the call, then ends the voice-front
+teardown brings the message about the call to the agent, then ends the voice-front
 lease. Restart
 ends nonterminal bindings and calls in the module, and every ended answer of such
 a call carries the failure `module_restarted`; for committed ends, it
@@ -613,17 +613,25 @@ resumes only outstanding duties without changing the answer or recording
 usage again.
 
 **The message about a call.** For both protocols it is a duty of the call's
-record (`Record::end_message`), and no other duty waits for it. `Arrival` in
-`peers/runner.rs` says whether a message, or a request passed on during a call,
-reached the agent's session; `pending` is not there yet. Until it has arrived the
-runner is asked, after 5 seconds and then with doubling pauses up to 5 minutes. A
-message that certainly did not arrive goes out again after 1 minute, doubling up
-to 30, to wherever the agent is then, under the next id (`-end`, `-end-2`, ...),
-with the call's card written again under that id. One of unknown fate, and one
-that the host refused, is not repeated. A lost answer is asked for by the same
-id first. The lease is what lets the module send, so the first try precedes its
-end, and each later try takes a lease of its own (`Calls::with_permission`).
-When the duty ends, at the latest 24 hours after the call, its texts are deleted.
+record (`Record::end_message`), and only the end of the voice-front lease waits
+for it. The lease is the call's permission to send into the agent's session and to
+ask about that. Only the person's app grants it, never again for an ended call, and
+it lapses two minutes after the app last renewed it. So the message has at most 90
+seconds after the call's end. `Arrival` in `peers/runner.rs` says whether a message,
+or a request passed on during a call, reached the agent's session; `pending` is not
+there yet. The call's card is written, then the message is sent, and the runner is
+asked about it after pauses of 5, 10, 20 and 40 seconds. A message that certainly
+did not arrive is sent once more after 5 seconds, to wherever the agent is then,
+under the next id (`-end`, then `-end-2`), with the card written again under that
+id. That isn't done for `host_refused`, `routing_refused` and `run_failed`, which
+don't pass within the time, nor for one of unknown fate. A lost answer is asked for
+by the same id first. A `scope_owner_mismatch` ends the tries, because the
+permission is over. Whatever came out, the message's texts are then deleted and the
+lease ends; a message that isn't known to have arrived leaves one log line with the
+reason's code. After a restart the same goes on for what is left of the 90 seconds,
+and after them the texts are deleted unsent. The lease is ended by the call's own
+id, so a newer call with the same agent keeps its lease.
+`Calls::bring_to_agent` is the one place that decides how the message gets there.
 An older build ignores the member; it repeats the first send under the same id or
 asks about it, and deletes the member with its next write.
 

@@ -46,7 +46,7 @@ fn not_reached(agent: &str, no_room: bool) -> String {
     } else {
         ""
     };
-    format!("That request didn't reach {agent}{why}. It's in the notes of this call, which {agent} gets as soon as it can work again.")
+    format!("That request didn't reach {agent}{why}. Please ask again later.")
 }
 
 pub(super) enum Lookup {

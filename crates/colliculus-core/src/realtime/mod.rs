@@ -218,23 +218,16 @@ pub struct OpenaiLiveEnd {
     pub message: Option<EndMessage>,
 }
 
-/// The message that brings an ended call to its agent, with what it takes to try
-/// until it has arrived. Its texts are deleted with it.
+/// The message that brings an ended call to its agent, kept while it is under way
+/// in the first minute and a half after the call. Its texts are deleted with it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndMessage {
     pub text: String,
     /// The record behind the call's card, which is shown for this message.
     pub card: serde_json::Value,
-    /// The card's record still has to be written for the newest send.
-    pub card_due: bool,
     /// Every send tried so far, newest last.
     pub sends: Vec<EndSend>,
-    /// Questions about the newest send, and tries that failed for certain. Each
-    /// lengthens the pause before the next one.
-    pub asks: u32,
-    pub failures: u32,
-    /// When to go on, and from when on nobody tries any more.
-    pub next_at_ms: u64,
+    /// From when on nobody tries any more.
     pub until_ms: u64,
 }
 
@@ -258,7 +251,6 @@ impl std::fmt::Debug for EndMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EndMessage")
             .field("sends", &self.sends)
-            .field("next_at_ms", &self.next_at_ms)
             .field("until_ms", &self.until_ms)
             .finish_non_exhaustive()
     }

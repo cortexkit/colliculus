@@ -668,10 +668,7 @@ async fn a_request_that_never_got_in_is_taken_back_and_not_repeated() {
         } else {
             ""
         };
-        let correction = format!(
-            "That request didn't reach Aster{why}. It's in the notes of this call, which \
-             Aster gets as soon as it can work again."
-        );
+        let correction = format!("That request didn't reach Aster{why}. Please ask again later.");
         assert_eq!(
             sent(&f),
             [

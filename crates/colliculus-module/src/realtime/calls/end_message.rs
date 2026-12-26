@@ -1,44 +1,51 @@
 //! Brings the message about an ended call to its agent, for both kinds of calls.
-//! The runner may take a message long before the agent's session has it, and may
-//! still refuse it then, for example while the agent's account has no room. So
-//! the message stays on the call's record, and is asked about and sent again
-//! until it has arrived or a day has passed. Its texts are deleted then.
+//! The module may write into the agent's session only with the permission that the
+//! person's app gave it for the call. Nothing gives it again after the call, and it
+//! lapses two minutes after the app last renewed it. So all of this happens right
+//! after the call and within that permission; then the message's texts are deleted,
+//! however it went.
 
 use super::{
     gemini::STORE_RETRY,
     handoffs::{send_transcript, write_call_record},
     *,
 };
-use crate::peers::runner::{Arrival, RunnerClient};
+use crate::peers::runner::{Arrival, RUN_FAILED};
 use colliculus_core::realtime::{EndMessage, EndSend, GeminiDuty, OpenaiLiveDuty};
-use cortexkit_role_llm_runner::{errors, send::REASON_HOST_REFUSED};
+use cortexkit_role_llm_runner::{
+    errors,
+    send::{REASON_HOST_REFUSED, REASON_ROUTING_REFUSED},
+};
 use cortexkit_role_media::handoff::hand_off_send_id;
 use cortexkit_role_tool_display::NoticeBody;
 
-/// The pause before the runner is asked what became of a send. It doubles with
-/// every question.
-const ASK_FIRST_MS: u64 = 5_000;
-const ASK_LAST_MS: u64 = 5 * 60_000;
-/// The pause before a message that did not arrive is sent again. It doubles with
-/// every failure.
-const RESEND_FIRST_MS: u64 = 60_000;
-const RESEND_LAST_MS: u64 = 30 * 60_000;
-/// How long after the call its message is worth sending.
-const TRY_FOR_MS: u64 = 24 * 60 * 60_000;
+/// How long after the call its message is worth trying.
+const TRY_FOR_MS: u64 = 90_000;
+/// The pauses before the runner is asked what became of a send. They start again
+/// after a send that did not arrive: the first one then precedes the second send,
+/// and gives a host that restarts a moment.
+const PAUSES_MS: [u64; 4] = [5_000, 10_000, 20_000, 40_000];
+/// How often the message is sent at most, each time under an id of its own.
+const SENDS_MAX: usize = 2;
+/// How long one step may take, so a runner that doesn't answer leaves time to ask
+/// it what became of the message.
+const STEP_MAX: Duration = Duration::from_secs(15);
+/// How long the message waits for the requests that were still being passed on when
+/// the call ended. More would take the time that the message itself needs.
+pub(super) const REQUESTS_MAX: Duration = Duration::from_secs(10);
 /// How often a pause looks at the clock, so a computer that slept goes on soon
 /// after it wakes.
 const TICK: Duration = Duration::from_secs(1);
 
-/// What one try told about the message.
+/// What one step told about the message.
 enum Step {
-    /// Nothing more to do, for the reason named here.
-    Done(&'static str),
-    /// The newest send may still arrive, or may have arrived.
-    Waiting,
+    Arrived,
+    /// The newest send may still arrive, or none could go out yet, for this reason.
+    Waiting(&'static str),
+    /// The newest send certainly did not arrive, and another one may.
     NotArrived(String),
-    /// The module may not send into the agent's session now, which says nothing
-    /// about the message.
-    NoPermission,
+    /// Nothing more can be done, for this reason.
+    Over(String),
 }
 
 /// The message of a call that ended when `usage` says, ready to be sent.
@@ -46,13 +53,14 @@ pub(super) fn end_message(usage: &UsageRecord, text: String, card: &NoticeBody) 
     EndMessage {
         text,
         card: serde_json::to_value(card).unwrap_or_default(),
-        card_due: true,
         sends: Vec::new(),
-        asks: 0,
-        failures: 0,
-        next_at_ms: usage.finished_at_ms,
-        until_ms: usage.finished_at_ms.saturating_add(TRY_FOR_MS),
+        until_ms: until_ms(usage),
     }
+}
+
+/// From when on nobody tries to bring the message of this ended call any more.
+pub(super) fn until_ms(usage: &UsageRecord) -> u64 {
+    usage.finished_at_ms.saturating_add(TRY_FOR_MS)
 }
 
 /// The id of the message's `number`th send, counted from 1. The first one is the
@@ -81,86 +89,86 @@ fn agent_id(record: &Record) -> &str {
     }
 }
 
-fn doubled(first_ms: u64, last_ms: u64, times: u32) -> u64 {
-    let factor = 1_u64.checked_shl(times).unwrap_or(u64::MAX);
-    first_ms.saturating_mul(factor).min(last_ms)
-}
-
 fn step(arrival: Arrival) -> Step {
     match arrival {
-        Arrival::Arrived => Step::Done("arrived"),
-        Arrival::OnItsWay => Step::Waiting,
-        // The same words would be refused again.
-        Arrival::NotArrived(reason) if reason == REASON_HOST_REFUSED => Step::Done("host_refused"),
-        Arrival::NotArrived(reason) => Step::NotArrived(reason),
+        Arrival::Arrived => Step::Arrived,
+        Arrival::OnItsWay => Step::Waiting("pending"),
+        Arrival::NotArrived(reason) => not_arrived(reason),
         // It may have arrived, and must not arrive twice.
-        Arrival::Unknown => Step::Done("delivery_unknown"),
+        Arrival::Unknown => Step::Over("delivery_unknown".into()),
+    }
+}
+
+fn not_arrived(reason: String) -> Step {
+    match reason.as_str() {
+        // The host would refuse the same words again, and an account without room
+        // or sign-in stays so for longer than there is time.
+        REASON_HOST_REFUSED | REASON_ROUTING_REFUSED | RUN_FAILED => Step::Over(reason),
+        _ => Step::NotArrived(reason),
     }
 }
 
 impl Calls {
-    /// One try: asks what became of the newest send, or sends the message. While
-    /// the call's own permission to send lasts, `renew` is false; later each try
-    /// takes a new one. Answers the message as long as it has to be followed.
-    pub(super) async fn try_end_message(
-        &self,
-        record: &Record,
-        mut message: EndMessage,
-        renew: bool,
-    ) -> Option<EndMessage> {
-        let step = if self.now() >= message.until_ms {
-            Step::Done("given_up")
-        } else if renew {
-            let work = self.end_message_step(record, &mut message);
-            self.with_permission(agent_id(record), call_id(record), work)
-                .await
-                .unwrap_or(Step::NoPermission)
-        } else {
-            self.end_message_step(record, &mut message).await
-        };
-        let code: &str = match &step {
-            Step::Done(code) => code,
-            Step::Waiting => "waiting",
-            Step::NotArrived(reason) => reason,
-            Step::NoPermission => "no_permission",
-        };
-        tracing::info!(
-            call_id = call_id(record),
-            agent_id = agent_id(record),
-            send_id = message.sends.last().map(|send| send.send_id.as_str()),
-            code,
-            "voice call message"
-        );
-        let now = self.now();
-        match step {
-            Step::Done(_) => {
-                self.finish_end_message(record).await;
-                return None;
+    /// Brings the message to the agent, says in the log how that went, and deletes
+    /// the message's texts. The call's lease must end only after this.
+    pub(super) async fn finish_end_message(&self, record: &Record, message: EndMessage) {
+        let (call_id, agent_id) = (call_id(record), agent_id(record));
+        match self.bring_to_agent(record, message).await {
+            Ok(()) => tracing::info!(call_id, agent_id, "voice call message arrived"),
+            Err(code) => {
+                tracing::warn!(
+                    call_id,
+                    agent_id,
+                    code,
+                    "voice call message not known to have arrived"
+                );
             }
-            // The permission of the call ran out before the call's end was handled.
-            Step::NoPermission if !renew => message.next_at_ms = now,
-            Step::Waiting | Step::NoPermission if message.outstanding().is_some() => {
-                let pause = doubled(ASK_FIRST_MS, ASK_LAST_MS, message.asks);
-                message.next_at_ms = now.saturating_add(pause);
-                message.asks = message.asks.saturating_add(1);
-            }
-            Step::NotArrived(reason) => {
-                if message.outstanding().is_some() {
-                    fail_newest(&mut message, &reason);
-                }
-                send_later(&mut message, now);
-            }
-            Step::Waiting | Step::NoPermission => send_later(&mut message, now),
         }
-        self.save_end_message(record, &message)
-            .await
-            .then_some(message)
+        self.delete_end_message(record).await;
     }
 
-    /// Tries again until the message has arrived or its day is over.
-    pub(super) async fn follow_end_message(&self, record: &Record, mut message: EndMessage) {
+    /// The one place that decides how the message gets to the agent: the module
+    /// sends it into the agent's session itself, as long as the call's permission
+    /// lasts. An error says why nobody can tell that it arrived.
+    async fn bring_to_agent(&self, record: &Record, mut message: EndMessage) -> Result<(), String> {
+        let Some(front) = &self.front else {
+            return Err("no_front".into());
+        };
+        let mut pauses = PAUSES_MS.iter();
+        let mut card_due = true;
+        let mut reason = "too_late".to_owned();
         loop {
-            let at = message.next_at_ms.min(message.until_ms);
+            let left = Duration::from_millis(message.until_ms.saturating_sub(self.now()));
+            if left.is_zero() {
+                return Err(reason);
+            }
+            let step = self.end_message_step(front, record, &mut message, &mut card_due);
+            let step = tokio::time::timeout(left.min(STEP_MAX), step).await;
+            reason = match step.unwrap_or(Step::Waiting("timeout")) {
+                Step::Arrived => return Ok(()),
+                Step::Over(reason) => return Err(reason),
+                Step::Waiting(reason) => reason.to_owned(),
+                Step::NotArrived(reason) if message.sends.len() >= SENDS_MAX => {
+                    return Err(reason);
+                }
+                Step::NotArrived(reason) => {
+                    // The next send saves this with it. A restart before that asks
+                    // about this send again and hears the same.
+                    if let Some(send) = message.sends.last_mut() {
+                        send.failure = Some(reason.clone());
+                    }
+                    pauses = PAUSES_MS.iter();
+                    reason
+                }
+            };
+            let Some(pause) = pauses.next() else {
+                return Err(reason);
+            };
+            let at = self.now().saturating_add(*pause);
+            if at >= message.until_ms {
+                // The permission isn't held only to wait out the time.
+                return Err(reason);
+            }
             loop {
                 let left = at.saturating_sub(self.now());
                 if left == 0 {
@@ -168,46 +176,44 @@ impl Calls {
                 }
                 tokio::time::sleep(Duration::from_millis(left).min(TICK)).await;
             }
-            match self.try_end_message(record, message, true).await {
-                Some(next) => message = next,
-                None => return,
-            }
         }
     }
 
-    async fn end_message_step(&self, record: &Record, message: &mut EndMessage) -> Step {
-        let Some(front) = &self.front else {
-            return Step::Done("no_front");
-        };
+    /// Asks what became of the newest send, or sends the message. `card_due` while
+    /// the call's card still has to be written for the newest send.
+    async fn end_message_step(
+        &self,
+        front: &VoiceFrontInputs,
+        record: &Record,
+        message: &mut EndMessage,
+        card_due: &mut bool,
+    ) -> Step {
         if let Some(send) = message.outstanding().cloned() {
             let runner = (front.runner)(&send.target);
-            let asked = runner.send_status(&send.send_id);
-            return match tokio::time::timeout(self.timeout(), asked).await {
-                Ok(Ok(reply)) => {
+            return match runner.send_status(&send.send_id).await {
+                Ok(reply) => {
                     let arrival = runner.arrival(&reply, None).await;
-                    if message.card_due && matches!(arrival, Arrival::Arrived | Arrival::OnItsWay) {
+                    if *card_due && matches!(arrival, Arrival::Arrived | Arrival::OnItsWay) {
                         // The message got through where its card didn't. One more try.
                         self.write_end_card(front, record, &send, message).await;
-                        message.card_due = false;
+                        *card_due = false;
                     }
                     step(arrival)
                 }
-                Ok(Err(error)) => match error.refusal_code() {
+                Err(error) => match error.refusal_code() {
                     // It was lost on the way out, so its id is still free.
                     Some(errors::UNKNOWN_SEND) => {
-                        self.send_end_message(front, record, message, &send, &runner)
+                        self.send_end_message(front, record, message, &send, card_due)
                             .await
                     }
-                    Some(errors::SCOPE_OWNER_MISMATCH) => Step::NoPermission,
-                    _ => Step::Waiting,
+                    Some(code @ errors::SCOPE_OWNER_MISMATCH) => Step::Over(code.to_owned()),
+                    _ => Step::Waiting("no_answer"),
                 },
-                Err(_) => Step::Waiting,
             };
         }
-        // The agent may have moved since the last try.
-        let located = front.directory.locate_head(agent_id(record));
-        let Ok(Ok(Some(target))) = tokio::time::timeout(self.timeout(), located).await else {
-            return Step::NotArrived("no_head".into());
+        // The agent may have moved since the last send.
+        let Ok(Some(target)) = front.directory.locate_head(agent_id(record)).await else {
+            return Step::Waiting("no_head");
         };
         let send = EndSend {
             send_id: end_send_id(record, message.sends.len() + 1),
@@ -215,13 +221,11 @@ impl Calls {
             failure: None,
         };
         message.sends.push(send.clone());
-        message.asks = 0;
         // On the record before it goes out, so a restart asks about it first.
         if !self.save_end_message(record, message).await {
-            return Step::Done("not_recorded");
+            return Step::Over("not_recorded".into());
         }
-        let runner = (front.runner)(&send.target);
-        self.send_end_message(front, record, message, &send, &runner)
+        self.send_end_message(front, record, message, &send, card_due)
             .await
     }
 
@@ -229,28 +233,25 @@ impl Calls {
         &self,
         front: &VoiceFrontInputs,
         record: &Record,
-        message: &mut EndMessage,
+        message: &EndMessage,
         send: &EndSend,
-        runner: &RunnerClient,
+        card_due: &mut bool,
     ) -> Step {
-        message.card_due = !self.write_end_card(front, record, send, message).await;
-        let sent = send_transcript(runner, &message.text, &send.send_id);
-        match tokio::time::timeout(self.timeout(), sent).await {
-            Ok(Ok(reply)) => match runner.arrival(&reply, None).await {
+        *card_due = !self.write_end_card(front, record, send, message).await;
+        let runner = (front.runner)(&send.target);
+        match send_transcript(&runner, &message.text, &send.send_id).await {
+            Ok(reply) => match runner.arrival(&reply, None).await {
                 // The next question about it tries the card once more.
-                Arrival::Arrived if message.card_due => Step::Waiting,
+                Arrival::Arrived if *card_due => Step::Waiting("card_not_written"),
                 arrival => step(arrival),
             },
-            Ok(Err(error)) => match error.refusal_code() {
-                Some(errors::SCOPE_OWNER_MISMATCH) => {
-                    fail_newest(message, errors::SCOPE_OWNER_MISMATCH);
-                    Step::NoPermission
-                }
+            Err(error) => match error.refusal_code() {
+                // The call's permission is over, and nothing brings it back.
+                Some(code @ errors::SCOPE_OWNER_MISMATCH) => Step::Over(code.to_owned()),
                 // The runner has a message under this id, or its answer was lost.
-                Some(errors::SEND_ID_REUSE) | None => Step::Waiting,
-                Some(code) => Step::NotArrived(code.to_owned()),
+                Some(errors::SEND_ID_REUSE) | None => Step::Waiting("no_answer"),
+                Some(code) => not_arrived(code.to_owned()),
             },
-            Err(_) => Step::Waiting,
         }
     }
 
@@ -278,7 +279,7 @@ impl Calls {
     }
 
     /// Ends the message's duty and deletes its texts, however it ended.
-    pub(super) async fn finish_end_message(&self, record: &Record) {
+    pub(super) async fn delete_end_message(&self, record: &Record) {
         let id = &record.usage.record_id;
         self.until_stored(|| {
             if matches!(record.work, Work::OpenaiLive(_)) {
@@ -306,16 +307,4 @@ impl Calls {
             tokio::time::sleep(STORE_RETRY).await;
         }
     }
-}
-
-fn fail_newest(message: &mut EndMessage, reason: &str) {
-    if let Some(send) = message.sends.last_mut() {
-        send.failure = Some(reason.to_owned());
-    }
-}
-
-fn send_later(message: &mut EndMessage, now_ms: u64) {
-    let pause = doubled(RESEND_FIRST_MS, RESEND_LAST_MS, message.failures);
-    message.next_at_ms = now_ms.saturating_add(pause);
-    message.failures = message.failures.saturating_add(1);
 }
