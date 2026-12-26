@@ -324,8 +324,8 @@ pub fn run_case_on_duplex(name: &str) -> Outcome {
     run_case_on(name, Some(LiveModel::Duplex1))
 }
 
-/// The kit runs a call case on `gemini_live` first and stops at the first
-/// failure, so this reaches the `openai_live` half of a case that fails there.
+/// Run GPT Live by itself so a Gemini failure cannot prevent the media
+/// conformance runner from checking OpenAI.
 pub fn run_case_on_gpt_live(name: &str) -> Outcome {
     run_case_on(name, None)
 }

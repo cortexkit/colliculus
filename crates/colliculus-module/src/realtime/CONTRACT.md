@@ -13,7 +13,7 @@ including an explicit end request. No inbound multi-frame receiver or wire shim
 is needed. Dependency preparation and these facts do not
 advertise streams or tokens before their implementations can serve them.
 
-## 1. Expected kit failures
+## 1. Media conformance coverage
 
 Sources: `cortexkit-role-media-conformance-0.3.2/src/checks.rs` (`CASES` and
 `STREAM_REALTIME_CASES`), `src/checks/live_calls.rs`,
@@ -26,12 +26,8 @@ created on, and closed at, the kit's `RecordingVendor`. The kit takes one model
 per protocol, so the stream and realtime cases run a second time with
 `gemini-live-duplex-1` in place of `gemini-live-1`.
 
-No case fails. The kit test keeps an expected-failure list in the code equal to
-the entries listed in this section, each written as a list item with the case's
-name and the reason, and fails if a listed case passes. So an entry goes as soon
-as its reason does.
+Every case must pass.
 
-`NotApplicable` is never an expected failure.
 `stream_audio_before_open`, `stream_audio_open_grace` and
 `stream_audio_ended_no_grace` check the open grace; `stream_audio_invalid_data`
 also checks invalid base64 and oversize retries against exact cumulative limits.

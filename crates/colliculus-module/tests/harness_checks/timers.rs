@@ -1,9 +1,9 @@
 use super::*;
-use std::collections::BTreeSet;
 use colliculus_core::objects::ObjectService;
 use colliculus_core::routing::RoutingService;
 use colliculus_module::peers::{RoutingClient, RoutingPeer};
 use cortexkit_role_routing::describe::RoleDescribe;
+use std::collections::BTreeSet;
 
 use crate::harness::PeerClock;
 
