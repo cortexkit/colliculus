@@ -5,7 +5,7 @@ use super::{
     gemini::{reports::attach, token::TokenFixture},
     openai_live::{
         delegation::{
-            answer, delegation, heard, join, receipt, sent, turn_wake, Sent, LOOKUP_FAILED, PASSED,
+            answer, delegation, heard, join, receipt, sent, turn_wake, Sent, NOT_PASSED, PASSED,
         },
         token::{allow, script_runner, LiveFixture, AGENT, PRINCIPAL},
     },
@@ -55,6 +55,9 @@ impl Call {
         script_runner(&old);
         script_runner(&moved);
         moved.script("session.fork_prepare", vec![prepared(MOVED)]);
+        for runner in [&old, &moved] {
+            runner.script("session.send", vec![refused("not_allowed")]);
+        }
         let budget = BudgetFake::new([allow()]);
         let (vendor, calls, inputs) = if let Some(model) = google {
             let mut f = TokenFixture::for_model(model, 1, budget);
@@ -102,7 +105,9 @@ impl Call {
                 heard(f, &words, n * 10_000, n * 10_000 + 500);
                 delegation(f, &id, n * 10_000 + 500);
                 match self.said(f, &id).await {
-                    Sent::Commentary(_, text) if text == LOOKUP_FAILED => FAILED,
+                    // A question nobody could answer is passed on, which the
+                    // runner refuses unless a test scripts it otherwise.
+                    Sent::Commentary(_, text) if text == NOT_PASSED => FAILED,
                     Sent::Commentary(_, text) | Sent::Thinking(_, text) => Ok(text),
                     Sent::Close => Err("closed"),
                 }

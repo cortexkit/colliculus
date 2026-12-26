@@ -1,6 +1,6 @@
 //! A request for help on a GPT-Live call: the Fonso's quick-question copy
-//! answers it, or says it needs the Fonso, who then gets the person's words
-//! through the usual hand-off. Replies to a hand-off come back here and are
+//! answers it, or the Fonso gets the person's words through the usual hand-off:
+//! when the copy says it needs the Fonso, and when it can't answer. Replies to a hand-off come back here and are
 //! said on the request they answer.
 
 use super::{
@@ -84,13 +84,13 @@ pub(super) async fn lookup(
     classify(&reply.answer)
 }
 
-/// Only a reply that is exactly the marker passes the request on. Any other
-/// reply holding it is not fit to be said, so it counts as a failed lookup.
+/// A reply that holds the marker passes the request on, however the copy dressed
+/// it up. Such a reply is not fit to be said.
 fn classify(answer: &str) -> Lookup {
     let answer = answer.trim();
-    if answer == NEEDS_FONSO {
+    if answer.contains(NEEDS_FONSO) {
         Lookup::NeedsFonso
-    } else if answer.is_empty() || answer.contains(NEEDS_FONSO) {
+    } else if answer.is_empty() {
         Lookup::Failed
     } else {
         Lookup::Answer(answer[..answer.floor_char_boundary(ANSWER_MAX)].to_owned())
@@ -335,13 +335,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_marker_passes_a_request_on() {
-        assert!(matches!(classify("  NEEDS_FONSO\n"), Lookup::NeedsFonso));
-        assert!(matches!(classify("NEEDS_FONSO."), Lookup::Failed));
-        assert!(matches!(
-            classify("It's running. NEEDS_FONSO"),
-            Lookup::Failed
-        ));
+    fn a_reply_with_the_marker_passes_the_request_on_and_is_never_said() {
+        for reply in [
+            "  NEEDS_FONSO\n",
+            "NEEDS_FONSO.",
+            "\"NEEDS_FONSO\"",
+            "**NEEDS_FONSO**",
+            "It's running. NEEDS_FONSO",
+        ] {
+            assert!(matches!(classify(reply), Lookup::NeedsFonso), "{reply}");
+        }
         assert!(matches!(classify("  "), Lookup::Failed));
         assert!(matches!(
             classify(" The build passed. "),

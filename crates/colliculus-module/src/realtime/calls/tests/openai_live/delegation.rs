@@ -17,11 +17,10 @@ use cortexkit_role_llm_runner::{session_ref, SessionIdentity};
 use cortexkit_role_media::handoff::hand_off_send_id;
 
 const NOTHING_NEW: &str = "Nothing new to pass on.";
-pub(in crate::realtime::calls::tests) const LOOKUP_FAILED: &str =
-    "I couldn't look that up just now.";
+const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
 const REPLY_IN_CHAT: &str = "The reply is in the chat.";
 pub(in crate::realtime::calls::tests) const PASSED: &str = "Passed on to Aster. Not done yet.";
-const NOT_PASSED: &str = "I couldn't pass that on just now.";
+pub(in crate::realtime::calls::tests) const NOT_PASSED: &str = "I couldn't pass that on just now.";
 const NOT_CONFIRMED: &str = "Not confirmed as passed on. Don't say it has started.";
 const HEADER: &str = "[your full self, since the call started]";
 
@@ -490,16 +489,18 @@ async fn needs_fonso_hands_off_and_each_reply_is_said_on_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reply_holding_the_marker_or_a_failed_question_is_a_failed_lookup() {
+async fn a_reply_holding_the_marker_or_a_failed_question_is_passed_on() {
     let f = joined().await;
     let mut watch = watch(&f);
     f.runner.script(
         "session.fork_ask",
         vec![
             answer("Sure. NEEDS_FONSO"),
-            RunnerReply::Refused(json!({"code": "fork_ended"})),
+            RunnerReply::Refused(json!({"code": "invented_refusal"})),
         ],
     );
+    f.runner
+        .script("session.send", vec![receipt("active"), receipt("active")]);
     heard(&f, "what changed", 0, 500);
     delegation(&f, "item_x", 500);
     until(|| sent(&f).len() == 1).await;
@@ -509,12 +510,23 @@ async fn a_reply_holding_the_marker_or_a_failed_question_is_a_failed_lookup() {
     assert_eq!(
         sent(&f),
         [
-            commentary("item_x", LOOKUP_FAILED),
-            commentary("item_y", LOOKUP_FAILED)
+            thinking(Some("item_x"), PASSED),
+            thinking(Some("item_y"), PASSED)
         ]
     );
-    assert!(runner_params(&f, "session.send").is_empty());
-    assert_eq!(tools(&mut watch), [WatchTool::Ask, WatchTool::Ask]);
+    let sends = runner_params(&f, "session.send");
+    assert_eq!(sends.len(), 2);
+    assert!(sends[0].to_string().contains("what changed"));
+    assert!(sends[1].to_string().contains("and since then"));
+    assert_eq!(
+        tools(&mut watch),
+        [
+            WatchTool::Ask,
+            WatchTool::HandOff,
+            WatchTool::Ask,
+            WatchTool::HandOff
+        ]
+    );
     f.calls.shutdown().await;
 }
 

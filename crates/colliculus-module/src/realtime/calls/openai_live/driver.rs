@@ -67,6 +67,7 @@ const HEARD_MAX: usize = 2_000;
 const TAIL_HEADER: &str = "[your full self, since the call started]";
 
 pub(super) const NOTHING_NEW: &str = "Nothing new to pass on.";
+/// Said instead of an answer that OpenAI rejected both whole and in halves.
 pub(super) const LOOKUP_FAILED: &str = "I couldn't look that up just now.";
 pub(super) const REPLY_IN_CHAT: &str = "The reply is in the chat.";
 pub(super) const MISSED: &str =
@@ -714,13 +715,13 @@ impl Driver {
                     .await;
                 }
             }
-            Lookup::Failed => {
-                self.log(&request.id, "lookup_failed");
-                self.send(Append::fixed(true, &request.id, LOOKUP_FAILED))
-                    .await;
-            }
-            Lookup::NeedsFonso => {
-                self.log(&request.id, "hand_off");
+            // A question the quick copy couldn't answer is one for the Fonso.
+            Lookup::Failed | Lookup::NeedsFonso => {
+                let failed = matches!(lookup, Lookup::Failed);
+                self.log(
+                    &request.id,
+                    if failed { "lookup_failed" } else { "hand_off" },
+                );
                 self.watch(WatchTool::HandOff);
                 delegation::hand_off(&self.service, &self.live, &self.outbox, request);
             }
