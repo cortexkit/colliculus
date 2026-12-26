@@ -1,9 +1,11 @@
 //! Switches off an engine whose replies this version can't read. Some engines
 //! were built from their provider's documents alone. If those are wrong, every
 //! job costs money and brings nothing. So after the first unreadable reply no new
-//! job goes to the engine, until another build of Voice and Media runs. Jobs that
-//! are already under way there are still paid for. Calls and dictation don't switch
-//! an engine off, and an engine that ever gave a result stays on.
+//! job goes to the engine for a day, or until another build of Voice and Media runs.
+//! It ends after a day because the reply may have come from somebody else, such as
+//! the sign-in page of a hotel's network. Jobs that are already under way at the
+//! engine are still paid for. Calls and dictation don't switch an engine off, and an
+//! engine that ever gave a result stays on.
 
 use crate::store::StoreResult;
 use cortexkit_role_media::{
@@ -17,7 +19,7 @@ use std::{collections::HashMap, sync::OnceLock};
 const UNREADABLE_REPLY: &str = "vendor_malformed_reply";
 /// The `reason` of the `engine_unavailable` refusal for a switched-off engine.
 pub const SWITCHED_OFF_REASON: &str = "unreadable_reply";
-pub const SWITCHED_OFF_MESSAGE: &str = "Voice and Media couldn't read this engine's reply, and nothing on this computer shows that it ever gave a result. The engine is off until Voice and Media is updated.";
+pub const SWITCHED_OFF_MESSAGE: &str = "Voice and Media couldn't read this engine's reply, and nothing on this computer shows that it ever gave a result. The engine is off for a day, or until Voice and Media is updated.";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The name of this build, once the program has said which commit it is from.
 static BUILD: OnceLock<String> = OnceLock::new();
@@ -64,11 +66,13 @@ pub(super) fn learn(connection: &Connection, record: &UsageRecord) -> StoreResul
             .is_some_and(|failure| failure.code == UNREADABLE_REPLY);
     connection
         .prepare_cached(
-            "INSERT INTO engine_trials(provider,model,proven,unreadable_in) VALUES (?1,?2,?3,?4)
+            "INSERT INTO engine_trials(provider,model,proven,unreadable_in,off_until)
+                 VALUES (?1,?2,?3,?4,iif(?4 IS NULL,0,unixepoch()+86400))
              ON CONFLICT(provider,model) DO UPDATE SET
                  proven=max(proven,excluded.proven),
-                 unreadable_in=ifnull(excluded.unreadable_in,unreadable_in)
-             RETURNING proven=0 AND unreadable_in IS ?5",
+                 unreadable_in=ifnull(excluded.unreadable_in,unreadable_in),
+                 off_until=max(excluded.off_until,off_until)
+             RETURNING proven=0 AND unreadable_in IS ?5 AND off_until>unixepoch()",
         )?
         .query_row(
             params![
@@ -85,7 +89,10 @@ pub(super) fn learn(connection: &Connection, record: &UsageRecord) -> StoreResul
 /// Every engine that was used on this computer, by provider and model.
 pub fn all(connection: &Connection) -> StoreResult<HashMap<(String, String), Trial>> {
     connection
-        .prepare_cached("SELECT provider,model,proven,unreadable_in IS ?1 FROM engine_trials")?
+        .prepare_cached(
+            "SELECT provider,model,proven,unreadable_in IS ?1 AND off_until>unixepoch()
+             FROM engine_trials",
+        )?
         .query_map([build()], |row| {
             let trial = match (row.get::<_, bool>(2)?, row.get::<_, bool>(3)?) {
                 (true, _) => Trial::Proven,
@@ -107,7 +114,8 @@ pub fn switched_off(
     connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM engine_trials WHERE model=?1
-                 AND (?2 IS NULL OR provider=?2) AND proven=0 AND unreadable_in=?3)",
+                 AND (?2 IS NULL OR provider=?2) AND proven=0 AND unreadable_in=?3
+                 AND off_until>unixepoch())",
         )?
         .query_row(params![model, provider, build()], |row| row.get(0))
 }

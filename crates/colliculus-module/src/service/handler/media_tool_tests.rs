@@ -1915,7 +1915,8 @@ async fn health_counts_the_orders_that_are_still_open() {
 async fn a_switched_off_engine_is_refused_by_name_and_not_listed() {
     let f = Fixture::new(false, true, true, vec![]);
     let off = format!(
-        "INSERT INTO engine_trials(provider,model,unreadable_in) VALUES ('{PROVIDER}','{MODEL}','{}')",
+        "INSERT INTO engine_trials(provider,model,unreadable_in,off_until)
+         VALUES ('{PROVIDER}','{MODEL}','{}',unixepoch()+60)",
         env!("CARGO_PKG_VERSION")
     );
     {

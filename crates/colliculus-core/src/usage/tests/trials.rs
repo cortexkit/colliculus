@@ -58,7 +58,7 @@ fn an_engine_that_worked_before_is_proven_and_any_other_is_untried() {
 }
 
 #[tokio::test]
-async fn an_unreadable_first_reply_switches_the_engine_off_for_this_build_only() {
+async fn an_unreadable_first_reply_switches_the_engine_off_for_a_day_in_this_build_only() {
     let f = Fixture::new();
     assert_eq!(trial(&f), None);
     let told = f.store.lock().unwrap().engine_switched_off();
@@ -86,13 +86,21 @@ async fn an_unreadable_first_reply_switches_the_engine_off_for_this_build_only()
     assert_eq!(refused.code, "engine_unavailable");
     assert_eq!(refused.detail.members["reason"], "unreadable_reply");
 
-    f.store
-        .lock()
-        .unwrap()
-        .connection()
-        .execute("UPDATE engine_trials SET unreadable_in='another'", [])
-        .unwrap();
+    let sql = |sql: &str| {
+        let store = f.store.lock().unwrap();
+        store.connection().execute(sql, []).unwrap();
+    };
+    sql("UPDATE engine_trials SET unreadable_in='another'");
     assert_eq!(trial(&f), Some(Trial::Tried));
+    // A day later, and at the next unreadable reply.
+    run(&f, "second", unreadable()).await;
+    assert_eq!(trial(&f), Some(Trial::SwitchedOff));
+    sql("UPDATE engine_trials SET off_until=off_until-86401");
+    assert_eq!(trial(&f), Some(Trial::Tried));
+    {
+        let store = f.store.lock().unwrap();
+        assert!(!switched_off(store.connection(), Some("fixture"), "model").unwrap());
+    }
     f.usage
         .attempt_started("alice", "waiting", 1, 12)
         .await

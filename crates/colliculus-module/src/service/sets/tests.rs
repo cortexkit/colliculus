@@ -1503,8 +1503,8 @@ async fn an_engine_never_tried_is_named_and_one_switched_off_is_not_offered() {
         (google, 0, format!("'{}'", env!("CARGO_PKG_VERSION"))),
     ] {
         sql(&format!(
-            "INSERT INTO engine_trials(provider,model,proven,unreadable_in)
-             VALUES ('{}','{}',{proven},{unreadable_in})",
+            "INSERT INTO engine_trials(provider,model,proven,unreadable_in,off_until)
+             VALUES ('{}','{}',{proven},{unreadable_in},unixepoch()+60)",
             row.engine.provider, row.engine.model
         ));
     }
