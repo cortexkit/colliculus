@@ -1,0 +1,28 @@
+{
+  "auth_method": "api_key",
+  "caller": {
+    "agent_id": "example-fonso",
+    "device": null
+  },
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "example-transcription-selection",
+  "finished_at_ms": 0,
+  "job_id": "example-agent-media",
+  "measurements": [
+    {
+      "measure": "observed",
+      "quantity": "0",
+      "role": "input_audio",
+      "source": "provider_measured",
+      "unit": "second"
+    }
+  ],
+  "model": "example-transcription-model",
+  "principal": "direct",
+  "provider": "openai",
+  "record_id": "example-agent-media/1",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "done"
+}

@@ -1,0 +1,41 @@
+{
+  "auth_method": "api_key",
+  "call_id": "example-gpt-live-call",
+  "caller": {
+    "agent_id": "example-agent",
+    "device": {
+      "class": "phone",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Example Phone",
+      "pairing_id": "example-phone-pairing"
+    },
+    "purpose": "voice_call"
+  },
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "example-routing-decision",
+  "finished_at_ms": 2000,
+  "measurements": [
+    {
+      "measure": "billed",
+      "quantity": "2.000",
+      "role": "input_audio",
+      "source": "vendor_reply",
+      "unit": "second"
+    },
+    {
+      "measure": "billed",
+      "quantity": "1.25",
+      "role": "input_video",
+      "source": "caller_reported",
+      "unit": "second"
+    }
+  ],
+  "model": "gpt-live-1.2",
+  "principal": "reserved:callosum",
+  "provider": "fixture",
+  "record_id": "example-voice-call-record",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "ended"
+}

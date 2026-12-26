@@ -1,0 +1,17 @@
+{
+  "auth_method": "api_key",
+  "charge_basis": "vendor",
+  "credential_ref": "fixture-credential",
+  "decision_id": "example-transcription-selection",
+  "finished_at_ms": 0,
+  "incomplete": true,
+  "job_id": "example-cancelled",
+  "measurements": [],
+  "model": "example-transcription-model",
+  "principal": "direct",
+  "provider": "openai",
+  "record_id": "example-cancelled/1",
+  "selectors": {},
+  "started_at_ms": 0,
+  "status": "cancelled"
+}
