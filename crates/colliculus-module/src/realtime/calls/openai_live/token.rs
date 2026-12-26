@@ -123,6 +123,8 @@ impl Calls {
                 request,
                 &input.attribution,
                 crate::budget::gpt_live_minute(&target.entry),
+                self.budget
+                    .only_key(&target.provider, &target.account_provider),
             )
             .await?;
         let fork = match self.prepare_fork(&request.agent_id).await {
@@ -150,6 +152,7 @@ impl Calls {
                 tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
                     .await
                     .map_err(|_| unavailable())??;
+            self.check_paying_key(&mut hold, &admission).await?;
             let now = self.now();
             let mut usage = UsageRecord::new(
                 record_id,
@@ -356,7 +359,7 @@ impl Calls {
         };
         if let Some(live) = calls.get(&record.usage.record_id) {
             if let Some(hold) = live.hold.lock().unwrap().as_mut() {
-                hold.admitted(&attached.admission.account.credential_id, now);
+                hold.admitted(now);
             }
             let call_id = attached.usage.call_id.clone().ok_or_else(storage)?;
             let _ = live

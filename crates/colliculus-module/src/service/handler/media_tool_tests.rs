@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    budget::{Approval, Attribution, Budget, CheckRefusal, Owner, Unanswered},
+    budget::{Approval, Attribution, Budget, CheckRefusal, KeyList, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
     jobs::{EngineBinding, Jobs, LaneOptions},
     objects::Objects,
@@ -14,8 +14,8 @@ use colliculus_core::{
     store::Store,
 };
 use cortexkit_role_budget::{
-    ApprovalCard, Covers, MediaRule, MediaScope, Period, ReleaseReply, ReleaseRequest, Scope,
-    SpendLimit, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
+    ApprovalCard, Covers, MediaRule, MediaScope, Period, RefuseReason, ReleaseReply,
+    ReleaseRequest, Scope, SpendLimit, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
@@ -109,6 +109,8 @@ struct Fake {
     head_unreadable: AtomicBool,
     without_choices: AtomicBool,
     takes_served: AtomicBool,
+    /// The account has more keys than the one that routing chooses.
+    several_keys: AtomicBool,
     /// What routing answers instead of an account, for as long as it's set.
     admission_refusal: Mutex<Option<Value>>,
     choices_refusals: Mutex<VecDeque<Value>>,
@@ -139,10 +141,12 @@ impl Fake {
             request.validate().unwrap();
             let task =
                 record(&self.store, &request.request_id).expect("verdict before task insert");
-            assert!(matches!(
-                task["status"].as_str(),
-                Some("checking" | "waiting_approval" | "unresolved")
-            ));
+            let status = task["status"].as_str().unwrap();
+            // A running task asks only about the key that pays for its job.
+            assert!(
+                matches!(status, "checking" | "waiting_approval" | "unresolved")
+                    || (status == "running" && request.credential_id.is_some())
+            );
             assert_eq!(request.agent_id.as_deref(), Some("fixture-alfonso"));
             assert_eq!(request.project_id.as_deref(), Some("fixture-project"));
             assert_eq!(request.hold_id, None);
@@ -194,6 +198,12 @@ impl Fake {
                 Ok(VerdictReply::new(verdict))
             }
         }
+    }
+}
+
+impl KeyList for Fake {
+    fn only_key(&self, _: &str, _: &str) -> Option<String> {
+        (!self.several_keys.load(Ordering::SeqCst)).then(|| "fixture-credential".into())
     }
 }
 
@@ -631,6 +641,7 @@ impl Fixture {
             head_unreadable: AtomicBool::new(false),
             without_choices: AtomicBool::new(false),
             takes_served: AtomicBool::new(false),
+            several_keys: AtomicBool::new(false),
             admission_refusal: Mutex::default(),
             choices_refusals: Default::default(),
             observed: Default::default(),
@@ -642,7 +653,7 @@ impl Fixture {
         });
         let clock = Arc::new(TestClock::default());
         let budget = if enabled {
-            Budget::new(fake.clone())
+            Budget::new(fake.clone()).with_keys(fake.clone())
         } else {
             Budget::default()
         };
@@ -796,6 +807,10 @@ fn image_args() -> Value {
 
 fn limit() -> SpendLimit {
     SpendLimit::new(Scope::Overall, Period::Day, 500, 300, 8_000)
+}
+
+fn key_limit() -> SpendLimit {
+    SpendLimit::new(Scope::SignIn, Period::Month, 500, 300, 8_000).with_id("fixture-credential")
 }
 
 fn ask(card: &str) -> Verdict {
@@ -1478,6 +1493,27 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
             "spend_limit_reached",
             None,
         ),
+        (
+            Verdict::Refuse { limit: key_limit() }.into(),
+            "key_limit_reached",
+            None,
+        ),
+        (
+            Verdict::Refuse {
+                limit: limit().with_reason(RefuseReason::TotalsUnsynced),
+            }
+            .into(),
+            "spend_totals_unsynced",
+            None,
+        ),
+        (
+            Verdict::Refuse {
+                limit: limit().with_reason(RefuseReason::Other("tracker_paused".into())),
+            }
+            .into(),
+            "spend_refused",
+            None,
+        ),
         (filed(declined(), "el_denied"), "declined", None),
         (Reply::Absent, "spend_check_unavailable", None),
         (Reply::Withheld, "spend_check_unavailable", None),
@@ -1520,7 +1556,13 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
             events.extend(["bind:prefrontal", "awaited_work.sync", "awaited_work.open"]);
         } else {
             assert_eq!(error.as_deref(), Some(expected));
-            assert_eq!(answer["retryable"], expected == "spend_check_unavailable");
+            assert_eq!(
+                answer["retryable"],
+                matches!(
+                    expected,
+                    "spend_check_unavailable" | "spend_totals_unsynced"
+                )
+            );
             assert_eq!(f.rows(), i64::from(expected == "spend_check_unavailable"));
             f.tick(86_400_000).await;
             assert_eq!(f.rows(), 0);

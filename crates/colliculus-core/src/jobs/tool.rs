@@ -1,4 +1,4 @@
-use super::{sqlite::refusal, EngineBinding};
+use super::{sqlite::refusal, EngineBinding, KeyCheck};
 use crate::routing::ScopedRouting;
 use cortexkit_role_media::{
     errors::{Failure, Refusal},
@@ -108,6 +108,7 @@ pub struct ToolCall {
     budget_project: Option<String>,
     budget_request_id: Option<String>,
     send_check: Option<SendCheck>,
+    key_check: Option<Arc<dyn KeyCheck>>,
 }
 
 #[derive(Default)]
@@ -138,6 +139,7 @@ impl ToolCall {
             budget_project: None,
             budget_request_id: None,
             send_check: None,
+            key_check: None,
         }
     }
 
@@ -167,6 +169,16 @@ impl ToolCall {
     pub fn with_send_check(mut self, check: SendCheck) -> Self {
         self.send_check = Some(check);
         self
+    }
+
+    /// Asks about the money of this call's jobs once their paying key is known.
+    pub fn with_key_check(mut self, check: Arc<dyn KeyCheck>) -> Self {
+        self.key_check = Some(check);
+        self
+    }
+
+    pub(super) fn key_check(&self) -> Option<Arc<dyn KeyCheck>> {
+        self.key_check.clone()
     }
 
     pub fn check_send(&self) -> Result<(), Failure> {

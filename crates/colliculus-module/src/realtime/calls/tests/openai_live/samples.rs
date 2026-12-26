@@ -101,6 +101,8 @@ async fn spend_limit_sample_a_call_ends_at_the_limit_with_its_usage() {
     let published = contract_sample("realtime-spend-limit.json");
     let mut detail = published["ended_event"]["failure"]["detail"].clone();
     detail["resets_at_ms"] = json!(RESETS.to_string());
+    // The published ending doesn't tell why it was refused yet.
+    detail["reason"] = json!("limit_reached");
     for (served, published) in [
         (json!(event), &published["ended_event"]),
         (json!(answer), &published["ended_answer"]),

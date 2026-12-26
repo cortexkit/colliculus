@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use colliculus_core::budget::Unanswered;
-use cortexkit_role_budget::{Verdict, VerdictReply};
+use cortexkit_role_budget::{RefuseReason, Scope, SpendLimit, Verdict, VerdictReply};
 
 use super::{
     admission::MediaTools,
@@ -39,10 +39,21 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
             Verdict::Ask { .. } | Verdict::Pending { .. } => {
                 Self::Wait(reply.approval.map(|card| card.elicitation_id))
             }
-            Verdict::Refuse { .. } => Self::Fail(Code::SpendLimitReached),
+            Verdict::Refuse { limit } => Self::Fail(refused(&limit)),
             Verdict::Declined { .. } => Self::Fail(Code::Declined),
             _ => Self::Unknown,
         }
+    }
+}
+
+/// "Limit reached" is said only if it is true. The owner also refuses when it can't
+/// tell how much was spent.
+fn refused(limit: &SpendLimit) -> Code {
+    match limit.effective_reason() {
+        RefuseReason::LimitReached if limit.scope == Scope::SignIn => Code::KeyLimitReached,
+        RefuseReason::LimitReached => Code::SpendLimitReached,
+        RefuseReason::TotalsUnsynced => Code::SpendUnsynced,
+        _ => Code::SpendRefused,
     }
 }
 

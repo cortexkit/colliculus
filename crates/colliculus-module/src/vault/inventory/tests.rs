@@ -42,6 +42,35 @@ fn unknown_and_unmapped_or_unusable_keys_never_make_a_provider_usable() {
     assert!(!inventory.has_usable_key("invented-provider"));
 }
 
+#[test]
+fn a_key_is_the_only_one_if_its_account_has_no_other_usable_key() {
+    let listed = |id: &str, account: &str, usable| ListedKey {
+        credential_id: id.into(),
+        provider_ids: vec![account.into()],
+        fusiform_provider_id: Some("openai".into()),
+        usable,
+        hosts: None,
+    };
+    let only = |keys| {
+        let inventory = VaultInventory::default();
+        inventory.state.send_replace(keys);
+        inventory.only_key("openai", "openai-platform")
+    };
+    assert_eq!(only(InventorySnapshot::Unknown), None);
+    let mut keys = vec![
+        listed("spent-key", "openai-platform", false),
+        listed("other-account", "openai-codex", true),
+    ];
+    assert_eq!(only(InventorySnapshot::Known(keys.clone())), None);
+    keys.push(listed("paying-key", "openai-platform", true));
+    assert_eq!(
+        only(InventorySnapshot::Known(keys.clone())).as_deref(),
+        Some("paying-key")
+    );
+    keys.push(listed("second-key", "openai-platform", true));
+    assert_eq!(only(InventorySnapshot::Known(keys)), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn timed_out_change_read_keeps_inventory_and_retries_without_another_notice() {
     let recording = Arc::new(RecordingVault::new());

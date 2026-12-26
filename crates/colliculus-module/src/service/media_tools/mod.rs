@@ -6,6 +6,7 @@ pub(super) mod catalog;
 pub(super) mod codes;
 mod delivery;
 mod inputs;
+mod key_check;
 pub(crate) mod models;
 mod output;
 pub(crate) mod pricing;

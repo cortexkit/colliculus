@@ -1,4 +1,5 @@
 use super::{KeyChanges, ListedKey, VaultService};
+use colliculus_core::budget::KeyList;
 use futures_util::{future::BoxFuture, StreamExt};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -31,6 +32,18 @@ impl InventorySnapshot {
         })
     }
 
+    /// The usable keys that this account of the provider can be charged through.
+    pub fn account_keys<'a>(
+        &'a self,
+        catalog_provider: &'a str,
+        account_provider: &'a str,
+    ) -> impl Iterator<Item = &'a ListedKey> {
+        self.usable_keys(catalog_provider).filter(move |key| {
+            key.account_providers(catalog_provider)
+                .any(|id| id == account_provider)
+        })
+    }
+
     pub fn has_usable_key(&self, provider: &str) -> bool {
         self.usable_keys(provider).next().is_some()
     }
@@ -47,6 +60,17 @@ impl Default for VaultInventory {
         Self {
             state: watch::channel(InventorySnapshot::Unknown).0,
         }
+    }
+}
+
+impl KeyList for VaultInventory {
+    fn only_key(&self, provider: &str, account_provider: &str) -> Option<String> {
+        let snapshot = self.state.borrow();
+        let mut ids = snapshot
+            .account_keys(provider, account_provider)
+            .map(|key| &key.credential_id);
+        let only = ids.next()?;
+        ids.all(|id| id == only).then(|| only.clone())
     }
 }
 

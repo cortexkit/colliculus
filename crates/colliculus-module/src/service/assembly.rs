@@ -88,6 +88,7 @@ fn assemble_with_usage(
     let declared = Arc::new(RwLock::new(
         inputs.facts.iter().cloned().map(Into::into).collect(),
     ));
+    let budget = budget.with_keys(Arc::new(inputs.inventory.clone()));
     assemble_services(inputs, declared, budget, usage).map(|(services, _)| services)
 }
 

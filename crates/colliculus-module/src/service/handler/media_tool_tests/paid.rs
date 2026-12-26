@@ -137,6 +137,11 @@ async fn run_paid(f: &mut Fixture, args: Value, output: JobOutput) {
 }
 
 fn remote(kind: Kind, mime: &str, rate: &str) -> Fixture {
+    let allowed = Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS);
+    remote_answering(kind, mime, rate, vec![allowed.into()])
+}
+
+fn remote_answering(kind: Kind, mime: &str, rate: &str, answers: Vec<Reply>) -> Fixture {
     let mut engine = Engine::new(
         kind.clone(),
         PROVIDER.into(),
@@ -166,8 +171,136 @@ fn remote(kind: Kind, mime: &str, rate: &str) -> Fixture {
                 per: 1,
             },
         )),
-        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        answers,
     )
+}
+
+/// An order for speech whose provider account has several keys.
+struct Order {
+    f: Fixture,
+    paid: Paid,
+    task: String,
+}
+
+impl Order {
+    async fn start(answers: Vec<Reply>) -> Self {
+        let rate = "rate.input.per_character";
+        let mut f = remote_answering(Kind::Synthesize, "audio/wav", rate, answers);
+        f.fake.several_keys.store(true, Ordering::SeqCst);
+        let audio = media("audio/wav", b"fixture sound").with_duration_ms(1_000);
+        let output = JobOutput::Synthesize(SynthesizeOutput::new(audio));
+        let paid = attach_paid_lane(&mut f, output).await;
+        let args = json!({"action":"generate","kind":"speech","provider":PROVIDER,"model":MODEL,
+            "text":"Read this","voice":"fixture-voice"});
+        let (error, reply) = f.head("media", args).await;
+        assert_eq!(error, None, "{reply}");
+        let task = reply["task_id"].as_str().unwrap().to_owned();
+        Self { f, paid, task }
+    }
+
+    /// Lets the task submit a job at `now`, runs it, and lets the task see its end.
+    async fn step(&self, now: u64) -> Value {
+        self.f.tick(now).await;
+        tokio::time::timeout(Duration::from_secs(5), self.paid.jobs.settle())
+            .await
+            .unwrap()
+            .unwrap();
+        self.f.tick(now + 100).await;
+        let args = json!({"action":"status","task_id":self.task});
+        self.f.head("media", args).await.1
+    }
+
+    fn sent(&self) -> u64 {
+        self.paid.sent.load(Ordering::SeqCst)
+    }
+
+    fn released(&self) -> Vec<String> {
+        let events = self.f.events().into_iter();
+        events
+            .filter(|event| event.starts_with("release:"))
+            .collect()
+    }
+
+    /// Checks that all questions are the first one, the last `repeats` of them with
+    /// the key that routing chose.
+    fn assert_asked(&self, count: usize, repeats: usize) {
+        let asked = self.f.fake.requests.lock().unwrap();
+        assert_eq!(asked.len(), count);
+        assert_eq!(asked[0].credential_id, None);
+        let with_key = asked[0].clone().with_credential_id("fixture-credential");
+        let (first, repeated) = asked.split_at(count - repeats);
+        assert!(first.iter().all(|request| *request == asked[0]));
+        assert!(repeated.iter().all(|request| *request == with_key));
+    }
+}
+
+#[tokio::test]
+async fn an_approved_order_asks_about_the_chosen_key_without_a_second_card() {
+    let approved = || Reply::from(Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS));
+    let card = filed(ask("fixture-card"), "el_fixture");
+    let order = Order::start(vec![card, approved(), approved()]).await;
+    order.f.tick(5_000).await;
+    let status = order.step(5_001).await;
+    assert_eq!(status["status"], "succeeded", "{status}");
+    assert_eq!(order.sent(), 1);
+    order.assert_asked(3, 1);
+    assert_eq!(order.f.fake.opened.lock().unwrap().len(), 1);
+    let progress = order.f.fake.progress.lock().unwrap();
+    assert!(progress.iter().all(|sent| sent.get("card_id").is_none()));
+    drop(progress);
+    assert_eq!(order.released(), ["release:fixture-hold"]);
+}
+
+#[tokio::test]
+async fn an_order_gives_back_a_hold_that_came_only_with_the_question_about_its_key() {
+    let hold = Verdict::allow_with_hold("key-hold", HOLD_ENDS_MS);
+    let order = Order::start(vec![Verdict::allow().into(), hold.into()]).await;
+    let status = order.step(0).await;
+    assert_eq!(status["status"], "succeeded", "{status}");
+    order.assert_asked(2, 1);
+    let row = record(&order.f.fake.store, &order.task).unwrap();
+    assert_eq!(row["hold_id"], "key-hold");
+    assert_eq!(row["hold_expires_at_ms"], HOLD_ENDS_MS);
+    assert_eq!(order.released(), ["release:key-hold"]);
+}
+
+#[tokio::test]
+async fn a_limit_on_the_chosen_key_ends_an_order_before_anything_is_sent() {
+    let hold = Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS);
+    let no_room = Verdict::Refuse { limit: key_limit() };
+    let order = Order::start(vec![hold.into(), no_room.into()]).await;
+    let status = order.step(0).await;
+    assert_eq!(status["status"], "failed", "{status}");
+    assert_eq!(status["code"], "key_limit_reached");
+    order.assert_asked(2, 1);
+    assert_eq!(order.sent(), 0);
+    let usage = order.paid.usage.read(READER, UsageReadRequest::new(10));
+    assert!(usage.await.unwrap().entries.is_empty());
+    assert_eq!(order.released(), ["release:fixture-hold"]);
+    let run_over = || {
+        let observed = order.f.fake.observed.lock().unwrap();
+        observed.len() == 1 && observed[0]["kind"] == "run_finished"
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !run_over() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("routing hears that the run is over");
+}
+
+#[tokio::test]
+async fn an_order_sends_nothing_until_the_question_about_its_key_is_answered() {
+    let approved = || Reply::from(Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS));
+    let order = Order::start(vec![approved(), Reply::Absent, approved()]).await;
+    let status = order.step(0).await;
+    assert_eq!(status["status"], "running", "{status}");
+    assert_eq!(order.sent(), 0);
+    let status = order.step(5_100).await;
+    assert_eq!(status["status"], "succeeded", "{status}");
+    assert_eq!(order.sent(), 1);
+    order.assert_asked(3, 2);
 }
 
 #[tokio::test]

@@ -120,11 +120,17 @@ impl Streams {
         .with_hold_wait_max_s(0);
         if !run.binding.engine.local && self.budget.enabled() {
             let attribution = Attribution::default();
-            let check = attribution.request(
-                budget::mint_request_id(),
-                run.budget_cost,
-                run.request.decision_id.clone(),
-            );
+            let binding = &run.binding;
+            let key = self
+                .budget
+                .only_key(&binding.engine.provider, &binding.account_provider);
+            let check = attribution
+                .request(
+                    budget::mint_request_id(),
+                    run.budget_cost,
+                    run.request.decision_id.clone(),
+                )
+                .with_key(key);
             let key = PendingKey::new(
                 "media.stream_transcribe",
                 &run.key.0,
@@ -186,6 +192,10 @@ impl Streams {
                 return Err(admission_lapsed());
             }
             self.permit_send(run.trust_id.as_deref()).await?;
+            if let Some(hold) = &mut run.budget_hold {
+                let checked = hold.check_key(&admission.account.credential_id).await;
+                checked.map_err(|limit| budget::refusal(&limit, self.inputs.clock.now_ms()))?;
+            }
             let credential = self
                 .inputs
                 .vault
@@ -325,7 +335,7 @@ impl Streams {
             };
         run.live.ready.store(true, Ordering::Release);
         if let Some(hold) = &mut run.budget_hold {
-            hold.admitted(&admission.account.credential_id, self.inputs.clock.now_ms());
+            hold.admitted(self.inputs.clock.now_ms());
         }
         if let Some(accepted) = run.accepted.take() {
             let _ = accepted.send(Ok(()));

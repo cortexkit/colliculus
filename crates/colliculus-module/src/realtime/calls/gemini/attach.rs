@@ -96,7 +96,7 @@ impl Calls {
         )?;
         let mut resources = pending.remove(id).expect("attached resources were checked");
         if let Some(hold) = &mut resources.hold {
-            hold.admitted(&attached.admission.account.credential_id, now);
+            hold.admitted(now);
         }
         let fork = call_fork::CallFork::new(id, &answer.call_id, resources.fork);
         let live = Arc::new(GeminiLive::new(

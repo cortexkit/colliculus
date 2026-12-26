@@ -2,14 +2,15 @@
 
 use async_trait::async_trait;
 use cortexkit_role_budget::{
-    Kind, ReleaseReply, ReleaseRequest, SpendLimitReached, UnpricedVerdictRequest, Verdict,
-    VerdictReply, VerdictRequest, WithdrawReply, BUDGET_UNPRICED_CAPABILITY,
-    BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    Kind, RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendLimit, SpendLimitReached,
+    UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
+    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
 };
 use cortexkit_role_media::{describe::Engine, jobs::SubmitRequest};
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,18 @@ pub const BOUND: Duration = Duration::from_millis(300);
 pub const MEDIA_BOUND: Duration = Duration::from_secs(5);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
+/// Says that it is one key's limit, so that the person knows what to raise.
+pub const KEY_LIMIT_SENTENCE: &str =
+    "The spending limit for the provider key that would pay for this was reached.";
+pub const UNSYNCED_SENTENCE: &str =
+    "Spending on your other computers can't be checked right now, so this wasn't started.";
+const UNSYNCED_END_SENTENCE: &str =
+    "Spending on your other computers can't be checked right now, so this was stopped.";
+/// For a reason that this version doesn't know.
+pub const REFUSED_SENTENCE: &str = "Spending Tracker refused this.";
+/// When to try again if the other computers' totals couldn't be read. That can
+/// pass at any moment and has nothing to do with the end of the limit's period.
+const UNSYNCED_RETRY_MS: u64 = 60_000;
 
 #[derive(Debug)]
 pub enum CheckRefusal {
@@ -122,8 +135,18 @@ pub trait BatchEstimator: Send + Sync {
     ) -> Result<Option<u64>, Refusal>;
 }
 
+/// Which keys can pay, as far as that is known before routing chooses one.
+pub trait KeyList: Send + Sync {
+    /// The one usable key of this provider account. `None` if it has several or
+    /// none, or if the keys aren't known yet.
+    fn only_key(&self, provider: &str, account_provider: &str) -> Option<String>;
+}
+
 #[derive(Clone, Default)]
-pub struct Budget(Option<Arc<Client>>);
+pub struct Budget {
+    client: Option<Arc<Client>>,
+    keys: Option<Arc<dyn KeyList>>,
+}
 
 struct Client {
     owner: Arc<dyn Owner>,
@@ -195,22 +218,37 @@ pub enum Approval {
 
 impl Budget {
     pub fn new(owner: Arc<dyn Owner>) -> Self {
-        Self(Some(Arc::new(Client {
-            owner,
-            unavailable: AtomicBool::new(false),
-            absent: AtomicBool::new(false),
-            warmed: AtomicBool::new(false),
-            unpriced_missing: AtomicBool::new(false),
-            unpriced_extend_missing: AtomicBool::new(false),
-        })))
+        Self {
+            client: Some(Arc::new(Client {
+                owner,
+                unavailable: AtomicBool::new(false),
+                absent: AtomicBool::new(false),
+                warmed: AtomicBool::new(false),
+                unpriced_missing: AtomicBool::new(false),
+                unpriced_extend_missing: AtomicBool::new(false),
+            })),
+            keys: None,
+        }
+    }
+
+    pub fn with_keys(mut self, keys: Arc<dyn KeyList>) -> Self {
+        self.keys = Some(keys);
+        self
     }
 
     pub fn enabled(&self) -> bool {
-        self.0.is_some()
+        self.client.is_some()
+    }
+
+    /// The key that the first question about a spend can name: the owner checks a
+    /// key's limit only if the question names the key. With several keys only
+    /// routing decides which one pays, and the question is repeated then.
+    pub fn only_key(&self, provider: &str, account_provider: &str) -> Option<String> {
+        self.keys.as_ref()?.only_key(provider, account_provider)
     }
 
     pub async fn check(&self, check: SpendCheck) -> Result<Approval, CheckRefusal> {
-        let Some(client) = &self.0 else {
+        let Some(client) = &self.client else {
             return Ok(Approval::Unavailable);
         };
         // Opening the route can take longer than a verdict may, right after a
@@ -265,7 +303,7 @@ impl Budget {
     }
 
     pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
-        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
             || !request
                 .media
@@ -298,20 +336,20 @@ impl Budget {
     }
 
     pub async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
-        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         tokio::time::timeout(MEDIA_BOUND, client.owner.withdraw(request_id))
             .await
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
     pub async fn release(&self, hold_id: &str) -> Result<ReleaseReply, Unanswered> {
-        let client = self.0.as_ref().ok_or(Unanswered::Unavailable)?;
+        let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         tokio::time::timeout(BOUND, client.owner.release(ReleaseRequest::new(hold_id)))
             .await
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
-    pub(crate) fn reservation(&self, id: Option<String>) -> Reservation {
+    pub fn reservation(&self, id: Option<String>) -> Reservation {
         Reservation {
             budget: self.clone(),
             id,
@@ -319,8 +357,9 @@ impl Budget {
     }
 }
 
-/// A hold stays owned by the submit future until the job row owns it.
-pub(crate) struct Reservation {
+/// A hold that is released unless it is committed: it belongs to whoever placed it
+/// until a stored row owns it.
+pub struct Reservation {
     budget: Budget,
     id: Option<String>,
 }
@@ -330,7 +369,7 @@ impl Reservation {
         self.id.as_deref()
     }
 
-    pub(crate) fn commit(mut self) {
+    pub fn commit(mut self) {
         self.id.take();
     }
 
@@ -380,7 +419,9 @@ impl Attribution {
 /// A question about the stack's own media spend, before it takes one of the
 /// contract's two request shapes. It has no field that only one shape allows,
 /// so it can't describe a request the owner would refuse as malformed.
-#[derive(Clone, Debug)]
+///
+/// It is stored with a job, which repeats it when the paying key is known.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpendCheck {
     pub(crate) request_id: String,
     /// `None` when the price isn't known; `Some(0)` is a real price of zero.
@@ -392,10 +433,47 @@ pub struct SpendCheck {
     hold_id: Option<String>,
 }
 
+impl SpendCheck {
+    /// Names the key that will pay, if that is certain already.
+    pub fn with_key(mut self, credential_id: Option<String>) -> Self {
+        self.credential_id = credential_id;
+        self
+    }
+
+    /// The same question about the key that routing has chosen, or `None` if it
+    /// named that key already. It keeps its id: the owner then checks only the
+    /// key's limits. Under a new id it would place a second hold.
+    pub(crate) fn for_key(&self, credential_id: &str) -> Option<Self> {
+        (self.credential_id.as_deref() != Some(credential_id))
+            .then(|| self.clone().with_key(Some(credential_id.to_owned())))
+    }
+}
+
 pub fn mint_request_id() -> String {
     format!("colliculus-{}", uuid::Uuid::new_v4())
 }
 
+/// What a person is told. "Limit reached" is said only if it is true: the owner
+/// also refuses when it can't tell how much was spent.
+fn sentence(limit: &SpendLimit, running: bool) -> &'static str {
+    match limit.effective_reason() {
+        RefuseReason::LimitReached if limit.scope == Scope::SignIn => KEY_LIMIT_SENTENCE,
+        RefuseReason::LimitReached => LIMIT_SENTENCE,
+        RefuseReason::TotalsUnsynced if running => UNSYNCED_END_SENTENCE,
+        RefuseReason::TotalsUnsynced => UNSYNCED_SENTENCE,
+        _ => REFUSED_SENTENCE,
+    }
+}
+
+fn retry_after_ms(limit: &SpendLimit, now_ms: u64) -> u64 {
+    let until_reset = limit.resets_at_ms.saturating_sub(now_ms);
+    match limit.effective_reason() {
+        RefuseReason::TotalsUnsynced => until_reset.min(UNSYNCED_RETRY_MS),
+        _ => until_reset,
+    }
+}
+
+/// The answer to a request that was not started.
 pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
     let CheckRefusal::Limit(limit) = error else {
         return Refusal::new(
@@ -404,8 +482,8 @@ pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
             RefusalDetail::new(RefusalClass::Permanent),
         );
     };
-    let retry = limit.limit.resets_at_ms.saturating_sub(now_ms);
-    let mut detail = RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(retry);
+    let mut detail = RefusalDetail::new(RefusalClass::Transient)
+        .with_retry_after_ms(retry_after_ms(&limit.limit, now_ms));
     detail
         .members
         .insert("limit".into(), serde_json::json!(limit.limit));
@@ -414,10 +492,21 @@ pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
             .members
             .insert("card_id".into(), card_id.clone().into());
     }
-    Refusal::new(SPEND_LIMIT_REACHED.into(), LIMIT_SENTENCE.into(), detail)
+    let sentence = sentence(&limit.limit, false);
+    Refusal::new(SPEND_LIMIT_REACHED.into(), sentence.into(), detail)
 }
 
+/// The end of a call or a dictation that was already running.
 pub fn failure(error: &CheckRefusal, now_ms: u64) -> Failure {
+    failure_saying(error, now_ms, true)
+}
+
+/// The end of an accepted job of which nothing was sent.
+pub fn unstarted_failure(error: &CheckRefusal, now_ms: u64) -> Failure {
+    failure_saying(error, now_ms, false)
+}
+
+fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
     let CheckRefusal::Limit(limit) = error else {
         return Failure::new(
             UNEXPECTED_VERDICT.into(),
@@ -425,16 +514,18 @@ pub fn failure(error: &CheckRefusal, now_ms: u64) -> Failure {
             UNEXPECTED_VERDICT_MESSAGE.into(),
         );
     };
+    let SpendLimitReached { limit, card_id, .. } = &**limit;
+    let mut detail = spend_limit_failure_detail(limit, card_id.as_deref());
+    // The media contract's helper leaves the reason out. Without it, whoever reads
+    // the detail would take every refusal for a reached limit.
+    detail.insert("reason".into(), limit.effective_reason().as_str().into());
     Failure::new(
         SPEND_LIMIT_REACHED.into(),
         RefusalClass::Transient,
-        LIMIT_SENTENCE.into(),
+        sentence(limit, running).into(),
     )
-    .with_retry_after_ms(limit.limit.resets_at_ms.saturating_sub(now_ms))
-    .with_detail(spend_limit_failure_detail(
-        &limit.limit,
-        limit.card_id.as_deref(),
-    ))
+    .with_retry_after_ms(retry_after_ms(limit, now_ms))
+    .with_detail(detail)
 }
 
 pub struct LiveHold {
@@ -471,6 +562,24 @@ impl LiveHold {
         })
     }
 
+    /// Asks the first question again about the key that routing has chosen, unless
+    /// it named that key already. Call this after the admission and before
+    /// anything is opened at the provider. If it refuses, the hold is still open.
+    pub async fn check_key(&mut self, credential_id: &str) -> Result<(), CheckRefusal> {
+        let Some(request) = self.request.for_key(credential_id) else {
+            return Ok(());
+        };
+        self.request = request.clone();
+        if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
+            self.approved = true;
+            // If no other limit applies, the owner places the hold only now.
+            if hold.is_some() {
+                self.reservation.id = hold;
+            }
+        }
+        Ok(())
+    }
+
     pub fn usage_id(&self) -> Option<&str> {
         self.approved.then_some(self.request.request_id.as_str())
     }
@@ -484,8 +593,8 @@ impl LiveHold {
         Some(hold_id)
     }
 
-    pub fn admitted(&mut self, credential_id: &str, now_ms: u64) {
-        self.request.credential_id = Some(credential_id.to_owned());
+    /// The first minute starts now.
+    pub fn admitted(&mut self, now_ms: u64) {
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
     }
 

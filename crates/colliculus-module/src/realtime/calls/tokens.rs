@@ -60,6 +60,7 @@ impl Calls {
         request: &TokenRequest,
         attribution: &Attribution,
         entry: &crate::catalog::CatalogEntry,
+        key: Option<String>,
     ) -> Result<Option<LiveHold>, Refusal> {
         self.reserve_token_budget(
             principal,
@@ -69,6 +70,7 @@ impl Calls {
                 LiveModel::Live1 => crate::budget::live_minute(entry),
                 LiveModel::Duplex1 => crate::budget::duplex_minute(entry),
             },
+            key,
         )
         .await
     }
@@ -79,33 +81,53 @@ impl Calls {
         request: &TokenRequest,
         attribution: &Attribution,
         cost: Option<u64>,
+        key: Option<String>,
     ) -> Result<Option<LiveHold>, Refusal> {
         Ok(if self.budget.enabled() {
             // Two overlapping mints must not both consume one card approval.
             let _gate = self.token_budget_gate.lock().await;
-            let key = PendingKey::new(
+            let pending = PendingKey::new(
                 "realtime.token",
                 principal,
                 &request.call_id,
                 request,
                 attribution,
             )?;
-            let check = attribution.request(
-                budget::mint_request_id(),
-                cost,
-                Some(request.decision_id.clone()),
-            );
-            Some(
-                key.start_live(
-                    &self.inputs.store,
-                    self.inputs.clock.as_ref(),
-                    &self.budget,
-                    check,
+            let check = attribution
+                .request(
+                    budget::mint_request_id(),
+                    cost,
+                    Some(request.decision_id.clone()),
                 )
-                .await?,
+                .with_key(key);
+            Some(
+                pending
+                    .start_live(
+                        &self.inputs.store,
+                        self.inputs.clock.as_ref(),
+                        &self.budget,
+                        check,
+                    )
+                    .await?,
             )
         } else {
             None
+        })
+    }
+
+    /// Once routing has chosen the key that pays for a new call, that key's limits
+    /// are checked as well. A refusal gives the admission back; the caller
+    /// releases the hold.
+    pub(super) async fn check_paying_key(
+        &self,
+        hold: &mut Option<LiveHold>,
+        admission: &AccountForAnswer,
+    ) -> Result<(), Refusal> {
+        let Some(hold) = hold else { return Ok(()) };
+        let checked = hold.check_key(&admission.account.credential_id).await;
+        checked.map_err(|limit| {
+            self.release(admission.clone());
+            budget::refusal(&limit, self.now())
         })
     }
 }

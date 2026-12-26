@@ -334,6 +334,7 @@ const DUE: &str = "SELECT id FROM media_tasks INDEXED BY media_tasks_due
 const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms < ?1 ORDER BY due_at_ms, id";
 
+#[derive(Clone)]
 pub(super) struct Tasks(Arc<Mutex<Store>>);
 
 impl Tasks {

@@ -177,7 +177,7 @@ async fn attempt(
         request: serde_json::from_value(json!({"client_job_id":"fixture-job","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
         account_provider: row.engine.provider.clone(),
         engine: row.engine, decoded_duration_ms: Some(1), origin: None,
-        budget_request_id: None, vendor_work: None,
+        budget_request_id: None, key_check: None, vendor_work: None,
     };
     runner
         .pending

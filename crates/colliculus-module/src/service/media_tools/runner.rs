@@ -14,7 +14,7 @@ use colliculus_core::{
 };
 use cortexkit_role_media::{
     bias::MediaPrivacy,
-    errors::{Failure, Refusal, RefusalClass},
+    errors::{Refusal, RefusalClass},
     jobs::JobInput,
 };
 use cortexkit_role_routing::{
@@ -29,6 +29,7 @@ use uuid::Uuid;
 use super::{
     admission::{MediaTools, PEER_BOUND},
     codes::Code,
+    key_check::TaskKeyCheck,
     pricing,
     restart::Child,
     scope::{peer_retry, ReportRoute, ScopeError},
@@ -758,7 +759,7 @@ impl MediaTools {
                 } else {
                     RefusalClass::Permanent
                 };
-                Failure::new(code.as_str().into(), class, code.message().into())
+                code.failure(class)
             })
         });
         let work: Arc<dyn AdmissionWork> = lane.jobs.clone();
@@ -769,13 +770,17 @@ impl MediaTools {
             self.config.renewal_retry_ms,
             groups,
         );
-        let call = ToolCall::new(client_id.to_string(), Arc::new(router))
+        let mut call = ToolCall::new(client_id.to_string(), Arc::new(router))
             .with_budget_request_id(task.id.clone())
             .with_send_check(send_check);
-        let call = Arc::new(match &task.owner.project {
-            Some(project) => call.with_budget_project(project.clone()),
-            None => call,
-        });
+        if let Some(project) = &task.owner.project {
+            call = call.with_budget_project(project.clone());
+        }
+        let (budget, tasks) = (self.budget.clone(), self.tasks.clone());
+        if let Some(check) = TaskKeyCheck::new(budget, tasks, self.actions.clone(), task) {
+            call = call.with_key_check(check);
+        }
+        let call = Arc::new(call);
         let result = lane
             .jobs
             .submit_tool(
@@ -930,7 +935,7 @@ mod tests {
     };
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
-        errors::Refusal,
+        errors::{Failure, Refusal},
         jobs::{
             ImageInput, ImageOutput, JobOutput, JobStatus, StatusRequest, SubmitRequest,
             TranscribeOutput,
@@ -1865,6 +1870,13 @@ mod tests {
             (
                 failure("input_too_large", Some(("limit", "max_input_bytes"))),
                 Code::TooLarge,
+            ),
+            (failure("spend_limit_reached", None), Code::SpendLimitReached),
+            (failure("key_limit_reached", None), Code::KeyLimitReached),
+            (failure("spend_totals_unsynced", None), Code::SpendUnsynced),
+            (
+                failure("spend_check_unavailable", None),
+                Code::SpendCheckUnavailable,
             ),
             (failure("something_new", None), Code::EngineFailed),
         ] {

@@ -219,7 +219,7 @@ mod identity_tests {
                 request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"shared-model","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
                 account_provider: row.engine.provider.clone(),
                 engine: row.engine, decoded_duration_ms: Some(1), origin: None,
-                budget_request_id: None, vendor_work: None,
+                budget_request_id: None, key_check: None, vendor_work: None,
             };
             runner
                 .pending
@@ -296,7 +296,7 @@ mod identity_tests {
             request: serde_json::from_value::<SubmitRequest>(json!({"client_job_id":"fixture","kind":"transcribe","model":"gpt-transcribe","input":{"audio":{"mime":"audio/wav","data":"AA==","bytes":1,"sha256":"0".repeat(64)}}})).unwrap(),
             account_provider: row.engine.provider.clone(),
             engine: row.engine, decoded_duration_ms: Some(1), origin: None,
-            budget_request_id: None, vendor_work: None,
+            budget_request_id: None, key_check: None, vendor_work: None,
         };
         runner
             .pending
@@ -965,11 +965,11 @@ impl AttemptRunner {
             )
             .with_retry_after_ms(5_000));
         }
-        if !inventory.usable_keys(&key.1).any(|listed| {
-            listed
-                .account_providers(&key.1)
-                .any(|id| id == account_provider)
-        }) {
+        if inventory
+            .account_keys(&key.1, account_provider)
+            .next()
+            .is_none()
+        {
             return Err(Failure::new(
                 "credential_missing".into(),
                 RefusalClass::Permanent,
@@ -1099,6 +1099,7 @@ impl AttemptRunner {
             ));
         }
         let mut admission = None;
+        let mut spend_allowed = job.budget_request_id.is_some();
         let mut version = None;
         let mut invalid_key = None;
         if !job.engine.local {
@@ -1107,6 +1108,11 @@ impl AttemptRunner {
                 .await
                 .map_err(outcome::refusal)?;
             self.permit_send(trust_id.as_deref()).await?;
+            // Only routing's answer tells which key pays, if there are several, and
+            // that key may have a spending limit of its own.
+            if let Some(check) = &job.key_check {
+                spend_allowed |= check.check(&live.account.credential_id).await?;
+            }
             let key = self
                 .read_key(job, &live.account.credential_id, &request.url)
                 .await?;
@@ -1198,7 +1204,7 @@ impl AttemptRunner {
                 return Err(failure);
             }
         }
-        if job.budget_request_id.is_some() {
+        if spend_allowed {
             self.services
                 .usage
                 .mark_budget_sent(&job.job_id)

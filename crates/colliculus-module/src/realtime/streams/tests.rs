@@ -52,6 +52,13 @@ struct Peers {
     renewal: crate::realtime::observations::fake::Script,
     /// Renewals bring another account than the one that was admitted.
     other_account: AtomicBool,
+    /// The account has more keys than the one that is chosen here.
+    several_keys: AtomicBool,
+}
+impl colliculus_core::budget::KeyList for Peers {
+    fn only_key(&self, _: &str, _: &str) -> Option<String> {
+        (!self.several_keys.load(Ordering::SeqCst)).then(|| "invented-credential".into())
+    }
 }
 #[async_trait]
 impl RoutingService for Peers {
@@ -451,7 +458,7 @@ impl Fixture {
                     ..Config::default()
                 },
             })
-            .with_budget(budget),
+            .with_budget(budget.with_keys(peers.clone())),
         );
         *streams.adapter.lock().unwrap() = Some(adapter.clone());
         Self {
