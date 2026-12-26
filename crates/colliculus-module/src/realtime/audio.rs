@@ -32,6 +32,9 @@ impl Input {
 /// this a frame keeps its reply, so the caller's own window of eight slows it
 /// down instead of this module's memory growing.
 const EARLY_BYTES_MAX: u64 = 4 * 1024 * 1024;
+/// What a waiting frame counts for at least. A frame takes memory beside its audio,
+/// so any number of empty or tiny ones would otherwise fit.
+const FRAME_BYTES_MIN: u64 = 256;
 
 type Reply = oneshot::Sender<Result<(), Refusal>>;
 
@@ -83,8 +86,10 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    fn len(&self) -> u64 {
-        self.data.as_ref().map_or(0, |data| data.len() as u64)
+    /// The room it takes while it waits here.
+    fn room(&self) -> u64 {
+        let audio = self.data.as_ref().map_or(0, |data| data.len() as u64);
+        audio.max(FRAME_BYTES_MIN)
     }
 }
 
@@ -102,7 +107,7 @@ pub(super) struct Audio {
     limits: Limits,
     /// Bytes of every accepted frame, forwarded or not.
     accepted: u64,
-    /// Bytes of answered frames that still wait here.
+    /// The room that answered frames take which still wait here.
     early: u64,
     forward: u64,
     arrival: u64,
@@ -234,7 +239,7 @@ impl Audio {
         let Some(frame) = self.frames.get_mut(&seq) else {
             return;
         };
-        let early = self.early + frame.len();
+        let early = self.early + frame.room();
         if frame.crossed.is_some() || early > EARLY_BYTES_MAX {
             return;
         }
@@ -249,7 +254,7 @@ impl Audio {
         let frame = self.frames.remove(&self.forward)?;
         self.forward += 1;
         if frame.reply.is_none() {
-            self.early -= frame.len();
+            self.early -= frame.room();
             // The frames beyond a missing one may have waited for this room. The
             // others are answered when it is their turn to be forwarded.
             for seq in self.ahead.clone() {
@@ -409,6 +414,24 @@ mod tests {
             assert_eq!(frame.data.unwrap(), vec![seq as u8; MIB]);
             assert_eq!(frame.reply.is_some(), seq >= 4);
         }
+    }
+
+    #[test]
+    fn empty_frames_take_room_too() {
+        let mut audio = Audio::default();
+        let answered = EARLY_BYTES_MAX / FRAME_BYTES_MIN;
+        for seq in 0..answered {
+            let mut reply = audio.insert(sized(seq, 0), true).unwrap();
+            assert!(accepted(&mut reply), "seq {seq}");
+        }
+        let mut late = audio.insert(sized(answered, 0), true).unwrap();
+        assert!(waiting(&mut late));
+        for seq in 0..=answered {
+            let frame = audio.pop().unwrap();
+            assert_eq!(frame.data, Some(vec![]));
+            assert_eq!(frame.reply.is_some(), seq == answered);
+        }
+        assert_eq!(audio.early, 0);
     }
 
     #[test]
