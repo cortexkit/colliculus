@@ -1609,6 +1609,7 @@ mod tests {
             if case == "first public version" {
                 as_an_older_version_left_it(
                     "DROP TABLE engine_trials;
+                     ALTER TABLE usage_attempts DROP COLUMN sent;
                      ALTER TABLE usage_feed_identity DROP COLUMN paid_attempts;
                      ALTER TABLE usage_feed_identity DROP COLUMN unfinished_void;
                      DELETE FROM colliculus_migrations WHERE module='usage' AND version>4;",

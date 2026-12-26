@@ -304,7 +304,7 @@ async fn kept_jobs_do_not_stop_the_batches_behind_them() {
     for n in 0..=BATCH_ROWS as u64 {
         seed(&f.store.lock().unwrap(), &format!("kept-{n}"), 0, "text");
     }
-    f.execute("INSERT INTO usage_attempts SELECT id,1,id||'/1','{}' FROM jobs");
+    f.execute("INSERT INTO usage_attempts(job_id,attempt,record_id,template) SELECT id,1,id||'/1','{}' FROM jobs");
     seed(&f.store.lock().unwrap(), "old", 1, "text");
     seed(&f.store.lock().unwrap(), "young", 5, "text");
     f.sweep(DAY_MS + 1).await;

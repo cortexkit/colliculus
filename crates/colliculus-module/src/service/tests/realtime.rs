@@ -450,7 +450,8 @@ fn served_manifest_pins_eight_operations_and_realtime_limits() {
             "bias_packs",
             "stream_transcribe",
             "realtime",
-            "voice-front/v1"
+            "voice-front/v1",
+            "word_times"
         ])
     );
     assert!(facts

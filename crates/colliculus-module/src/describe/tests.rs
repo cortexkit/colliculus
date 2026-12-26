@@ -81,7 +81,8 @@ fn production_facts_pass_the_contract_checker() {
             Group::BiasPacks,
             Group::StreamTranscribe,
             Group::Realtime,
-            Group::VoiceFront
+            Group::VoiceFront,
+            Group::WordTimes,
         ]
     );
     assert_eq!(describe.jobs_survive_restart, Some(true));
