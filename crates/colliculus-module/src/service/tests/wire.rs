@@ -223,24 +223,38 @@ async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
             bytes <= MAX_ROLE_DECLARATIONS_BYTES,
             "{path}: {bytes} compact JSON bytes exceed the {MAX_ROLE_DECLARATIONS_BYTES}-byte role declaration cap"
         );
-        eprintln!(
-            "{path}: {bytes} compact JSON bytes, {} bytes of headroom",
-            MAX_ROLE_DECLARATIONS_BYTES - bytes
-        );
+        let percent = 100.0 * bytes as f64 / MAX_ROLE_DECLARATIONS_BYTES as f64;
+        eprintln!("{path}: {bytes} / {MAX_ROLE_DECLARATIONS_BYTES} compact JSON bytes ({percent:.1}%); {} bytes of headroom", MAX_ROLE_DECLARATIONS_BYTES - bytes);
     }
 
-    let (handler, engines) = super::super::sets::fully_declared_handler().await;
+    let (handler, catalog) = super::super::sets::fully_declared_handler().await;
     let (handle, mut stream, serving, hello) =
         serve_handler(handler, &["catalog.update_role_declarations"]).await;
     let hello: Value = serde_json::from_slice(&hello.body).unwrap();
     let declarations = &hello["manifest"]["role_declarations"];
-    assert_eq!(declarations["media-provider/v1"]["engines"], json!(engines));
+    let media = &declarations["media-provider/v1"];
+    assert_eq!(media["engines"], json!(catalog.facts.engines));
+    assert_eq!(
+        media["preferred"],
+        json!([
+            {"kind":"transcribe","provider":"local","model":"parakeet-tdt-0.6b-v3"},
+            {"kind":"transcribe","provider":"local","model":"qwen3-asr-1.7b"},
+        ])
+    );
+    for (model, count) in [("parakeet-tdt-0.6b-v3", 25), ("qwen3-asr-1.7b", 30)] {
+        let engine = media["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|engine| engine["local"] == true && engine["model"] == model)
+            .unwrap();
+        assert_eq!(engine["languages"].as_array().unwrap().len(), count);
+    }
     check_budget("HELLO", declarations);
     validate_hello_role_declarations(&hello).unwrap();
 
     let publisher = LivePublisher::default();
     publisher.set_handle(handle);
-    let catalog = EngineCatalog::from_engines(engines);
     let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(update.header.ty, FrameType::Request);
