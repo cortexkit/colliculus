@@ -3,6 +3,7 @@ use crate::{
     engine::{
         common::Outcome,
         http::{IMAGE_BYTES, VIDEO_BYTES},
+        polled,
         visual::{billed, decoded_image, invalid_request, video_output},
         CancelSlot, EngineReport, EngineRequest,
     },
@@ -128,6 +129,7 @@ impl Fal {
                     &request.url,
                     &generation.body,
                     Arc::new(credential),
+                    request.vendor_job.as_ref(),
                     cancel,
                     &mut vendor_id,
                 )
@@ -136,7 +138,10 @@ impl Fal {
                 .pointer(generation.result_url)
                 .and_then(Value::as_str)
                 .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            let bytes = self.download(url, generation.mime, generation.cap).await?;
+            let bytes = polled::answer(self.poll_interval, self.timeout, || {
+                self.download(url, generation.mime, generation.cap)
+            })
+            .await?;
             let output = if generation.mime == "video/mp4" {
                 video_output(&bytes)
             } else {

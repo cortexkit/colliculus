@@ -6,7 +6,7 @@ mod queue;
 mod speech;
 pub(crate) use generate::flux_resolution;
 
-use crate::engine::{common, http, CancelSlot, Engine, EngineReport, EngineRequest};
+use crate::engine::{common, http, polled, CancelSlot, Engine, EngineReport, EngineRequest};
 use async_trait::async_trait;
 use cortexkit_role_media::{errors::Refusal, jobs::JobInput};
 use reqwest::{Client, Method, RequestBuilder, Url};
@@ -63,6 +63,14 @@ impl Fal {
 impl Engine for Fal {
     async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
         Ok(request.decoded_duration_ms)
+    }
+
+    fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
+        match request.request.input {
+            JobInput::Image(_) => Some(polled::IMAGE_LIMIT),
+            JobInput::Video(_) => Some(polled::VIDEO_LIMIT),
+            _ => None,
+        }
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {

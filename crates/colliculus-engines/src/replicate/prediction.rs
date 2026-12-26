@@ -1,11 +1,12 @@
 use super::Replicate;
 use crate::engine::{
     common::{self, Outcome},
-    http::{bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
-    CancelError, CancelSlot, EngineCredential, EngineFailure,
+    http::{self, bounded_bytes, https_url, ERROR_BYTES, TEXT_BYTES, VIDEO_BYTES},
+    polled::{self, Miss, Reference},
+    CancelError, CancelSlot, EngineCredential, EngineFailure, VendorJob,
 };
 use cortexkit_role_media::errors::{Failure, RefusalClass};
-use reqwest::{header::RETRY_AFTER, Method, Response};
+use reqwest::{Method, Response};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -46,27 +47,23 @@ impl Replicate {
         url: &str,
         body: Option<&Value>,
         credential: &EngineCredential,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         let response =
             self.send(method, url, body, credential)
                 .await
                 .map_err(|error| match error {
-                    CancelError::Refused => EngineFailure::Passthrough(Failure::new(
+                    CancelError::Refused => Miss::from(EngineFailure::Passthrough(Failure::new(
                         "credential_scope_mismatch".into(),
                         RefusalClass::Permanent,
                         "credential scope does not permit this Replicate request".into(),
-                    )),
-                    _ => failure(Outcome::Unavailable),
+                    ))),
+                    _ => Miss::lost(failure(Outcome::Unavailable)),
                 })?;
         let status = response.status();
         if !status.is_success() {
             // Status only: Replicate's error bodies can echo request text.
             tracing::warn!(status = status.as_u16(), "Replicate refused the request");
-            let hint = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(common::seconds_to_ms);
+            let headers = response.headers().clone();
             let outcome = match status.as_u16() {
                 401 => {
                     // The vault can require structured evidence besides the status.
@@ -88,68 +85,87 @@ impl Replicate {
                 402 => Outcome::Billing,
                 _ => Outcome::Refused,
             };
-            return Err(common::failure(outcome, None, hint, FAILURE));
+            let failure = common::failure(outcome, None, http::retry_after_ms(&headers), FAILURE);
+            return Err(Miss::from_status(status, &headers, failure));
         }
-        let bytes = bounded_bytes(response, TEXT_BYTES).await.map_err(failure)?;
-        serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply))
+        let bytes = bounded_bytes(response, TEXT_BYTES)
+            .await
+            .map_err(|outcome| Miss::from_body(outcome, failure))?;
+        serde_json::from_slice(&bytes).map_err(|_| failure(Outcome::MalformedReply).into())
     }
 
+    /// The job, and the reply that names it, which also has its first state.
+    async fn start(
+        &self,
+        url: &str,
+        body: &Value,
+        credential: &EngineCredential,
+    ) -> Result<(Reference, Value), EngineFailure> {
+        let reply = self
+            .reply(Method::POST, url, Some(body), credential)
+            .await?;
+        let id = reply["id"]
+            .as_str()
+            .and_then(|id| common::safe_id(id, credential.expose()))
+            .map(str::to_owned);
+        let address = |name: &str| reply["urls"][name].as_str().map(str::to_owned);
+        let job = Reference {
+            id,
+            // Only a prediction that is over already needs no address to ask at.
+            ask: address("get").unwrap_or_default(),
+            result: None,
+            cancel: address("cancel"),
+        };
+        Ok((job, reply))
+    }
+
+    /// Runs one prediction, or goes on with the one that `vendor_job` has saved, and
+    /// returns the address of its video.
     pub(super) async fn predict(
         &self,
         url: &str,
         body: &Value,
         credential: Arc<EngineCredential>,
+        vendor_job: Option<&VendorJob>,
         cancel: &CancelSlot,
         vendor_id: &mut Option<String>,
     ) -> Result<String, EngineFailure> {
-        let mut reply = self
-            .reply(Method::POST, url, Some(body), &credential)
-            .await?;
-        *vendor_id = reply["id"]
-            .as_str()
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 256
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                    && (credential.expose().is_empty()
-                        || !id
-                            .as_bytes()
-                            .windows(credential.expose().len())
-                            .any(|window| window == credential.expose()))
-            })
-            .map(str::to_owned);
-        if let Some(url) = reply.pointer("/urls/cancel").and_then(Value::as_str) {
-            let url = url.to_owned();
+        let (job, first) = match Reference::load(vendor_job, &credential)? {
+            Some(job) => (job, None),
+            None => {
+                let (job, reply) = self.start(url, body, &credential).await?;
+                (job, Some(reply))
+            }
+        };
+        vendor_id.clone_from(&job.id);
+        if let Some(url) = job.cancel.clone() {
             let adapter = self.clone();
-            let cancel_credential = credential.clone();
-            cancel.register(async move { adapter.cancel(&url, &cancel_credential).await });
+            let credential = credential.clone();
+            cancel.register(async move { adapter.cancel(&url, &credential).await });
         }
-        let poll_url = reply
-            .pointer("/urls/get")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        loop {
-            match reply["status"].as_str() {
-                Some("starting" | "processing") => {
-                    let poll_url = poll_url
-                        .as_deref()
-                        .ok_or_else(|| failure(Outcome::MalformedReply))?;
-                    tokio::time::sleep(self.poll_interval).await;
-                    reply = self.reply(Method::GET, poll_url, None, &credential).await?;
-                }
+        let has_address = !job.ask.is_empty();
+        if has_address {
+            job.save(vendor_job, credential.expose());
+        }
+        polled::until_over(
+            self.poll_interval,
+            polled::QUESTION,
+            Some(cancel),
+            first,
+            || self.reply(Method::GET, &job.ask, None, &credential),
+            |reply: Value| match reply["status"].as_str() {
+                Some("starting" | "processing") if has_address => Ok(None),
                 Some("succeeded") => {
-                    return reply["output"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| failure(Outcome::MalformedReply))
+                    let output = reply["output"].as_str();
+                    let output =
+                        output.ok_or_else(|| Miss::over(failure(Outcome::MalformedReply)))?;
+                    Ok(Some(output.to_owned()))
                 }
                 Some("failed") => {
                     // The vendor's error text stays out of the log; the status is enough to
                     // tell a failed generation from a refused request.
                     tracing::warn!("Replicate prediction failed");
-                    return Err(failure(Outcome::Refused));
+                    Err(Miss::over(failure(Outcome::Refused)))
                 }
                 Some(status @ ("canceled" | "aborted")) => {
                     let (code, message) = if status == "canceled" {
@@ -157,15 +173,16 @@ impl Replicate {
                     } else {
                         ("vendor_aborted", "Replicate aborted the prediction")
                     };
-                    return Err(EngineFailure::Passthrough(Failure::new(
+                    Err(Miss::over(EngineFailure::Passthrough(Failure::new(
                         code.into(),
                         RefusalClass::Permanent,
                         message.into(),
-                    )));
+                    ))))
                 }
-                _ => return Err(failure(Outcome::MalformedReply)),
-            }
-        }
+                _ => Err(failure(Outcome::MalformedReply).into()),
+            },
+        )
+        .await
     }
 
     async fn cancel(&self, url: &str, credential: &EngineCredential) -> Result<(), CancelError> {
@@ -177,7 +194,7 @@ impl Replicate {
         }
     }
 
-    pub(super) async fn download(&self, raw: &str) -> Result<Vec<u8>, EngineFailure> {
+    pub(super) async fn download(&self, raw: &str) -> Result<Vec<u8>, Miss> {
         let url = https_url(raw).ok_or_else(|| failure(Outcome::MalformedReply))?;
         if !url.host_str().is_some_and(|host| {
             host == DELIVERY_HOST
@@ -185,22 +202,28 @@ impl Replicate {
                     .strip_suffix(DELIVERY_HOST)
                     .is_some_and(|prefix| prefix.ends_with('.'))
         }) {
-            return Err(failure(Outcome::MalformedReply));
+            return Err(failure(Outcome::MalformedReply).into());
         }
         // The API credential is never sent to an output host.
         let response = self
             .request(Method::GET, url)
             .send()
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|_| Miss::lost(failure(Outcome::Unavailable)))?;
         if !response.status().is_success() {
             tracing::warn!(
                 status = response.status().as_u16(),
                 "Replicate output download refused"
             );
-            return Err(failure(Outcome::Refused));
+            return Err(Miss::from_status(
+                response.status(),
+                response.headers(),
+                failure(Outcome::Refused),
+            ));
         }
-        bounded_bytes(response, VIDEO_BYTES).await.map_err(failure)
+        bounded_bytes(response, VIDEO_BYTES)
+            .await
+            .map_err(|outcome| Miss::from_body(outcome, failure))
     }
 }
 

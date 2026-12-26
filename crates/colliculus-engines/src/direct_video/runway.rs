@@ -1,5 +1,5 @@
 use super::Vendor;
-use crate::engine::{common::Outcome, visual::invalid_request, EngineFailure};
+use crate::engine::{common::Outcome, polled::Miss, visual::invalid_request, EngineFailure};
 use cortexkit_role_media::{
     errors::{Failure, Refusal, RefusalClass},
     jobs::VideoInput,
@@ -31,17 +31,17 @@ pub(super) fn body(input: &VideoInput) -> Result<Value, Refusal> {
     }))
 }
 
-pub(super) fn completed(vendor: Vendor, reply: &Value) -> Result<bool, EngineFailure> {
+pub(super) fn completed(vendor: Vendor, reply: &Value) -> Result<bool, Miss> {
     match reply["status"].as_str() {
         Some("PENDING" | "THROTTLED" | "RUNNING") => Ok(false),
         Some("SUCCEEDED") => Ok(true),
-        Some("FAILED") => Err(vendor.failure(Outcome::Refused, None)),
-        Some("CANCELLED") => Err(EngineFailure::Passthrough(Failure::new(
+        Some("FAILED") => Err(Miss::over(vendor.failure(Outcome::Refused, None))),
+        Some("CANCELLED") => Err(Miss::over(EngineFailure::Passthrough(Failure::new(
             "vendor_cancelled".into(),
             RefusalClass::Permanent,
             "Runway cancelled the generation".into(),
-        ))),
-        _ => Err(vendor.failure(Outcome::MalformedReply, None)),
+        )))),
+        _ => Err(vendor.failure(Outcome::MalformedReply, None).into()),
     }
 }
 

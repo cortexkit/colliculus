@@ -8,7 +8,7 @@ use cortexkit_role_media::{
     jobs::{JobOutput, SubmitRequest},
     usage::{bounded_vendor_request_id, Measurement},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 mod cancel;
 pub(crate) mod common;
@@ -17,6 +17,7 @@ mod descriptor;
 #[cfg(test)]
 mod descriptor_tests;
 pub(crate) mod http;
+pub(crate) mod polled;
 pub mod realtime;
 pub mod stream;
 pub(crate) mod visual;
@@ -27,6 +28,7 @@ pub use descriptor::{
     legacy_descriptor, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule,
     KeyDescriptor,
 };
+pub use polled::VendorJob;
 
 #[cfg(feature = "test-fakes")]
 pub mod fake;
@@ -43,9 +45,17 @@ pub struct EngineRequest {
     pub terms: Vec<BiasTerm>,
     pub credential: Option<EngineCredential>,
     pub decoded_duration_ms: u64,
+    /// Lets an attempt go on with the job that an earlier one has started. Without it
+    /// every attempt starts a new job.
+    pub vendor_job: Option<VendorJob>,
 }
 
 impl EngineRequest {
+    pub fn with_vendor_job(mut self, job: VendorJob) -> Self {
+        self.vendor_job = Some(job);
+        self
+    }
+
     pub(crate) fn invalid_key_matches(
         &self,
         status: u16,
@@ -128,9 +138,22 @@ pub trait Engine: Send + Sync {
     async fn decoded_duration_ms(&self, _request: &EngineRequest) -> Result<u64, Refusal> {
         Err(not_implemented("engine.decode"))
     }
+    /// How long the whole job may take, from sending it to having its result, if this
+    /// adapter knows better than the general setting. It never stops by itself.
+    fn time_limit(&self, _request: &EngineRequest) -> Option<Duration> {
+        None
+    }
     async fn run(&self, _request: EngineRequest) -> Result<EngineReport, Refusal> {
         Err(not_implemented("engine.run"))
     }
+    /// The slot holds a cancel from the moment the provider has accepted the job until
+    /// it says that the job is over. So whoever ends the attempt early, or gets a report
+    /// without a result, sends the cancel that is still there: the provider would
+    /// otherwise finish the work and charge for it. After a result, or after the
+    /// provider said that the job is over, the slot is empty.
+    ///
+    /// It also stays empty where the provider can't stop a job or doesn't document
+    /// how: AssemblyAI, Rev AI, Bria, Black Forest Labs, Ideogram and LTX.
     async fn run_with_cancel(
         &self,
         request: EngineRequest,

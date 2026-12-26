@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     engine::{
+        polled::tests::{unreliable, Provider},
         AuthDescriptor, AuthScheme, ClassifiedOutcome, EngineCredential, EngineFailure,
         InvalidKeyEvidence, InvalidKeyRule,
     },
@@ -67,6 +68,7 @@ fn request(text: &str, format: &str, rule: InvalidKeyRule) -> EngineRequest {
         media: vec![],
         terms: vec![],
         decoded_duration_ms: 0,
+        vendor_job: None,
     }
 }
 
@@ -386,6 +388,13 @@ async fn maps_documented_queue_errors_using_the_vault_rule() {
             None,
         ),
         (
+            403,
+            json!({"detail":"User is locked. Reason: Exhausted balance. Top up your balance."}),
+            vault.clone(),
+            ClassifiedOutcome::Billing,
+            None,
+        ),
+        (
             429,
             json!({"error":"queue limit reached", "request_id":null}),
             vault,
@@ -409,12 +418,14 @@ async fn maps_documented_queue_errors_using_the_vault_rule() {
             .unwrap();
         let Err(EngineFailure::Classified {
             outcome,
+            message,
+            provider_code: None,
             retry_after_ms,
-            ..
         }) = report.outcome
         else {
             panic!("expected classified error")
         };
+        assert_eq!(message, "fal did not return a usable reply");
         assert_eq!(outcome, expected);
         assert_eq!(retry_after_ms, retry);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -477,7 +488,8 @@ async fn download_requires_https_expected_content_type_and_bounded_body() {
             "audio/mpeg",
             MEDIA.len(),
         )
-        .await;
+        .await
+        .map_err(EngineFailure::from);
     assert!(matches!(
         refused,
         Err(EngineFailure::Classified {
@@ -488,7 +500,10 @@ async fn download_requires_https_expected_content_type_and_bounded_body() {
     assert!(server.received_requests().await.unwrap().is_empty());
     let url = format!("https://fal.media{AUDIO}");
     for (mime, cap) in [("audio/flac", MEDIA.len()), ("audio/mpeg", MEDIA.len() - 1)] {
-        let refused = fal.download(&url, mime, cap).await;
+        let refused = fal
+            .download(&url, mime, cap)
+            .await
+            .map_err(EngineFailure::from);
         assert!(matches!(
             refused,
             Err(EngineFailure::Classified {
@@ -498,4 +513,115 @@ async fn download_requires_https_expected_content_type_and_bounded_body() {
         ));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_accepted_job_survives_lost_answers_and_can_be_taken_up_again() {
+    let server = MockServer::start().await;
+    mock_reply(&server, "POST", SUBMIT, 200, usual_ticket()).await;
+    mock_reply(&server, "GET", STATUS, 200, completed()).await;
+    for stumbles in [RESULT, AUDIO] {
+        Mock::given(method("GET"))
+            .and(path(stumbles))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+    }
+    mock_reply(
+        &server,
+        "GET",
+        RESULT,
+        200,
+        json!({"audio":{"url":format!("https://v3.fal.media{AUDIO}")}}),
+    )
+    .await;
+    mock_audio(&server, "audio/mpeg").await;
+    Provider {
+        server: &server,
+        engine: &adapter(&server),
+        request: &|| request("Good morning", "audio/mpeg", InvalidKeyRule::Never),
+        start: SUBMIT,
+        ask: STATUS,
+        cancel: Some(("PUT", CANCEL)),
+        content: "Good morning",
+    }
+    .check()
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_start_is_not_repeated_when_the_connection_breaks_off() {
+    let audio = json!({"audio":{"url":format!("https://v3.fal.media{AUDIO}")}});
+    let (origin, seen) = unreliable(move |number| match number {
+        0 => Some((200, usual_ticket())),
+        // The status, its answer lost twice.
+        3 => Some((200, completed())),
+        // The result, its answer lost once.
+        5 => Some((200, audio.clone())),
+        // The file, which isn't sound: that ends the job.
+        6 => Some((200, json!("not sound"))),
+        _ => None,
+    })
+    .await;
+    let engine = Fal {
+        mock_origin: Some(Url::parse(&origin).unwrap()),
+        poll_interval: Duration::ZERO,
+        ..Fal::new()
+    };
+    let speech = || request("hello", "audio/mpeg", InvalidKeyRule::Never);
+    let report = engine.run(speech()).await.unwrap();
+    assert!(matches!(
+        report.outcome,
+        Err(EngineFailure::Classified {
+            outcome: ClassifiedOutcome::MalformedReply,
+            ..
+        })
+    ));
+    let lines = std::mem::take(&mut *seen.lock().unwrap());
+    let sent: Vec<_> = lines
+        .iter()
+        .map(|line| line.split(['?', ' ']).nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [SUBMIT, STATUS, STATUS, STATUS, RESULT, RESULT, AUDIO]
+    );
+
+    // From now on every answer gets lost.
+    let slot = CancelSlot::default();
+    let report = engine.run_with_cancel(speech(), &slot).await.unwrap();
+    assert!(matches!(
+        report.outcome,
+        Err(EngineFailure::Classified {
+            outcome: ClassifiedOutcome::Unavailable,
+            ..
+        })
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(slot.take().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_job_ends_although_its_status_looks_like_an_overloaded_server() {
+    let model_error = json!({"detail":[{"type":"internal_server_error", "msg":"failed"}]});
+    let runner_error = json!({"detail":"Request timed out", "error_type":"request_timeout"});
+    for (state, error) in [
+        (completed(), model_error),
+        (
+            json!({"status":"COMPLETED", "error":"Request timed out", "error_type":"request_timeout"}),
+            runner_error,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mock_reply(&server, "POST", SUBMIT, 200, usual_ticket()).await;
+        mock_reply(&server, "GET", STATUS, 200, state).await;
+        mock_reply(&server, "GET", RESULT, 504, error).await;
+        let report = adapter(&server)
+            .run(request("hello", "audio/mpeg", InvalidKeyRule::Never))
+            .await
+            .unwrap();
+        assert!(report.outcome.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
 }

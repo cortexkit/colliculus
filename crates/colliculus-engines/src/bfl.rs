@@ -3,8 +3,9 @@
 use crate::{
     direct_image::{failure, scope_mismatch, ImageHttp},
     engine::{
-        common::Outcome,
+        common::{self, Outcome},
         http::{https_url, TEXT_BYTES},
+        polled::{self, Miss, Reference},
         visual::{billed, decoded_image, invalid_request},
         Engine, EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
@@ -122,17 +123,6 @@ fn is_billing(status: u16, _: &Value) -> bool {
     status == 402
 }
 
-fn request_id(id: String, credential: &EngineCredential) -> Option<String> {
-    let key = credential.expose();
-    (!id.is_empty()
-        && id.len() <= 256
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && (key.is_empty() || !id.as_bytes().windows(key.len()).any(|part| part == key)))
-    .then_some(id)
-}
-
 fn delivery_host(host: &str) -> bool {
     // BFL rotates the region label. Match exactly one label in the documented
     // delivery namespace, not arbitrary bfl.ai hosts or lookalike domains.
@@ -142,14 +132,12 @@ fn delivery_host(host: &str) -> bool {
 }
 
 impl Bfl {
-    async fn generate(
+    async fn start(
         &self,
         url: &str,
         body: &Value,
-        mime: &str,
         credential: &EngineCredential,
-        vendor_id: &mut Option<String>,
-    ) -> Result<JobOutput, EngineFailure> {
+    ) -> Result<Reference, EngineFailure> {
         // The vault also permits BFL's EU endpoint for other models, but FLUX
         // 3.1 generation is only available on the global and US endpoints.
         if !https_url(url)
@@ -163,39 +151,44 @@ impl Bfl {
             .await?;
         let ticket: Ticket =
             serde_json::from_value(reply).map_err(|_| failure(Outcome::MalformedReply))?;
-        *vendor_id = request_id(ticket.id, credential);
+        let id = common::safe_id(&ticket.id, credential.expose()).map(str::to_owned);
+        Ok(Reference::new(id, ticket.polling_url))
+    }
 
-        let sample = loop {
-            let reply = self
-                .http
-                .json(
-                    &ticket.polling_url,
-                    None,
-                    credential,
-                    TEXT_BYTES,
-                    is_billing,
-                )
-                .await?;
-            match reply["status"].as_str() {
-                Some("Pending" | "Reasoning" | "Generating") => {
-                    tokio::time::sleep(self.poll_interval).await
+    async fn finish(
+        &self,
+        job: &Reference,
+        mime: &str,
+        credential: &EngineCredential,
+    ) -> Result<JobOutput, EngineFailure> {
+        let url = polled::until_over(
+            self.poll_interval,
+            polled::QUESTION,
+            None,
+            None,
+            || {
+                self.http
+                    .json(&job.ask, None, credential, TEXT_BYTES, is_billing)
+            },
+            |reply: Value| match reply["status"].as_str() {
+                Some("Pending" | "Reasoning" | "Generating") => Ok(None),
+                Some("Ready") => {
+                    let url = reply.pointer("/result/sample").and_then(Value::as_str);
+                    let url = url.ok_or_else(|| failure(Outcome::MalformedReply))?;
+                    Ok(Some(url.to_owned()))
                 }
-                Some("Ready") => break reply,
                 Some("Request Moderated" | "Content Moderated" | "Task not found") => {
-                    return Err(failure(Outcome::Refused))
+                    Err(Miss::over(failure(Outcome::Refused)))
                 }
-                Some("Error") => return Err(failure(Outcome::Unavailable)),
-                _ => return Err(failure(Outcome::MalformedReply)),
-            }
-        };
-        let url = sample
-            .pointer("/result/sample")
-            .and_then(Value::as_str)
-            .ok_or_else(|| failure(Outcome::MalformedReply))?;
-        let bytes = self
-            .http
-            .download_bytes(url, delivery_host, failure)
-            .await?;
+                Some("Error") => Err(Miss::over(failure(Outcome::Unavailable))),
+                _ => Err(failure(Outcome::MalformedReply).into()),
+            },
+        )
+        .await?;
+        let bytes = polled::answer(self.poll_interval, self.http.timeout, || {
+            self.http.download_bytes(&url, delivery_host, failure)
+        })
+        .await?;
         let image = decoded_image(mime, &bytes).ok_or_else(|| failure(Outcome::MalformedReply))?;
         Ok(JobOutput::Image(ImageOutput::new(vec![image])))
     }
@@ -203,19 +196,28 @@ impl Bfl {
 
 #[async_trait]
 impl Engine for Bfl {
+    fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
+        Some(polled::IMAGE_LIMIT)
+    }
+
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         let JobInput::Image(input) = &request.request.input else {
             return Err(invalid_request("input"));
         };
         let (body, mime) = generation(input)?;
         let mut vendor_id = None;
-        let outcome = match &request.credential {
-            Some(credential) => {
-                self.generate(&request.url, &body, mime, credential, &mut vendor_id)
-                    .await
-            }
-            None => Err(scope_mismatch()),
-        };
+        let outcome = async {
+            let credential = request.credential.as_ref().ok_or_else(scope_mismatch)?;
+            let vendor_job = request.vendor_job.as_ref();
+            let job = match Reference::load(vendor_job, credential)? {
+                Some(job) => job,
+                None => self.start(&request.url, &body, credential).await?,
+            };
+            vendor_id.clone_from(&job.id);
+            job.save(vendor_job, credential.expose());
+            self.finish(&job, mime, credential).await
+        }
+        .await;
         // BFL's cost field is credits (which can include discounts), not an
         // image count. Each successful generation is billed for one image.
         let measurements = outcome

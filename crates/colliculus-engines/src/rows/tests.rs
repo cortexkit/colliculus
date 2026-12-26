@@ -931,3 +931,50 @@ async fn a_clip_length_that_a_model_does_not_make_is_refused_before_anything_is_
         ])
     );
 }
+
+#[test]
+fn only_jobs_that_a_provider_is_asked_about_set_their_own_time_limit() {
+    let mut limits = vec![];
+    for row in compiled_rows().unwrap() {
+        let input = match row.engine.kind {
+            Kind::Transcribe => None,
+            Kind::Synthesize => Some(json!({"text":"hello", "voice":"a", "format":"audio/wav"})),
+            Kind::Image => Some(json!({"prompt":"a fern"})),
+            Kind::Video => Some(json!({"prompt":"a fern", "duration_s":6})),
+            _ => continue,
+        };
+        // An hour of sound, unless the input is replaced.
+        let mut request =
+            crate::openai::tests::request("https://vendor.invalid", "gpt-transcribe", &[]);
+        request.decoded_duration_ms = 60 * 60 * 1000;
+        if let Some(input) = input {
+            request.request.input = serde_json::from_value(input).unwrap();
+        }
+        if let Some(limit) = row.adapter(Duration::from_secs(1)).time_limit(&request) {
+            limits.push(format!(
+                "{} {} {}",
+                row.engine.provider,
+                row.engine.kind.as_str(),
+                limit.as_secs() / 60
+            ));
+        }
+    }
+    limits.sort();
+    assert_eq!(
+        limits,
+        [
+            "assemblyai transcribe 30",
+            "bfl image 10",
+            "bria image 10",
+            "fal image 10",
+            "fal video 30",
+            "google video 30",
+            "ideogram image 10",
+            "ltx video 30",
+            "replicate video 30",
+            "revai transcribe 30",
+            "runway video 30",
+            "speechmatics transcribe 30",
+        ]
+    );
+}

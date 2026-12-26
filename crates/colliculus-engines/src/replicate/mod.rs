@@ -5,7 +5,7 @@ mod prediction;
 use crate::{
     engine::{
         common::Outcome,
-        http,
+        http, polled,
         visual::{billed, invalid_request, video_output},
         CancelSlot, Engine, EngineReport, EngineRequest,
     },
@@ -107,6 +107,10 @@ impl Engine for Replicate {
         Ok(request.decoded_duration_ms)
     }
 
+    fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
+        Some(polled::VIDEO_LIMIT)
+    }
+
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         self.run_with_cancel(request, &CancelSlot::default()).await
     }
@@ -134,11 +138,13 @@ impl Engine for Replicate {
                     &request.url,
                     &body,
                     Arc::new(credential),
+                    request.vendor_job.as_ref(),
                     cancel,
                     &mut vendor_id,
                 )
                 .await?;
-            let bytes = self.download(&url).await?;
+            let bytes =
+                polled::answer(self.poll_interval, self.timeout, || self.download(&url)).await?;
             video_output(&bytes).ok_or_else(|| prediction::failure(Outcome::MalformedReply))
         }
         .await;

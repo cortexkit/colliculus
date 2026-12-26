@@ -349,6 +349,10 @@ impl Engine for Dispatched {
         self.adapter.decoded_duration_ms(request).await
     }
 
+    fn time_limit(&self, request: &EngineRequest) -> Option<Duration> {
+        self.adapter.time_limit(request)
+    }
+
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
         self.adapter.run(self.checked(request)?).await
     }

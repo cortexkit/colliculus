@@ -2,7 +2,12 @@
 
 use crate::{
     direct_image::{self, asset_failure as failure, ImageHttp},
-    engine::{common::Outcome, visual::invalid_request, Engine, EngineReport, EngineRequest},
+    engine::{
+        common::Outcome,
+        polled::{self, Miss, Reference},
+        visual::invalid_request,
+        Engine, EngineFailure, EngineReport, EngineRequest,
+    },
     rows::Family,
 };
 use async_trait::async_trait;
@@ -84,10 +89,29 @@ fn billing_refusal(status: u16, body: &Value) -> bool {
     status == 402 && body["reject_reason"] == "insufficient_funds"
 }
 
+/// The address of the one image that a completed generation has.
+fn image_url(reply: &Value) -> Result<String, EngineFailure> {
+    let malformed = || failure(Outcome::MalformedReply);
+    let image = match reply["data"].as_array().ok_or_else(malformed)?.as_slice() {
+        [image] => image,
+        [] => return Err(failure(Outcome::EmptyResult)),
+        _ => return Err(malformed()),
+    };
+    if !image["is_image_safe"].as_bool().ok_or_else(malformed)? {
+        return Err(failure(Outcome::Refused));
+    }
+    let url = image["url"].as_str().ok_or_else(malformed)?;
+    Ok(url.to_owned())
+}
+
 #[async_trait]
 impl Engine for Ideogram {
     async fn decoded_duration_ms(&self, request: &EngineRequest) -> Result<u64, Refusal> {
         Ok(request.decoded_duration_ms)
+    }
+
+    fn time_limit(&self, _: &EngineRequest) -> Option<Duration> {
+        Some(polled::IMAGE_LIMIT)
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
@@ -113,66 +137,57 @@ impl Engine for Ideogram {
         });
         let mut vendor_id = None;
         let result = async {
-            let base = request
-                .url
-                .strip_suffix(GENERATE_PATH)
-                .ok_or_else(|| failure(Outcome::MalformedReply))?;
             let credential = request
                 .credential
                 .as_ref()
                 .ok_or_else(direct_image::scope_mismatch)?;
-            let ticket = self
-                .0
-                .reply(
-                    &request.url,
-                    Some(&body),
-                    credential,
-                    StatusCode::OK,
-                    billing_refusal,
-                )
-                .await?;
-            let id = direct_image::request_id(&ticket["generation_id"])
-                .ok_or_else(|| failure(Outcome::MalformedReply))?;
-            vendor_id = direct_image::retain_id(id, credential);
-            let status_url = format!("{base}/generations/{id}");
-            loop {
-                let reply = self
-                    .0
-                    .reply(
-                        &status_url,
-                        None,
-                        credential,
-                        StatusCode::OK,
-                        billing_refusal,
-                    )
-                    .await?;
-                match reply["status"].as_str() {
-                    Some("pending") => tokio::time::sleep(self.0.poll_interval).await,
-                    Some("completed") => {
-                        let data = reply["data"]
-                            .as_array()
-                            .ok_or_else(|| failure(Outcome::MalformedReply))?;
-                        let [image] = data.as_slice() else {
-                            return Err(failure(if data.is_empty() {
-                                Outcome::EmptyResult
-                            } else {
-                                Outcome::MalformedReply
-                            }));
-                        };
-                        match image["is_image_safe"].as_bool() {
-                            Some(true) => {}
-                            Some(false) => return Err(failure(Outcome::Refused)),
-                            None => return Err(failure(Outcome::MalformedReply)),
-                        }
-                        let url = image["url"]
-                            .as_str()
-                            .ok_or_else(|| failure(Outcome::MalformedReply))?;
-                        return self.0.download(url, PNG, RESULT_HOSTS).await;
-                    }
-                    Some("failed") => return Err(failure(Outcome::Refused)),
-                    _ => return Err(failure(Outcome::MalformedReply)),
+            let vendor_job = request.vendor_job.as_ref();
+            let job = match Reference::load(vendor_job, credential)? {
+                Some(job) => job,
+                None => {
+                    let base = request
+                        .url
+                        .strip_suffix(GENERATE_PATH)
+                        .ok_or_else(|| failure(Outcome::MalformedReply))?;
+                    let ticket = self
+                        .0
+                        .reply(
+                            &request.url,
+                            Some(&body),
+                            credential,
+                            StatusCode::OK,
+                            billing_refusal,
+                        )
+                        .await?;
+                    let id = direct_image::request_id(&ticket["generation_id"], credential)
+                        .ok_or_else(|| failure(Outcome::MalformedReply))?;
+                    let status_url = format!("{base}/generations/{id}");
+                    Reference::new(id, status_url)
                 }
-            }
+            };
+            vendor_id.clone_from(&job.id);
+            job.save(vendor_job, credential.expose());
+            let url = polled::until_over(
+                self.0.poll_interval,
+                polled::QUESTION,
+                None,
+                None,
+                || {
+                    self.0
+                        .reply(&job.ask, None, credential, StatusCode::OK, billing_refusal)
+                },
+                |reply: Value| match reply["status"].as_str() {
+                    Some("pending") => Ok(None),
+                    Some("completed") => Ok(Some(image_url(&reply)?)),
+                    Some("failed") => Err(Miss::over(failure(Outcome::Refused))),
+                    _ => Err(failure(Outcome::MalformedReply).into()),
+                },
+            )
+            .await?;
+            polled::answer(self.0.poll_interval, self.0.timeout, || {
+                self.0.download(&url, PNG, RESULT_HOSTS)
+            })
+            .await
         }
         .await;
         Ok(direct_image::report(

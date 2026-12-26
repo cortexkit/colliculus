@@ -1,8 +1,9 @@
 use super::Fal;
 use crate::engine::{
     common::{self, Outcome},
-    http::{bounded_bytes, collect, https_url, Collected, ERROR_BYTES, TEXT_BYTES},
-    CancelError, CancelSlot, EngineCredential, EngineFailure,
+    http::{self, bounded_bytes, collect, https_url, Collected, ERROR_BYTES, TEXT_BYTES},
+    polled::{self, Miss, Reference},
+    CancelError, CancelSlot, EngineCredential, EngineFailure, VendorJob,
 };
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
@@ -63,17 +64,17 @@ impl Fal {
         url: &str,
         body: Option<&Value>,
         credential: &EngineCredential,
-    ) -> Result<Reply, EngineFailure> {
+    ) -> Result<Reply, Miss> {
         let response = self
             .queue_send(method, url, body, credential)
             .await
             .map_err(|error| match error {
-                CancelError::Refused => EngineFailure::Passthrough(Failure::new(
+                CancelError::Refused => Miss::from(EngineFailure::Passthrough(Failure::new(
                     "credential_scope_mismatch".into(),
                     RefusalClass::Permanent,
                     "credential scope does not permit this fal request".into(),
-                )),
-                _ => failure(Outcome::Unavailable),
+                ))),
+                _ => Miss::lost(failure(Outcome::Unavailable)),
             })?;
         let Collected {
             status,
@@ -82,7 +83,7 @@ impl Fal {
         } = collect(response, TEXT_BYTES).await;
         let body = match bytes {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            Err(outcome) if status.is_success() => return Err(failure(outcome)),
+            Err(outcome) if status.is_success() => return Err(Miss::from_body(outcome, failure)),
             Err(_) => Value::Null,
         };
         Ok(Reply {
@@ -92,59 +93,110 @@ impl Fal {
         })
     }
 
+    async fn start(
+        &self,
+        url: &str,
+        body: &Value,
+        credential: &EngineCredential,
+    ) -> Result<Reference, EngineFailure> {
+        let reply = self
+            .queue_reply(Method::POST, url, Some(body), credential)
+            .await?;
+        if reply.status != StatusCode::OK {
+            return Err(reply.failure(credential, false));
+        }
+        let ticket: Ticket =
+            serde_json::from_value(reply.body).map_err(|_| failure(Outcome::MalformedReply))?;
+        let id = common::safe_id(&ticket.request_id, credential.expose());
+        Ok(Reference {
+            id: id.map(str::to_owned),
+            ask: ticket.status_url,
+            result: Some(ticket.response_url),
+            cancel: Some(ticket.cancel_url),
+        })
+    }
+
+    /// How far the job is.
+    async fn state(&self, url: &str, credential: &EngineCredential) -> Result<Reply, Miss> {
+        let reply = self.queue_reply(Method::GET, url, None, credential).await?;
+        if reply.status.is_success() {
+            return Ok(reply);
+        }
+        let failure = reply.failure(credential, false);
+        Err(Miss::from_status(reply.status, &reply.headers, failure))
+    }
+
+    /// The reply of the model, which can also be its failure. `has_failed` is what fal
+    /// said about it before.
+    async fn result(
+        &self,
+        url: &str,
+        credential: &EngineCredential,
+        has_failed: bool,
+    ) -> Result<Reply, Miss> {
+        let reply = self.queue_reply(Method::GET, url, None, credential).await?;
+        // A failed job keeps its error status, also one that otherwise means that a
+        // server is overloaded. The model's own errors come as a list:
+        // https://docs.fal.ai/documentation/model-apis/errors
+        if reply.status == StatusCode::OK || has_failed || reply.body["detail"].is_array() {
+            return Ok(reply);
+        }
+        let failure = reply.failure(credential, true);
+        Err(Miss::from_status(reply.status, &reply.headers, failure))
+    }
+
+    /// Runs one job in the queue, or goes on with the one that `vendor_job` has saved,
+    /// and returns the model's reply.
     pub(super) async fn queue(
         &self,
         url: &str,
         body: &Value,
         credential: Arc<EngineCredential>,
+        vendor_job: Option<&VendorJob>,
         cancel: &CancelSlot,
         vendor_id: &mut Option<String>,
     ) -> Result<Value, EngineFailure> {
-        let reply = self
-            .queue_reply(Method::POST, url, Some(body), &credential)
-            .await?;
-        if reply.status != StatusCode::OK {
-            return Err(reply.failure(&credential, false));
+        let job = match Reference::load(vendor_job, &credential)? {
+            Some(job) => job,
+            None => self.start(url, body, &credential).await?,
+        };
+        let result_url = job.result.as_deref().ok_or_else(polled::unreadable)?;
+        vendor_id.clone_from(&job.id);
+        if let Some(url) = job.cancel.clone() {
+            let adapter = self.clone();
+            let credential = credential.clone();
+            cancel.register(async move { adapter.cancel(&url, &credential).await });
         }
-        let ticket: Ticket =
-            serde_json::from_value(reply.body).map_err(|_| failure(Outcome::MalformedReply))?;
-        let id = safe_text(&credential, &ticket.request_id);
-        if !id.is_empty()
-            && id.len() <= 256
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            *vendor_id = Some(id);
-        }
-        let adapter = self.clone();
-        let cancel_credential = credential.clone();
-        cancel
-            .register(async move { adapter.cancel(&ticket.cancel_url, &cancel_credential).await });
+        job.save(vendor_job, credential.expose());
 
-        loop {
-            let reply = self
-                .queue_reply(Method::GET, &ticket.status_url, None, &credential)
-                .await?;
-            match (reply.status.as_u16(), reply.body["status"].as_str()) {
-                (202, Some("IN_QUEUE" | "IN_PROGRESS")) => {
-                    tokio::time::sleep(self.poll_interval).await
-                }
+        let has_failed = polled::until_over(
+            self.poll_interval,
+            polled::QUESTION,
+            Some(cancel),
+            None,
+            || self.state(&job.ask, &credential),
+            |reply: Reply| match (reply.status.as_u16(), reply.body["status"].as_str()) {
+                (202, Some("IN_QUEUE" | "IN_PROGRESS")) => Ok(None),
                 // fal uses COMPLETED for failure and cancellation too. Only the
                 // result endpoint carries the model's actual HTTP outcome.
-                (200, Some("COMPLETED")) => break,
-                (200..=299, _) => return Err(failure(Outcome::MalformedReply)),
-                _ => return Err(reply.failure(&credential, false)),
-            }
-        }
-        let reply = self
-            .queue_reply(Method::GET, &ticket.response_url, None, &credential)
-            .await?;
+                (200, Some("COMPLETED")) => Ok(Some(
+                    reply.body["error"].is_string() || reply.body["error_type"].is_string(),
+                )),
+                _ => Err(failure(Outcome::MalformedReply).into()),
+            },
+        )
+        .await?;
+        let reply = polled::answer(self.poll_interval, self.timeout, || {
+            self.result(result_url, &credential, has_failed)
+        })
+        .await?;
         if let Some(units) = reply
             .headers
             .get("x-fal-billable-units")
             .and_then(|v| v.to_str().ok())
-            .filter(|v| v.len() <= 32 && decimal_is_valid(v) && safe_text(&credential, v) == *v)
+            .filter(|v| {
+                v.len() <= 32 && decimal_is_valid(v) && !common::holds_key(v, credential.expose())
+            })
         {
             tracing::info!(
                 vendor_request_id = vendor_id.as_deref(),
@@ -198,26 +250,19 @@ impl Reply {
                     "fal cancelled the request".into(),
                 ))
             }
+            // fal answers so when the account's credit is used up, for example "User is
+            // locked. Reason: Exhausted balance." Its error pages don't list it.
+            403 if self.body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.starts_with("User is locked")) =>
+            {
+                Outcome::Billing
+            }
             400..=499 => Outcome::Refused,
             200..=299 => Outcome::MalformedReply,
             _ => Outcome::Unavailable,
         };
-        let hint = self
-            .headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(common::seconds_to_ms);
-        common::failure(outcome, None, hint, FAILURE)
-    }
-}
-
-fn safe_text(credential: &EngineCredential, text: &str) -> String {
-    // Request ids and header values are kept; a vendor can echo the key.
-    let key = String::from_utf8_lossy(credential.expose());
-    if key.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(key.as_ref(), "[redacted]")
+        common::failure(outcome, None, http::retry_after_ms(&self.headers), FAILURE)
     }
 }
 

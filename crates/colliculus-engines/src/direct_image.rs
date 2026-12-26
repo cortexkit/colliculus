@@ -4,6 +4,7 @@ use crate::{
     engine::{
         common::{self, Outcome},
         http::{self, bounded_bytes, https_url, ERROR_BYTES, IMAGE_BYTES, TEXT_BYTES},
+        polled::Miss,
         visual::{billed, decoded_image},
         EngineCredential, EngineFailure, EngineReport, EngineRequest,
     },
@@ -15,7 +16,7 @@ use cortexkit_role_media::{
     objects::MediaValue,
     usage::{MeasurementRole, Unit},
 };
-use reqwest::{header::RETRY_AFTER, Client, Method, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -81,7 +82,7 @@ impl ImageHttp {
         credential: &EngineCredential,
         cap: usize,
         billing_refusal: fn(u16, &Value) -> bool,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         self.request_json(
             url,
             body,
@@ -100,7 +101,7 @@ impl ImageHttp {
         credential: &EngineCredential,
         expected: StatusCode,
         billing_refusal: fn(u16, &Value) -> bool,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         self.request_json(
             url,
             body,
@@ -120,13 +121,13 @@ impl ImageHttp {
         contract: ReplyContract,
         (expected, cap): (StatusCode, usize),
         billing_refusal: fn(u16, &Value) -> bool,
-    ) -> Result<Value, EngineFailure> {
+    ) -> Result<Value, Miss> {
         let url = https_url(url).ok_or_else(scope_mismatch)?;
         if !url
             .host_str()
             .is_some_and(|host| credential.allows_host(host))
         {
-            return Err(scope_mismatch());
+            return Err(scope_mismatch().into());
         }
         let auth = common::auth_header(credential).map_err(|_| scope_mismatch())?;
         let builder = match body {
@@ -137,14 +138,14 @@ impl ImageHttp {
             .header(&credential.auth.header, auth)
             .send()
             .await
-            .map_err(|_| contract.failure(Outcome::Unavailable))?;
+            .map_err(|_| Miss::lost(contract.failure(Outcome::Unavailable)))?;
         if response.status() != expected {
             return Err(classify(response, credential, contract, billing_refusal).await);
         }
         let bytes = bounded_bytes(response, cap)
             .await
-            .map_err(|outcome| contract.failure(outcome))?;
-        serde_json::from_slice(&bytes).map_err(|_| contract.failure(Outcome::MalformedReply))
+            .map_err(|outcome| Miss::from_body(outcome, |outcome| contract.failure(outcome)))?;
+        serde_json::from_slice(&bytes).map_err(|_| contract.failure(Outcome::MalformedReply).into())
     }
 
     pub(crate) async fn download(
@@ -152,15 +153,15 @@ impl ImageHttp {
         raw: &str,
         mime: &str,
         result_hosts: &[&str],
-    ) -> Result<MediaValue, EngineFailure> {
+    ) -> Result<MediaValue, Miss> {
         let failure = asset_failure;
         let bytes = self
             .download_bytes(raw, |host| result_hosts.contains(&host), failure)
             .await?;
         if bytes.is_empty() {
-            return Err(failure(Outcome::EmptyResult));
+            return Err(failure(Outcome::EmptyResult).into());
         }
-        decoded_image(mime, &bytes).ok_or_else(|| failure(Outcome::MalformedReply))
+        decoded_image(mime, &bytes).ok_or_else(|| failure(Outcome::MalformedReply).into())
     }
 
     pub(crate) async fn download_bytes(
@@ -168,21 +169,27 @@ impl ImageHttp {
         raw: &str,
         allows_host: impl FnOnce(&str) -> bool,
         failure: fn(Outcome) -> EngineFailure,
-    ) -> Result<Vec<u8>, EngineFailure> {
+    ) -> Result<Vec<u8>, Miss> {
         let url = https_url(raw).ok_or_else(|| failure(Outcome::MalformedReply))?;
         if !url.host_str().is_some_and(allows_host) {
-            return Err(failure(Outcome::MalformedReply));
+            return Err(failure(Outcome::MalformedReply).into());
         }
         // Public or signed asset URLs never get the API credential.
         let response = self
             .request(Method::GET, url)
             .send()
             .await
-            .map_err(|_| failure(Outcome::Unavailable))?;
+            .map_err(|_| Miss::lost(failure(Outcome::Unavailable)))?;
         if response.status() != StatusCode::OK {
-            return Err(failure(Outcome::Unavailable));
+            return Err(Miss::from_status(
+                response.status(),
+                response.headers(),
+                failure(Outcome::Unavailable),
+            ));
         }
-        bounded_bytes(response, IMAGE_BYTES).await.map_err(failure)
+        bounded_bytes(response, IMAGE_BYTES)
+            .await
+            .map_err(|outcome| Miss::from_body(outcome, failure))
     }
 }
 
@@ -191,13 +198,10 @@ async fn classify(
     credential: &EngineCredential,
     contract: ReplyContract,
     billing_refusal: fn(u16, &Value) -> bool,
-) -> EngineFailure {
-    let status = response.status().as_u16();
-    let retry_after_ms = response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(common::seconds_to_ms);
+) -> Miss {
+    let answered = response.status();
+    let headers = response.headers().clone();
+    let status = answered.as_u16();
     let outcome = match status {
         429 => Outcome::RateLimited,
         408 => Outcome::Unavailable,
@@ -225,7 +229,9 @@ async fn classify(
         200..=299 => Outcome::MalformedReply,
         _ => Outcome::Unavailable,
     };
-    common::failure(outcome, None, retry_after_ms, contract.message())
+    let retry_after_ms = http::retry_after_ms(&headers);
+    let failure = common::failure(outcome, None, retry_after_ms, contract.message());
+    Miss::from_status(answered, &headers, failure)
 }
 
 pub(crate) fn failure(outcome: Outcome) -> EngineFailure {
@@ -244,20 +250,9 @@ pub(crate) fn scope_mismatch() -> EngineFailure {
     ))
 }
 
-pub(crate) fn request_id(value: &Value) -> Option<&str> {
-    value.as_str().filter(|id| {
-        !id.is_empty()
-            && id.len() <= 256
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    })
-}
-
-pub(crate) fn retain_id(id: &str, credential: &EngineCredential) -> Option<String> {
-    let key = credential.expose();
-    (key.is_empty() || !id.as_bytes().windows(key.len()).any(|part| part == key))
-        .then(|| id.to_owned())
+pub(crate) fn request_id(value: &Value, credential: &EngineCredential) -> Option<String> {
+    let id = common::safe_id(value.as_str()?, credential.expose())?;
+    Some(id.to_owned())
 }
 
 pub(crate) fn report(

@@ -52,6 +52,7 @@ pub fn request(
             .map(|term| BiasTerm::new((*term).into(), 1.0))
             .collect(),
         decoded_duration_ms: DURATION_MS,
+        vendor_job: None,
         credential: Some(
             EngineCredential::new(
                 fixture_bytes(),

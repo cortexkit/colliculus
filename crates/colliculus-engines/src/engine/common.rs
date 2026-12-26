@@ -71,6 +71,22 @@ pub(crate) fn provider_code(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// An id from a reply, if it is safe to put into an address and to keep in a record.
+/// A reply can hold an address instead of an id, or repeat the key.
+pub(crate) fn safe_id<'a>(id: &'a str, key: &[u8]) -> Option<&'a str> {
+    (!id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !holds_key(id, key))
+    .then_some(id)
+}
+
+pub(crate) fn holds_key(text: &str, key: &[u8]) -> bool {
+    !key.is_empty() && text.as_bytes().windows(key.len()).any(|part| part == key)
+}
+
 pub(crate) const TRANSCRIPTION_FAILURE: &str = "transcription provider did not return usable text";
 
 pub(crate) fn failure(

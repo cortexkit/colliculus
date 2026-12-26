@@ -98,6 +98,7 @@ mod scripted {
             terms: vec![],
             credential: None,
             decoded_duration_ms: 42,
+            vendor_job: None,
         }
     }
 

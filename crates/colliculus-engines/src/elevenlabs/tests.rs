@@ -75,6 +75,7 @@ fn request(origin: &str, format: &str) -> EngineRequest {
         media: vec![],
         terms: vec![],
         decoded_duration_ms: 0,
+        vendor_job: None,
     }
 }
 

@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    engine::{visual::fixture_mp4, AuthDescriptor, AuthScheme, InvalidKeyEvidence, InvalidKeyRule},
+    engine::{
+        polled::tests::Provider, visual::fixture_mp4, AuthDescriptor, AuthScheme,
+        InvalidKeyEvidence, InvalidKeyRule,
+    },
     rows::{compiled_rows, request_url},
 };
 use cortexkit_role_media::{
@@ -89,6 +92,7 @@ impl Case {
                     .into()]),
             ),
             decoded_duration_ms: 0,
+            vendor_job: None,
         }
     }
 
@@ -170,7 +174,7 @@ fn assert_classified(report: EngineReport, expected: Outcome, hint: Option<u64>)
 }
 
 #[tokio::test]
-async fn runway_polls_downloads_cancels_and_uses_final_cost() {
+async fn runway_polls_downloads_and_uses_final_cost() {
     full_flow(
         RUNWAY,
         json!({"prompt":"a fern", "duration_s":5, "aspect_ratio":"9:16", "audio":false}),
@@ -228,7 +232,6 @@ async fn full_flow(
         ResponseTemplate::new(200).set_body_bytes(fixture_mp4()),
     )
     .await;
-    mock_reply(&server, "DELETE", case.poll, ResponseTemplate::new(204)).await;
 
     let slot = CancelSlot::default();
     let report = case
@@ -250,16 +253,13 @@ async fn full_flow(
         ])
     );
 
-    let (api_calls, cancel) = match case.vendor {
-        Vendor::Runway => {
-            slot.take().unwrap().await.unwrap();
-            (5, true)
-        }
-        Vendor::Ltx => (4, false),
+    assert!(slot.take().is_none(), "nothing is left to stop");
+    let api_calls = match case.vendor {
+        Vendor::Runway => 5,
+        Vendor::Ltx => 4,
     };
-    assert!(slot.take().is_none());
     let calls = server.received_requests().await.unwrap();
-    assert_eq!(calls.len(), api_calls + 1 + usize::from(cancel));
+    assert_eq!(calls.len(), api_calls + 1);
     assert_eq!(calls[0].method.as_str(), "POST");
     assert_eq!(calls[0].url.path(), case.create);
     assert_eq!(calls[0].body_json::<Value>().unwrap(), body);
@@ -276,12 +276,6 @@ async fn full_flow(
     assert_eq!(file.url.query(), Some("artifact=1"));
     assert!(!file.headers.contains_key("authorization"));
     assert!(!file.headers.contains_key("x-runway-version"));
-    if cancel {
-        let call = &calls[api_calls + 1];
-        assert_eq!(call.method.as_str(), "DELETE");
-        assert_eq!(call.url.path(), case.poll);
-        case.assert_api_headers(call);
-    }
 }
 
 #[tokio::test]
@@ -426,7 +420,6 @@ async fn direct_video_maps_vault_evidence_and_retry_after_without_vendor_text() 
         }
 
         server.reset().await;
-        case.start(&server).await;
         let body = match case.vendor {
             Vendor::Runway => json!({"error":"private diagnostic"}),
             Vendor::Ltx => {
@@ -435,8 +428,8 @@ async fn direct_video_maps_vault_evidence_and_retry_after_without_vendor_text() 
         };
         mock_reply(
             &server,
-            "GET",
-            case.poll,
+            "POST",
+            case.create,
             ResponseTemplate::new(429)
                 .set_body_json(body)
                 .insert_header("retry-after", "17"),
@@ -481,6 +474,71 @@ async fn ltx_maps_insufficient_funds_from_failed_job() {
     assert!(report.measurements.is_none());
     assert_classified(report, Outcome::Billing, None);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ltx_refuses_a_job_without_credit_as_billing() {
+    let server = MockServer::start().await;
+    let body = json!({"type":"error", "error":{"type":"insufficient_funds_error", "message":"private diagnostic"}});
+    mock_reply(
+        &server,
+        "POST",
+        LTX.create,
+        ResponseTemplate::new(402).set_body_json(body),
+    )
+    .await;
+    let report = LTX
+        .adapter(&server)
+        .run(LTX.request(LTX.input(), InvalidKeyRule::Never))
+        .await
+        .unwrap();
+    assert_classified(report, Outcome::Billing, None);
+}
+
+#[tokio::test]
+async fn an_accepted_job_survives_lost_answers_and_can_be_taken_up_again() {
+    for case in [RUNWAY, LTX] {
+        let server = MockServer::start().await;
+        case.start(&server).await;
+        mock_reply(
+            &server,
+            "GET",
+            case.poll,
+            ResponseTemplate::new(200).set_body_json(case.complete(case.result_host)),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(FILE))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        mock_reply(
+            &server,
+            "GET",
+            FILE,
+            ResponseTemplate::new(200).set_body_bytes(fixture_mp4()),
+        )
+        .await;
+        let cancel = match case.vendor {
+            Vendor::Runway => Some(("DELETE", case.poll)),
+            Vendor::Ltx => None,
+        };
+        Provider {
+            server: &server,
+            engine: &case.adapter(&server),
+            request: &|| case.request(case.input(), InvalidKeyRule::Never),
+            start: case.create,
+            ask: case.poll,
+            cancel,
+            content: "a fern",
+        }
+        .check()
+        .await;
+        if cancel.is_some() {
+            case.assert_api_headers(server.received_requests().await.unwrap().last().unwrap());
+        }
+    }
 }
 
 #[tokio::test]

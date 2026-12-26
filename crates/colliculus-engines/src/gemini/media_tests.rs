@@ -68,6 +68,7 @@ fn request(origin: &str, model: &str, format: Option<&str>) -> EngineRequest {
             InvalidKeyRule::Legacy,
         )),
         decoded_duration_ms: 0,
+        vendor_job: None,
     }
 }
 
@@ -499,7 +500,7 @@ async fn each_media_engine_uses_google_error_precedence_and_never_vendor_message
                 ClassifiedOutcome::RateLimited,
                 Some(1_125),
             ),
-            (402, "BILLING_DISABLED", ClassifiedOutcome::Refused, None),
+            (402, "PAYMENT_REQUIRED", ClassifiedOutcome::Billing, None),
             (403, "PERMISSION_DENIED", ClassifiedOutcome::Refused, None),
             (500, "INTERNAL", ClassifiedOutcome::Unavailable, Some(5_000)),
         ] {

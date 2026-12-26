@@ -1,8 +1,8 @@
 use super::Vendor;
 use crate::engine::{
     common::Outcome,
+    polled::Miss,
     visual::{billed, invalid_request},
-    EngineFailure,
 };
 use cortexkit_role_media::{
     errors::Refusal,
@@ -62,18 +62,25 @@ pub(super) fn body(input: &VideoInput) -> Result<Value, Refusal> {
     }))
 }
 
-pub(super) fn completed(vendor: Vendor, reply: &Value) -> Result<bool, EngineFailure> {
+/// An error reply and a failed job name the reason in the same way:
+/// https://docs.ltx.video/errors
+pub(super) fn is_billing(reply: &Value) -> bool {
+    reply.pointer("/error/type").and_then(Value::as_str) == Some("insufficient_funds_error")
+}
+
+pub(super) fn completed(vendor: Vendor, reply: &Value) -> Result<bool, Miss> {
     match reply["status"].as_str() {
         Some("pending" | "processing") => Ok(false),
         Some("completed") => Ok(true),
         Some("failed") => {
-            let outcome = match reply.pointer("/error/type").and_then(Value::as_str) {
-                Some("insufficient_funds_error") => Outcome::Billing,
-                _ => Outcome::Refused,
+            let outcome = if is_billing(reply) {
+                Outcome::Billing
+            } else {
+                Outcome::Refused
             };
-            Err(vendor.failure(outcome, None))
+            Err(Miss::over(vendor.failure(outcome, None)))
         }
-        _ => Err(vendor.failure(Outcome::MalformedReply, None)),
+        _ => Err(vendor.failure(Outcome::MalformedReply, None).into()),
     }
 }
 
