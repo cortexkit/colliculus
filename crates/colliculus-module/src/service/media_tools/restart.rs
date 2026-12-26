@@ -5,7 +5,7 @@ use std::{
 
 use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
-    jobs::JobStatus,
+    jobs::{CancelRequest, JobStatus},
 };
 use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
@@ -25,7 +25,7 @@ use crate::{
     routing::ScopedRoutingHandle,
 };
 use colliculus_core::{
-    jobs::{is_not_started, is_unsent, ToolCall},
+    jobs::{is_not_started, is_unsent, ToolCall, TOOL_PRINCIPAL},
     store::Void,
     usage::trials::SWITCHED_OFF_REASON,
 };
@@ -88,7 +88,7 @@ pub(super) enum Child {
     Outcome(PositionOutcome),
 }
 
-fn failed(failure: &Failure) -> Child {
+pub(super) fn failed(failure: &Failure) -> Child {
     let detail = |name: &str| {
         let detail = failure.detail.as_ref()?;
         detail.get(name).map(String::as_str)
@@ -281,11 +281,8 @@ impl MediaTools {
             self.save_task(task)?;
         }
         if task.status == Status::Running {
-            // The start of the lane has ended the jobs that no provider has. Those of
-            // a task that was stopped go on too, until the task's next step cancels
-            // them: only then their provider hears of it.
             if let Some(lane) = &self.lane {
-                self.take_up_jobs(lane, task)?;
+                self.take_up_jobs(lane, task).await?;
             }
             // Its next step finds out what it has to wait for.
             task.run.awaiting_job = false;
@@ -294,26 +291,37 @@ impl MediaTools {
         Ok(())
     }
 
-    /// Go on with the jobs that providers accepted from a process before this one.
-    fn take_up_jobs(&self, lane: &RunLane, task: &Task) -> Result<(), Code> {
+    /// Go on with the jobs that providers accepted from a process before this one, and
+    /// end the others that it left under way. The jobs of a task that was stopped go on
+    /// too: its next step cancels them, and their provider can then be told.
+    async fn take_up_jobs(&self, lane: &RunLane, task: &mut Task) -> Result<(), Code> {
         for (index, child) in lane.children(task)?.into_iter().enumerate() {
             let Child::Live(id) = child else { continue };
             let accepted = lane.jobs.accepted_tool_job(&id);
-            let Some(admission) = accepted.map_err(|_| Code::TaskUnavailable)? else {
-                continue;
-            };
-            let route = ReportRoute::new(self.peers.clone(), task, None);
-            let router = ScopedRoutingHandle::for_accepted_job(
-                Arc::new(route),
-                self.clock.clone(),
-                &id,
-                &task.model,
-                admission.clone(),
-            );
-            let position = task.positions()[index].client_job_id;
-            let call = ToolCall::new(position.to_string(), Arc::new(router))
-                .with_budget_request_id(task.id.clone());
-            lane.jobs.take_up_tool_job(&id, Arc::new(call), &admission);
+            if let Some(admission) = accepted.map_err(|_| Code::TaskUnavailable)? {
+                let route = ReportRoute::new(self.peers.clone(), task, None);
+                let router = ScopedRoutingHandle::for_accepted_job(
+                    Arc::new(route),
+                    self.clock.clone(),
+                    &id,
+                    &task.model,
+                    admission.clone(),
+                );
+                let position = task.positions()[index].client_job_id;
+                let call = ToolCall::new(position.to_string(), Arc::new(router))
+                    .with_budget_request_id(task.id.clone());
+                lane.jobs.take_up_tool_job(&id, Arc::new(call), &admission);
+            } else if !task.run.cancel_decided && !task.run.gone {
+                lane.managed
+                    .cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
+                    .await
+                    .map_err(|error| match error.detail.class {
+                        RefusalClass::Transient => Code::TaskUnavailable,
+                        _ => Code::Interrupted,
+                    })?;
+                let interrupted = PositionOutcome::Failed(Code::Interrupted);
+                self.record_outcome(task, index, interrupted).await?;
+            }
         }
         Ok(())
     }

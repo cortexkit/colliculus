@@ -539,6 +539,33 @@ fn stored(f: &Fixture) -> i64 {
 }
 
 #[tokio::test]
+async fn a_recording_that_cannot_be_stored_for_a_moment_is_tried_again() {
+    let mut f = fixture(
+        vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
+        None,
+    );
+    let _jobs = f.attach_lane();
+    let audio = vec![0; 2 * cortexkit_role_media::CHUNK_MAX as usize];
+    f.fake.audio.set(OWN, PCM, audio);
+    let (error, accepted) = f.head("media", args(OWN)).await;
+    assert_eq!(error, None, "{accepted}");
+    let task = accepted["task_id"].as_str().unwrap();
+    let sql = |text: &str| {
+        let store = f.fake.store.lock().unwrap();
+        store.connection().execute_batch(text).unwrap();
+    };
+    sql("CREATE TEMP TRIGGER full_disk BEFORE INSERT ON object_ids
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+    f.tick(0).await;
+    sample_status(&f, task, "running").await;
+    assert!(child(&f, task).is_none());
+
+    sql("DROP TRIGGER full_disk;");
+    f.tick(5_000).await;
+    assert!(child(&f, task).is_some(), "the approved task was given up");
+}
+
+#[tokio::test]
 async fn a_refused_transcription_reads_nothing_while_the_lane_is_full_and_keeps_one_copy() {
     for ends_well in [true, false] {
         let mut f = fixture(
