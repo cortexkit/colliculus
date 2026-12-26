@@ -199,10 +199,16 @@ impl MediaTools {
         if let Some(void) = self.tasks.unfinished_is_void()? {
             // A failure here fails the start: nothing may go on as if it were new.
             // A task that was already stopped sends nothing, and its cancellation wins.
+            // One that its agent was never told about sends nothing either. It is cleaned
+            // up as after any start, which also finds out about a hold that Spending
+            // Tracker gave it without an answer coming through, and releases it.
             for task in rows.iter_mut().filter(|task| {
-                !task.status.terminal() && !task.run.cancel_decided && !task.run.gone
+                task.status.visible()
+                    && !task.status.terminal()
+                    && !task.run.cancel_decided
+                    && !task.run.gone
             }) {
-                self.interrupt(task, void, now).await?;
+                self.interrupt(task, void).await?;
             }
         }
         let need_sync = rows.iter().any(|task| task.open_attempted);
@@ -235,12 +241,12 @@ impl MediaTools {
         Ok(())
     }
 
-    /// End what this task hasn't sent yet. Another copy of this store may have done
-    /// and paid for it, or would do so after the update is undone. The task's approval
-    /// may be used up as well, so nobody is asked again either. Results that are
-    /// already here, or that a provider is making, are still handed on, which costs
+    /// End what this task hasn't sent yet. Another copy of this store may have done and
+    /// paid for it, or an older program may do so once the update is undone. The task's
+    /// approval may be used up as well, so nobody is asked again either. Results that
+    /// are already here, or that a provider is making, are still handed on, which costs
     /// nothing more.
-    async fn interrupt(&self, task: &mut Task, void: Void, now: u64) -> Result<(), Code> {
+    async fn interrupt(&self, task: &mut Task, void: Void) -> Result<(), Code> {
         let unsent = match void {
             Void::Updated => Code::NotStarted,
             Void::Elsewhere => Code::Interrupted,
@@ -260,18 +266,8 @@ impl MediaTools {
             task.run.next_run_at_ms = None;
             return self.save_task(task);
         }
-        if task.status.visible() {
-            let ended = self.end_task(task, Status::Failed, Some(unsent)).await?;
-            return ended.then_some(()).ok_or(Code::TaskUnavailable);
-        }
-        // The agent was never told about this task, so there is no end to report.
-        // If the spending check never answered, it may still have asked the person
-        // for approval, and that request is taken back.
-        task.run.withdraw_card |= task.run.reconcile_until_ms.take().is_some();
-        if task.status != Status::Aborted {
-            task.end(Status::Aborted, None, now);
-        }
-        self.save_task(task)
+        let ended = self.end_task(task, Status::Failed, Some(unsent)).await?;
+        ended.then_some(()).ok_or(Code::TaskUnavailable)
     }
 
     async fn recover_task(&self, task: &mut Task, now: u64) -> Result<(), Code> {

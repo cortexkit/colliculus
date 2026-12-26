@@ -3,7 +3,7 @@
 pub use crate::usage::feed::Void;
 use crate::usage::feed::{self, Witness};
 use rusqlite::{params, Connection, Row, Transaction};
-use std::path::Path;
+use std::{fmt, path::Path};
 
 pub type StoreResult<T> = rusqlite::Result<T>;
 
@@ -28,20 +28,80 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-/// Read each module's latest recorded migration version without initializing or migrating the store.
-pub fn migration_versions(connection: &Connection) -> StoreResult<Vec<(String, i64)>> {
+/// A store that has been through a step which this program doesn't know. This program
+/// could start on it and seem healthy, but then fail at whatever that step changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Newer {
+    /// The first part of the store with such a step.
+    pub part: String,
+    /// How many steps the store has been through.
+    pub stored: u64,
+    /// How many steps this program knows.
+    pub known: u64,
+}
+
+impl fmt::Display for Newer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "This store was written by a newer version of Voice and Media. \
+             The store has number {}, and this version knows stores up to number {}.",
+            self.stored, self.known
+        )
+    }
+}
+
+/// Why a program can't start on its store.
+#[derive(Debug)]
+pub enum UpgradeError {
+    Newer(Newer),
+    Store(rusqlite::Error),
+}
+
+impl fmt::Display for UpgradeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Newer(newer) => newer.fmt(formatter),
+            Self::Store(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for UpgradeError {}
+
+impl From<rusqlite::Error> for UpgradeError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Compares the store with all migrations that the program has, without changing it.
+pub fn newer_than(connection: &Connection, known: &[Migration]) -> StoreResult<Option<Newer>> {
     let has_migrations = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='colliculus_migrations' AND type='table')",
         [],
         |row| row.get::<_, bool>(0),
     )?;
     if !has_migrations {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut statement = connection
-        .prepare("SELECT module, MAX(version) FROM colliculus_migrations GROUP BY module")?;
-    let versions = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    versions.collect()
+        .prepare("SELECT module, version FROM colliculus_migrations ORDER BY module, version")?;
+    let steps = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<StoreResult<Vec<_>>>()?;
+    let unknown = steps.iter().find(|(module, version)| {
+        !known.iter().any(|migration| {
+            migration.module == module.as_str() && i64::from(migration.version) == *version
+        })
+    });
+    Ok(unknown.map(|(part, _)| Newer {
+        part: part.clone(),
+        stored: steps.len() as u64,
+        known: known.len() as u64,
+    }))
 }
 
 pub struct Store {
@@ -144,8 +204,21 @@ impl Store {
         self.connection.transaction()
     }
 
+    /// `migrate` for a program's start, with all migrations that it has. It refuses a
+    /// store that a newer version wrote and leaves it as it is.
+    pub fn upgrade(&mut self, all: &[Migration]) -> Result<(), UpgradeError> {
+        if let Some(newer) = newer_than(&self.connection, all)? {
+            tracing::error!("{newer}");
+            return Err(UpgradeError::Newer(newer));
+        }
+        self.migrate(all)?;
+        Ok(())
+    }
+
+    /// Applies what the store doesn't have yet of one or more parts.
     pub fn migrate(&mut self, migrations: &[Migration]) -> rusqlite::Result<()> {
         let tx = self.connection.transaction()?;
+        let recognises_copies = feed::has_mark(&tx)?;
         let mut ordered = migrations.to_vec();
         ordered.sort_by_key(|migration| (migration.module, migration.version));
         let mut raised = false;
@@ -164,14 +237,27 @@ impl Store {
                 )?;
             }
         }
-        // Before an update, a copy of the store is kept, and undoing the update puts
-        // it back under the older program, which can't tell that it is a copy. Work
-        // that was unfinished at the copy must therefore not go on here, or both
-        // programs would pay for it.
+        // Before an update, a copy of the store is kept, and undoing the update puts it
+        // back under the older program. Both programs would then go on with the work that
+        // was unfinished at the copy, and pay for it twice. So one of them has to end it.
+        let raised = raised && feed::has_mark(&tx)?;
+        let mut ends_here = false;
         if raised {
-            feed::void_unfinished(&tx, Void::Updated)?;
+            // Raising the number would hide that this store is itself an older copy.
+            self.usage_witness.compare(&tx)?;
+            feed::count_paid_attempt(&tx)?;
+            ends_here = feed::void_unfinished(&tx, Void::Updated)?;
         }
-        tx.commit()
+        tx.commit()?;
+        // With the mark beside the store ahead of the copy, the older program recognises
+        // the copy and ends the work itself, so it goes on here. The first public version
+        // can't do that: its store, with 19 steps, has no number to compare with the
+        // mark. After that version the work ends here. It also does if the mark couldn't
+        // be written, or if this program stops before it is.
+        if raised && self.usage_witness.raised(&self.connection) && ends_here && recognises_copies {
+            feed::unfinished_is_settled(&self.connection)?;
+        }
+        Ok(())
     }
 }
 
@@ -236,28 +322,93 @@ mod tests {
         assert_eq!(migrations, 3);
     }
 
+    /// A start on the store at `path`: first the usage part, then another one.
+    fn start(path: &Path, usage: &[Migration], other: &[Migration]) -> Store {
+        let mut store = Store::open(path).unwrap();
+        store.migrate(usage).unwrap();
+        store.migrate(other).unwrap();
+        store
+    }
+
     #[test]
-    fn only_a_store_that_is_raised_by_a_start_ends_its_unfinished_work() {
+    fn unfinished_work_goes_on_after_an_update_but_not_in_a_copy_from_before_it() {
+        let usage = crate::usage::migrations();
+        // The copy is opened by the program from before the update, or by the one that
+        // raises it once more.
+        let programs: [&[Migration]; 2] = [&[], MIGRATIONS];
+        for program in programs {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.sqlite");
+            let copy = dir.path().join("copy.sqlite");
+            let void =
+                |other: &[Migration]| start(&path, usage, other).unfinished_is_void().unwrap();
+            // A brand-new store, although its parts are set up one after the other.
+            assert_eq!(void(&[]), None);
+            // An ordinary restart.
+            assert_eq!(void(&[]), None);
+            std::fs::copy(&path, &copy).unwrap();
+            assert_eq!(void(MIGRATIONS), None);
+            assert_eq!(void(MIGRATIONS), None);
+
+            // Nothing was paid or recorded since.
+            std::fs::copy(&copy, &path).unwrap();
+            assert_eq!(void(program), Some(Void::Elsewhere));
+        }
+    }
+
+    #[test]
+    fn unfinished_work_ends_after_the_first_public_version() {
+        let usage = crate::usage::migrations();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");
-        let open = |migrations: &[Migration]| {
-            let mut store = Store::open(&path).unwrap();
-            store.migrate(crate::usage::migrations()).unwrap();
-            store.migrate(migrations).unwrap();
-            store
-        };
-        // A brand-new store, although its parts are set up one after the other.
-        assert_eq!(open(&[]).unfinished_is_void().unwrap(), None);
-        // An ordinary restart.
-        assert_eq!(open(&[]).unfinished_is_void().unwrap(), None);
-        let raised = open(MIGRATIONS).unfinished_is_void().unwrap();
-        assert_eq!(raised, Some(Void::Updated));
-        // It holds until recovery has dealt with it.
-        let mut store = open(MIGRATIONS);
+        drop(start(&path, &usage[..4], &[]));
+        let void = |other: &[Migration]| start(&path, usage, other).unfinished_is_void().unwrap();
+        assert_eq!(void(&[]), Some(Void::Updated));
+        // It holds until recovery has dealt with it, also through another update.
+        assert_eq!(void(MIGRATIONS), Some(Void::Updated));
+        feed::unfinished_is_settled(Store::open(&path).unwrap().connection()).unwrap();
+        assert_eq!(void(MIGRATIONS), None);
+    }
+
+    #[test]
+    fn unfinished_work_ends_if_a_copy_from_before_the_update_could_not_be_recognised() {
+        let usage = crate::usage::migrations();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let new = start(&path, usage, &[]).unfinished_is_void().unwrap();
+        assert_eq!(new, None);
+        // Also what a stop between saving the update and writing the mark leaves.
+        let mut store = Store::open(&path).unwrap();
+        store.usage_witness.fail_writes = true;
+        store.migrate(MIGRATIONS).unwrap();
         assert_eq!(store.unfinished_is_void().unwrap(), Some(Void::Updated));
-        feed::unfinished_is_settled(store.connection()).unwrap();
         drop(store);
-        assert_eq!(open(MIGRATIONS).unfinished_is_void().unwrap(), None);
+        let mut store = start(&path, usage, MIGRATIONS);
+        assert_eq!(store.unfinished_is_void().unwrap(), Some(Void::Updated));
+    }
+
+    #[test]
+    fn a_store_of_a_newer_version_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        // Without a part, and without only its last step.
+        for known in [&MIGRATIONS[..2], &MIGRATIONS[1..]] {
+            let _ = std::fs::remove_file(&path);
+            let mut store = Store::open(&path).unwrap();
+            store.upgrade(MIGRATIONS).unwrap();
+            drop(store);
+            let before = std::fs::read(&path).unwrap();
+            let mut store = Store::open(&path).unwrap();
+            let UpgradeError::Newer(newer) = store.upgrade(known).unwrap_err() else {
+                panic!("expected a refusal because of the version");
+            };
+            drop(store);
+            assert_eq!((newer.stored, newer.known), (3, 2));
+            let said = newer.to_string();
+            assert!(said.contains("written by a newer version of Voice and Media"));
+            assert!(said.contains("number 3,") && said.contains("number 2."));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::usage::trials::{all, switched_off, Trial};
+use crate::usage::trials::{all, build_name, switched_off, Trial};
 use std::collections::HashMap;
 
 fn trial(f: &Fixture) -> Option<Trial> {
@@ -58,7 +58,7 @@ fn an_engine_that_worked_before_is_proven_and_any_other_is_untried() {
 }
 
 #[tokio::test]
-async fn an_unreadable_first_reply_switches_the_engine_off_for_this_version_only() {
+async fn an_unreadable_first_reply_switches_the_engine_off_for_this_build_only() {
     let f = Fixture::new();
     assert_eq!(trial(&f), None);
     let told = f.store.lock().unwrap().engine_switched_off();
@@ -113,4 +113,17 @@ async fn one_result_proves_an_engine_whatever_comes_later() {
     assert_eq!(trial(&f), Some(Trial::Proven));
     run(&f, "bad", unreadable()).await;
     assert_eq!(trial(&f), Some(Trial::Proven));
+}
+
+#[test]
+fn two_builds_with_the_same_version_differ_by_their_commit() {
+    let version = env!("CARGO_PKG_VERSION");
+    let [first, second] = ["a", "b"].map(|digit| build_name(&digit.repeat(40)));
+    assert_ne!(first, second);
+    assert!(first.starts_with(version) && second.starts_with(version));
+    // What an earlier program without a commit left is from another build too.
+    assert_ne!(first, version);
+    for unstamped in ["", "declined_dirty"] {
+        assert_eq!(build_name(unstamped), version);
+    }
 }

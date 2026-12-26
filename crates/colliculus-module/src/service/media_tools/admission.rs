@@ -289,6 +289,11 @@ impl MediaTools {
         })
     }
 
+    /// How many orders of Fonsos are open. This never waits for the store.
+    pub(in crate::service) fn open_orders(&self) -> usize {
+        self.tasks.open_count()
+    }
+
     pub(in crate::service) async fn invoke(
         &self,
         subject: Subject,

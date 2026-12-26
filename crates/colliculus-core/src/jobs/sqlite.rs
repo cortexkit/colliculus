@@ -166,7 +166,9 @@ pub trait JobRunner: Send + Sync {
     async fn settle(&self, dispatched: &[Arc<Attempt>]) -> Vec<String>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The jobs that a stop now would hit. A job of a Fonso's order isn't among them, because
+/// the order is counted itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LaneHealth {
     pub queued: usize,
     pub running: usize,
@@ -215,7 +217,7 @@ struct Inner {
     /// A place for each recording that is measured. Closed when the lane stops.
     measuring: Arc<Semaphore>,
     lanes: [AsyncMutex<()>; 4],
-    health: [Health; 4],
+    health: Health,
     tasks: Mutex<HashMap<String, Task>>,
     /// The jobs that providers accepted from the last process, until they end.
     taken_up: Mutex<BTreeSet<String>>,
@@ -390,7 +392,7 @@ impl Jobs {
             gate: AsyncMutex::new(()),
             measuring: Arc::new(Semaphore::new(MEASURED_AT_ONCE)),
             lanes: std::array::from_fn(|_| AsyncMutex::new(())),
-            health: std::array::from_fn(|_| Health::default()),
+            health: Health::default(),
             tasks: Mutex::default(),
             taken_up: Mutex::default(),
             tool_jobs: Arc::default(),
@@ -443,15 +445,6 @@ impl Jobs {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Health never acquires the store, admission gate or a lane lock.
-    pub fn health(&self, kind: &Kind) -> Option<LaneHealth> {
-        let health = &self.0.health[index(kind)?];
-        Some(LaneHealth {
-            queued: health.queued.load(Ordering::Acquire),
-            running: health.running.load(Ordering::Acquire),
-        })
     }
 
     fn rows<T>(
@@ -536,22 +529,16 @@ impl Jobs {
     }
 
     fn refresh(&self) -> Result<(), Refusal> {
-        let mut counts = [(0, 0); 4];
-        for row in self.live()? {
-            let Some(index) = index(&row.kind) else {
-                continue;
-            };
-            let (queued, running) = &mut counts[index];
-            if row.status == "queued" {
-                *queued += 1;
-            } else {
-                *running += 1;
-            }
-        }
-        for (health, (queued, running)) in self.0.health.iter().zip(counts) {
-            health.queued.store(queued, Ordering::Release);
-            health.running.store(running, Ordering::Release);
-        }
+        // A job keeps the status `queued` for a moment after it got its slot, and nothing
+        // counts again when that changes.
+        let (queued, running): (Vec<_>, Vec<_>) = self
+            .live()?
+            .into_iter()
+            .filter(|row| !row.tool_job)
+            .partition(|row| row.status == "queued" && row.slot.is_none());
+        let health = &self.0.health;
+        health.queued.store(queued.len(), Ordering::Release);
+        health.running.store(running.len(), Ordering::Release);
         Ok(())
     }
 
@@ -1651,6 +1638,13 @@ impl Jobs {
 impl JobService for Jobs {
     fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
         self.0.options.privacy.check(kind, local)
+    }
+
+    fn health(&self) -> LaneHealth {
+        LaneHealth {
+            queued: self.0.health.queued.load(Ordering::Acquire),
+            running: self.0.health.running.load(Ordering::Acquire),
+        }
     }
 
     async fn submit(

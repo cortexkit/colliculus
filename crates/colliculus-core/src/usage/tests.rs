@@ -1125,6 +1125,6 @@ async fn in_test_runner_atomic_finish_reconciles_retention_and_starts_next_job_o
     assert_eq!(*calls.0.lock().unwrap(), before);
     assert!(receiver.try_recv().is_err());
     assert_eq!(f.page().await.entries.len(), 2);
-    assert_eq!(jobs.health(&Kind::Synthesize).unwrap().running, 0);
+    assert_eq!(jobs.health().running, 0);
     jobs.shutdown().await.unwrap();
 }

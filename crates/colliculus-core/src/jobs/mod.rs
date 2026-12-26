@@ -127,6 +127,11 @@ pub trait JobService: Send + Sync {
     fn check_privacy(&self, _kind: &Kind, _local: bool) -> Result<(), Refusal> {
         Err(not_implemented("jobs.check_privacy"))
     }
+    /// How many jobs wait and run. This never waits for the store, the admission gate
+    /// or a lane, because the daemon takes a late answer for a module that hangs.
+    fn health(&self) -> LaneHealth {
+        LaneHealth::default()
+    }
     async fn submit_evaluation(
         &self,
         _principal: &str,

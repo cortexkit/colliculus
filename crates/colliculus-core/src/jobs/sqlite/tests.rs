@@ -447,7 +447,7 @@ async fn dispatch_settle_and_status_ignore_synced_finished_payloads() {
         .unwrap();
     f.jobs.settle().await.unwrap();
     assert_eq!(f.status(&id).await.status, JobStatus::Running);
-    assert_eq!(f.jobs.health(&Kind::Transcribe).unwrap().running, 1);
+    assert_eq!(f.jobs.health().running, 1);
     let past = f
         .jobs
         .status("history", StatusRequest::new("past-0".into()))
@@ -476,11 +476,11 @@ async fn only_a_job_that_starts_has_its_request_read() {
     f.jobs.settle().await.unwrap();
     assert_eq!(f.jobs.next_timer_ms().await.unwrap(), Some(100));
     assert_eq!(
-        f.jobs.health(&Kind::Video),
-        Some(LaneHealth {
+        f.jobs.health(),
+        LaneHealth {
             queued: 1,
             running: 1
-        })
+        }
     );
     assert_eq!(f.status(&running).await.status, JobStatus::Running);
     assert_eq!(f.status(&waiting).await.status, JobStatus::Queued);
@@ -740,7 +740,8 @@ fn query_indexes_are_migrated_on_a_populated_store_copy() {
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((version, indexes, rows), (9, 6, 1));
+    let newest = MIGRATIONS.last().unwrap().version;
+    assert_eq!((version, indexes, rows), (newest, 6, 1));
 }
 
 #[test]
@@ -1402,11 +1403,11 @@ async fn decoded_duration_reserves_interactive_slot_while_long_slots_are_full() 
     assert_eq!(f.status(&short).await.status, JobStatus::Running);
     assert_eq!(f.status(&waiting).await.status, JobStatus::Queued);
     assert_eq!(
-        f.jobs.health(&Kind::Transcribe),
-        Some(LaneHealth {
+        f.jobs.health(),
+        LaneHealth {
             queued: 1,
             running: 3
-        })
+        }
     );
     f.jobs.shutdown().await.unwrap();
 }
@@ -1414,7 +1415,8 @@ async fn decoded_duration_reserves_interactive_slot_while_long_slots_are_full() 
 #[tokio::test]
 async fn other_kinds_are_serial_and_health_is_lock_free_for_every_lane() {
     let f = Fixture::new(LaneOptions::default(), true);
-    for kind in [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video] {
+    let kinds = [Kind::Transcribe, Kind::Synthesize, Kind::Image, Kind::Video];
+    for (earlier, kind) in kinds.into_iter().enumerate() {
         let first = f
             .submit(&format!("{}-1", kind.as_str()), kind.clone(), 10)
             .await;
@@ -1428,16 +1430,15 @@ async fn other_kinds_are_serial_and_health_is_lock_free_for_every_lane() {
         assert_eq!(f.status(&first).await.status, JobStatus::Running);
         let _lock = f.jobs.0.lanes[index(&kind).unwrap()].lock().await;
         let jobs = f.jobs.clone();
-        let read_kind = kind.clone();
         let health = tokio::time::timeout(
             std::time::Duration::from_millis(250),
-            tokio::task::spawn_blocking(move || jobs.health(&read_kind).unwrap()),
+            tokio::task::spawn_blocking(move || jobs.health()),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(health.running, 1);
-        assert_eq!(health.queued, usize::from(kind != Kind::Transcribe));
+        assert_eq!(health.running, earlier + 1);
+        assert_eq!(health.queued, earlier);
     }
     f.jobs.shutdown().await.unwrap();
 }

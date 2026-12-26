@@ -120,7 +120,7 @@ pub trait UsageService: Send + Sync {
         Err(not_implemented("usage.startup"))
     }
     /// Every owner has recovered. Whatever had to end because this store was an
-    /// older copy, or was raised to a newer version, has ended.
+    /// older copy, or came from the first public version, has ended.
     async fn recovery_finished(&self) -> Result<(), Refusal> {
         Ok(())
     }

@@ -1846,6 +1846,28 @@ async fn a_waiting_order_goes_ahead_when_the_spending_tracker_is_removed() {
 }
 
 #[tokio::test]
+async fn health_counts_the_orders_that_are_still_open() {
+    let f = Fixture::new(false, true, true, vec![ask("budget-open").into()]);
+    let says = async |open: usize| {
+        let detail = f.handler.health().await.detail.unwrap();
+        let expected = format!("; media orders open {open}");
+        assert!(detail.contains(&expected), "{detail}");
+    };
+    says(0).await;
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None);
+    says(1).await;
+    let (error, _) = f
+        .head(
+            "media",
+            json!({"action":"cancel","task_id":reply["task_id"]}),
+        )
+        .await;
+    assert_eq!(error, None);
+    says(0).await;
+}
+
+#[tokio::test]
 async fn a_switched_off_engine_is_refused_by_name_and_not_listed() {
     let f = Fixture::new(false, true, true, vec![]);
     let off = format!(

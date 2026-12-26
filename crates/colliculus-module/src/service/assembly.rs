@@ -245,6 +245,9 @@ impl JobService for ManagedJobs {
     fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
         self.jobs.check_privacy(kind, local)
     }
+    fn health(&self) -> colliculus_core::jobs::LaneHealth {
+        self.jobs.health()
+    }
     async fn submit_evaluation(
         &self,
         principal: &str,

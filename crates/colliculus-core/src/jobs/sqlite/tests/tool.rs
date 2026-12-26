@@ -191,6 +191,25 @@ async fn closing_while_submit_waits_for_the_gate_enqueues_no_admission() {
 }
 
 #[tokio::test]
+async fn the_job_of_a_media_task_is_not_counted_a_second_time() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let jobs = lane(&f, f.router.clone(), None);
+    Call::new("counted-call")
+        .submit(&jobs, submission(&f))
+        .await;
+    assert_eq!(jobs.live().unwrap().len(), 1);
+    assert_eq!(jobs.health(), LaneHealth::default());
+    let own = request("own", Kind::Video, 0);
+    jobs.submit("alice", own).await.unwrap();
+    assert_eq!(jobs.live().unwrap().len(), 2);
+    let expected = LaneHealth {
+        queued: 1,
+        running: 0,
+    };
+    assert_eq!(jobs.health(), expected);
+}
+
+#[tokio::test]
 async fn refused_insert_hands_off_release_without_waiting_under_the_gate() {
     for close in [true, false] {
         let f = Fixture::new(LaneOptions::default(), false);

@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use colliculus_core::{
@@ -75,6 +75,11 @@ impl Status {
 
     pub fn terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether a Fonso still waits for what it ordered.
+    fn open(self) -> bool {
+        self == Self::Checking || (self.visible() && !self.terminal())
     }
 }
 
@@ -334,7 +339,12 @@ const DUE: &str = "SELECT id FROM media_tasks INDEXED BY media_tasks_due
 const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms < ?1 ORDER BY due_at_ms, id";
 
-pub(super) struct Tasks(Arc<Mutex<Store>>);
+pub(super) struct Tasks {
+    store: Arc<Mutex<Store>>,
+    /// The ids of the open orders. They are kept here because a health check must not
+    /// wait for the store. A change is noted while the store is still locked.
+    open: Mutex<HashSet<String>>,
+}
 
 impl Tasks {
     pub fn new(store: Arc<Mutex<Store>>) -> Result<Self, Code> {
@@ -343,47 +353,78 @@ impl Tasks {
             .map_err(|_| Code::TaskUnavailable)?
             .migrate(MIGRATIONS)
             .map_err(|_| Code::TaskUnavailable)?;
-        Ok(Self(store))
+        let tasks = Self {
+            store,
+            open: Mutex::default(),
+        };
+        let rows = tasks.read("SELECT id, revision, record FROM media_tasks", [])?;
+        tasks.open_ids().extend(
+            rows.into_iter()
+                .filter_map(|(id, task)| task.is_ok_and(|task| task.status.open()).then_some(id)),
+        );
+        Ok(tasks)
+    }
+
+    fn open_ids(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn note(&self, task: &Task) {
+        if task.status.open() {
+            self.open_ids().insert(task.id.clone());
+        } else {
+            self.open_ids().remove(&task.id);
+        }
+    }
+
+    /// How many orders of Fonsos are open.
+    pub fn open_count(&self) -> usize {
+        self.open_ids().len()
     }
 
     pub fn insert(&self, task: &Task) -> Result<(), Code> {
         let record = encode(task)?;
-        self.0
-            .lock()
-            .map_err(|_| Code::TaskUnavailable)?
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
+        store
             .connection()
             .execute(
                 "INSERT INTO media_tasks (id, revision, record) VALUES (?1, 0, ?2)",
                 (&task.id, record),
             )
             .map_err(|_| Code::TaskUnavailable)?;
+        self.note(task);
         Ok(())
     }
 
     /// State and its hold/approval fields must change together, even across a restart.
     pub fn save(&self, task: &mut Task) -> Result<bool, Code> {
         let record = encode(task)?;
-        let changed = self.0.lock().map_err(|_| Code::TaskUnavailable)?.connection().execute(
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
+        let changed = store.connection().execute(
             "UPDATE media_tasks SET revision = revision + 1, record = ?1 WHERE id = ?2 AND revision = ?3",
             (record, &task.id, task.revision),
         ).map_err(|_| Code::TaskUnavailable)?;
         if changed == 1 {
             task.revision += 1;
+            self.note(task);
         }
         Ok(changed == 1)
     }
 
     pub fn delete(&self, task: &Task) -> Result<bool, Code> {
-        let count = self
-            .0
-            .lock()
-            .map_err(|_| Code::TaskUnavailable)?
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
+        let count = store
             .connection()
             .execute(
                 "DELETE FROM media_tasks WHERE id = ?1 AND revision = ?2",
                 (&task.id, task.revision),
             )
             .map_err(|_| Code::TaskUnavailable)?;
+        if count == 1 {
+            self.open_ids().remove(&task.id);
+        }
         Ok(count == 1)
     }
 
@@ -428,7 +469,7 @@ impl Tasks {
     /// The tasks whose stored time has come, without reading their records.
     pub fn due(&self, now_ms: u64) -> Result<Vec<String>, Code> {
         let error = |_| Code::TaskUnavailable;
-        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(DUE).map_err(error)?;
         let ids = statement
             .query_map([now_ms.min(NEVER - 1) as i64], |row| row.get(0))
@@ -441,7 +482,7 @@ impl Tasks {
     /// names the time until which a task is left alone in any case.
     pub fn next_due(&self, not_before: impl Fn(&str) -> u64) -> Result<Option<u64>, Code> {
         let error = |_| Code::TaskUnavailable;
-        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(NEXT_DUE).map_err(error)?;
         let mut rows = statement.query([NEVER as i64]).map_err(error)?;
         let mut next: Option<u64> = None;
@@ -461,13 +502,13 @@ impl Tasks {
     /// Whether the engine is off because its replies can't be read. Without a
     /// provider this asks for any engine of that model.
     pub fn switched_off(&self, provider: Option<&str>, model: &str) -> Result<bool, Code> {
-        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         trials::switched_off(store.connection(), provider, model).map_err(|_| Code::TaskUnavailable)
     }
 
     /// Whether everything unfinished in this store has to end, and why.
     pub fn unfinished_is_void(&self) -> Result<Option<Void>, Code> {
-        self.0
+        self.store
             .lock()
             .map_err(|_| Code::TaskUnavailable)?
             .unfinished_is_void()
@@ -476,7 +517,7 @@ impl Tasks {
 
     fn read(&self, query: &str, params: impl Params) -> Result<Vec<Row>, Code> {
         let error = |_| Code::TaskUnavailable;
-        let store = self.0.lock().map_err(|_| Code::TaskUnavailable)?;
+        let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(query).map_err(error)?;
         let rows = statement
             .query_map(params, |row| {

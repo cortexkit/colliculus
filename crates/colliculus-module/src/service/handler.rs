@@ -1569,6 +1569,16 @@ impl ModuleHandler for Handler {
             self.0.realtime_lane.in_use(),
             self.0.realtime_lane.limit()
         ));
+        // Together with the calls and dictation above, this is what a restart or an
+        // update now would cut off.
+        let jobs = self.0.services.jobs.health();
+        detail.push_str(&format!(
+            "; jobs waiting {} running {}",
+            jobs.queued, jobs.running
+        ));
+        if let Some(tools) = self.0.media_tools.get() {
+            detail.push_str(&format!("; media orders open {}", tools.open_orders()));
+        }
         let mut engine_switched_off = false;
         // Explain why engines are missing from the live declaration without
         // requiring an operator to inspect the store or logs.
