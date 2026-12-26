@@ -58,7 +58,8 @@ pub(crate) fn list(
         .filter(|choice| choice.local || privacy != MediaPrivacy::LocalOnly)
         .filter_map(|choice| {
             let engine = declared(choice)?;
-            // A local transcription model has no compiled row.
+            // The rows built into this program describe only engines at providers, so a
+            // local transcription model has none.
             let row = engine_row(kind, &engine.provider, &choice.model);
             let voices = row.and_then(|row| row.engine.voices.as_ref()).cloned();
             if *kind == Kind::Synthesize && voices.as_ref().is_none_or(Vec::is_empty) {

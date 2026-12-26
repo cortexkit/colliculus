@@ -43,7 +43,8 @@ use tokio::{
 
 /// The provider that the media contract gives every engine on the computer itself.
 const PROVIDER: &str = "local";
-/// Signals tell about changes at once. This look covers one that never came.
+/// A changed model is signalled at once. Asking this often as well also finds a change
+/// whose signal was lost.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// The Local AI Engine restarts within seconds. Its models stay listed meanwhile, so
 /// that apps don't switch to an online engine and back.
@@ -51,9 +52,10 @@ const KEEP_UNANSWERED: Duration = Duration::from_secs(5 * 60);
 /// The most seconds that a model may need for a minute of sound to be preferred. A long
 /// recording takes up to twice as long per minute.
 const FAST_ENOUGH_S: f64 = 15.0;
-/// How long a refusal that passes, such as too little graphics memory, is waited out.
+/// How long a job is tried again after a temporary refusal, such as too little graphics
+/// memory, before it is given up.
 const KEEP_TRYING: Duration = Duration::from_secs(60);
-/// The wait after a refusal that passes and names none.
+/// The wait before the next try if a temporary refusal doesn't say how long to wait.
 const RETRY: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_millis(300);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);

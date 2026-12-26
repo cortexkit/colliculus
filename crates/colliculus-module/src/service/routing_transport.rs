@@ -612,6 +612,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_local_ai_engine_runs_only_as_a_verified_module() {
+        use subc_client_rs::CatalogState;
+        let listed = |state: CatalogState, verified: bool| {
+            let mut entry = CatalogEntry::new("synapse", vec![], vec![]).with_capabilities(Some(
+                CapabilityDeclarations {
+                    provides: vec![LOCAL_AI_CAPABILITY.into(), "media-provider/v1".into()],
+                    requires: vec![],
+                    must_never_reach: vec![],
+                },
+            ));
+            entry.state = Some(state);
+            entry.nonce_verified = verified;
+            presence(vec![entry], LOCAL_AI_CAPABILITY)
+        };
+        assert_eq!(listed(CatalogState::Running, true), Presence::Running);
+        assert_eq!(listed(CatalogState::Running, false), Presence::Stopped);
+        assert_eq!(listed(CatalogState::Starting, true), Presence::Stopped);
+        let other = CatalogEntry::new("other", vec![], vec![]);
+        assert_eq!(presence(vec![other], LOCAL_AI_CAPABILITY), Presence::Absent);
+    }
+
     #[tokio::test]
     async fn extra_capability_must_belong_to_the_chosen_owner() {
         struct DirectoryWithMedia;

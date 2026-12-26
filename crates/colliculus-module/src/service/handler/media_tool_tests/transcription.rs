@@ -310,7 +310,8 @@ async fn a_transcript_on_this_computer_is_listed_free_and_starts_without_a_spend
         vec!["audio/wav".into()],
         LatencyClass::Batch,
     );
-    // Spending Tracker is there, but it has no answer for any question.
+    // The spending check is on, but the fake has no answer ready: asking it would
+    // fail the order.
     let mut f = Fixture::for_engine(engine, true, None, vec![]);
     f.fake.audio.read_capable.store(true, Ordering::SeqCst);
     let jobs = f.attach_lane();
