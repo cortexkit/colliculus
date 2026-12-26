@@ -135,7 +135,7 @@ fn find_container(file: Shared) -> Option<(Open, usize)> {
             // https://id3.org/id3v2.4.0-structure
             Instantiate::Metadata(_) => {
                 let mut header = [0; 10];
-                stream.read_buf_exact(&mut header).ok()?;
+                ReadBytes::read_buf_exact(&mut stream, &mut header).ok()?;
                 let size = header[6..]
                     .iter()
                     .fold(0, |size, byte| (size << 7) | u64::from(byte & 0x7f));

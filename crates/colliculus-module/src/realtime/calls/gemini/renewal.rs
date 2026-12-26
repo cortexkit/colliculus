@@ -6,10 +6,10 @@ use colliculus_engines::gemini_live::GeminiLiveEngine;
 use cortexkit_role_routing::account::{AccountMode, ExpectedPin};
 
 /// Shared by a call before and after `call_started`.
-pub(super) type RenewalGate = Arc<Renewals>;
+pub(in crate::realtime::calls) type RenewalGate = Arc<Renewals>;
 
 #[derive(Default)]
-pub(super) struct Renewals {
+pub(in crate::realtime::calls) struct Renewals {
     gate: tokio::sync::Mutex<()>,
     refused: Mutex<Option<String>>,
 }
