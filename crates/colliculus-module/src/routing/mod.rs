@@ -1,7 +1,6 @@
 //! Admission state and report delivery for one tool call's scoped route.
 
 mod service;
-mod transport;
 
 use crate::peers::{PeerTransport, RoutingClient};
 use async_trait::async_trait;
@@ -14,14 +13,12 @@ use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest, AccountMode},
     engine_measurements::{EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
-    select_media::{SelectMediaAnswer, SelectMediaRequest},
 };
 use service::Command;
 use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use subc_client_rs::{consumer::SubcConsumer, RouteHandle};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -40,26 +37,9 @@ pub struct ScopedRoutingHandle {
 }
 
 impl ScopedRoutingHandle {
-    /// Use a handle already opened under the caller's scope. `work` is weak
+    /// Use a route already opened under the caller's scope. `work` is weak
     /// because the job registry itself holds the routing coordinator.
-    pub fn new(
-        consumer: Arc<SubcConsumer>,
-        route: RouteHandle,
-        clock: Arc<dyn Clock>,
-        work: Weak<dyn AdmissionWork>,
-        renewal_retry_ms: u64,
-        held_groups: Option<Vec<String>>,
-    ) -> Self {
-        Self::with_transport(
-            Arc::new(transport::BoundRoute { consumer, route }),
-            clock,
-            Some(work),
-            renewal_retry_ms,
-            held_groups,
-        )
-    }
-
-    pub(crate) fn with_transport(
+    pub(crate) fn new(
         transport: Arc<dyn PeerTransport>,
         clock: Arc<dyn Clock>,
         work: Option<Weak<dyn AdmissionWork>>,
@@ -73,8 +53,7 @@ impl ScopedRoutingHandle {
             inbox,
             finished,
             service::Settings {
-                client: RoutingClient::new(transport.clone()),
-                transport,
+                client: RoutingClient::new(transport),
                 clock,
                 work,
                 renewal_retry_ms: renewal_retry_ms.max(1),
@@ -86,12 +65,6 @@ impl ScopedRoutingHandle {
             closed,
             held_groups,
         }
-    }
-
-    /// Select on the same scoped route that will admit the tool jobs.
-    pub async fn select(&self, request: SelectMediaRequest) -> Result<SelectMediaAnswer, Refusal> {
-        self.request(|reply| Command::Select(Box::new(request), reply))
-            .await
     }
 
     /// After submissions end and the lane and speed-sample leases are returned,

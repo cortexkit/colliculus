@@ -73,9 +73,6 @@ pub(crate) fn wan_resolution(input: &VideoInput) -> &str {
 }
 
 fn wan(input: &VideoInput) -> Result<Value, Refusal> {
-    if !(5..=7).contains(&input.duration_s) {
-        return Err(invalid_request("input.duration_s"));
-    }
     let resolution = wan_resolution(input);
     if !matches!(resolution, "480p" | "720p") {
         return Err(invalid_request("input.resolution"));

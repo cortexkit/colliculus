@@ -141,6 +141,11 @@ pub trait ObjectService: Send + Sync {
     ) -> Result<MediaValue, Refusal> {
         Err(not_implemented("objects.store_bytes"))
     }
+    /// Remove an input that this process stored itself and that no job will be
+    /// submitted with any more. While a job still refers to it, it stays.
+    async fn discard(&self, _principal: &str, _object_id: &str) -> Result<(), Refusal> {
+        Err(not_implemented("objects.discard"))
+    }
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("objects.startup"))
     }

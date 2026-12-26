@@ -364,6 +364,21 @@ fn end_references(
     )
 }
 
+/// Leaves only the id, so that a lost object stays distinguishable from an
+/// unknown one. The bytes go with the change of state.
+fn remove(tx: &Connection, id: &str) -> Result<(), Refusal> {
+    for change in [
+        "UPDATE object_ids SET state='gone' WHERE id=?1",
+        "DELETE FROM object_uploads WHERE id=?1",
+        "DELETE FROM object_values WHERE id=?1",
+    ] {
+        tx.prepare_cached(change)
+            .and_then(|mut statement| statement.execute([id]))
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
 /// A job's references go with the objects they keep, an hour after the last
 /// read. One that was never closed would keep its object for ever.
 pub(crate) fn forget_job(tx: &Connection, job_id: &str, ended_at_ms: i64) -> Result<(), Refusal> {
@@ -551,6 +566,24 @@ impl ObjectService for Objects {
         Ok(MediaValue::new(facts.mime, facts.bytes, facts.sha256).with_object_id(id))
     }
 
+    async fn discard(&self, principal: &str, object_id: &str) -> Result<(), Refusal> {
+        self.transaction(|tx| {
+            let (state, _) = upload(tx, principal, object_id)?;
+            let needed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM object_job_references
+                                   WHERE object_id=?1 AND ended_at IS NULL)",
+                    [object_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if state == "gone" || needed {
+                return Ok(());
+            }
+            remove(tx, object_id)
+        })
+    }
+
     async fn startup(&self) -> Result<(), Refusal> {
         self.transaction(|tx| {
             // Keep only identity tombstones: lost uploads must stay distinguishable from unknown IDs.
@@ -590,18 +623,7 @@ impl ObjectService for Objects {
                 bytes += read_u64(row, 1).map_err(db_error)?;
             }
             drop(rows);
-            for id in expired {
-                for change in [
-                    "UPDATE object_ids SET state='gone' WHERE id=?1",
-                    "DELETE FROM object_uploads WHERE id=?1",
-                    "DELETE FROM object_values WHERE id=?1",
-                ] {
-                    tx.prepare_cached(change)
-                        .and_then(|mut statement| statement.execute([&id]))
-                        .map_err(db_error)?;
-                }
-            }
-            Ok(())
+            expired.iter().try_for_each(|id| remove(tx, id))
         })
     }
 

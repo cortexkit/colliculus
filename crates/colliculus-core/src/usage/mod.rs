@@ -109,6 +109,11 @@ pub trait UsageService: Send + Sync {
     async fn startup(&self) -> Result<(), Refusal> {
         Err(not_implemented("usage.startup"))
     }
+    /// Every owner has recovered. Whatever had to end because this store was an
+    /// older copy, or was raised to a newer version, has ended.
+    async fn recovery_finished(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
     /// Abort and join every accounting task before recovery can inspect the same store.
     async fn shutdown(&self) -> Result<(), Refusal> {
         Err(not_implemented("usage.shutdown"))

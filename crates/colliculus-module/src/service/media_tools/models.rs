@@ -4,7 +4,7 @@ use colliculus_core::catalog::Rate;
 use colliculus_engines::rows::{EngineRow, Family};
 use cortexkit_role_media::{
     bias::MediaPrivacy,
-    describe::Kind,
+    describe::{Engine, Kind},
     jobs::{ImageInput, JobInput, SynthesizeInput, TranscribeInput, VideoInput},
     objects::MediaValue,
 };
@@ -24,6 +24,9 @@ pub(crate) struct Model {
     /// Each entry is USD `units × 10^-exponent` per `per` of the named unit.
     prices: BTreeMap<String, Rate>,
     limits: Map<String, Value>,
+    /// The clip lengths that a request can ask a video model for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    durations_s: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voices: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,8 +65,7 @@ pub(crate) fn list(
             } else {
                 catalog_entry(&provider, &choice.model).filter(|entry| !entry.decommissioned)
             };
-            let typical_output =
-                TypicalOutput::new(kind, row).map(|typical| typical.within(&choice.facts));
+            let typical_output = row.and_then(|row| TypicalOutput::new(row, &choice.facts));
             let quote = row
                 .zip(entry.as_ref())
                 .zip(typical_output.as_ref())
@@ -79,6 +81,9 @@ pub(crate) fn list(
                 local: choice.local,
                 prices: entry.map_or_else(BTreeMap::new, unit_prices),
                 limits: choice.facts.clone(),
+                durations_s: row
+                    .filter(|_| *kind == Kind::Video)
+                    .map(|row| clip_seconds(&row.engine, &choice.facts)),
                 voices: if *kind == Kind::Synthesize {
                     voices
                 } else {
@@ -123,7 +128,8 @@ enum TypicalOutput {
     Video {
         duration_s: u64,
         aspect_ratio: String,
-        resolution: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolution: Option<String>,
         audio: bool,
     },
     Speech {
@@ -134,22 +140,54 @@ enum TypicalOutput {
     },
 }
 
+/// The clip lengths in seconds that this model makes here: those of its engine,
+/// within the narrower limits that routing can name. The listing shows them, and
+/// a request for any other length is refused.
+pub(super) fn clip_seconds(engine: &Engine, routed: &Map<String, Value>) -> Vec<u64> {
+    let made = match engine_row(&engine.kind, &engine.provider, &engine.model) {
+        Some(row) => row.clip_seconds(),
+        None => engine.max_duration_ms.map(|ms| (1..=ms / 1_000).collect()),
+    };
+    let limit = |name: &str| routed.get(name).and_then(Value::as_u64);
+    let allowed = limit("limit.output_duration_min_ms").unwrap_or(0)
+        ..=limit("limit.output_duration_ms").unwrap_or(u64::MAX);
+    let mut lengths = made.unwrap_or_default();
+    lengths.retain(|seconds| allowed.contains(&(seconds * 1_000)));
+    lengths
+}
+
+/// Whether routing's narrower list of aspect ratios, if it names one, has this one.
+pub(super) fn routes_ratio(routed: &Map<String, Value>, ratio: &str) -> bool {
+    routed
+        .get("capability.aspect_ratios")
+        .and_then(Value::as_array)
+        .is_none_or(|ratios| ratios.iter().any(|entry| entry.as_str() == Some(ratio)))
+}
+
 impl TypicalOutput {
-    fn new(kind: &Kind, row: Option<&EngineRow>) -> Option<Self> {
-        let engine = row.map(|row| &row.engine);
-        let first = |values: Option<&Vec<String>>| values.and_then(|v| v.first()).cloned();
-        let first_resolution = || first(engine.and_then(|e| e.resolutions.as_ref()));
-        Some(match kind {
+    /// Every value named here must be one that the tool accepts for this model.
+    fn new(row: &EngineRow, routed: &Map<String, Value>) -> Option<Self> {
+        let engine = &row.engine;
+        let first = |values: &Option<Vec<String>>| values.as_ref()?.first().cloned();
+        let ratio = |preferred: &str| {
+            let mut ratios = engine.aspect_ratios.iter().flatten();
+            let usual = ratios.clone().find(|ratio| *ratio == preferred);
+            usual
+                .filter(|ratio| routes_ratio(routed, ratio))
+                .or_else(|| ratios.find(|ratio| routes_ratio(routed, ratio)))
+                .cloned()
+        };
+        Some(match engine.kind {
             Kind::Image => {
-                let size = first(engine.and_then(|e| e.sizes.as_ref()));
+                let size = first(&engine.sizes);
                 let (aspect_ratio, resolution) = if size.is_none() {
                     // The Flux adapter defaults to 1k, not its smallest tier.
-                    let resolution = if row.is_some_and(|row| row.family == Family::Fal) {
+                    let resolution = if row.family == Family::Fal {
                         Some("1k".into())
                     } else {
-                        first_resolution()
+                        first(&engine.resolutions)
                     };
-                    (Some("1:1".into()), resolution)
+                    (Some(ratio("1:1")?), resolution)
                 } else {
                     (None, None)
                 };
@@ -160,37 +198,33 @@ impl TypicalOutput {
                     resolution,
                 }
             }
-            Kind::Video => Self::Video {
-                duration_s: 5,
-                aspect_ratio: first(engine.and_then(|e| e.aspect_ratios.as_ref()))
-                    .unwrap_or_else(|| "16:9".into()),
-                // Gemini Omni defaults to 720p even though it also offers 360p.
-                resolution: first_resolution()
-                    .filter(|_| row.is_none_or(|row| row.family != Family::GeminiInteractions))
-                    .unwrap_or_else(|| "720p".into()),
-                audio: false,
-            },
-            Kind::Synthesize => Self::Speech {
-                ascii_characters: 1_000,
-            },
+            Kind::Video => {
+                let lengths = clip_seconds(engine, routed);
+                let usual = lengths.iter().find(|seconds| **seconds >= 5);
+                Self::Video {
+                    duration_s: *usual.or(lengths.last())?,
+                    aspect_ratio: ratio(engine.aspect_ratios.as_ref()?.first()?)?,
+                    // Gemini Omni defaults to 720p even though it also offers 360p.
+                    resolution: if row.family == Family::GeminiInteractions {
+                        Some("720p".into())
+                    } else {
+                        first(&engine.resolutions)
+                    },
+                    audio: false,
+                }
+            }
+            Kind::Synthesize => {
+                let routed = routed.get("limit.input_bytes").and_then(Value::as_u64);
+                let longest = [engine.max_input_bytes, routed].into_iter().flatten().min();
+                Self::Speech {
+                    ascii_characters: longest.unwrap_or(1_000).min(1_000) as usize,
+                }
+            }
             Kind::Transcribe => Self::Transcription {
-                duration_ms: 60_000,
+                duration_ms: engine.max_duration_ms.unwrap_or(60_000).min(60_000),
             },
             _ => return None,
         })
-    }
-
-    /// A listed example must be one the model accepts, so a clip is no shorter
-    /// than the shortest it makes.
-    fn within(mut self, facts: &Map<String, Value>) -> Self {
-        if let Self::Video { duration_s, .. } = &mut self {
-            let shortest = facts
-                .get("limit.output_duration_min_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            *duration_s = (*duration_s).max(shortest.div_ceil(1_000));
-        }
-        self
     }
 
     /// Only the estimate sees these inputs; no text or audio is sent to an engine.
@@ -213,15 +247,13 @@ impl TypicalOutput {
                 aspect_ratio,
                 resolution,
                 audio,
-            } => (
-                JobInput::Video(
-                    VideoInput::new(String::new(), *duration_s)
-                        .with_aspect_ratio(aspect_ratio.clone())
-                        .with_resolution(resolution.clone())
-                        .with_audio(*audio),
-                ),
-                None,
-            ),
+            } => {
+                let mut input = VideoInput::new(String::new(), *duration_s)
+                    .with_aspect_ratio(aspect_ratio.clone())
+                    .with_audio(*audio);
+                input.resolution.clone_from(resolution);
+                (JobInput::Video(input), None)
+            }
             Self::Speech { ascii_characters } => (
                 JobInput::Synthesize(SynthesizeInput::new(
                     "a".repeat(*ascii_characters),
@@ -327,6 +359,65 @@ mod tests {
     }
 
     #[test]
+    fn every_listed_example_is_accepted_and_every_listed_length_and_no_other() {
+        use crate::service::media_tools::{inputs::normalize, MediaKind};
+        use colliculus_engines::rows::compiled_rows;
+
+        let mut examples = 0;
+        for row in compiled_rows().unwrap() {
+            let kind = match row.engine.kind {
+                Kind::Image => MediaKind::Image,
+                Kind::Video => MediaKind::Video,
+                Kind::Synthesize => MediaKind::Speech,
+                Kind::Transcribe => MediaKind::Transcription,
+                _ => continue,
+            };
+            let choices = answer(&row.engine.kind, &row.engine.provider, &row.engine.model);
+            let facts = &choices.engines[0].facts;
+            let models = list(
+                &choices,
+                &row.engine.kind,
+                MediaPrivacy::RemoteAllowed,
+                same,
+                |_, _| None,
+            );
+            let model = serde_json::to_value(&models[0]).unwrap();
+            let mut args = json!({"provider":model["provider"], "model":model["model"]});
+            let example = model["typical_output"].as_object().unwrap();
+            let fields = args.as_object_mut().unwrap();
+            match kind {
+                MediaKind::Image | MediaKind::Video => {
+                    fields.insert("prompt".into(), json!("a fern"));
+                    fields.extend(example.clone());
+                }
+                MediaKind::Speech => {
+                    let length = example["ascii_characters"].as_u64().unwrap() as usize;
+                    fields.insert("text".into(), json!("a".repeat(length)));
+                    fields.insert("voice".into(), model["voices"][0].clone());
+                }
+                MediaKind::Transcription => {
+                    // Its input is an artifact, so only the length can be compared.
+                    let length = example["duration_ms"].as_u64().unwrap();
+                    assert!(row.engine.max_duration_ms.is_none_or(|max| length <= max));
+                    examples += 1;
+                    continue;
+                }
+            }
+            let accepted = |args: &Value| normalize(kind, args.clone(), &row.engine, facts).is_ok();
+            assert!(accepted(&args), "{args}");
+            examples += 1;
+            if kind == MediaKind::Video {
+                let lengths = model["durations_s"].as_array().unwrap();
+                for seconds in 0..=60 {
+                    args["duration_s"] = json!(seconds);
+                    assert_eq!(accepted(&args), lengths.contains(&json!(seconds)), "{args}");
+                }
+            }
+        }
+        assert!(examples > 20);
+    }
+
+    #[test]
     fn listing_prices_typical_images_at_default_size_or_resolution() {
         let image = listed(
             Kind::Image,
@@ -369,7 +460,7 @@ mod tests {
         );
         assert_eq!(
             kling["typical_output"],
-            json!({"duration_s":5,"aspect_ratio":"16:9","audio":false,"resolution":"720p"})
+            json!({"duration_s":5,"aspect_ratio":"16:9","audio":false})
         );
         assert_eq!(kling["selectors"], json!({"audio":"off"}));
         assert_eq!(kling["est_cost_nanos"], 35);
@@ -429,7 +520,7 @@ mod tests {
         assert_eq!(
             local,
             json!([{"provider":"example-local","model":"speaker","local":true,
-            "prices":{},"limits":{},"typical_output":{"count":1,"aspect_ratio":"1:1"}}])
+            "prices":{},"limits":{}}])
         );
 
         let allowed = list(

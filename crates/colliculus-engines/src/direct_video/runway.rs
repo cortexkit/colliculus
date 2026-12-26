@@ -11,9 +11,6 @@ pub(super) fn body(input: &VideoInput) -> Result<Value, Refusal> {
     if input.prompt.is_empty() || input.prompt.encode_utf16().count() > 1000 {
         return Err(invalid_request("input.prompt"));
     }
-    if !(2..=10).contains(&input.duration_s) {
-        return Err(invalid_request("input.duration_s"));
-    }
     if input.audio == Some(true) {
         return Err(invalid_request("input.audio"));
     }

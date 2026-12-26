@@ -53,9 +53,6 @@ pub(super) fn body(input: &VideoInput) -> Result<Value, Refusal> {
     if input.prompt.is_empty() {
         return Err(invalid_request("input.prompt"));
     }
-    if !matches!(input.duration_s, 6 | 8 | 10) {
-        return Err(invalid_request("input.duration_s"));
-    }
     Ok(json!({
         "model": "ltx-2-5-pro",
         "prompt": input.prompt,

@@ -400,6 +400,7 @@ async fn store_rollback_rotates_id_and_exposes_lower_head() {
 
     let restored = open(&path);
     restored.usage.startup().await.unwrap();
+    assert!(restored.store.lock().unwrap().unfinished_is_void().unwrap());
     let page = read(&restored, old_cursor, 10).await;
     assert!(page.entries.is_empty());
     let feed = page.feed.unwrap();

@@ -734,6 +734,7 @@ async fn an_adapter_sees_media_types_as_its_row_spells_them() {
         let engine = Dispatched {
             formats: formats.iter().map(|format| (*format).into()).collect(),
             reference_formats: vec!["image/png".into()],
+            clip_seconds: None,
             adapter: recorder.clone(),
         };
         let mut request = crate::openai::tests::request("http://127.0.0.1", "gpt-transcribe", &[]);
@@ -806,4 +807,36 @@ async fn a_type_in_another_spelling_reaches_the_vendor_from_the_compiled_rows() 
         let body: Value = serde_json::from_slice(&sent.body).unwrap();
         assert_eq!(body["input"][0]["mime_type"], seen);
     }
+}
+
+#[tokio::test]
+async fn a_clip_length_that_a_model_does_not_make_is_refused_before_anything_is_sent() {
+    let rows = compiled_rows().unwrap();
+    let mut clips = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.engine.kind == Kind::Video) {
+        let lengths = row.clip_seconds().unwrap();
+        let adapter = row.adapter(Duration::from_secs(1));
+        for duration in (0..=lengths.last().unwrap() + 2).filter(|s| !lengths.contains(s)) {
+            let mut request =
+                crate::openai::tests::request("https://vendor.invalid", "gpt-transcribe", &[]);
+            request.request.input = JobInput::Video(cortexkit_role_media::jobs::VideoInput::new(
+                "a fern".into(),
+                duration,
+            ));
+            let refusal = adapter.run(request).await.unwrap_err();
+            assert_eq!(refusal.code, "invalid_request");
+            assert_eq!(refusal.detail.members["field"], "input.duration_s");
+        }
+        clips.insert(row.engine.provider.as_str(), lengths);
+    }
+    assert_eq!(
+        clips,
+        BTreeMap::from([
+            ("fal", (3..=15).collect()),
+            ("google", (3..=15).collect()),
+            ("ltx", vec![6, 8, 10]),
+            ("replicate", (5..=7).collect()),
+            ("runway", (2..=10).collect()),
+        ])
+    );
 }

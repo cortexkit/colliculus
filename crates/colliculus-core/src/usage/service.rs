@@ -47,6 +47,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: include_str!("retention.sql"),
     },
+    Migration {
+        module: "usage",
+        version: 5,
+        sql: include_str!("unfinished_void.sql"),
+    },
 ];
 
 /// Accounting owns no detached tasks. The lifecycle lock drains each operation
@@ -597,6 +602,12 @@ impl UsageService for Usage {
         }
         store.notify_usage_committed();
         Ok(())
+    }
+
+    async fn recovery_finished(&self) -> Result<(), Refusal> {
+        let _lease = self.lease()?;
+        let store = self.store.lock().map_err(|_| storage())?;
+        feed::unfinished_is_settled(store.connection()).map_err(|_| storage())
     }
 
     async fn shutdown(&self) -> Result<(), Refusal> {

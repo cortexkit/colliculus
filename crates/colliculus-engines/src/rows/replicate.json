@@ -9,6 +9,7 @@
     "resolutions": ["480p", "720p"],
     "audio": false,
     "max_duration_ms": 7000,
+    "min_duration_s": 5,
     "latency_class": "batch",
     "family": "replicate",
     "path": "models/wan-video/wan-2.2-t2v-fast/predictions",

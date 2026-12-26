@@ -1,7 +1,8 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
+use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use serde::{de::DeserializeOwned, Serialize};
-use subc_protocol::scope::ScopeStatus;
+use subc_protocol::{error_codes, scope::ScopeStatus};
 use tokio::time::{sleep, timeout_at, Instant};
 
 use super::{
@@ -25,8 +26,13 @@ pub(in crate::service) struct ScopeDescription {
 #[derive(Debug)]
 pub(super) enum ScopeError {
     Gone,
+    /// No route could be opened now, for example because the peer isn't running.
     Unavailable,
+    /// The route was refused for a reason that no later try will change.
+    Refused,
     Artifact,
+    /// The result that was to be handed on can't be read.
+    Unreadable,
     Peer(PeerError),
     Store(Code),
 }
@@ -42,6 +48,28 @@ pub(super) fn refusal(error: &PeerError) -> Option<&str> {
         PeerError::Refused(body) => body["code"].as_str(),
         _ => None,
     }
+}
+
+/// In how many milliseconds a call that a peer didn't carry out is worth another
+/// try, and `None` if it isn't. `unnamed` stands in where the peer names no time,
+/// or gave no answer at all.
+pub(super) fn peer_retry(error: &PeerError, now_ms: u64, unnamed: u64) -> Option<u64> {
+    let body = match error {
+        PeerError::Unavailable => return Some(unnamed),
+        PeerError::InvalidReply => return None,
+        PeerError::Refused(body) => body,
+    };
+    let detail = &body["detail"];
+    match retry_class(body["code"].as_str()?, detail) {
+        RetryClass::RetryAt(at) => Some(at.checked_sub(now_ms).filter(|ms| *ms > 0)),
+        RetryClass::Transient => {
+            let seconds = detail["retry_after_s"].as_u64();
+            let named = detail["retry_after_ms"].as_u64();
+            Some(named.or(seconds.map(|seconds| seconds.saturating_mul(1_000))))
+        }
+        _ => None,
+    }
+    .map(|named| named.unwrap_or(unnamed))
 }
 
 impl MediaTools {
@@ -64,11 +92,35 @@ impl MediaTools {
         F: Fn(Arc<dyn PeerTransport>, Instant) -> Fut,
         Fut: Future<Output = Result<T, PeerError>>,
     {
+        self.scoped_over(&mut None, task, module, call).await
+    }
+
+    /// `scoped` for calls that belong together. They go over the route in `held`,
+    /// which is opened when there is none and stays there for the next call. It is
+    /// opened again only if the scope has changed or the route is gone.
+    pub(super) async fn scoped_over<T, F, Fut>(
+        &self,
+        held: &mut Option<Arc<dyn PeerTransport>>,
+        task: &mut Task,
+        module: &str,
+        call: F,
+    ) -> Result<T, ScopeError>
+    where
+        F: Fn(Arc<dyn PeerTransport>, Instant) -> Fut,
+        Fut: Future<Output = Result<T, PeerError>>,
+    {
         for attempt in 0..=SCOPE_RETRY_MAX {
             let deadline = Instant::now() + PEER_BOUND;
-            let (error, opening) = match self.open_peer(module, task.scope(), deadline).await {
-                Ok(route) => match call(route, deadline).await {
-                    Ok(value) => return Ok(value),
+            let route = match held.take() {
+                Some(route) => Ok(route),
+                None => self.open_peer(module, task.scope(), deadline).await,
+            };
+            let (error, opening) = match route {
+                Ok(route) => match call(route.clone(), deadline).await {
+                    Ok(value) => {
+                        *held = Some(route);
+                        return Ok(value);
+                    }
                     Err(error) => (error, false),
                 },
                 Err(error) => (error, true),
@@ -82,6 +134,19 @@ impl MediaTools {
                     self.refresh_scope(task).await?
                 }
                 Some("scope_not_synced" | "scope_changed") => {}
+                // The daemon found the route closed and passed nothing on, so
+                // the same call can go over a new one.
+                Some("unknown_channel" | "stale_route_epoch" | "module_reloading") if !opening => {}
+                Some(code)
+                    if opening
+                        && !error_codes::is_retryable_route_open(code)
+                        && !matches!(
+                            code,
+                            error_codes::UNKNOWN_MODULE | error_codes::MODULE_REMOVED
+                        ) =>
+                {
+                    return Err(ScopeError::Refused)
+                }
                 _ if opening => return Err(ScopeError::Unavailable),
                 _ => return Err(ScopeError::Peer(error)),
             }

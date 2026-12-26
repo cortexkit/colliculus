@@ -211,8 +211,6 @@ async fn visual_adapters_refuse_unsupported_inputs_before_send() {
         ),
         (FLUX, Kind::Image, flux.clone(), "quality", json!("high")),
         (FLUX, Kind::Image, flux, "references", reference.clone()),
-        (KLING, Kind::Video, kling.clone(), "duration_s", json!(2)),
-        (KLING, Kind::Video, kling.clone(), "duration_s", json!(16)),
         (
             KLING,
             Kind::Video,

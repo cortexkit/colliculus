@@ -5,8 +5,7 @@ use cortexkit_role_routing::{
     account::{Account, AccountPin, AccountReason, AccountReasonCode, Admission},
     engine_measurements::{EngineIdentity, EngineInput},
     observe::{AccountObserveAnswer, Observation},
-    select_engine::{EngineRequirements, Kind, Privacy},
-    select_media::MediaRequirements,
+    select_engine::Kind,
     wire::reply_body,
 };
 use serde::Serialize;
@@ -97,7 +96,7 @@ impl Harness {
     }
 
     fn handle_offered(&self, groups: Option<Vec<String>>) -> ScopedRoutingHandle {
-        ScopedRoutingHandle::with_transport(
+        ScopedRoutingHandle::new(
             self.wire.clone(),
             self.clock.clone(),
             None,
@@ -431,7 +430,7 @@ async fn renewal_after_start_uses_the_lease_midpoint_and_preserves_the_admission
 }
 
 #[tokio::test(start_paused = true)]
-async fn admission_and_select_tag_routing_refusals_without_erasing_the_retry_hint() {
+async fn admission_tags_routing_refusals_without_erasing_the_retry_hint() {
     let mut h = Harness::new();
     let handle = h.handle();
     let admit = handle.enqueue_account_for(request("job")).unwrap();
@@ -442,58 +441,7 @@ async fn admission_and_select_tag_routing_refusals_without_erasing_the_retry_hin
     assert_eq!(refusal.code, ROUTE_UNAVAILABLE);
     assert_eq!(refusal.detail.members["routing_code"], "admission_lapsed");
     assert_eq!(refusal.detail.retry_after_ms, Some(321));
-    let select = tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            handle
-                .select(SelectMediaRequest::new(
-                    "colliculus.image",
-                    Kind::Image,
-                    MediaRequirements::new(
-                        EngineRequirements::new().with_format("image/png".into()),
-                    ),
-                    Privacy::RemoteAllowed,
-                ))
-                .await
-        }
-    });
-    let rpc = h.next("route.select").await;
-    assert_eq!(rpc.params["requirements"], json!({"format":"image/png"}));
-    assert_eq!(rpc.params["kind"], "image");
-    rpc.refuse("account_pool_exhausted", 777);
-    let refusal = select.await.unwrap().unwrap_err();
-    assert_eq!(refusal.code, ROUTE_UNAVAILABLE);
-    assert_eq!(
-        refusal.detail.members["routing_code"],
-        "account_pool_exhausted"
-    );
-    assert_eq!(refusal.detail.retry_after_ms, Some(777));
     closed_promptly(&handle).await;
-    h.no_requests();
-}
-
-#[tokio::test(start_paused = true)]
-async fn close_cancels_an_outstanding_selection_without_admitting() {
-    let mut h = Harness::new();
-    let handle = h.handle();
-    let select = tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            handle
-                .select(SelectMediaRequest::new(
-                    "colliculus.image",
-                    Kind::Image,
-                    MediaRequirements::new(EngineRequirements::new()),
-                    Privacy::RemoteAllowed,
-                ))
-                .await
-        }
-    });
-    let pending = h.next("route.select").await;
-    closed_promptly(&handle).await;
-    assert!(pending.reply.is_closed());
-    assert_eq!(select.await.unwrap().unwrap_err().code, ROUTE_UNAVAILABLE);
-    assert!(handle.enqueue_account_for(request("job")).is_err());
     h.no_requests();
 }
 
@@ -523,7 +471,7 @@ async fn unanswered_renewal_lapses_the_job_and_cannot_reopen_the_admission() {
     let mut h = Harness::new();
     let (failure, mut failed) = mpsc::unbounded_channel();
     let work: Arc<dyn AdmissionWork> = Arc::new(Work(failure));
-    let handle = ScopedRoutingHandle::with_transport(
+    let handle = ScopedRoutingHandle::new(
         h.wire.clone(),
         h.clock.clone(),
         Some(Arc::downgrade(&work)),

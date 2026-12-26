@@ -1,5 +1,5 @@
-use super::{lapsed, route_refusal, transport, unavailable};
-use crate::peers::{PeerTransport, RoutingClient};
+use super::{lapsed, route_refusal, unavailable};
+use crate::peers::RoutingClient;
 use colliculus_core::{
     clock::Clock,
     routing::{
@@ -12,7 +12,6 @@ use cortexkit_role_routing::{
     account::{AccountForAnswer, AccountForRequest, AccountMode, ExpectedPin},
     engine_measurements::{EngineMeasurementAnswer, EngineReportRequest},
     observe::{AccountObserveRequest, ObserveKind},
-    select_media::{SelectMediaAnswer, SelectMediaRequest},
 };
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use std::{
@@ -30,7 +29,6 @@ pub(super) type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 type Grant = Result<AccountForAnswer, Refusal>;
 
 pub(super) enum Command {
-    Select(Box<SelectMediaRequest>, Reply<SelectMediaAnswer>),
     Admit(Box<AccountForRequest>, Instant, Reply<AccountForAnswer>),
     Live(String, Reply<AccountForAnswer>),
     Observe(Box<AccountObserveRequest>, Reply<ObserveDelivery>),
@@ -42,7 +40,6 @@ pub(super) enum Command {
 
 pub(super) struct Settings {
     pub client: RoutingClient,
-    pub transport: Arc<dyn PeerTransport>,
     pub clock: Arc<dyn Clock>,
     pub work: Option<Weak<dyn AdmissionWork>>,
     pub renewal_retry_ms: u64,
@@ -164,7 +161,6 @@ struct Service {
     settings: Arc<Settings>,
     admissions: HashMap<String, Admission>,
     active: Tasks<Done>,
-    selecting: Tasks<()>,
     late: Tasks<()>,
     closing: bool,
 }
@@ -178,7 +174,6 @@ pub(super) async fn run(
         settings: Arc::new(settings),
         admissions: HashMap::new(),
         active: Tasks::new(),
-        selecting: Tasks::new(),
         late: Tasks::new(),
         closing: false,
     };
@@ -205,13 +200,12 @@ pub(super) async fn run(
             done = service.active.next(), if !service.active.is_empty() => {
                 service.complete(done.expect("a nonempty task set"));
             }
-            _ = service.selecting.next(), if !service.selecting.is_empty() => {}
             _ = service.late.next(), if !service.late.is_empty() => {}
             command = inbox.recv(), if !disconnected => match command {
                 Some(command) => service.handle(command),
                 None => {
                     disconnected = true;
-                    service.begin_close();
+                    service.closing = true;
                 }
             },
             _ = wait_until(clock.as_ref(), next_timer) => {}
@@ -252,33 +246,11 @@ fn release_request(id: &str, now: u64) -> AccountObserveRequest {
 }
 
 impl Service {
-    fn begin_close(&mut self) {
-        self.closing = true;
-        // A selection does not allocate an admission, so there is no work
-        // to retain after the call or its selection waiter ends.
-        self.selecting.clear();
-    }
-
     fn handle(&mut self, command: Command) {
         let settings = self.settings.clone();
         match command {
-            Command::Close => self.begin_close(),
+            Command::Close => self.closing = true,
             Command::Admit(request, deadline, reply) => self.admit(request, deadline, reply),
-            Command::Select(_, reply) if self.closing => {
-                let _ = reply.send(Err(unavailable()));
-            }
-            Command::Select(request, mut reply) => self.selecting.push(
-                async move {
-                    tokio::select! {
-                        biased;
-                        _ = reply.closed() => {},
-                        result = transport::select(settings.transport.as_ref(), *request) => {
-                            let _ = reply.send(result);
-                        }
-                    }
-                }
-                .boxed(),
-            ),
             Command::Live(job, reply) => {
                 let result = self
                     .admissions

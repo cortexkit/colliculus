@@ -849,3 +849,48 @@ async fn an_ended_job_keeps_only_the_results_that_are_still_to_be_handed_on() {
     f.service.result_fetched(&results).await.unwrap();
     assert_eq!(f.due().await, Some(RETENTION_MS + 400));
 }
+
+#[tokio::test]
+async fn an_input_that_is_let_go_stays_only_while_a_job_refers_to_it() {
+    let f = Fixture::new();
+    let sha256 = format!("{:x}", Sha256::digest(BYTES));
+    let stored = f
+        .service
+        .store_bytes("alice", "audio/wav", BYTES, sha256, StoredFor::Input)
+        .await
+        .unwrap();
+    let id = stored.object_id.clone().unwrap();
+    f.service
+        .reference_for_job("alice", &id, "job")
+        .await
+        .unwrap();
+    let held = || {
+        let store = f.store.lock().unwrap();
+        let chunks: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM object_chunks WHERE object_id=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        chunks
+    };
+    f.service.discard("alice", &id).await.unwrap();
+    assert_eq!(held(), 1);
+    f.service.job_ended("job", 0).await.unwrap();
+    assert_eq!(
+        f.service.discard("bob", &id).await.unwrap_err().code,
+        "unknown_upload"
+    );
+    assert_eq!(held(), 1);
+    for _ in 0..2 {
+        f.service.discard("alice", &id).await.unwrap();
+        assert_eq!(held(), 0);
+    }
+    assert!(f
+        .service
+        .resolve_input("alice", &stored, "input.audio")
+        .await
+        .is_err());
+}

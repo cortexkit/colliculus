@@ -27,6 +27,7 @@
     "audio": true,
     "latency_class": "batch",
     "max_duration_ms": 15000,
+    "min_duration_s": 3,
     "rate_keys": ["rate.input", "rate.output", "rate.output_video"]
   }
 ]

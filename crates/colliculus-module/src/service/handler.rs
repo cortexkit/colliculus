@@ -615,20 +615,32 @@ impl Handler {
     }
 
     async fn drive_media_tasks(&self) -> Result<(), Refusal> {
+        let Some(tools) = self.0.media_tools.get() else {
+            return Ok(());
+        };
         loop {
+            // Both remember a signal that comes before they are waited for, so
+            // nothing that changes after the look below is missed.
             let changed = self.0.media_changed.notified();
-            let Some(due) = self.next_media_timer()? else {
-                changed.await;
-                continue;
-            };
+            let ended = tools.job_ended();
+            let due = self.next_media_timer()?;
             let now = self.0.services.clock.now_ms();
-            if due <= now {
+            if due.is_some_and(|due| due <= now) {
                 self.fire_media_timer(now).await?;
                 continue;
             }
+            let timer = async {
+                match due {
+                    Some(due) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(due - now)).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = changed => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(due - now)) => {},
+                _ = ended => {},
+                _ = timer => {},
             }
         }
     }
@@ -811,6 +823,9 @@ impl Handler {
                 .await
                 .map_err(|code| internal_error(code.message()))?;
         }
+        // Last, so that a stop before this repeats what jobs and media tasks do
+        // on an older copy of the store.
+        services.usage.recovery_finished().await?;
         self.0.ready.store(true, Ordering::Release);
         tracing::info!("startup recovery complete");
         Ok(())
