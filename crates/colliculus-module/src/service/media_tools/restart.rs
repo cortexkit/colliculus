@@ -159,8 +159,9 @@ impl MediaTools {
                 .await?;
             return ended.then_some(()).ok_or(Code::TaskUnavailable);
         }
-        // The Fonso never got this task. An unanswered question about its price can
-        // have left a card.
+        // The agent was never told about this task, so there is no end to report.
+        // If the spending check never answered, it may still have asked the person
+        // for approval, and that request is taken back.
         task.run.withdraw_card |= task.run.reconcile_until_ms.take().is_some();
         if task.status != Status::Aborted {
             task.end(Status::Aborted, None, now);
