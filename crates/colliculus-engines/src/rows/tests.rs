@@ -637,6 +637,74 @@ fn a_browser_recording_without_a_total_is_measured_and_a_broken_file_is_not() {
     assert_eq!(duration(&recorded[..40]), None);
 }
 
+/// Written as it was made, in parts: the header has a length of zero.
+const FRAGMENTED: &[u8] = include_bytes!("../../tests/fixtures/media/tone-fragmented.m4a");
+
+#[test]
+fn a_recording_in_parts_is_measured_without_decoding_it() {
+    let mut undecodable = FRAGMENTED.to_vec();
+    let mut at = 0;
+    let mut parts = 0;
+    while at < undecodable.len() {
+        let length = u32::from_be_bytes(undecodable[at..at + 4].try_into().unwrap()) as usize;
+        if undecodable[at + 4..at + 8] == *b"mdat" {
+            // AAC data that begins with an element the decoder refuses.
+            undecodable[at + 8..at + length].fill(0b0100_0000);
+            parts += 1;
+        }
+        at += length;
+    }
+    assert_eq!(parts, 3);
+    for file in [FRAGMENTED.to_vec(), undecodable] {
+        // 45 packets of 1,024 samples at 44,100 Hz.
+        assert_eq!(
+            colliculus_core::jobs::audio_duration_ms(file, "audio/mp4"),
+            Some(1_044)
+        );
+    }
+}
+
+#[test]
+fn every_sample_file_passes_the_checks_whatever_its_declared_type() {
+    let recorded = include_bytes!("../../tests/fixtures/media/tone-recorded.webm");
+    let types = [
+        "audio/wav",
+        "audio/aiff",
+        "audio/mpeg",
+        "audio/mp4",
+        "video/mp4",
+        "audio/aac",
+        "audio/flac",
+        "audio/ogg",
+        "audio/webm",
+    ];
+    for file in types
+        .map(media_file)
+        .into_iter()
+        .chain([FRAGMENTED, recorded])
+    {
+        let duration = colliculus_core::jobs::audio_duration_ms(file.to_vec(), "audio/mpeg");
+        assert!(
+            duration.is_some_and(|ms| (950..=1_100).contains(&ms)),
+            "{duration:?} for a file that begins with {:?}",
+            &file[..8]
+        );
+    }
+}
+
+#[test]
+fn an_ogg_file_of_several_recordings_is_measured_whole_or_not_at_all() {
+    let one = media_file("audio/ogg");
+    let duration =
+        |file: Vec<u8>| colliculus_core::jobs::audio_duration_ms(file, "audio/ogg;codecs=opus");
+    let length = duration(one.to_vec()).unwrap();
+    assert_eq!(duration(one.repeat(3)), Some(length * 3));
+    // A second recording that can't be read: its first page is damaged.
+    let mut damaged = one[..47].to_vec();
+    damaged[40] ^= 1;
+    assert_eq!(duration([one, &damaged].concat()), None);
+}
+
 /// Keeps the input that reaches the adapter.
 #[derive(Default)]
 struct Recorder(std::sync::Mutex<Vec<JobInput>>);
