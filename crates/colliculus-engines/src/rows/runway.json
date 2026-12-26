@@ -8,6 +8,7 @@
     "aspect_ratios": ["16:9", "9:16"],
     "audio": false,
     "max_duration_ms": 10000,
+    "min_duration_s": 2,
     "latency_class": "batch",
     "family": "runway",
     "path": "text_to_video",

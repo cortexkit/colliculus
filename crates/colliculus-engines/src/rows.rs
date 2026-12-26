@@ -9,7 +9,7 @@ use crate::{
     deepgram::Deepgram,
     direct_video::DirectVideo,
     elevenlabs::Elevenlabs,
-    engine::{CancelSlot, Engine, EngineReport, EngineRequest},
+    engine::{visual::invalid_request, CancelSlot, Engine, EngineReport, EngineRequest},
     fal::Fal,
     fish_audio::FishAudio,
     gemini::Gemini,
@@ -202,6 +202,13 @@ pub struct EngineRow {
     pub family: Family,
     pub path: String,
     pub rate_keys: Vec<String>,
+    /// The shortest clip a video model makes, if that is more than a second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_duration_s: Option<u64>,
+    /// The only clip lengths of a video model that doesn't make every length
+    /// between its shortest and its longest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durations_s: Option<Vec<u64>>,
     #[serde(default)]
     pub knobs: FamilyKnobs,
 }
@@ -215,10 +222,24 @@ impl EngineRow {
         )
     }
 
+    /// The clip lengths in seconds that a video model makes, if its row says how
+    /// long a clip can be.
+    pub fn clip_seconds(&self) -> Option<Vec<u64>> {
+        if self.engine.kind != Kind::Video {
+            return None;
+        }
+        let longest = self.engine.max_duration_ms? / 1_000;
+        Some(match &self.durations_s {
+            Some(lengths) => lengths.clone(),
+            None => (self.min_duration_s.unwrap_or(1)..=longest).collect(),
+        })
+    }
+
     pub fn adapter(&self, timeout: Duration) -> Arc<dyn Engine> {
         Arc::new(Dispatched {
             formats: self.engine.formats.clone(),
             reference_formats: self.engine.reference_formats.clone().unwrap_or_default(),
+            clip_seconds: self.clip_seconds(),
             adapter: self.family_adapter(timeout),
         })
     }
@@ -286,16 +307,25 @@ impl EngineRow {
     }
 }
 
-/// An adapter that gets media types as its row spells them. A request may write
-/// `Audio/WAV` or add parameters; the adapters compare plain strings.
+/// An adapter behind the facts of its row. It gets media types as the row spells
+/// them: a request may write `Audio/WAV` or add parameters, and the adapters
+/// compare plain strings. It never gets a clip length that the row doesn't offer.
 struct Dispatched {
     formats: Vec<String>,
     reference_formats: Vec<String>,
+    clip_seconds: Option<Vec<u64>>,
     adapter: Arc<dyn Engine>,
 }
 
 impl Dispatched {
-    fn respelled(&self, mut request: EngineRequest) -> EngineRequest {
+    fn checked(&self, mut request: EngineRequest) -> Result<EngineRequest, Refusal> {
+        if let (JobInput::Video(input), Some(lengths)) =
+            (&request.request.input, &self.clip_seconds)
+        {
+            if !lengths.contains(&input.duration_s) {
+                return Err(invalid_request("input.duration_s"));
+            }
+        }
         let (format, references) = match &mut request.request.input {
             JobInput::Transcribe(input) => (Some(&mut input.audio.mime), None),
             JobInput::Synthesize(input) => (Some(&mut input.format), None),
@@ -309,7 +339,7 @@ impl Dispatched {
         for reference in references.into_iter().flatten() {
             respell(&self.reference_formats, &mut reference.mime);
         }
-        request
+        Ok(request)
     }
 }
 
@@ -320,7 +350,7 @@ impl Engine for Dispatched {
     }
 
     async fn run(&self, request: EngineRequest) -> Result<EngineReport, Refusal> {
-        self.adapter.run(self.respelled(request)).await
+        self.adapter.run(self.checked(request)?).await
     }
 
     async fn run_with_cancel(
@@ -329,7 +359,7 @@ impl Engine for Dispatched {
         cancel: &CancelSlot,
     ) -> Result<EngineReport, Refusal> {
         self.adapter
-            .run_with_cancel(self.respelled(request), cancel)
+            .run_with_cancel(self.checked(request)?, cancel)
             .await
     }
 }
@@ -461,6 +491,8 @@ pub fn synthetic_inventory(facts: &[Fact]) -> (Vec<EngineRow>, Arc<dyn EngineBas
             family: Family::Openai,
             path: "fake".into(),
             rate_keys: vec!["rate.input_audio.per_second".into()],
+            min_duration_s: None,
+            durations_s: None,
             knobs: FamilyKnobs::default(),
         })
         .collect();

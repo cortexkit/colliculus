@@ -40,6 +40,7 @@
     "aspect_ratios": ["16:9", "9:16", "1:1"],
     "audio": true,
     "max_duration_ms": 15000,
+    "min_duration_s": 3,
     "latency_class": "batch",
     "family": "fal",
     "path": "fal-ai/kling-video/v3/pro/text-to-video",

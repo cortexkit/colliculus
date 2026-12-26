@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::ErrorBody;
 
-use super::{codes::Code, MediaKind};
+use super::{codes::Code, models, MediaKind};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,24 +115,8 @@ pub(super) fn normalize(
 ) -> Result<Normalized, ErrorBody> {
     // Routing can advertise a narrower catalog limit than the compiled adapter supports.
     if let Some(ratio) = args.get("aspect_ratio").and_then(Value::as_str) {
-        if let Some(ratios) = routed_facts
-            .get("capability.aspect_ratios")
-            .and_then(Value::as_array)
-        {
-            if !ratios.iter().any(|entry| entry.as_str() == Some(ratio)) {
-                return Err(Code::field("aspect_ratio"));
-            }
-        }
-    }
-    if kind == MediaKind::Video {
-        if let Some((duration, max)) = args.get("duration_s").and_then(Value::as_u64).zip(
-            routed_facts
-                .get("limit.output_duration_ms")
-                .and_then(Value::as_u64),
-        ) {
-            if duration.saturating_mul(1_000) > max {
-                return Err(Code::field("duration_s"));
-            }
+        if !models::routes_ratio(routed_facts, ratio) {
+            return Err(Code::field("aspect_ratio"));
         }
     }
     if kind == MediaKind::Speech {
@@ -148,7 +132,7 @@ pub(super) fn normalize(
     }
     let (input, count, output) = match kind {
         MediaKind::Image => image(read(args)?, engine)?,
-        MediaKind::Video => video(read(args)?, engine)?,
+        MediaKind::Video => video(read(args)?, engine, routed_facts)?,
         MediaKind::Speech => speech(read(args)?, engine)?,
         MediaKind::Transcription => return Err(Code::RouteUnavailable.into()),
     };
@@ -264,7 +248,11 @@ fn aspect_size<'a>(ratio: &str, sizes: &'a [String]) -> Option<&'a str> {
         .map(|(size, _)| size)
 }
 
-fn video(args: VideoArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+fn video(
+    args: VideoArgs,
+    engine: &Engine,
+    routed_facts: &Map<String, Value>,
+) -> Result<(JobInput, u64, String), ErrorBody> {
     let VideoArgs {
         prompt,
         duration_s,
@@ -274,11 +262,7 @@ fn video(args: VideoArgs, engine: &Engine) -> Result<(JobInput, u64, String), Er
         ..
     } = args;
     nonblank(&prompt, "prompt")?;
-    let duration_ms = duration_s
-        .checked_mul(1_000)
-        .filter(|ms| *ms != 0)
-        .ok_or_else(|| Code::field("duration_s"))?;
-    if engine.max_duration_ms.is_none_or(|max| duration_ms > max) {
+    if !models::clip_seconds(engine, routed_facts).contains(&duration_s) {
         return Err(Code::field("duration_s"));
     }
     member(&engine.aspect_ratios, Some(&aspect_ratio), "aspect_ratio")?;
@@ -431,6 +415,32 @@ mod tests {
             panic!("expected video input");
         };
         assert_eq!(input.audio, Some(false));
+    }
+
+    #[test]
+    fn a_length_the_model_does_not_make_is_refused_for_its_field() {
+        let refused = |provider: &str, model: &str, facts: Value, duration: u64| {
+            let engine = &crate::budget::engine_row(&MediaKind::Video.kind(), provider, model)
+                .unwrap()
+                .engine;
+            let args = json!({"provider":provider,"model":model,"prompt":"Bird",
+                "aspect_ratio":"16:9","duration_s":duration});
+            normalize(MediaKind::Video, args, engine, facts.as_object().unwrap())
+                .err()
+                .map(|error| error.detail.unwrap()["field"].clone())
+        };
+        let field = Some(json!("duration_s"));
+        for duration in [5, 7, 9, 11, u64::MAX] {
+            assert_eq!(refused("ltx", "ltx-2-5-pro", json!({}), duration), field);
+        }
+        for duration in [6, 8, 10] {
+            assert_eq!(refused("ltx", "ltx-2-5-pro", json!({}), duration), None);
+        }
+        assert_eq!(refused("runway", "gen4.5", json!({}), 1), field);
+        assert_eq!(refused("runway", "gen4.5", json!({}), 2), None);
+        let shortest = json!({"limit.output_duration_min_ms":4_000});
+        assert_eq!(refused("runway", "gen4.5", shortest.clone(), 3), field);
+        assert_eq!(refused("runway", "gen4.5", shortest, 4), None);
     }
 
     #[test]

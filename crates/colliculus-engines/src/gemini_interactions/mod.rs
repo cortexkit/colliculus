@@ -62,7 +62,6 @@ impl GeminiInteractions {
         let resolution = input.resolution.as_deref().unwrap_or("720p");
         let aspect_ratio = input.aspect_ratio.as_deref().unwrap_or("16:9");
         if input.format.as_deref().unwrap_or("video/mp4") != "video/mp4"
-            || !(3..=15).contains(&input.duration_s)
             || !matches!(resolution, "360p" | "720p" | "1080p" | "4k")
             || !matches!(aspect_ratio, "16:9" | "9:16")
             || input.references.as_ref().is_some_and(|r| !r.is_empty())

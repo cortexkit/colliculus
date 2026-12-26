@@ -267,8 +267,6 @@ async fn refuses_foreign_download_hosts_before_send() {
 async fn wan_refuses_unsupported_inputs_before_send() {
     let server = MockServer::start().await;
     for (field, value) in [
-        ("duration_s", json!(4)),
-        ("duration_s", json!(8)),
         ("audio", json!(true)),
         ("resolution", json!("1080p")),
         ("aspect_ratio", json!("1:1")),

@@ -8,8 +8,10 @@ Access, privacy rules, or prices can change after you list models.
 Call `media` with `action: "models"` and a `kind`: `image`, `video`, `speech`,
 or `transcription` when enabled.
 It returns `{kind, models}`. Each model has `provider`, `model`, `local`, `limits` and
-`prices`; a speech model also has `voices`. Use the reported limits and supported
-values, not guesses about what a provider accepts. Omit optional fields when
+`prices`; a speech model also has `voices`, and a video model has `durations_s`,
+the only clip lengths it makes. `typical_output` is an example that the model
+accepts. Use the reported limits and supported values, not guesses about what a
+provider accepts. Omit optional fields when
 you want the engine's default.
 
 ## Start a task
@@ -20,13 +22,12 @@ the inputs for that kind:
 | Kind | Required inputs | Optional inputs |
 | --- | --- | --- |
 | `image` | `prompt` and exactly one of `size` (for example `512x512`) or `aspect_ratio` (for example `1:1`) | `resolution` only with `aspect_ratio` on engines that use resolutions rather than discrete sizes; `format`; `count` from 1 through 4 (default 1) |
-| `video` | `prompt`, `duration_s` (positive integer seconds), `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
+| `video` | `prompt`, `duration_s` from the model's `durations_s` list, `aspect_ratio` | `resolution`, `audio` (default `false`, only request `true` for a model that supports it) |
 | `speech` | `text`, `voice` copied from the model's `voices` list | `format` |
 | `transcription` | `artifact_id` of readable audio in your own or your project's artifacts | `language` supported by the model |
 
 Prompts and speech text must not be blank. Speech engines without declared
-voices are not offered. For video, choose a model with a declared duration
-limit and stay within it. Supply only supported dimensions and formats. An
+voices are not offered. Supply only supported dimensions and formats. An
 image batch is one task with one job per image. Do not send arguments from
 another action or kind.
 

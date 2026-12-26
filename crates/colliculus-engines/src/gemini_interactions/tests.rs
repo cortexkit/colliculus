@@ -764,17 +764,11 @@ async fn client_timeout_and_transport_failures_are_unavailable() {
 #[tokio::test]
 async fn unsupported_inputs_are_refused_before_any_request() {
     let server = MockServer::start().await;
-    for (duration, format, resolution) in [
-        (2, "video/mp4", "720p"),
-        (16, "video/mp4", "720p"),
-        (3, "video/webm", "720p"),
-        (3, "video/mp4", "480p"),
-    ] {
+    for (format, resolution) in [("video/webm", "720p"), ("video/mp4", "480p")] {
         let mut input = request(&server.uri());
         let JobInput::Video(video) = &mut input.request.input else {
             unreachable!()
         };
-        video.duration_s = duration;
         video.format = Some(format.into());
         video.resolution = Some(resolution.into());
         assert_eq!(

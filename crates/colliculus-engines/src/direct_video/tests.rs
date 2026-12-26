@@ -556,8 +556,6 @@ async fn runway_refuses_unsupported_inputs_before_submit() {
     for (field, value) in [
         ("prompt", json!("")),
         ("prompt", json!("🌱".repeat(501))),
-        ("duration_s", json!(1)),
-        ("duration_s", json!(11)),
         ("aspect_ratio", json!("1:1")),
         ("aspect_ratio", json!("1280:720")),
         ("resolution", json!("1280x720")),
@@ -579,9 +577,6 @@ async fn ltx_refuses_unsupported_inputs_before_submit() {
     let adapter = LTX.adapter(&server);
     for (field, value) in [
         ("prompt", json!("")),
-        ("duration_s", json!(0)),
-        ("duration_s", json!(7)),
-        ("duration_s", json!(12)),
         ("aspect_ratio", json!("4:3")),
         ("resolution", json!("720p")),
         ("resolution", json!("1920X1080")),

@@ -74,9 +74,6 @@ fn flux(input: &ImageInput) -> Result<Generation, Refusal> {
 }
 
 fn kling(input: &VideoInput) -> Result<Generation, Refusal> {
-    if !(3..=15).contains(&input.duration_s) {
-        return Err(invalid_request("input.duration_s"));
-    }
     let ratio = input.aspect_ratio.as_deref().unwrap_or("16:9");
     if !matches!(ratio, "16:9" | "9:16" | "1:1") {
         return Err(invalid_request("input.aspect_ratio"));
