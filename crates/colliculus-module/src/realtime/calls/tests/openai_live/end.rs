@@ -655,6 +655,120 @@ async fn session_closed_first_sends_no_close_and_maps_its_reason() {
     }
 }
 
+/// OpenAI's `error` event about the session itself, naming none of our commands.
+fn vendor_error(f: &LiveFixture, code: &str) {
+    send_event(
+        f,
+        json!({"type": "error", "event_id": "invented-error", "error": {
+            "type": "invented_type", "code": code, "message": "invented"}}),
+    );
+}
+
+/// What routing was told about the call, in order.
+fn observed(f: &LiveFixture) -> Vec<Value> {
+    f.routing
+        .calls()
+        .into_iter()
+        .filter(|(method, _)| method == "route.account_observe")
+        .map(|(_, body)| body)
+        .filter(|body| body["kind"] != "admission_started")
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_ends_after_the_credit_ran_out_says_so_and_tells_routing_once() {
+    #[derive(Debug)]
+    enum End {
+        Closed(&'static str),
+        Lost,
+        Silence,
+    }
+    for (code, end) in [
+        ("credit_balance_exhausted", End::Closed("remote_hangup")),
+        ("insufficient_quota", End::Closed("connection_lost")),
+        ("insufficient_quota", End::Lost),
+        ("credit_balance_exhausted", End::Silence),
+    ] {
+        let f = joined().await;
+        let mut watch = watch(&f);
+        voice_said(&f, "Let me see", 0, 400);
+        vendor_error(&f, code);
+        // What the person says into the silence doesn't show that the voice works.
+        heard(&f, "are you there", 500, 900);
+        match end {
+            End::Closed(reason) => vendor_closed(&f, reason, final_usage("12")),
+            End::Lost => {
+                f.vendor.join_failures.store(usize::MAX, Ordering::SeqCst);
+                f.vendor.disconnect.notify_one();
+            }
+            End::Silence => {}
+        }
+        // A minute of silence at most, then the 30 s wait for the phone.
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        let ended = ended_event(&mut watch).unwrap();
+        let failure = ended.failure.clone().unwrap();
+        assert_eq!(failure.code, "vendor_billing", "{end:?}");
+        assert_eq!(failure.class, RefusalClass::Permanent);
+        assert_eq!(failure.detail.unwrap()["provider_code"], code);
+        // A phone that reports its end later hears the same reason.
+        let answer = spawn_end(&f, None).await.unwrap();
+        assert_eq!(answer.failure, ended.failure);
+        // The usage stays, and the record itself carries no failure.
+        assert!(f.usage()[0].failure.is_none());
+
+        f.torn_down().await;
+        let observed = observed(&f);
+        let kinds: Vec<_> = observed.iter().map(|body| &body["kind"]).collect();
+        assert_eq!(kinds, ["credential_refused", "run_finished"], "{end:?}");
+        assert_eq!(observed[0]["provider_code"], code);
+        assert_eq!(
+            observed[0]["admission_id"],
+            json!(f.record().unwrap().admission.admission.id)
+        );
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_the_voice_talks_past_or_another_error_is_not_the_reason_of_the_end() {
+    for (code, voice_goes_on) in [
+        ("insufficient_quota", true),
+        ("credit_balance_exhausted", true),
+        ("rate_limit_exceeded", false),
+        ("invented_code", false),
+    ] {
+        let f = joined().await;
+        let mut watch = watch(&f);
+        vendor_error(&f, code);
+        if voice_goes_on {
+            voice_said(&f, "Here I am", 500, 900);
+        }
+        vendor_closed(&f, "remote_hangup", final_usage("12"));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(
+            failure_code(&ended_event(&mut watch).unwrap()),
+            None,
+            "{code}"
+        );
+        f.torn_down().await;
+        assert_eq!(f.routes("credential_refused"), 0, "{code}");
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_up_after_the_credit_ran_out_is_an_ordinary_end() {
+    let f = joined().await;
+    vendor_error(&f, "insufficient_quota");
+    // Lets the call's task read the error before the person hangs up.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let answer = spawn_end(&f, None).await.unwrap();
+    assert_eq!(answer.failure, None);
+    f.torn_down().await;
+    assert_eq!(f.routes("credential_refused"), 0);
+    f.calls.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_admission_is_renewed_at_half_its_lease_and_a_lapse_ends_the_call() {
     // Every minute of the call also extends the spend hold.

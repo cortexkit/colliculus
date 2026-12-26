@@ -594,6 +594,13 @@ its `ended` event and every later ended answer (`media.admission.lapse`,
 routing gave none. The usage record stays `ended` without a failure. An end by
 the person or by silence carries none. Later token requests get `call_id_reuse`; only a
 request that was being answered when the admission lapsed gets `admission_lapsed`.
+An `openai_live` call can lose the account's credit while it runs. OpenAI's error
+event with `insufficient_quota` or `credit_balance_exhausted` is then remembered
+until the voice speaks again. A call that ends before that, for any reason but
+`realtime.call_ended`, silence included, ends with `vendor_billing`, and routing
+gets `credential_refused` before the finish, as after a refused session create. A
+`gemini_live` call can't do the same: the phone holds the vendor's connection, and
+none of its requests has a member for a vendor's error.
 For attached calls, usage, the terminal answer and cleanup duties commit
 together before the `ended` watch event. The pending and attached paths revoke
 unexpired passes and release routing before ending the fork. A known interaction
