@@ -1871,7 +1871,10 @@ mod tests {
                 failure("input_too_large", Some(("limit", "max_input_bytes"))),
                 Code::TooLarge,
             ),
-            (failure("spend_limit_reached", None), Code::SpendLimitReached),
+            (
+                failure("spend_limit_reached", None),
+                Code::SpendLimitReached,
+            ),
             (failure("key_limit_reached", None), Code::KeyLimitReached),
             (failure("spend_totals_unsynced", None), Code::SpendUnsynced),
             (
