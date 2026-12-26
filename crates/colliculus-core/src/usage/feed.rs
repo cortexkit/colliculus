@@ -166,9 +166,9 @@ impl Witness {
         self.written = read(path);
         let mark = Mark::of(conn)?;
         match &self.written {
-            // Another store ran here last, or this one before it got its
-            // present id: a copy that is put back a second time still has the
-            // id that was replaced the first time.
+            // Another store ran here last, or this one before it got its present
+            // id: if a person puts the same backup of the store in its place a
+            // second time, it still has the id that was replaced the first time.
             Some(written) if written.id != mark.id => {
                 void_unfinished(conn, Void::Elsewhere)?;
                 tracing::warn!("another usage store ran here last; ending unfinished work");

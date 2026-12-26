@@ -62,8 +62,8 @@ codes! {
     Unknown => ("unknown", "The media task ended for a reason that this version of Voice and Media doesn't know.", false),
 }
 
-/// A task's record can hold a code of a newer version that ran here before. The rest of
-/// the record is still good, so the task keeps its results and its place.
+/// A task's record can hold a code that a newer version of Voice and Media wrote before
+/// the person went back to this one. The rest of the record is still good, so the task keeps its results and its place.
 impl<'de> Deserialize<'de> for Code {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let code = String::deserialize(deserializer)?;
