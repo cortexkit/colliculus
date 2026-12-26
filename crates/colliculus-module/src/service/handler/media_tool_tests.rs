@@ -582,11 +582,9 @@ impl Fixture {
         replies: Vec<Reply>,
     ) -> Self {
         let store = Arc::new(Mutex::new(Store::in_memory().unwrap()));
-        store
-            .lock()
-            .unwrap()
-            .migrate(catalog::migrations())
-            .unwrap();
+        for migrations in [catalog::migrations(), colliculus_core::usage::migrations()] {
+            store.lock().unwrap().migrate(migrations).unwrap();
+        }
         if let Some((key, rate)) = rate {
             let answer = CatalogAnswer {
                 trust_id: None,

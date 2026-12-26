@@ -779,6 +779,7 @@ async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
         store.migrate(migrations()).unwrap();
         store.migrate(crate::jobs::migrations()).unwrap();
         store.migrate(crate::objects::migrations()).unwrap();
+        store.migrate(crate::usage::migrations()).unwrap();
         let store = Arc::new(Mutex::new(store));
         let peer = Arc::new(Peer::default());
         let clock = Arc::new(PeerClock(peer.recording.clone()));

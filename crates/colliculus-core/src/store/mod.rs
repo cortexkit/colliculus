@@ -48,6 +48,7 @@ pub struct Store {
     /// The store held something before this process opened it.
     existed: bool,
     usage_changed: std::sync::Arc<tokio::sync::Notify>,
+    engine_switched_off: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) usage_witness: Witness,
 }
 
@@ -85,6 +86,7 @@ impl Store {
             connection,
             existed,
             usage_changed: Default::default(),
+            engine_switched_off: Default::default(),
             usage_witness: Witness::default(),
         })
     }
@@ -99,6 +101,16 @@ impl Store {
 
     pub fn notify_usage_committed(&self) {
         self.usage_changed.notify_one();
+    }
+
+    /// Signalled when a job's end switched its engine off. There is one listener,
+    /// which takes the engine out of the declaration.
+    pub fn engine_switched_off(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.engine_switched_off.clone()
+    }
+
+    pub(crate) fn notify_engine_switched_off(&self) {
+        self.engine_switched_off.notify_one();
     }
 
     pub(crate) fn prepare_usage_feed(&mut self) -> StoreResult<()> {

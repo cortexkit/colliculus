@@ -1,4 +1,4 @@
-use super::{feed, UsageReaderPresence, UsageService, RETENTION_MS};
+use super::{feed, trials, UsageReaderPresence, UsageService, RETENTION_MS};
 use crate::{
     clock::{Clock, SystemClock},
     jobs::{
@@ -56,6 +56,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         module: "usage",
         version: 6,
         sql: include_str!("paid_attempts.sql"),
+    },
+    Migration {
+        module: "usage",
+        version: 7,
+        sql: include_str!("engine_trials.sql"),
     },
 ];
 
@@ -178,6 +183,13 @@ impl Usage {
             }
             return Err(refuse("attempt_already_started"));
         }
+        // It can have been switched off while the job waited in the queue.
+        let engine = &row.engine;
+        if trials::switched_off(&tx, Some(&engine.provider), &engine.model)
+            .map_err(|_| storage())?
+        {
+            return Err(trials::refusal());
+        }
         crate::jobs::start_in_transaction(&tx, job, started_at_ms)?;
         let mut record = UsageRecord::new(
             record_id(job, attempt),
@@ -280,9 +292,12 @@ impl Usage {
                 .as_deref()
                 .map(bounded_vendor_request_id);
         }
-        insert(&tx, &fixed, self.clock.now_ms())?;
+        let switched_off = insert(&tx, &fixed, self.clock.now_ms())?;
         tx.commit().map_err(|_| storage())?;
         store.checkpoint_usage_feed();
+        if switched_off {
+            store.notify_engine_switched_off();
+        }
         if ended_now {
             if let Some(failure) = &snapshot.failure {
                 crate::jobs::log_failure(
@@ -719,7 +734,9 @@ fn sql_time(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
-fn insert(tx: &Transaction<'_>, record: &UsageRecord, written_at_ms: u64) -> Result<(), Refusal> {
+/// Writes the entry and what it says about the engine. True means that the
+/// engine is switched off now.
+fn insert(tx: &Transaction<'_>, record: &UsageRecord, written_at_ms: u64) -> Result<bool, Refusal> {
     check_usage_record(record).map_err(check_error)?;
     tx.execute(
         "INSERT INTO usage_entries(record_id,bytes,written_at_ms) VALUES (?1,?2,?3)",
@@ -730,7 +747,7 @@ fn insert(tx: &Transaction<'_>, record: &UsageRecord, written_at_ms: u64) -> Res
         ],
     )
     .map_err(|_| storage())?;
-    Ok(())
+    trials::learn(tx, record).map_err(|_| storage())
 }
 
 /// Stream and call owners share their terminal transaction with the usage feed.

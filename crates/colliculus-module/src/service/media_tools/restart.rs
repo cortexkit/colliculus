@@ -19,7 +19,10 @@ use super::{
     verdict,
 };
 use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
-use colliculus_core::jobs::{is_unsent, TOOL_PRINCIPAL};
+use colliculus_core::{
+    jobs::{is_unsent, TOOL_PRINCIPAL},
+    usage::trials::SWITCHED_OFF_REASON,
+};
 
 const SYNC_RETRY_MS: u64 = 30_000;
 const STEP_RETRY_MS: u64 = 5_000;
@@ -85,6 +88,7 @@ fn failed(failure: &Failure) -> Child {
         .and_then(|detail| detail.get("reason"));
     let code = match (failure.code.as_str(), reason.map(String::as_str)) {
         ("module_restarted", _) => Code::Interrupted,
+        ("engine_unavailable", Some(SWITCHED_OFF_REASON)) => Code::EngineSwitchedOff,
         ("engine_unavailable", Some(WITHDRAWN_REASON)) => Code::CatalogWithdrawn,
         ("engine_unavailable", Some(UNCHECKED_REASON)) => Code::CatalogUnchecked,
         (code, _) => [

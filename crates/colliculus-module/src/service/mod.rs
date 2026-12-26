@@ -38,6 +38,19 @@ mod tests;
 // Every generation checks the required peers before spending.
 pub(crate) const IMAGE_TOOLS_ENABLED: bool = true;
 
+const STARTING: &str = "Starting up";
+/// Every start takes a moment. Only one that takes longer than this needs somebody
+/// to look at it.
+const START_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn starting_status(waited: std::time::Duration) -> subc_client_rs::HealthStatus {
+    if waited < START_TIME {
+        subc_client_rs::HealthStatus::Ok
+    } else {
+        subc_client_rs::HealthStatus::Degraded
+    }
+}
+
 fn internal_error(message: &str) -> Refusal {
     Refusal::new(
         "service_unavailable".into(),

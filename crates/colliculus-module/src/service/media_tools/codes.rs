@@ -23,6 +23,7 @@ codes! {
     RouteUnavailable => ("route_unavailable", "The media route is unavailable.", false),
     ArtifactUnavailable => ("artifact_unavailable", "Media artifact storage is unavailable.", true),
     EngineUnavailable => ("engine_unavailable", "The requested media engine is unavailable.", false),
+    EngineSwitchedOff => ("engine_switched_off", colliculus_core::usage::trials::SWITCHED_OFF_MESSAGE, false),
     CatalogWithdrawn => ("catalog_withdrawn", crate::catalog::WITHDRAWN_MESSAGE, false),
     CatalogUnchecked => ("catalog_unchecked", crate::catalog::UNCHECKED_MESSAGE, true),
     InvalidParams => ("invalid_params", "A media tool parameter is invalid.", false),

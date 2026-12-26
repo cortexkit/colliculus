@@ -2,7 +2,12 @@
 
 use crate::{objects::not_implemented, store::Migration};
 use async_trait::async_trait;
-use cortexkit_role_media::{describe::Engine, errors::Refusal, jobs::*, usage::UsageDevice};
+use cortexkit_role_media::{
+    describe::{Engine, Kind},
+    errors::Refusal,
+    jobs::*,
+    usage::UsageDevice,
+};
 
 /// An eligible compiled engine and the provider identity routing admits it under.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +113,12 @@ pub fn migrations() -> &'static [Migration] {
 
 #[async_trait]
 pub trait JobService: Send + Sync {
+    /// Refuses media that the person keeps on their devices, unless a local engine
+    /// would run it. Every submission checks this itself. A caller asks before work
+    /// that would be in vain.
+    fn check_privacy(&self, _kind: &Kind, _local: bool) -> Result<(), Refusal> {
+        Err(not_implemented("jobs.check_privacy"))
+    }
     async fn submit_evaluation(
         &self,
         _principal: &str,

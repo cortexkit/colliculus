@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use colliculus_core::{
     usage::UsageService,
 };
 use cortexkit_role_media::{
+    describe::Kind,
     errors::{Refusal, RefusalClass, RefusalDetail},
     usage::UsageDevice,
 };
@@ -71,12 +73,14 @@ pub struct Services {
 struct State {
     services: Services,
     call_model: String,
-    call_model_update_failure: OnceLock<&'static str>,
+    publisher: OnceLock<Arc<super::LivePublisher>>,
     image_tools_enabled: bool,
     media_tools: OnceLock<Arc<MediaTools>>,
     ready: AtomicBool,
     recovery_started: AtomicBool,
-    describe_task: Mutex<Option<tokio::task::AbortHandle>>,
+    started_ms: u64,
+    /// What goes on in the background after a start, until it is done.
+    background: Mutex<Vec<tokio::task::AbortHandle>>,
     principals: Mutex<HashMap<RouteHandle, Caller>>,
     orchestrator_catalog: OnceLock<Arc<dyn CapabilityDirectory>>,
     realtime_lane: crate::realtime::Lane,
@@ -255,14 +259,15 @@ impl Handler {
         token_checks: Arc<dyn crate::realtime::TokenChecks>,
     ) -> Self {
         Self(Arc::new(State {
+            started_ms: services.clock.now_ms(),
             services,
             call_model: crate::config::DEFAULT_CALL_MODEL.into(),
-            call_model_update_failure: OnceLock::new(),
+            publisher: OnceLock::new(),
             image_tools_enabled: super::IMAGE_TOOLS_ENABLED,
             media_tools: OnceLock::new(),
             ready: AtomicBool::new(false),
             recovery_started: AtomicBool::new(false),
-            describe_task: Mutex::default(),
+            background: Mutex::default(),
             principals: Mutex::default(),
             orchestrator_catalog: OnceLock::new(),
             realtime_lane,
@@ -386,20 +391,22 @@ impl Handler {
     pub(super) async fn recover_managed(
         &self,
         handle: subc_client_rs::ModuleHandle,
-        publisher: &super::LivePublisher,
+        publisher: &Arc<super::LivePublisher>,
         bootstrap_catalog: &EngineCatalog,
     ) -> Result<(), Refusal> {
         self.set_module_handle(handle);
         self.recover().await?;
-        if let Err(code) = publisher
+        publisher
             .activate_call_model(&self.0.call_model, bootstrap_catalog)
-            .await
-        {
-            if self.0.call_model_update_failure.set(code).is_ok() {
-                tracing::warn!(code, "call model ladder update not applied");
-            }
-        }
+            .await;
+        let _ = self.0.publisher.set(publisher.clone());
         Ok(())
+    }
+
+    /// Why AI Model Routing doesn't know the chosen call model yet. Until then it
+    /// would send every call to another model than the chosen one.
+    fn unannounced_call_model(&self) -> Option<&'static str> {
+        self.0.publisher.get()?.unannounced_call_model()
     }
 
     #[cfg(feature = "test-fakes")]
@@ -412,12 +419,11 @@ impl Handler {
     }
 
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
-        let call_model = if self.0.call_model_update_failure.get().is_some() {
-            crate::config::DEFAULT_CALL_MODEL
-        } else {
-            &self.0.call_model
-        };
-        super::manifest::manifest_for(&self.catalog()?, self.0.image_tools_enabled, call_model)
+        super::manifest::manifest_for(
+            &self.catalog()?,
+            self.0.image_tools_enabled,
+            &self.0.call_model,
+        )
     }
 
     fn catalog(&self) -> Result<EngineCatalog, Refusal> {
@@ -735,9 +741,7 @@ impl Handler {
     /// Every owner is drained, even if another owner's shutdown reports a failure.
     pub async fn shutdown(&self) -> Result<(), Refusal> {
         self.0.ready.store(false, Ordering::Release);
-        if let Some(task) = self.0.describe_task.lock().unwrap().take() {
-            task.abort();
-        }
+        self.stop_background();
         let services = &self.0.services;
         self.0.evaluator.shutdown().await;
         if let Some(streams) = &services.streams {
@@ -790,9 +794,8 @@ impl Handler {
     /// Routing is often still starting when this module starts, for example
     /// after a daemon restart brings every module up at once. Recovery needs
     /// only this module's own store, so it never waits for routing: routing's
-    /// describe is learned in the background, and the hooks below that talk to
-    /// routing make bounded attempts whose undelivered reports stay saved for
-    /// a later retry.
+    /// describe is learned in the background, and what routing still has to hear
+    /// of the last process is saved and sent in the background too.
     pub async fn recover(&self) -> Result<(), Refusal> {
         if self.0.recovery_started.swap(true, Ordering::AcqRel) {
             return Err(internal_error("recovery already started"));
@@ -800,11 +803,29 @@ impl Handler {
         self.learn_routing_in_background();
         let recovered = self.recover_locally().await;
         if recovered.is_err() {
-            if let Some(task) = self.0.describe_task.lock().unwrap().take() {
-                task.abort();
-            }
+            self.stop_background();
+        } else {
+            self.report_in_background();
         }
         recovered
+    }
+
+    fn stop_background(&self) {
+        for task in self.0.background.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Tells routing how the jobs of the last process ended. When routing is slow,
+    /// each report can take seconds, and nobody has to wait for that.
+    fn report_in_background(&self) {
+        let routing = self.0.services.routing.clone();
+        let task = tokio::spawn(async move {
+            if let Err(error) = routing.settle().await {
+                tracing::warn!(code = %error.code, "routing did not get every report after the start");
+            }
+        });
+        self.0.background.lock().unwrap().push(task.abort_handle());
     }
 
     async fn recover_locally(&self) -> Result<(), Refusal> {
@@ -813,14 +834,10 @@ impl Handler {
         // for attempts whose start was persisted before shutdown.
         services.jobs.startup().await?;
         services.usage.startup().await?;
-        // Streams and calls make one bounded finish report per unfinished
-        // record before callers are admitted; failed reports retry in the
-        // background.
         crate::realtime::recover(services.streams.as_deref(), services.calls.as_ref()).await?;
-        // Routing startup reports finished jobs to release their router admissions.
-        // Only then may settle restore renewal and expiry timers for queued jobs.
+        // Saves which admissions routing still has to be told about. After the
+        // start they are reported, and timers run again for the queued jobs.
         services.routing.startup().await?;
-        services.routing.settle().await?;
         // Expired files are removed from here on. The jobs' startup above has
         // already kept those that unfinished media tasks still have to deliver.
         services.objects.startup().await?;
@@ -886,7 +903,7 @@ impl Handler {
                 tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
         });
-        *self.0.describe_task.lock().unwrap() = Some(task.abort_handle());
+        self.0.background.lock().unwrap().push(task.abort_handle());
     }
 
     #[cfg(test)]
@@ -1013,6 +1030,9 @@ impl Handler {
                 if request.decision_id.is_empty() {
                     return Err(invalid("decision_id"));
                 }
+                if let Some(reason) = self.unannounced_call_model() {
+                    return Err(super::sets::call_model_refusal(reason));
+                }
                 if let Some(calls) = &services.calls {
                     let input = crate::realtime::TokenInput {
                         request,
@@ -1038,6 +1058,8 @@ impl Handler {
                     let request: crate::eval::StatusRequestEval = decode(params)?;
                     encode(self.0.evaluator.status(&request.run_id)?)
                 } else {
+                    // An evaluation runs on cloud engines only.
+                    services.jobs.check_privacy(&Kind::Transcribe, false)?;
                     // The peer answers from the describe it holds, and asks
                     // routing when it holds none: an unknown group list must
                     // not read as routing lacking a group.
@@ -1063,11 +1085,7 @@ impl Handler {
                                 .facts
                                 .engines
                                 .iter()
-                                .filter(|engine| {
-                                    !engine.local
-                                        && engine.kind
-                                            == cortexkit_role_media::describe::Kind::Transcribe
-                                })
+                                .filter(|engine| !engine.local && engine.kind == Kind::Transcribe)
                                 .cloned()
                                 .collect(),
                         },
@@ -1540,35 +1558,47 @@ impl ModuleHandler for Handler {
         if bus_unreachable {
             detail.push_str("; bus_unreachable");
         }
-        let call_model_update_failure = self.0.call_model_update_failure.get();
-        if let Some(code) = call_model_update_failure {
-            detail.push_str(&format!("; {code}: using the default OpenAI call model"));
+        let unannounced_call_model = self.unannounced_call_model();
+        if let Some(code) = unannounced_call_model {
+            detail.push_str(&format!(
+                "; {code}: calls are refused until AI Model Routing knows the chosen call model"
+            ));
         }
         detail.push_str(&format!(
             "; realtime lane in-use {} limit {}",
             self.0.realtime_lane.in_use(),
             self.0.realtime_lane.limit()
         ));
+        let mut engine_switched_off = false;
         // Explain why engines are missing from the live declaration without
         // requiring an operator to inspect the store or logs.
         if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
             detail.push_str(&format!("; {} engines declared", snapshot.runnable.len()));
             for (engine, reason) in &snapshot.unavailable {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
+                engine_switched_off |= *reason == super::sets::SWITCHED_OFF;
+            }
+            if !snapshot.untried.is_empty() {
+                detail.push_str(&format!("; not tried yet: {}", snapshot.untried.join(", ")));
             }
         }
         // Zero engines stays Ok: a machine whose vault holds no speech, image
         // or video provider key is a valid setup, and the detail already
         // names why each engine is missing.
         let (status, summary) = if !ready {
-            (HealthStatus::Degraded, Some("Starting up"))
+            let now = self.0.services.clock.now_ms();
+            let waited = Duration::from_millis(now.saturating_sub(self.0.started_ms));
+            (super::starting_status(waited), Some(super::STARTING))
         } else if bus_unreachable {
             (HealthStatus::Degraded, Some("Can't reach the message bus"))
-        } else if call_model_update_failure.is_some() {
+        } else if unannounced_call_model.is_some() {
             (
                 HealthStatus::Degraded,
-                Some("Call model setting not applied"),
+                Some("Calls are off: the call model setting isn't applied yet"),
             )
+        } else if engine_switched_off {
+            // Every other engine works, so nothing here needs attention.
+            (HealthStatus::Ok, Some("An engine is switched off"))
         } else {
             (HealthStatus::Ok, None)
         };

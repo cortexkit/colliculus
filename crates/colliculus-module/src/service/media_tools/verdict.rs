@@ -23,8 +23,12 @@ pub(super) enum Answer {
 
 impl From<Result<VerdictReply, Unanswered>> for Answer {
     fn from(result: Result<VerdictReply, Unanswered>) -> Self {
-        let Ok(reply) = result else {
-            return Self::Unknown;
+        let reply = match result {
+            Ok(reply) => reply,
+            // Without the tracker nothing limits spending, and nobody could ever
+            // approve an order that waits for it.
+            Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
+            Err(_) => return Self::Unknown,
         };
         match reply.verdict {
             Verdict::Allow {
@@ -83,7 +87,12 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             if had_card {
                 // The awaited-work item keeps its card until a progress without one, and
                 // the apps link the item to the card until then.
-                tools.progress(&current, "Approved. Making it now.").await;
+                let text = if current.hold_id.is_some() {
+                    "Approved. Making it now."
+                } else {
+                    "Making it now."
+                };
+                tools.progress(&current, text).await;
             }
             return Ok(());
         }

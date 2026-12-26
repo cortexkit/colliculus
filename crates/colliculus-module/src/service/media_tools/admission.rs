@@ -372,7 +372,8 @@ impl MediaTools {
 
     /// The engine of this module that serves a choice routing listed.
     fn runnable(&self, kind: MediaKind, choice: &MediaEngineChoice) -> Option<Engine> {
-        self.bindings
+        let engine = self
+            .bindings
             .read()
             .ok()?
             .iter()
@@ -382,7 +383,11 @@ impl MediaTools {
                     && binding.account_provider == choice.provider
                     && binding.engine.local == choice.local
             })
-            .map(|binding| binding.engine.clone())
+            .map(|binding| binding.engine.clone())?;
+        let off = self
+            .tasks
+            .switched_off(Some(&engine.provider), &engine.model);
+        (!off.unwrap_or(false)).then_some(engine)
     }
 
     /// Fill in the project of a call made from a code program. Spending rules
@@ -436,12 +441,19 @@ impl MediaTools {
         let choice = choices
             .engines
             .iter()
-            .find(|choice| choice.provider == provider && choice.model == model)
-            .ok_or(Code::EngineUnavailable)?;
-        if privacy == MediaPrivacy::LocalOnly && !choice.local {
+            .find(|choice| choice.provider == provider && choice.model == model);
+        if privacy == MediaPrivacy::LocalOnly && choice.is_some_and(|choice| !choice.local) {
             return Err(Code::PrivacyLocalOnly.into());
         }
-        let engine = self.runnable(kind, choice).ok_or(Code::EngineUnavailable)?;
+        let runnable = choice.and_then(|choice| Some((choice, self.runnable(kind, choice)?)));
+        let Some((choice, engine)) = runnable else {
+            let code = if self.tasks.switched_off(None, model)? {
+                Code::EngineSwitchedOff
+            } else {
+                Code::EngineUnavailable
+            };
+            return Err(code.into());
+        };
         let provider = provider.to_owned();
         let model = model.to_owned();
         let (input, count, output) = if kind == MediaKind::Transcription {
@@ -519,19 +531,19 @@ impl MediaTools {
         task.run.reconcile_until_ms = task.priced.then(|| now.saturating_add(RECONCILE_MAX_MS));
         self.tasks.insert(&task)?;
         let answer = match task.verdict_request.clone() {
-            Some(request) => match self.budget.media_verdict(request).await {
-                Err(Unanswered::NotInstalled) => Answer::Allow(None, None),
-                answer => {
-                    if let Err(unanswered) = &answer {
+            Some(request) => {
+                let answer = self.budget.media_verdict(request).await;
+                if let Err(unanswered) = &answer {
+                    if !matches!(unanswered, Unanswered::NotInstalled) {
                         tracing::warn!(
                             task_id = task.id,
                             reason = unanswered.reason(),
                             "the spending tracker gave no answer for a media request"
                         );
                     }
-                    Answer::from(answer)
                 }
-            },
+                Answer::from(answer)
+            }
             None => Answer::Allow(None, None),
         };
         let visibility = match answer {

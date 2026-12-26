@@ -13,6 +13,7 @@ use crate::{
     retention::SweepTimer,
     routing::{AdmissionState, AdmissionWork, RoutingService},
     store::{read_optional_u64, read_u64, Migration, Store},
+    usage::trials,
 };
 use async_trait::async_trait;
 use cortexkit_role_media::{
@@ -1215,6 +1216,13 @@ impl Jobs {
         }
     }
 
+    /// Whether the engine is off because its replies can't be read. This is asked
+    /// apart from the declaration, which changes only after the job has ended.
+    fn switched_off(&self, provider: Option<&str>, model: &str) -> Result<bool, Refusal> {
+        let store = self.0.store.lock().map_err(|_| storage())?;
+        trials::switched_off(store.connection(), provider, model).map_err(db)
+    }
+
     /// The declared engine that the request asks for, if it can take it.
     fn binding(
         &self,
@@ -1223,6 +1231,15 @@ impl Jobs {
         tool: Option<&EngineBinding>,
     ) -> Result<EngineBinding, Refusal> {
         let engines = self.0.engines.read().map_err(|_| storage())?;
+        let declared = engines.iter().find(|binding| {
+            binding.engine.kind == request.kind && binding.engine.model == request.model
+        });
+        if self.switched_off(
+            declared.map(|binding| binding.engine.provider.as_str()),
+            &request.model,
+        )? {
+            return Err(trials::refusal());
+        }
         if let Some(chosen) = tool {
             let mut matches = engines.iter().filter(|binding| {
                 binding.engine.kind == request.kind && binding.engine.model == request.model
@@ -1329,12 +1346,7 @@ impl Jobs {
         {
             return Err(field_error("invalid_params", "decision_id"));
         }
-        // The operator starts an evaluation by hand on their own recordings, to
-        // compare cloud engines, so its jobs ignore the person's audio setting.
-        // Only the evaluator can pin an engine; no wire request can.
-        if pinned.is_none() {
-            self.0.options.privacy.check(&request.kind, engine.local)?;
-        }
+        self.check_privacy(&request.kind, engine.local)?;
         self.room_for(&request.kind)?;
         let budget = &self.0.budget;
         let mut id = uuid::Uuid::new_v4().to_string();
@@ -1515,6 +1527,10 @@ impl Jobs {
 
 #[async_trait]
 impl JobService for Jobs {
+    fn check_privacy(&self, kind: &Kind, local: bool) -> Result<(), Refusal> {
+        self.0.options.privacy.check(kind, local)
+    }
+
     async fn submit(
         &self,
         principal: &str,

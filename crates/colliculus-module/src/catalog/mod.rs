@@ -3,7 +3,11 @@
 use crate::peers::{PeerError, PeerTransport, SubcPeerTransport};
 use async_trait::async_trait;
 pub use colliculus_core::catalog::{CatalogAnswer, CatalogEntry, CatalogRecord, CatalogValue};
-use colliculus_core::{catalog, store::Store};
+use colliculus_core::{
+    catalog,
+    store::Store,
+    usage::trials::{self, Trial},
+};
 use colliculus_engines::rows::{EngineBases, EngineRow};
 use cortexkit_role_media::{
     describe::Kind,
@@ -16,13 +20,13 @@ use fusiform_protocol::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::BindIdentity;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 mod trust;
 use trust::Trust;
@@ -378,6 +382,7 @@ pub struct CatalogService {
     source: Arc<dyn CatalogSource>,
     reads: Arc<Mutex<ReadSlots>>,
     changed: watch::Sender<u64>,
+    switched_off: Arc<Notify>,
     trust: Arc<Trust>,
     rows: Arc<[EngineRow]>,
 }
@@ -388,11 +393,15 @@ impl CatalogService {
         source: Arc<dyn CatalogSource>,
         trust: Arc<dyn TrustSource>,
     ) -> Self {
-        let seen = store
-            .lock()
-            .ok()
-            .and_then(|store| catalog::trust_seen(&store).ok().flatten());
+        let (seen, switched_off) = store.lock().map_or_else(
+            |_| Default::default(),
+            |store| {
+                let seen = catalog::trust_seen(&store).ok().flatten();
+                (seen, store.engine_switched_off())
+            },
+        );
         Self {
+            switched_off,
             store,
             source,
             reads: Arc::default(),
@@ -412,6 +421,21 @@ impl CatalogService {
     /// A committed answer invalidates derived engine sets, even for external refreshes.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// What this computer has learned about each engine by using it, by provider and
+    /// model. An engine that isn't in here was never tried.
+    pub fn trials(&self) -> Result<HashMap<(String, String), Trial>, CatalogError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CatalogError::StoreUnavailable)?;
+        trials::all(store.connection()).map_err(|_| CatalogError::StoreUnavailable)
+    }
+
+    /// Signalled when [`Self::trials`] has a newly switched-off engine.
+    pub fn engine_switched_off(&self) -> Arc<Notify> {
+        self.switched_off.clone()
     }
 
     /// Changes of the catalog's trust, seen by any check.

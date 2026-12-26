@@ -508,16 +508,12 @@ impl Streams {
         self.store.recover(self.inputs.clock.now_ms())
     }
 
+    /// Tells routing about streams that ended without it, in the background: the
+    /// module is ready before routing has answered.
     pub(super) async fn resume(&self, records: Vec<Record>) {
         for record in records {
             if matches!(record.work, Work::Stream { .. }) {
-                let delivery = super::observations::Observations::new(&self.inputs);
-                let release = delivery.begin_release(&record, None).await;
-                let store = RealtimeStore::new(self.inputs.store.clone());
-                self.spawn(async move {
-                    delivery.retry_release(release).await;
-                    let _ = store.clear_cleanup(&record.usage.record_id);
-                });
+                self.release_record(record, None);
             }
         }
     }
