@@ -399,7 +399,10 @@ async fn store_rollback_rotates_id_and_exposes_lower_head() {
     fs::copy(&backup, &path).unwrap();
 
     let restored = open(&path);
+    let void = |f: &Fixture| f.store.lock().unwrap().unfinished_is_void().unwrap();
+    assert!(!void(&restored));
     restored.usage.startup().await.unwrap();
+    assert!(void(&restored));
     let page = read(&restored, old_cursor, 10).await;
     assert!(page.entries.is_empty());
     let feed = page.feed.unwrap();

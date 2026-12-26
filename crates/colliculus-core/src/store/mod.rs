@@ -1,6 +1,6 @@
 //! SQLite storage with ordered, transactional migrations supplied by each module.
 
-use crate::usage::feed::Witness;
+use crate::usage::feed::{self, Witness};
 use rusqlite::{params, Connection, Row, Transaction};
 use std::path::Path;
 
@@ -45,6 +45,8 @@ pub fn migration_versions(connection: &Connection) -> StoreResult<Vec<(String, i
 
 pub struct Store {
     connection: Connection,
+    /// The store held something before this process opened it.
+    existed: bool,
     usage_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) usage_witness: Witness,
 }
@@ -74,8 +76,14 @@ impl Store {
                 PRIMARY KEY (module, version)
             );",
         )?;
+        let existed = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM colliculus_migrations)",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(Self {
             connection,
+            existed,
             usage_changed: Default::default(),
             usage_witness: Witness::default(),
         })
@@ -102,6 +110,12 @@ impl Store {
         self.usage_witness.committed(&self.connection);
     }
 
+    /// Whether recovery must end the work that is unfinished in this store. The
+    /// store can be an older copy of the one in which that work was done and paid.
+    pub fn unfinished_is_void(&self) -> StoreResult<bool> {
+        feed::unfinished_is_void(&self.connection)
+    }
+
     pub fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {
         self.connection.transaction()
     }
@@ -110,6 +124,7 @@ impl Store {
         let tx = self.connection.transaction()?;
         let mut ordered = migrations.to_vec();
         ordered.sort_by_key(|migration| (migration.module, migration.version));
+        let mut raised = false;
         for migration in ordered {
             let applied: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM colliculus_migrations WHERE module=?1 AND version=?2)",
@@ -117,12 +132,20 @@ impl Store {
                 |row| row.get(0),
             )?;
             if !applied {
+                raised = self.existed;
                 tx.execute_batch(migration.sql)?;
                 tx.execute(
                     "INSERT INTO colliculus_migrations (module, version) VALUES (?1, ?2)",
                     params![migration.module, migration.version],
                 )?;
             }
+        }
+        // Before an update, a copy of the store is kept, and undoing the update puts
+        // it back under the older program, which can't tell that it is a copy. Work
+        // that was unfinished at the copy must therefore not go on here, or both
+        // programs would pay for it.
+        if raised {
+            feed::void_unfinished(&tx)?;
         }
         tx.commit()
     }
@@ -187,6 +210,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(migrations, 3);
+    }
+
+    #[test]
+    fn only_a_store_that_is_raised_by_a_start_ends_its_unfinished_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let open = |migrations: &[Migration]| {
+            let mut store = Store::open(&path).unwrap();
+            store.migrate(crate::usage::migrations()).unwrap();
+            store.migrate(migrations).unwrap();
+            store
+        };
+        // A brand-new store, although its parts are set up one after the other.
+        assert!(!open(&[]).unfinished_is_void().unwrap());
+        // An ordinary restart.
+        assert!(!open(&[]).unfinished_is_void().unwrap());
+        assert!(open(MIGRATIONS).unfinished_is_void().unwrap());
+        // It holds until recovery has dealt with it.
+        let store = open(MIGRATIONS);
+        assert!(store.unfinished_is_void().unwrap());
+        feed::unfinished_is_settled(store.connection()).unwrap();
+        drop(store);
+        assert!(!open(MIGRATIONS).unfinished_is_void().unwrap());
     }
 
     #[test]

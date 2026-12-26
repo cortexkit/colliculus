@@ -119,7 +119,13 @@ impl MediaTools {
     pub(in crate::service) async fn recover(&self) -> Result<(), Code> {
         let _gate = self.actions.lock().await;
         let now = self.clock.now_ms();
-        let rows = self.tasks.all()?;
+        let mut rows = self.tasks.all()?;
+        if self.tasks.unfinished_is_void()? {
+            // A failure here fails the start: nothing may go on as if it were new.
+            for task in rows.iter_mut().filter(|task| !task.status.terminal()) {
+                self.interrupt(task, now).await?;
+            }
+        }
         let need_sync = rows.iter().any(|task| task.open_attempted);
         for mut task in rows {
             if let Err(code) = self.recover_task(&mut task, now).await {
@@ -142,6 +148,24 @@ impl MediaTools {
             }
         }
         Ok(())
+    }
+
+    /// End a task that another copy of this store may have finished and paid for.
+    /// Its approval may be used up as well, so nobody is asked again either.
+    async fn interrupt(&self, task: &mut Task, now: u64) -> Result<(), Code> {
+        if task.status.visible() {
+            let ended = self
+                .end_task(task, Status::Failed, Some(Code::Interrupted))
+                .await?;
+            return ended.then_some(()).ok_or(Code::TaskUnavailable);
+        }
+        // The Fonso never got this task. An unanswered question about its price can
+        // have left a card.
+        task.run.withdraw_card |= task.run.reconcile_until_ms.take().is_some();
+        if task.status != Status::Aborted {
+            task.end(Status::Aborted, None, now);
+        }
+        self.save_task(task)
     }
 
     async fn recover_task(&self, task: &mut Task, now: u64) -> Result<(), Code> {

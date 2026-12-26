@@ -1588,6 +1588,12 @@ impl JobService for Jobs {
 
     async fn startup(&self) -> Result<(), Refusal> {
         let _gate = self.0.gate.lock().await;
+        let void = {
+            let mut store = self.0.store.lock().map_err(|_| storage())?;
+            // This is what notices an older copy of the store.
+            store.prepare_usage_feed().map_err(db)?;
+            store.unfinished_is_void().map_err(db)?
+        };
         if self.0.budget.enabled() {
             {
                 let store = self.0.store.lock().map_err(|_| storage())?;
@@ -1596,7 +1602,7 @@ impl JobService for Jobs {
             self.release_terminal_holds().await?;
         }
         for row in self.live()? {
-            if row.status == "queued" && !row.tool_job {
+            if row.status == "queued" && !row.tool_job && !void {
                 continue;
             }
             self.terminal(

@@ -769,13 +769,18 @@ mod tests {
         objects::{not_implemented, Objects},
         routing::{RoutingService, StubRouting},
         store::Store,
-        usage::UsageService,
+        usage::{Usage, UsageService},
     };
-    use cortexkit_role_budget::{ReleaseReply, ReleaseRequest, Verdict, VerdictRequest};
+    use cortexkit_role_budget::{
+        ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest,
+    };
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
         errors::Refusal,
-        jobs::{ImageInput, ImageOutput, JobOutput, TranscribeOutput},
+        jobs::{
+            ImageInput, ImageOutput, JobOutput, JobStatus, StatusRequest, SubmitRequest,
+            TranscribeOutput,
+        },
         objects::MediaValue,
         CHUNK_MAX, MESSAGE_MAX,
     };
@@ -920,6 +925,11 @@ mod tests {
         async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
             panic!("unexpected lane verdict")
         }
+        async fn media_verdict(&self, _: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+            let mut script = self.script.lock().unwrap();
+            script.calls.push(("budget.verdict".into(), Value::Null));
+            Err(Unanswered::Unavailable)
+        }
         async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
             self.script.lock().unwrap().releases.push(request.hold_id);
             Ok(ReleaseReply::new(true))
@@ -969,7 +979,11 @@ mod tests {
         }
 
         fn with_routing(options: LaneOptions, routing: Arc<dyn RoutingService>) -> Self {
-            let store = Arc::new(Mutex::new(Store::in_memory().unwrap()));
+            Self::on(Store::in_memory().unwrap(), options, routing)
+        }
+
+        fn on(store: Store, options: LaneOptions, routing: Arc<dyn RoutingService>) -> Self {
+            let store = Arc::new(Mutex::new(store));
             for migrations in [
                 colliculus_core::jobs::migrations(),
                 colliculus_core::objects::migrations(),
@@ -1332,6 +1346,128 @@ mod tests {
         assert_eq!(ended.status, Status::Succeeded);
         assert_eq!(f.calls("artifact.create")[0]["mime"], "text/plain");
         assert!(f.artifact() == text.as_bytes());
+    }
+
+    /// A whole start on this store, with the parts that recovery needs.
+    async fn started(path: &std::path::Path) -> (Fixture, Arc<MediaTools>) {
+        let f = Fixture::on(
+            Store::open(path).unwrap(),
+            LaneOptions::default(),
+            Arc::new(StubRouting),
+        );
+        let tools = Arc::new(f.tools());
+        let handler = Handler::new(Services {
+            calls: None,
+            streams: None,
+            objects: f.objects.clone(),
+            jobs: f.jobs.clone(),
+            usage: Arc::new(Usage::new(f.store.clone(), "reader".into())),
+            context: Arc::new(StubContext),
+            routing: Arc::new(Idle),
+            clock: f.clock.clone(),
+        })
+        .with_media_tools(tools.clone());
+        handler.recover().await.unwrap();
+        (f, tools)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_older_copy_of_the_store_ends_its_open_work_and_a_restart_goes_on_with_it() {
+        for case in ["restart", "copy", "copy and a stop", "raised"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("media.sqlite");
+            let backup = dir.path().join("backup.sqlite");
+            let (f, tools) = started(&path).await;
+            let queue = |f: &Fixture, id: &str| {
+                let input = ImageInput::new("sample drawing".into()).with_size("512x512".into());
+                let request = SubmitRequest::new(
+                    id.into(),
+                    Kind::Image,
+                    JobInput::Image(input),
+                    "example".into(),
+                );
+                let jobs = f.jobs.clone();
+                async move { jobs.submit("alice", request).await.unwrap().job_id }
+            };
+            let job = queue(&f, "waiting").await;
+            let accepted = f.seed(&tools, 2);
+            let mut asked = f.seed(&tools, 1);
+            asked.status = Status::WaitingApproval;
+            asked.priced = true;
+            asked.verdict_request = Some(VerdictRequest::new(
+                &asked.id,
+                cortexkit_role_budget::Kind::Media,
+                10,
+            ));
+            asked.next_reask_at_ms = Some(0);
+            tools.save_task(&mut asked).unwrap();
+            drop((f, tools));
+            std::fs::copy(&path, &backup).unwrap();
+
+            if case == "raised" {
+                // As the version before left it.
+                Store::open(&path)
+                    .unwrap()
+                    .connection()
+                    .execute_batch(
+                        "DROP INDEX media_tasks_due;
+                         ALTER TABLE media_tasks DROP COLUMN due_at_ms;
+                         DELETE FROM colliculus_migrations
+                             WHERE module='media_tasks' AND version=2;",
+                    )
+                    .unwrap();
+            } else if case != "restart" {
+                // Paid work leaves a record, and the record leaves a mark beside
+                // the store. Then the copy takes the store's place.
+                let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+                let usage = Usage::new(store, "reader".into());
+                usage.seed_usage_entry(vec![0xff]).await.unwrap();
+                drop(usage);
+                std::fs::copy(&backup, &path).unwrap();
+            }
+            if case == "copy and a stop" {
+                // This start gives the feed its new id and gets no further.
+                let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+                Usage::new(store, "reader".into()).startup().await.unwrap();
+            }
+
+            let (f, tools) = started(&path).await;
+            let job_status = |f: &Fixture, id: &str| {
+                let request = StatusRequest::new(id.into());
+                let jobs = f.jobs.clone();
+                async move { jobs.status("alice", request).await.unwrap() }
+            };
+            let status = job_status(&f, &job).await;
+            f.tick(&tools, 1).await;
+            let accepted = tools.tasks.get(&accepted.id).unwrap().unwrap();
+            let asked = tools.tasks.get(&asked.id).unwrap().unwrap();
+            if case == "restart" {
+                assert_eq!(status.status, JobStatus::Queued);
+                assert_eq!(accepted.status, Status::Running);
+                assert_eq!(asked.status, Status::WaitingApproval);
+                assert_eq!(f.calls("budget.verdict").len(), 1);
+                assert_eq!(f.calls(ROUTE_SELECT).len(), 1);
+                continue;
+            }
+            assert_eq!(status.status, JobStatus::Failed, "{case}");
+            assert_eq!(status.failure.unwrap().code, "module_restarted");
+            for task in [&accepted, &asked] {
+                assert_eq!(task.status, Status::Failed, "{case}");
+                assert_eq!(task.code, Some(Code::Interrupted));
+                assert!(task.effect_acknowledged);
+            }
+            assert!(f.calls("budget.verdict").is_empty());
+            assert!(f.calls(ROUTE_SELECT).is_empty());
+            let told = f.calls("awaited_work.finish");
+            assert_eq!(told.len(), 2);
+            assert!(told.iter().all(|call| call["outcome"] == "failed"));
+
+            // Only what the copy held is void. New work survives a restart again.
+            let job = queue(&f, "later").await;
+            drop((f, tools));
+            let (f, _tools) = started(&path).await;
+            assert_eq!(job_status(&f, &job).await.status, JobStatus::Queued);
+        }
     }
 
     #[tokio::test(start_paused = true)]

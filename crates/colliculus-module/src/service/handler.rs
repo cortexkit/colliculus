@@ -823,6 +823,9 @@ impl Handler {
                 .await
                 .map_err(|code| internal_error(code.message()))?;
         }
+        // Last, so that a stop before this repeats what jobs and media tasks do
+        // on an older copy of the store.
+        services.usage.recovery_finished().await?;
         self.0.ready.store(true, Ordering::Release);
         tracing::info!("startup recovery complete");
         Ok(())

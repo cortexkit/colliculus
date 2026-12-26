@@ -17,6 +17,43 @@ pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
     )
 }
 
+/// Stores that tests set up only in part don't have the feed's row.
+fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_feed_identity')
+                       WHERE name='unfinished_void')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Whether work that is unfinished in this store must end instead of going on.
+/// It may have been done and paid for since, by a program that worked on another
+/// copy of the store.
+pub(crate) fn unfinished_is_void(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(has_mark(conn)?
+        && conn.query_row(
+            "SELECT unfinished_void FROM usage_feed_identity WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+}
+
+pub(crate) fn void_unfinished(conn: &Connection) -> rusqlite::Result<()> {
+    if has_mark(conn)? {
+        conn.execute("UPDATE usage_feed_identity SET unfinished_void=1", [])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unfinished_is_settled(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE usage_feed_identity SET unfinished_void=0 WHERE unfinished_void<>0",
+        [],
+    )
+    .map(|_| ())
+}
+
 #[derive(Default)]
 pub(crate) struct Witness {
     path: Option<PathBuf>,
@@ -46,9 +83,12 @@ impl Witness {
         if let Some(written) = &self.written {
             if written.id == feed.id && written.head_seq > feed.head_seq {
                 // Commit the new identity before publishing it to the witness.
+                // The next start compares equal ids again, so the finding itself
+                // has to be saved too, for a stop before recovery acts on it.
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 conn.execute(
-                    "UPDATE usage_feed_identity SET feed_id=?1 WHERE singleton=1",
+                    "UPDATE usage_feed_identity SET feed_id=?1, unfinished_void=1
+                         WHERE singleton=1",
                     [&id],
                 )?;
                 tracing::warn!(
