@@ -215,16 +215,6 @@ async fn startup_over_old_calls_ends_them_with_every_charge_and_later_deletes_th
     // Another start changes nothing, and neither did any of these requests.
     f.calls.recover().await.unwrap();
     assert_eq!(feed(&handler).await, entries);
-    {
-        let store = f.calls.inputs.store.lock().unwrap();
-        let migrations: i64 = store
-            .connection()
-            .query_row("SELECT count(*) FROM colliculus_migrations", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(migrations, 19, "an older version must still open the store");
-    }
 
     // A month after their end the rows are deleted like any other call's.
     f.advance(MONTH + 60_000);

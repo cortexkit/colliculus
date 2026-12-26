@@ -117,6 +117,7 @@ fn production_check_skips_active_writer_without_a_journal() {
     let output = runner::check(env!("CARGO_BIN_EXE_ck-colliculus"), Mode::Full, &options).unwrap();
     assert_eq!(output.findings().len(), 1);
     assert_eq!(output.findings()[0].id().as_str(), "store.in_use");
+    assert_eq!(output.findings()[0].commands().len(), 3);
 
     store.connection().execute_batch("ROLLBACK").unwrap();
     assert_eq!(std::fs::read(database).unwrap(), before);

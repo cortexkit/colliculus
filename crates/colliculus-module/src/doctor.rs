@@ -147,7 +147,7 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
         Err(_) => return unreadable(&path),
     };
     if let Err(error) = location.validate_sidecars() {
-        return Ok(vec![NotRead::from(error).finding()]);
+        return Ok(vec![not_read(&NotRead::from(error))?]);
     }
     let state = match ReadOnlyStore::new(&path).read(|uri| {
         // SQLite accepts an empty file as a new database. An existing store
@@ -159,9 +159,9 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     }) {
         Ok(Some(Ok(state))) => state,
         Ok(None) => return missing(&path),
-        Ok(Some(Err(error))) if busy(&error) => return Ok(vec![NotRead::InUse.finding()]),
+        Ok(Some(Err(error))) if busy(&error) => return Ok(vec![not_read(&NotRead::InUse)?]),
         Ok(Some(Err(_))) => return unreadable(&path),
-        Err(reason) => return Ok(vec![reason.finding()]),
+        Err(reason) => return Ok(vec![not_read(&reason)?]),
     };
 
     let mut findings = Vec::new();
@@ -298,6 +298,27 @@ fn unreadable(path: &Path) -> Result<Vec<Finding>, CheckError> {
         "Voice and Media can't read its store, so it won't start.",
         vec![path_evidence("store_path", path)?],
     )?)?])
+}
+
+fn not_read(reason: &NotRead) -> Result<Finding, CheckError> {
+    let finding = reason.finding();
+    if !matches!(reason, NotRead::InUse) {
+        return Ok(finding);
+    }
+    // On Windows a running module always counts as using its store, so asking
+    // again later would give the same answer.
+    finding
+        .with_detail(
+            "That's normal while Voice and Media runs. If you think that its store is damaged, stop Voice and Media, run the check again and then start it.",
+        )
+        .and_then(|finding| {
+            finding.with_commands(vec![
+                "ck module stop colliculus".into(),
+                "ck doctor --full".into(),
+                "ck module start colliculus".into(),
+            ])
+        })
+        .map_err(|_| CheckError)
 }
 
 fn with_recovery(finding: Finding) -> Result<Finding, CheckError> {
