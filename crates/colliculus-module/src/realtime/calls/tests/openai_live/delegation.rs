@@ -616,8 +616,10 @@ async fn only_the_newest_progress_is_said_and_none_after_the_answer() {
 
 /// How a runner says that a message it took never got in: its answer about the
 /// message, that about the run, and whether the account's room is the reason.
-pub(in crate::realtime::calls::tests) fn never_got_in() -> [(Value, Option<Value>, bool); 4] {
+pub(in crate::realtime::calls::tests) fn never_got_in() -> [(Value, Option<Value>, bool); 7] {
     let finished = json!({"state": "finished", "run_id": "invented-run", "reason": "error"});
+    let refused =
+        json!({"state": "not_delivered", "run_id": "invented-run", "reason": "start_refused"});
     let run = |class: &str, code: &str| {
         Some(
             json!({"state": "error", "error": {"class": class, "message": "invented",
@@ -642,6 +644,17 @@ pub(in crate::realtime::calls::tests) fn never_got_in() -> [(Value, Option<Value
         ),
         // The run can't be read.
         (finished, None, false),
+        (
+            refused.clone(),
+            run("transient", "account_pool_exhausted"),
+            true,
+        ),
+        (refused, run("auth_required", "auth_required"), false),
+        (
+            json!({"state": "not_delivered", "reason": "spend_limit_reached", "run_id": "invented-run"}),
+            None,
+            false,
+        ),
     ]
 }
 

@@ -16,7 +16,10 @@ use cortexkit_role_llm_runner::{
     delivery_order::{DeliveryOrder, Mode},
     errors,
     run::RunState,
-    send::{states, Delivery, SendReply, SendRequest, REASON_HOST_REFUSED, REASON_ROUTING_REFUSED},
+    send::{
+        states, Delivery, SendReply, SendRequest, REASON_HOST_REFUSED, REASON_ROUTING_REFUSED,
+        REASON_SESSION_MOVED, REASON_SPEND_LIMIT_REACHED,
+    },
 };
 use cortexkit_role_media::handoff::hand_off_message;
 use cortexkit_role_tool_display::NoticeBody;
@@ -126,8 +129,13 @@ pub(super) async fn send_transcript(
     {
         Err(error)
             if error.refusal_code().is_some_and(|code| {
-                // These two say nothing about the delivery that was asked for.
-                !matches!(code, errors::SCOPE_OWNER_MISMATCH | errors::SEND_ID_REUSE)
+                // Changing the delivery mode cannot resolve these refusals.
+                !matches!(
+                    code,
+                    errors::SCOPE_OWNER_MISMATCH
+                        | errors::SEND_ID_REUSE
+                        | errors::SPEND_LIMIT_REACHED
+                )
             }) =>
         {
             runner.send(request().with_delivery(Delivery::Queue)).await
@@ -377,7 +385,7 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                     let saved = failed(&id, &reason);
                     match reason.as_str() {
                         // The same account would be refused again at once.
-                        REASON_ROUTING_REFUSED | RUN_FAILED => {
+                        REASON_ROUTING_REFUSED | RUN_FAILED | REASON_SPEND_LIMIT_REACHED => {
                             let no_room = reason == REASON_ROUTING_REFUSED;
                             let outcome = Outcome::NotReached { no_room };
                             return terminal(&id, &target.agent, outcome, &reason);
@@ -393,6 +401,15 @@ async fn deliver(call: DeliveryCall<'_>, id: String, words: &[String]) -> Outcom
                                 Outcome::Unknown,
                                 "attempt_failure_not_saved",
                             );
+                        }
+                        REASON_SESSION_MOVED => {
+                            // The old head never got the words. A new send is only
+                            // useful if the directory can tell us where they belong.
+                            if !followed && fork.follow_head(service, &target.target).await {
+                                followed = true;
+                                continue 'send;
+                            }
+                            return terminal(&id, &target.agent, Outcome::Failed, &reason);
                         }
                         _ => {}
                     }

@@ -70,7 +70,10 @@ use cortexkit_role_llm_runner::{
     },
     ops,
     run::{RunStatus, RunStatusRequest},
-    send::{states, Delivered, DeliveredAs, SendReply, SendRequest, REASON_ROUTING_REFUSED},
+    send::{
+        states, Delivered, DeliveredAs, SendReply, SendRequest, REASON_ROUTING_REFUSED,
+        REASON_START_REFUSED,
+    },
     send_status::SendStatusRequest,
     wire::read_reply,
 };
@@ -293,14 +296,11 @@ impl RunnerClient {
             Some(_) => return Arrival::Unknown,
             None => {}
         }
-        match reply.state.as_str() {
-            states::PENDING => Arrival::OnItsWay,
-            states::NOT_DELIVERED => {
-                Arrival::NotArrived(reply.reason.clone().unwrap_or_else(|| reply.state.clone()))
-            }
-            // Older runners report a message whose account was refused like this.
-            // A message that did arrive says how in `delivered`.
-            states::FINISHED if reply.reason.as_deref() == Some("error") => {
+        match (reply.state.as_str(), reply.reason.as_deref()) {
+            (states::PENDING, _) => Arrival::OnItsWay,
+            // Older runners report a refusal before the first step as `finished`.
+            (states::NOT_DELIVERED, Some(REASON_START_REFUSED))
+            | (states::FINISHED, Some("error")) => {
                 let transient = self.failed_for_now(reply.run_id.as_deref(), description);
                 let reason = if transient.await {
                     REASON_ROUTING_REFUSED
@@ -309,7 +309,10 @@ impl RunnerClient {
                 };
                 Arrival::NotArrived(reason.into())
             }
-            states::ACTIVE | states::FINISHED | states::PAUSED => Arrival::Arrived,
+            (states::NOT_DELIVERED, reason) => {
+                Arrival::NotArrived(reason.unwrap_or(states::NOT_DELIVERED).to_owned())
+            }
+            (states::ACTIVE | states::FINISHED | states::PAUSED, _) => Arrival::Arrived,
             _ => Arrival::Unknown,
         }
     }

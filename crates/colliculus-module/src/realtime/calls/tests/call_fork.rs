@@ -469,9 +469,13 @@ async fn moving(gemini: bool, old_sends: Vec<RunnerReply>) -> Call {
 #[tokio::test(start_paused = true)]
 async fn a_hand_off_the_old_session_refuses_is_sent_once_to_the_new_one() {
     for gemini in [false, true] {
-        for code in ["scope_owner_mismatch", "session_held_elsewhere"] {
-            let call = moving(gemini, vec![refused(code)]).await;
-            assert!(call.hand_off(&call.old).await, "{code}");
+        for reply in [
+            refused("scope_owner_mismatch"),
+            refused("session_held_elsewhere"),
+            RunnerReply::Answer(json!({"state": "not_delivered", "reason": "session_moved"})),
+        ] {
+            let call = moving(gemini, vec![reply]).await;
+            assert!(call.hand_off(&call.old).await);
             let (old, new) = (sends(&call.old), sends(&call.moved));
             assert_eq!((old.len(), new.len()), (1, 1));
             let id = hand_off_send_id(CALL, PRINCIPAL, 1);
