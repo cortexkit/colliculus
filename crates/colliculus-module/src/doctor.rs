@@ -1,5 +1,6 @@
 //! On-disk diagnostics that do not start the module or its clients.
 
+use colliculus_core::store::{newer_than, Newer};
 use cortexkit_doctor::{
     module::{CheckError, FixOutcome, FixRefusal, PreflightError},
     store::{NotRead, Store as ReadOnlyStore, READ_PRAGMAS},
@@ -165,19 +166,22 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
     };
 
     let mut findings = Vec::new();
-    if let Some(ahead) = &state.newer {
+    if let Some(newer) = &state.newer {
         findings.push(finding(
             "store.newer_than_program",
             Severity::Error,
-            "Voice and Media's store was saved by a newer version, so this version may fail to start or read it.",
+            &newer.to_string(),
             vec![
                 path_evidence("store_path", &path)?,
-                code("store_part", &ahead.module)?,
-                count("stored_version", ahead.stored)?,
-                count("known_version", ahead.known)?,
+                code("store_part", &newer.part)?,
+                count("stored_version", newer.stored)?,
+                count("known_version", newer.known)?,
             ],
         )?
-        .with_commands(vec!["ck upgrade".into()])
+        .with_detail(
+            "Voice and Media doesn't start with this store, and it changes nothing in it. Update Voice and Media again. Or, if you put the older version back on purpose, stop Voice and Media and put back the copy of media.sqlite that was made before the update. Put back only that file, and leave media.sqlite.usage-high-water as it is.",
+        )
+        .and_then(|finding| finding.with_commands(vec!["ck upgrade".into()]))
         .map_err(|_| CheckError)?);
     }
     #[cfg(unix)]
@@ -201,15 +205,8 @@ fn check_at(location: &Location, mode: Mode) -> Result<Vec<Finding>, CheckError>
 }
 
 struct StoreState {
-    newer: Option<Ahead>,
+    newer: Option<Newer>,
     problems: u64,
-}
-
-/// The first part of the store whose recorded schema is ahead of this build.
-struct Ahead {
-    module: String,
-    stored: u64,
-    known: u64,
 }
 
 fn inspect(uri: &str, mode: Mode) -> rusqlite::Result<StoreState> {
@@ -221,21 +218,9 @@ fn inspect(uri: &str, mode: Mode) -> rusqlite::Result<StoreState> {
     connection.execute_batch(READ_PRAGMAS)?;
 
     // Colliculus records schema migrations per module in its own table; the
-    // SQLite header's user_version is unused. Start-up doesn't refuse a newer
-    // store, but this build can fail to read rows a newer one wrote.
-    let recorded = colliculus_core::store::migration_versions(&connection)?;
-    let newer = recorded.into_iter().find_map(|(module, version)| {
-        let known = crate::service::store_migrations()
-            .filter(|migration| migration.module == module)
-            .map(|migration| migration.version)
-            .max()
-            .unwrap_or(0);
-        (version > i64::from(known)).then(|| Ahead {
-            module,
-            stored: u64::try_from(version).unwrap_or(0),
-            known: u64::from(known),
-        })
-    });
+    // SQLite header's user_version is unused.
+    let known: Vec<_> = crate::service::store_migrations().collect();
+    let newer = newer_than(&connection, &known)?;
     let problems = if mode == Mode::Full {
         let mut statement = connection.prepare("PRAGMA integrity_check")?;
         let mut rows = statement.query([])?;

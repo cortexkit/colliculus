@@ -18,11 +18,13 @@ pub(crate) fn head(conn: &Connection) -> rusqlite::Result<UsageFeed> {
     )
 }
 
-/// Stores that tests set up only in part don't have the feed's row.
+/// Whether the store has the number of paid attempts, by which an older copy of it is
+/// recognised. A store of the first public version doesn't have it, and neither does
+/// one that tests set up only in part.
 pub(crate) fn has_mark(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_feed_identity')
-                       WHERE name='unfinished_void')",
+                       WHERE name='paid_attempts')",
         [],
         |row| row.get(0),
     )
@@ -35,7 +37,8 @@ pub enum Void {
     /// copy of the store.
     Elsewhere,
     /// An update raised this store. Nobody has worked on it meanwhile, but undoing the
-    /// update would bring back a copy in which the same work is unfinished.
+    /// update would bring back a copy in which the same work is unfinished, and the
+    /// program from before the update wouldn't recognise it as a copy.
     Updated,
 }
 
@@ -53,17 +56,18 @@ pub(crate) fn unfinished_is_void(conn: &Connection) -> rusqlite::Result<Option<V
     )
 }
 
-/// The version before knows only 0 and any other number.
-pub(crate) fn void_unfinished(conn: &Connection, void: Void) -> rusqlite::Result<()> {
-    if !has_mark(conn)? {
-        return Ok(());
-    }
+/// Saves that recovery has to end the unfinished work. True means that the store didn't
+/// say so before. Earlier versions of this program read every number but 0 as
+/// `Elsewhere`.
+pub(crate) fn void_unfinished(conn: &Connection, void: Void) -> rusqlite::Result<bool> {
     // An update says less than the news of another copy, so it never replaces it.
     let sql = match void {
-        Void::Elsewhere => "UPDATE usage_feed_identity SET unfinished_void=1",
+        Void::Elsewhere => {
+            "UPDATE usage_feed_identity SET unfinished_void=1 WHERE unfinished_void<>1"
+        }
         Void::Updated => "UPDATE usage_feed_identity SET unfinished_void=2 WHERE unfinished_void=0",
     };
-    conn.execute(sql, []).map(|_| ())
+    conn.execute(sql, []).map(|changed| changed > 0)
 }
 
 pub(crate) fn unfinished_is_settled(conn: &Connection) -> rusqlite::Result<()> {
@@ -74,8 +78,8 @@ pub(crate) fn unfinished_is_settled(conn: &Connection) -> rusqlite::Result<()> {
     .map(|_| ())
 }
 
-/// A paid attempt starts. Its number is in the mark beside the store before
-/// anything is sent.
+/// A paid attempt starts, or an update raises the store. The number is in the mark
+/// beside the store before anything is sent, so every copy from before is behind it.
 pub(crate) fn count_paid_attempt(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE usage_feed_identity SET paid_attempts=paid_attempts+1 WHERE singleton=1",
@@ -138,11 +142,24 @@ impl Witness {
     }
 
     pub(crate) fn prepare(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+        if self.path.is_none() || self.prepared {
+            return Ok(());
+        }
+        self.compare(conn)?;
+        let mark = Mark::of(conn)?;
+        self.prepared = true;
+        self.refresh(mark, true);
+        Ok(())
+    }
+
+    /// Finds out whether another copy of the store ran here last, and saves that in
+    /// the store.
+    pub(crate) fn compare(&mut self, conn: &Connection) -> rusqlite::Result<()> {
         let Some(path) = self.path.as_deref().filter(|_| !self.prepared) else {
             return Ok(());
         };
         self.written = read(path);
-        let mut mark = Mark::of(conn)?;
+        let mark = Mark::of(conn)?;
         if let Some(written) = &self.written {
             if written.id != mark.id {
                 // Another store ran here last, or this one before it got its
@@ -165,12 +182,17 @@ impl Witness {
                     witness_head_seq = written.head_seq,
                     "usage store rolled back; rotated feed identity"
                 );
-                mark.id = id;
             }
         }
-        self.prepared = true;
-        self.refresh(mark, true);
         Ok(())
+    }
+
+    /// The update that compared the store with its mark and raised it is saved. True
+    /// means that the mark says so too.
+    pub(crate) fn raised(&mut self, conn: &Connection) -> bool {
+        self.prepared = true;
+        self.committed(conn, true);
+        !self.stale
     }
 
     pub(crate) fn committed(&mut self, conn: &Connection, log_failure: bool) {

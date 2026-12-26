@@ -12,7 +12,8 @@ use crate::{
 use async_trait::async_trait;
 use colliculus_core::{
     clock::{Clock, SystemClock},
-    store::Store,
+    store::{Store, UpgradeError},
+    usage::trials,
 };
 use colliculus_engines::rows::{compiled_rows, EngineRow};
 use cortexkit_role_media::errors::Refusal;
@@ -142,8 +143,12 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
     if let Some(Err(error)) = path.parent().map(write_backup_catalog) {
         tracing::warn!(kind = ?error.kind(), "could not write the backup catalog");
     }
+    trials::set_commit(crate::version::BUILD_GIT_SHA);
     let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
-    migrate(&mut store).map_err(|_| internal_error("store migration failed"))?;
+    migrate(&mut store).map_err(|error| match error {
+        UpgradeError::Newer(newer) => internal_error(&newer.to_string()),
+        UpgradeError::Store(_) => internal_error("store migration failed"),
+    })?;
     // Which engines can run depends on the vault's keys and on prices, and both can
     // be read only after registration: until then the daemon can't tell whose
     // connection asks. So registration names no engine, and they are declared as

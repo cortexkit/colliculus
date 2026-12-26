@@ -572,7 +572,7 @@ impl EngineSets {
 }
 
 /// Why an engine isn't offered whose replies this version can't read.
-pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and it has never given a result on this computer; it is off until Voice and Media is updated";
+pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and nothing on this computer shows that it ever gave a result; it is off until Voice and Media is updated";
 const WITHDRAWN: &str = "model catalog withdrawn";
 const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
 

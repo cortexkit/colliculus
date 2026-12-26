@@ -138,8 +138,29 @@ fn store_newer_uses_each_owners_recorded_migrations() {
         .map(|entry| (entry.name(), entry.value().clone()))
         .collect();
     assert!(evidence.contains(&("store_part", EvidenceValue::Code("jobs".into()))));
-    assert!(evidence.contains(&("stored_version", EvidenceValue::Count(1234))));
+    let known = crate::service::store_migrations().count() as u64;
+    assert!(evidence.contains(&("stored_version", EvidenceValue::Count(known + 1))));
+    assert!(evidence.contains(&("known_version", EvidenceValue::Count(known))));
+    let detail = finding.detail().unwrap();
+    assert!(detail.contains("put back the copy of media.sqlite that was made before the update"));
+    assert!(detail.contains("leave media.sqlite.usage-high-water as it is"));
     assert_eq!(finding.commands(), ["ck upgrade"]);
+}
+
+#[test]
+fn a_start_refuses_a_newer_store_with_the_words_of_the_finding() {
+    let (_dir, location) = scratch();
+    let mut store = seed(&location);
+    store.migrate(FUTURE).unwrap();
+    drop(store);
+    let before = fs::read(location.store()).unwrap();
+    let mut store = Store::open(location.store()).unwrap();
+    let refusal = crate::service::migrate(&mut store).unwrap_err().to_string();
+    drop(store);
+    assert_eq!(fs::read(location.store()).unwrap(), before);
+    let id = "store.newer_than_program";
+    let finding = only(&location, Mode::Quick, id, Severity::Error);
+    assert_eq!(finding.summary(), refusal);
 }
 
 #[test]
