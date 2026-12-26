@@ -1,5 +1,6 @@
 use super::*;
 use crate::peers::PeerError;
+use colliculus_core::routing::REPORT_WAIT_MS;
 use cortexkit_role_routing::{
     account::{Account, AccountPin, AccountReason, AccountReasonCode, Admission},
     engine_measurements::{EngineIdentity, EngineInput},
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::time::{advance, timeout};
 
+/// The wait between renewals. Reports don't follow it.
 const RETRY_MS: u64 = 20;
 
 struct TestClock(Instant);
@@ -91,12 +93,16 @@ impl Harness {
     }
 
     fn handle(&self) -> ScopedRoutingHandle {
+        self.handle_offered(None)
+    }
+
+    fn handle_offered(&self, groups: Option<Vec<String>>) -> ScopedRoutingHandle {
         ScopedRoutingHandle::with_transport(
             self.wire.clone(),
             self.clock.clone(),
             None,
             RETRY_MS,
-            None,
+            groups,
         )
     }
 
@@ -221,7 +227,8 @@ async fn late_grant_is_released_once_without_joining_its_black_holed_finish() {
 async fn refusing_reports_retires_them_at_pin_validity_with_stable_event_ids() {
     let mut h = Harness::new();
     let handle = h.handle();
-    h.grant(&handle, "job", 100, 50).await;
+    h.grant(&handle, "job", 5 * REPORT_WAIT_MS, 2 * REPORT_WAIT_MS + 10)
+        .await;
     let started = tokio::spawn({
         let handle = handle.clone();
         async move {
@@ -246,7 +253,7 @@ async fn refusing_reports_retires_them_at_pin_validity_with_stable_event_ids() {
         async move { handle.close().await }
     });
     for _ in 0..2 {
-        tick(RETRY_MS).await;
+        tick(REPORT_WAIT_MS).await;
         let mut ids = Vec::new();
         for _ in 0..2 {
             let rpc = h.next("route.account_observe").await;
@@ -275,7 +282,8 @@ async fn refusing_reports_retires_them_at_pin_validity_with_stable_event_ids() {
 async fn black_holed_finish_retries_bounded_attempts_and_retires_at_validity() {
     let mut h = Harness::new();
     let handle = h.handle();
-    h.grant(&handle, "job", 45, 80).await;
+    h.grant(&handle, "job", 2 * REPORT_WAIT_MS + 5, 4 * REPORT_WAIT_MS)
+        .await;
     let mut released = handle.enqueue_release(finish("job")).unwrap();
     let first = h.next("route.account_observe").await;
     assert_eq!(first.params["event_id"], "job/finished");
@@ -283,11 +291,11 @@ async fn black_holed_finish_retries_bounded_attempts_and_retires_at_validity() {
         let handle = handle.clone();
         async move { handle.close().await }
     });
-    tick(RETRY_MS).await;
+    tick(REPORT_WAIT_MS).await;
     let second = h.next("route.account_observe").await;
     assert!(first.reply.is_closed());
     assert_eq!(second.params, first.params);
-    tick(RETRY_MS).await;
+    tick(REPORT_WAIT_MS).await;
     let third = h.next("route.account_observe").await;
     assert!(second.reply.is_closed());
     assert_eq!(third.params, first.params);
@@ -303,7 +311,7 @@ async fn black_holed_finish_retries_bounded_attempts_and_retires_at_validity() {
         .unwrap();
     released.await.unwrap();
     assert!(third.reply.is_closed());
-    tick(RETRY_MS).await;
+    tick(REPORT_WAIT_MS).await;
     h.no_requests();
 }
 
@@ -370,7 +378,7 @@ async fn speed_sample_drains_at_its_bound_without_describing_or_retrying() {
         let handle = handle.clone();
         async move { handle.close().await }
     });
-    tick(RETRY_MS - 1).await;
+    tick(REPORT_WAIT_MS - 1).await;
     assert!(!closing.is_finished());
     tick(1).await;
     assert!(sample.await.unwrap().is_err());
@@ -576,7 +584,8 @@ async fn a_finish_waits_for_the_reports_that_routing_cannot_take_yet() {
     };
     let mut h = Harness::new();
     let handle = h.handle();
-    h.grant(&handle, "job", 10_000, 10_000).await;
+    h.grant(&handle, "job", 4 * REPORT_WAIT_MS, 4 * REPORT_WAIT_MS)
+        .await;
     let started = observe(&handle, "started", ObserveKind::AdmissionStarted);
     h.next("route.account_observe").await.later(Some(1));
     assert!(started.await.unwrap().is_err());
@@ -608,7 +617,7 @@ async fn a_finish_waits_for_the_reports_that_routing_cannot_take_yet() {
                 continue;
             }
         }
-        tick(RETRY_MS).await;
+        tick(REPORT_WAIT_MS).await;
     }
     released.await.unwrap();
     closed_promptly(&handle).await;
@@ -631,4 +640,71 @@ async fn a_finish_waits_for_the_reports_that_routing_cannot_take_yet() {
     released.await.unwrap();
     closed_promptly(&handle).await;
     h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_names_another_account_key_or_pin_leaves_the_old_pin() {
+    let changes: [fn(&mut AccountForAnswer); 3] = [
+        |answer| answer.account.account_id = "account-b".into(),
+        |answer| answer.account.credential_id = "reference-b".into(),
+        |answer| answer.pin.id = "pin-b".into(),
+    ];
+    for change in changes {
+        let mut h = Harness::new();
+        let handle = h.handle();
+        h.grant(&handle, "job", 200, 200).await;
+        let held = handle.live_admission("job").await.unwrap();
+        tick(100).await;
+        let mut other = grant("job/renew/1", 2, 400, 400);
+        change(&mut other);
+        h.next("route.account_for").await.answer(&other);
+        tokio::task::yield_now().await;
+        assert_eq!(handle.live_admission("job").await.unwrap(), held);
+
+        // The next try uses a new number and still expects the old pin.
+        tick(RETRY_MS).await;
+        let renewal = h.next("route.account_for").await;
+        assert_eq!(renewal.params["admission_id"], "job/renew/2");
+        assert_eq!(
+            renewal.params["expected_pin"],
+            json!({"id":"pin-a", "generation":1})
+        );
+        renewal.answer(&grant("job/renew/2", 2, 400, 400));
+        tokio::task::yield_now().await;
+        let renewed = handle.live_admission("job").await.unwrap();
+        assert_eq!(renewed.pin.generation, 2);
+        assert_eq!(renewed.account, held.account);
+        let released = handle.enqueue_release(finish("job")).unwrap();
+        h.next("route.account_observe").await.accepted();
+        released.await.unwrap();
+        closed_promptly(&handle).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_served_job_is_reported_before_its_finish_only_when_the_route_offers_it() {
+    for (groups, reported) in [
+        (Some(vec!["account_observe_success".to_owned()]), true),
+        (Some(vec![]), false),
+        (None, false),
+    ] {
+        let mut h = Harness::new();
+        let handle = h.handle_offered(groups);
+        h.grant(&handle, "job", 200, 200).await;
+        handle.mark_served("job").await.unwrap();
+        let released = handle.enqueue_release(finish("job")).unwrap();
+        if reported {
+            let served = h.next("route.account_observe").await;
+            assert_eq!(served.params["event_id"], "job/served");
+            assert_eq!(served.params["served_account_id"], "account-a");
+            h.no_requests();
+            served.accepted();
+        }
+        let finished = h.next("route.account_observe").await;
+        assert_eq!(finished.params["event_id"], "job/finished");
+        finished.accepted();
+        released.await.unwrap();
+        closed_promptly(&handle).await;
+        h.no_requests();
+    }
 }

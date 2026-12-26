@@ -145,7 +145,7 @@ How long a provider request may take, in seconds. Default: 300.
 
 ### `/renewal_retry_ms`
 
-A long job keeps its permission from AI Model Routing by renewing it. If a renewal is refused, this is how soon it is tried again, in milliseconds. Default: 5000.
+A long job, call or dictation keeps its permission from AI Model Routing by renewing it. If a renewal is refused, this is how soon it is tried again, in milliseconds. The reports that a call or dictation sends to AI Model Routing use it too: each may take this long and is then sent again. Anything below 250 counts as 250. Default: 5000.
 
 ### `/pack_max_bytes`
 

@@ -12,7 +12,7 @@ use cortexkit_role_media::{
     jobs::{ImageInput, JobInput, StatusAnswer, StatusRequest, SubmitRequest},
 };
 use cortexkit_role_media_conformance::peers::RecordingRoutingPeer;
-use cortexkit_role_routing::observe::ObserveKind;
+use cortexkit_role_routing::{account::AccountMode, observe::ObserveKind};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -36,6 +36,11 @@ struct Peer {
     silent_start: AtomicBool,
     refused_start: Mutex<Option<Value>>,
     success: AtomicBool,
+    /// Every first admission is answered 20 ms late.
+    slow_for: AtomicBool,
+    granted: Mutex<Option<Value>>,
+    /// Answers renewals with the last grant, but with this value at this place.
+    other_renewal: Mutex<Option<(&'static str, &'static str)>>,
 }
 
 fn peer_error(body: Option<Value>) -> Refusal {
@@ -66,6 +71,15 @@ impl RoutingService for Peer {
         self.success.load(Ordering::Acquire)
     }
     async fn account_for(&self, request: AccountForRequest) -> Result<AccountForAnswer, Refusal> {
+        if request.mode() == AccountMode::Renew {
+            if let Some((place, value)) = *self.other_renewal.lock().unwrap() {
+                let mut answer = self.granted.lock().unwrap().clone().unwrap();
+                *answer.pointer_mut(place).unwrap() = json!(value);
+                return Ok(serde_json::from_value(answer).unwrap());
+            }
+        } else if self.slow_for.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let result = self
             .recording
             .call("route.account_for", serde_json::to_value(request).unwrap());
@@ -76,6 +90,7 @@ impl RoutingService for Peer {
             return Err(peer_error(None));
         }
         let answer = result.map_err(|error| peer_error(error.refusal))?;
+        *self.granted.lock().unwrap() = Some(answer.clone());
         Ok(serde_json::from_value(answer).unwrap())
     }
     async fn account_observe(
@@ -508,6 +523,7 @@ async fn overdue_renewal_at_startup_runs_once_and_not_on_second_restart() {
 #[tokio::test(start_paused = true)]
 async fn unanswered_finish_retries_same_event_after_two_restarts_and_marks_only_answered() {
     let mut f = Fixture::new(100);
+    f.peer.recording.set_admission_ttl_ms(4 * REPORT_WAIT_MS);
     let id = f.submit(false).await.unwrap();
     f.peer.silent_finish.store(true, Ordering::Release);
     let release = AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
@@ -527,11 +543,11 @@ async fn unanswered_finish_retries_same_event_after_two_restarts_and_marks_only_
     assert_eq!(f.peer.recording.calls(), before);
     f.restart().await;
     assert_eq!(f.peer.recording.calls(), before);
-    f.advance(100).await;
+    f.advance(REPORT_WAIT_MS).await;
     assert_eq!(f.peer.recording.calls().len(), 3);
     assert_eq!(f.row()["run_finished_answered"], false);
     f.peer.silent_finish.store(false, Ordering::Release);
-    f.advance(100).await;
+    f.advance(REPORT_WAIT_MS).await;
     assert_eq!(f.row()["run_finished_answered"], true);
     let calls = f.peer.recording.calls();
     assert_eq!(calls.len(), 4);
@@ -546,6 +562,7 @@ async fn unanswered_finish_retries_same_event_after_two_restarts_and_marks_only_
 #[tokio::test(start_paused = true)]
 async fn unanswered_finish_stops_at_pin_lapse_and_restart_does_not_resend() {
     let mut f = Fixture::new(500);
+    f.peer.recording.set_admission_ttl_ms(2 * REPORT_WAIT_MS);
     let id = f.submit(false).await.unwrap();
     f.peer.silent_finish.store(true, Ordering::Release);
     let _ = f
@@ -555,7 +572,7 @@ async fn unanswered_finish_stops_at_pin_lapse_and_restart_does_not_resend() {
                 .with_admission_id(format!("{id}/1")),
         )
         .await;
-    f.advance(1000).await;
+    f.advance(2 * REPORT_WAIT_MS).await;
     let calls = f.peer.recording.calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(f.row()["run_finished_answered"], false);
@@ -653,6 +670,7 @@ async fn refused_admission_expiring_during_downtime_keeps_routing_code() {
 #[tokio::test(start_paused = true)]
 async fn finish_retry_that_expired_during_downtime_is_dropped_on_both_restarts() {
     let mut f = Fixture::new(100);
+    f.peer.recording.set_admission_ttl_ms(REPORT_WAIT_MS + 1);
     let id = f.submit(false).await.unwrap();
     f.peer.silent_finish.store(true, Ordering::Release);
     let release = AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
@@ -661,7 +679,7 @@ async fn finish_retry_that_expired_during_downtime_is_dropped_on_both_restarts()
     let _ = f.routing.account_observe(release).await;
     let calls = f.peer.recording.calls();
     assert_eq!(calls.len(), 2);
-    f.peer.recording.advance_clock(1001);
+    f.peer.recording.advance_clock(REPORT_WAIT_MS + 1);
     f.restart().await;
     assert_eq!(f.peer.recording.calls(), calls);
     assert_eq!(f.routing.next_timer_ms().await.unwrap(), None);
@@ -685,7 +703,7 @@ async fn shutdown_joins_an_in_flight_call_before_replacement_recovery() {
     let shutdown = tokio::spawn(async move { routing.shutdown().await });
     tokio::task::yield_now().await;
     assert!(!shutdown.is_finished());
-    tokio::time::advance(std::time::Duration::from_millis(100)).await;
+    tokio::time::advance(ADMISSION_ANSWER).await;
     assert_eq!(
         admission.await.unwrap().unwrap_err().code,
         "routing_unavailable"
@@ -942,6 +960,7 @@ async fn lapse_rechecks_state_after_job_owner_already_delivered_release() {
 #[tokio::test(start_paused = true)]
 async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_restart() {
     let mut f = Fixture::new(100);
+    f.peer.recording.set_admission_ttl_ms(4 * REPORT_WAIT_MS);
     f.peer.success.store(true, Ordering::Release);
     let id = f.submit(false).await.unwrap();
     let admission = format!("{id}/1");
@@ -955,7 +974,7 @@ async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_
         AccountObserveRequest::new(format!("{admission}/finished"), ObserveKind::RunFinished)
             .with_admission_id(&admission);
     assert!(f.routing.account_observe(finish).await.is_err());
-    f.peer.recording.advance_clock(100);
+    f.peer.recording.advance_clock(REPORT_WAIT_MS);
     f.peer.silent_finish.store(false, Ordering::Release);
     f.restart().await;
     let facts: Vec<_> = f
@@ -981,6 +1000,7 @@ async fn served_verdict_is_durable_idempotent_and_precedes_retried_finish_after_
 #[tokio::test]
 async fn a_report_routing_cannot_take_yet_waits_over_a_restart_and_goes_before_the_finish() {
     let mut f = Fixture::new(100);
+    f.peer.recording.set_admission_ttl_ms(4 * REPORT_WAIT_MS);
     let id = f.submit(false).await.unwrap();
     let admission = format!("{id}/1");
     let report = |suffix: &str, kind| {
@@ -997,7 +1017,10 @@ async fn a_report_routing_cannot_take_yet_waits_over_a_restart_and_goes_before_t
         started.unwrap(),
         AccountObserveAnswer::Published { duplicate: false }
     );
-    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(100));
+    assert_eq!(
+        f.routing.next_timer_ms().await.unwrap(),
+        Some(REPORT_WAIT_MS)
+    );
     // The admission stays usable while its start report waits.
     f.routing.live_admission(&id).await.unwrap();
     let finish = report("finished", ObserveKind::RunFinished);
@@ -1016,7 +1039,7 @@ async fn a_report_routing_cannot_take_yet_waits_over_a_restart_and_goes_before_t
     assert_eq!(f.peer.recording.calls().len(), 2);
     f.restart().await;
     assert_eq!(f.peer.recording.calls().len(), 2);
-    f.advance(100).await;
+    f.advance(REPORT_WAIT_MS).await;
     let calls = f.peer.recording.calls();
     let ids: Vec<_> = calls[1..]
         .iter()
@@ -1171,4 +1194,233 @@ async fn an_admission_without_a_job_goes_once_its_release_is_settled() {
     f.peer.recording.advance_clock(DAY_MS);
     f.sweep().await;
     assert_eq!((f.count("jobs"), f.count("routing_admissions")), (0, 0));
+}
+
+#[tokio::test]
+async fn a_renewal_that_names_another_account_key_or_pin_leaves_the_old_pin() {
+    for (place, value) in [
+        ("/account/account_id", "another-account"),
+        ("/account/credential_id", "another-key"),
+        ("/pin/id", "another-pin"),
+    ] {
+        let f = Fixture::new(100);
+        let id = f.submit(false).await.unwrap();
+        let held = f.row()["answer"].clone();
+        *f.peer.other_renewal.lock().unwrap() = Some((place, value));
+        f.advance(500).await;
+        let row = f.row();
+        assert_eq!(row["answer"], held, "{place}");
+        assert_eq!(row["renewal_counter"], 1);
+        assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(600));
+
+        // The next try uses a new number and still expects the old pin.
+        *f.peer.other_renewal.lock().unwrap() = None;
+        f.advance(100).await;
+        let (_, renewal) = f.peer.recording.calls().pop().unwrap();
+        assert_eq!(renewal["admission_id"], format!("{id}/1/renew/2"));
+        assert_eq!(
+            renewal["expected_pin"],
+            json!({"id":held["pin"]["id"], "generation":held["pin"]["generation"]})
+        );
+        let row = f.row();
+        assert_eq!(row["answer"]["account"], held["account"]);
+        assert_eq!(row["answer"]["pin"]["admission_valid_until_ms"], 1600);
+    }
+
+    let f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    *f.peer.other_renewal.lock().unwrap() = Some(("/account/account_id", "another-account"));
+    f.advance(1000).await;
+    assert_eq!(
+        f.status(&id).await.failure.unwrap().code,
+        "admission_lapsed"
+    );
+    assert_eq!(f.row()["renewal_counter"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_first_admission_is_accepted_however_short_the_renewal_wait_is() {
+    let f = Fixture::new(0);
+    f.peer.slow_for.store(true, Ordering::Release);
+    let id = f.submit(false).await.unwrap();
+    f.routing.live_admission(&id).await.unwrap();
+}
+
+impl Fixture {
+    fn row_of(&self, job: &str) -> Value {
+        let state: String = self
+            .store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT state FROM routing_admissions WHERE job_id=?1",
+                [job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&state).unwrap()
+    }
+
+    /// Changes the saved record of an admission, so that a test can put two
+    /// of them into states that end up due at the same time.
+    fn rewrite(&self, admission: &str, change: impl FnOnce(&mut Value)) {
+        let store = self.store.lock().unwrap();
+        let state: String = store
+            .connection()
+            .query_row(
+                "SELECT state FROM routing_admissions WHERE admission_id=?1",
+                [admission],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut row = serde_json::from_str(&state).unwrap();
+        change(&mut row);
+        store
+            .connection()
+            .execute(
+                "UPDATE routing_admissions SET state=?2 WHERE admission_id=?1",
+                [admission, &row.to_string()],
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pass_with_nothing_due_reads_no_finished_admission() {
+    let f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    for n in 0..100 {
+        // These say that they are finished, but reading one of them fails.
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "INSERT INTO routing_admissions(admission_id,job_id,state) VALUES (?1,?2,?3)",
+                [
+                    format!("finished-{n}/1"),
+                    format!("finished-{n}"),
+                    r#"{"finish":{},"finish_due_ms":null}"#.to_owned(),
+                ],
+            )
+            .unwrap();
+    }
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(500));
+    f.routing.live_admission(&id).await.unwrap();
+    f.routing.mark_served(&format!("{id}/1")).await.unwrap();
+    f.advance(500).await;
+    assert_eq!(f.row_of(&id)["renewal_counter"], 1);
+}
+
+#[test]
+fn every_lookup_of_admissions_uses_an_index() {
+    let f = Fixture::new(100);
+    let store = f.store.lock().unwrap();
+    for query in service::QUERIES {
+        let mut statement = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        // The plan doesn't depend on the value, so an unbound one will do.
+        let mut rows = statement.raw_query();
+        while let Some(row) = rows.next().unwrap() {
+            let step: String = row.get(3).unwrap();
+            assert!(!step.starts_with("SCAN"), "{query}: {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_older_stores_admissions_keep_their_timers() {
+    let f = Fixture::new(100);
+    f.submit(false).await.unwrap();
+    let saved = f.row();
+    let with = |changes: Value| {
+        let mut row = saved.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        row
+    };
+    let finish = json!({"event_id":"finished", "kind":"run_finished"});
+    let mut store = Store::in_memory().unwrap();
+    store.migrate(&migrations()[..1]).unwrap();
+    let rows = [
+        ("open", saved.clone(), 0, Some(500)),
+        (
+            "without-renewal",
+            with(json!({"renew_at_ms":null})),
+            0,
+            Some(1000),
+        ),
+        (
+            "waiting-report",
+            with(json!({"started":true, "waiting_due_ms":70})),
+            0,
+            Some(70),
+        ),
+        (
+            "unanswered-finish",
+            with(json!({"finish":finish, "finish_due_ms":300, "waiting_due_ms":70})),
+            1,
+            Some(300),
+        ),
+        (
+            "finished",
+            with(json!({"finish":finish, "renew_at_ms":null})),
+            1,
+            None,
+        ),
+    ];
+    for (id, row, ..) in &rows {
+        store
+            .connection()
+            .execute(
+                "INSERT INTO routing_admissions(admission_id,job_id,state) VALUES (?1,?1,?2)",
+                [(*id).to_owned(), row.to_string()],
+            )
+            .unwrap();
+    }
+    store.migrate(migrations()).unwrap();
+    for (id, _, released, due) in rows {
+        let columns: (i64, Option<i64>) = store
+            .connection()
+            .query_row(
+                "SELECT released, due_ms FROM routing_admissions WHERE job_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(columns, (released, due), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn an_expiry_goes_before_a_renewal_that_is_due_at_the_same_time() {
+    let f = Fixture::new(100);
+    let mut ids = [
+        f.submit(false).await.unwrap(),
+        f.submit(false).await.unwrap(),
+    ];
+    ids.sort();
+    // The renewal would come first if only the ids decided.
+    let [renewing, expiring] = ids;
+    f.rewrite(&format!("{renewing}/1"), |row| {
+        row["renew_at_ms"] = json!(1000);
+        row["answer"]["pin"]["admission_valid_until_ms"] = json!(2000);
+    });
+    f.rewrite(&format!("{expiring}/1"), |row| {
+        row["renew_at_ms"] = Value::Null;
+    });
+    f.peer.recording.advance_clock(1000);
+    for expected in [
+        json!(format!("{expiring}/1")),
+        json!(format!("{renewing}/1/renew/1")),
+    ] {
+        f.routing.fire_timer(1000).await.unwrap();
+        let (_, call) = f.peer.recording.calls().pop().unwrap();
+        assert_eq!(call["admission_id"], expected);
+    }
 }

@@ -9,7 +9,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use colliculus_core::{clock::Clock, store::Store};
+use colliculus_core::{clock::Clock, routing::REPORT_WAIT_MS, store::Store};
 use colliculus_engines::engine::{
     fake::ScriptedEngine, ClassifiedOutcome, Engine, EngineFailure, EngineReport, EngineRequest,
 };
@@ -828,7 +828,7 @@ async fn engine_reports_follow_finalization_and_release_once_with_measured_wall_
 }
 
 #[tokio::test]
-async fn engine_reports_require_startup_group_and_a_started_remote_job() {
+async fn engine_reports_require_the_group_routing_offered_and_a_started_remote_job() {
     for (local, declared, refused) in [
         (true, true, false),
         (false, false, false),
@@ -855,7 +855,7 @@ async fn engine_reports_require_startup_group_and_a_started_remote_job() {
             },
         )
         .await;
-        // A later discovery change cannot opt an already-running instance in.
+        // A change at routing counts only once the describe is read again.
         fixture.routing_fake.declare_engine_measurements(true);
         let id = fixture.submit().await;
         fixture.settle().await;
@@ -963,6 +963,114 @@ async fn job_admitted_before_any_describe_fetches_one_and_sends_its_reports() {
     assert_eq!(reports[0].1["outcome"], "failed");
 }
 
+/// What routing offers changes while the module runs, or routing is down.
+#[derive(Clone)]
+struct ChangingOffer {
+    inner: RoutingPeerFake,
+    offered: Arc<Mutex<Option<Vec<String>>>>,
+}
+
+#[async_trait]
+impl crate::peers::PeerTransport for ChangingOffer {
+    async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, crate::peers::PeerError> {
+        if method != "role.describe" {
+            return crate::peers::PeerTransport::call(&self.inner, method, params).await;
+        }
+        let Some(offered) = self.offered.lock().unwrap().clone() else {
+            return Err(crate::peers::PeerError::Unavailable);
+        };
+        let mut describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false);
+        describe.capabilities = offered;
+        cortexkit_role_routing::wire::reply_body(&describe)
+            .map_err(|_| crate::peers::PeerError::InvalidReply)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_follow_what_routing_offers_and_outlast_a_failed_refresh() {
+    let engine = Arc::new(ScriptedEngine::new());
+    let offered = Arc::new(Mutex::new(Some(vec![])));
+    let mut client = None;
+    let fixture = Fixture::with_options(
+        engine.clone(),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            ..FixtureOptions::default()
+        },
+        |inner| {
+            inner.success_observations(true, FailureObservationBehavior::Answer);
+            inner.declare_engine_measurements(true);
+            let peer = crate::peers::RoutingClient::new(Arc::new(ChangingOffer {
+                inner,
+                offered: offered.clone(),
+            }));
+            client = Some(peer.clone());
+            peer
+        },
+    )
+    .await;
+    // The module refreshes this client every minute, not the services.
+    let client = client.unwrap();
+    let both = || {
+        Some(vec![
+            "account_observe_success".to_owned(),
+            "engine_reports".to_owned(),
+        ])
+    };
+    let mut reported = 0;
+    for (index, (offer, reports)) in [
+        (Some(vec![]), false),
+        (both(), true),
+        (None, true),
+        (Some(vec![]), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *offered.lock().unwrap() = offer;
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        client.refresh_capabilities().await;
+        engine.script_engine(
+            "fixture-model",
+            Script::new(vec![ScriptStep::Output(transcript("answer"))]),
+        );
+        let mut request = request();
+        request.client_job_id = format!("fixture-job-{index}");
+        let id = fixture
+            .services
+            .jobs
+            .submit("alice", request)
+            .await
+            .unwrap()
+            .job_id;
+        fixture.settle().await;
+        assert_eq!(fixture.status(&id).await.status.as_str(), "done");
+        if reports {
+            fixture.routing_fake.measurement_finished().await;
+        } else {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let calls = fixture.peer.calls();
+        let served = calls
+            .iter()
+            .any(|(_, body)| body["event_id"] == format!("{id}/1/served"));
+        assert_eq!(served, reports, "{index}");
+        reported += usize::from(reports);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "route.engine_report")
+                .count(),
+            reported,
+            "{index}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unanswered_engine_report_never_blocks_cancel_or_shutdown() {
     let engine = Arc::new(ScriptedEngine::new());
@@ -1046,10 +1154,7 @@ async fn unanswered_engine_report_times_out_without_touching_finished_job() {
     assert_eq!(fixture.status(&id).await.status.as_str(), "done");
     let entries = fixture.entries().await;
     assert_eq!(fixture.routing_fake.measurements_pending(), 1);
-    tokio::time::advance(std::time::Duration::from_millis(
-        Config::default().renewal_retry_ms,
-    ))
-    .await;
+    tokio::time::advance(std::time::Duration::from_millis(REPORT_WAIT_MS)).await;
     fixture.routing_fake.measurement_finished().await;
     assert_eq!(fixture.routing_fake.measurements_pending(), 0);
     assert_eq!(fixture.entries().await, entries);
@@ -2088,7 +2193,7 @@ fn observation_rows() -> Vec<(&'static str, ClassifiedOutcome, &'static str, Opt
 }
 
 #[tokio::test]
-async fn failure_observations_use_startup_groups_and_vendor_codes_at_nonzero_time() {
+async fn failure_observations_use_the_groups_last_described_and_vendor_codes_at_nonzero_time() {
     for groups in [
         vec!["observe_backoff", "observe_credential_refused"],
         vec!["observe_backoff"],
@@ -2114,7 +2219,7 @@ async fn failure_observations_use_startup_groups_and_vendor_codes_at_nonzero_tim
                 },
             )
             .await;
-            // Later capability changes are not authoritative until the next startup.
+            // A change at routing counts only once the describe is read again.
             *declared.lock().unwrap() = if groups.len() == 2 {
                 vec![]
             } else {
@@ -2245,7 +2350,6 @@ async fn refused_and_unanswered_failure_observations_retry_three_times_then_fini
 
 #[tokio::test]
 async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_not_retried() {
-    let retry_ms = 3_217;
     for behavior in [
         FailureObservationBehavior::Refuse,
         FailureObservationBehavior::NeverAnswer,
@@ -2259,7 +2363,8 @@ async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_
             engine.clone(),
             "openai",
             Config {
-                renewal_retry_ms: retry_ms,
+                // Reports don't follow the wait between renewals.
+                renewal_retry_ms: 3_217,
                 ..Config::default()
             },
             FixtureOptions {
@@ -2284,20 +2389,20 @@ async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_
             assert!(engine.engine_inputs("fixture-model").is_empty());
             assert_eq!(
                 fixture.services.jobs.next_timer_ms().await.unwrap(),
-                Some(retry_ms)
+                Some(REPORT_WAIT_MS)
             );
-            fixture.advance_jobs(retry_ms - 1).await;
+            fixture.advance_jobs(REPORT_WAIT_MS - 1).await;
             assert!(engine.engine_inputs("fixture-model").is_empty());
             assert_eq!(fixture.observations().len(), 1);
             fixture.advance_jobs(1).await;
             assert_eq!(
                 fixture.services.jobs.next_timer_ms().await.unwrap(),
-                Some(2 * retry_ms)
+                Some(2 * REPORT_WAIT_MS)
             );
-            fixture.advance_jobs(retry_ms - 1).await;
+            fixture.advance_jobs(REPORT_WAIT_MS - 1).await;
             assert_eq!(
                 fixture.services.jobs.next_timer_ms().await.unwrap(),
-                Some(2 * retry_ms)
+                Some(2 * REPORT_WAIT_MS)
             );
             fixture.advance_jobs(1).await;
         }
@@ -2312,7 +2417,7 @@ async fn refused_and_unanswered_lifecycle_observations_are_bounded_and_start_is_
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0]["event_id"], format!("{id}/1/started"));
         assert_eq!(observations[1]["event_id"], format!("{id}/1/finished"));
-        fixture.advance_jobs(10 * retry_ms).await;
+        fixture.advance_jobs(10 * REPORT_WAIT_MS).await;
         assert_eq!(
             fixture
                 .observations()

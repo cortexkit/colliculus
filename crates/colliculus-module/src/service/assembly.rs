@@ -212,7 +212,7 @@ fn assemble_services(
     };
     let jobs = Arc::new(ManagedJobs {
         jobs: (*lane.jobs).clone(),
-        runner: runner.clone(),
+        runner,
         routing: routing.clone(),
         settle_gate: AsyncMutex::new(()),
     });
@@ -226,11 +226,7 @@ fn assemble_services(
             jobs,
             usage,
             context,
-            routing: Arc::new(CoordinatedPeer {
-                upstream,
-                routing,
-                runner,
-            }),
+            routing: Arc::new(CoordinatedPeer { upstream, routing }),
             clock,
         },
         lane,
@@ -377,15 +373,12 @@ impl AdmissionWork for ManagedJobs {
 struct CoordinatedPeer {
     upstream: Arc<dyn RoutingPeer>,
     routing: Arc<Routing>,
-    runner: Arc<AttemptRunner>,
 }
 
 #[async_trait]
 impl RoutingPeer for CoordinatedPeer {
     async fn role_describe(&self) -> Result<RoleDescribe, Refusal> {
-        let answer = self.upstream.role_describe().await?;
-        self.runner.set_routing_groups(answer.capabilities.clone());
-        Ok(answer)
+        self.upstream.role_describe().await
     }
 }
 

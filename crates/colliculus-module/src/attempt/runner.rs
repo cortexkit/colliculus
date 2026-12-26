@@ -18,7 +18,7 @@ use colliculus_core::{
     jobs::{normalize_tool_image, JobOrigin, JobRunner, RunJob, ToolJobTask},
     objects::ObjectService,
     privacy::MediaRules,
-    routing::RoutingService,
+    routing::{RoutingService, REPORT_WAIT_MS},
     usage::UsageService,
 };
 use colliculus_engines::engine::{
@@ -58,24 +58,20 @@ pub struct RunnerServices {
     pub inventory: VaultInventory,
 }
 
-/// The groups held, or, when no describe has arrived yet, routing's answer
-/// asked for now and kept. A job reaches this only after routing admitted it,
-/// so routing is up and a report must not be skipped just because the
-/// describe asked for at startup had not landed. Empty only when routing
-/// gives no describe within `timeout`.
-async fn known_groups(
-    groups: &Mutex<Option<Vec<String>>>,
-    routing: &dyn RoutingService,
-    timeout: Duration,
-) -> Vec<String> {
-    let held = groups.lock().unwrap().clone();
-    if let Some(held) = held {
-        return held;
-    }
-    match tokio::time::timeout(timeout, routing.capability_groups()).await {
-        Ok(Some(fetched)) => groups.lock().unwrap().get_or_insert(fetched).clone(),
-        _ => Vec::new(),
-    }
+const REPORT_WAIT: Duration = Duration::from_millis(REPORT_WAIT_MS);
+
+/// The optional reports that routing takes now. The ordinary route answers
+/// from the describe its peer keeps current, and asks routing when it holds
+/// none yet: routing admitted the job, so it is up, and a report must not be
+/// skipped just because the describe asked for at startup had not landed. A
+/// tool call's route answers from the describe read when it was opened. Empty
+/// when neither gives an answer in time.
+async fn offered(routing: &dyn RoutingService) -> Vec<String> {
+    tokio::time::timeout(REPORT_WAIT, routing.capability_groups())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -369,10 +365,6 @@ pub struct AttemptRunner {
     catalog: Arc<CatalogService>,
     privacy: MediaRules,
     config: Config,
-    /// Routing's capability groups from the describe this instance holds;
-    /// `None` until one has arrived, which is not the same as routing lacking
-    /// every group.
-    groups: Arc<Mutex<Option<Vec<String>>>>,
     pending: Mutex<BTreeMap<String, Pending>>,
     progress: Arc<Progress>,
     // Jobs whose task Jobs has joined but whose progress is still kept, because
@@ -399,7 +391,6 @@ impl AttemptRunner {
             catalog,
             privacy: config.privacy.clone().into(),
             config,
-            groups: Arc::default(),
             pending: Mutex::default(),
             progress: Arc::default(),
             joined_jobs: Mutex::default(),
@@ -413,10 +404,6 @@ impl AttemptRunner {
     pub(crate) fn with_media_rules(mut self, rules: MediaRules) -> Self {
         self.privacy = rules;
         self
-    }
-
-    pub fn set_routing_groups(&self, groups: Vec<String>) {
-        *self.groups.lock().unwrap() = Some(groups);
     }
 
     pub fn stop(&self) {
@@ -580,11 +567,7 @@ impl AttemptRunner {
             // The scoped handle owns report timeouts and retries.
             return routing.account_observe(request).await.is_ok();
         }
-        let due = self
-            .services
-            .clock
-            .now_ms()
-            .saturating_add(self.config.renewal_retry_ms.max(1));
+        let due = self.services.clock.now_ms().saturating_add(REPORT_WAIT_MS);
         let result = tokio::select! {
             result = routing.account_observe(request) => result.is_ok(),
             _ = self.wait_until(id, due) => false,
@@ -667,22 +650,8 @@ impl AttemptRunner {
                 }
             }
         }
-        let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
         let tool = value.tool.as_ref();
-        let routing = self.routing(tool);
-        let groups = if tool.is_some() {
-            let held = self.groups.lock().unwrap().clone();
-            match held {
-                Some(groups) => groups,
-                None => tokio::time::timeout(timeout, routing.capability_groups())
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-            }
-        } else {
-            known_groups(&self.groups, routing, timeout).await
-        };
+        let groups = offered(self.routing(tool)).await;
         if !super::outcome::supports_account_failure(&groups, &request.kind) {
             return;
         }
@@ -788,14 +757,7 @@ impl AttemptRunner {
         let Some(decision) = &job.request.decision_id else {
             return;
         };
-        let held = self.groups.lock().unwrap().clone();
-        let tool = value.tool.as_ref();
-        if job.engine.local
-            || (tool.is_some() && held.is_none())
-            || held
-                .as_ref()
-                .is_some_and(|groups| !groups.iter().any(|group| group == "engine_reports"))
-        {
+        if job.engine.local {
             return;
         }
         {
@@ -823,10 +785,8 @@ impl AttemptRunner {
                 .wall_ms
                 .unwrap_or_else(|| finalized.finished_at_ms.saturating_sub(speed.started_at_ms)),
         );
-        let timeout = Duration::from_millis(self.config.renewal_retry_ms.max(1));
         let ordinary_routing = self.services.routing.clone();
-        let tool = tool.cloned();
-        let groups = self.groups.clone();
+        let tool = value.tool.clone();
         let mut reports = self.reports.lock().unwrap();
         while reports.try_join_next().is_some() {}
         if self.stopped.load(Ordering::Acquire) {
@@ -839,18 +799,17 @@ impl AttemptRunner {
                 Some(task) => task.call().routing(),
                 None => ordinary_routing.as_ref(),
             };
-            // With no describe held yet, the decision waits for one here, off
-            // the finish path, rather than reading its absence as a refusal.
-            if held.is_none()
-                && !known_groups(&groups, routing, timeout)
-                    .await
-                    .iter()
-                    .any(|group| group == "engine_reports")
+            // Asked here, off the finish path, because routing may have to
+            // describe itself first.
+            if !offered(routing)
+                .await
+                .iter()
+                .any(|group| group == "engine_reports")
             {
                 return;
             }
             if !matches!(
-                tokio::time::timeout(timeout, routing.engine_report(request)).await,
+                tokio::time::timeout(REPORT_WAIT, routing.engine_report(request)).await,
                 Ok(Ok(_))
             ) {
                 eprintln!("routing engine report was not acknowledged");

@@ -226,9 +226,10 @@ async fn served_batch_refused_or_unanswered_success_does_not_hold_finish() {
     ] {
         let f = fixture(true, behavior, None).await;
         let id = f.submit().await;
-        let start = tokio::time::Instant::now();
-        // The core coordinator's existing observation timeout is 100ms.
-        tokio::time::timeout(std::time::Duration::from_millis(101), async {
+        // Routing may take this long to answer the success report, and the
+        // finish waits no longer than that.
+        let limit = std::time::Duration::from_millis(REPORT_WAIT_MS + 1);
+        tokio::time::timeout(limit, async {
             loop {
                 f.settle().await;
                 if f.observations()
@@ -242,7 +243,6 @@ async fn served_batch_refused_or_unanswered_success_does_not_hold_finish() {
         })
         .await
         .unwrap();
-        assert!(start.elapsed() <= std::time::Duration::from_millis(100));
         assert_facts(&f.observations(), &id);
     }
 }

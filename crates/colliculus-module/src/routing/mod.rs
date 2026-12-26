@@ -77,7 +77,7 @@ impl ScopedRoutingHandle {
                 transport,
                 clock,
                 work,
-                retry_ms: renewal_retry_ms.max(1),
+                renewal_retry_ms: renewal_retry_ms.max(1),
                 observe_success: supports_success(&held_groups),
             },
         ));

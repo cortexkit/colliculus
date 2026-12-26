@@ -76,6 +76,8 @@ struct Scope {
     served: Mutex<Vec<String>>,
     observations: Mutex<Vec<AccountObserveRequest>>,
     releases: Mutex<Vec<AccountObserveRequest>>,
+    /// What routing said on the call's own route when it was opened.
+    groups: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -110,7 +112,7 @@ impl RoutingService for Scope {
         Ok(serde_json::from_value(json!({})).unwrap())
     }
     async fn capability_groups(&self) -> Option<Vec<String>> {
-        panic!("speed sampling must use only already-held groups")
+        self.groups.clone()
     }
 }
 
@@ -680,12 +682,12 @@ async fn tool_reports_use_the_call_scope_and_speed_keeps_the_job_association_ali
         adapter(valid_image()),
         Scope {
             speed: Some(Pause::default()),
+            groups: Some(vec!["engine_reports".into()]),
             ..Scope::default()
         },
         OutputStore::default(),
     )
     .await;
-    f.runner.set_routing_groups(vec!["engine_reports".into()]);
     let id = f.submit().await;
     f.settle().await;
     let speed = f.scope.speed.as_ref().unwrap();
@@ -713,11 +715,13 @@ async fn tool_reports_use_the_call_scope_and_speed_keeps_the_job_association_ali
 async fn tool_failure_observation_uses_the_call_scope_then_releases_once() {
     let f = Fixture::new(
         adapter(Err(classified(ClassifiedOutcome::RateLimited, "retry"))),
-        Scope::default(),
+        Scope {
+            groups: Some(vec!["observe_backoff".into()]),
+            ..Scope::default()
+        },
         OutputStore::default(),
     )
     .await;
-    f.runner.set_routing_groups(vec!["observe_backoff".into()]);
     f.submit().await;
     f.settle().await;
     let observed = f.scope.observations.lock().unwrap();

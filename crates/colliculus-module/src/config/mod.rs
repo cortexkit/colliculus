@@ -44,7 +44,16 @@ pub struct Config {
     pub interactive_max_s: u64,
     pub pack_max_bytes: usize,
     pub vendor_timeout_s: u64,
+    #[serde(deserialize_with = "read_renewal_retry_ms")]
     pub renewal_retry_ms: u64,
+}
+
+/// Settings saved with a shorter wait, 0 included, stay valid, but a refused
+/// renewal isn't sent again at once: that would only flood routing.
+const RENEWAL_RETRY_MIN_MS: u64 = 250;
+
+fn read_renewal_retry_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    u64::deserialize(deserializer).map(|ms| ms.max(RENEWAL_RETRY_MIN_MS))
 }
 
 fn carries_name_list(kind: &Kind) -> bool {

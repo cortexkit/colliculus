@@ -254,6 +254,32 @@ async fn a_failed_or_slow_card_write_neither_stops_nor_shortens_the_transcript_s
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_end_that_was_not_saved_is_saved_a_second_later_whatever_the_renewal_wait_is() {
+    let mut f = LiveFixture::new(BudgetFake::new([allow()]));
+    let calls = Arc::get_mut(&mut f.calls).unwrap();
+    calls.inputs.config.renewal_retry_ms = 600_000;
+    f.token(request(Some(OFFER))).await.unwrap();
+    let sql = |statement| {
+        let store = f.calls.inputs.store.lock().unwrap();
+        store.connection().execute_batch(statement).unwrap();
+    };
+    sql("CREATE TRIGGER fail_end BEFORE INSERT ON usage_entries BEGIN SELECT RAISE(ABORT, 'invented failure'); END;");
+    let end = spawn_end(&f, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(closes(&f), 1);
+    assert!(!end.is_finished());
+    assert_eq!(f.lane.in_use(), 1);
+    sql("DROP TRIGGER fail_end");
+    let answer = tokio::time::timeout(Duration::from_secs(1), end)
+        .await
+        .expect("the end waits for the store alone")
+        .unwrap();
+    assert_eq!(answer.failure, None);
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_call_without_a_word_leaves_neither_card_nor_message() {
     let f = joined().await;
     heard(&f, "  ", 0, 400);

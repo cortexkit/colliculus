@@ -4,7 +4,7 @@
 //! Voice and Media ended the call itself (the two waits run together). Then
 //! one committed end with its usage record, and the teardown.
 
-use super::{binding, end::EndTranscript, token::close, *};
+use super::{super::gemini::STORE_RETRY, binding, end::EndTranscript, token::close, *};
 use colliculus_core::realtime::{OpenaiLiveChange, OpenaiLiveEnd, OpenaiLiveUsage};
 use colliculus_engines::openai_live::{LiveConnection, LiveEvent, LiveUsage};
 use cortexkit_role_media::{
@@ -308,10 +308,7 @@ impl Calls {
                         code = "storage_unavailable",
                         "GPT-Live end not saved"
                     );
-                    tokio::time::sleep(Duration::from_millis(
-                        self.inputs.config.renewal_retry_ms.max(1),
-                    ))
-                    .await;
+                    tokio::time::sleep(STORE_RETRY).await;
                 }
             }
         };

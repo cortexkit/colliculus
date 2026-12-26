@@ -168,6 +168,44 @@ async fn paid_image_task_stores_output_usage_and_succeeds() {
 }
 
 #[tokio::test]
+async fn paid_task_reports_that_it_was_served_before_its_finish_if_its_own_route_offers_that() {
+    for offered in [true, false] {
+        let mut f = remote(Kind::Synthesize, "audio/wav", "rate.input.per_character");
+        f.fake.takes_served.store(offered, Ordering::SeqCst);
+        let audio = media("audio/wav", b"fixture sound").with_duration_ms(1_000);
+        run_paid(
+            &mut f,
+            json!({"action":"generate","kind":"speech","provider":PROVIDER,"model":MODEL,
+                "text":"Read this","voice":"fixture-voice"}),
+            JobOutput::Synthesize(SynthesizeOutput::new(audio)),
+        )
+        .await;
+        // The module-wide routing of this fixture refuses every call, so these
+        // came over the task's own route.
+        let kinds = || -> Vec<String> {
+            let observed = f.fake.observed.lock().unwrap();
+            observed
+                .iter()
+                .map(|report| report["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while kinds().last().is_none_or(|kind| kind != "run_finished") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let expected: &[&str] = if offered {
+            &["admission_started", "attempt", "run_finished"]
+        } else {
+            &["admission_started", "run_finished"]
+        };
+        assert_eq!(kinds(), expected);
+    }
+}
+
+#[tokio::test]
 async fn paid_task_runs_without_a_tracker_and_checks_again_when_it_appears() {
     let mut f = remote(Kind::Image, "image/png", "rate.output_image.per_image");
     f.fake.tracker_absent.store(true, Ordering::SeqCst);
