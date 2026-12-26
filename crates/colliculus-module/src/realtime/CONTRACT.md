@@ -604,6 +604,10 @@ whether it arrived, the voice is told "Delivery not confirmed." On Live 1 a `say
 event brings it, unless the agent has replied to the request meanwhile. On Duplex
 `check_replies` counts the request as not confirmed. A request that arrived stays
 "Passed on", also when its run can't be read afterwards.
+An `openai_live` call follows the same rule. Its voice is told by commentary on
+that request, once and as for a request that didn't get through, that it may not have
+reached the agent. A progress note counts as a reply, too. The request goes on holding
+off the end for silence, because the agent may still answer it.
 
 **End and recovery.** An end while pending commits its reason and cleanup
 duties, answers `ended` and writes no usage. A lapse before `call_started` is such

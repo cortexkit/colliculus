@@ -49,6 +49,11 @@ fn not_reached(agent: &str, no_room: bool) -> String {
     format!("That request didn't reach {agent}{why}. Please ask again later.")
 }
 
+/// Said after "Passed on" when it can't be found out whether the request arrived.
+fn not_certain(agent: &str) -> String {
+    format!("That request may not have reached {agent}. I can't tell for certain.")
+}
+
 pub(super) enum Lookup {
     Answer(String),
     NeedsFonso,
@@ -124,10 +129,10 @@ pub(super) fn hand_off(
     service.spawn(async move {
         let mut stop = delivery.live.stop.subscribe();
         let outcome = tokio::select! {
-            outcome = handoffs::deliver_openai_live(&delivery, send_id, &request.lines) => outcome,
+            outcome = handoffs::deliver_openai_live(&delivery, send_id.clone(), &request.lines) => outcome,
             _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => return,
         };
-        delivery.finished(outcome);
+        delivery.finished(&send_id, outcome);
     });
 }
 
@@ -191,11 +196,10 @@ impl Delivery {
     /// on, and the request holds off the end for silence until it is answered.
     /// `arrived` once the Fonso's session has it.
     pub(in crate::realtime::calls) fn accepted(&self, id: &str, arrived: bool) {
-        self.mark(if arrived {
-            Mark::Passed
-        } else {
-            Mark::NotConfirmed
-        });
+        // A later status that says less doesn't undo the arrival.
+        if arrived {
+            self.mark(Mark::Passed);
+        }
         self.live
             .passed_on
             .lock()
@@ -220,7 +224,8 @@ impl Delivery {
         self.live.passed_on.lock().unwrap().remove(&self.number);
     }
 
-    fn finished(&self, outcome: handoffs::Outcome) {
+    /// `send_id` is the id of the hand-off's first send.
+    fn finished(&self, send_id: &str, outcome: handoffs::Outcome) {
         match outcome {
             handoffs::Outcome::Failed | handoffs::Outcome::NotReached { .. } => {
                 self.mark(Mark::NotPassed);
@@ -239,7 +244,22 @@ impl Delivery {
             handoffs::Outcome::Unknown if !self.accepted.load(Ordering::Acquire) => {
                 self.append(false, NOT_CONFIRMED);
             }
-            _ => {}
+            handoffs::Outcome::Unknown => self.doubt(send_id),
+            handoffs::Outcome::Clean | handoffs::Outcome::Unobservable => {}
+        }
+    }
+
+    /// Tells the voice that a request it called passed on may not have arrived,
+    /// unless it is known to have. Any reply, a progress note too, proves that
+    /// the Fonso has it. The Fonso may still answer, so the request goes on
+    /// holding off the end for silence.
+    fn doubt(&self, send_id: &str) {
+        let arrived =
+            self.live.marks.lock().unwrap().get(&self.delegation_id) == Some(&Mark::Passed);
+        // Held until the line is queued, so no reply can be queued ahead of it.
+        let replies = self.live.replies.lock().unwrap();
+        if !arrived && !replies.count.contains_key(send_id) {
+            self.append(true, not_certain(&self.live.agent_name));
         }
     }
 

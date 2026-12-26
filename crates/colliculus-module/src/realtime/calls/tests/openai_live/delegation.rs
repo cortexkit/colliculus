@@ -686,6 +686,62 @@ async fn a_request_that_never_got_in_is_taken_back_and_not_repeated() {
     }
 }
 
+/// A call whose one request the runner took with `receipt`, so the voice said it
+/// was passed on. Asked again, the runner doesn't know what became of it.
+async fn passed_on_then_lost(receipt: RunnerReply) -> LiveFixture {
+    let f = LiveFixture::new(BudgetFake::new([allow()]));
+    script_describe(&f.runner, &["run_ops", "run_status"]);
+    let f = join(f).await;
+    f.runner
+        .script("session.fork_ask", vec![answer("NEEDS_FONSO")]);
+    f.runner.script("session.send", vec![receipt]);
+    let lost = json!({"state": "active", "run_id": "invented-run", "delivered": {"as": "unknown"}});
+    f.runner
+        .script("session.send_status", vec![RunnerReply::Answer(lost)]);
+    heard(&f, "please restart the build", 0, 1_000);
+    delegation(&f, "item_h", 1_000);
+    until(|| sent(&f) == [thinking(Some("item_h"), PASSED)]).await;
+    f
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_voice_is_told_once_when_a_request_it_passed_on_may_not_have_arrived() {
+    let f = passed_on_then_lost(receipt("pending")).await;
+    until(|| sent(&f).len() == 2).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let doubt = "That request may not have reached Aster. I can't tell for certain.";
+    assert_eq!(sent(&f)[1..], [commentary("item_h", doubt)]);
+    assert_eq!(runner_params(&f, "session.send").len(), 1);
+    f.calls.shutdown().await;
+
+    // One that arrived stays passed on, although its run can't be read.
+    let f = passed_on_then_lost(receipt("active")).await;
+    until(|| runner_params(&f, "session.send_status").len() == 1).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(sent(&f).len(), 1);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_from_the_fonso_proves_that_the_request_arrived() {
+    for (progress, text, said) in [
+        (true, "Working on it.", progressed("Working on it.")),
+        (false, "Restarted.", "Restarted.".to_owned()),
+    ] {
+        let f = passed_on_then_lost(receipt("pending")).await;
+        assert!(runner_params(&f, "session.send_status").is_empty());
+        let send_id = hand_off_send_id(CALL, PRINCIPAL, 1);
+        let outcome = f
+            .calls
+            .voice_reply(reply(&send_id, "key-1", progress, text));
+        assert_eq!(outcome, "accepted");
+        until(|| runner_params(&f, "session.send_status").len() == 1).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(sent(&f)[1..], [commentary("item_h", &said)]);
+        f.calls.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_rejected_answer_is_retried_once_in_halves_then_replaced_once() {
     let f = joined().await;
