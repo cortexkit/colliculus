@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    budget::{Approval, Attribution, Budget, CheckRefusal, KeyList, Owner, Unanswered},
+    budget::{Attribution, Budget, CheckRefusal, KeyList, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
     jobs::{EngineBinding, Jobs, LaneOptions},
     objects::Objects,
@@ -1526,7 +1526,11 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
             None,
         ),
     ] {
-        let f = Fixture::new(false, true, true, vec![verdict]);
+        let mut replies = vec![verdict];
+        if expected == "spend_check_unavailable" {
+            replies.extend(std::iter::repeat_with(|| Reply::Absent).take(6));
+        }
+        let f = Fixture::new(false, true, true, replies);
         let (error, answer) = f.image().await;
         let mut events = vec![
             "catalog",
@@ -1566,6 +1570,9 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
                 )
             );
             assert_eq!(f.rows(), i64::from(expected == "spend_check_unavailable"));
+            if expected == "spend_check_unavailable" {
+                events.extend(std::iter::repeat_n("media.verdict", 6));
+            }
             f.tick(86_400_000).await;
             assert_eq!(f.rows(), 0);
         }
@@ -1579,10 +1586,7 @@ async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
         false,
         true,
         true,
-        vec![
-            Reply::Withheld,
-            Verdict::allow_with_hold("replayed-hold", HOLD_ENDS_MS).into(),
-        ],
+        silence_then(Verdict::allow_with_hold("replayed-hold", HOLD_ENDS_MS).into()),
     );
     assert_eq!(
         f.image().await.0.as_deref(),
@@ -1597,24 +1601,19 @@ async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
         Some("task_not_found")
     );
     f.tick(29_999).await;
-    assert_eq!(f.fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 7);
     f.tick(30_000).await;
     assert_eq!(f.rows(), 0);
     let requests = f.fake.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests.len(), 8);
+    assert!(requests.iter().all(|request| request == &requests[0]));
     assert!(f.events().contains(&"release:replayed-hold".to_owned()));
     assert!(f.fake.opened.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
 async fn lost_first_ask_is_replayed_once_without_opening_work_or_releasing() {
-    let f = Fixture::new(
-        false,
-        true,
-        true,
-        vec![pending_without_card(), ask("replayed-card").into()],
-    );
+    let f = Fixture::new(false, true, true, silence_then(ask("replayed-card").into()));
     assert_eq!(
         f.image().await.0.as_deref(),
         Some("spend_check_unavailable")
@@ -1623,10 +1622,17 @@ async fn lost_first_ask_is_replayed_once_without_opening_work_or_releasing() {
     f.tick(60_000).await;
     assert_eq!(f.rows(), 0);
     let requests = f.fake.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests.len(), 8);
+    assert!(requests.iter().all(|request| request == &requests[0]));
     assert!(!f.events().iter().any(|e| e.starts_with("release:")));
     assert!(f.fake.opened.lock().unwrap().is_empty());
+}
+
+fn silence_then(reply: Reply) -> Vec<Reply> {
+    std::iter::repeat_with(|| Reply::Absent)
+        .take(7)
+        .chain([reply])
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -2082,10 +2088,7 @@ async fn a_card_filed_for_an_abandoned_request_is_taken_back() {
         false,
         true,
         true,
-        vec![
-            Reply::Withheld,
-            filed(ask("budget-abandoned"), "el_abandoned"),
-        ],
+        silence_then(filed(ask("budget-abandoned"), "el_abandoned")),
     );
     let (code, _) = f.image().await;
     assert_eq!(code.as_deref(), Some("spend_check_unavailable"));
@@ -2615,17 +2618,19 @@ async fn invalid_image_fields_never_spend() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stack_pending_still_refuses_and_stack_unanswered_still_proceeds_unchecked() {
+async fn silence_after_an_open_card_is_never_an_approval() {
     let f = Fixture::new(
         false,
         true,
         true,
-        vec![
+        [
             pending("stack-card").into(),
             pending("tool-card").into(),
             Reply::Withheld,
-            Reply::Withheld,
-        ],
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_with(|| Reply::Absent).take(13))
+        .collect(),
     );
     let stack = || Attribution::default().request("stack-request".into(), Some(250), None);
     let CheckRefusal::Limit(limit) = f.budget.check(stack()).await.unwrap_err() else {
@@ -2633,10 +2638,14 @@ async fn stack_pending_still_refuses_and_stack_unanswered_still_proceeds_uncheck
     };
     assert_eq!(limit.card_id.as_deref(), Some("stack-card"));
     assert_eq!(f.image().await.1["status"], "waiting_approval");
-    assert_eq!(
-        f.budget.check(stack()).await.unwrap(),
-        Approval::Unavailable
-    );
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        f.budget
+            .check_until(stack(), true, start + Duration::from_secs(60))
+            .await,
+        Err(CheckRefusal::CardUnanswered)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
     assert_eq!(
         f.image().await.0.as_deref(),
         Some("spend_check_unavailable")

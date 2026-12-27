@@ -9,6 +9,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
+use tokio::time::Instant;
 
 const MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -146,15 +147,23 @@ impl<'a> PendingKey<'a> {
         Ok(())
     }
 
-    /// Attempts with the same key have to come here one after the other. Otherwise two
-    /// of them could both use up one approval.
     pub async fn start_live(
         &self,
         store: &Mutex<Store>,
         clock: &dyn Clock,
         budget: &Budget,
         mut request: SpendCheck,
+        until: Instant,
     ) -> Result<LiveHold, Refusal> {
+        // Only requests that could share this approval wait for each other.
+        // The spend check keeps the same deadline even while taking its turn.
+        let turn = budget.serialize(format!(
+            "live:{}:{}:{:?}",
+            self.operation, self.principal, self.digest
+        ));
+        let _turn = tokio::time::timeout_at(until, turn)
+            .await
+            .map_err(|_| budget::refusal(&budget::CheckRefusal::Unavailable, clock.now_ms()))?;
         let retained = {
             let store = store.lock().map_err(|_| storage())?;
             expire(&store, clock.now_ms())?;
@@ -167,7 +176,7 @@ impl<'a> PendingKey<'a> {
             request.request_id = pending.request_id;
         }
         let (id, estimate) = (request.request_id.clone(), request.estimate);
-        let verdict = LiveHold::start(budget, request, had_pending).await;
+        let verdict = LiveHold::start_until(budget, request, had_pending, until).await;
         let store = store.lock().map_err(|_| storage())?;
         let now = clock.now_ms();
         if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {

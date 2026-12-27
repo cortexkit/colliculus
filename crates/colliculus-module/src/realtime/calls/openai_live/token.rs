@@ -117,16 +117,18 @@ impl Calls {
         target: &Target,
     ) -> Result<(Record, LiveStart), Refusal> {
         let request = &input.request;
-        let mut hold = self
-            .reserve_token_budget(
+        let mut hold = tokio::select! {
+            biased;
+            _ = input.caller_left() => return Err(unavailable()),
+            hold = self.reserve_token_budget(
                 principal,
                 request,
                 &input.attribution,
                 crate::budget::gpt_live_minute(&target.entry),
                 self.budget
                     .only_key(&target.provider, &target.account_provider),
-            )
-            .await?;
+            ) => hold?,
+        };
         let fork = match self.prepare_fork(&request.agent_id).await {
             Ok(fork) => fork,
             Err(error) => {
@@ -152,7 +154,7 @@ impl Calls {
                 tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
                     .await
                     .map_err(|_| part_unavailable())??;
-            self.check_paying_key(&mut hold, &admission).await?;
+            self.check_paying_key(&mut hold, &admission, input).await?;
             let now = self.now();
             let mut usage = UsageRecord::new(
                 record_id,

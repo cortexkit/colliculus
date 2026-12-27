@@ -144,7 +144,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         tracing::warn!(kind = ?error.kind(), "could not write the backup catalog");
     }
     trials::set_commit(crate::version::BUILD_GIT_SHA);
-    let mut store = Store::open(path).map_err(|_| internal_error("store unavailable"))?;
+    let mut store = Store::open(&path).map_err(|_| internal_error("store unavailable"))?;
     migrate(&mut store).map_err(|error| match error {
         UpgradeError::Newer(newer) => internal_error(&newer.to_string()),
         UpgradeError::Store(_) => internal_error("store migration failed"),
@@ -167,6 +167,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         options,
         bus: Arc::new(crate::peers::bus::BusSession::starting_at(started_ms)),
         store: Arc::new(Mutex::new(store)),
+        database: path,
         rows,
     };
     let result = serve_managed(manifest, module.clone(), launch).await;
@@ -183,6 +184,7 @@ struct Launch {
     options: CallOptions,
     bus: Arc<crate::peers::bus::BusSession>,
     store: Arc<Mutex<Store>>,
+    database: PathBuf,
     rows: Vec<EngineRow>,
 }
 
@@ -192,6 +194,8 @@ struct Bootstrap {
     options: CallOptions,
     bus: Arc<crate::peers::bus::BusSession>,
     store: Arc<Mutex<Store>>,
+    database: PathBuf,
+    catalog_changed: tokio::sync::watch::Receiver<()>,
     rows: Vec<EngineRow>,
     vault: Arc<ScopedVault>,
     catalog: Arc<CatalogService>,
@@ -205,6 +209,8 @@ struct Running {
     handler: Handler,
     routing: Arc<RoutingClient>,
     local_speech: Arc<LocalSpeech>,
+    budget: colliculus_core::budget::Budget,
+    catalog_changed: tokio::sync::watch::Receiver<()>,
 }
 
 impl Bootstrap {
@@ -217,6 +223,7 @@ impl Bootstrap {
             options,
             bus,
             store,
+            database,
             rows,
         } = launch;
         let consumer = Arc::new(
@@ -244,10 +251,12 @@ impl Bootstrap {
             .with_rows(&rows),
         );
         let publisher = Arc::new(LivePublisher::default());
+        let (catalog_signal, catalog_changed) = tokio::sync::watch::channel(());
         let local_speech = Arc::new(LocalSpeech::new(Arc::new(
             super::routing_transport::LocalAiTransport::with_consumer(
                 consumer.clone(),
                 options.clone(),
+                catalog_signal,
             ),
         )));
         let sets = Arc::new(
@@ -268,6 +277,8 @@ impl Bootstrap {
             options,
             bus,
             store,
+            database,
+            catalog_changed,
             rows,
             vault,
             catalog,
@@ -285,6 +296,8 @@ impl Bootstrap {
             options,
             bus,
             store,
+            database,
+            catalog_changed,
             rows,
             vault,
             catalog,
@@ -332,6 +345,7 @@ impl Bootstrap {
         let tracker = Arc::new(crate::context::UsageReaderCatalog(core.clone()));
         let budget =
             crate::budget::with_consumer(consumer.clone(), options.clone(), tracker.clone())
+                .with_limits_file(database)
                 .with_keys(Arc::new(sets.inventory.clone()));
         let (services, image_lane) = super::assembly::assemble_with_image_lane(
             AssemblyInputs {
@@ -399,7 +413,7 @@ impl Bootstrap {
                         config,
                         clock,
                         store: store.clone(),
-                        budget,
+                        budget: budget.clone(),
                         bindings: image_lane.bindings,
                         catalog: catalog.clone(),
                         context,
@@ -421,6 +435,8 @@ impl Bootstrap {
             handler,
             routing,
             local_speech: local_speech.clone(),
+            budget,
+            catalog_changed: catalog_changed.clone(),
         })
     }
 }
@@ -538,6 +554,14 @@ impl ManagedHandler {
 
 #[async_trait]
 impl ModuleHandler for ManagedHandler {
+    async fn on_draining_notice(&self, notice: subc_client_rs::DrainNotice) {
+        if !notice.accepting {
+            if let Some(running) = self.0.applied.get() {
+                running.budget.stop_waits();
+            }
+        }
+    }
+
     fn config_declaration(&self) -> Option<ConfigDeclareRequest> {
         Some(config::declaration(&self.0.config_home))
     }
@@ -742,13 +766,19 @@ async fn serve_managed(
                 error = module.cannot_start(&handle) => Err(error),
             }
         } => {
+            if let Some(running) = module.0.applied.get() {
+                running.budget.stop_waits();
+            }
             stop.stop();
             let _ = serving.await;
             result
         },
     };
     let drained = match module.0.applied.get() {
-        Some(running) => running.handler.shutdown().await,
+        Some(running) => {
+            running.budget.stop_waits();
+            running.handler.shutdown().await
+        }
         None => Ok(()),
     };
     result.and(drained)
@@ -764,9 +794,16 @@ async fn drive(registration: &Registration) -> Result<(), Refusal> {
             running.routing.refresh_capabilities().await;
         }
     };
+    let budgets = async {
+        let mut catalog_changed = running.catalog_changed.clone();
+        while catalog_changed.changed().await.is_ok() {
+            running.budget.catalog_changed().await;
+        }
+    };
     tokio::select! {
         result = running.handler.drive() => result,
         () = refresh => Ok(()),
+        () = budgets => Ok(()),
     }
 }
 

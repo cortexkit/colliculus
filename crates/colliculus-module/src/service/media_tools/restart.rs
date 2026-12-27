@@ -379,6 +379,9 @@ impl MediaTools {
     }
 
     fn held_until(&self, id: &str) -> u64 {
+        if self.checking.lock().unwrap().contains(id) {
+            return u64::MAX;
+        }
         self.holds().get(id).copied().unwrap_or_default()
     }
 

@@ -39,6 +39,7 @@ impl Calls {
             ttl_ms: crate::describe::EngineCatalog::from_engines(vec![])
                 .facts
                 .token_max_ttl_ms,
+            caller: None,
         };
         self.token_from_route(principal, input).await
     }
@@ -84,8 +85,7 @@ impl Calls {
         key: Option<String>,
     ) -> Result<Option<LiveHold>, Refusal> {
         Ok(if self.budget.enabled() {
-            // Two overlapping mints must not both consume one card approval.
-            let _gate = self.token_budget_gate.lock().await;
+            let until = tokio::time::Instant::now() + budget::LIVE_START_WAIT;
             let pending = PendingKey::live(
                 "realtime.token",
                 principal,
@@ -106,6 +106,7 @@ impl Calls {
                         self.inputs.clock.as_ref(),
                         &self.budget,
                         check,
+                        until,
                     )
                     .await?,
             )
@@ -121,9 +122,29 @@ impl Calls {
         &self,
         hold: &mut Option<LiveHold>,
         admission: &AccountForAnswer,
+        input: &claims::TokenInput,
     ) -> Result<(), Refusal> {
-        let Some(hold) = hold else { return Ok(()) };
-        let checked = hold.check_key(&admission.account.credential_id).await;
+        let remaining = admission
+            .pin
+            .admission_valid_until_ms
+            .saturating_sub(self.now());
+        let checked = tokio::select! {
+            biased;
+            _ = input.caller_left() => Err(budget::CheckRefusal::Unavailable),
+            result = tokio::time::timeout(Duration::from_millis(remaining), async {
+                match hold {
+                    Some(hold) => hold.check_key(&admission.account.credential_id).await,
+                    None => Ok(()),
+                }
+            }) => result.unwrap_or(Err(budget::CheckRefusal::Unavailable)),
+        };
+        let checked = checked.and_then(|()| {
+            if self.now() >= admission.pin.admission_valid_until_ms {
+                Err(budget::CheckRefusal::Unavailable)
+            } else {
+                Ok(())
+            }
+        });
         checked.map_err(|limit| {
             self.release(admission.clone());
             budget::refusal(&limit, self.now())

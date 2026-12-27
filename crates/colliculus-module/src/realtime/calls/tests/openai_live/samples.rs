@@ -8,7 +8,8 @@ use super::{
     token::{allow, request, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL},
 };
 use crate::budget::tests::{
-    astro_sample, contract_sample, error_frame, limit, sample, Fake as BudgetFake,
+    astro_sample, contract_sample, error_frame, limit, limits_none, sample, Answer,
+    Fake as BudgetFake,
 };
 use cortexkit_role_budget::{Period, Scope, SpendLimit, Verdict};
 
@@ -23,6 +24,90 @@ async fn refused_key(f: &LiveFixture, change: impl FnOnce()) -> Value {
             .await,
     );
     json!({"request":request,"frame":"error","answer":error})
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_call_start_waits_ten_seconds_but_a_gone_caller_stops_waiting() {
+    let budget = BudgetFake::new([Answer::Absent]).with_limits().stays_away();
+    let f = LiveFixture::new(budget.clone());
+    let started = tokio::time::Instant::now();
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.code, "spend_check_unavailable");
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    f.nothing_held();
+
+    let count = budget.asked().len();
+    let mut again = Box::pin(f.token(request(Some(OFFER))));
+    tokio::select! {
+        result = &mut again => panic!("expected a spending wait, got {result:?}"),
+        _ = budget.wait_for_calls(count + 1) => {},
+    }
+    drop(again);
+    budget.reply(allow());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(budget.asked().len(), count + 1);
+    assert!(f.record().is_none());
+    f.nothing_held();
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_call_starts_at_once_when_the_owner_said_no_limits() {
+    let budget = BudgetFake::new([limits_none()]).with_limits().stays_away();
+    let mut f = LiveFixture::new(budget.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sqlite");
+    let check =
+        colliculus_core::budget::Attribution::default().request("learn-none".into(), Some(1), None);
+    budget
+        .client()
+        .with_limits_file(&path)
+        .check(check)
+        .await
+        .unwrap();
+    Arc::get_mut(&mut f.calls).unwrap().budget = budget.client().with_limits_file(&path);
+    f.vendor.unchecked_start.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    f.token(request(Some(OFFER))).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(budget.asked().len(), 2);
+    assert!(f.record().is_some());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
+    let budget = BudgetFake::new([allow()]).with_limits().stays_away();
+    let f = LiveFixture::new(budget.clone());
+    *f.vendor.close_usage.lock().unwrap() = Some(colliculus_engines::openai_live::LiveUsage {
+        active_seconds: Some("18.75".into()),
+        paused_seconds: Some("0".into()),
+        seconds: Some("18.75".into()),
+    });
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    for (count, minute) in [(2, 1), (3, 2), (4, 3), (5, 4)] {
+        f.advance(60_000);
+        budget.wait_for_calls(count).await;
+        assert!(!f.record().unwrap().terminal, "ended at minute {minute}");
+        assert!(budget.releases.lock().unwrap().is_empty());
+    }
+    f.advance(60_000);
+    let ended = loop {
+        let event = watch.events.recv().await.unwrap();
+        if event.event_type == WatchType::Ended {
+            break event;
+        }
+    };
+    let failure = ended.failure.unwrap();
+    assert_eq!(failure.code, "spend_check_unavailable");
+    assert_eq!(failure.retry_after_ms, Some(5000));
+    let [usage] = <[_; 1]>::try_from(f.usage()).unwrap();
+    assert_eq!(usage.measurements[0].quantity, "18.75");
+    assert!(budget.asked()[1..]
+        .iter()
+        .all(|request| request["hold_id"] == HOLD));
+    f.calls.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

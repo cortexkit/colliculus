@@ -48,6 +48,17 @@ pub(crate) struct TokenInput {
     pub(crate) device: Option<UsageDevice>,
     pub(crate) attribution: Attribution,
     pub(crate) ttl_ms: Option<u64>,
+    pub(crate) caller: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl TokenInput {
+    pub(super) async fn caller_left(&self) {
+        if let Some(mut caller) = self.caller.clone() {
+            let _ = caller.changed().await;
+        } else {
+            std::future::pending().await
+        }
+    }
 }
 
 impl Calls {
@@ -67,13 +78,20 @@ impl Calls {
     pub(super) async fn claimed_token(
         self: &Arc<Self>,
         principal: &str,
-        input: TokenInput,
+        mut input: TokenInput,
     ) -> Result<TokenAnswer, Refusal> {
         let mut claim = self.claim(principal, &input.request.call_id);
         let (send, receive) = oneshot::channel();
-        // A dropped request must not abandon an admission or an in-flight create.
+        let (_caller, present) = tokio::sync::watch::channel(());
+        input.caller = Some(present);
+        // A dropped request ends the spending wait, but setup must still give
+        // back anything it already took before the caller left.
         self.spawn(async move {
-            claim.wait().await;
+            tokio::select! {
+                biased;
+                _ = input.caller_left() => return,
+                _ = claim.wait() => {},
+            }
             let _ = send.send(claim.service.issue_claimed(&claim.key.0, input).await);
         });
         receive.await.map_err(|_| unavailable())?

@@ -32,7 +32,7 @@ codes! {
     PrivacyLocalOnly => ("privacy_local_only", "This media must stay on your devices.", false),
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
     InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
-    SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker didn't answer, so this request couldn't be checked. Try again later. If the person has switched it off, they have to switch it on or remove it.", true),
+    SpendCheckUnavailable => ("spend_check_unavailable", budget::CHECK_UNAVAILABLE_MESSAGE, true),
     SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),
     KeyLimitReached => ("key_limit_reached", "The spending limit for the provider key that would pay for this was reached. Ask the person to raise it in Spending Tracker, or choose a model of another provider.", false),
     SpendUnsynced => ("spend_totals_unsynced", budget::UNSYNCED_SENTENCE, true),
@@ -85,13 +85,23 @@ impl Code {
     /// The refusal with this code, where it depends on the cause whether another
     /// try can succeed.
     pub(super) fn refusal(self, retryable: bool) -> ErrorBody {
-        ErrorBody::new(self.as_str(), self.message()).with_detail(json!({"retryable": retryable}))
+        let detail = if self == Self::SpendCheckUnavailable {
+            json!({"retryable": retryable, "class": "transient", "retry_after_ms": budget::CHECK_RETRY_MS})
+        } else {
+            json!({"retryable": retryable})
+        };
+        ErrorBody::new(self.as_str(), self.message()).with_detail(detail)
     }
 
     /// A job of a media task ends with this. A transient one of which nothing was
     /// sent is made again after a pause.
     pub(super) fn failure(self, class: RefusalClass) -> Failure {
-        Failure::new(self.as_str().into(), class, self.message().into())
+        let failure = Failure::new(self.as_str().into(), class, self.message().into());
+        if self == Self::SpendCheckUnavailable {
+            failure.with_retry_after_ms(budget::CHECK_RETRY_MS)
+        } else {
+            failure
+        }
     }
 
     pub(super) fn field(field: &str) -> ErrorBody {

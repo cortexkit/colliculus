@@ -1184,7 +1184,21 @@ impl AttemptRunner {
             // Only routing's answer tells which key pays, if there are several, and
             // that key may have a spending limit of its own.
             if let Some(check) = &job.key_check {
-                spend_allowed |= check.check(&live.account.credential_id).await?;
+                let remaining = live
+                    .pin
+                    .admission_valid_until_ms
+                    .saturating_sub(self.services.clock.now_ms());
+                spend_allowed |= tokio::time::timeout(
+                    Duration::from_millis(remaining),
+                    check.check(&live.account.credential_id),
+                )
+                .await
+                .map_err(|_| {
+                    colliculus_core::budget::unstarted_failure(
+                        &colliculus_core::budget::CheckRefusal::Unavailable,
+                        self.services.clock.now_ms(),
+                    )
+                })??;
             }
             let key = self
                 .read_key(job, &live.account.credential_id, &request.url)

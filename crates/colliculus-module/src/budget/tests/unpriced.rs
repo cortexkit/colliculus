@@ -205,7 +205,14 @@ async fn start(
     let key = PendingKey::live("fixture", "reader", None, "model").unwrap();
     let check = scope.request(colliculus_core::budget::mint_request_id(), minute, None);
     let clock: &dyn Clock = &SystemClock;
-    key.start_live(store, clock, client, check).await
+    key.start_live(
+        store,
+        clock,
+        client,
+        check,
+        tokio::time::Instant::now() + colliculus_core::budget::LIVE_START_WAIT,
+    )
+    .await
 }
 
 #[tokio::test]

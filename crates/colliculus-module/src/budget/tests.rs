@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     peers::PeerTransport,
-    service::routing_transport::{management_request, CapabilityDirectory},
+    service::routing_transport::{management_request, CapabilityDirectory, ResolvedProvider},
 };
 use colliculus_core::budget::{Approval, CheckRefusal, KeyList, SpendCheck};
 use cortexkit_role_budget::{
@@ -19,7 +19,9 @@ use std::{
 use tracing_subscriber::{layer::Context, prelude::*, Layer};
 
 mod media;
+mod outage;
 mod unpriced;
+pub(crate) use outage::none as limits_none;
 
 fn sample_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.1")
@@ -274,6 +276,7 @@ pub(crate) struct Fake {
     /// The estimate each open card was asked with, by request id.
     cards: Mutex<BTreeMap<String, Option<u64>>>,
     several_keys: AtomicBool,
+    stays_away: AtomicBool,
     requested: tokio::sync::Notify,
 }
 
@@ -288,6 +291,18 @@ impl CapabilityDirectory for Listing {
             .then(|| "fixture-tracker".into())
             .into_iter()
             .collect())
+    }
+
+    async fn provider(&self, _: &str) -> Result<ResolvedProvider, PeerError> {
+        Ok(ResolvedProvider {
+            id: "fixture-tracker".into(),
+            limits_known: self
+                .0
+                .capabilities
+                .lock()
+                .unwrap()
+                .contains(&LIMITS_KNOWN_CAPABILITY),
+        })
     }
 }
 
@@ -312,6 +327,23 @@ impl Fake {
     pub fn with_several_keys(self: Arc<Self>) -> Arc<Self> {
         self.several_keys.store(true, Ordering::Relaxed);
         self
+    }
+
+    pub fn with_limits(self: Arc<Self>) -> Arc<Self> {
+        self.capabilities
+            .lock()
+            .unwrap()
+            .push(LIMITS_KNOWN_CAPABILITY);
+        self
+    }
+
+    pub fn stays_away(self: Arc<Self>) -> Arc<Self> {
+        self.stays_away.store(true, Ordering::Relaxed);
+        self
+    }
+
+    pub fn reply(&self, answer: impl Into<Answer>) {
+        self.responses.lock().unwrap().push_back(answer.into());
     }
 
     pub fn client(self: &Arc<Self>) -> Budget {
@@ -395,6 +427,11 @@ impl PeerTransport for Fake {
                     .lock()
                     .unwrap()
                     .pop_front()
+                    .or_else(|| {
+                        self.stays_away
+                            .load(Ordering::Relaxed)
+                            .then_some(Answer::Absent)
+                    })
                     .expect("unexpected verdict call");
                 match next {
                     // The real owner wraps every answer under `result`.

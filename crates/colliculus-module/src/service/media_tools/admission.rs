@@ -1,15 +1,11 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
 use colliculus_core::{
-    budget::{Budget, Unanswered},
-    clock::Clock,
-    context::ContextService,
-    jobs::EngineBinding,
-    store::Store,
+    budget::Budget, clock::Clock, context::ContextService, jobs::EngineBinding, store::Store,
 };
 use cortexkit_role_agent_orchestrator::{
     ops::{AWAITED_WORK_OPEN, AWAITED_WORK_PROGRESS},
@@ -152,11 +148,25 @@ pub(in crate::service) struct MediaTools {
     pub(super) lane: Option<RunLane>,
     pub(super) actions: Arc<tokio::sync::Mutex<()>>,
     pub(super) step_retries: Mutex<HashMap<String, u64>>,
+    pub(super) checking: Mutex<HashSet<String>>,
     pub(super) looks: Mutex<HashMap<String, Look>>,
     /// The start of this program, or the last time the model catalog couldn't be
     /// trusted. After either, the engines are declared again one by one, so for a
     /// while an engine that is missing says nothing about the ones to come.
     pub(super) engines_from_ms: AtomicU64,
+}
+
+/// A durable checking row belongs to its caller until the caller finishes or
+/// leaves. After a restart there is no caller, so cleanup can take it over.
+struct Checking<'a> {
+    active: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+    }
 }
 
 pub(in crate::service) struct Inputs {
@@ -285,6 +295,7 @@ impl MediaTools {
             lane: None,
             actions: Default::default(),
             step_retries: Default::default(),
+            checking: Default::default(),
             looks: Default::default(),
         })
     }
@@ -531,7 +542,7 @@ impl MediaTools {
         };
         // Keep cleanup from racing admission between the durable Checking row
         // and the decision about whether the task can become visible.
-        let _action = tokio::select! {
+        let action = tokio::select! {
             biased;
             _ = cancelled.wait() => return Err(Code::TaskUnavailable.into()),
             action = timeout_at(deadline, self.actions.lock()) => action.map_err(|_| Code::TaskUnavailable)?,
@@ -539,23 +550,27 @@ impl MediaTools {
         let now = self.clock.now_ms();
         task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
         task.run.reconcile_until_ms = task.priced.then(|| now.saturating_add(RECONCILE_MAX_MS));
+        self.checking.lock().unwrap().insert(task.id.clone());
+        let _checking = Checking {
+            active: &self.checking,
+            id: task.id.clone(),
+        };
         self.tasks.insert(&task)?;
+        drop(action);
         let answer = match task.verdict_request.clone() {
             Some(request) => {
-                let answer = self.budget.media_verdict(request).await;
-                if let Err(unanswered) = &answer {
-                    if !matches!(unanswered, Unanswered::NotInstalled) {
-                        tracing::warn!(
-                            task_id = task.id,
-                            reason = unanswered.reason(),
-                            "the spending tracker gave no answer for a media request"
-                        );
-                    }
+                tokio::select! {
+                    biased;
+                    _ = cancelled.wait() => Answer::Unknown,
+                    answer = self.budget.media_verdict(request) => Answer::from(answer),
                 }
-                Answer::from(answer)
             }
             None => Answer::Allow(None, None),
         };
+        let _action = self.actions.lock().await;
+        // Opening the awaited-work item has its own short bound after a verdict,
+        // rather than using up its time while Spending Tracker is away.
+        let deadline = Instant::now() + PREFLIGHT;
         let visibility = match answer {
             Answer::Allow(hold, expires_at_ms) => {
                 task.hold_id = hold;
@@ -571,7 +586,9 @@ impl MediaTools {
                 return Err(code.into());
             }
             Answer::Unknown => {
-                task.end(Status::Unresolved, None, self.clock.now_ms());
+                let now = self.clock.now_ms();
+                task.end(Status::Unresolved, None, now);
+                task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
                 // The original Checking row also carries the request and retry
                 // deadline if the store cannot save this transition yet.
                 if let Err(code) = self.save_task(&mut task) {
@@ -826,7 +843,7 @@ impl MediaTools {
         if let Some(until) = task.run.reconcile_until_ms {
             if now < until {
                 let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
-                match Answer::from(self.budget.media_verdict(request).await) {
+                match Answer::from(self.budget.poll_media_verdict(request).await) {
                     Answer::Unknown => return Ok(()),
                     Answer::Allow(hold, _) => task.hold_id = hold,
                     // The caller was already told that the request failed.
@@ -884,7 +901,7 @@ impl MediaTools {
             }
         }
         let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
-        let answer = Answer::from(self.budget.media_verdict(request).await);
+        let answer = Answer::from(self.budget.poll_media_verdict(request).await);
         verdict::apply(self, task, answer).await
     }
 

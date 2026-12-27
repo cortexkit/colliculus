@@ -1,6 +1,7 @@
 use super::*;
 use crate::budget::tests::{
-    assert_unpriced, astro_sample, forget_price, key_limit, limit, sample, unsynced, Answer, Fake,
+    assert_unpriced, astro_sample, forget_price, key_limit, limit, limits_none, sample, unsynced,
+    Answer, Fake,
 };
 use cortexkit_role_budget::Verdict;
 
@@ -49,21 +50,106 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
 
 #[tokio::test(start_paused = true)]
 async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
-    let fake = Fake::new([Verdict::Refuse { limit: limit() }]);
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let clock = Arc::new(TestClock(AtomicU64::new(1000)));
     let f = Fixture::with_budget(clock, fake.client());
-    let other_asks = f.streams.budget_gate.lock().await;
-    let mut call = f
+    let mut first = f
         .streams
         .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    fake.wait_for_calls(1).await;
+    let mut request = f.request();
+    request.stream_id = "overlapping-dictation".into();
+    let mut call = f
+        .streams
+        .open("direct", request, &f.lane, Attribution::default())
         .unwrap();
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    assert!(fake.asked().is_empty());
-    drop(other_asks);
-    assert!((&mut call.answer).await.unwrap().is_err());
     assert_eq!(fake.asked().len(), 1);
+    fake.reply(Verdict::Pending {
+        limit: limit(),
+        card_id: "one-card".into(),
+    });
+    fake.reply(Verdict::Refuse { limit: limit() });
+    assert!((&mut first.answer).await.unwrap().is_err());
+    assert!((&mut call.answer).await.unwrap().is_err());
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked
+        .iter()
+        .all(|request| request["request_id"] == asked[0]["request_id"]));
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_dictation_goes_on_when_the_owner_said_no_limits() {
+    let fake = Fake::new([limits_none()]).with_limits().stays_away();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sqlite");
+    let client = fake.client().with_limits_file(&path);
+    let check = Attribution::default().request("learn-none".into(), Some(1), None);
+    client.check(check).await.unwrap();
+    drop(client);
+    let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+    let f = Fixture::with_budget(clock, fake.client().with_limits_file(&path));
+    let now = tokio::time::Instant::now();
+    let mut call = f.open().await;
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_dictation_ends_at_five_minutes_with_its_usage_and_one_hold() {
+    let fake = Fake::new([Verdict::allow_with_hold("stream-hold", 500_000)])
+        .with_limits()
+        .stays_away();
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock.clone(), fake.client());
+    let mut call = f.open().await;
+    f.usage();
+    f.final_text();
+    assert!(matches!(
+        call.events.recv().await.unwrap(),
+        StreamEvent::Final { .. }
+    ));
+    for (count, minute) in [(2, 1), (3, 2), (4, 3), (5, 4)] {
+        clock.0.store(1_000 + minute * 60_000, Ordering::SeqCst);
+        fake.wait_for_calls(count).await;
+        assert!(fake.releases.lock().unwrap().is_empty());
+        assert!(matches!(
+            call.answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    clock.0.store(301_000, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), f.adapter.input_ended.notified())
+        .await
+        .unwrap();
+    f.finish();
+    let StreamAnswer::Failure(ended) = (&mut call.answer).await.unwrap().unwrap() else {
+        panic!("expected a terminal spending failure");
+    };
+    assert_eq!(ended.failure.code, "spend_check_unavailable");
+    assert_eq!(ended.failure.retry_after_ms, Some(5000));
+    assert_eq!(ended.segments[0].text, "a final");
+    assert_eq!(ended.causes.unwrap()[0]["code"], "spending_not_checked");
+    let record = f
+        .streams
+        .store
+        .stream("direct", "invented-stream")
+        .unwrap()
+        .unwrap()
+        .usage;
+    assert_eq!(record.measurements[0].quantity, "1.25");
+    assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
     f.streams.shutdown().await;
 }
 

@@ -150,9 +150,11 @@ impl Calls {
             .clone()
             .ok_or_else(|| tokens::availability("no_catalog"))?;
         let key = self.budget.only_key(provider, &declared.account_provider);
-        let mut hold = self
-            .reserve_gemini_budget(principal, model, request, &input.attribution, &entry, key)
-            .await?;
+        let mut hold = tokio::select! {
+            biased;
+            _ = input.caller_left() => return Err(unavailable()),
+            hold = self.reserve_gemini_budget(principal, model, request, &input.attribution, &entry, key) => hold?,
+        };
         let fork = match self.prepare_fork(&request.agent_id).await {
             Ok(fork) => fork,
             Err(error) => {
@@ -182,7 +184,7 @@ impl Calls {
                 tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
                     .await
                     .map_err(|_| part_unavailable())??;
-            self.check_paying_key(&mut hold, &admission).await?;
+            self.check_paying_key(&mut hold, &admission, input).await?;
             let now = self.now();
             let mut usage = UsageRecord::new(
                 record_id,

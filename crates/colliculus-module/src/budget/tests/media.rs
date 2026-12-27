@@ -101,6 +101,7 @@ async fn order_without_a_provider(
         transport: connect(),
         media: Some(connect()),
         presence: Arc::new(UsageReaderCatalog(Arc::new(lists))),
+        consumer: None,
     }));
     let request = VerdictRequest::new("fixture-order", cortexkit_role_budget::Kind::Media, 10)
         .with_agent_id("fixture-agent")
@@ -111,7 +112,7 @@ async fn order_without_a_provider(
             "fixture-model",
             "one image",
         ));
-    budget.media_verdict(request).await.unwrap_err()
+    budget.poll_media_verdict(request).await.unwrap_err()
 }
 
 #[tokio::test]

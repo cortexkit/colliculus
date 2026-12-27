@@ -744,6 +744,78 @@ async fn prefrontal_head_routes_call_no_one_without_one_verified_provider() {
 }
 
 #[tokio::test]
+async fn spend_outage_only_the_two_budget_routes_advertise_limits_known() {
+    use crate::{
+        context::{SubcContextInputs, UsageReaderCatalog},
+        peers::PeerTransport,
+        service::routing_transport::RoutingTransport,
+    };
+    use colliculus_core::budget::{Approval, Attribution};
+    use cortexkit_role_budget::{Kind, MediaKind, MediaSpend, MediaUse, VerdictRequest};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+
+    let daemon = Daemon::new().await;
+    let (consumer, accepted) = tokio::join!(
+        SubcConsumer::connect(&daemon.path, ConsumerOptions::default()),
+        daemon.accept()
+    );
+    let consumer = Arc::new(consumer.unwrap());
+    let (mut socket, _) = accepted;
+    let options = CallOptions::default();
+    let presence = Arc::new(UsageReaderCatalog(Arc::new(SubcContextInputs::new(
+        consumer.clone(),
+        options.clone(),
+        Duration::from_secs(1),
+    ))));
+    let budget = crate::budget::with_consumer(consumer.clone(), options.clone(), presence);
+    let routing = RoutingTransport::with_consumer(consumer.clone(), options.clone());
+    assert!(options.consumer_capabilities().is_empty());
+    let mut task = tokio::spawn(async move {
+        let stack = Attribution::default().request("fixture-batch".into(), Some(10), None);
+        assert_eq!(budget.check(stack).await.unwrap(), Approval::Allowed(None));
+        let strict = VerdictRequest::new("fixture-order", Kind::Media, 10)
+            .with_agent_id("fixture-agent")
+            .with_media(MediaSpend::new(
+                MediaKind::Image,
+                MediaUse::Alfonso,
+                "fixture-provider",
+                "fixture-model",
+                "one image",
+            ));
+        budget.media_verdict(strict).await.unwrap();
+        routing.call("role.describe", json!({})).await.unwrap();
+    });
+    let mut opens = Vec::new();
+    loop {
+        tokio::select! {
+            frame = read_frame(&mut socket) => {
+                let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                let reply = match body["op"].as_str() {
+                    Some("catalog.list") => json!({"op":"catalog.list", "generation":1, "catalog_complete":true, "subc_ops":[], "modules":[
+                        {"module_id":"fixture-owner", "roles":[], "control_ops":[], "nonce_verified":true, "capabilities":{"provides":["budget/v1","budget-media/v1","budget-limits-known/v1"]}},
+                        {"module_id":"fixture-router", "roles":[], "control_ops":[], "nonce_verified":true, "capabilities":{"provides":["routing/v1"]}}
+                    ]}),
+                    Some("route.open") => {
+                        let module = body["target"]["module_id"].as_str().unwrap();
+                        let expected = if module == "fixture-owner" { "limits-known/v1" } else { "causes/v1" };
+                        assert_eq!(body["consumer_capabilities"], json!([expected]));
+                        opens.push(module.to_owned());
+                        json!({"op":"route.open","route_channel":30 + opens.len(),"route_epoch":1})
+                    },
+                    None if body["method"] == "budget.verdict" => json!({"result":{"decision":"allow","limits":"none"}}),
+                    None if body["method"] == "role.describe" => json!({"result":{}}),
+                    _ => panic!("unexpected request: {body}"),
+                };
+                write_frame(&mut socket, FrameType::Response, frame.header.channel, frame.header.corr, reply).await;
+            }
+            done = &mut task => { done.unwrap(); break; }
+        }
+    }
+    assert_eq!(opens, ["fixture-owner", "fixture-owner", "fixture-router"]);
+    consumer.close().await;
+}
+
+#[tokio::test]
 async fn routing_found_by_capability_opens_cold_routes_and_a_gone_module_is_looked_up_again() {
     use crate::{peers::PeerTransport, service::routing_transport::RoutingTransport};
     use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};

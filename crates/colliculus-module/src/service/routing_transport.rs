@@ -15,7 +15,10 @@ use subc_client_rs::{
     CatalogEntry,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 
 /// Routing is whichever module declares this capability, never a module id.
 /// The routing module has been renamed once already; finding it in the catalog
@@ -71,6 +74,15 @@ fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<Str
 pub(crate) trait CapabilityDirectory: Send + Sync {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError>;
 
+    async fn provider(&self, capability: &str) -> Result<ResolvedProvider, PeerError> {
+        let [id] = <[String; 1]>::try_from(self.modules(capability).await?)
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(ResolvedProvider {
+            id,
+            limits_known: false,
+        })
+    }
+
     /// An installed provider may not yet be a candidate for opening a route.
     async fn installed(&self, _capability: &str) -> Result<bool, PeerError> {
         Err(PeerError::Unavailable)
@@ -104,6 +116,22 @@ impl CapabilityDirectory for DaemonCatalog {
             self.snapshot().await?.entries,
             capability,
         ))
+    }
+
+    async fn provider(&self, capability: &str) -> Result<ResolvedProvider, PeerError> {
+        let snapshot = self.snapshot().await?;
+        let mut providers = snapshot.entries.into_iter().filter(|module| {
+            module.is_running() && module.nonce_verified && declares(module, capability)
+        });
+        let provider = providers.next().ok_or(PeerError::Unavailable)?;
+        if providers.next().is_some() {
+            return Err(PeerError::Unavailable);
+        }
+        let limits_known = declares(&provider, cortexkit_role_budget::LIMITS_KNOWN_CAPABILITY);
+        Ok(ResolvedProvider {
+            id: provider.module_id,
+            limits_known,
+        })
     }
 
     async fn installed(&self, capability: &str) -> Result<bool, PeerError> {
@@ -324,8 +352,14 @@ pub(crate) struct CapabilityTransport {
     directory: Arc<dyn CapabilityDirectory>,
     route: Arc<dyn RouteAttempt>,
     /// Cleared when route open says the module is gone, so discovery runs again.
-    resolved: Mutex<Option<String>>,
+    resolved: Mutex<Option<ResolvedProvider>>,
     deadline: Duration,
+}
+
+#[derive(Clone)]
+pub(crate) struct ResolvedProvider {
+    pub(crate) id: String,
+    pub(crate) limits_known: bool,
 }
 
 impl CapabilityTransport {
@@ -339,26 +373,20 @@ impl CapabilityTransport {
     }
 
     /// The provider's module id, from the cache or else the catalog.
-    async fn provider(&self) -> Result<String, PeerError> {
-        if let Some(module_id) = self.resolved.lock().unwrap().clone() {
-            return Ok(module_id);
+    async fn provider(&self) -> Result<ResolvedProvider, PeerError> {
+        if let Some(provider) = self.resolved.lock().unwrap().clone() {
+            return Ok(provider);
         }
-        match <[String; 1]>::try_from(self.directory.modules(self.capability).await?) {
-            Ok([module_id]) => {
-                *self.resolved.lock().unwrap() = Some(module_id.clone());
-                Ok(module_id)
-            }
-            // None registered (provider restarting) or two at once (a swap in
-            // progress): neither may be guessed at, so wait for one provider.
-            Err(_) => Err(PeerError::Unavailable),
-        }
+        let provider = self.directory.provider(self.capability).await?;
+        *self.resolved.lock().unwrap() = Some(provider.clone());
+        Ok(provider)
     }
 
     /// Finds the provider and opens its route without the call deadline, so a
     /// tightly bounded call later finds both ready.
     pub(crate) async fn warm(&self, timeout: Duration) {
-        if let Ok(module_id) = self.provider().await {
-            self.route.open(&module_id, timeout).await;
+        if let Ok(provider) = self.provider().await {
+            self.route.open(&provider.id, timeout).await;
         }
     }
 
@@ -370,32 +398,62 @@ impl CapabilityTransport {
         method: &str,
         params: Value,
     ) -> Result<Option<Vec<u8>>, PeerError> {
-        let module_id = loop {
-            let module_id = self.provider().await?;
+        self.call_requiring_with_limits(capability, method, params)
+            .await
+            .map(|reply| reply.map(|(body, _)| body))
+    }
+
+    pub(crate) async fn call_requiring_with_limits(
+        &self,
+        capability: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<(Vec<u8>, bool)>, PeerError> {
+        let provider = loop {
+            let provider = self.provider().await?;
             if self
                 .directory
                 .modules(capability)
                 .await?
-                .contains(&module_id)
+                .contains(&provider.id)
             {
-                break module_id;
+                break provider;
             }
             // An owner that stopped, or was replaced under another module id,
             // isn't listed either. Look the owner up again to tell those apart
             // from one that is running without the capability.
-            self.resolved.lock().unwrap().take_if(|id| *id == module_id);
-            if self.provider().await? == module_id {
+            self.forget(&provider.id);
+            if self.provider().await?.id == provider.id {
                 return Ok(None);
             }
         };
-        match self.route.call(&module_id, method, params).await {
-            Ok(answer) => Ok(Some(answer)),
+        match self.route.call(&provider.id, method, params).await {
+            Ok(answer) => Ok(Some((answer, provider.limits_known))),
             Err(RouteError::Open(body)) => {
-                self.resolved.lock().unwrap().take_if(|id| *id == module_id);
+                self.forget(&provider.id);
                 Err(PeerError::Refused(body))
             }
             Err(RouteError::Final(error)) => Err(error),
         }
+    }
+
+    fn forget(&self, id: &str) {
+        self.resolved
+            .lock()
+            .unwrap()
+            .take_if(|provider| provider.id == id);
+    }
+
+    pub(crate) fn rediscover(&self) {
+        self.resolved.lock().unwrap().take();
+    }
+
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(crate) async fn lists(&self, capability: &str) -> bool {
+        self.directory
+            .modules(capability)
+            .await
+            .is_ok_and(|entries| !entries.is_empty())
     }
 
     pub(crate) fn with_consumer(
@@ -459,18 +517,15 @@ impl CapabilityTransport {
 
     /// One attempt: find the provider (from the cache or the catalog), then call it.
     async fn attempt(&self, method: &str, params: &Value) -> Attempt {
-        let module_id = match self.provider().await {
-            Ok(module_id) => module_id,
+        let provider = match self.provider().await {
+            Ok(provider) => provider,
             Err(error) => return Attempt::Retry(error),
         };
-        match self.route.call(&module_id, method, params.clone()).await {
-            Ok(answer) => Attempt::Done(Ok(answer)),
+        match self.route.call(&provider.id, method, params.clone()).await {
+            Ok(answer) => Attempt::Done(Ok((answer, provider.limits_known))),
             Err(RouteError::Open(value)) => match value["code"].as_str() {
                 Some("unknown_module" | "target_unavailable") => {
-                    self.resolved
-                        .lock()
-                        .unwrap()
-                        .take_if(|resolved| *resolved == module_id);
+                    self.forget(&provider.id);
                     Attempt::Retry(PeerError::Refused(value))
                 }
                 Some("module_warming") => Attempt::Retry(PeerError::Refused(value)),
@@ -482,13 +537,25 @@ impl CapabilityTransport {
 }
 
 enum Attempt {
-    Done(Result<Vec<u8>, PeerError>),
+    Done(Result<(Vec<u8>, bool), PeerError>),
     Retry(PeerError),
 }
 
 #[async_trait]
 impl PeerTransport for CapabilityTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        self.call_with_limits(method, params)
+            .await
+            .map(|(body, _)| body)
+    }
+}
+
+impl CapabilityTransport {
+    pub(crate) async fn call_with_limits(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Vec<u8>, bool), PeerError> {
         let until = Instant::now() + self.deadline;
         let mut delay = Duration::from_millis(100);
         let mut last = PeerError::Unavailable;
@@ -541,10 +608,15 @@ impl PeerTransport for RoutingTransport {
 pub(super) struct LocalAiTransport {
     calls: CapabilityTransport,
     catalog: DaemonCatalog,
+    catalog_changed: watch::Sender<()>,
 }
 
 impl LocalAiTransport {
-    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+    pub(super) fn with_consumer(
+        consumer: Arc<SubcConsumer>,
+        options: CallOptions,
+        catalog_changed: watch::Sender<()>,
+    ) -> Self {
         let deadline = options.route_retry_deadline.min(options.timeout);
         Self {
             calls: CapabilityTransport::new(
@@ -555,6 +627,7 @@ impl LocalAiTransport {
                 deadline,
             ),
             catalog: DaemonCatalog(consumer),
+            catalog_changed,
         }
     }
 }
@@ -578,6 +651,7 @@ impl LocalSpeechPeer for LocalAiTransport {
             if let Ok(mut generations) = self.catalog.0.catalog_watch().await {
                 while let Ok(Some(_)) = generations.next().await {
                     changed.notify_one();
+                    self.catalog_changed.send_replace(());
                 }
             }
             tokio::time::sleep(WATCH_RETRY).await;

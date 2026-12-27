@@ -109,7 +109,7 @@ async fn assert_blocked(jobs: &Jobs) {
     assert_eq!(error.detail.members["card_id"], "fixture-card");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn silence_after_an_open_card_approves_nothing_and_the_approval_still_counts() {
     let f = Fixture::new(LaneOptions::default(), false);
     let dir = tempfile::tempdir().unwrap();

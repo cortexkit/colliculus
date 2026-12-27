@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     budget::tests::{
         assert_unpriced, astro_sample, audio_pricing, error_frame, forget_price, key_limit, limit,
-        sample, unsynced, Answer, Fake,
+        limits_none, sample, unsynced, Answer, Fake,
     },
     peers::fake::VaultListReply,
     vault::InventorySnapshot,
@@ -10,6 +10,14 @@ use crate::{
 use cortexkit_role_budget::Verdict;
 
 async fn fixture(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>, local: bool) -> Fixture {
+    fixture_with_budget(engine, fake.client(), local).await
+}
+
+async fn fixture_with_budget(
+    engine: Arc<ScriptedEngine>,
+    budget: colliculus_core::budget::Budget,
+    local: bool,
+) -> Fixture {
     Fixture::with_options(
         engine,
         "fixture",
@@ -17,7 +25,7 @@ async fn fixture(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>, local: bool) -> 
         FixtureOptions {
             declared: true,
             local,
-            budget: fake.client(),
+            budget,
             ..Default::default()
         },
         |peer| peer.client(),
@@ -76,6 +84,108 @@ fn transcribing() -> Arc<ScriptedEngine> {
         Script::new(vec![ScriptStep::Output(transcript("fixture"))]),
     );
     engine
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_job_checks_before_admission_and_repeats_the_same_question() {
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    let started = tokio::time::Instant::now();
+    let jobs = f.services.jobs.clone();
+    let first = tokio::spawn(async move { jobs.submit("alice", request()).await });
+    fake.wait_for_calls(1).await;
+    let jobs = f.services.jobs.clone();
+    let duplicate = tokio::spawn(async move { jobs.submit("alice", request()).await });
+    tokio::task::yield_now().await;
+    assert!(!first.is_finished());
+    assert!(!duplicate.is_finished());
+    assert_eq!(fake.asked().len(), 1);
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
+    fake.reply(Verdict::allow());
+    let first = first.await.unwrap().unwrap();
+    let duplicate = duplicate.await.unwrap().unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+    assert_eq!(first.job_id, duplicate.job_id);
+    f.settle().await;
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    let questions = fake.asked();
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0], questions[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_job_timeout_at_submission_or_key_check_does_not_send_or_bill() {
+    for selected_key_check in [false, true] {
+        let fake = if selected_key_check {
+            Fake::new([Verdict::allow_with_hold("fixture-hold", 500_000)])
+        } else {
+            Fake::new([Answer::Absent])
+        }
+        .with_limits()
+        .stays_away();
+        let engine = transcribing();
+        let f = fixture(engine.clone(), &fake, false).await;
+        price_audio(&f);
+        if selected_key_check {
+            add_second_key(&f).await;
+        }
+        let started = tokio::time::Instant::now();
+        if selected_key_check {
+            let id = f.submit().await;
+            let failure = tokio::time::timeout(std::time::Duration::from_secs(61), async {
+                loop {
+                    f.settle().await;
+                    if let Some(failure) = f.status(&id).await.failure {
+                        break failure;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(failure.code, "spend_check_unavailable");
+            assert_eq!(failure.retry_after_ms, Some(5000));
+            assert_eq!(*fake.releases.lock().unwrap(), ["fixture-hold"]);
+            assert_eq!(f.observations()[0]["kind"], "run_finished");
+        } else {
+            let refusal = f
+                .services
+                .jobs
+                .submit("alice", request())
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.code, "spend_check_unavailable");
+            assert_eq!(refusal.detail.retry_after_ms, Some(5000));
+            assert!(fake.releases.lock().unwrap().is_empty());
+        }
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(60));
+        assert!(f.key_calls().is_empty());
+        assert!(engine.engine_inputs("fixture-model").is_empty());
+        assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_no_limits_goes_on_at_once_for_a_job() {
+    let fake = Fake::new([limits_none()]).with_limits().stays_away();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sqlite");
+    let f = fixture_with_budget(transcribing(), fake.client().with_limits_file(&path), false).await;
+    price_audio(&f);
+    let now = tokio::time::Instant::now();
+    f.submit().await;
+    drop(f);
+    let f = fixture_with_budget(transcribing(), fake.client().with_limits_file(&path), false).await;
+    price_audio(&f);
+    let mut again = request();
+    again.client_job_id = "second-job".into();
+    f.services.jobs.submit("alice", again).await.unwrap();
+    assert_eq!(now.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(fake.asked().len(), 2);
 }
 
 #[tokio::test]
@@ -166,7 +276,7 @@ async fn spend_limit_sample_a_limit_on_the_chosen_key_ends_the_job_before_its_ke
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_job_goes_on_if_the_question_about_its_key_gets_no_answer() {
     for unanswered in [Answer::Absent, Answer::Slow] {
         let first = Verdict::allow_with_hold("example-job-hold", 500_000);
@@ -175,7 +285,7 @@ async fn a_job_goes_on_if_the_question_about_its_key_gets_no_answer() {
         let f = fixture(engine.clone(), &fake, false).await;
         add_second_key(&f).await;
         let id = f.submit().await;
-        // The job waits for the answer in real time, which settling doesn't.
+        // Let the verdict's Tokio deadline elapse while the runner settles.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while f.status(&id).await.status.as_str() != "done" {
                 f.settle().await;

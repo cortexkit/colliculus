@@ -1467,7 +1467,18 @@ impl Jobs {
         }
         binding()?;
         let decoded_duration_ms = self.measure(principal, &request).await?;
-        let gate = self.0.gate.lock().await;
+        // A repeated submit takes its turn without blocking other jobs, even
+        // if its first spending question has to wait for the owner.
+        let _turn = self
+            .0
+            .budget
+            .serialize(format!(
+                "submit:{}:{principal}:{}",
+                principal.len(),
+                request.client_job_id
+            ))
+            .await;
+        let mut gate = self.0.gate.lock().await;
         // Meanwhile the same job may have been accepted, or the engines changed.
         if let Some(answer) = accepted()? {
             return Ok(answer);
@@ -1521,6 +1532,7 @@ impl Jobs {
                 .request(request_id.clone(), estimate, request.decision_id.clone())
                 .with_key(budget.only_key(&engine.provider, &binding.account_provider));
             question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
+            drop(gate);
             let verdict = budget.check_again(asked, had_pending).await;
             if let Ok(Approval::Allowed(Some(hold))) = &verdict {
                 reservation = Some(budget.reservation(Some(hold.clone())));
@@ -1545,6 +1557,12 @@ impl Jobs {
             ) {
                 budget_id = Some(request_id);
             }
+            gate = self.0.gate.lock().await;
+            if let Some(answer) = accepted()? {
+                return Ok(answer);
+            }
+            self.check_privacy(&request.kind, engine.local)?;
+            self.room_for(&request.kind)?;
         }
         let admit = async {
             if engine.local {

@@ -103,7 +103,7 @@ impl Streams {
             .map_err(|error| engine_unavailable(error.reason()))
     }
 
-    pub(super) async fn run(&self, mut run: Run) -> Result<StreamAnswer, Refusal> {
+    pub(super) async fn run(&self, mut run: Run, lane: Lane) -> Result<StreamAnswer, Refusal> {
         let conversation = format!(
             "stream:{:x}",
             Sha256::digest(
@@ -123,8 +123,6 @@ impl Streams {
         .with_decision_id(run.request.decision_id.as_deref().unwrap_or_default())
         .with_hold_wait_max_s(0);
         if !run.binding.engine.local && self.budget.enabled() {
-            // Two dictations at once must not both use up one approval.
-            let _gate = self.budget_gate.lock().await;
             let binding = &run.binding;
             let key = self
                 .budget
@@ -143,27 +141,40 @@ impl Streams {
                 None,
                 &run.request.model,
             )?;
-            run.budget_hold = Some(
-                match key
-                    .start_live(
+            let until = Instant::now() + budget::LIVE_START_WAIT;
+            let checked = tokio::select! {
+                biased;
+                _ = run.cancelled.wait_for(|cancelled| *cancelled) => return Err(permanent("stream_closed")),
+                result = key.start_live(
                         &self.inputs.store,
                         self.inputs.clock.as_ref(),
                         &self.budget,
                         check,
-                    )
-                    .await
-                {
-                    Ok(hold) => hold,
-                    Err(error) => {
-                        if let Some(accepted) = run.accepted.take() {
-                            let _ = accepted.send(Err(error.clone()));
-                        }
-                        return Err(error);
+                        until,
+                    ) => result,
+            };
+            run.budget_hold = Some(match checked {
+                Ok(hold) => hold,
+                Err(error) => {
+                    if let Some(accepted) = run.accepted.take() {
+                        let _ = accepted.send(Err(error.clone()));
                     }
-                },
-            );
+                    return Err(error);
+                }
+            });
             if *run.cancelled.borrow() {
                 return Err(permanent("stream_closed"));
+            }
+        }
+        if run._permit.is_none() {
+            match lane.acquire() {
+                Ok(permit) => run._permit = Some(permit),
+                Err(error) => {
+                    if let Some(accepted) = run.accepted.take() {
+                        let _ = accepted.send(Err(error.clone()));
+                    }
+                    return Err(error);
+                }
             }
         }
         // Even setup cancellation must let a completed admission be released.
@@ -198,7 +209,16 @@ impl Streams {
             }
             self.permit_send(run.trust_id.as_deref()).await?;
             if let Some(hold) = &mut run.budget_hold {
-                let checked = hold.check_key(&admission.account.credential_id).await;
+                let remaining = admission
+                    .pin
+                    .admission_valid_until_ms
+                    .saturating_sub(self.inputs.clock.now_ms());
+                let checked = tokio::time::timeout(
+                    Duration::from_millis(remaining),
+                    hold.check_key(&admission.account.credential_id),
+                )
+                .await
+                .unwrap_or(Err(budget::CheckRefusal::Unavailable));
                 checked.map_err(|limit| budget::refusal(&limit, self.inputs.clock.now_ms()))?;
             }
             let credential = self

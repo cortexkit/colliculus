@@ -1108,6 +1108,7 @@ impl Handler {
                         device: usage_device(scope),
                         attribution: crate::budget::attribution(scope),
                         ttl_ms: self.0.catalog.facts.token_max_ttl_ms,
+                        caller: None,
                     };
                     encode(calls.token_from_route(principal, input).await?)
                 } else {
@@ -1667,19 +1668,7 @@ impl ModuleHandler for Handler {
                     RefusalDetail::new(RefusalClass::Permanent),
                 ));
             }
-            match payload {
-                Some(payload) => {
-                    self.dispatch_scoped(
-                        &caller.principal,
-                        caller.scope.as_ref(),
-                        caller.desktop_app,
-                        &request.method,
-                        request.params,
-                        Some(payload),
-                    )
-                    .await
-                }
-                None => {
+            if payload.is_none() {
                     if request.method == "media.stream_transcribe" {
                         crate::realtime::check_local(&caller.principal, caller.scope.as_ref())?;
                         let mut call = self.open_stream(&caller.principal, caller.scope.as_ref(), self.decode_stream_open(&caller.principal, request.params)?)?;
@@ -1717,16 +1706,20 @@ impl ModuleHandler for Handler {
                             }
                         };
                     }
-                    self.dispatch_scoped(
-                        &caller.principal,
-                        caller.scope.as_ref(),
-                        caller.desktop_app,
-                        &request.method,
-                        request.params,
-                        None,
-                    )
-                    .await
-                }
+            }
+            let cancellable = matches!(request.method.as_str(), "media.submit" | "realtime.token");
+            let dispatch = self.dispatch_scoped(
+                &caller.principal,
+                caller.scope.as_ref(),
+                caller.desktop_app,
+                &request.method,
+                request.params,
+                payload,
+            );
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled(), if cancellable => Err(internal_error("caller closed")),
+                result = dispatch => result,
             }
         }
         .await;

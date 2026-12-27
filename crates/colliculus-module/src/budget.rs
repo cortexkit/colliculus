@@ -6,8 +6,8 @@ use crate::{
 use async_trait::async_trait;
 use colliculus_core::{
     budget::{
-        unpriced_capability, Attribution, BatchEstimator, Budget, Owner, Unanswered, BOUND,
-        MEDIA_BOUND, WARM_BOUND,
+        unpriced_capability, Attribution, BatchEstimator, Budget, CatalogStatus, LimitVerdict,
+        Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
     },
     usage::{UsageReaderPresence, SPENDING_TRACKER},
 };
@@ -21,7 +21,8 @@ use colliculus_engines::rows::{
 };
 use cortexkit_role_budget::{
     ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
-    WithdrawReply, WithdrawRequest, CONTRACT, RELEASE, VERDICT, WITHDRAW,
+    WithdrawReply, WithdrawRequest, CONTRACT, LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER,
+    RELEASE, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind},
@@ -32,7 +33,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, LazyLock},
 };
-use subc_client_rs::{CallOptions, SubcConsumer};
+use subc_client_rs::{
+    consumer::ReverseRequestRegistry, CallOptions, CatalogEntry as ModuleEntry, SubcConsumer,
+};
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 
 const INPUT_AUDIO_SECONDS: &str = "rate.input_audio.per_second";
@@ -51,9 +54,10 @@ const SLOW_SPEECH_CHARS_PER_SECOND: u64 = 10;
 
 struct SpendingTracker {
     transport: Arc<CapabilityTransport>,
-    /// Carries a Fonso's media verdicts, which may take longer than others.
+    /// Strict media calls and withdrawals have their own route.
     media: Option<Arc<CapabilityTransport>>,
     presence: Arc<dyn UsageReaderPresence>,
+    consumer: Option<Arc<SubcConsumer>>,
 }
 
 pub fn with_consumer(
@@ -63,11 +67,17 @@ pub fn with_consumer(
 ) -> Budget {
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
-    let connect = |options| {
+    let connect = |mut options: CallOptions, route| {
+        // CallOptions clones share their declarations. Only budget routes should
+        // ask the owner to send the `limits` member of a verdict.
+        options.reverse_requests = ReverseRequestRegistry::new();
+        let options = options
+            .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
+            .expect("a constant and valid capability name");
         Arc::new(CapabilityTransport::with_consumer(
             consumer.clone(),
             CONTRACT,
-            BindIdentity::new("colliculus", "peers"),
+            BindIdentity::new("colliculus", route),
             options,
         ))
     };
@@ -75,9 +85,10 @@ pub fn with_consumer(
     media_options.timeout = MEDIA_BOUND;
     media_options.route_retry_deadline = MEDIA_BOUND;
     Budget::new(Arc::new(SpendingTracker {
-        transport: connect(options),
-        media: Some(connect(media_options)),
+        transport: connect(options, "peers"),
+        media: Some(connect(media_options, "budget-media")),
         presence,
+        consumer: Some(consumer),
     }))
 }
 
@@ -89,23 +100,92 @@ fn over(transport: CapabilityTransport) -> Budget {
         presence: Arc::new(crate::context::UsageReaderCatalog(Arc::new(
             crate::peers::fake::RecordingContextInputs::new(),
         ))),
+        consumer: None,
     }))
+}
+
+fn declares(module: &ModuleEntry, capability: &str) -> bool {
+    module
+        .capabilities
+        .as_ref()
+        .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
+}
+
+fn catalog_status(entries: &[ModuleEntry], complete: Option<bool>) -> CatalogStatus {
+    let enabled = || {
+        entries
+            .iter()
+            .filter(|module| module.configured_enabled != Some(false))
+    };
+    let has_provider = enabled().any(|module| declares(module, LIMITS_KNOWN_CAPABILITY));
+    // A module that never started may not have supplied its declarations yet.
+    // Its absence from a capability filter doesn't prove that nobody keeps limits.
+    let undeclared = enabled().any(|module| !module.is_running() && module.capabilities.is_none());
+    CatalogStatus {
+        has_provider,
+        complete: if undeclared { Some(false) } else { complete },
+        running: enabled().any(|module| {
+            module.is_running() && module.nonce_verified && declares(module, CONTRACT)
+        }),
+    }
 }
 
 #[async_trait]
 impl Owner for SpendingTracker {
     async fn installed(&self) -> Result<bool, Unanswered> {
-        // What a module provides is known only once it has registered. A tracker that is
-        // stopped, or has just been started, is found by its id alone.
-        let provided = self.transport.installed().await;
-        if matches!(provided, Ok(true)) {
+        if let Some(consumer) = &self.consumer {
+            let snapshot = consumer
+                .catalog_snapshot(None)
+                .await
+                .map_err(|_| Unanswered::Unavailable)?;
+            let mut owners = snapshot.modules.iter().filter(|module| {
+                declares(module, CONTRACT) || module.module_id == SPENDING_TRACKER
+            });
+            if let Some(first) = owners.next() {
+                return if std::iter::once(first)
+                    .chain(owners)
+                    .any(|module| module.configured_enabled != Some(false))
+                {
+                    Ok(true)
+                } else {
+                    Err(Unanswered::Disabled)
+                };
+            }
+            match catalog_status(&snapshot.modules, snapshot.catalog_complete).complete {
+                Some(true) => return Ok(false),
+                Some(false) => return Err(Unanswered::Unavailable),
+                None => {} // A legacy service may list a stopped owner only in the supervisor.
+            }
+        } else if matches!(self.transport.installed().await, Ok(true)) {
             return Ok(true);
         }
-        let listed = self.presence.is_installed(SPENDING_TRACKER).await;
-        match (provided, listed) {
-            (_, Some(true)) => Ok(true),
-            (Ok(false), Some(false)) => Ok(false),
-            _ => Err(Unanswered::Unavailable),
+        self.presence
+            .is_installed(SPENDING_TRACKER)
+            .await
+            .ok_or(Unanswered::Unavailable)
+    }
+
+    async fn limits_catalog(&self) -> Option<CatalogStatus> {
+        match &self.consumer {
+            Some(consumer) => {
+                let snapshot = consumer.catalog_snapshot(None).await.ok()?;
+                Some(catalog_status(&snapshot.modules, snapshot.catalog_complete))
+            }
+            #[cfg(all(test, feature = "test-fakes"))]
+            None => Some(CatalogStatus {
+                has_provider: self.transport.lists(LIMITS_KNOWN_CAPABILITY).await,
+                complete: Some(true),
+                running: self.transport.lists(CONTRACT).await,
+            }),
+            #[cfg(not(all(test, feature = "test-fakes")))]
+            None => None,
+        }
+    }
+
+    fn catalog_changed(&self) {
+        self.transport.rediscover();
+        if let Some(media) = &self.media {
+            media.rediscover();
         }
     }
 
@@ -114,37 +194,60 @@ impl Owner for SpendingTracker {
     }
 
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+        self.verdict_with_limits(request)
+            .await
+            .map(|answer| answer.reply)
+    }
+
+    async fn verdict_with_limits(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
-        decode_verdict(self.transport.call(VERDICT, params).await)
+        decode_limits(self.transport.call_with_limits(VERDICT, params).await)
     }
 
     async fn unpriced_verdict(
         &self,
         request: UnpricedVerdictRequest,
     ) -> Result<Verdict, Unanswered> {
+        self.unpriced_verdict_with_limits(request)
+            .await
+            .map(|answer| answer.reply)
+    }
+
+    async fn unpriced_verdict_with_limits(
+        &self,
+        request: UnpricedVerdictRequest,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         let capability = unpriced_capability(&request);
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let reply = self
             .transport
-            .call_requiring(capability, VERDICT, params)
+            .call_requiring_with_limits(capability, VERDICT, params)
             .await
             .transpose()
             .ok_or(Unanswered::Unsupported(capability))?;
-        decode_verdict(reply)
+        decode_limits(reply)
     }
 
-    async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+    async fn media_verdict_with_limits(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
-        decode_media_verdict(
-            transport
-                .call_requiring(
-                    cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
-                    VERDICT,
-                    params,
-                )
-                .await
-                .and_then(|reply| reply.ok_or(PeerError::Unavailable)),
+        let reply = transport
+            .call_requiring_with_limits(
+                cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
+                VERDICT,
+                params,
+            )
+            .await
+            .and_then(|reply| reply.ok_or(PeerError::Unavailable));
+        decode_with_limits(
+            reply,
+            cortexkit_role_budget::decode_verdict_reply_with_approval,
         )
     }
 
@@ -174,10 +277,35 @@ impl Owner for SpendingTracker {
     }
 }
 
+#[cfg(all(test, feature = "test-fakes"))]
 fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswered> {
     decode_reply(reply, cortexkit_role_budget::decode_verdict_reply)
 }
 
+fn decode_limits(
+    reply: Result<(Vec<u8>, bool), PeerError>,
+) -> Result<LimitVerdict<Verdict>, Unanswered> {
+    decode_with_limits(reply, cortexkit_role_budget::decode_verdict_reply)
+}
+
+fn decode_with_limits<T>(
+    reply: Result<(Vec<u8>, bool), PeerError>,
+    decode: impl FnOnce(&[u8]) -> Result<T, cortexkit_role_budget::ReplyDecodeError>,
+) -> Result<LimitVerdict<T>, Unanswered> {
+    let (body, capable) = reply.map_err(unanswered)?;
+    let word = capable
+        .then(|| {
+            cortexkit_role_budget::decode_verdict_reply_with_limits(&body).map(|(_, limits)| limits)
+        })
+        .transpose()
+        .map_err(unreadable)?;
+    Ok(LimitVerdict {
+        reply: decode(&body).map_err(unreadable)?,
+        word,
+    })
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
 pub(crate) fn decode_media_verdict(
     reply: Result<Vec<u8>, PeerError>,
 ) -> Result<VerdictReply, Unanswered> {
@@ -191,7 +319,11 @@ fn decode_reply<T>(
     reply: Result<Vec<u8>, PeerError>,
     decode: impl FnOnce(&[u8]) -> Result<T, cortexkit_role_budget::ReplyDecodeError>,
 ) -> Result<T, Unanswered> {
-    let body = reply.map_err(|error| match error {
+    decode(&reply.map_err(unanswered)?).map_err(unreadable)
+}
+
+fn unanswered(error: PeerError) -> Unanswered {
+    match error {
         PeerError::Refused(body) => Unanswered::Refused(
             body.get("code")
                 .and_then(serde_json::Value::as_str)
@@ -200,11 +332,14 @@ fn decode_reply<T>(
         ),
         PeerError::InvalidReply => Unanswered::Unreadable,
         PeerError::Unavailable => Unanswered::Unavailable,
-    })?;
-    decode(&body).map_err(|error| match error {
+    }
+}
+
+fn unreadable(error: cortexkit_role_budget::ReplyDecodeError) -> Unanswered {
+    match error {
         cortexkit_role_budget::ReplyDecodeError::Refused { code, .. } => Unanswered::Refused(code),
         _ => Unanswered::Unreadable,
-    })
+    }
 }
 
 pub fn attribution(scope: Option<&ScopeStamp>) -> Attribution {

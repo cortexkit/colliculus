@@ -290,14 +290,16 @@ async fn a_limit_on_the_chosen_key_ends_an_order_before_anything_is_sent() {
     .expect("routing hears that the run is over");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_order_sends_nothing_until_the_question_about_its_key_is_answered() {
     let approved = || Reply::from(Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS));
     let order = Order::start(vec![approved(), Reply::Absent, approved()]).await;
     let status = order.step(0).await;
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(order.sent(), 0);
-    let status = order.step(5_100).await;
+    order.assert_asked(2, 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let status = order.step(1_100).await;
     assert_eq!(status["status"], "succeeded", "{status}");
     assert_eq!(order.sent(), 1);
     order.assert_asked(3, 2);

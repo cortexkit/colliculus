@@ -76,7 +76,6 @@ pub struct Streams {
     inputs: StreamInputs,
     privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
-    budget_gate: tokio::sync::Mutex<()>,
     store: RealtimeStore,
     objects: colliculus_core::objects::Objects,
     live: Mutex<HashMap<(String, String), Arc<Live>>>,
@@ -158,7 +157,6 @@ impl Streams {
         Self {
             injected: None,
             budget: Default::default(),
-            budget_gate: Default::default(),
             objects: colliculus_core::objects::Objects::new(
                 inputs.store.clone(),
                 inputs.clock.clone(),
@@ -287,15 +285,19 @@ impl Streams {
         }
         self.privacy
             .check(&Kind::StreamTranscribe, binding.engine.local)?;
-        let permit = lane.acquire()?;
+        let permit = if binding.engine.local || !self.budget.enabled() {
+            Some(lane.acquire()?)
+        } else {
+            None
+        };
         let state = Arc::new(Live {
             ready: AtomicBool::new(false),
             audio: Mutex::new(Audio::new(Limits::new(&binding.engine, &request.format))),
             changed: Notify::new(),
         });
         live.insert(key.clone(), state.clone());
-        // Registration accepts audio once validation and lane reservation pass;
-        // vendor readiness is a later signal and keeps the existing setup buffer.
+        // Audio can be buffered during setup, but an unanswered spending
+        // question takes no place in the lane.
         self.accept_pending(&key, &state);
         drop(live);
         let (events, receive_events) = events::channel();
@@ -303,28 +305,32 @@ impl Streams {
         let (accepted, receive_accepted) = oneshot::channel();
         let (cancel, cancelled) = watch::channel(false);
         let service = self.clone();
+        let lane = lane.clone();
         let task = tokio::spawn(async move {
             let result = service
-                .run(worker::Run {
-                    routing_failure: None,
-                    attribution,
-                    bias_applied,
-                    budget_cost,
-                    budget_hold: None,
-                    segments: Vec::new(),
-                    next_segment: 0,
-                    accepted: Some(accepted),
-                    key: key.clone(),
-                    request,
-                    binding,
-                    base,
-                    trust_id,
-                    adapter,
-                    live: state.clone(),
-                    cancelled,
-                    events,
-                    _permit: Some(permit),
-                })
+                .run(
+                    worker::Run {
+                        routing_failure: None,
+                        attribution,
+                        bias_applied,
+                        budget_cost,
+                        budget_hold: None,
+                        segments: Vec::new(),
+                        next_segment: 0,
+                        accepted: Some(accepted),
+                        key: key.clone(),
+                        request,
+                        binding,
+                        base,
+                        trust_id,
+                        adapter,
+                        live: state.clone(),
+                        cancelled,
+                        events,
+                        _permit: permit,
+                    },
+                    lane,
+                )
                 .await;
             state.audio.lock().unwrap().close();
             let mut live = service.live.lock().unwrap();

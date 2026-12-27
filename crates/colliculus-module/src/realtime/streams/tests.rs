@@ -167,6 +167,7 @@ struct Adapter {
     opens: AtomicUsize,
     hang_setup: AtomicBool,
     release_setup: Notify,
+    input_ended: Arc<Notify>,
     open_failure: Mutex<Option<EngineFailure>>,
 }
 #[async_trait]
@@ -190,6 +191,7 @@ impl StreamEngine for Adapter {
             block: self.block.clone(),
             blocked: self.blocked.clone(),
             appends: self.appends.clone(),
+            input_ended: self.input_ended.clone(),
         }))
     }
 }
@@ -200,6 +202,7 @@ struct Session {
     block: Arc<Notify>,
     blocked: Arc<AtomicBool>,
     appends: Arc<AtomicUsize>,
+    input_ended: Arc<Notify>,
 }
 #[async_trait]
 impl StreamSession for Session {
@@ -212,6 +215,7 @@ impl StreamSession for Session {
         Ok(())
     }
     async fn end_input(&mut self) -> Result<(), EngineFailure> {
+        self.input_ended.notify_one();
         Ok(())
     }
     async fn next_update(&mut self) -> Option<StreamUpdate> {
@@ -440,6 +444,7 @@ impl Fixture {
             opens: AtomicUsize::new(0),
             hang_setup: AtomicBool::new(false),
             release_setup: Notify::new(),
+            input_ended: Arc::new(Notify::new()),
             open_failure: Mutex::default(),
         });
         let streams = Arc::new(

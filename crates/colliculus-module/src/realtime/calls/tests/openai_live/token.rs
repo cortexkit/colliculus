@@ -68,6 +68,7 @@ pub(super) struct Vendor {
     creates: Mutex<Vec<Seen>>,
     create_reply: Mutex<Option<CreateError>>,
     pub(super) hold_create: AtomicBool,
+    pub(super) unchecked_start: AtomicBool,
     pub(super) create_entered: Notify,
     pub(super) create_release: Notify,
     // Raised by the create, so a later store write fails.
@@ -103,8 +104,13 @@ impl OpenaiLiveEngine for Vendor {
         let row = self.row();
         let binding = live(&row);
         assert!(binding.attached.is_none() && !row.terminal);
-        assert_eq!(binding.hold_id.as_deref(), Some(HOLD));
-        assert!(row.usage.budget_request_id.is_some());
+        if self.unchecked_start.load(Ordering::SeqCst) {
+            assert!(binding.hold_id.is_none());
+            assert!(row.usage.budget_request_id.is_none());
+        } else {
+            assert_eq!(binding.hold_id.as_deref(), Some(HOLD));
+            assert!(row.usage.budget_request_id.is_some());
+        }
         assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
         assert_eq!(self.lane.in_use(), 1);
         assert_eq!(self.routing.calls().last().unwrap().0, "route.account_for");
@@ -375,6 +381,7 @@ impl LiveFixture {
             creates: Mutex::default(),
             create_reply: Mutex::default(),
             hold_create: false.into(),
+            unchecked_start: false.into(),
             create_entered: Notify::new(),
             create_release: Notify::new(),
             break_store_on_create: false.into(),

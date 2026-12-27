@@ -1,10 +1,13 @@
 //! Spend-limit requests and hold lifecycles shared by batch and live media.
 
 use async_trait::async_trait;
+use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_budget::{
-    Kind, RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendLimit, SpendLimitReached,
-    UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
-    BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    spend_check_action, verdict_retry_pause, CatalogAnswer, Kind, LastLimits, Limits, OwnerCatalog,
+    RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendCheckAction, SpendLimit,
+    SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
+    WithdrawReply, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    LIVE_SPEND_CHECK_GRACE, NEW_SPEND_CHECK_WAIT,
 };
 use cortexkit_role_media::errors::{
     spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
@@ -12,18 +15,21 @@ use cortexkit_role_media::errors::{
 use cortexkit_role_media::{describe::Engine, jobs::SubmitRequest};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
+use tokio::{sync::watch, time::Instant};
 
 pub const BOUND: Duration = Duration::from_millis(300);
-/// A Fonso's media request can't go ahead without a verdict, and the owner
-/// answers only once the approval card it needs is filed. Waiting is therefore
-/// better than [`BOUND`], which suits requests that proceed unchecked.
 pub const MEDIA_BOUND: Duration = Duration::from_secs(5);
+pub const LIVE_START_WAIT: Duration = Duration::from_secs(10);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 /// Says that it is one key's limit, so that the person knows what to raise.
@@ -45,13 +51,15 @@ pub enum CheckRefusal {
     /// The owner said earlier that this waits for a person's approval, and now it
     /// doesn't answer.
     CardUnanswered,
+    Unavailable,
     UnexpectedMediaVerdict,
 }
 
-const CARD_UNANSWERED: &str = "spend_check_unavailable";
+pub const CHECK_UNAVAILABLE: &str = "spend_check_unavailable";
+pub const CHECK_UNAVAILABLE_MESSAGE: &str = "Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment.";
 const CARD_UNANSWERED_MESSAGE: &str =
     "This waits for your approval, and Spending Tracker isn't answering right now. Try again in a moment.";
-const CARD_RETRY_MS: u64 = 5_000;
+pub const CHECK_RETRY_MS: u64 = 5_000;
 const UNEXPECTED_VERDICT: &str = "budget_unexpected_media_verdict";
 const UNEXPECTED_VERDICT_MESSAGE: &str =
     "The Spending Tracker returned a verdict for a different kind of request.";
@@ -62,6 +70,7 @@ const UNEXPECTED_VERDICT_MESSAGE: &str =
 pub enum Unanswered {
     /// Every list of modules was read, and none has an installed owner.
     NotInstalled,
+    Disabled,
     /// No owner reachable, or the call failed in transport.
     Unavailable,
     /// The owner answered with an error frame; carries its `code`.
@@ -79,6 +88,7 @@ impl Unanswered {
     pub fn reason(&self) -> &str {
         match self {
             Self::NotInstalled => "not_installed",
+            Self::Disabled => "disabled",
             Self::Unavailable => "unavailable",
             Self::Refused(code) => code,
             Self::Unreadable => "unreadable_answer",
@@ -86,6 +96,27 @@ impl Unanswered {
             Self::Unsupported(capability) => capability,
         }
     }
+}
+
+/// A verdict and what its owner reported about limits.
+pub struct LimitVerdict<T> {
+    pub reply: T,
+    /// Outer `None` means the owner doesn't advertise `budget-limits-known/v1`.
+    /// `Some(None)` means it advertises the capability but omitted `limits`,
+    /// which the contract takes to mean that limits are set.
+    pub word: Option<Option<Limits>>,
+}
+
+impl<T> LimitVerdict<T> {
+    fn legacy(reply: T) -> Self {
+        Self { reply, word: None }
+    }
+}
+
+pub struct CatalogStatus {
+    pub has_provider: bool,
+    pub complete: Option<bool>,
+    pub running: bool,
 }
 
 #[async_trait]
@@ -96,10 +127,27 @@ pub trait Owner: Send + Sync {
         Ok(true)
     }
 
+    async fn limits_catalog(&self) -> Option<CatalogStatus> {
+        // Owners without catalog discovery use the legacy behavior.
+        Some(CatalogStatus {
+            has_provider: false,
+            complete: None,
+            running: false,
+        })
+    }
+
+    fn catalog_changed(&self) {}
+
     /// Finds the owner and opens its route, bounded by [`WARM_BOUND`] rather
     /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
     async fn warm(&self) {}
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
+    async fn verdict_with_limits(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        self.verdict(request).await.map(LimitVerdict::legacy)
+    }
     /// Asks about work whose price isn't known. Sent only to an owner that lists
     /// the capability [`unpriced_capability`] names for the request.
     async fn unpriced_verdict(
@@ -108,9 +156,23 @@ pub trait Owner: Send + Sync {
     ) -> Result<Verdict, Unanswered> {
         Err(Unanswered::Unsupported(unpriced_capability(&request)))
     }
+    async fn unpriced_verdict_with_limits(
+        &self,
+        request: UnpricedVerdictRequest,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        self.unpriced_verdict(request)
+            .await
+            .map(LimitVerdict::legacy)
+    }
     /// Do not send an Alfonso media request to an owner that only serves stack verdicts.
     async fn media_verdict(&self, _request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
         Err(Unanswered::Unavailable)
+    }
+    async fn media_verdict_with_limits(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
+        self.media_verdict(request).await.map(LimitVerdict::legacy)
     }
     async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered>;
     /// Takes back the open approval card filed for a request that has ended.
@@ -159,17 +221,158 @@ pub struct Budget {
 
 struct Client {
     owner: Arc<dyn Owner>,
-    unavailable: AtomicBool,
+    outage: Mutex<Outage>,
     absent: AtomicBool,
     /// Set once the owner's route is known to be open; cleared when a verdict
     /// goes unanswered, so the next check opens it again first.
     warmed: AtomicBool,
     unpriced_missing: AtomicBool,
     unpriced_extend_missing: AtomicBool,
+    limits: Mutex<LimitsFile>,
+    catalog_read: tokio::sync::Mutex<()>,
+    owner_running: watch::Sender<u64>,
+    stopped: watch::Sender<bool>,
+    questions: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+#[derive(Default)]
+struct Outage {
+    warned: bool,
+    waiting_since: Option<Instant>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct StoredLimits {
+    position: u64,
+    words: Vec<(Kind, LastLimits)>,
+    catalog: Option<CatalogAnswer>,
+}
+
+#[derive(Default)]
+struct LimitsFile {
+    path: Option<PathBuf>,
+    state: StoredLimits,
+    warned: bool,
+    #[cfg(test)]
+    fail_writes: bool,
+}
+
+impl LimitsFile {
+    fn beside(database: &Path) -> Self {
+        let mut path = database.as_os_str().to_owned();
+        path.push(".limits");
+        let path = PathBuf::from(path);
+        let read = || -> Option<StoredLimits> {
+            let mut bytes = Vec::new();
+            // Only a few kinds are known. Don't read an arbitrarily large damaged file.
+            File::open(&path)
+                .ok()?
+                .take(4097)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() > 4096 {
+                return None;
+            }
+            let state: StoredLimits = serde_json::from_slice(&bytes).ok()?;
+            (state.position < u64::MAX / 2).then_some(state)
+        };
+        let state = read().unwrap_or_default();
+        Self {
+            path: Some(path),
+            state,
+            ..Self::default()
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.state.position += 1;
+        self.state.position
+    }
+
+    fn observe<T>(
+        &mut self,
+        kind: Kind,
+        asked_at: u64,
+        answer: &LimitVerdict<T>,
+        verdict: &Verdict,
+    ) {
+        let Some(word) = &answer.word else { return };
+        let answered_at = self.tick();
+        let words = &mut self.state.words;
+        let i = words
+            .iter()
+            .position(|(stored, _)| *stored == kind)
+            .unwrap_or(words.len());
+        if i == words.len() {
+            words.push((kind, LastLimits::default()));
+        }
+        let last = &mut words[i].1;
+        let previous = last.word().cloned();
+        last.observe(asked_at, answered_at, verdict, word.clone());
+        if last.word() != previous.as_ref() {
+            self.write();
+        }
+    }
+
+    fn catalog(&mut self, status: Option<CatalogStatus>) -> OwnerCatalog {
+        let last = self.state.catalog;
+        let catalog = status.map_or(OwnerCatalog::IncompleteOrUnreachable { last }, |status| {
+            OwnerCatalog::from_response(status.has_provider, status.complete, last)
+        });
+        if let OwnerCatalog::Definite(answer) = catalog {
+            if last != Some(answer) {
+                self.state.catalog = Some(answer);
+                self.write();
+            }
+        }
+        catalog
+    }
+
+    fn word(&self, kind: Kind) -> Option<&Limits> {
+        self.state
+            .words
+            .iter()
+            .find(|(stored, _)| *stored == kind)?
+            .1
+            .word()
+    }
+
+    fn write(&mut self) {
+        let Some(path) = &self.path else { return };
+        let result = self.replace(path);
+        if result.is_err() {
+            // Don't leave a contrary word for the next process to trust. Losing the
+            // file entirely is safe: a new process will wait when it has no word.
+            let removed = fs::remove_file(path).or_else(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            });
+            if !self.warned {
+                self.warned = true;
+                tracing::warn!(
+                    removed = removed.is_ok(),
+                    "could not persist the last spending limits; keeping them in memory"
+                );
+            }
+        }
+    }
+
+    fn replace(&self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        AtomicFile::new(path, AllowOverwrite)
+            .write(|file| serde_json::to_writer(file, &self.state).map_err(io::Error::from))
+            .map_err(io::Error::from)
+    }
 }
 
 impl Client {
-    async fn ask(&self, check: SpendCheck) -> Result<Verdict, Unanswered> {
+    async fn ask(&self, check: SpendCheck) -> Result<LimitVerdict<Verdict>, Unanswered> {
         let SpendCheck {
             request_id,
             estimate,
@@ -186,7 +389,7 @@ impl Client {
             request.credential_id = credential_id;
             request.decision_id = decision_id;
             request.hold_id = hold_id;
-            self.owner.verdict(request).await
+            self.owner.verdict_with_limits(request).await
         } else {
             let mut request = UnpricedVerdictRequest::new(request_id, Kind::Media);
             request.agent_id = agent_id;
@@ -194,8 +397,59 @@ impl Client {
             request.credential_id = credential_id;
             request.decision_id = decision_id;
             request.hold_id = hold_id;
-            self.owner.unpriced_verdict(request).await
+            self.owner.unpriced_verdict_with_limits(request).await
         }
+    }
+
+    async fn catalog(&self) -> (OwnerCatalog, bool) {
+        let _read = self.catalog_read.lock().await;
+        let status = tokio::time::timeout(BOUND, self.owner.limits_catalog())
+            .await
+            .ok()
+            .flatten();
+        let running = status.as_ref().is_some_and(|status| status.running);
+        (self.limits.lock().unwrap().catalog(status), running)
+    }
+
+    fn waiting(&self, unanswered: &Unanswered) {
+        let mut outage = self.outage.lock().unwrap();
+        if outage.waiting_since.is_none() {
+            outage.waiting_since = Some(Instant::now());
+            tracing::info!(
+                reason = unanswered.reason(),
+                "waiting for spending tracker to check spending limits"
+            );
+        }
+    }
+
+    fn recovered(&self) {
+        let outage = std::mem::take(&mut *self.outage.lock().unwrap());
+        if outage.warned || outage.waiting_since.is_some() {
+            let waited_ms = outage
+                .waiting_since
+                .map(|since| since.elapsed().as_millis() as u64);
+            tracing::info!(
+                waited_ms,
+                "spending tracker answering again; spend-limit checks resumed"
+            );
+        }
+    }
+
+    async fn while_running<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => None,
+            result = work => Some(result),
+        }
+    }
+
+    async fn retry(&self, catalog: &mut watch::Receiver<u64>, retries: &mut u32) {
+        tokio::select! {
+            _ = catalog.changed() => {},
+            _ = tokio::time::sleep(verdict_retry_pause(*retries)) => {},
+        }
+        *retries = retries.saturating_add(1);
     }
 
     /// Says once per process what the owner lacks. An owner that is running but
@@ -230,14 +484,59 @@ impl Budget {
         Self {
             client: Some(Arc::new(Client {
                 owner,
-                unavailable: AtomicBool::new(false),
+                outage: Mutex::default(),
                 absent: AtomicBool::new(false),
                 warmed: AtomicBool::new(false),
                 unpriced_missing: AtomicBool::new(false),
                 unpriced_extend_missing: AtomicBool::new(false),
+                limits: Mutex::default(),
+                catalog_read: tokio::sync::Mutex::new(()),
+                owner_running: watch::channel(0).0,
+                stopped: watch::channel(false).0,
+                questions: Mutex::default(),
             })),
             keys: None,
         }
+    }
+
+    pub fn with_limits_file(self, database: &Path) -> Self {
+        if let Some(client) = &self.client {
+            *client.limits.lock().unwrap() = LimitsFile::beside(database);
+        }
+        self
+    }
+
+    pub fn stop_waits(&self) {
+        if let Some(client) = &self.client {
+            client.stopped.send_replace(true);
+        }
+    }
+
+    /// Only a catalog change showing the owner running shortens a retry pause.
+    pub async fn catalog_changed(&self) {
+        if let Some(client) = &self.client {
+            client.owner.catalog_changed();
+            if client.owner_running.receiver_count() > 0 && client.catalog().await.1 {
+                client
+                    .owner_running
+                    .send_modify(|generation| *generation += 1);
+            }
+        }
+    }
+
+    pub(crate) async fn serialize(&self, key: String) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let client = self.client.as_ref()?;
+        let lock = {
+            let mut active = client.questions.lock().unwrap();
+            active.retain(|_, entry| entry.strong_count() > 0);
+            let entry = active.entry(key).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        Some(lock.lock_owned().await)
     }
 
     pub fn with_keys(mut self, keys: Arc<dyn KeyList>) -> Self {
@@ -257,75 +556,169 @@ impl Budget {
     }
 
     pub async fn check(&self, check: SpendCheck) -> Result<Approval, CheckRefusal> {
+        self.check_until(check, false, Instant::now() + NEW_SPEND_CHECK_WAIT)
+            .await
+    }
+
+    pub async fn check_until(
+        &self,
+        check: SpendCheck,
+        card_open: bool,
+        until: Instant,
+    ) -> Result<Approval, CheckRefusal> {
         let Some(client) = &self.client else {
             return Ok(Approval::Unavailable);
         };
-        // Opening the route can take longer than a verdict may, right after a
-        // start; without this the first paid job would always go unchecked.
-        if !client.warmed.swap(true, Ordering::AcqRel) {
-            let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
-        }
-        let request_id = check.request_id.clone();
-        let verdict = tokio::time::timeout(BOUND, client.ask(check))
+        let unmet = || {
+            if card_open {
+                CheckRefusal::CardUnanswered
+            } else {
+                CheckRefusal::Unavailable
+            }
+        };
+        let run = async {
+            let _question = self
+                .serialize(format!("verdict:{}", check.request_id))
+                .await;
+            let mut catalog = client.owner_running.subscribe();
+            let mut retries = 0;
+            loop {
+                if Instant::now() >= until {
+                    return Err(unmet());
+                }
+                // Open a cold route before a new verdict's short deadline.
+                // Renewals don't do this: a live stream must not wait for setup.
+                if !client.warmed.swap(true, Ordering::AcqRel) {
+                    let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
+                }
+                match self.check_once(&check, card_open, false).await {
+                    Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
+                        client.retry(&mut catalog, &mut retries).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        client
+            .while_running(tokio::time::timeout_at(until, run))
+            .await
+            .and_then(Result::ok)
+            .unwrap_or_else(|| Err(unmet()))
+    }
+
+    async fn check_once(
+        &self,
+        check: &SpendCheck,
+        card_open: bool,
+        allow_unpriced_fallback: bool,
+    ) -> Result<Approval, CheckRefusal> {
+        let Some(client) = &self.client else {
+            return Ok(Approval::Unavailable);
+        };
+        let asked_at = client.limits.lock().unwrap().tick();
+        let verdict = tokio::time::timeout(BOUND, client.ask(check.clone()))
             .await
             .unwrap_or(Err(Unanswered::TimedOut));
-        let result = match verdict {
-            Ok(Verdict::Allow { hold_id, .. }) => Ok(Approval::Allowed(hold_id)),
-            Ok(Verdict::Refuse { limit }) => {
-                Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
-            }
-            Ok(Verdict::Pending { limit, card_id }) => Err(CheckRefusal::Limit(Box::new(
-                SpendLimitReached::new(limit).with_card_id(card_id),
-            ))),
-            Ok(Verdict::Ask { .. } | Verdict::Declined { .. }) => {
-                tracing::warn!(
-                    request_id,
-                    code = UNEXPECTED_VERDICT,
-                    "stack budget check refused"
+        let answer = match verdict {
+            Ok(answer) => answer,
+            Err(unanswered) => {
+                if matches!(unanswered, Unanswered::Unavailable | Unanswered::TimedOut) {
+                    client.warmed.store(false, Ordering::Release);
+                }
+                if allow_unpriced_fallback
+                    && matches!(
+                        unanswered,
+                        Unanswered::Unsupported(BUDGET_UNPRICED_EXTEND_CAPABILITY)
+                    )
+                {
+                    client.log_missing(BUDGET_UNPRICED_EXTEND_CAPABILITY);
+                    return Ok(Approval::Unsupported);
+                }
+                let (catalog, _) = client.catalog().await;
+                let limits = client.limits.lock().unwrap();
+                let should_wait = !matches!(
+                    spend_check_action(
+                        cortexkit_role_budget::SpendCheck::NoReadableVerdict,
+                        catalog,
+                        limits.word(Kind::Media),
+                    ),
+                    SpendCheckAction::GoOn
                 );
-                Err(CheckRefusal::UnexpectedMediaVerdict)
-            }
-            Err(Unanswered::Unsupported(capability)) => {
-                client.log_missing(capability);
-                return Ok(Approval::Unsupported);
-            }
-            other => {
-                let unanswered = other.err().unwrap_or(Unanswered::Unreadable);
-                if !client.unavailable.swap(true, Ordering::AcqRel) {
+                if card_open || should_wait {
+                    client.waiting(&unanswered);
+                    return Err(if card_open {
+                        CheckRefusal::CardUnanswered
+                    } else {
+                        CheckRefusal::Unavailable
+                    });
+                }
+                if let Unanswered::Unsupported(capability) = unanswered {
+                    client.log_missing(capability);
+                    return Ok(Approval::Unsupported);
+                }
+                let mut outage = client.outage.lock().unwrap();
+                if !outage.warned {
+                    outage.warned = true;
                     tracing::warn!(
                         reason = unanswered.reason(),
                         "spending tracker unavailable; paid media is proceeding without a spend-limit check"
                     );
                 }
-                // An owner that restarted, or whose route went stale, gets its
-                // route opened again before the next verdict.
-                if matches!(unanswered, Unanswered::Unavailable | Unanswered::TimedOut) {
-                    client.warmed.store(false, Ordering::Release);
-                }
                 return Ok(Approval::Unavailable);
             }
         };
-        if client.unavailable.swap(false, Ordering::AcqRel) {
-            tracing::info!("spending tracker answering again; spend-limit checks resumed");
+        client
+            .limits
+            .lock()
+            .unwrap()
+            .observe(Kind::Media, asked_at, &answer, &answer.reply);
+        client.recovered();
+        match answer.reply {
+            Verdict::Allow { hold_id, .. } => Ok(Approval::Allowed(hold_id)),
+            Verdict::Refuse { limit } => {
+                Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
+            }
+            Verdict::Pending { limit, card_id } => Err(CheckRefusal::Limit(Box::new(
+                SpendLimitReached::new(limit).with_card_id(card_id),
+            ))),
+            _ => {
+                tracing::warn!(
+                    request_id = check.request_id,
+                    code = UNEXPECTED_VERDICT,
+                    "stack budget check refused"
+                );
+                Err(CheckRefusal::UnexpectedMediaVerdict)
+            }
         }
-        result
     }
 
-    /// `check` for a question that may have been asked before. Work goes on without an
-    /// answer to a first question. But if the last answer was an open approval card,
-    /// silence doesn't approve it.
+    /// Silence doesn't change a verdict that was already given, such as an open card.
     pub(crate) async fn check_again(
         &self,
         check: SpendCheck,
         card_open: bool,
     ) -> Result<Approval, CheckRefusal> {
-        match self.check(check).await? {
-            Approval::Unavailable if card_open => Err(CheckRefusal::CardUnanswered),
-            approval => Ok(approval),
-        }
+        self.check_until(check, card_open, Instant::now() + NEW_SPEND_CHECK_WAIT)
+            .await
     }
 
     pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+        self.strict_media_verdict(request, true).await
+    }
+
+    /// Once the order has an owner, its durable timers already schedule repeats.
+    pub async fn poll_media_verdict(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<VerdictReply, Unanswered> {
+        self.strict_media_verdict(request, false).await
+    }
+
+    async fn strict_media_verdict(
+        &self,
+        request: VerdictRequest,
+        wait: bool,
+    ) -> Result<VerdictReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
             || !request
@@ -335,26 +728,61 @@ impl Budget {
         {
             return Err(Unanswered::Unreadable);
         }
-        let installed = tokio::time::timeout(MEDIA_BOUND, client.owner.installed())
-            .await
-            .unwrap_or(Err(Unanswered::TimedOut))?;
-        let was_absent = client.absent.swap(!installed, Ordering::AcqRel);
-        if !installed {
-            if !was_absent {
-                tracing::info!(
-                    "spending tracker not installed; media tools have no spending limit"
-                );
+        let until = Instant::now() + NEW_SPEND_CHECK_WAIT;
+        let run = async {
+            let _question = self
+                .serialize(format!("verdict:{}", request.request_id))
+                .await;
+            let mut catalog = client.owner_running.subscribe();
+            let mut retries = 0;
+            loop {
+                if Instant::now() >= until {
+                    return Err(Unanswered::TimedOut);
+                }
+                match tokio::time::timeout(BOUND, client.owner.installed()).await {
+                    Ok(Ok(false)) => {
+                        if !client.absent.swap(true, Ordering::AcqRel) {
+                            tracing::info!("spending tracker not installed; media tools have no spending limit");
+                        }
+                        client.warmed.store(false, Ordering::Release);
+                        return Err(Unanswered::NotInstalled);
+                    }
+                    Ok(Err(Unanswered::Disabled)) => return Err(Unanswered::Disabled),
+                    _ => {}
+                }
+                if client.absent.swap(false, Ordering::AcqRel) {
+                    tracing::info!(
+                        "spending tracker is installed; media tools require a spending decision"
+                    );
+                }
+                let asked_at = client.limits.lock().unwrap().tick();
+                match tokio::time::timeout(
+                    MEDIA_BOUND,
+                    client.owner.media_verdict_with_limits(request.clone()),
+                )
+                .await
+                .unwrap_or(Err(Unanswered::TimedOut))
+                {
+                    Ok(answer) => {
+                        client.limits.lock().unwrap().observe(
+                            request.kind,
+                            asked_at,
+                            &answer,
+                            &answer.reply.verdict,
+                        );
+                        client.recovered();
+                        return Ok(answer.reply);
+                    }
+                    Err(unanswered) if wait => client.waiting(&unanswered),
+                    Err(unanswered) => return Err(unanswered),
+                }
+                client.retry(&mut catalog, &mut retries).await;
             }
-            client.warmed.store(false, Ordering::Release);
-            return Err(Unanswered::NotInstalled);
-        }
-        if was_absent {
-            tracing::info!(
-                "spending tracker is installed; media tools require a spending decision"
-            );
-        }
-        tokio::time::timeout(MEDIA_BOUND, client.owner.media_verdict(request))
+        };
+        client
+            .while_running(tokio::time::timeout_at(until, run))
             .await
+            .and_then(Result::ok)
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
@@ -504,11 +932,11 @@ fn retry_after_ms(limit: &SpendLimit, now_ms: u64) -> u64 {
 pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
     let limit = match error {
         CheckRefusal::Limit(limit) => limit,
-        CheckRefusal::CardUnanswered => {
+        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
             return Refusal::new(
-                CARD_UNANSWERED.into(),
-                CARD_UNANSWERED_MESSAGE.into(),
-                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CARD_RETRY_MS),
+                CHECK_UNAVAILABLE.into(),
+                check_unavailable_sentence(error).into(),
+                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS),
             );
         }
         CheckRefusal::UnexpectedMediaVerdict => {
@@ -546,12 +974,13 @@ pub fn unstarted_failure(error: &CheckRefusal, now_ms: u64) -> Failure {
 fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
     let limit = match error {
         CheckRefusal::Limit(limit) => limit,
-        CheckRefusal::CardUnanswered => {
+        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
             return Failure::new(
-                CARD_UNANSWERED.into(),
+                CHECK_UNAVAILABLE.into(),
                 RefusalClass::Transient,
-                CARD_UNANSWERED_MESSAGE.into(),
-            );
+                check_unavailable_sentence(error).into(),
+            )
+            .with_retry_after_ms(CHECK_RETRY_MS);
         }
         CheckRefusal::UnexpectedMediaVerdict => {
             return Failure::new(
@@ -571,6 +1000,14 @@ fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
     .with_detail(spend_limit_failure_detail(limit, card_id.as_deref()))
 }
 
+fn check_unavailable_sentence(error: &CheckRefusal) -> &'static str {
+    if matches!(error, CheckRefusal::CardUnanswered) {
+        CARD_UNANSWERED_MESSAGE
+    } else {
+        CHECK_UNAVAILABLE_MESSAGE
+    }
+}
+
 pub struct LiveHold {
     /// The first check. Its estimate stays as first asked, because the owner
     /// refuses a repeat of the same id with another one.
@@ -586,6 +1023,11 @@ pub struct LiveHold {
     approved: bool,
     minute: u64,
     next_at_ms: u64,
+    start_until: Instant,
+    last_start_answer: Option<Instant>,
+    last_answered_ms: u64,
+    waiting_for_answer: bool,
+    renewal: Option<SpendCheck>,
 }
 
 impl LiveHold {
@@ -595,7 +1037,19 @@ impl LiveHold {
         request: SpendCheck,
         card_open: bool,
     ) -> Result<Self, CheckRefusal> {
-        let (approved, hold_id) = match budget.check_again(request.clone(), card_open).await? {
+        Self::start_until(budget, request, card_open, Instant::now() + LIVE_START_WAIT).await
+    }
+
+    pub(crate) async fn start_until(
+        budget: &Budget,
+        request: SpendCheck,
+        card_open: bool,
+        until: Instant,
+    ) -> Result<Self, CheckRefusal> {
+        let (approved, hold_id) = match budget
+            .check_until(request.clone(), card_open, until)
+            .await?
+        {
             Approval::Allowed(hold) => (true, hold),
             Approval::Unavailable | Approval::Unsupported => (false, None),
         };
@@ -607,6 +1061,11 @@ impl LiveHold {
             approved,
             minute: 0,
             next_at_ms: u64::MAX,
+            start_until: until,
+            last_start_answer: approved.then(Instant::now),
+            last_answered_ms: 0,
+            waiting_for_answer: false,
+            renewal: None,
         })
     }
 
@@ -618,8 +1077,14 @@ impl LiveHold {
             return Ok(());
         };
         self.request = request.clone();
-        if let Approval::Allowed(hold) = self.reservation.budget.check(request).await? {
+        if let Approval::Allowed(hold) = self
+            .reservation
+            .budget
+            .check_until(request, false, self.start_until)
+            .await?
+        {
             self.approved = true;
+            self.last_start_answer = Some(Instant::now());
             // If no other limit applies, the owner places the hold only now.
             if hold.is_some() {
                 self.reservation.id = hold;
@@ -643,6 +1108,9 @@ impl LiveHold {
 
     /// The first minute starts now.
     pub fn admitted(&mut self, now_ms: u64) {
+        self.last_answered_ms = self.last_start_answer.take().map_or(now_ms, |answer| {
+            now_ms.saturating_sub(answer.elapsed().as_millis() as u64)
+        });
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
     }
 
@@ -657,38 +1125,64 @@ impl LiveHold {
 
     /// Return the match key only when recovering the first explicit allowance.
     pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, CheckRefusal> {
-        self.minute += 1;
+        let grace_until = self
+            .last_answered_ms
+            .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64);
+        if self.waiting_for_answer && now_ms >= grace_until {
+            return Err(CheckRefusal::Unavailable);
+        }
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         // The minute this was for is over; dropping it releases it.
         self.minute_reservation = None;
-        let hold = self.reservation.id.as_ref();
-        let Some(hold) = hold.or(self.request.hold_id.as_ref()).cloned() else {
-            // Without a hold, retry the base id so new limits can reserve under
-            // the same match key as usage.
-            if let Approval::Allowed(hold) =
-                self.reservation.budget.check(self.request.clone()).await?
-            {
-                self.reservation.id = hold;
-                if !self.approved {
-                    self.approved = true;
-                    return Ok(self.usage_id());
-                }
-            }
-            return Ok(None);
-        };
-        // Retain the hold when the owner is out, or can't extend it.
         let budget = &self.reservation.budget;
-        let mut request = self.request.clone();
-        request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
-        request.estimate = self.minute_estimate;
-        request.hold_id = Some(hold);
-        if budget.check(request.clone()).await? == Approval::Unsupported {
+        let base_hold = self
+            .reservation
+            .id
+            .as_ref()
+            .or(self.request.hold_id.as_ref());
+        let mut request = self.renewal.take().unwrap_or_else(|| {
+            let mut request = self.request.clone();
+            self.minute += 1;
+            // Until the first hold, keep the match key already used for usage.
+            if let Some(hold) = base_hold {
+                request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
+                request.estimate = self.minute_estimate;
+                request.hold_id = Some(hold.clone());
+            }
+            request
+        });
+        let mut verdict = budget.check_once(&request, false, true).await;
+        if request.hold_id.is_some() && matches!(verdict, Ok(Approval::Unsupported)) {
             // Nothing was sent under this id, so the minute can use it to ask
             // for a hold of its own. A reached limit then still ends the work.
             request.hold_id = None;
-            if let Approval::Allowed(hold) = budget.check(request).await? {
-                self.minute_reservation = Some(budget.reservation(hold));
+            verdict = budget.check_once(&request, false, false).await;
+        }
+        match verdict {
+            Ok(Approval::Allowed(hold)) => {
+                self.last_answered_ms = now_ms;
+                self.waiting_for_answer = false;
+                if base_hold.is_none() {
+                    self.reservation.id = hold;
+                    if !self.approved {
+                        self.approved = true;
+                        return Ok(self.usage_id());
+                    }
+                } else if request.hold_id.is_none() {
+                    self.minute_reservation = Some(budget.reservation(hold));
+                }
             }
+            Ok(Approval::Unavailable | Approval::Unsupported) => {
+                self.waiting_for_answer = false;
+            }
+            Err(CheckRefusal::Unavailable) if now_ms < grace_until => {
+                self.waiting_for_answer = true;
+                self.next_at_ms = self.next_at_ms.min(grace_until);
+                // The owner may have extended the hold before the answer was lost.
+                // Repeating the id avoids reserving that minute a second time.
+                self.renewal = Some(request);
+            }
+            Err(error) => return Err(error),
         }
         Ok(None)
     }
@@ -704,5 +1198,74 @@ impl LiveHold {
     pub(crate) fn with_minute_estimate(mut self, estimate: Option<u64>) -> Self {
         self.minute_estimate = estimate;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(file: &mut LimitsFile, asked: u64, limits: Limits) {
+        let reply = LimitVerdict {
+            reply: Verdict::allow(),
+            word: Some(Some(limits)),
+        };
+        file.observe(Kind::Media, asked, &reply, &reply.reply);
+    }
+
+    #[test]
+    fn spend_outage_unwritten_changes_override_stale_words_only_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        for (old, next) in [(Limits::None, Limits::Set), (Limits::Set, Limits::None)] {
+            let mut file = LimitsFile::beside(&path);
+            let asked = file.tick();
+            answer(&mut file, asked, old.clone());
+            assert_eq!(LimitsFile::beside(&path).word(Kind::Media), Some(&old));
+
+            file.fail_writes = true;
+            let asked = file.tick();
+            answer(&mut file, asked, old.clone());
+            assert_eq!(LimitsFile::beside(&path).word(Kind::Media), Some(&old));
+            assert!(!file.warned, "an unchanged word must not be written again");
+
+            let asked = file.tick();
+            answer(&mut file, asked, next.clone());
+            assert_eq!(file.word(Kind::Media), Some(&next));
+            assert_eq!(LimitsFile::beside(&path).word(Kind::Media), None);
+            assert!(file.warned);
+        }
+    }
+
+    #[test]
+    fn spend_outage_an_in_flight_none_cannot_clear_set_but_a_new_question_can_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let mut file = LimitsFile::beside(&path);
+        let early = file.tick();
+        let later = file.tick();
+        answer(&mut file, later, Limits::Set);
+        answer(&mut file, early, Limits::None);
+        assert_eq!(file.word(Kind::Media), Some(&Limits::Set));
+        assert!(matches!(
+            file.catalog(Some(CatalogStatus {
+                has_provider: true,
+                complete: Some(true),
+                running: false
+            })),
+            OwnerCatalog::Definite(CatalogAnswer::LimitsKnown)
+        ));
+        drop(file);
+
+        let mut file = LimitsFile::beside(&path);
+        assert_eq!(
+            file.catalog(None),
+            OwnerCatalog::IncompleteOrUnreachable {
+                last: Some(CatalogAnswer::LimitsKnown)
+            }
+        );
+        let next = file.tick();
+        answer(&mut file, next, Limits::None);
+        assert_eq!(file.word(Kind::Media), Some(&Limits::None));
     }
 }
