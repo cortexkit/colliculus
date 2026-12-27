@@ -1791,6 +1791,9 @@ async fn image_tools_off_preserves_tool_route_wire_bytes() {
 mod media_tool_tests;
 
 #[cfg(test)]
+mod refusal_wire_tests;
+
+#[cfg(test)]
 mod logging_tests {
     use super::*;
     use tracing_subscriber::prelude::*;
