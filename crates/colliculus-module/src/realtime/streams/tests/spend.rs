@@ -164,6 +164,85 @@ async fn spend_outage_dictation_goes_on_when_the_owner_said_no_limits() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_unsettled_dictation_asks_at_thirty_seconds_and_ends_or_continues_at_the_minute() {
+    for recover in [false, true] {
+        let hold = || Verdict::allow_with_hold("stream-hold", 500_000);
+        let next = if recover {
+            hold()
+        } else {
+            Verdict::wait(5_000)
+        };
+        let fake = Fake::new([hold(), Verdict::wait(5_000), next]);
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let f = Fixture::with_budget(clock.clone(), fake.client());
+        let mut call = f.open().await;
+        f.usage();
+        f.final_text();
+        assert!(matches!(
+            call.events.recv().await.unwrap(),
+            StreamEvent::Final { .. }
+        ));
+        clock.0.store(30_999, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.asked().len(), 1);
+        clock.0.store(31_000, Ordering::SeqCst);
+        fake.wait_for_calls(2).await;
+        clock.0.store(56_000, Ordering::SeqCst);
+        fake.wait_for_calls(3).await;
+        clock.0.store(60_999, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(matches!(
+            call.answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(fake.releases.lock().unwrap().is_empty());
+        clock.0.store(61_000, Ordering::SeqCst);
+        if recover {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(matches!(
+                call.answer.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            f.finish();
+            assert!(matches!(
+                (&mut call.answer).await.unwrap().unwrap(),
+                StreamAnswer::Success(_)
+            ));
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), f.adapter.input_ended.notified())
+                .await
+                .unwrap();
+            f.finish();
+            let StreamAnswer::Failure(ended) = (&mut call.answer).await.unwrap().unwrap() else {
+                panic!("expected a terminal spending failure");
+            };
+            assert_eq!(ended.failure.code, "spending_unsettled");
+            assert_eq!(ended.failure.retry_after_ms, Some(5000));
+            assert_eq!(ended.segments[0].text, "a final");
+            assert_eq!(ended.causes.unwrap()[0]["code"], "spending_unsettled");
+        }
+        let asked = fake.asked();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[1], asked[2]);
+        assert_eq!(
+            asked[1]["request_id"],
+            format!("{}:minute-1", asked[0]["request_id"].as_str().unwrap())
+        );
+        assert_eq!(asked[1]["hold_id"], "stream-hold");
+        let record = f
+            .streams
+            .store
+            .stream("direct", "invented-stream")
+            .unwrap()
+            .unwrap()
+            .usage;
+        assert_eq!(record.measurements[0].quantity, "1.25");
+        assert_eq!(*fake.releases.lock().unwrap(), ["stream-hold"]);
+        f.streams.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_outage_dictation_ends_at_five_minutes_with_its_usage_and_one_hold() {
     let fake = Fake::new([Verdict::allow_with_hold("stream-hold", 500_000)])
         .with_limits()

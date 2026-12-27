@@ -1581,6 +1581,112 @@ async fn first_verdicts_only_make_allowances_and_waiting_cards_visible() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_unsettled_fonso_order_waits_before_opening_work_and_keeps_its_terms() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            Verdict::wait(250).into(),
+            Verdict::wait(250).into(),
+            Verdict::allow_with_hold("checked-hold", HOLD_ENDS_MS).into(),
+        ],
+    );
+    let started = tokio::time::Instant::now();
+    let mut order = Box::pin(f.image());
+    tokio::select! {
+        result = &mut order => panic!("expected a spending wait, got {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(300)) => {},
+    }
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 2);
+    assert!(f.fake.opened.lock().unwrap().is_empty());
+    let (error, answer) = order.await;
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert!(error.is_none(), "{answer}");
+    assert_eq!(answer["status"], "accepted");
+    let requests = f.fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_fonso_order_refuses_at_thirty_seconds_and_does_not_open_work() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        (0..7).map(|_| Verdict::wait(5_000).into()).collect(),
+    );
+    let started = tokio::time::Instant::now();
+    let (error, answer) = f.image().await;
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(error.as_deref(), Some("spending_unsettled"));
+    assert_eq!(answer["class"], "transient");
+    assert_eq!(answer["retry_after_ms"], 5000);
+    assert_eq!(answer["retryable"], true);
+    assert_eq!(f.rows(), 0);
+    assert!(f.fake.opened.lock().unwrap().is_empty());
+    let requests = f.fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_fonso_order_keeps_an_outage_deadline_when_the_owner_leaves() {
+    let mut replies = (0..6).map(|_| Reply::Absent).collect::<Vec<_>>();
+    replies.push(Verdict::wait(250).into());
+    let f = Fixture::new(false, true, true, replies);
+    let started = tokio::time::Instant::now();
+    let mut order = Box::pin(f.image());
+    tokio::select! {
+        result = &mut order => panic!("expected a spending wait, got {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(45_100)) => {},
+    }
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 7);
+    f.fake.tracker_absent.store(true, Ordering::SeqCst);
+    let (error, _) = order.await;
+    assert_eq!(error.as_deref(), Some("spending_unsettled"));
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
+    assert_eq!(f.rows(), 0);
+    assert!(f.fake.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_fonso_order_timer_keeps_the_open_card_until_a_readable_verdict() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            filed(ask("fixture-card"), "el_fixture"),
+            Verdict::wait(250).into(),
+            Verdict::wait(250).into(),
+            Verdict::allow_with_hold("checked-hold", HOLD_ENDS_MS).into(),
+        ],
+    );
+    let (error, reply) = f.image().await;
+    assert!(error.is_none(), "{reply}");
+    let id = reply["task_id"].as_str().unwrap();
+    for (count, tick) in [(2, 5_000), (3, 35_000)] {
+        f.tick(tick).await;
+        let row = record(&f.fake.store, id).unwrap();
+        assert_eq!(row["status"], "waiting_approval");
+        assert_eq!(row["card_id"], "el_fixture");
+        assert_eq!(f.fake.requests.lock().unwrap().len(), count);
+        assert!(f.fake.progress.lock().unwrap().is_empty());
+    }
+    f.tick(65_000).await;
+    let row = record(&f.fake.store, id).unwrap();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["hold_id"], "checked-hold");
+    assert!(row["card_id"].is_null());
+    assert_eq!(f.fake.opened.lock().unwrap().len(), 1);
+    let requests = f.fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_first_allow_is_replayed_with_identical_facts_and_released() {
     let f = Fixture::new(
         false,

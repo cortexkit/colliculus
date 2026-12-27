@@ -1188,17 +1188,10 @@ impl AttemptRunner {
                     .pin
                     .admission_valid_until_ms
                     .saturating_sub(self.services.clock.now_ms());
-                spend_allowed |= tokio::time::timeout(
-                    Duration::from_millis(remaining),
-                    check.check(&live.account.credential_id),
-                )
-                .await
-                .map_err(|_| {
-                    colliculus_core::budget::unstarted_failure(
-                        &colliculus_core::budget::CheckRefusal::Unavailable,
-                        self.services.clock.now_ms(),
-                    )
-                })??;
+                let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
+                spend_allowed |= check
+                    .check_until(&live.account.credential_id, until)
+                    .await?;
             }
             let key = self
                 .read_key(job, &live.account.credential_id, &request.url)

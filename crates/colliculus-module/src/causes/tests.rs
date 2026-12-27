@@ -90,6 +90,7 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
         ("vendor_unavailable", "provider_unavailable"),
         ("spend_limit_reached", "spending_refused"),
         ("spend_check_unavailable", "spending_not_checked"),
+        ("spending_unsettled", "spending_unsettled"),
         ("budget_unexpected_media_verdict", "spending_not_checked"),
         ("realtime_lane_full", "calls_full"),
         ("queue_full", "too_many_waiting"),

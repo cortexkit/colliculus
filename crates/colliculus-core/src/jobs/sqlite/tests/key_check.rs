@@ -5,6 +5,7 @@ use super::*;
 use cortexkit_role_budget::{
     Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit, Verdict, VerdictRequest,
 };
+use std::time::Duration;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
@@ -170,6 +171,29 @@ async fn a_refusal_for_the_chosen_key_ends_the_job_and_then_gives_its_hold_back(
     assert_eq!(failure.message, budget::KEY_LIMIT_SENTENCE);
     assert_eq!(failure.detail.as_ref().unwrap()["id"], "chosen-key");
     assert_eq!(failure.detail.as_ref().unwrap()["reason"], "limit_reached");
+    assert!(tracker.releases.lock().unwrap().is_empty());
+    jobs.finish(&id, Err(failure)).await.unwrap();
+    assert_eq!(*tracker.releases.lock().unwrap(), ["first-hold"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_key_check_ends_when_the_admission_expires() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let folder = tempfile::tempdir().unwrap();
+    let tracker = Arc::new(Tracker::default());
+    tracker.next(Ok(Verdict::allow_with_hold("first-hold", HOUR_MS)));
+    let jobs = started(&f, &folder.path().join("media.sqlite"), &tracker);
+    let id = submit(&jobs).await;
+    tracker.next(Ok(Verdict::wait(5_000)));
+    let started = tokio::time::Instant::now();
+    let failure = check(&jobs, &id)
+        .check_until("chosen-key", started + Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(failure.code, "spending_unsettled");
+    assert_eq!(failure.retry_after_ms, Some(5000));
+    assert_eq!(tracker.asked.lock().unwrap().len(), 2);
     assert!(tracker.releases.lock().unwrap().is_empty());
     jobs.finish(&id, Err(failure)).await.unwrap();
     assert_eq!(*tracker.releases.lock().unwrap(), ["first-hold"]);

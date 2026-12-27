@@ -1,7 +1,7 @@
 use super::{super::*, renewal::RenewalGate, reports::RelayReports, tools::ToolCalls};
 use crate::realtime::observations::{Observations, StartReport};
 use colliculus_core::{
-    budget::{self, LiveHold, MINUTE_MS},
+    budget::{self, LiveHold},
     realtime::GeminiEnd,
 };
 use colliculus_engines::gemini_live::LiveModel;
@@ -194,12 +194,11 @@ impl Calls {
         hold: Option<LiveHold>,
     ) {
         let Some(mut hold) = hold else { return };
-        let mut next = record.usage.started_at_ms.saturating_add(MINUTE_MS);
         loop {
             tokio::select! {
                 biased;
                 _ = live.stopped() => return,
-                _ = tokio::time::sleep(Duration::from_millis(next.saturating_sub(self.now()))) => {},
+                _ = tokio::time::sleep(Duration::from_millis(hold.next_at_ms().saturating_sub(self.now()))) => {},
             }
             let guard = live.extending.lock().await;
             if *live.stopped.borrow() {
@@ -207,17 +206,21 @@ impl Calls {
             }
             let now = self.now();
             if !hold.due(now) {
-                // Attach restarts the minute after setup started; wait for it
-                // instead of polling.
-                next = hold.next_at_ms();
                 continue;
             }
-            next = now.saturating_add(MINUTE_MS);
-            let Ok(current) = self.current_gemini(record) else {
-                continue;
-            };
-            if current.terminal || now >= current.admission.pin.lease_valid_until_ms {
-                continue;
+            match self.current_gemini(record) {
+                Ok(current) if current.terminal => return,
+                Ok(current) if now < current.admission.pin.lease_valid_until_ms => {}
+                _ => {
+                    // A renewal can win the race with lease expiry. Keep the
+                    // hold until the lapse watcher actually ends the call.
+                    drop(guard);
+                    tokio::select! {
+                        _ = live.stopped() => return,
+                        _ = tokio::time::sleep(STORE_RETRY) => {},
+                    }
+                    continue;
+                }
             }
             match hold.extend(now).await {
                 Ok(budget_id) => {

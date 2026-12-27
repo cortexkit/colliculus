@@ -407,6 +407,11 @@
       "about": "A limit counts all computers, and what the others have spent isn't known now."
     },
     {
+      "code": "spending_unsettled",
+      "group": "connection",
+      "about": "Spending Tracker is still adding up earlier spending, so it couldn't check whether this fits the limit."
+    },
+    {
       "code": "starting",
       "group": "wait",
       "about": "Voice and Media is starting. It ends by itself."

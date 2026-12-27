@@ -22,7 +22,7 @@ use colliculus_engines::rows::{
 use cortexkit_role_budget::{
     ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
     WithdrawReply, WithdrawRequest, CONTRACT, LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER,
-    RELEASE, VERDICT, WITHDRAW,
+    RELEASE, SPENDING_UNSETTLED_CONSUMER, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind},
@@ -69,11 +69,12 @@ pub fn with_consumer(
     options.timeout = BOUND;
     options.route_retry_deadline = BOUND;
     let connect = |mut options: CallOptions, route| {
-        // CallOptions clones share their declarations. Only budget routes should
-        // ask the owner to send the `limits` member of a verdict.
+        // CallOptions clones share their declarations. These capabilities are
+        // for verdicts, not for routes to other modules.
         options.reverse_requests = ReverseRequestRegistry::new();
         let options = options
             .with_consumer_capability(LIMITS_KNOWN_CONSUMER)
+            .and_then(|options| options.with_consumer_capability(SPENDING_UNSETTLED_CONSUMER))
             .expect("a constant and valid capability name");
         Arc::new(CapabilityTransport::with_consumer(
             consumer.clone(),

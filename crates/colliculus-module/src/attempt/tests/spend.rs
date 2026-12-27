@@ -207,6 +207,85 @@ async fn spend_outage_leaving_during_routing_keeps_the_accepted_job_and_its_iden
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_unsettled_submit_and_key_retry_the_same_question_before_paid_work() {
+    let fake = Fake::new([
+        Verdict::wait(250),
+        Verdict::wait(250),
+        Verdict::allow_with_hold("fixture-hold", 500_000),
+        Verdict::wait(250),
+        Verdict::wait(250),
+        Verdict::allow_with_hold("fixture-hold", 500_000),
+    ])
+    .with_several_keys();
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    add_second_key(&f).await;
+    let jobs = f.services.jobs.clone();
+    let submit = tokio::spawn(async move { jobs.submit("alice", request()).await });
+    fake.wait_for_calls(2).await;
+    assert!(!submit.is_finished());
+    assert!(!f
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.account_for"));
+    submit.await.unwrap().unwrap();
+    fake.wait_for_calls(5).await;
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    fake.wait_for_calls(6).await;
+    f.settle().await;
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 6);
+    assert!(asked[..3].iter().all(|question| question == &asked[0]));
+    let mut keyed = asked[0].clone();
+    keyed["credential_id"] = json!("fixture-credential");
+    assert!(asked[3..].iter().all(|question| question == &keyed));
+    let entries = f.entries().await;
+    let record = &entries["entries"][0]["record"];
+    assert_eq!(record["status"], "done");
+    assert_eq!(record["budget_request_id"], asked[0]["request_id"]);
+    // The owner settles sent work from usage instead of releasing the hold.
+    assert!(fake.releases.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_key_timeout_does_not_send_and_gives_back_the_original_hold() {
+    let fake = Fake::new(
+        std::iter::once(Verdict::allow_with_hold("fixture-hold", 500_000))
+            .chain(std::iter::repeat_with(|| Verdict::wait(5_000)).take(8)),
+    )
+    .with_several_keys();
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    add_second_key(&f).await;
+    let id = f.submit().await;
+    fake.wait_for_calls(2).await;
+    let started = tokio::time::Instant::now();
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(31), async {
+        loop {
+            f.settle().await;
+            if let Some(failure) = f.status(&id).await.failure {
+                break failure;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(30));
+    assert_eq!(failure.code, "spending_unsettled");
+    assert_eq!(failure.retry_after_ms, Some(5_000));
+    assert!(f.key_calls().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
+    assert_eq!(*fake.releases.lock().unwrap(), ["fixture-hold"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_outage_job_checks_before_admission_and_repeats_the_same_question() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let engine = transcribing();
@@ -432,6 +511,47 @@ fn voice_message() -> Value {
         "decision_id":"fixture-decision", "agent_id":"untrusted-body-agent",
         "input":{"audio":{"mime":"audio/wav","bytes":bytes.len(),"data":audio,"sha256":format!("{:x}", Sha256::digest(&bytes))}}
     }})
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_sample_voice_message_is_refused_before_any_job_or_admission() {
+    let fake = Fake::new(std::iter::repeat_with(|| Verdict::wait(5_000)).take(4)).taking_unpriced();
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    let handler = crate::service::Handler::new(f.services.clone());
+    handler.recover().await.unwrap();
+    let request = voice_message();
+    let started = tokio::time::Instant::now();
+    let error = error_frame(
+        handler
+            .request_as("reserved:callosum", &serde_json::to_vec(&request).unwrap())
+            .await,
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(15));
+    assert_eq!(error["code"], "spending_unsettled");
+    assert_eq!(error["detail"]["retry_after_ms"], 5000);
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|question| question == &asked[0]));
+    let jobs: i64 = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(jobs, 0);
+    assert!(!f
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.account_for"));
+    assert!(fake.releases.lock().unwrap().is_empty());
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    sample(
+        "voice-message-unsettled.json",
+        json!({"request":request,"frame":"error","answer":error}),
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use cortexkit_role_media::errors::{Failure, Refusal};
 use rusqlite::params;
 use std::sync::{Arc, Mutex};
+use tokio::time::Instant;
 
 /// A job's money question is asked before routing chooses the key that pays. The
 /// owner can check the limits of a key only if the question names it.
@@ -21,7 +22,16 @@ pub trait KeyCheck: Send + Sync {
     ///
     /// Returns whether the owner has allowed this spend now. The attempt then has
     /// to say when it sends the job, as for a job that was allowed when submitted.
-    async fn check(&self, credential_id: &str) -> Result<bool, Failure>;
+    async fn check_until(&self, credential_id: &str, until: Instant) -> Result<bool, Failure>;
+
+    /// Asks with the ordinary spend check's deadline when no admission ends sooner.
+    async fn check(&self, credential_id: &str) -> Result<bool, Failure> {
+        self.check_until(
+            credential_id,
+            Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT,
+        )
+        .await
+    }
 }
 
 /// The check of a job that has a question of its own. A media task asks once for all
@@ -36,11 +46,12 @@ pub(super) struct JobKeyCheck {
 
 #[async_trait]
 impl KeyCheck for JobKeyCheck {
-    async fn check(&self, credential_id: &str) -> Result<bool, Failure> {
+    async fn check_until(&self, credential_id: &str, until: Instant) -> Result<bool, Failure> {
         let Some(question) = self.question.for_key(credential_id) else {
             return Ok(false);
         };
-        match self.budget.check(question).await {
+        let until = until.min(Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT);
+        match self.budget.check_until(question, false, until).await {
             Ok(Approval::Allowed(hold)) => {
                 let saved = self.save(hold);
                 saved

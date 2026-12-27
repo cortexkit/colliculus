@@ -1,0 +1,36 @@
+{
+  "answer": {
+    "code": "spending_unsettled",
+    "detail": {
+      "causes": [
+        {
+          "code": "spending_unsettled",
+          "group": "connection",
+          "started": "no"
+        }
+      ],
+      "class": "transient",
+      "retry_after_ms": 5000
+    },
+    "message": "Your earlier spending is still being added up, so this couldn't be checked. Try again in a moment."
+  },
+  "frame": "error",
+  "request": {
+    "method": "media.submit",
+    "params": {
+      "agent_id": "untrusted-body-agent",
+      "client_job_id": "sample-voice-message",
+      "decision_id": "fixture-decision",
+      "input": {
+        "audio": {
+          "bytes": 52,
+          "data": "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==",
+          "mime": "audio/wav",
+          "sha256": "0d9ba9d94bc0489c16cf911a06bae8aaad9c1e38ce184640af209ffd8d2feaf0"
+        }
+      },
+      "kind": "transcribe",
+      "model": "fixture-model"
+    }
+  }
+}

@@ -41,7 +41,7 @@ fn final_usage(active: &str) -> Option<LiveUsage> {
     })
 }
 
-fn closes(f: &LiveFixture) -> usize {
+pub(super) fn closes(f: &LiveFixture) -> usize {
     sent(f).iter().filter(|sent| **sent == Sent::Close).count()
 }
 

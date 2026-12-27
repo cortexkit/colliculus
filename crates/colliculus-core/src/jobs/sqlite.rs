@@ -1557,7 +1557,11 @@ impl Jobs {
                 {
                     key.remember(&store, Some(&id), &request_id, estimate, now)?;
                 } else if had_pending
-                    && !matches!(verdict, Err(budget::CheckRefusal::CardUnanswered))
+                    && !matches!(
+                        verdict,
+                        Err(budget::CheckRefusal::CardUnanswered
+                            | budget::CheckRefusal::SpendingUnsettled)
+                    )
                 {
                     // A resolved card has been used. A later refusal must not
                     // tie the caller to the old decision after the period resets.

@@ -201,6 +201,7 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
         ("spend_check_unavailable" | "budget_unexpected_media_verdict", _) => {
             "spending_not_checked"
         }
+        ("spending_unsettled", _) => "spending_unsettled",
         ("realtime_lane_full", _) => "calls_full",
         ("queue_full", _) => "too_many_waiting",
         ("privacy_local_only", _) => "stays_on_devices",
@@ -358,6 +359,7 @@ fn started(
             code,
             "spend_limit_reached"
                 | "spend_check_unavailable"
+                | "spending_unsettled"
                 | "budget_unexpected_media_verdict"
                 | "realtime_lane_full"
                 | "queue_full"

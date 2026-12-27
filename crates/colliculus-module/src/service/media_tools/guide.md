@@ -62,6 +62,8 @@ If Spending Tracker isn't installed, an order can start without approval. Otherw
 the tool waits up to a minute for a spending decision before refusing the order
 with `spend_check_unavailable`; if the person switched Spending Tracker off, it
 refuses right away.
+If Spending Tracker is still adding up earlier spending, the tool checks again for
+up to 30 seconds before returning `spending_unsettled`.
 
 ## Follow the task
 

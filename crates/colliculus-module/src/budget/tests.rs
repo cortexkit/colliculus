@@ -21,10 +21,11 @@ use tracing_subscriber::{layer::Context, prelude::*, Layer};
 mod media;
 mod outage;
 mod unpriced;
+mod unsettled;
 pub(crate) use outage::none as limits_none;
 
 fn sample_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.2")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.3")
 }
 
 pub(crate) fn sample(name: &str, value: serde_json::Value) {
@@ -128,9 +129,11 @@ fn spend_limit_sample_inventory_and_checksums() {
         "astro/two-keys-room.requests.jsonl",
         "astro/unsent-job.requests.jsonl",
         "call-ended-not-checked.json",
+        "call-ended-unsettled.json",
         "call-ended.json",
         "call-key-not-checked.json",
         "call-key-refused.json",
+        "call-key-unsettled.json",
         "dictation-ended-unsynced.json",
         "dictation-ended.json",
         "voice-message-card.json",
@@ -138,6 +141,7 @@ fn spend_limit_sample_inventory_and_checksums() {
         "voice-message-not-checked.json",
         "voice-message-refused-unsynced.json",
         "voice-message-refused.json",
+        "voice-message-unsettled.json",
     ];
     let dir = sample_dir();
     let inventory = |directory: &std::path::Path| {
@@ -680,6 +684,7 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         Verdict::allow_with_hold("fixture-hold", 500_000).into(),
         Answer::Slow,
         Verdict::Refuse { limit: limit() }.into(),
+        Answer::Absent,
     ]);
     let client = fake.client();
     let mut hold = LiveHold::start(&client, priced("base"), false)
@@ -687,10 +692,11 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         .unwrap();
     hold.check_key("fixture-credential-id").await.unwrap();
     hold.admitted(0);
-    assert!(!hold.due(59_999));
-    assert!(hold.due(60_000));
-    hold.extend(60_000).await.unwrap();
-    hold.extend(120_000).await.unwrap();
+    assert!(!hold.due(29_999));
+    assert!(hold.due(30_000));
+    hold.extend(30_000).await.unwrap();
+    hold.extend(90_000).await.unwrap();
+    hold.extend(150_000).await.unwrap();
     assert_eq!(
         reached(hold.extend(180_000).await.unwrap_err()).limit,
         limit()
@@ -702,7 +708,14 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
             .iter()
             .map(|r| r.request_id.as_str())
             .collect::<Vec<_>>(),
-        ["base", "base", "base", "base:minute-2", "base:minute-3"]
+        [
+            "base",
+            "base",
+            "base",
+            "base:minute-2",
+            "base:minute-3",
+            "base:minute-3"
+        ]
     );
     assert!(requests[1..]
         .iter()

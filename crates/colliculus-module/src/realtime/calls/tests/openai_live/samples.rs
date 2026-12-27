@@ -5,6 +5,7 @@
 use super::super::*;
 use super::{
     delegation::{answer, commentary, delegation, heard, progressed, receipt, sent, watch},
+    end::closes,
     token::{allow, request, LiveFixture, AGENT, CALL, HOLD, OFFER, PRINCIPAL, TTL},
 };
 use crate::budget::tests::{
@@ -24,6 +25,334 @@ async fn refused_key(f: &LiveFixture, change: impl FnOnce()) -> Value {
             .await,
     );
     json!({"request":request,"frame":"error","answer":error})
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_sample_call_key_times_out_before_routing_or_vendor_open() {
+    let budget = BudgetFake::new(std::iter::repeat_with(|| Verdict::wait(5_000)).take(3));
+    let f = LiveFixture::new(budget.clone());
+    let started = tokio::time::Instant::now();
+    let served = refused_key(&f, || {}).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    assert_eq!(served["answer"]["code"], "spending_unsettled");
+    assert_eq!(served["answer"]["detail"]["retry_after_ms"], 5000);
+    let asked = budget.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0], asked[1]);
+    f.nothing_held();
+    assert!(budget.releases.lock().unwrap().is_empty());
+    sample("call-key-unsettled.json", served);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_call_start_and_key_retry_without_opening_at_the_vendor() {
+    let budget = BudgetFake::new([
+        Verdict::wait(250),
+        Verdict::wait(250),
+        allow(),
+        Verdict::wait(250),
+        Verdict::wait(250),
+        allow(),
+    ])
+    .with_several_keys();
+    let f = LiveFixture::new(budget.clone());
+    let mut token = Box::pin(f.token(request(Some(OFFER))));
+    for (count, key_known) in [(2, false), (5, true)] {
+        tokio::select! {
+            result = &mut token => panic!("expected a spending wait, got {result:?}"),
+            _ = budget.wait_for_calls(count) => {},
+        }
+        assert_eq!(f.vendor.created(), 0);
+        assert!(f.vault.calls().is_empty());
+        assert_eq!(!f.routing.calls().is_empty(), key_known);
+    }
+    token.await.unwrap();
+    let asked = budget.asked();
+    assert_eq!(asked.len(), 6);
+    assert!(asked[..3].iter().all(|question| question == &asked[0]));
+    let mut keyed = asked[0].clone();
+    keyed["credential_id"] = json!("fixture-credential");
+    assert!(asked[3..].iter().all(|question| question == &keyed));
+    assert_eq!(f.vendor.created(), 1);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_call_key_keeps_the_earlier_admission_end_and_gives_it_back() {
+    let budget = BudgetFake::new([allow(), Verdict::wait(5_000)]).with_several_keys();
+    let f = LiveFixture::new(budget.clone());
+    f.routing.set_admission_ttl_ms(3_000);
+    let started = tokio::time::Instant::now();
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.code, "spending_unsettled");
+    assert_eq!(error.detail.retry_after_ms, Some(5000));
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    let asked = budget.asked();
+    assert_eq!(asked.len(), 2);
+    let mut keyed = asked[0].clone();
+    keyed["credential_id"] = json!("fixture-credential");
+    assert_eq!(asked[1], keyed);
+    assert_eq!(*budget.releases.lock().unwrap(), [HOLD]);
+    until(|| f.routes("run_finished") == 1).await;
+    assert!(f.vault.calls().is_empty());
+    assert_eq!(f.vendor.created(), 0);
+    assert!(f.record().is_none());
+    assert_eq!(f.lane.in_use(), 0);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_sample_call_ends_at_its_allowed_minute_with_usage_and_one_hold() {
+    let budget = BudgetFake::new([allow(), Verdict::wait(5_000)])
+        .with_limits()
+        .stays_away();
+    let f = LiveFixture::new(budget.clone());
+    *f.vendor.close_usage.lock().unwrap() = Some(colliculus_engines::openai_live::LiveUsage {
+        active_seconds: Some("18.75".into()),
+        paused_seconds: Some("0".into()),
+        seconds: Some("18.75".into()),
+    });
+    f.token(request(Some(OFFER))).await.unwrap();
+    let mut watch = watch(&f);
+    f.advance(29_999);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(budget.asked().len(), 1);
+    f.advance(1);
+    budget.wait_for_calls(2).await;
+    f.advance(5_000);
+    budget.wait_for_calls(3).await;
+    f.advance(24_999);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!f.record().unwrap().terminal);
+    assert!(budget.releases.lock().unwrap().is_empty());
+    f.advance(1);
+    let ended = loop {
+        let event = watch.events.recv().await.unwrap();
+        if event.event_type == WatchType::Ended {
+            break event;
+        }
+    };
+    let failure = ended.failure.clone().unwrap();
+    assert_eq!(failure.code, "spending_unsettled");
+    assert_eq!(failure.retry_after_ms, Some(5000));
+    let [usage] = <[_; 1]>::try_from(f.usage()).unwrap();
+    assert_eq!(usage.measurements[0].quantity, "18.75");
+    let asked = budget.asked();
+    assert_eq!(
+        asked[1]["request_id"],
+        format!("{}:minute-1", asked[0]["request_id"].as_str().unwrap())
+    );
+    assert_eq!(asked[1]["hold_id"], HOLD);
+    assert!(asked[1..].iter().all(|question| question == &asked[1]));
+    let answer = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert_eq!(answer.failure, ended.failure);
+    let event = crate::service::Handler::watch_answer(&watch, ended);
+    assert_eq!(
+        event.causes.as_ref().unwrap()[0]["code"],
+        "spending_unsettled"
+    );
+    sample(
+        "call-ended-unsettled.json",
+        json!({"frame":"stream_data","event":event,"ended_answer":answer}),
+    );
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_call_renews_at_fifty_five_seconds_without_counting_a_minute_twice() {
+    let budget = BudgetFake::new(
+        std::iter::once(allow())
+            .chain(std::iter::repeat_with(|| Verdict::wait(5_000)).take(5))
+            .chain([allow(), allow()]),
+    );
+    let f = LiveFixture::new(budget.clone());
+    f.token(request(Some(OFFER))).await.unwrap();
+    f.advance(30_000);
+    budget.wait_for_calls(2).await;
+    for count in 3..=7 {
+        f.advance(5_000);
+        budget.wait_for_calls(count).await;
+    }
+    f.advance(5_000);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!f.record().unwrap().terminal);
+    assert_eq!(budget.asked().len(), 7);
+    f.advance(30_000);
+    budget.wait_for_calls(8).await;
+    let asked = budget.asked();
+    assert!(asked[1..7].iter().all(|question| question == &asked[1]));
+    assert_eq!(
+        asked[7]["request_id"],
+        format!("{}:minute-2", asked[0]["request_id"].as_str().unwrap())
+    );
+    assert_eq!(asked[7]["hold_id"], HOLD);
+    let ended = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert!(ended.failure.is_none());
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_early_live_refusal_keeps_the_paid_minute_and_checks_again_at_its_end() {
+    let limit = limit();
+    for approved in [false, true] {
+        let refusal = if approved {
+            Verdict::Pending {
+                limit: limit.clone(),
+                card_id: "fixture-card".into(),
+            }
+        } else {
+            Verdict::Refuse {
+                limit: limit.clone(),
+            }
+        };
+        let budget = BudgetFake::new([allow(), refusal]);
+        let f = LiveFixture::new(budget.clone());
+        f.token(request(Some(OFFER))).await.unwrap();
+        let mut watch = watch(&f);
+        f.advance(30_000);
+        budget.wait_for_calls(2).await;
+        f.advance(20_000);
+        if approved {
+            budget.reply(allow());
+        } else {
+            budget.reply(Answer::Slow);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(budget.asked().len(), 2);
+        assert_eq!(closes(&f), 0);
+        assert!(!f.record().unwrap().terminal);
+        assert!(budget.releases.lock().unwrap().is_empty());
+        f.advance(10_000);
+        budget.wait_for_calls(3).await;
+        let asked = budget.asked();
+        assert_eq!(asked[1], asked[2]);
+        if approved {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!f.record().unwrap().terminal);
+            let ended = f
+                .calls
+                .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+                .await
+                .unwrap();
+            assert!(ended.failure.is_none());
+        } else {
+            // Acknowledge the close like the phone would, rather than waiting
+            // out its separate deadline before the terminal event is committed.
+            until(|| closes(&f) == 1).await;
+            let ended = f
+                .calls
+                .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+                .await
+                .unwrap();
+            assert_eq!(ended.failure.as_ref().unwrap().code, "spend_limit_reached");
+            let event = loop {
+                let event = watch.events.recv().await.unwrap();
+                if event.event_type == WatchType::Ended {
+                    break event;
+                }
+            };
+            assert_eq!(event.failure, ended.failure);
+        }
+        f.torn_down().await;
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_or_ending() {
+    for recover in [true, false] {
+        let budget = BudgetFake::new([
+            allow().into(),
+            Answer::Absent,
+            Verdict::wait(5_000).into(),
+            Verdict::wait(5_000).into(),
+        ])
+        .with_limits();
+        let f = LiveFixture::new(budget.clone());
+        f.routing.set_admission_ttl_ms(600_000);
+        f.token(request(Some(OFFER))).await.unwrap();
+        f.advance(30_000);
+        budget.wait_for_calls(2).await;
+        f.advance(60_000);
+        budget.wait_for_calls(3).await;
+        f.advance(5_000);
+        budget.wait_for_calls(4).await;
+        budget.reply(if recover {
+            allow()
+        } else {
+            Verdict::wait(5_000)
+        });
+        f.advance(5_000);
+        budget.wait_for_calls(5).await;
+        let asked = budget.asked();
+        assert!(asked[1..].iter().all(|question| question == &asked[1]));
+        assert_eq!(closes(&f), 0);
+
+        if recover {
+            // The grant at 100 s buys through 160 s, so the next check is at 130 s.
+            f.advance(29_999);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(budget.asked().len(), 5);
+            budget.reply(Verdict::wait(5_000));
+            f.advance(1);
+            budget.wait_for_calls(6).await;
+            assert_ne!(budget.asked()[5]["request_id"], asked[1]["request_id"]);
+            budget.reply(allow());
+            f.advance(5_000);
+            budget.wait_for_calls(7).await;
+            assert_eq!(closes(&f), 0);
+        } else {
+            for count in 6..=8 {
+                budget.reply(Verdict::wait(5_000));
+                f.advance(5_000);
+                budget.wait_for_calls(count).await;
+            }
+            f.advance(4_999);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(closes(&f), 0);
+            f.advance(1);
+            until(|| closes(&f) == 1).await;
+        }
+        let ended = f
+            .calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            ended.failure.as_ref().map(|failure| failure.code.as_str()),
+            (!recover).then_some("spending_unsettled")
+        );
+        f.torn_down().await;
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_unsettled_a_twenty_second_call_asks_only_once() {
+    let budget = BudgetFake::new([allow()]);
+    let f = LiveFixture::new(budget.clone());
+    f.token(request(Some(OFFER))).await.unwrap();
+    f.advance(20_000);
+    let ended = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert!(ended.failure.is_none());
+    assert_eq!(budget.asked().len(), 1);
+    f.torn_down().await;
+    f.calls.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

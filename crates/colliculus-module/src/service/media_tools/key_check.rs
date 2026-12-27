@@ -66,17 +66,24 @@ impl TaskKeyCheck {
 
 #[async_trait]
 impl KeyCheck for TaskKeyCheck {
-    async fn check(&self, credential_id: &str) -> Result<bool, Failure> {
+    async fn check_until(
+        &self,
+        credential_id: &str,
+        until: tokio::time::Instant,
+    ) -> Result<bool, Failure> {
         if self.request.credential_id.as_deref() == Some(credential_id) {
             return Ok(false);
         }
         let request = self.request.clone().with_credential_id(credential_id);
-        let answer = Answer::from(self.budget.media_verdict(request).await);
+        let answer = Answer::from(self.budget.media_verdict_until(request, until).await);
         let kept = match answer {
             Answer::Allow(Some(hold), expires_at_ms) if self.hold_id.as_ref() != Some(&hold) => {
                 self.keep(hold, expires_at_ms).await
             }
             Answer::Allow(..) => Ok(()),
+            Answer::Fail(Code::SpendingUnsettled) => {
+                return Err(Code::SpendingUnsettled.failure(RefusalClass::Transient));
+            }
             Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),
             Answer::Wait(_) | Answer::Unknown => Err(Code::SpendCheckUnavailable),
         };
