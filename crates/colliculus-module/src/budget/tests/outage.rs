@@ -194,6 +194,27 @@ async fn spend_outage_live_wait_after_ten_unchecked_minutes_gets_thirty_seconds(
     assert!(fake.releases.lock().unwrap().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_tracker_installed_during_a_long_call_gets_its_five_minutes() {
+    // An owner that nobody has here yet, and later one that doesn't answer.
+    let fake = Fake::new([Verdict::allow()]).stays_away();
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+        .await
+        .unwrap();
+    hold.admitted(0);
+    for now in (30_000..=570_000).step_by(60_000) {
+        hold.extend(now).await.unwrap();
+    }
+    let _ = fake.clone().with_limits();
+    for now in (630_000..=810_000).step_by(60_000) {
+        hold.extend(now).await.unwrap();
+    }
+    assert!(matches!(
+        hold.extend(870_000).await,
+        Err(CheckRefusal::Unavailable)
+    ));
+}
+
 #[test]
 fn spend_outage_only_starting_modules_with_unknown_declarations_make_a_complete_list_incomplete() {
     let mut module = ModuleEntry::new("fixture-owner", vec![], vec![]);

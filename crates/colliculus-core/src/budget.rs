@@ -1416,10 +1416,12 @@ impl LiveHold {
                     .max(answered_at)
                     .saturating_add(MINUTE_MS);
                 self.next_at_ms = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
+                // Also where nobody had to be asked. Otherwise a Tracker that is
+                // installed during a long call would end it with its first silence.
+                self.last_answered_ms = now_ms;
                 let Approval::Allowed(hold) = approval else {
                     return Ok(None);
                 };
-                self.last_answered_ms = now_ms;
                 if base_hold.is_none() {
                     self.reservation.id = hold;
                     if !self.approved {
