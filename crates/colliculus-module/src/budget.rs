@@ -34,7 +34,8 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use subc_client_rs::{
-    consumer::ReverseRequestRegistry, CallOptions, CatalogEntry as ModuleEntry, SubcConsumer,
+    consumer::ReverseRequestRegistry, CallOptions, CatalogEntry as ModuleEntry, CatalogState,
+    SubcConsumer,
 };
 use subc_protocol::{scope::ScopeStamp, BindIdentity};
 
@@ -118,9 +119,15 @@ fn catalog_status(entries: &[ModuleEntry], complete: Option<bool>) -> CatalogSta
             .filter(|module| module.configured_enabled != Some(false))
     };
     let has_provider = enabled().any(|module| declares(module, LIMITS_KNOWN_CAPABILITY));
-    // A module that never started may not have supplied its declarations yet.
-    // Its absence from a capability filter doesn't prove that nobody keeps limits.
-    let undeclared = enabled().any(|module| !module.is_running() && module.capabilities.is_none());
+    // A starting module may still declare that it keeps limits. A stopped or
+    // failed module with no declarations must not delay unrelated spending.
+    let undeclared = enabled().any(|module| {
+        module.capabilities.is_none()
+            && matches!(
+                module.state,
+                Some(CatalogState::Starting | CatalogState::Restarting)
+            )
+    });
     CatalogStatus {
         has_provider,
         complete: if undeclared { Some(false) } else { complete },

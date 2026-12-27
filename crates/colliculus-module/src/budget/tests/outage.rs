@@ -3,7 +3,6 @@ use colliculus_core::budget::{self, LiveHold};
 use cortexkit_role_budget::{MediaKind, MediaSpend, MediaUse};
 use serde_json::json;
 use std::time::Duration;
-use subc_client_rs::CatalogState;
 use subc_protocol::manifest::CapabilityDeclarations;
 use tokio::time::{advance, Instant};
 
@@ -143,9 +142,8 @@ async fn spend_outage_live_grace_reuses_the_unanswered_extension_and_keeps_one_h
 }
 
 #[test]
-fn spend_outage_unknown_declarations_do_not_prove_the_owner_is_absent() {
+fn spend_outage_only_starting_modules_with_unknown_declarations_make_a_complete_list_incomplete() {
     let mut module = ModuleEntry::new("fixture-owner", vec![], vec![]);
-    module.state = Some(CatalogState::Stopped);
     let classify = |module, complete| {
         let status = catalog_status(&[module], complete);
         cortexkit_role_budget::OwnerCatalog::from_response(
@@ -155,10 +153,36 @@ fn spend_outage_unknown_declarations_do_not_prove_the_owner_is_absent() {
         )
     };
     use cortexkit_role_budget::{CatalogAnswer, OwnerCatalog};
-    assert_eq!(
-        classify(module.clone(), Some(true)),
-        OwnerCatalog::IncompleteOrUnreachable { last: None }
-    );
+    for (state, starting) in [
+        (CatalogState::Starting, true),
+        (CatalogState::Restarting, true),
+        (CatalogState::Stopped, false),
+        (CatalogState::Disabled, false),
+        (CatalogState::Failed, false),
+        (CatalogState::Running, false),
+    ] {
+        module.state = Some(state);
+        module.configured_enabled = Some(true);
+        assert_eq!(
+            catalog_status(std::slice::from_ref(&module), Some(true)).complete,
+            Some(!starting)
+        );
+        assert_eq!(
+            classify(module.clone(), Some(true)),
+            if starting {
+                OwnerCatalog::IncompleteOrUnreachable { last: None }
+            } else {
+                OwnerCatalog::Definite(CatalogAnswer::CompleteWithoutProvider)
+            },
+        );
+        module.configured_enabled = Some(false);
+        assert_eq!(
+            classify(module.clone(), Some(true)),
+            OwnerCatalog::Definite(CatalogAnswer::CompleteWithoutProvider)
+        );
+    }
+    module.state = Some(CatalogState::Starting);
+    module.configured_enabled = Some(true);
     module.capabilities = Some(CapabilityDeclarations {
         provides: Vec::new(),
         requires: Vec::new(),
@@ -172,6 +196,7 @@ fn spend_outage_unknown_declarations_do_not_prove_the_owner_is_absent() {
         classify(module.clone(), None),
         OwnerCatalog::Definite(CatalogAnswer::Legacy)
     );
+    module.state = Some(CatalogState::Stopped);
     module
         .capabilities
         .as_mut()
