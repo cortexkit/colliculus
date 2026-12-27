@@ -1,7 +1,7 @@
 use super::{KeyChanges, ListedKey, VaultService};
 use colliculus_core::budget::KeyList;
 use futures_util::{future::BoxFuture, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
     time::{sleep_until, timeout, Instant},
@@ -18,7 +18,37 @@ pub enum InventorySnapshot {
     Known(Vec<ListedKey>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProviderKeys<'a> {
+    Unread,
+    None,
+    Unusable(BTreeSet<&'a str>),
+    Usable,
+}
+
 impl InventorySnapshot {
+    pub(crate) fn provider_keys<'a>(&'a self, catalog_provider: &'a str) -> ProviderKeys<'a> {
+        let Self::Known(keys) = self else {
+            return ProviderKeys::Unread;
+        };
+        let mut accounts = BTreeSet::new();
+        for key in keys {
+            let mut providers = key.account_providers(catalog_provider).peekable();
+            if providers.peek().is_none() {
+                continue;
+            }
+            if key.usable {
+                return ProviderKeys::Usable;
+            }
+            accounts.extend(providers);
+        }
+        if accounts.is_empty() {
+            ProviderKeys::None
+        } else {
+            ProviderKeys::Unusable(accounts)
+        }
+    }
+
     pub fn usable_keys<'a>(
         &'a self,
         catalog_provider: &'a str,
@@ -45,7 +75,7 @@ impl InventorySnapshot {
     }
 
     pub fn has_usable_key(&self, provider: &str) -> bool {
-        self.usable_keys(provider).next().is_some()
+        self.provider_keys(provider) == ProviderKeys::Usable
     }
 }
 

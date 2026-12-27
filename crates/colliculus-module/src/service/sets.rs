@@ -6,7 +6,7 @@ use crate::{
     config::DEFAULT_CALL_MODEL,
     describe::EngineCatalog,
     peers::local_speech::{LocalSpeech, Offer},
-    vault::{InventorySnapshot, VaultInventory, VaultService},
+    vault::{InventorySnapshot, ProviderKeys, VaultInventory, VaultService},
 };
 use async_trait::async_trait;
 use colliculus_core::{jobs::EngineBinding, usage::trials::Trial};
@@ -302,6 +302,32 @@ impl EngineSets {
         self.snapshot_with(&inventory)
     }
 
+    pub(super) fn provider_without_usable_key(&self, kind: &Kind, model: &str) -> Option<&str> {
+        if !crate::describe::serves_kind(kind) {
+            return None;
+        }
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|row| row.engine.kind == *kind && row.engine.model == model);
+        let row = rows.next()?;
+        // A submit has no provider field. Don't attribute a refusal to one
+        // provider when more than one has a model of that name and kind.
+        if row.engine.local
+            || rows.next().is_some()
+            || trust_reason(&self.catalog.trust()).is_some()
+        {
+            return None;
+        }
+        let provider = row.engine.provider.as_str();
+        let inventory = self.inventory.snapshot();
+        matches!(
+            inventory.provider_keys(provider),
+            ProviderKeys::None | ProviderKeys::Unusable(_)
+        )
+        .then_some(provider)
+    }
+
     fn snapshot_with(&self, inventory: &InventorySnapshot) -> Result<EngineSetSnapshot, Refusal> {
         let mut runnable = Vec::new();
         let mut unpriced = Vec::new();
@@ -343,12 +369,14 @@ impl EngineSets {
                 skip(reason);
                 continue;
             }
-            if !inventory.has_usable_key(&row.engine.provider) {
-                skip(if matches!(inventory, InventorySnapshot::Unknown) {
-                    "vault key list not read yet"
-                } else {
-                    "no active key mapped to this provider"
-                });
+            let reason = match inventory.provider_keys(&row.engine.provider) {
+                ProviderKeys::Unread => Some("vault key list not read yet"),
+                ProviderKeys::None => Some("no active key mapped to this provider"),
+                ProviderKeys::Unusable(_) => Some("its key needs a new sign-in, or was refused"),
+                ProviderKeys::Usable => None,
+            };
+            if let Some(reason) = reason {
+                skip(reason);
                 continue;
             }
             if switched_off {
@@ -415,20 +443,13 @@ impl EngineSets {
             }
             let catalog_provider = row.engine.provider.as_str();
             let account_provider = url.host_str().and_then(|host| {
-                inventory
-                    .usable_keys(catalog_provider)
-                    .filter(|key| key.allows_host(catalog_provider, host))
-                    .flat_map(|key| key.account_providers(catalog_provider))
-                    // Media requests carry a model and decision id, not a provider.
-                    // Prefer the new OpenAI account so the row has one routing identity
-                    // even while the vault contains both kinds of key.
-                    .min_by_key(|&id| {
-                        (
-                            !(catalog_provider == "openai" && id == "openai-platform"),
-                            id != catalog_provider,
-                            id,
-                        )
-                    })
+                preferred_account_provider(
+                    catalog_provider,
+                    inventory
+                        .usable_keys(catalog_provider)
+                        .filter(|key| key.allows_host(catalog_provider, host))
+                        .flat_map(|key| key.account_providers(catalog_provider)),
+                )
             });
             if let Some(account_provider) = account_provider {
                 runnable.push(EngineBinding {
@@ -665,7 +686,7 @@ const NO_HTTPS_ADDRESS: &str = "catalog serves no https wire.api";
 const WITHDRAWN: &str = "model catalog withdrawn";
 const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
 
-fn trust_reason(trust: &TrustCheck) -> Option<&'static str> {
+pub(super) fn trust_reason(trust: &TrustCheck) -> Option<&'static str> {
     if trust.is_withdrawn() {
         Some(WITHDRAWN)
     } else if *trust == TrustCheck::Unknown {
@@ -673,6 +694,26 @@ fn trust_reason(trust: &TrustCheck) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+pub(super) fn is_platform_account(catalog_provider: &str, account_provider: &str) -> bool {
+    catalog_provider == "openai" && account_provider == "openai-platform"
+}
+
+pub(super) fn preferred_account_provider<'a>(
+    catalog_provider: &str,
+    accounts: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    // Media requests carry a model and decision id, not a provider, so routing
+    // gets one provider per model. Keep `openai-platform` ahead of the legacy
+    // `openai` mapping when both point to the same catalog provider.
+    accounts.into_iter().min_by_key(|&id| {
+        (
+            !is_platform_account(catalog_provider, id),
+            id != catalog_provider,
+            id,
+        )
+    })
 }
 
 #[cfg(all(test, feature = "test-fakes"))]

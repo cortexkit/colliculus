@@ -1290,6 +1290,7 @@ impl Handler {
         let (connected, connection) = tokio::sync::watch::channel(());
         let mut attribution = crate::budget::attribution(scope);
         attribution.caller = Some(connection);
+        let (kind, model) = (request.kind.clone(), request.model.clone());
         let submit =
             self.0
                 .services
@@ -1305,7 +1306,24 @@ impl Handler {
                 submit.await
             }
             result = &mut submit => result,
-        }?;
+        }
+        .map_err(|mut refusal| {
+            let detail = &refusal.detail.members;
+            if refusal.code == "unsupported"
+                && detail.get("field").and_then(Value::as_str) == Some("model")
+                && !detail.contains_key("reason")
+            {
+                if let Some(provider) = self
+                    .0
+                    .sets
+                    .get()
+                    .and_then(|sets| sets.provider_without_usable_key(&kind, &model))
+                {
+                    crate::vault::add_unavailable_reason(&mut refusal, provider);
+                }
+            }
+            refusal
+        })?;
         self.0.changed.notify_one();
         encode(answer)
     }

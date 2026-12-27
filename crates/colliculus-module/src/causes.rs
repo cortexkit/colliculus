@@ -53,7 +53,7 @@ struct Facts<'a> {
     unsent: bool,
 }
 
-pub(crate) fn for_refusal(refusal: &Refusal, context: Context<'_>) -> Option<Causes> {
+pub(crate) fn for_refusal<'a>(refusal: &'a Refusal, mut context: Context<'a>) -> Option<Causes> {
     let members = &refusal.detail.members;
     let text = |name| members.get(name).and_then(Json::as_str);
     let limit: Option<SpendLimit> = if refusal.code == "spend_limit_reached" {
@@ -86,6 +86,11 @@ pub(crate) fn for_refusal(refusal: &Refusal, context: Context<'_>) -> Option<Cau
         card_open: text("card_id").is_some_and(|id| !id.is_empty()),
         unsent: members.contains_key("unsent"),
     };
+    if matches!(refusal.code.as_str(), "engine_unavailable" | "unsupported")
+        && facts.reason == Some(crate::vault::CREDENTIAL_UNAVAILABLE_REASON)
+    {
+        context.provider = context.provider.or_else(|| text("provider"));
+    }
     let own = map(&refusal.code, facts, context, true)?;
     if refusal.code == "routing_refused" {
         // The routing peer already keeps the upstream detail on the refusal.
@@ -157,7 +162,11 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
     use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
 
     let mapped = match (code, facts.reason) {
-        ("credential_invalid" | "credential_missing", _) => "key_refused",
+        ("credential_invalid" | "credential_missing", _)
+        | (
+            "engine_unavailable" | "unsupported",
+            Some(crate::vault::CREDENTIAL_UNAVAILABLE_REASON),
+        ) => "key_refused",
         ("credential_scope_mismatch", _) => "key_not_for_this",
         ("credential_unavailable", _) => "keys_unreadable",
         ("vendor_billing", _) => "provider_credit_used_up",

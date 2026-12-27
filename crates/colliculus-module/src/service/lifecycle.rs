@@ -415,6 +415,8 @@ impl Bootstrap {
                         store: store.clone(),
                         budget: budget.clone(),
                         bindings: image_lane.bindings,
+                        known_engines: rows.iter().map(|row| row.engine.clone()).collect(),
+                        inventory: sets.inventory.clone(),
                         catalog: catalog.clone(),
                         context,
                     },
