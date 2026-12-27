@@ -323,6 +323,7 @@ fn started(
                 | "realtime_lane_full"
                 | "queue_full"
                 | "protocol_unsupported"
+                | "engine_unavailable"
                 | "front_unavailable"
                 | "unknown_agent"
         )

@@ -15,7 +15,6 @@ use colliculus_core::{
     objects::{ObjectService, UploadAppendHead},
     usage::UsageService,
 };
-#[cfg(feature = "operator-eval")]
 use cortexkit_role_media::describe::Kind;
 use cortexkit_role_media::{
     bias::{ContextAnswer, ContextRequest, MediaPrivacy, PrivacyRule, UnchangedPack},
@@ -1208,8 +1207,7 @@ impl Handler {
                                 | FederatedPeerClass::Computer
                         )
                     });
-                let purpose = (request.kind == cortexkit_role_media::describe::Kind::Transcribe
-                    && (desktop_app || device_app))
+                let purpose = (request.kind == Kind::Transcribe && (desktop_app || device_app))
                     .then_some(UsagePurpose::VoiceMessage);
                 let caller =
                     colliculus_core::usage::caller_attribution(None, usage_device(scope), purpose);

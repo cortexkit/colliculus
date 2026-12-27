@@ -2,6 +2,13 @@
   "answer": {
     "code": "engine_unavailable",
     "detail": {
+      "causes": [
+        {
+          "code": "model_list_withdrawn",
+          "group": "update",
+          "started": "no"
+        }
+      ],
       "class": "permanent",
       "reason": "catalog_withdrawn"
     },

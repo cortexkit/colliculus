@@ -350,9 +350,14 @@ fn choose(calls: &Calls, kind: Kind, media: Option<MediaPrivacy>) {
         .privacy
         .set(kind, media.map(|media| PrivacyRule::new(media, false)));
 }
+/// Some callers have this refusal as the app gets it, which adds the cause.
 fn stays_on_devices(error: &Refusal) {
+    let mut error = serde_json::to_value(error).unwrap();
+    if let Some(causes) = error["detail"].as_object_mut().unwrap().remove("causes") {
+        assert_eq!(causes[0]["code"], "stays_on_devices");
+    }
     assert_eq!(
-        serde_json::to_value(error).unwrap(),
+        error,
         json!({"code":"privacy_local_only",
             "message":"Your privacy settings keep this on your devices, so it was not sent to an online service",
             "detail":{"class":"permanent"}})

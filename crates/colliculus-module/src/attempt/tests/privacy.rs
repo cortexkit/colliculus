@@ -161,7 +161,8 @@ async fn a_submit_for_audio_kept_on_the_devices_is_refused_before_anything_happe
     assert_eq!(
         submit(valid).await,
         json!({"code":REFUSED, "message":"Your privacy settings keep this on your devices, so it was not sent to an online service",
-            "detail":{"class":"permanent"}})
+            "detail":{"class":"permanent", "causes":[{"code":"stays_on_devices", "group":"settings",
+                "started":"no", "values":{"kind":"voice_message"}}]}})
     );
     handler.settle().await.unwrap();
     assert!(budget.asked().is_empty());

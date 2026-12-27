@@ -2,6 +2,13 @@
   "answer": {
     "code": "engine_unavailable",
     "detail": {
+      "causes": [
+        {
+          "code": "model_list_unchecked",
+          "group": "wait",
+          "started": "no"
+        }
+      ],
       "class": "transient",
       "reason": "catalog_unchecked",
       "retry_after_ms": 5000

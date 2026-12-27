@@ -2,6 +2,13 @@
   "answer": {
     "code": "spend_limit_reached",
     "detail": {
+      "causes": [
+        {
+          "code": "spending_total_unknown",
+          "group": "connection",
+          "started": "no"
+        }
+      ],
       "class": "transient",
       "limit": {
         "limit_nanos": 5000000000,

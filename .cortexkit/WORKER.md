@@ -28,7 +28,9 @@ unless your brief asks for it, don't repeat a green run, and don't run a red one
 again without a change. `cargo check` first saves the most when much has changed.
 Finish or cancel every job you started.
 
-Always pass `--all-features`, so the test-only fakes compile and run. If your
+Always pass `--all-features`, so the test-only fakes compile and run. Then run
+`cargo check -p <crate> --locked` once without it: that is what people get, and an
+import that only a feature brings in breaks nothing else. If your
 change touches Windows-only code (`#[cfg(windows)]`, paths, processes, file
 permissions), say so in your report, so the head watches GitHub's Windows runs.
 

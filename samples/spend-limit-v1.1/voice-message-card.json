@@ -3,6 +3,13 @@
     "code": "spend_limit_reached",
     "detail": {
       "card_id": "card-voice-message",
+      "causes": [
+        {
+          "code": "spending_approval_open",
+          "group": "limit",
+          "started": "no"
+        }
+      ],
       "class": "transient",
       "limit": {
         "limit_nanos": 5000000000,
