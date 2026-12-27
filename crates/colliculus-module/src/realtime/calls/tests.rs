@@ -33,6 +33,38 @@ impl Clock for TestClock {
 }
 type Hook = Box<dyn Fn() + Send>;
 
+struct HeldVault {
+    vault: Arc<dyn VaultService>,
+    first: AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl HeldVault {
+    fn install(calls: &mut Arc<Calls>) -> Arc<Self> {
+        let calls = Arc::get_mut(calls).unwrap();
+        let held = Arc::new(Self {
+            vault: calls.inputs.vault.clone(),
+            first: AtomicBool::new(true),
+            entered: Default::default(),
+            resume: Default::default(),
+        });
+        calls.inputs.vault = held.clone();
+        held
+    }
+}
+
+#[async_trait]
+impl VaultService for HeldVault {
+    async fn get_scoped(&self, id: &str) -> Result<ScopedCredential, Refusal> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.vault.get_scoped(id).await
+    }
+}
+
 /// A display server that stores the first sixteen records it gets.
 fn display() -> crate::peers::fake::RunnerFake {
     let display = crate::peers::fake::RunnerFake::new();

@@ -1579,7 +1579,13 @@ impl Jobs {
                 return Ok(answer);
             }
             self.check_privacy(&request.kind, engine.local)?;
-            self.room_for(&request.kind)?;
+            // A permission can use up the person's approval. Don't lose it
+            // because another job took the last slot while the owner answered.
+            if let Err(error) = self.room_for(&request.kind) {
+                if budget_id.is_none() || error.code != "queue_full" {
+                    return Err(error);
+                }
+            }
         }
         let admit = async {
             if engine.local {

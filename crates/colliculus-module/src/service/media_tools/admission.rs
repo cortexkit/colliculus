@@ -581,11 +581,17 @@ impl MediaTools {
                 task.card_id = card;
                 Status::WaitingApproval
             }
-            Answer::Fail(code) => {
+            Answer::Fail(code) if code != Code::SpendingUnsettled => {
                 self.tasks.delete(&task)?;
                 return Err(code.into());
             }
-            Answer::Unknown => {
+            Answer::Unknown | Answer::Fail(_) => {
+                // A retry after `wait` could have placed a hold without its
+                // answer reaching us, just like any other unanswered request.
+                let code = match answer {
+                    Answer::Fail(code) => code,
+                    _ => Code::SpendCheckUnavailable,
+                };
                 let now = self.clock.now_ms();
                 task.end(Status::Unresolved, None, now);
                 task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
@@ -598,7 +604,7 @@ impl MediaTools {
                         "media task reconciliation deferred"
                     );
                 }
-                return Err(Code::SpendCheckUnavailable.into());
+                return Err(code.into());
             }
         };
         task.run.reconcile_until_ms = None;

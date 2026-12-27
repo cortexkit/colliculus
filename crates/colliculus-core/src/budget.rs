@@ -32,6 +32,7 @@ use tokio::{sync::watch, time::Instant};
 pub const BOUND: Duration = Duration::from_millis(300);
 pub const MEDIA_BOUND: Duration = Duration::from_secs(5);
 pub const LIVE_START_WAIT: Duration = Duration::from_secs(10);
+const LIVE_KEY_CHECK_WAIT: Duration = Duration::from_secs(3);
 /// How long a submit waits for its first answer. The contract allows a minute, but an
 /// app gives a submit 20 to 30 seconds. If it gave up first, the person would read that
 /// the computer doesn't answer, and not why.
@@ -328,7 +329,14 @@ impl LimitsFile {
         let last = &mut words[i].1;
         let previous = last.word().cloned();
         last.observe(asked_at, answered_at, verdict, word);
-        if last.word() != previous.as_ref() {
+        // A readable verdict with a limits word also proves there is an owner,
+        // even if the last catalog lookup said nobody was installed.
+        let catalog_changed =
+            answer.word.is_some() && self.state.catalog != Some(CatalogAnswer::LimitsKnown);
+        if catalog_changed {
+            self.state.catalog = Some(CatalogAnswer::LimitsKnown);
+        }
+        if catalog_changed || last.word() != previous.as_ref() {
             self.write();
         }
     }
@@ -629,10 +637,11 @@ impl Budget {
             let mut catalog = client.owner_running.subscribe();
             let mut catalog_changes = client.catalog_changes.subscribe();
             let mut retries = 0;
+            let mut first = true;
             loop {
                 let retry_until = unsettled_until.unwrap_or(until);
                 let unsettled = unsettled_until.is_some();
-                if Instant::now() >= retry_until {
+                if !first && Instant::now() >= retry_until {
                     return Err(if unsettled {
                         CheckRefusal::SpendingUnsettled
                     } else {
@@ -642,11 +651,15 @@ impl Budget {
                 let ask = async {
                     // Open a cold route before a new verdict's short deadline.
                     // Renewals don't do this: a live stream must not wait for setup.
-                    if !client.warmed.swap(true, Ordering::AcqRel) {
+                    // When time is short, spend it asking rather than warming.
+                    if retry_until > Instant::now() + WARM_BOUND + BOUND
+                        && !client.warmed.swap(true, Ordering::AcqRel)
+                    {
                         let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
                     }
                     self.check_once(&check, card_open, false, unsettled).await
                 };
+                first = false;
                 let verdict = tokio::time::timeout_at(retry_until, ask).await;
                 let Ok(verdict) = verdict else {
                     return Err(if unsettled {
@@ -1194,6 +1207,7 @@ pub struct LiveHold {
     last_start_answer: Option<Instant>,
     last_answered_ms: u64,
     waiting_for_answer: bool,
+    outage_retries: u32,
     unsettled_until_ms: Option<u64>,
     renewal: Option<SpendCheck>,
     renewal_refusal: Option<CheckRefusal>,
@@ -1235,6 +1249,7 @@ impl LiveHold {
             last_start_answer: approved.then(Instant::now),
             last_answered_ms: 0,
             waiting_for_answer: false,
+            outage_retries: 0,
             unsettled_until_ms: None,
             renewal: None,
             renewal_refusal: None,
@@ -1245,7 +1260,13 @@ impl LiveHold {
     /// it named that key already. Call this after the admission and before
     /// anything is opened at the provider. If it refuses, the hold is still open.
     pub async fn check_key(&mut self, credential_id: &str) -> Result<(), CheckRefusal> {
-        self.check_key_until(credential_id, self.start_until).await
+        self.check_key_until(credential_id, self.key_check_deadline())
+            .await
+    }
+
+    fn key_check_deadline(&self) -> Instant {
+        // Routing and context preparation may have used up the original wait.
+        self.start_until.max(Instant::now() + LIVE_KEY_CHECK_WAIT)
     }
 
     pub async fn check_key_until(
@@ -1260,7 +1281,7 @@ impl LiveHold {
         if let Approval::Allowed(hold) = self
             .reservation
             .budget
-            .check_until(request, false, self.start_until.min(until))
+            .check_until(request, false, self.key_check_deadline().min(until))
             .await?
         {
             self.approved = true;
@@ -1324,7 +1345,6 @@ impl LiveHold {
         if self.waiting_for_answer && now_ms >= grace_until {
             return Err(CheckRefusal::Unavailable);
         }
-        self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
         let budget = &self.reservation.budget;
         let base_hold = self
             .reservation
@@ -1374,6 +1394,11 @@ impl LiveHold {
             tokio::time::timeout_at(started + BOUND, ask)
                 .await
                 .unwrap_or(Err(CheckRefusal::Unavailable))
+        } else if self.waiting_for_answer {
+            let end = started + Duration::from_millis(grace_until.saturating_sub(now_ms));
+            tokio::time::timeout_at(end, ask)
+                .await
+                .unwrap_or(Err(CheckRefusal::Unavailable))
         } else {
             ask.await
         };
@@ -1403,6 +1428,7 @@ impl LiveHold {
                     return Err(CheckRefusal::SpendingUnsettled);
                 }
                 self.waiting_for_answer = false;
+                self.outage_retries = 0;
                 self.next_at_ms = answered_at
                     .saturating_add(pause.as_millis() as u64)
                     .min(end);
@@ -1410,6 +1436,7 @@ impl LiveHold {
             }
             Ok(CheckOutcome::Approved(approval)) => {
                 self.waiting_for_answer = false;
+                self.outage_retries = 0;
                 self.unsettled_until_ms = None;
                 self.allowed_until_ms = self
                     .allowed_until_ms
@@ -1418,7 +1445,7 @@ impl LiveHold {
                 self.next_at_ms = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
                 // Also where nobody had to be asked. Otherwise a Tracker that is
                 // installed during a long call would end it with its first silence.
-                self.last_answered_ms = now_ms;
+                self.last_answered_ms = answered_at;
                 let Approval::Allowed(hold) = approval else {
                     return Ok(None);
                 };
@@ -1435,7 +1462,18 @@ impl LiveHold {
             }
             Err(CheckRefusal::Unavailable) if now_ms < grace_until => {
                 self.waiting_for_answer = true;
-                self.next_at_ms = self.next_at_ms.min(grace_until);
+                let pause = verdict_retry_pause(self.outage_retries);
+                self.outage_retries = self.outage_retries.saturating_add(1);
+                // Leave time for a final verdict, but do not delay the end if
+                // the owner still doesn't answer.
+                let last_try = grace_until.saturating_sub(BOUND.as_millis() as u64);
+                self.next_at_ms = if now_ms < last_try && answered_at < last_try {
+                    answered_at
+                        .saturating_add(pause.as_millis() as u64)
+                        .min(last_try)
+                } else {
+                    grace_until
+                };
                 // The owner may have extended the hold before the answer was lost.
                 // Repeating the id avoids reserving that minute a second time.
                 self.renewal = Some(request);
@@ -1444,6 +1482,7 @@ impl LiveHold {
                 // This refusal is for the next minute, not the one already paid
                 // for. Ask once more at the boundary in case approval came in.
                 self.waiting_for_answer = false;
+                self.outage_retries = 0;
                 self.unsettled_until_ms = None;
                 self.next_at_ms = self.allowed_until_ms;
                 self.renewal = Some(request);
@@ -1471,6 +1510,95 @@ impl LiveHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct StartingOwner(std::sync::atomic::AtomicU8);
+
+    #[async_trait]
+    impl Owner for StartingOwner {
+        async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+            if self.0.load(Ordering::SeqCst) == 1 {
+                Ok(Verdict::allow())
+            } else {
+                Err(Unanswered::Unavailable)
+            }
+        }
+
+        async fn verdict_with_limits(
+            &self,
+            request: VerdictRequest,
+        ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+            self.verdict(request).await.map(|reply| LimitVerdict {
+                reply,
+                word: Some(Some(Limits::Set)),
+            })
+        }
+
+        async fn limits_catalog(&self) -> Option<CatalogStatus> {
+            match self.0.load(Ordering::SeqCst) {
+                0 => Some(CatalogStatus {
+                    has_provider: false,
+                    complete: Some(true),
+                    running: false,
+                }),
+                1 => panic!("a readable verdict needs no catalog lookup"),
+                _ => None,
+            }
+        }
+
+        async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+            panic!("the owner granted no hold")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spend_outage_readable_verdict_replaces_catalog_absence_even_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let owner = Arc::new(StartingOwner::default());
+        let client = || Budget::new(owner.clone()).with_limits_file(&path);
+        let mut budget = client();
+        let request = |id: &str| Attribution::default().request(id.into(), Some(10), None);
+
+        assert_eq!(
+            budget.check(request("absent")).await.unwrap(),
+            Approval::Unavailable
+        );
+        owner.0.store(1, Ordering::SeqCst);
+        assert_eq!(
+            budget.check(request("installed")).await.unwrap(),
+            Approval::Allowed(None)
+        );
+        owner.0.store(2, Ordering::SeqCst);
+
+        for restart in [false, true] {
+            if restart {
+                budget = client();
+            }
+            let started = Instant::now();
+            assert!(matches!(
+                budget
+                    .check_until(request("silent"), false, started + Duration::from_secs(3))
+                    .await,
+                Err(CheckRefusal::Unavailable)
+            ));
+            assert_eq!(started.elapsed(), Duration::from_secs(3));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spend_limit_first_try_at_the_deadline_asks_before_refusing() {
+        let owner = Arc::new(StartingOwner(1.into()));
+        let budget = Budget::new(owner);
+        let request = Attribution::default().request("first-try".into(), Some(10), None);
+        assert_eq!(
+            budget
+                .check_until(request, false, Instant::now())
+                .await
+                .unwrap(),
+            Approval::Allowed(None)
+        );
+    }
 
     fn answer(file: &mut LimitsFile, asked: u64, limits: Limits) {
         let reply = LimitVerdict {

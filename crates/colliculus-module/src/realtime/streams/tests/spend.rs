@@ -6,6 +6,27 @@ use crate::budget::tests::{
 use cortexkit_role_budget::Verdict;
 
 #[tokio::test(start_paused = true)]
+async fn spend_limit_full_dictation_lane_asks_for_no_money() {
+    let fake = Fake::new([Verdict::allow_with_hold("stream-hold", 500_000)]);
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let f = Fixture::with_budget(clock, fake.client());
+    let _slots: Vec<_> = (0..f.lane.limit())
+        .map(|_| f.lane.acquire().unwrap())
+        .collect();
+    let refused = match f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+    {
+        Err(error) => error,
+        Ok(mut call) => (&mut call.answer).await.unwrap().unwrap_err(),
+    };
+    assert_eq!(refused.code, "realtime_lane_full");
+    assert!(fake.asked().is_empty());
+    assert!(f.peers.calls.lock().unwrap().is_empty());
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn live_open_retries_the_pending_card_before_any_paid_work() {
     let fake = Fake::new([
         Verdict::Pending {

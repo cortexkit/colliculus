@@ -44,7 +44,7 @@ impl Calls {
         let (record, front) = self.begin_gemini_token(principal, model, input).await?;
         self.watch_gemini_pending(&record, engine.clone());
         let record = self
-            .create_gemini_interaction(&record, &engine, &front)
+            .create_gemini_interaction(&record, &engine, &front, input)
             .await?;
         self.mint_gemini_pass(&record, &engine, &input.request, ttl_ms)
             .await
@@ -256,6 +256,7 @@ impl Calls {
         record: &Record,
         engine: &Arc<dyn GeminiLiveEngine>,
         front: &LiveFront,
+        input: &TokenInput,
     ) -> Result<Record, Refusal> {
         let credential = match self.gemini_spend_credential(record, engine).await {
             Ok(credential) => credential,
@@ -269,6 +270,15 @@ impl Calls {
                 );
             }
         };
+        if input.caller_has_left() {
+            return self.fail_gemini_setup(
+                record,
+                engine,
+                GeminiPendingEnd::CreateRefused,
+                None,
+                unavailable(),
+            );
+        }
         let id = match engine
             .create(CreateRequest {
                 model: live_model(record)?,

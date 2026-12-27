@@ -39,7 +39,7 @@ pub(super) enum EndCause {
     Silence,
     /// The routing admission's lease ran out, with what to say about it.
     Lapse(Failure),
-    /// The spend limit refused the next minute.
+    /// The spending check didn't allow the next minute.
     SpendLimit(Failure),
     /// Model Catalog withdrew the data the call was opened with.
     CatalogWithdrawn,
@@ -96,13 +96,13 @@ impl EndCause {
     }
 
     /// The cause as logged: a code, never content.
-    fn code(&self) -> &'static str {
+    fn code(&self) -> &str {
         match self {
             Self::Phone => "call_ended",
             Self::Replaced => "offer_changed",
             Self::Silence => "silence",
             Self::Lapse(_) => "admission_lapsed",
-            Self::SpendLimit(_) => "spend_limit_reached",
+            Self::SpendLimit(failure) => &failure.code,
             Self::CatalogWithdrawn => crate::catalog::WITHDRAWN_REASON,
             Self::VendorClosed(_) => "session_closed",
             Self::ConnectionLost => "connection_lost",
@@ -575,6 +575,24 @@ mod tests {
             (restarted.code.as_str(), restarted.class),
             ("module_restarted", RefusalClass::Transient)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spend_limit_end_logs_the_spending_failures_own_code() {
+        use colliculus_core::budget;
+
+        for (error, code) in [
+            (budget::CheckRefusal::Unavailable, "spend_check_unavailable"),
+            (
+                budget::CheckRefusal::SpendingUnsettled,
+                "spending_unsettled",
+            ),
+        ] {
+            assert_eq!(
+                EndCause::SpendLimit(budget::failure(&error, 0)).code(),
+                code
+            );
+        }
     }
 
     #[test]
