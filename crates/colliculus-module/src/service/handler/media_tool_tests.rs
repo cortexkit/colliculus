@@ -106,6 +106,7 @@ struct Fake {
     cancel_failure: AtomicBool,
     withdraw_failure: AtomicBool,
     tracker_absent: AtomicBool,
+    tracker_disabled: AtomicBool,
     tracker_silent: AtomicBool,
     budget_owner: Mutex<&'static str>,
     without_card_tag: AtomicBool,
@@ -218,6 +219,9 @@ impl KeyList for Fake {
 #[async_trait]
 impl Owner for Fake {
     async fn installed(&self) -> Result<bool, Unanswered> {
+        if self.tracker_disabled.load(Ordering::SeqCst) {
+            return Err(Unanswered::Disabled);
+        }
         Ok(!self.tracker_absent.load(Ordering::SeqCst))
     }
 
@@ -677,6 +681,7 @@ impl Fixture {
             cancel_failure: AtomicBool::new(false),
             withdraw_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
+            tracker_disabled: AtomicBool::new(false),
             tracker_silent: AtomicBool::new(false),
             budget_owner: Mutex::new(colliculus_core::budget::LEGACY_OWNER),
             without_card_tag: AtomicBool::new(false),
@@ -2018,8 +2023,8 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
         (95_000, None, 3),
         (125_000, Some("el_third"), 4),
         (155_000, Some("el_third"), 4),
-        (185_000, Some("el_third"), 4),
-        (215_000, Some("el_third"), 4),
+        (185_000, Some("el_third"), 5),
+        (215_000, Some("el_third"), 5),
     ]
     .into_iter()
     .enumerate()
@@ -2061,6 +2066,7 @@ async fn approval_reasks_keep_the_same_facts_and_schedule_until_the_owner_answer
             Some(&json!("el_second")),
             None,
             Some(&json!("el_third")),
+            Some(&json!("el_third")),
             None
         ]
     );
@@ -2086,6 +2092,148 @@ async fn a_waiting_order_goes_ahead_when_the_spending_tracker_is_removed() {
     assert!(progress[0].to_string().contains("\"Making it now.\""));
 }
 
+const TRACKER_OFF: &str = "Waiting for Spending Tracker. It's switched off: switch it on, or remove it, and this goes on.";
+const TRACKER_SILENT: &str =
+    "Waiting for Spending Tracker, which isn't answering. This goes on when it does.";
+
+async fn task_status(f: &Fixture, id: &str) -> Value {
+    let (error, status) = f
+        .head("media", json!({"action":"status","task_id":id}))
+        .await;
+    assert_eq!(error, None, "{status}");
+    status
+}
+
+fn assert_waiting_status(status: &Value, message: Option<&str>) {
+    assert_eq!(status["status"], "waiting_approval");
+    assert_eq!(status["card_id"], "el_fixture");
+    assert!(status.get("code").is_none());
+    assert_eq!(
+        status.get("message"),
+        message.map(|text| json!(text)).as_ref()
+    );
+    assert_eq!(
+        status.get("waiting_for"),
+        message.map(|_| json!("spending_tracker")).as_ref()
+    );
+}
+
+fn assert_progress(f: &Fixture, id: &str, expected: &[(&str, Option<&str>)]) {
+    let sent = f.fake.progress.lock().unwrap();
+    assert_eq!(sent.len(), expected.len(), "{sent:?}");
+    for (progress, (text, card)) in sent.iter().zip(expected) {
+        assert_eq!(progress["key"], id);
+        assert_eq!(progress["text"], *text);
+        assert_eq!(progress.get("card_id"), card.map(|id| json!(id)).as_ref());
+    }
+}
+
+async fn assert_tracker_health(f: &Fixture, count: usize) {
+    // The fixture doesn't run daemon startup; check the ready module's health.
+    f.handler.0.ready.store(true, Ordering::Release);
+    let health = f.handler.health().await;
+    assert_eq!(health.status, HealthStatus::Ok);
+    let detail = health.detail.unwrap();
+    if count == 0 {
+        assert!(!detail.contains("orders_waiting_for_tracker"), "{detail}");
+        assert_ne!(
+            health.summary.as_deref(),
+            Some("Waiting for Spending Tracker")
+        );
+    } else {
+        let expected = format!("orders_waiting_for_tracker {count}");
+        assert!(detail.split("; ").any(|part| part == expected), "{detail}");
+        assert_eq!(
+            health.summary.as_deref(),
+            Some("Waiting for Spending Tracker")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn switched_off_tracker_is_announced_at_once_and_approval_goes_on_after_restart() {
+    use crate::logging::tests::{in_fresh_process, Capture};
+    use tracing_subscriber::prelude::*;
+
+    if !in_fresh_process(&format!(
+        "{}::switched_off_tracker_is_announced_at_once_and_approval_goes_on_after_restart",
+        module_path!().split_once("::").unwrap().1
+    )) {
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
+        .unwrap();
+    let mut f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            filed(ask("fixture-card"), "el_fixture"),
+            Verdict::allow_with_hold("checked-hold", HOLD_ENDS_MS).into(),
+        ],
+    );
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None, "{reply}");
+    let id = reply["task_id"].as_str().unwrap();
+    assert_waiting_status(&task_status(&f, id).await, None);
+    assert_tracker_health(&f, 0).await;
+
+    f.fake.tracker_disabled.store(true, Ordering::SeqCst);
+    f.tick(4_999).await;
+    assert_progress(&f, id, &[]);
+    f.tick(5_000).await;
+    let notice = (TRACKER_OFF, Some("el_fixture"));
+    assert_progress(&f, id, &[notice]);
+    assert_waiting_status(&task_status(&f, id).await, Some(TRACKER_OFF));
+    assert_tracker_health(&f, 1).await;
+
+    f.budget = Budget::new(f.fake.clone()).with_keys(f.fake.clone());
+    f.handler = f.handler_for(Config::default());
+    f.handler
+        .0
+        .media_tools
+        .get()
+        .unwrap()
+        .recover()
+        .await
+        .unwrap();
+    assert_tracker_health(&f, 1).await;
+    f.tick(35_000).await;
+    assert_progress(&f, id, &[notice]);
+    assert_waiting_status(&task_status(&f, id).await, Some(TRACKER_OFF));
+
+    f.fake.tracker_disabled.store(false, Ordering::SeqCst);
+    f.tick(65_000).await;
+    let status = task_status(&f, id).await;
+    assert_eq!(status["status"], "running");
+    for key in ["code", "message", "waiting_for", "card_id"] {
+        assert!(status.get(key).is_none(), "{status}");
+    }
+    assert_progress(&f, id, &[notice, ("Approved. Making it now.", None)]);
+    assert_tracker_health(&f, 0).await;
+
+    let events = capture.0.lock().unwrap();
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.get("message").map(String::as_str),
+                Some(
+                    "media order waiting for Spending Tracker"
+                        | "media order no longer waiting for Spending Tracker"
+                )
+            )
+        })
+        .collect();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    for (event, level) in notices.into_iter().zip(["WARN", "INFO"]) {
+        assert_eq!(event["task_id"], id);
+        assert_eq!(event["reason"], "switched_off");
+        assert_eq!(event["level"], level);
+    }
+}
+
 #[tokio::test]
 async fn health_counts_the_orders_that_are_still_open() {
     let f = Fixture::new(false, true, true, vec![ask("budget-open").into()]);
@@ -2106,6 +2254,110 @@ async fn health_counts_the_orders_that_are_still_open() {
         .await;
     assert_eq!(error, None);
     says(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracker_silence_needs_two_unanswered_reasks_and_clears_on_a_readable_verdict() {
+    let unchanged = || filed(pending("fixture-card"), "el_fixture");
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            filed(ask("fixture-card"), "el_fixture"),
+            Reply::Absent,
+            Verdict::wait(250).into(),
+            Reply::Absent,
+            Reply::Withheld,
+            Reply::Absent,
+            unchanged(),
+            unchanged(),
+        ],
+    );
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None, "{reply}");
+    let id = reply["task_id"].as_str().unwrap();
+    for now in [5_000, 35_000, 65_000] {
+        f.tick(now).await;
+        assert_progress(&f, id, &[]);
+        assert_waiting_status(&task_status(&f, id).await, None);
+        assert_tracker_health(&f, 0).await;
+    }
+    let notice = (TRACKER_SILENT, Some("el_fixture"));
+    for now in [95_000, 125_000] {
+        f.tick(now).await;
+        assert_progress(&f, id, &[notice]);
+        assert_waiting_status(&task_status(&f, id).await, Some(TRACKER_SILENT));
+        assert_tracker_health(&f, 1).await;
+    }
+    for now in [155_000, 185_000] {
+        f.tick(now).await;
+        assert_progress(
+            &f,
+            id,
+            &[notice, ("Waiting for media approval.", Some("el_fixture"))],
+        );
+        assert_waiting_status(&task_status(&f, id).await, None);
+        assert_tracker_health(&f, 0).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tracker_that_stays_silent_after_switch_on_is_reported_then_a_decline_ends_the_order() {
+    let f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![
+            filed(ask("fixture-card"), "el_fixture"),
+            Reply::Absent,
+            Reply::Absent,
+            declined().into(),
+        ],
+    );
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None, "{reply}");
+    let id = reply["task_id"].as_str().unwrap();
+    f.fake.tracker_disabled.store(true, Ordering::SeqCst);
+    f.tick(5_000).await;
+    f.fake.tracker_disabled.store(false, Ordering::SeqCst);
+    f.tick(35_000).await;
+    let off = (TRACKER_OFF, Some("el_fixture"));
+    assert_progress(&f, id, &[off]);
+    assert_waiting_status(&task_status(&f, id).await, Some(TRACKER_OFF));
+    f.tick(65_000).await;
+    let silent = (TRACKER_SILENT, Some("el_fixture"));
+    assert_progress(&f, id, &[off, silent]);
+    assert_waiting_status(&task_status(&f, id).await, Some(TRACKER_SILENT));
+    f.tick(95_000).await;
+    let status = task_status(&f, id).await;
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["code"], "declined");
+    assert!(status.get("waiting_for").is_none());
+    assert_progress(&f, id, &[off, silent]);
+    assert_tracker_health(&f, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_tracker_wait_state_does_not_make_an_order_unreadable() {
+    let mut f = Fixture::new(
+        false,
+        true,
+        true,
+        vec![filed(ask("fixture-card"), "el_fixture")],
+    );
+    let (error, reply) = f.image().await;
+    assert_eq!(error, None, "{reply}");
+    let id = reply["task_id"].as_str().unwrap();
+    let row = record(&f.fake.store, id).unwrap();
+    assert!(row.get("tracker_wait").is_none(), "{row}");
+    assert_eq!(f.fake.store.lock().unwrap().connection().execute(
+        "UPDATE media_tasks SET record = json_set(record, '$.tracker_wait', 'future_state') WHERE id = ?1",
+        [id],
+    ).unwrap(), 1);
+    f.handler = f.handler_for(Config::default());
+    assert_waiting_status(&task_status(&f, id).await, None);
+    assert_tracker_health(&f, 0).await;
 }
 
 #[tokio::test]

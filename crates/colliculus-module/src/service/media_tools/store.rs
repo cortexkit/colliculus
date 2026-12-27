@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -16,7 +16,7 @@ use cortexkit_role_media::{
 };
 use cortexkit_role_routing::select_media::SelectMediaRequest;
 use rusqlite::{Connection, Params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeSelector;
 
@@ -62,6 +62,54 @@ pub(super) enum Status {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrackerWait {
+    FirstSilence,
+    SwitchedOff,
+    OffThenSilent,
+    Silent,
+}
+
+impl TrackerWait {
+    fn delay(self) -> Option<TrackerDelay> {
+        match self {
+            Self::FirstSilence => None,
+            Self::SwitchedOff | Self::OffThenSilent => Some(TrackerDelay::SwitchedOff),
+            Self::Silent => Some(TrackerDelay::Silent),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrackerDelay {
+    SwitchedOff,
+    Silent,
+}
+
+impl TrackerDelay {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SwitchedOff => "Waiting for Spending Tracker. It's switched off: switch it on, or remove it, and this goes on.",
+            Self::Silent => "Waiting for Spending Tracker, which isn't answering. This goes on when it does.",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::SwitchedOff => "switched_off",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+fn read_tracker_wait<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TrackerWait>, D::Error> {
+    // A newer notice state must not keep an older module from running the order.
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Input {
@@ -101,6 +149,12 @@ pub(super) struct Task {
     pub card_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_owner: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_tracker_wait"
+    )]
+    pub tracker_wait: Option<TrackerWait>,
     pub hold_id: Option<Hold>,
     pub release_sent: bool,
     pub open_attempted: bool,
@@ -187,6 +241,12 @@ pub(super) enum FailureContext {
 const RESULT_NOT_SAVED_DISK_FULL: &str = "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again.";
 
 impl Task {
+    pub fn tracker_delay(&self) -> Option<TrackerDelay> {
+        self.tracker_wait
+            .filter(|_| self.status == Status::WaitingApproval)?
+            .delay()
+    }
+
     pub fn approval_owner(&self) -> &str {
         self.approval_owner
             .as_deref()
@@ -207,6 +267,7 @@ impl Task {
         self.run.withdraw_card |= waiting && code != Some(Code::Declined);
         self.status = status;
         self.card_id = None;
+        self.tracker_wait = None;
         self.next_reask_at_ms = None;
         self.input = None;
         self.terminal_at_ms = Some(now_ms);
@@ -290,7 +351,10 @@ impl Task {
         if let Some(card_id) = &self.card_id {
             reply["card_id"] = json!(card_id);
         }
-        if let Some((code, message)) = self.failure_reason() {
+        if let Some(delay) = self.tracker_delay() {
+            reply["waiting_for"] = json!("spending_tracker");
+            reply["message"] = json!(delay.message());
+        } else if let Some((code, message)) = self.failure_reason() {
             reply["code"] = json!(code);
             reply["message"] = json!(message);
         }
@@ -394,9 +458,29 @@ const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_t
 #[derive(Clone)]
 pub(super) struct Tasks {
     store: Arc<Mutex<Store>>,
-    /// The ids of the open orders. They are kept here because a health check must not
-    /// wait for the store. A change is noted while the store is still locked.
-    open: Arc<Mutex<HashSet<String>>>,
+    /// Health must not wait for the store. Update these counts while the store
+    /// is still locked so they follow the order of the committed changes.
+    orders: Arc<Mutex<Orders>>,
+}
+
+#[derive(Default)]
+struct Orders {
+    open: HashSet<String>,
+    waiting_for_tracker: HashMap<String, TrackerDelay>,
+}
+
+impl Orders {
+    fn note(&mut self, task: &Task) -> Option<TrackerDelay> {
+        if task.status.open() {
+            self.open.insert(task.id.clone());
+        } else {
+            self.open.remove(&task.id);
+        }
+        match task.tracker_delay() {
+            Some(delay) => self.waiting_for_tracker.insert(task.id.clone(), delay),
+            None => self.waiting_for_tracker.remove(&task.id),
+        }
+    }
 }
 
 impl Tasks {
@@ -408,33 +492,44 @@ impl Tasks {
             .map_err(store_error)?;
         let tasks = Self {
             store,
-            open: Arc::default(),
+            orders: Arc::default(),
         };
         let rows = tasks.read("SELECT id, revision, record FROM media_tasks", [])?;
-        tasks.open_ids().extend(
-            rows.into_iter()
-                .filter_map(|(id, task)| task.is_ok_and(|task| task.status.open()).then_some(id)),
-        );
+        {
+            let mut orders = tasks.orders();
+            for task in rows.into_iter().filter_map(|(_, task)| task.ok()) {
+                orders.note(&task);
+            }
+        }
         Ok(tasks)
     }
 
-    fn open_ids(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.open
+    fn orders(&self) -> MutexGuard<'_, Orders> {
+        self.orders
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn note(&self, task: &Task) {
-        if task.status.open() {
-            self.open_ids().insert(task.id.clone());
-        } else {
-            self.open_ids().remove(&task.id);
+        let previous = self.orders().note(task);
+        match (previous, task.tracker_delay()) {
+            (None, Some(delay)) => tracing::warn!(
+                task_id = task.id,
+                reason = delay.reason(),
+                "media order waiting for Spending Tracker"
+            ),
+            (Some(delay), None) => tracker_wait_ended(&task.id, delay),
+            _ => {}
         }
     }
 
     /// How many orders of Fonsos are open.
     pub fn open_count(&self) -> usize {
-        self.open_ids().len()
+        self.orders().open.len()
+    }
+
+    pub fn waiting_for_tracker_count(&self) -> usize {
+        self.orders().waiting_for_tracker.len()
     }
 
     pub fn insert(&self, task: &Task) -> Result<(), Code> {
@@ -476,7 +571,11 @@ impl Tasks {
             )
             .map_err(store_error)?;
         if count == 1 {
-            self.open_ids().remove(&task.id);
+            let mut orders = self.orders();
+            orders.open.remove(&task.id);
+            if let Some(delay) = orders.waiting_for_tracker.remove(&task.id) {
+                tracker_wait_ended(&task.id, delay);
+            }
         }
         Ok(count == 1)
     }
@@ -585,4 +684,12 @@ impl Tasks {
             .map_err(error);
         rows
     }
+}
+
+fn tracker_wait_ended(task_id: &str, delay: TrackerDelay) {
+    tracing::info!(
+        task_id,
+        reason = delay.reason(),
+        "media order no longer waiting for Spending Tracker"
+    );
 }

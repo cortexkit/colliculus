@@ -6,7 +6,7 @@ use cortexkit_role_budget::{RefuseReason, Scope, SpendLimit, Verdict, VerdictRep
 use super::{
     admission::MediaTools,
     codes::Code,
-    store::{Status, Task},
+    store::{Status, Task, TrackerWait},
 };
 
 pub(super) const REASK_INTERVAL: Duration = Duration::from_secs(30);
@@ -21,7 +21,30 @@ pub(super) enum Answer {
         owner: String,
     },
     Fail(Code),
-    Unknown,
+    Deferred(Deferred),
+}
+
+pub(super) enum Deferred {
+    Readable,
+    Silent,
+    SwitchedOff,
+}
+
+impl Deferred {
+    fn tracker_wait(self, previous: Option<TrackerWait>) -> Option<TrackerWait> {
+        use TrackerWait::{FirstSilence, OffThenSilent, Silent, SwitchedOff};
+        match self {
+            Self::Readable => None,
+            Self::SwitchedOff => Some(SwitchedOff),
+            Self::Silent => Some(match previous {
+                None => FirstSilence,
+                // Keep the switched-off notice until a second silent reask
+                // confirms that this is more than a short restart.
+                Some(SwitchedOff) => OffThenSilent,
+                Some(FirstSilence | OffThenSilent | Silent) => Silent,
+            }),
+        }
+    }
 }
 
 impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
@@ -33,7 +56,8 @@ impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
             Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
             Err(Unanswered::OtherOwner) => return Self::Fail(Code::SpendCheckUnavailable),
             Err(Unanswered::SpendingUnsettled) => return Self::Fail(Code::SpendingUnsettled),
-            Err(_) => return Self::Unknown,
+            Err(Unanswered::Disabled) => return Self::Deferred(Deferred::SwitchedOff),
+            Err(_) => return Self::Deferred(Deferred::Silent),
         };
         match reply.verdict {
             Verdict::Allow {
@@ -47,9 +71,9 @@ impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
             },
             Verdict::Refuse { limit } => Self::Fail(refused(&limit)),
             Verdict::Declined { .. } => Self::Fail(Code::Declined),
-            // Approval timers already repeat this question. Preserve any open card.
-            Verdict::Wait { .. } => Self::Unknown,
-            _ => Self::Unknown,
+            // A readable verdict can leave the task waiting. Its timer already
+            // repeats the question, and any open card stays linked.
+            _ => Self::Deferred(Deferred::Readable),
         }
     }
 }
@@ -95,16 +119,18 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             return Ok(());
         };
         if current.status == Status::WaitingApproval && !expired(&current, now) {
+            let needs_progress = current.card_id.is_some() || current.tracker_delay().is_some();
             current.status = Status::Running;
             current.run.started_at_ms = Some(now);
             current.hold_id = hold;
             current.run.hold_expires_at_ms = expires_at_ms;
-            let had_card = current.card_id.take().is_some();
+            current.card_id = None;
             current.approval_owner = None;
+            current.tracker_wait = None;
             current.next_reask_at_ms = None;
             tools.save_task(&mut current)?;
             drop(action);
-            if had_card {
+            if needs_progress {
                 // The awaited-work item keeps its card until a progress without one, and
                 // the apps link the item to the card until then.
                 let text = if current.hold_id.is_some() {
@@ -137,18 +163,30 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
         tools.tasks.save(task)?;
         return Ok(());
     }
+    let previous = task.tracker_wait;
+    let old_delay = task.tracker_delay();
+    let mut card_changed = false;
     match answer {
-        Answer::Wait { card, .. } if task.card_id != card => {
+        Answer::Wait { card, .. } => {
+            card_changed = task.card_id != card;
             task.card_id = card;
-            if tools.tasks.save(task)? {
-                tools.progress(task, "Waiting for media approval.").await;
-            }
+            task.tracker_wait = None;
         }
+        Answer::Deferred(reason) => task.tracker_wait = reason.tracker_wait(previous),
         Answer::Fail(code) => {
             task.end(Status::Failed, Some(code), now);
             tools.tasks.save(task)?;
+            return Ok(());
         }
-        Answer::Allow(..) | Answer::Wait { .. } | Answer::Unknown => {}
+        Answer::Allow(..) => unreachable!("allowances are applied above"),
+    }
+    let delay = task.tracker_delay();
+    if (card_changed || previous != task.tracker_wait)
+        && tools.tasks.save(task)?
+        && (card_changed || old_delay != delay)
+    {
+        let text = delay.map_or("Waiting for media approval.", |delay| delay.message());
+        tools.progress(task, text).await;
     }
     Ok(())
 }

@@ -1323,6 +1323,7 @@ mod tests {
                 status: Status::Accepted,
                 card_id: None,
                 approval_owner: None,
+                tracker_wait: None,
                 hold_id: None,
                 release_sent: false,
                 open_attempted: true,

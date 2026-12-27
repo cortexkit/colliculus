@@ -1855,8 +1855,15 @@ impl ModuleHandler for Handler {
             "; jobs waiting {} running {}",
             jobs.queued, jobs.running
         ));
+        let mut orders_waiting_for_tracker = 0;
         if let Some(tools) = self.0.media_tools.get() {
             detail.push_str(&format!("; media orders open {}", tools.open_orders()));
+            orders_waiting_for_tracker = tools.orders_waiting_for_tracker();
+            if orders_waiting_for_tracker != 0 {
+                detail.push_str(&format!(
+                    "; orders_waiting_for_tracker {orders_waiting_for_tracker}"
+                ));
+            }
         }
         let mut engine_switched_off = false;
         let sets = self.0.sets.get();
@@ -1894,6 +1901,8 @@ impl ModuleHandler for Handler {
         } else if engine_switched_off {
             // Every other engine works, so nothing here needs attention.
             (HealthStatus::Ok, Some("An engine is switched off"))
+        } else if orders_waiting_for_tracker != 0 {
+            (HealthStatus::Ok, Some("Waiting for Spending Tracker"))
         } else {
             (HealthStatus::Ok, None)
         };

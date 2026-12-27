@@ -48,7 +48,7 @@ use super::{
     scope::{peer_retry, ScopeError},
     store::{Input, Status, Task, Tasks},
     transcribe,
-    verdict::{self, Answer},
+    verdict::{self, Answer, Deferred},
     MediaKind, TRANSCRIPTION_ENABLED,
 };
 use crate::service::image_tool::{Cancel, DaemonPeers, Peers};
@@ -321,6 +321,10 @@ impl MediaTools {
     /// How many orders of Fonsos are open. This never waits for the store.
     pub(in crate::service) fn open_orders(&self) -> usize {
         self.tasks.open_count()
+    }
+
+    pub(in crate::service) fn orders_waiting_for_tracker(&self) -> usize {
+        self.tasks.waiting_for_tracker_count()
     }
 
     pub(in crate::service) async fn invoke(
@@ -597,6 +601,7 @@ impl MediaTools {
             status: Status::Checking,
             card_id: None,
             approval_owner: None,
+            tracker_wait: None,
             hold_id: None,
             release_sent: false,
             open_attempted: false,
@@ -632,7 +637,7 @@ impl MediaTools {
             Some(request) => {
                 tokio::select! {
                     biased;
-                    _ = cancelled.wait() => Answer::Unknown,
+                    _ = cancelled.wait() => Answer::Deferred(Deferred::Silent),
                     answer = self.budget.media_verdict(request) => Answer::from(answer),
                 }
             }
@@ -657,7 +662,7 @@ impl MediaTools {
                 self.tasks.delete(&task)?;
                 return Err(code.into());
             }
-            Answer::Unknown | Answer::Fail(_) => {
+            Answer::Deferred(_) | Answer::Fail(_) => {
                 // A retry after `wait` could have placed a hold without its
                 // answer reaching us, just like any other unanswered request.
                 let code = match answer {
@@ -928,7 +933,7 @@ impl MediaTools {
             if now < until {
                 let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
                 match Answer::from(self.budget.poll_media_verdict(request, None).await) {
-                    Answer::Unknown => return Ok(()),
+                    Answer::Deferred(_) => return Ok(()),
                     Answer::Allow(hold, _) => task.hold_id = hold,
                     // The caller was already told that the request failed.
                     Answer::Wait { owner, .. } => {

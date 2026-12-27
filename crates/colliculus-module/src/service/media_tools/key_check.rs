@@ -138,7 +138,7 @@ impl KeyCheck for TaskKeyCheck {
                     .await;
                 return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Permanent));
             }
-            Answer::Unknown => {
+            Answer::Deferred(_) => {
                 // The task can try the position again without having sent anything.
                 return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Transient));
             }
