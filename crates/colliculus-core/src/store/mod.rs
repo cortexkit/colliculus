@@ -28,7 +28,40 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-/// A store that has been through a step which this program doesn't know. This program
+/// A step after which a program that doesn't know it can go on with the store.
+#[derive(Debug, Clone, Copy)]
+pub struct HarmlessStep {
+    pub module: &'static str,
+    pub version: u32,
+    /// Why: what the older program does with the change, and what the newer one does
+    /// with rows that the older one wrote after it. The step doesn't run again.
+    pub because: &'static str,
+}
+
+/// The harmless ones among all migrations. A step that isn't named here counts as one
+/// that a program has to know, so forgetting it only costs comfort: an update then keeps
+/// a copy of the store, and undoing it loses what happened since.
+///
+/// Versions up to 0.2.0 don't read the mark that this leaves in the store. They refuse
+/// every step that they don't know.
+pub const HARMLESS_STEPS: &[HarmlessStep] = &[];
+
+/// The number of the store in the release manifest: how many of these steps a program
+/// has to know.
+pub fn needed_steps(migrations: impl IntoIterator<Item = Migration>) -> usize {
+    let migrations = migrations.into_iter();
+    migrations
+        .filter(|step| !is_harmless(step, HARMLESS_STEPS))
+        .count()
+}
+
+fn is_harmless(step: &Migration, harmless: &[HarmlessStep]) -> bool {
+    harmless
+        .iter()
+        .any(|mark| mark.module == step.module && mark.version == step.version)
+}
+
+/// A store that has been through a step which this program has to know and doesn't. This program
 /// could start on it and seem healthy, but then fail at whatever that step changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Newer {
@@ -77,14 +110,17 @@ impl From<rusqlite::Error> for UpgradeError {
 
 /// Compares the store with all migrations that the program has, without changing it.
 pub fn newer_than(connection: &Connection, known: &[Migration]) -> StoreResult<Option<Newer>> {
-    let has_migrations = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='colliculus_migrations' AND type='table')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !has_migrations {
+    let has_table = |name: &str| {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !has_table("colliculus_migrations")? {
         return Ok(None);
     }
+    let marked = has_table("colliculus_harmless_steps")?;
     let mut statement = connection
         .prepare("SELECT module, version FROM colliculus_migrations ORDER BY module, version")?;
     let steps = statement
@@ -92,16 +128,27 @@ pub fn newer_than(connection: &Connection, known: &[Migration]) -> StoreResult<O
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<StoreResult<Vec<_>>>()?;
-    let unknown = steps.iter().find(|(module, version)| {
+    let unknown = steps.iter().filter(|(module, version)| {
         !known.iter().any(|migration| {
             migration.module == module.as_str() && i64::from(migration.version) == *version
         })
     });
-    Ok(unknown.map(|(part, _)| Newer {
-        part: part.clone(),
-        stored: steps.len() as u64,
-        known: known.len() as u64,
-    }))
+    for (part, version) in unknown {
+        let harmless = marked
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM colliculus_harmless_steps WHERE module=?1 AND version=?2)",
+                params![part, version],
+                |row| row.get(0),
+            )?;
+        if !harmless {
+            return Ok(Some(Newer {
+                part: part.clone(),
+                stored: steps.len() as u64,
+                known: known.len() as u64,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 pub struct Store {
@@ -221,6 +268,14 @@ impl Store {
 
     /// Applies what the store doesn't have yet of one or more parts.
     pub fn migrate(&mut self, migrations: &[Migration]) -> rusqlite::Result<()> {
+        self.migrate_marked(migrations, HARMLESS_STEPS)
+    }
+
+    fn migrate_marked(
+        &mut self,
+        migrations: &[Migration],
+        harmless: &[HarmlessStep],
+    ) -> rusqlite::Result<()> {
         let tx = self.connection.transaction()?;
         let recognises_copies = feed::has_mark(&tx)?;
         let mut ordered = migrations.to_vec();
@@ -233,8 +288,24 @@ impl Store {
                 |row| row.get(0),
             )?;
             if !applied {
-                raised = self.existed;
+                let is_harmless = is_harmless(&migration, harmless);
+                // No copy is kept for a harmless step, so there is no second program
+                // that could go on with the unfinished work.
+                raised |= self.existed && !is_harmless;
                 tx.execute_batch(migration.sql)?;
+                if is_harmless {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS colliculus_harmless_steps (
+                            module TEXT NOT NULL,
+                            version INTEGER NOT NULL,
+                            PRIMARY KEY (module, version)
+                        );",
+                    )?;
+                    tx.execute(
+                        "INSERT INTO colliculus_harmless_steps (module, version) VALUES (?1, ?2)",
+                        params![migration.module, migration.version],
+                    )?;
+                }
                 tx.execute(
                     "INSERT INTO colliculus_migrations (module, version) VALUES (?1, ?2)",
                     params![migration.module, migration.version],
@@ -412,6 +483,52 @@ mod tests {
             assert!(said.contains("written by a newer version of Voice and Media"));
             assert!(said.contains("number 3,") && said.contains("number 2."));
             assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_program_goes_on_with_a_store_whose_newer_steps_are_all_harmless() {
+        let usage = crate::usage::migrations();
+        let mark = |module, version| HarmlessStep {
+            module,
+            version,
+            because: "it only adds a table",
+        };
+        let known = [usage, &MIGRATIONS[..2]].concat();
+        let all = [usage, MIGRATIONS].concat();
+        for (harmless, opens) in [
+            (&[mark("objects", 1)][..], true),
+            (&[], false),
+            // Another step of the same number says nothing about this one.
+            (&[mark("jobs", 1)], false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.sqlite");
+            drop(start(&path, &known, &[]));
+            let mut store = Store::open(&path).unwrap();
+            store.migrate_marked(&all, harmless).unwrap();
+            // No copy is kept for a harmless step, so its unfinished work goes on.
+            assert_eq!(store.unfinished_is_void().unwrap(), None);
+            drop(store);
+
+            let mut older = Store::open(&path).unwrap();
+            assert_eq!(older.upgrade(&known).is_ok(), opens);
+            assert_eq!(
+                newer_than(older.connection(), &known).unwrap().is_none(),
+                opens
+            );
+            if opens {
+                assert_eq!(older.unfinished_is_void().unwrap(), None);
+                drop(older);
+                Store::open(&path).unwrap().upgrade(&all).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_harmless_step_names_its_reason() {
+        for step in HARMLESS_STEPS {
+            assert!(!step.because.trim().is_empty(), "{step:?}");
         }
     }
 

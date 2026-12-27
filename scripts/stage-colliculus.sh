@@ -129,8 +129,12 @@ fi
 store=${XDG_DATA_HOME:-$HOME/.local/share}/cortexkit/colliculus/media.sqlite
 staged_number=$(sed -n 's/.*"media\.sqlite": *\([0-9]*\).*/\1/p' scripts/release/stores.json)
 if [[ -f $store ]]; then
+  # The second table is there once a step has run that an older program can go on with.
+  # Such a step doesn't count.
   running_number=$(sqlite3 -readonly -cmd '.timeout 2000' "$store" \
-    'SELECT count(*) FROM colliculus_migrations' 2>/dev/null) || running_number=unknown
+    'SELECT (SELECT count(*) FROM colliculus_migrations) - (SELECT count(*) FROM colliculus_harmless_steps)' 2>/dev/null) ||
+    running_number=$(sqlite3 -readonly -cmd '.timeout 2000' "$store" \
+      'SELECT count(*) FROM colliculus_migrations' 2>/dev/null) || running_number=unknown
   if [[ $running_number != "$staged_number" ]]; then
     open_work="SELECT (SELECT count(*) FROM jobs WHERE status IN ('queued','running')), (SELECT count(*) FROM media_tasks WHERE json_extract(record,'$.status') IN ('checking','unresolved','accepted','waiting_approval','running')), (SELECT count(*) FROM realtime_records WHERE json_extract(CAST(body AS TEXT),'$.terminal')=0), (SELECT count(*) FROM colliculus_migrations)"
     printf 'store_number=%s running, %s staged: before the swap, wait until sqlite3 -readonly "%s" "%s" says 0|0|0|%s, stop the module and copy media.sqlite.\n' \

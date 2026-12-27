@@ -1101,15 +1101,24 @@ fn doctor_knows_the_migrations_owners_apply_at_start() {
 }
 
 #[test]
-fn the_release_manifest_names_the_store_with_its_number_of_migrations() {
-    // Each part of the store counts its own migrations, so only their total
-    // grows with every change. Raise the number in the file when this fails.
+fn the_release_manifest_names_the_store_with_the_steps_that_a_program_has_to_know() {
+    // An update keeps a copy of the store when this number rises. Each part of the
+    // store counts its own migrations, so only their total grows with every change
+    // that isn't harmless. Raise the number in the file when this fails, or name the
+    // new step in `HARMLESS_STEPS` if an older program can go on with the store.
     let stores: serde_json::Value =
         serde_json::from_str(include_str!("../../../../scripts/release/stores.json")).unwrap();
     assert_eq!(
         stores,
-        serde_json::json!({"media.sqlite": super::store_migrations().count()})
+        serde_json::json!({"media.sqlite": colliculus_core::store::needed_steps(super::store_migrations())})
     );
+    for step in colliculus_core::store::HARMLESS_STEPS {
+        assert!(
+            super::store_migrations()
+                .any(|known| known.module == step.module && known.version == step.version),
+            "{step:?} isn't a step"
+        );
+    }
 }
 
 #[test]
