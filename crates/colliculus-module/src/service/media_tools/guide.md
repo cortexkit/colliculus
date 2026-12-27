@@ -14,6 +14,8 @@ it reads as `formats`. `typical_output` is an example that the model
 accepts. Use the reported limits and supported values, not guesses about what a
 provider accepts. Omit optional fields when
 you want the engine's default.
+For providers listed in `unusable_keys`, the person needs to sign in again or
+replace the key in Credential Vault.
 
 ## Start a task
 
