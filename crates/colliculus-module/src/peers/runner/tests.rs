@@ -699,26 +699,28 @@ async fn only_a_message_that_is_in_the_session_counts_as_arrived() {
 #[tokio::test]
 async fn a_message_that_no_account_could_take_did_not_arrive() {
     let recorded = |name: String| -> Value {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/test-vectors/broca-refused-start-v1/"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/");
         let text = std::fs::read_to_string(format!("{path}{name}.json")).unwrap();
         serde_json::from_str::<Value>(&text).unwrap()["result"].take()
     };
-    for form in ["old", "new"] {
-        for cause in ["empty", "held", "busy", "cooldown"] {
+    let refused_start =
+        ["empty", "held", "busy", "cooldown"].map(|cause| ("broca-refused-start-v1", cause));
+    // With the codes that runners give when routing is silent or everything is busy.
+    let refused_account =
+        ["silent", "timeout", "busy"].map(|cause| ("broca-account-refusals-v1-pretag", cause));
+    for (set, cause) in refused_start.into_iter().chain(refused_account) {
+        for form in ["old", "new"] {
             let fake = RunnerFake::new();
             fake.script(
                 "session.send_status",
                 vec![RunnerReply::Answer(recorded(format!(
-                    "{form}/{cause}.session.send_status"
+                    "{set}/{form}/{cause}.session.send_status"
                 )))],
             );
             fake.script(
                 "run.status",
                 vec![RunnerReply::Answer(recorded(format!(
-                    "{form}/{cause}.run.status"
+                    "{set}/{form}/{cause}.run.status"
                 )))],
             );
             let client = fake.client(Duration::from_secs(2));
@@ -726,7 +728,7 @@ async fn a_message_that_no_account_could_take_did_not_arrive() {
             assert_eq!(
                 client.arrival(&ended, Some(&run_description())).await,
                 Arrival::NotArrived("routing_refused".into()),
-                "{form}/{cause}"
+                "{set}/{form}/{cause}"
             );
         }
     }
