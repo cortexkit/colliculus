@@ -797,8 +797,12 @@ async fn spend_outage_only_the_two_budget_routes_advertise_limits_known() {
                     ]}),
                     Some("route.open") => {
                         let module = body["target"]["module_id"].as_str().unwrap();
-                        let expected = if module == "fixture-owner" { "limits-known/v1" } else { "causes/v1" };
-                        assert_eq!(body["consumer_capabilities"], json!([expected]));
+                        let expected = if module == "fixture-owner" {
+                            json!(["limits-known/v1", "spending-unsettled/v1"])
+                        } else {
+                            json!(["causes/v1"])
+                        };
+                        assert_eq!(body["consumer_capabilities"], expected);
                         opens.push(module.to_owned());
                         json!({"op":"route.open","route_channel":30 + opens.len(),"route_epoch":1})
                     },

@@ -181,7 +181,12 @@ impl<'a> PendingKey<'a> {
         let now = clock.now_ms();
         if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {
             self.remember(&store, None, &id, estimate, now)?;
-        } else if had_pending && !matches!(verdict, Err(budget::CheckRefusal::CardUnanswered)) {
+        } else if had_pending
+            && !matches!(
+                verdict,
+                Err(budget::CheckRefusal::CardUnanswered | budget::CheckRefusal::SpendingUnsettled)
+            )
+        {
             self.forget(&store)?;
         }
         verdict

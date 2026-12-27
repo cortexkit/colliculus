@@ -131,12 +131,15 @@ impl Calls {
         let checked = tokio::select! {
             biased;
             _ = input.caller_left() => Err(budget::CheckRefusal::Unavailable),
-            result = tokio::time::timeout(Duration::from_millis(remaining), async {
+            result = async {
                 match hold {
-                    Some(hold) => hold.check_key(&admission.account.credential_id).await,
+                    Some(hold) => {
+                        let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
+                        hold.check_key_until(&admission.account.credential_id, until).await
+                    },
                     None => Ok(()),
                 }
-            }) => result.unwrap_or(Err(budget::CheckRefusal::Unavailable)),
+            } => result,
         };
         let checked = checked.and_then(|()| {
             if self.now() >= admission.pin.admission_valid_until_ms {

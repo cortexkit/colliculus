@@ -124,6 +124,7 @@ pub(super) fn failed(failure: &Failure) -> Child {
             Code::EngineUnavailable,
             Code::DeadlineExceeded,
             Code::SpendCheckUnavailable,
+            Code::SpendingUnsettled,
             Code::SpendLimitReached,
             Code::KeyLimitReached,
             Code::SpendUnsynced,
@@ -141,7 +142,9 @@ pub(super) fn failed(failure: &Failure) -> Child {
         .unwrap_or(Code::EngineFailed),
     };
     // A withdrawn catalog is final for a job. A task waits until it is back.
-    let passes = failure.class == RefusalClass::Transient || code == Code::CatalogWithdrawn;
+    // The spending check has already waited; only a new order may retry it.
+    let passes = (failure.class == RefusalClass::Transient && code != Code::SpendingUnsettled)
+        || code == Code::CatalogWithdrawn;
     if is_unsent(failure) && passes {
         let named = failure.retry_after_ms.unwrap_or_default();
         Child::Unsent {

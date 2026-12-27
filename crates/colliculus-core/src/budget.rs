@@ -3,14 +3,16 @@
 use async_trait::async_trait;
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_budget::{
-    spend_check_action, verdict_retry_pause, CatalogAnswer, Kind, LastLimits, Limits, OwnerCatalog,
-    RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendCheckAction, SpendLimit,
-    SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
-    WithdrawReply, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
-    LIVE_SPEND_CHECK_GRACE, NEW_SPEND_CHECK_WAIT,
+    spend_check_action, spending_unsettled_action, spending_unsettled_deadline_ms,
+    spending_unsettled_retry_pause, verdict_retry_pause, CatalogAnswer, Kind, LastLimits, Limits,
+    OwnerCatalog, RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendCheck as OwnerCheck,
+    SpendCheckAction, SpendLimit, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictReply,
+    VerdictRequest, WithdrawReply, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    LIVE_SPEND_CHECK_GRACE, NEW_SPEND_CHECK_WAIT, SPENDING_UNSETTLED_WAIT,
 };
 use cortexkit_role_media::errors::{
-    spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPEND_LIMIT_REACHED,
+    spend_limit_failure_detail, Failure, Refusal, RefusalClass, RefusalDetail, SPENDING_UNSETTLED,
+    SPEND_LIMIT_REACHED,
 };
 use cortexkit_role_media::{describe::Engine, jobs::SubmitRequest};
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,7 @@ pub const LIVE_START_WAIT: Duration = Duration::from_secs(10);
 /// the computer doesn't answer, and not why.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(15);
 pub const MINUTE_MS: u64 = 60_000;
+const LIVE_RENEW_AHEAD_MS: u64 = 30_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 /// Says that it is one key's limit, so that the person knows what to raise.
 pub const KEY_LIMIT_SENTENCE: &str =
@@ -56,6 +59,7 @@ pub enum CheckRefusal {
     /// doesn't answer.
     CardUnanswered,
     Unavailable,
+    SpendingUnsettled,
     UnexpectedMediaVerdict,
 }
 
@@ -64,6 +68,7 @@ pub const CHECK_UNAVAILABLE_MESSAGE: &str = "Your spending limits can't be check
 const CARD_UNANSWERED_MESSAGE: &str =
     "This waits for your approval, and Spending Tracker isn't answering right now. Try again in a moment.";
 pub const CHECK_RETRY_MS: u64 = 5_000;
+pub const SPENDING_UNSETTLED_MESSAGE: &str = "Your earlier spending is still being added up, so this couldn't be checked. Try again in a moment.";
 const UNEXPECTED_VERDICT: &str = "budget_unexpected_media_verdict";
 const UNEXPECTED_VERDICT_MESSAGE: &str =
     "The Spending Tracker returned a verdict for a different kind of request.";
@@ -83,6 +88,8 @@ pub enum Unanswered {
     Unreadable,
     /// No answer within [`BOUND`] or [`MEDIA_BOUND`].
     TimedOut,
+    /// An earlier verdict said to wait, and no new verdict arrived in time.
+    SpendingUnsettled,
     /// The owner is running but doesn't list this capability, which the request
     /// needs, so nothing was sent.
     Unsupported(&'static str),
@@ -97,6 +104,7 @@ impl Unanswered {
             Self::Refused(code) => code,
             Self::Unreadable => "unreadable_answer",
             Self::TimedOut => "timed_out",
+            Self::SpendingUnsettled => SPENDING_UNSETTLED,
             Self::Unsupported(capability) => capability,
         }
     }
@@ -235,6 +243,7 @@ struct Client {
     limits: Mutex<LimitsFile>,
     catalog_read: tokio::sync::Mutex<()>,
     owner_running: watch::Sender<u64>,
+    catalog_changes: watch::Sender<()>,
     stopped: watch::Sender<bool>,
     questions: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
@@ -300,7 +309,13 @@ impl LimitsFile {
         answer: &LimitVerdict<T>,
         verdict: &Verdict,
     ) {
-        let Some(word) = &answer.word else { return };
+        // A wait itself proves that a limit or rule could apply, even if the
+        // owner doesn't also advertise the capability for reporting limits.
+        let word = match &answer.word {
+            Some(word) => word.clone(),
+            None if matches!(verdict, Verdict::Wait { .. }) => None,
+            None => return,
+        };
         let answered_at = self.tick();
         let words = &mut self.state.words;
         let i = words
@@ -312,7 +327,7 @@ impl LimitsFile {
         }
         let last = &mut words[i].1;
         let previous = last.word().cloned();
-        last.observe(asked_at, answered_at, verdict, word.clone());
+        last.observe(asked_at, answered_at, verdict, word);
         if last.word() != previous.as_ref() {
             self.write();
         }
@@ -483,6 +498,29 @@ pub enum Approval {
     Unsupported,
 }
 
+enum CheckOutcome {
+    Approved(Approval),
+    Wait(Duration),
+}
+
+fn unsettled_pause(check: OwnerCheck<'_>) -> Option<Duration> {
+    if !matches!(spending_unsettled_action(check), SpendCheckAction::Wait) {
+        return None;
+    }
+    let retry_after_ms = match check {
+        OwnerCheck::Readable(Verdict::Wait { retry_after_ms, .. }) => *retry_after_ms,
+        _ => None,
+    };
+    Some(spending_unsettled_retry_pause(retry_after_ms))
+}
+
+async fn retry_unsettled(catalog: &mut watch::Receiver<()>, pause: Duration, until: Instant) {
+    tokio::select! {
+        _ = catalog.changed() => {},
+        _ = tokio::time::sleep_until(until.min(Instant::now() + pause)) => {},
+    }
+}
+
 impl Budget {
     pub fn new(owner: Arc<dyn Owner>) -> Self {
         Self {
@@ -496,6 +534,7 @@ impl Budget {
                 limits: Mutex::default(),
                 catalog_read: tokio::sync::Mutex::new(()),
                 owner_running: watch::channel(0).0,
+                catalog_changes: watch::channel(()).0,
                 stopped: watch::channel(false).0,
                 questions: Mutex::default(),
             })),
@@ -516,10 +555,12 @@ impl Budget {
         }
     }
 
-    /// Only a catalog change showing the owner running shortens a retry pause.
+    /// An unsettled check retries on any change; an outage check wakes only
+    /// when the catalog shows an owner running again.
     pub async fn catalog_changed(&self) {
         if let Some(client) = &self.client {
             client.owner.catalog_changed();
+            client.catalog_changes.send_replace(());
             if client.owner_running.receiver_count() > 0 && client.catalog().await.1 {
                 client
                     .owner_running
@@ -580,26 +621,52 @@ impl Budget {
                 CheckRefusal::Unavailable
             }
         };
+        let mut unsettled_until = None;
         let run = async {
             let _question = self
                 .serialize(format!("verdict:{}", check.request_id))
                 .await;
             let mut catalog = client.owner_running.subscribe();
+            let mut catalog_changes = client.catalog_changes.subscribe();
             let mut retries = 0;
             loop {
-                if Instant::now() >= until {
-                    return Err(unmet());
+                let retry_until = unsettled_until.unwrap_or(until);
+                let unsettled = unsettled_until.is_some();
+                if Instant::now() >= retry_until {
+                    return Err(if unsettled {
+                        CheckRefusal::SpendingUnsettled
+                    } else {
+                        unmet()
+                    });
                 }
-                // Open a cold route before a new verdict's short deadline.
-                // Renewals don't do this: a live stream must not wait for setup.
-                if !client.warmed.swap(true, Ordering::AcqRel) {
-                    let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
-                }
-                match self.check_once(&check, card_open, false).await {
+                let ask = async {
+                    // Open a cold route before a new verdict's short deadline.
+                    // Renewals don't do this: a live stream must not wait for setup.
+                    if !client.warmed.swap(true, Ordering::AcqRel) {
+                        let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
+                    }
+                    self.check_once(&check, card_open, false, unsettled).await
+                };
+                let verdict = tokio::time::timeout_at(retry_until, ask).await;
+                let Ok(verdict) = verdict else {
+                    return Err(if unsettled {
+                        CheckRefusal::SpendingUnsettled
+                    } else {
+                        unmet()
+                    });
+                };
+                match verdict {
+                    Ok(CheckOutcome::Wait(pause)) => {
+                        let end = *unsettled_until.get_or_insert_with(|| {
+                            until.min(Instant::now() + SPENDING_UNSETTLED_WAIT)
+                        });
+                        retry_unsettled(&mut catalog_changes, pause, end).await;
+                    }
+                    Ok(CheckOutcome::Approved(approval)) => return Ok(approval),
                     Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
                         client.retry(&mut catalog, &mut retries).await;
                     }
-                    result => return result,
+                    Err(error) => return Err(error),
                 }
             }
         };
@@ -607,7 +674,13 @@ impl Budget {
             .while_running(tokio::time::timeout_at(until, run))
             .await
             .and_then(Result::ok)
-            .unwrap_or_else(|| Err(unmet()))
+            .unwrap_or_else(|| {
+                Err(if unsettled_until.is_some() {
+                    CheckRefusal::SpendingUnsettled
+                } else {
+                    unmet()
+                })
+            })
     }
 
     async fn check_once(
@@ -615,9 +688,10 @@ impl Budget {
         check: &SpendCheck,
         card_open: bool,
         allow_unpriced_fallback: bool,
-    ) -> Result<Approval, CheckRefusal> {
+        unsettled: bool,
+    ) -> Result<CheckOutcome, CheckRefusal> {
         let Some(client) = &self.client else {
-            return Ok(Approval::Unavailable);
+            return Ok(CheckOutcome::Approved(Approval::Unavailable));
         };
         let asked_at = client.limits.lock().unwrap().tick();
         let verdict = tokio::time::timeout(BOUND, client.ask(check.clone()))
@@ -629,6 +703,12 @@ impl Budget {
                 if matches!(unanswered, Unanswered::Unavailable | Unanswered::TimedOut) {
                     client.warmed.store(false, Ordering::Release);
                 }
+                if let Some(pause) = unsettled
+                    .then(|| unsettled_pause(OwnerCheck::NoReadableVerdict))
+                    .flatten()
+                {
+                    return Ok(CheckOutcome::Wait(pause));
+                }
                 if allow_unpriced_fallback
                     && matches!(
                         unanswered,
@@ -636,13 +716,13 @@ impl Budget {
                     )
                 {
                     client.log_missing(BUDGET_UNPRICED_EXTEND_CAPABILITY);
-                    return Ok(Approval::Unsupported);
+                    return Ok(CheckOutcome::Approved(Approval::Unsupported));
                 }
                 let (catalog, _) = client.catalog().await;
                 let limits = client.limits.lock().unwrap();
                 let should_wait = !matches!(
                     spend_check_action(
-                        cortexkit_role_budget::SpendCheck::NoReadableVerdict,
+                        OwnerCheck::NoReadableVerdict,
                         catalog,
                         limits.word(Kind::Media),
                     ),
@@ -658,7 +738,7 @@ impl Budget {
                 }
                 if let Unanswered::Unsupported(capability) = unanswered {
                     client.log_missing(capability);
-                    return Ok(Approval::Unsupported);
+                    return Ok(CheckOutcome::Approved(Approval::Unsupported));
                 }
                 let mut outage = client.outage.lock().unwrap();
                 if !outage.warned {
@@ -668,7 +748,7 @@ impl Budget {
                         "spending tracker unavailable; paid media is proceeding without a spend-limit check"
                     );
                 }
-                return Ok(Approval::Unavailable);
+                return Ok(CheckOutcome::Approved(Approval::Unavailable));
             }
         };
         client
@@ -677,8 +757,13 @@ impl Budget {
             .unwrap()
             .observe(Kind::Media, asked_at, &answer, &answer.reply);
         client.recovered();
+        if let Some(pause) = unsettled_pause(OwnerCheck::Readable(&answer.reply)) {
+            return Ok(CheckOutcome::Wait(pause));
+        }
         match answer.reply {
-            Verdict::Allow { hold_id, .. } => Ok(Approval::Allowed(hold_id)),
+            Verdict::Allow { hold_id, .. } => {
+                Ok(CheckOutcome::Approved(Approval::Allowed(hold_id)))
+            }
             Verdict::Refuse { limit } => {
                 Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
             }
@@ -707,7 +792,21 @@ impl Budget {
     }
 
     pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
-        self.strict_media_verdict(request, true).await
+        self.media_verdict_until(request, Instant::now() + NEW_SPEND_CHECK_WAIT)
+            .await
+    }
+
+    pub async fn media_verdict_until(
+        &self,
+        request: VerdictRequest,
+        until: Instant,
+    ) -> Result<VerdictReply, Unanswered> {
+        self.strict_media_verdict(
+            request,
+            true,
+            until.min(Instant::now() + NEW_SPEND_CHECK_WAIT),
+        )
+        .await
     }
 
     /// Once the order has an owner, its durable timers already schedule repeats.
@@ -715,13 +814,15 @@ impl Budget {
         &self,
         request: VerdictRequest,
     ) -> Result<VerdictReply, Unanswered> {
-        self.strict_media_verdict(request, false).await
+        self.strict_media_verdict(request, false, Instant::now() + NEW_SPEND_CHECK_WAIT)
+            .await
     }
 
     async fn strict_media_verdict(
         &self,
         request: VerdictRequest,
         wait: bool,
+        until: Instant,
     ) -> Result<VerdictReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
@@ -732,18 +833,41 @@ impl Budget {
         {
             return Err(Unanswered::Unreadable);
         }
-        let until = Instant::now() + NEW_SPEND_CHECK_WAIT;
+        let mut unsettled_until = None;
         let run = async {
             let _question = self
                 .serialize(format!("verdict:{}", request.request_id))
                 .await;
             let mut catalog = client.owner_running.subscribe();
+            let mut catalog_changes = client.catalog_changes.subscribe();
             let mut retries = 0;
             loop {
-                if Instant::now() >= until {
-                    return Err(Unanswered::TimedOut);
+                let retry_until = unsettled_until.unwrap_or(until);
+                let unmet = || {
+                    if unsettled_until.is_some() {
+                        Unanswered::SpendingUnsettled
+                    } else {
+                        Unanswered::TimedOut
+                    }
+                };
+                if Instant::now() >= retry_until {
+                    return Err(unmet());
                 }
-                match tokio::time::timeout(BOUND, client.owner.installed()).await {
+                let installed = tokio::time::timeout_at(
+                    retry_until.min(Instant::now() + BOUND),
+                    client.owner.installed(),
+                )
+                .await;
+                if Instant::now() >= retry_until {
+                    return Err(unmet());
+                }
+                match installed {
+                    Ok(Ok(false) | Err(Unanswered::Disabled)) if unsettled_until.is_some() => {
+                        if let Some(pause) = unsettled_pause(OwnerCheck::NoReadableVerdict) {
+                            retry_unsettled(&mut catalog_changes, pause, retry_until).await;
+                            continue;
+                        }
+                    }
                     Ok(Ok(false)) => {
                         if !client.absent.swap(true, Ordering::AcqRel) {
                             tracing::info!("spending tracker not installed; media tools have no spending limit");
@@ -760,13 +884,13 @@ impl Budget {
                     );
                 }
                 let asked_at = client.limits.lock().unwrap().tick();
-                match tokio::time::timeout(
-                    MEDIA_BOUND,
+                let answer = tokio::time::timeout_at(
+                    retry_until.min(Instant::now() + MEDIA_BOUND),
                     client.owner.media_verdict_with_limits(request.clone()),
                 )
                 .await
-                .unwrap_or(Err(Unanswered::TimedOut))
-                {
+                .unwrap_or(Err(Unanswered::TimedOut));
+                match answer {
                     Ok(answer) => {
                         client.limits.lock().unwrap().observe(
                             request.kind,
@@ -775,7 +899,23 @@ impl Budget {
                             &answer.reply.verdict,
                         );
                         client.recovered();
+                        if let Some(pause) = wait
+                            .then(|| unsettled_pause(OwnerCheck::Readable(&answer.reply.verdict)))
+                            .flatten()
+                        {
+                            let end = *unsettled_until.get_or_insert_with(|| {
+                                until.min(Instant::now() + SPENDING_UNSETTLED_WAIT)
+                            });
+                            retry_unsettled(&mut catalog_changes, pause, end).await;
+                            continue;
+                        }
                         return Ok(answer.reply);
+                    }
+                    Err(_) if unsettled_until.is_some() => {
+                        if let Some(pause) = unsettled_pause(OwnerCheck::NoReadableVerdict) {
+                            retry_unsettled(&mut catalog_changes, pause, retry_until).await;
+                            continue;
+                        }
                     }
                     Err(unanswered) if wait => client.waiting(&unanswered),
                     Err(unanswered) => return Err(unanswered),
@@ -787,7 +927,13 @@ impl Budget {
             .while_running(tokio::time::timeout_at(until, run))
             .await
             .and_then(Result::ok)
-            .unwrap_or(Err(Unanswered::TimedOut))
+            .unwrap_or_else(|| {
+                Err(if unsettled_until.is_some() {
+                    Unanswered::SpendingUnsettled
+                } else {
+                    Unanswered::TimedOut
+                })
+            })
     }
 
     pub async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
@@ -938,6 +1084,13 @@ fn retry_after_ms(limit: &SpendLimit, now_ms: u64) -> u64 {
 pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
     let limit = match error {
         CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::SpendingUnsettled => {
+            return Refusal::new(
+                SPENDING_UNSETTLED.into(),
+                SPENDING_UNSETTLED_MESSAGE.into(),
+                RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS),
+            );
+        }
         CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
             return Refusal::new(
                 CHECK_UNAVAILABLE.into(),
@@ -980,6 +1133,14 @@ pub fn unstarted_failure(error: &CheckRefusal, now_ms: u64) -> Failure {
 fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
     let limit = match error {
         CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::SpendingUnsettled => {
+            return Failure::new(
+                SPENDING_UNSETTLED.into(),
+                RefusalClass::Transient,
+                SPENDING_UNSETTLED_MESSAGE.into(),
+            )
+            .with_retry_after_ms(CHECK_RETRY_MS);
+        }
         CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
             return Failure::new(
                 CHECK_UNAVAILABLE.into(),
@@ -1022,18 +1183,20 @@ pub struct LiveHold {
     /// estimate when that repeats a question asked before the price changed.
     minute_estimate: Option<u64>,
     reservation: Reservation,
-    /// The current minute's own hold, for a minute without a price that the
-    /// owner can't add to `reservation`. It is never written to the store: it
-    /// reserves nothing, and after a crash the owner lets it expire.
-    minute_reservation: Option<Reservation>,
+    /// Minutes without a price that the owner can't add to `reservation`.
+    /// A minute may be approved before the preceding one's hold can be released.
+    minute_reservations: Vec<(u64, Reservation)>,
     approved: bool,
     minute: u64,
     next_at_ms: u64,
+    allowed_until_ms: u64,
     start_until: Instant,
     last_start_answer: Option<Instant>,
     last_answered_ms: u64,
     waiting_for_answer: bool,
+    unsettled_until_ms: Option<u64>,
     renewal: Option<SpendCheck>,
+    renewal_refusal: Option<CheckRefusal>,
 }
 
 impl LiveHold {
@@ -1063,15 +1226,18 @@ impl LiveHold {
             minute_estimate: request.estimate,
             request,
             reservation: budget.reservation(hold_id),
-            minute_reservation: None,
+            minute_reservations: Vec::new(),
             approved,
             minute: 0,
             next_at_ms: u64::MAX,
+            allowed_until_ms: 0,
             start_until: until,
             last_start_answer: approved.then(Instant::now),
             last_answered_ms: 0,
             waiting_for_answer: false,
+            unsettled_until_ms: None,
             renewal: None,
+            renewal_refusal: None,
         })
     }
 
@@ -1079,6 +1245,14 @@ impl LiveHold {
     /// it named that key already. Call this after the admission and before
     /// anything is opened at the provider. If it refuses, the hold is still open.
     pub async fn check_key(&mut self, credential_id: &str) -> Result<(), CheckRefusal> {
+        self.check_key_until(credential_id, self.start_until).await
+    }
+
+    pub async fn check_key_until(
+        &mut self,
+        credential_id: &str,
+        until: Instant,
+    ) -> Result<(), CheckRefusal> {
         let Some(request) = self.request.for_key(credential_id) else {
             return Ok(());
         };
@@ -1086,7 +1260,7 @@ impl LiveHold {
         if let Approval::Allowed(hold) = self
             .reservation
             .budget
-            .check_until(request, false, self.start_until)
+            .check_until(request, false, self.start_until.min(until))
             .await?
         {
             self.approved = true;
@@ -1117,20 +1291,33 @@ impl LiveHold {
         self.last_answered_ms = self.last_start_answer.take().map_or(now_ms, |answer| {
             now_ms.saturating_sub(answer.elapsed().as_millis() as u64)
         });
-        self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
+        self.allowed_until_ms = now_ms.saturating_add(MINUTE_MS);
+        self.next_at_ms = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
     }
 
     pub fn due(&self, now_ms: u64) -> bool {
-        now_ms >= self.next_at_ms
+        now_ms >= self.next_at_ms()
     }
 
-    /// When the next minute is due, so a waiter can sleep until then.
+    /// The next check or the end of a minute with a hold of its own.
     pub fn next_at_ms(&self) -> u64 {
-        self.next_at_ms
+        self.minute_reservations
+            .first()
+            .map_or(self.next_at_ms, |(expires, _)| {
+                self.next_at_ms.min(*expires)
+            })
     }
 
     /// Return the match key only when recovering the first explicit allowance.
     pub async fn extend(&mut self, now_ms: u64) -> Result<Option<&str>, CheckRefusal> {
+        self.minute_reservations
+            .retain(|(expires, _)| now_ms < *expires);
+        if self.unsettled_until_ms.is_some_and(|until| now_ms >= until) {
+            return Err(CheckRefusal::SpendingUnsettled);
+        }
+        if now_ms < self.next_at_ms {
+            return Ok(None);
+        }
         let grace_until = self
             .last_answered_ms
             .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64);
@@ -1138,8 +1325,6 @@ impl LiveHold {
             return Err(CheckRefusal::Unavailable);
         }
         self.next_at_ms = now_ms.saturating_add(MINUTE_MS);
-        // The minute this was for is over; dropping it releases it.
-        self.minute_reservation = None;
         let budget = &self.reservation.budget;
         let base_hold = self
             .reservation
@@ -1157,28 +1342,87 @@ impl LiveHold {
             }
             request
         });
-        let mut verdict = budget.check_once(&request, false, true).await;
-        if request.hold_id.is_some() && matches!(verdict, Ok(Approval::Unsupported)) {
-            // Nothing was sent under this id, so the minute can use it to ask
-            // for a hold of its own. A reached limit then still ends the work.
-            request.hold_id = None;
-            verdict = budget.check_once(&request, false, false).await;
+        let started = Instant::now();
+        let prior_refusal = self.renewal_refusal.take();
+        let needs_verdict = self.unsettled_until_ms.is_some() || prior_refusal.is_some();
+        let ask = async {
+            let verdict = budget
+                .check_once(&request, false, true, needs_verdict)
+                .await;
+            if request.hold_id.is_some()
+                && matches!(verdict, Ok(CheckOutcome::Approved(Approval::Unsupported)))
+            {
+                // Nothing was sent under this id, so it can ask for a hold of its own.
+                request.hold_id = None;
+                budget
+                    .check_once(&request, false, false, needs_verdict)
+                    .await
+            } else {
+                verdict
+            }
+        };
+        let verdict = if let Some(until) = self.unsettled_until_ms {
+            let end = started + Duration::from_millis(until.saturating_sub(now_ms));
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(end) => return Err(CheckRefusal::SpendingUnsettled),
+                verdict = ask => verdict,
+            }
+        } else if prior_refusal.is_some() {
+            // This is the last check at the paid minute's end. It cannot turn
+            // into a wait or spend time looking up the owner again.
+            tokio::time::timeout_at(started + BOUND, ask)
+                .await
+                .unwrap_or(Err(CheckRefusal::Unavailable))
+        } else {
+            ask.await
+        };
+        if let Some(refused) = prior_refusal {
+            if !matches!(
+                verdict,
+                Ok(CheckOutcome::Approved(Approval::Allowed(_)))
+                    | Err(CheckRefusal::Limit(_) | CheckRefusal::UnexpectedMediaVerdict)
+            ) {
+                return Err(refused);
+            }
         }
+        let answered_at = now_ms.saturating_add(started.elapsed().as_millis() as u64);
         match verdict {
-            Ok(Approval::Allowed(hold)) => {
+            Ok(CheckOutcome::Wait(pause)) => {
+                let end = *self.unsettled_until_ms.get_or_insert_with(|| {
+                    spending_unsettled_deadline_ms(answered_at, Some(self.allowed_until_ms), None)
+                });
+                if answered_at >= end {
+                    return Err(CheckRefusal::SpendingUnsettled);
+                }
+                self.waiting_for_answer = false;
+                self.next_at_ms = answered_at
+                    .saturating_add(pause.as_millis() as u64)
+                    .min(end);
+                self.renewal = Some(request);
+            }
+            Ok(CheckOutcome::Approved(Approval::Allowed(hold))) => {
                 self.last_answered_ms = now_ms;
                 self.waiting_for_answer = false;
+                self.unsettled_until_ms = None;
+                self.allowed_until_ms = self.allowed_until_ms.saturating_add(MINUTE_MS);
+                let next = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
+                // After a long outage, don't turn missed minutes into a burst of checks.
+                if next > now_ms {
+                    self.next_at_ms = next;
+                }
                 if base_hold.is_none() {
                     self.reservation.id = hold;
                     if !self.approved {
                         self.approved = true;
                         return Ok(self.usage_id());
                     }
-                } else if request.hold_id.is_none() {
-                    self.minute_reservation = Some(budget.reservation(hold));
+                } else if request.hold_id.is_none() && hold.is_some() {
+                    self.minute_reservations
+                        .push((self.allowed_until_ms, budget.reservation(hold)));
                 }
             }
-            Ok(Approval::Unavailable | Approval::Unsupported) => {
+            Ok(CheckOutcome::Approved(Approval::Unavailable | Approval::Unsupported)) => {
                 self.waiting_for_answer = false;
             }
             Err(CheckRefusal::Unavailable) if now_ms < grace_until => {
@@ -1188,13 +1432,22 @@ impl LiveHold {
                 // Repeating the id avoids reserving that minute a second time.
                 self.renewal = Some(request);
             }
+            Err(error @ CheckRefusal::Limit(_)) if answered_at < self.allowed_until_ms => {
+                // This refusal is for the next minute, not the one already paid
+                // for. Ask once more at the boundary in case approval came in.
+                self.waiting_for_answer = false;
+                self.unsettled_until_ms = None;
+                self.next_at_ms = self.allowed_until_ms;
+                self.renewal = Some(request);
+                self.renewal_refusal = Some(error);
+            }
             Err(error) => return Err(error),
         }
         Ok(None)
     }
 
     pub async fn release(self) {
-        if let Some(minute) = self.minute_reservation {
+        for (_, minute) in self.minute_reservations {
             minute.release().await;
         }
         self.reservation.release().await;
@@ -1217,6 +1470,25 @@ mod tests {
             word: Some(Some(limits)),
         };
         file.observe(Kind::Media, asked, &reply, &reply.reply);
+    }
+
+    #[test]
+    fn spend_unsettled_wait_replaces_none_even_without_a_limits_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media.sqlite");
+        let mut file = LimitsFile::beside(&path);
+        let asked = file.tick();
+        answer(&mut file, asked, Limits::None);
+        let earlier = file.tick();
+        let asked = file.tick();
+        let reply = LimitVerdict::legacy(Verdict::wait(250));
+        file.observe(Kind::Media, asked, &reply, &reply.reply);
+        answer(&mut file, earlier, Limits::None);
+        assert_eq!(file.word(Kind::Media), Some(&Limits::Set));
+        assert_eq!(
+            LimitsFile::beside(&path).word(Kind::Media),
+            Some(&Limits::Set)
+        );
     }
 
     #[test]

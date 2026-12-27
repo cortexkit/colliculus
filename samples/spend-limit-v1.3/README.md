@@ -10,6 +10,8 @@ about totals that can't be read.
 
 Version 1.2 adds the three `…-not-checked.json` samples. The others are unchanged.
 
+Version 1.3 adds the three `…-unsettled.json` samples.
+
 | File | Exchange |
 | --- | --- |
 | `voice-message-refused.json` | A paid voice-message `media.submit` refused before admission. |
@@ -19,6 +21,9 @@ Version 1.2 adds the three `…-not-checked.json` samples. The others are unchan
 | `voice-message-not-checked.json` | The same request refused because the Spending Tracker, which knows of limits, gave no answer for 15 seconds. |
 | `call-key-not-checked.json` | A `realtime.token` request refused for the same reason after ten seconds. |
 | `call-ended-not-checked.json` | The `ended` event and the ended answer of a GPT-Live call that went on for five minutes without an answer from the Spending Tracker. |
+| `voice-message-unsettled.json` | A paid voice-message `media.submit` refused after fifteen seconds because Spending Tracker hasn't added up earlier spending yet. |
+| `call-key-unsettled.json` | A `realtime.token` request refused for the same reason after ten seconds. |
+| `call-ended-unsettled.json` | The `ended` event and the ended answer of a GPT-Live call whose allowed minute ran out while waiting for the next one to be checked. |
 | `call-key-refused.json` | A `realtime.token` request refused before Colliculus reads a vendor key. |
 | `dictation-ended.json` | Computer dictation's terminal answer with final text already heard and the limit in its failure. |
 | `dictation-ended-unsynced.json` | The same end because the other computers' totals can't be read. |
@@ -36,6 +41,9 @@ the Spending Tracker adds later. In the nested `detail.limit` the Tracker leaves
 `spend_check_unavailable` says that nobody could check, never that a limit was
 reached. It has no `limit`, is transient, and nothing was paid for the refused request.
 
+`spending_unsettled` is also transient, but it means Spending Tracker answered
+that it couldn't check yet. A running call keeps the usage from its allowed time.
+
 Money is in integer US nanodollars (decimal strings in terminal
 detail). An open card does not authorize spending. Retry the same initial
 request after approving it; live work interrupted mid-session has ended.
@@ -45,7 +53,9 @@ samples](astro/README.md) for request and usage pairing. The tests replace minte
 IDs with stable fixture values. Regenerate from the repository root:
 
 ```sh
-UPDATE_SPEND_LIMIT_SAMPLES=1 cargo test --locked --all-features spend_limit_sample
-(cd samples/spend-limit-v1.2 && shasum -a 256 README.md astro/* *.json > SHA256SUMS)
-cargo test --locked --all-features spend_limit_sample
+UPDATE_SPEND_LIMIT_SAMPLES=1 cargo test -p colliculus-module --locked --all-features spend_limit_sample
+UPDATE_SPEND_LIMIT_SAMPLES=1 cargo test -p colliculus-module --locked --all-features spend_unsettled_sample
+(cd samples/spend-limit-v1.3 && shasum -a 256 README.md astro/* *.json > SHA256SUMS)
+cargo test -p colliculus-module --locked --all-features spend_limit_sample
+cargo test -p colliculus-module --locked --all-features spend_unsettled_sample
 ```

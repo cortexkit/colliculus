@@ -44,8 +44,12 @@ impl Calls {
                 }
                 continue;
             }
+            let budget_at = hold.as_ref().map_or(u64::MAX, budget::LiveHold::next_at_ms);
             if now >= renew_at {
-                renew_at = match self.renew_openai_live(&mut record, &mut refused).await {
+                renew_at = match self
+                    .renew_openai_live(&mut record, &mut refused, budget_at)
+                    .await
+                {
                     Ok(true) => halfway(&record.admission, self.now()),
                     Ok(false) => self
                         .now()
@@ -57,11 +61,7 @@ impl Calls {
                 };
                 continue;
             }
-            let next = hold
-                .as_ref()
-                .map_or(u64::MAX, budget::LiveHold::next_at_ms)
-                .min(renew_at)
-                .min(lease);
+            let next = budget_at.min(renew_at).min(lease);
             let wait = next.saturating_sub(now).clamp(1, TICK_MS);
             tokio::select! {
                 _ = stop.changed() => {},
@@ -118,6 +118,7 @@ impl Calls {
         &self,
         record: &mut Record,
         refused: &mut Option<String>,
+        budget_at: u64,
     ) -> Result<bool, EndCause> {
         record.renewal_sequence += 1;
         let original = record.admission.admission.id.clone();
@@ -135,8 +136,9 @@ impl Calls {
         .with_hold_wait_max_s(0);
         let until = record.admission.pin.lease_valid_until_ms;
         let reply = tokio::time::timeout(
-            self.timeout()
-                .min(Duration::from_millis(until.saturating_sub(self.now()))),
+            self.timeout().min(Duration::from_millis(
+                until.min(budget_at).saturating_sub(self.now()),
+            )),
             self.inputs.routing.account_for(renewal),
         )
         .await;

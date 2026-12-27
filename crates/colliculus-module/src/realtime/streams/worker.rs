@@ -213,12 +213,10 @@ impl Streams {
                     .pin
                     .admission_valid_until_ms
                     .saturating_sub(self.inputs.clock.now_ms());
-                let checked = tokio::time::timeout(
-                    Duration::from_millis(remaining),
-                    hold.check_key(&admission.account.credential_id),
-                )
-                .await
-                .unwrap_or(Err(budget::CheckRefusal::Unavailable));
+                let until = tokio::time::Instant::now() + Duration::from_millis(remaining);
+                let checked = hold
+                    .check_key_until(&admission.account.credential_id, until)
+                    .await;
                 checked.map_err(|limit| budget::refusal(&limit, self.inputs.clock.now_ms()))?;
             }
             let credential = self
@@ -293,6 +291,7 @@ impl Streams {
                         &record.usage.record_id,
                         &mut admission,
                         &mut lease,
+                        u64::MAX,
                     )
                     .await?;
                     continue;
@@ -546,8 +545,9 @@ impl Streams {
                             {
                                 return Some(outcome::refusal(error));
                             }
+                            continue;
                         }
-                        Ok(None) => {}
+                        Ok(None) => continue,
                         Err(limit) => {
                             stop = Some(budget::failure(&limit, self.inputs.clock.now_ms()));
                         }
@@ -571,8 +571,19 @@ impl Streams {
                     end_deadline = Some(deadline);
                 }
             }
+            let budget_at = run
+                .budget_hold
+                .as_ref()
+                .filter(|_| !ending)
+                .map_or(u64::MAX, budget::LiveHold::next_at_ms);
             if stop_failure.is_none() && now >= lease.renew_at {
-                let renewal = self.renew(request, &record.usage.record_id, admission, lease);
+                let renewal = self.renew(
+                    request,
+                    &record.usage.record_id,
+                    admission,
+                    lease,
+                    budget_at,
+                );
                 match unless_cancelled(&mut run.cancelled, renewal).await {
                     None => return cancelled(),
                     Some(Err(error)) => return Some(outcome::refusal(error)),
@@ -645,6 +656,7 @@ impl Streams {
                 lease
                     .renew_at
                     .min(admission.pin.lease_valid_until_ms)
+                    .min(budget_at)
                     .saturating_sub(now)
                     .clamp(1, 1000),
             );
@@ -675,6 +687,7 @@ impl Streams {
         record_id: &str,
         admission: &mut AccountForAnswer,
         lease: &mut Lease,
+        budget_at: u64,
     ) -> Result<(), Refusal> {
         let valid_until = admission.pin.lease_valid_until_ms;
         let mut renewal = request
@@ -687,8 +700,11 @@ impl Streams {
         lease.sequence += 1;
         renewal.decision_id = None;
         renewal.admission_id = format!("{}/renew/{}", request.admission_id, lease.sequence);
-        let remaining =
-            Duration::from_millis(valid_until.saturating_sub(self.inputs.clock.now_ms()));
+        let remaining = Duration::from_millis(
+            valid_until
+                .min(budget_at)
+                .saturating_sub(self.inputs.clock.now_ms()),
+        );
         let answer =
             tokio::time::timeout(remaining, self.inputs.routing.account_for(renewal)).await;
         let now = self.inputs.clock.now_ms();

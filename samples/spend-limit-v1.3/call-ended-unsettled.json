@@ -1,0 +1,32 @@
+{
+  "ended_answer": {
+    "call_id": "invented-call",
+    "failure": {
+      "class": "transient",
+      "code": "spending_unsettled",
+      "message": "Your earlier spending is still being added up, so this couldn't be checked. Try again in a moment.",
+      "retry_after_ms": 5000
+    },
+    "status": "ended"
+  },
+  "event": {
+    "at_ms": 61003,
+    "call_id": "invented-call",
+    "causes": [
+      {
+        "code": "spending_unsettled",
+        "group": "connection",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
+    "failure": {
+      "class": "transient",
+      "code": "spending_unsettled",
+      "message": "Your earlier spending is still being added up, so this couldn't be checked. Try again in a moment.",
+      "retry_after_ms": 5000
+    },
+    "type": "ended"
+  },
+  "frame": "stream_data"
+}

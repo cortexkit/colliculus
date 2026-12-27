@@ -28,6 +28,7 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
             // Without Spending Tracker nothing limits spending, and nobody could
             // ever approve an order that waits for it.
             Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
+            Err(Unanswered::SpendingUnsettled) => return Self::Fail(Code::SpendingUnsettled),
             Err(_) => return Self::Unknown,
         };
         match reply.verdict {
@@ -41,6 +42,8 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
             }
             Verdict::Refuse { limit } => Self::Fail(refused(&limit)),
             Verdict::Declined { .. } => Self::Fail(Code::Declined),
+            // Approval timers already repeat this question. Preserve any open card.
+            Verdict::Wait { .. } => Self::Unknown,
             _ => Self::Unknown,
         }
     }

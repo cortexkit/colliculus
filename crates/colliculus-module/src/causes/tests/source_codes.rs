@@ -182,6 +182,10 @@ fn causes_cover_the_codes_sent_by_management_sources() {
         "SPEND_LIMIT_REACHED".into(),
         errors::SPEND_LIMIT_REACHED.into(),
     );
+    source.constants.insert(
+        "SPENDING_UNSETTLED".into(),
+        errors::SPENDING_UNSETTLED.into(),
+    );
     for name in source.constant_uses {
         let code = source
             .constants

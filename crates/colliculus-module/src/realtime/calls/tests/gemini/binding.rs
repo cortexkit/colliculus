@@ -399,7 +399,8 @@ async fn gemini_transferred_hold_extends_without_releasing_on_its_own() {
     };
     let mut hold = reserve("durable-request").await.unwrap();
     assert_eq!(hold.take_hold_id().as_deref(), Some("durable-hold"));
-    hold.extend(60_000).await.unwrap();
+    hold.admitted(0);
+    hold.extend(30_000).await.unwrap();
     assert_eq!(
         owner.requests.lock().unwrap()[1].hold_id.as_deref(),
         Some("durable-hold")

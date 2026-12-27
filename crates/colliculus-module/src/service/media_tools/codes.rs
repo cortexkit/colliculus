@@ -33,6 +33,7 @@ codes! {
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
     InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
     SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker isn't answering, so this request couldn't be checked. Try again in a moment. If the person has switched it off, they have to switch it on or remove it.", true),
+    SpendingUnsettled => ("spending_unsettled", "Spending Tracker is still adding up earlier spending, so this order couldn't be checked. Try again in a moment.", true),
     SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),
     KeyLimitReached => ("key_limit_reached", "The spending limit for the provider key that would pay for this was reached. Ask the person to raise it in Spending Tracker, or choose a model of another provider.", false),
     SpendUnsynced => ("spend_totals_unsynced", budget::UNSYNCED_SENTENCE, true),
@@ -85,7 +86,7 @@ impl Code {
     /// The refusal with this code, where it depends on the cause whether another
     /// try can succeed.
     pub(super) fn refusal(self, retryable: bool) -> ErrorBody {
-        let detail = if self == Self::SpendCheckUnavailable {
+        let detail = if matches!(self, Self::SpendCheckUnavailable | Self::SpendingUnsettled) {
             json!({"retryable": retryable, "class": "transient", "retry_after_ms": budget::CHECK_RETRY_MS})
         } else {
             json!({"retryable": retryable})
@@ -97,7 +98,7 @@ impl Code {
     /// sent is made again after a pause.
     pub(super) fn failure(self, class: RefusalClass) -> Failure {
         let failure = Failure::new(self.as_str().into(), class, self.message().into());
-        if self == Self::SpendCheckUnavailable {
+        if matches!(self, Self::SpendCheckUnavailable | Self::SpendingUnsettled) {
             failure.with_retry_after_ms(budget::CHECK_RETRY_MS)
         } else {
             failure

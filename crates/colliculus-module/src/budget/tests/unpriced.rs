@@ -243,7 +243,8 @@ async fn live_work_repeats_its_first_question_and_extends_at_the_current_price()
             }
             blocked(start(&store, &client, later).await);
             let mut live = start(&store, &client, later).await.unwrap();
-            live.extend(60_000).await.unwrap();
+            live.admitted(0);
+            live.extend(30_000).await.unwrap();
 
             let asked = questions(&fake);
             let base = asked[0].0.clone();
@@ -270,7 +271,8 @@ async fn an_unpriced_minute_extends_a_hold_placed_without_an_estimate() {
     let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
         .await
         .unwrap();
-    live.extend(60_000).await.unwrap();
+    live.admitted(0);
+    live.extend(30_000).await.unwrap();
     assert_eq!(
         questions(&fake),
         [
@@ -282,14 +284,15 @@ async fn an_unpriced_minute_extends_a_hold_placed_without_an_estimate() {
     released(&fake, &["live-hold"]).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with_it() {
     for ending in [Verdict::Refuse { limit: limit() }, pending("minute-card")] {
         let fake = Fake::new([
-            hold("live-hold"),
-            hold("first-minute"),
-            hold("second-minute"),
-            ending,
+            hold("live-hold").into(),
+            hold("first-minute").into(),
+            hold("second-minute").into(),
+            ending.into(),
+            Answer::Slow,
         ]);
         *fake.capabilities.lock().unwrap() = vec![UNPRICED];
         let client = fake.client();
@@ -299,17 +302,25 @@ async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with
         let mut live = LiveHold::start(&client, unknown("base"), false)
             .await
             .unwrap();
-        assert!(live.extend(60_000).await.unwrap().is_none());
+        live.admitted(0);
+        assert!(live.extend(30_000).await.unwrap().is_none());
         released(&fake, &[]).await;
+        live.extend(90_000).await.unwrap();
+        released(&fake, &[]).await;
+        assert!(!live.due(119_999));
+        assert!(live.due(120_000));
         live.extend(120_000).await.unwrap();
         released(&fake, &["first-minute"]).await;
         // Usage still settles the hold the work started with.
         assert_eq!(live.usage_id(), Some("base"));
+        live.extend(150_000).await.unwrap();
+        released(&fake, &["first-minute"]).await;
+        let started = tokio::time::Instant::now();
         assert_eq!(
             reached(live.extend(180_000).await.unwrap_err()).limit,
             limit()
         );
-        released(&fake, &["first-minute", "second-minute"]).await;
+        assert_eq!(started.elapsed(), BOUND);
         live.release().await;
         released(&fake, &["first-minute", "second-minute", "live-hold"]).await;
         assert_eq!(
@@ -318,6 +329,7 @@ async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with
                 question("base", None, None),
                 question("base:minute-1", None, None),
                 question("base:minute-2", None, None),
+                question("base:minute-3", None, None),
                 question("base:minute-3", None, None),
             ]
         );
@@ -335,7 +347,8 @@ async fn the_last_minutes_own_hold_is_released_with_the_work() {
         let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
             .await
             .unwrap();
-        live.extend(60_000).await.unwrap();
+        live.admitted(0);
+        live.extend(30_000).await.unwrap();
         if dropped {
             // A call whose record owns the main hold only drops this guard.
             assert_eq!(live.take_hold_id().as_deref(), Some("live-hold"));
@@ -357,7 +370,8 @@ async fn an_owner_that_takes_no_unpriced_question_leaves_the_hold_in_place() {
     let store = open(&dir.path().join("media.sqlite"));
     assert!(start(&store, &client, Some(41)).await.is_err());
     let mut live = start(&store, &client, None).await.unwrap();
-    live.extend(60_000).await.unwrap();
+    live.admitted(0);
+    live.extend(30_000).await.unwrap();
     assert_eq!(fake.asked().len(), 2);
     released(&fake, &[]).await;
     live.release().await;
