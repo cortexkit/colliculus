@@ -18,6 +18,12 @@
   "answer": {
     "code": "invalid_params",
     "detail": {
+      "causes": [
+        {
+          "code": "app_request_unusable",
+          "group": "update"
+        }
+      ],
       "class": "permanent",
       "field": "offer_sdp"
     },

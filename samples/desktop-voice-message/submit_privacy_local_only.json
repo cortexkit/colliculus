@@ -2,6 +2,16 @@
   "answer": {
     "code": "privacy_local_only",
     "detail": {
+      "causes": [
+        {
+          "code": "stays_on_devices",
+          "group": "settings",
+          "started": "no",
+          "values": {
+            "kind": "voice_message"
+          }
+        }
+      ],
       "class": "permanent"
     },
     "message": "Your privacy settings keep this on your devices, so it was not sent to an online service"

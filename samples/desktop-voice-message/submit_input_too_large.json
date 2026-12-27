@@ -2,6 +2,13 @@
   "answer": {
     "code": "input_too_large",
     "detail": {
+      "causes": [
+        {
+          "code": "too_large_for_model",
+          "group": "input",
+          "started": "no"
+        }
+      ],
       "class": "permanent",
       "field": "input.audio",
       "limit": "max_input_bytes"
