@@ -58,10 +58,10 @@ price when names go along. Use `action: "status"` to see the amounts for your ac
 - A local model costs nothing and needs no spending decision. A transcription model
   with `provider` `local` works on this computer, so the recording doesn't leave it.
 
-When Spending Tracker is installed, the person's spending rules decide whether
-a task starts at once or waits for approval. If the Tracker is installed but
-doesn't answer, the tool refuses the request (`spend_check_unavailable`). If
-the Tracker isn't installed, the task can start without a spending limit.
+If Spending Tracker isn't installed, an order can start without approval. Otherwise
+the tool waits up to a minute for a spending decision before refusing the order
+with `spend_check_unavailable`; if the person switched Spending Tracker off, it
+refuses right away.
 
 ## Follow the task
 
