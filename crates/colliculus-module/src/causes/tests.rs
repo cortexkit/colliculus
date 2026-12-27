@@ -258,6 +258,13 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
             "catalog_unchecked",
             "model_list_unchecked",
         ),
+        (
+            "engine_unavailable",
+            "credential_unavailable",
+            "key_refused",
+        ),
+        ("unsupported", "credential_unavailable", "key_refused"),
+        ("unsupported", "invented-reason", "app_request_unusable"),
         ("engine_unavailable", "decommissioned", "no_model_available"),
         (
             "engine_unavailable",

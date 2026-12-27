@@ -3,6 +3,7 @@ use crate::{
     catalog::{CatalogClient, CatalogService},
     config::Config,
     peers::{PeerError, PeerTransport},
+    vault::VaultInventory,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
@@ -573,6 +574,8 @@ struct Fixture {
     clock: Arc<TestClock>,
     budget: Budget,
     bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    known_engines: Vec<Engine>,
+    inventory: VaultInventory,
     handler: Handler,
 }
 
@@ -673,6 +676,8 @@ impl Fixture {
             Budget::default()
         };
         let mut fixture = Self {
+            known_engines: vec![fake.engine.clone()],
+            inventory: VaultInventory::default(),
             fake,
             clock,
             budget,
@@ -705,6 +710,8 @@ impl Fixture {
                 store,
                 budget: self.budget.clone(),
                 bindings: self.bindings.clone(),
+                known_engines: self.known_engines.clone(),
+                inventory: self.inventory.clone(),
                 catalog,
                 context: self.fake.clone(),
             },
@@ -818,6 +825,32 @@ impl Fixture {
 fn image_args() -> Value {
     json!({"action":"generate","kind":"image","provider":PROVIDER,"model":MODEL,
         "prompt":PROMPT,"aspect_ratio":"1:1","count":2})
+}
+
+#[cfg(feature = "test-fakes")]
+fn listed_provider(provider: &str, accounts: &[&str], usable: bool) -> crate::vault::ListedKey {
+    crate::vault::ListedKey {
+        credential_id: format!("invented-{provider}-credential"),
+        provider_ids: accounts
+            .iter()
+            .map(|account| (*account).to_owned())
+            .collect(),
+        fusiform_provider_id: Some(provider.into()),
+        usable,
+        hosts: None,
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+async fn refresh_inventory(f: &Fixture, keys: Vec<crate::vault::ListedKey>) {
+    use crate::peers::fake::{RecordingVault, VaultListReply};
+    let vault = Arc::new(RecordingVault::new());
+    vault.script_list(vec![VaultListReply::Entries(keys)]);
+    assert!(
+        f.inventory
+            .refresh(&crate::vault::ScopedVault::new(vault))
+            .await
+    );
 }
 
 fn limit() -> SpendLimit {
@@ -2403,6 +2436,127 @@ async fn the_model_list_prices_account_providers_and_skips_engines_of_other_modu
     assert_eq!(model["typical_output"]["size"], "1024x1024");
     assert_eq!(model["prices"]["rate.output_image"]["units"], 7);
     assert_eq!(model["est_cost_nanos"], 11_648);
+    assert!(answer.get("unusable_keys").is_none());
+}
+
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn media_models_list_only_unusable_providers_for_the_requested_kind() {
+    let mut f = Fixture::new(false, true, true, vec![]);
+    for (provider, model, kind) in [
+        ("openai", "fixture-image-a", Kind::Image),
+        ("openai", "fixture-image-b", Kind::Image),
+        ("image-provider", "fixture-image-c", Kind::Image),
+        ("speech-provider", "fixture-speech", Kind::Synthesize),
+        ("absent-provider", "fixture-image-d", Kind::Image),
+    ] {
+        let mut engine = f.fake.engine.clone();
+        engine.provider = provider.into();
+        engine.model = model.into();
+        engine.kind = kind;
+        f.known_engines.push(engine);
+    }
+    f.handler = f.handler_for(Config::default());
+    refresh_inventory(
+        &f,
+        vec![
+            listed_provider(PROVIDER, &[PROVIDER], true),
+            listed_provider("openai", &["openai", "openai-platform"], false),
+            listed_provider("speech-provider", &["speech-provider"], false),
+            listed_provider("image-provider", &["image-account"], false),
+            listed_provider("other-provider", &["other-provider"], false),
+        ],
+    )
+    .await;
+    let (code, answer) = f
+        .head("media", json!({"action":"models","kind":"image"}))
+        .await;
+    assert_eq!(code, None);
+    let [model] = answer["models"].as_array().unwrap().as_slice() else {
+        panic!("expected one listed model");
+    };
+    assert_eq!(model["provider"], PROVIDER);
+    assert_eq!(
+        answer["unusable_keys"],
+        json!(["image-account", "openai-platform"])
+    );
+}
+
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn media_generate_names_credentials_only_for_a_known_engine_and_known_inventory() {
+    let f = Fixture::new(false, true, false, vec![]);
+    f.bindings.write().unwrap().clear();
+    *f.fake.choices.lock().unwrap() = Some(vec![]);
+
+    assert_eq!(f.image().await.0.as_deref(), Some("engine_unavailable"));
+    refresh_inventory(&f, vec![]).await;
+    assert_eq!(f.image().await.0.as_deref(), Some("credential_invalid"));
+    let mut unknown_model = image_args();
+    unknown_model["model"] = json!("unknown-model");
+    assert_eq!(
+        f.head("media", unknown_model).await.0.as_deref(),
+        Some("engine_unavailable")
+    );
+
+    refresh_inventory(
+        &f,
+        vec![listed_provider(PROVIDER, &["fixture-account"], false)],
+    )
+    .await;
+    let mut alias = image_args();
+    alias["provider"] = json!("fixture-account");
+    assert_eq!(
+        f.head("media", alias).await.0.as_deref(),
+        Some("credential_invalid")
+    );
+    let mut unknown_provider = image_args();
+    unknown_provider["provider"] = json!("unknown-provider");
+    assert_eq!(
+        f.head("media", unknown_provider).await.0.as_deref(),
+        Some("engine_unavailable")
+    );
+
+    refresh_inventory(&f, vec![listed_provider(PROVIDER, &[PROVIDER], true)]).await;
+    assert_eq!(f.image().await.0.as_deref(), Some("engine_unavailable"));
+    assert_eq!(f.rows(), 0);
+    assert!(!f.events().contains(&"media.verdict".to_owned()));
+}
+
+#[cfg(feature = "test-fakes")]
+#[tokio::test]
+async fn media_generate_preserves_catalog_and_switch_refusals_with_no_usable_key() {
+    for (withdrawn, expected) in [(true, "catalog_withdrawn"), (false, "catalog_unchecked")] {
+        let f = Fixture::new(false, true, true, vec![]);
+        f.bindings.write().unwrap().clear();
+        *f.fake.choices.lock().unwrap() = Some(vec![]);
+        refresh_inventory(&f, vec![]).await;
+        if withdrawn {
+            f.fake.trust.withdraw();
+        } else {
+            f.fake
+                .trust
+                .set_file(Err(std::io::ErrorKind::PermissionDenied));
+        }
+        assert_eq!(f.image().await.0.as_deref(), Some(expected));
+    }
+    let f = Fixture::new(false, true, true, vec![]);
+    f.bindings.write().unwrap().clear();
+    *f.fake.choices.lock().unwrap() = Some(vec![]);
+    refresh_inventory(&f, vec![]).await;
+    let off = format!(
+        "INSERT INTO engine_trials(provider,model,unreadable_in,off_until)
+         VALUES ('{PROVIDER}','{MODEL}','{}',unixepoch()+60)",
+        env!("CARGO_PKG_VERSION")
+    );
+    f.fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch(&off)
+        .unwrap();
+    assert_eq!(f.image().await.0.as_deref(), Some("engine_switched_off"));
 }
 
 #[tokio::test]

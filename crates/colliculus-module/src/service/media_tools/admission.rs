@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
@@ -36,6 +36,8 @@ use crate::{
     catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue, TrustCheck},
     config::Config,
     peers::{PeerError, PeerTransport},
+    service::sets::{is_platform_account, preferred_account_provider, trust_reason},
+    vault::{ProviderKeys, VaultInventory},
 };
 
 use super::{
@@ -139,6 +141,8 @@ pub(in crate::service) struct MediaTools {
     pub(super) tasks: Tasks,
     pub(super) budget: Budget,
     pub(super) bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    known_engines: Vec<Engine>,
+    inventory: VaultInventory,
     pub(super) catalog: Arc<CatalogService>,
     pub(super) context: Arc<dyn ContextService>,
     pub(super) peers: Arc<dyn Peers>,
@@ -175,6 +179,8 @@ pub(in crate::service) struct Inputs {
     pub store: Arc<Mutex<Store>>,
     pub budget: Budget,
     pub bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    pub known_engines: Vec<Engine>,
+    pub inventory: VaultInventory,
     pub catalog: Arc<CatalogService>,
     pub context: Arc<dyn ContextService>,
 }
@@ -286,6 +292,8 @@ impl MediaTools {
             tasks: Tasks::new(inputs.store)?,
             budget: inputs.budget,
             bindings: inputs.bindings,
+            known_engines: inputs.known_engines,
+            inventory: inputs.inventory,
             catalog: inputs.catalog,
             context: inputs.context,
             peers,
@@ -357,7 +365,23 @@ impl MediaTools {
                     // Prices that may not be used are left out of the list.
                     |provider, model| entry(&self.catalog, provider, model).ok().flatten(),
                 );
-                Ok(json!({"kind":kind,"models":models}))
+                let mut answer = json!({"kind":kind,"models":models});
+                let inventory = self.inventory.snapshot();
+                let unusable_keys: BTreeSet<_> = self
+                    .cloud_providers(kind)
+                    .into_iter()
+                    .filter_map(|provider| {
+                        let ProviderKeys::Unusable(accounts) = inventory.provider_keys(provider)
+                        else {
+                            return None;
+                        };
+                        preferred_account_provider(provider, accounts)
+                    })
+                    .collect();
+                if !unusable_keys.is_empty() {
+                    answer["unusable_keys"] = json!(unusable_keys);
+                }
+                Ok(answer)
             }
             Action::Task { id, cancel } => {
                 let task = self.owned(&subject, &id)?;
@@ -388,6 +412,34 @@ impl MediaTools {
 
     pub(super) fn privacy(&self, kind: MediaKind) -> MediaPrivacy {
         colliculus_core::privacy::rule_for(&self.config.privacy, &kind.kind()).media
+    }
+
+    fn cloud_engines(&self, kind: MediaKind) -> impl Iterator<Item = &Engine> {
+        let kind = kind.kind();
+        self.known_engines
+            .iter()
+            .filter(move |engine| !engine.local && engine.kind == kind)
+    }
+
+    fn cloud_providers(&self, kind: MediaKind) -> BTreeSet<&str> {
+        self.cloud_engines(kind)
+            .map(|engine| engine.provider.as_str())
+            .collect()
+    }
+
+    fn lacks_usable_key(&self, kind: MediaKind, account: &str, model: &str) -> bool {
+        let inventory = self.inventory.snapshot();
+        self.cloud_engines(kind)
+            .filter(|engine| engine.model == model)
+            .any(|engine| {
+                let provider = engine.provider.as_str();
+                let known_account = provider == account || is_platform_account(provider, account);
+                match inventory.provider_keys(provider) {
+                    ProviderKeys::None => known_account,
+                    ProviderKeys::Unusable(accounts) => known_account || accounts.contains(account),
+                    ProviderKeys::Unread | ProviderKeys::Usable => false,
+                }
+            })
     }
 
     /// The engine of this module that serves a choice routing listed.
@@ -469,6 +521,11 @@ impl MediaTools {
         let Some((choice, engine)) = runnable else {
             let code = if self.tasks.switched_off(None, model)? {
                 Code::EngineSwitchedOff
+            } else if privacy != MediaPrivacy::LocalOnly
+                && self.lacks_usable_key(kind, provider, model)
+                && trust_reason(&self.catalog.trust()).is_none()
+            {
+                Code::KeyRefused
             } else {
                 Code::EngineUnavailable
             };

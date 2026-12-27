@@ -1213,6 +1213,8 @@ mod tests {
                     store: self.store.clone(),
                     budget: Budget::new(self.peer.clone()),
                     bindings: self.bindings.clone(),
+                    known_engines: vec![self.peer.engine.clone()],
+                    inventory: Default::default(),
                     catalog: Arc::new(CatalogService::new(
                         self.store.clone(),
                         Arc::new(CatalogClient::new(self.peer.clone())),

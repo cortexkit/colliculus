@@ -1143,6 +1143,61 @@ fn submission(id: &str, row: &EngineRow) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn media_submit_preserves_the_refusal_and_names_the_missing_credential() {
+    use cortexkit_causes::{Causes, Value};
+    use subc_client_rs::HandlerOutcome;
+
+    let f = Fixture::new();
+    let row = f
+        .rows
+        .iter()
+        .find(|row| row.engine.provider == "openai")
+        .unwrap();
+    let params = submission("invented-refused-job", row);
+    let body = serde_json::to_vec(&json!({"method":"media.submit","params":params})).unwrap();
+    let handler = f.handler(f.sets.declared_catalog().unwrap());
+    handler.recover().await.unwrap();
+
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = handler.request_as("direct", &body).await
+    else {
+        panic!("the undeclared model must be refused");
+    };
+    assert_eq!(code, "unsupported");
+    assert_eq!(detail["field"], "model");
+    assert_eq!(detail["class"], "permanent");
+    assert!(detail.get("reason").is_none());
+    assert_eq!(
+        Causes::from_detail(&detail).unwrap().first().code,
+        "app_request_unusable"
+    );
+
+    let mut unusable = key("openai");
+    unusable.usable = false;
+    f.keys(vec![unusable]);
+    assert!(f.sets.inventory.refresh(f.sets.vault.as_ref()).await);
+    let HandlerOutcome::ErrorWithDetail {
+        code: blocked_code,
+        message: blocked_message,
+        detail,
+    } = handler.request_as("direct", &body).await
+    else {
+        panic!("the model with no usable credential must be refused");
+    };
+    assert_eq!(blocked_code, code);
+    assert_eq!(blocked_message, message);
+    assert_eq!(detail["field"], "model");
+    assert_eq!(detail["class"], "permanent");
+    assert_eq!(detail["reason"], "credential_unavailable");
+    let causes = Causes::from_detail(&detail).unwrap();
+    assert_eq!(causes.first().code, "key_refused");
+    assert_eq!(causes.first().values["provider"], Value::thing("openai"));
+}
+
+#[tokio::test]
 async fn not_supported_freezes_hello_facts_and_stops_publication_until_restart() {
     let f = Fixture::new();
     f.keys(vec![key("openai")]);
@@ -1755,13 +1810,19 @@ async fn gpt_live_is_declared_only_with_an_openai_key_both_prices_and_an_allowed
 
     let mut unusable = key("openai");
     unusable.usable = false;
-    for keys in [vec![], vec![unusable], vec![key("google")]] {
+    for (keys, reason) in [
+        (vec![], "no active key mapped to this provider"),
+        (
+            vec![unusable],
+            "its key needs a new sign-in, or was refused",
+        ),
+        (vec![key("google")], "no active key mapped to this provider"),
+    ] {
         let f = fixture();
         f.keys(keys);
         let declared = f.sets.initialize().await.unwrap();
         assert!(f.source.calls().is_empty());
-        f.assert_unavailable(declared, "no active key mapped to this provider")
-            .await;
+        f.assert_unavailable(declared, reason).await;
     }
 
     // The camera rate is required as much as the audio rate, whether the

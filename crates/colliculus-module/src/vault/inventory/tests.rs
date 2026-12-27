@@ -30,16 +30,39 @@ fn count(recording: &RecordingVault, call: VaultCall) -> usize {
 }
 
 #[test]
-fn unknown_and_unmapped_or_unusable_keys_never_make_a_provider_usable() {
-    assert!(!InventorySnapshot::Unknown.has_usable_key("openai"));
-    let inventory = InventorySnapshot::Known(vec![
+fn provider_keys_distinguishes_unread_absent_unusable_and_usable() {
+    assert_eq!(
+        InventorySnapshot::Unknown.provider_keys("openai"),
+        ProviderKeys::Unread
+    );
+    let mut keys = vec![
         key(None, true),
         key(Some("openai"), false),
         key(Some("google"), true),
-    ]);
-    assert!(!inventory.has_usable_key("openai"));
-    assert!(inventory.has_usable_key("google"));
-    assert!(!inventory.has_usable_key("invented-provider"));
+        ListedKey {
+            fusiform_provider_id: Some("openai".into()),
+            ..key(Some("openai-platform"), false)
+        },
+    ];
+    let inventory = InventorySnapshot::Known(keys.clone());
+    assert_eq!(
+        inventory.provider_keys("invented-provider"),
+        ProviderKeys::None
+    );
+    assert_eq!(inventory.provider_keys("google"), ProviderKeys::Usable);
+    assert_eq!(
+        inventory.provider_keys("openai-platform"),
+        ProviderKeys::None
+    );
+    assert_eq!(
+        inventory.provider_keys("openai"),
+        ProviderKeys::Unusable(["openai", "openai-platform"].into()),
+    );
+    keys.push(key(Some("openai"), true));
+    assert_eq!(
+        InventorySnapshot::Known(keys).provider_keys("openai"),
+        ProviderKeys::Usable
+    );
 }
 
 #[test]

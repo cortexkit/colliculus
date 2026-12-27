@@ -14,10 +14,19 @@ use subc_client_rs::consumer::{CallOptions, SubcConsumer};
 mod inventory;
 mod source;
 mod transport;
+pub(crate) use inventory::ProviderKeys;
 pub use inventory::{InventorySnapshot, VaultInventory};
 pub use source::{
     effective_key, EffectiveKey, KeyChanges, KeySource, ListedKey, ScopeMismatch, ScopedCredential,
 };
+
+pub(crate) const CREDENTIAL_UNAVAILABLE_REASON: &str = "credential_unavailable";
+
+pub(crate) fn add_unavailable_reason(refusal: &mut Refusal, provider: &str) {
+    let detail = &mut refusal.detail.members;
+    detail.insert("reason".into(), CREDENTIAL_UNAVAILABLE_REASON.into());
+    detail.insert("provider".into(), provider.into());
+}
 
 pub fn migrations() -> &'static [Migration] {
     &[]

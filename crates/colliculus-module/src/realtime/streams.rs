@@ -273,7 +273,11 @@ impl Streams {
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(engine_unavailable("unpriced"));
         }
-        let binding = declared.ok_or_else(|| engine_unavailable("credential_unavailable"))?;
+        let binding = declared.ok_or_else(|| {
+            let mut refusal = engine_unavailable(crate::vault::CREDENTIAL_UNAVAILABLE_REASON);
+            crate::vault::add_unavailable_reason(&mut refusal, &row.engine.provider);
+            refusal
+        })?;
         let budget_cost = crate::budget::dictation_minute(&entry);
         let base = entry
             .wire_api
