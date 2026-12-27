@@ -761,6 +761,47 @@ async fn local_batch_job_does_not_contact_budget_owner() {
         .any(|(method, _)| method == "route.account_for"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn budget_hold_owner_change_completes_an_unsent_jobs_release() {
+    let fake = Fake::new([Verdict::allow_with_hold("never-sent", 500_000)]);
+    let budget = fake.client();
+    let f = fixture_with_budget(Arc::new(ScriptedEngine::new()), budget.clone(), false).await;
+    f.services
+        .jobs
+        .set_model_available("fixture-model", false)
+        .await
+        .unwrap();
+    let id = f
+        .services
+        .jobs
+        .submit("alice", request())
+        .await
+        .unwrap()
+        .job_id;
+    let stored = || -> Option<String> {
+        f.store
+            .lock()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT budget_hold_id FROM jobs WHERE id=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(stored().as_deref(), Some("never-sent"));
+    fake.replace_owner();
+    budget.catalog_changed().await;
+    f.services
+        .jobs
+        .cancel("alice", CancelRequest::new(id.clone()))
+        .await
+        .unwrap();
+    assert!(stored().is_none());
+    assert!(fake.releases.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn routing_refusal_releases_the_budget_hold_before_returning() {
     let fake = Fake::new([Verdict::allow_with_hold("release-on-refusal", 500_000)]);

@@ -165,6 +165,38 @@ async fn spend_unsettled_sample_call_ends_at_its_allowed_minute_with_usage_and_o
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_hold_owner_change_ends_the_call_at_the_paid_minute_and_clears_the_duty() {
+    let budget = BudgetFake::new([allow()]).with_limits();
+    let f = LiveFixture::new(budget.clone());
+    f.token(request(Some(OFFER))).await.unwrap();
+    budget.replace_owner();
+    f.calls.budget.catalog_changed().await;
+    f.advance(30_000);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.advance(29_999);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let record = f.record().unwrap();
+    assert!(!record.terminal);
+    assert_eq!(closes(&f), 0);
+    assert!(matches!(record.work, Work::OpenaiLive(binding) if binding.hold_id.is_some()));
+    assert_eq!(budget.asked().len(), 1);
+
+    f.advance(1);
+    until(|| closes(&f) == 1).await;
+    // The phone acknowledges the close before the call's end is committed.
+    let ended = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert_eq!(ended.failure.unwrap().code, "spend_check_unavailable");
+    until(|| matches!(f.record().unwrap().work, Work::OpenaiLive(binding) if binding.hold_id.is_none())).await;
+    assert_eq!(budget.asked().len(), 1);
+    assert!(budget.releases.lock().unwrap().is_empty());
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_unsettled_call_renews_at_fifty_five_seconds_without_counting_a_minute_twice() {
     let budget = BudgetFake::new(
         std::iter::once(allow())
