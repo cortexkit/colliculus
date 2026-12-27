@@ -123,13 +123,20 @@ fn causes_for_sqlite_refusals_and_failures_match_the_store_library() {
 }
 
 #[test]
-fn causes_for_sqlite_row_errors_stay_internal_faults() {
+fn causes_for_our_own_sqlite_errors_stay_internal_faults() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let wrong_type = db
         .query_row("SELECT x'00'", [], |row| row.get::<_, String>(0))
         .unwrap_err();
     assert!(matches!(wrong_type, rusqlite::Error::InvalidColumnType(..)));
-    for error in [wrong_type, rusqlite::Error::QueryReturnedNoRows] {
+    db.execute_batch("CREATE TABLE one (id INTEGER PRIMARY KEY); INSERT INTO one VALUES (1);")
+        .unwrap();
+    let twice = db.execute("INSERT INTO one VALUES (1)", []).unwrap_err();
+    assert_eq!(
+        twice.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    for error in [wrong_type, twice, rusqlite::Error::QueryReturnedNoRows] {
         let refusal = colliculus_core::store::sqlite_refusal(
             refusal("job_store_unavailable", json!({"class":"transient"})),
             &error,

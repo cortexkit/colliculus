@@ -10,9 +10,25 @@ pub type StoreResult<T> = rusqlite::Result<T>;
 
 /// Adds SQLite's diagnosis without changing the operation's refusal contract.
 pub fn sqlite_refusal(mut refusal: Refusal, error: &rusqlite::Error) -> Refusal {
-    // Missing rows and conversion errors carry no SQLite result code. They
-    // shouldn't be presented as trouble accessing the database.
-    if error.sqlite_error_code().is_some() {
+    use rusqlite::ErrorCode::*;
+    // Only trouble with the file or the disk. A violated constraint, a wrong statement
+    // or a row that can't be decoded is a fault of ours, and the library would say of
+    // those, too, that the database can't be opened.
+    if matches!(
+        error.sqlite_error_code(),
+        Some(
+            DiskFull
+                | DatabaseCorrupt
+                | NotADatabase
+                | DatabaseBusy
+                | DatabaseLocked
+                | CannotOpen
+                | ReadOnly
+                | PermissionDenied
+                | SystemIoFailure
+                | FileLockingProtocolFailed
+        )
+    ) {
         let cause = cortexkit_store::sqlite_error_cause(error, "colliculus");
         refusal
             .detail
