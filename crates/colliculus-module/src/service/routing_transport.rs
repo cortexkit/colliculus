@@ -34,9 +34,8 @@ const WATCH_RETRY: Duration = Duration::from_secs(30);
 // hands control back in time to look routing up again within the call deadline.
 pub(crate) const ROUTE_OPEN_BUDGET: Duration = Duration::from_millis(750);
 
-/// Tells routing that a refusal may say why at any length. Earlier versions copied
-/// the whole detail of a refusal into the usage record, where a long list made the
-/// record, and with it the cost, unreadable.
+/// Tells routing that Voice and Media passes over members that it doesn't know. Routing
+/// adds causes to some details, such as that of a spending limit, only for such readers.
 const READS_CAUSES: &str = "causes/v1";
 
 fn route_options(mut options: CallOptions) -> CallOptions {

@@ -553,7 +553,7 @@ fn a_refusal_with_causes_is_treated_as_the_one_without() {
         }
         assert_eq!(json!(passed_on), sent, "{name}");
 
-        // A long list must not make the failure, and the cost beside it, unreadable.
+        // A long list must not make the failure one that a reader refuses.
         let one = new.detail.members["causes"][0].clone();
         new.detail
             .members

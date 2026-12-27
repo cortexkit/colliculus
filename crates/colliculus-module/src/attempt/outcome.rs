@@ -45,8 +45,8 @@ pub(crate) fn supports_account_failure(groups: &[String], kind: &ObserveKind) ->
                 .any(|group| group == "observe_credential_refused"))
 }
 
-/// The longest value that a failure's detail may have. A reader of the usage record
-/// refuses the whole record, and with it the cost, for a longer one.
+/// The longest value that the media contract allows in a failure's detail. A reader
+/// may refuse the whole answer or usage record that holds a longer one.
 const DETAIL_VALUE_MAX_CHARS: usize = 256;
 
 pub(crate) fn refusal(value: Refusal) -> Failure {
