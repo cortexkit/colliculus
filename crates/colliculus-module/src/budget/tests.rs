@@ -283,6 +283,7 @@ pub(crate) struct Fake {
     /// The estimate each open card was asked with, by request id.
     cards: Mutex<BTreeMap<String, Option<u64>>>,
     several_keys: AtomicBool,
+    not_installed: AtomicBool,
     stays_away: AtomicBool,
     requested: tokio::sync::Notify,
 }
@@ -292,6 +293,9 @@ struct Listing(Arc<Fake>);
 #[async_trait]
 impl CapabilityDirectory for Listing {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError> {
+        if self.0.not_installed.load(Ordering::Relaxed) {
+            return Ok(vec![]);
+        }
         let listed =
             capability == CONTRACT || self.0.capabilities.lock().unwrap().contains(&capability);
         Ok(listed
@@ -301,6 +305,9 @@ impl CapabilityDirectory for Listing {
     }
 
     async fn provider(&self, _: &str) -> Result<ResolvedProvider, PeerError> {
+        if self.0.not_installed.load(Ordering::Relaxed) {
+            return Err(PeerError::Unavailable);
+        }
         Ok(ResolvedProvider {
             id: "fixture-tracker".into(),
             limits_known: self
@@ -346,6 +353,11 @@ impl Fake {
 
     pub fn stays_away(self: Arc<Self>) -> Arc<Self> {
         self.stays_away.store(true, Ordering::Relaxed);
+        self
+    }
+
+    pub fn not_installed(self: Arc<Self>) -> Arc<Self> {
+        self.not_installed.store(true, Ordering::Relaxed);
         self
     }
 

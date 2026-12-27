@@ -284,7 +284,7 @@ async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_
         f.token(request(Some(OFFER))).await.unwrap();
         f.advance(30_000);
         budget.wait_for_calls(2).await;
-        f.advance(60_000);
+        f.advance(1_000);
         budget.wait_for_calls(3).await;
         f.advance(5_000);
         budget.wait_for_calls(4).await;
@@ -300,8 +300,8 @@ async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_
         assert_eq!(closes(&f), 0);
 
         if recover {
-            // The grant at 100 s buys through 160 s, so the next check is at 130 s.
-            f.advance(29_999);
+            // The grant at 41 s buys through 120 s, so the next check is at 90 s.
+            f.advance(48_999);
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(budget.asked().len(), 5);
             budget.reply(Verdict::wait(5_000));
@@ -332,6 +332,63 @@ async fn spend_outage_live_call_waits_for_the_restarted_owner_before_continuing_
         assert_eq!(
             ended.failure.as_ref().map(|failure| failure.code.as_str()),
             (!recover).then_some("spending_unsettled")
+        );
+        f.torn_down().await;
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_call_recovers_after_275_seconds_or_ends_at_300() {
+    for recover in [true, false] {
+        let budget = BudgetFake::new([allow()]).with_limits().stays_away();
+        let f = LiveFixture::new(budget.clone());
+        f.routing.set_admission_ttl_ms(600_000);
+        f.token(request(Some(OFFER))).await.unwrap();
+        let started = f.calls.now();
+        let tick = |elapsed| f.advance(started + elapsed - f.calls.now());
+        let mut count = 1;
+        for at in [30, 31, 33, 37, 45]
+            .into_iter()
+            .chain((60..=270).step_by(15))
+        {
+            tick(at * 1_000);
+            count += 1;
+            budget.wait_for_calls(count).await;
+        }
+        tick(275_000);
+        assert_eq!(closes(&f), 0);
+        if recover {
+            budget.reply(allow());
+        }
+        tick(285_000);
+        budget.wait_for_calls(count + 1).await;
+        if !recover {
+            tick(299_700);
+            budget.wait_for_calls(count + 2).await;
+        }
+        let asked = budget.asked();
+        assert_eq!(asked[1]["hold_id"], HOLD);
+        assert!(asked[1..].iter().all(|question| question == &asked[1]));
+        assert!(budget.releases.lock().unwrap().is_empty());
+        tick(299_999);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(closes(&f), 0);
+        tick(300_000);
+        if recover {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(closes(&f), 0);
+        } else {
+            until(|| closes(&f) == 1).await;
+        }
+        let ended = f
+            .calls
+            .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            ended.failure.as_ref().map(|failure| failure.code.as_str()),
+            (!recover).then_some("spend_check_unavailable")
         );
         f.torn_down().await;
         f.calls.shutdown().await;
