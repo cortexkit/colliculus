@@ -82,6 +82,7 @@ Status is `accepted`, `waiting_approval`, `running`, `succeeded`, `failed`, or
 tasks omit both. A waiting task may carry `card_id`. A completed task may list
 sealed `artifact_ids`. An image batch can succeed with some missing outputs;
 check `failed_count`. A failed task includes `code` and `message`.
+If the reply includes `waiting_for`, tell the person its `message` and don't order again.
 
 Look for the completion wake instead of polling in a loop. The wake summary
 names the artifacts on success or the code and message on failure. If part of a
