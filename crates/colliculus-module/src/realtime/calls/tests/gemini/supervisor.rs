@@ -143,7 +143,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     model: LiveModel,
 ) {
     let (usage, billed) = probe_for(model, 9);
-    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow()]));
+    let mut f = TokenFixture::for_model(model, 1, BudgetFake::new([allow(), allow(), allow()]));
     let vendor = CountRevokes::install(&mut f);
     let handler = f.handler(15_000).await;
     let pass = routed_token(&handler, request_for(model)).await.unwrap();
@@ -163,6 +163,7 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
         );
     }
     tick(&f, NOW + 90_000).await;
+    f.budget.wait_for_calls(3).await;
     assert!(watch.events.try_recv().is_err());
     assert!(!f.vendor.row().terminal);
     assert_eq!(count_route(&f.f.routing, "route.account_for"), 1);
@@ -191,6 +192,59 @@ async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_wi
     );
     torn_down(&f).await;
     assert_eq!(vendor.revokes.load(Ordering::SeqCst), 0);
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gemini_keeps_asking_for_minutes_when_a_renewal_wins_the_lease_race() {
+    const FIRST_LEASE_MS: u64 = 30_000;
+    let f = TokenFixture::new(1, BudgetFake::new([allow(), allow(), allow()]));
+    f.f.routing.set_admission_ttl_ms(FIRST_LEASE_MS);
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    let row = f.vendor.row();
+    let lease = row.admission.pin.lease_valid_until_ms;
+    assert_eq!(lease, NOW + FIRST_LEASE_MS);
+    let store = &f.f.calls.store;
+    let sql = |statement| {
+        let store = f.f.calls.inputs.store.lock().unwrap();
+        store.connection().execute_batch(statement).unwrap();
+    };
+
+    // Let the spending supervisor see the expired lease before the renewal
+    // commits, without letting the lapse watcher end the call first.
+    sql("CREATE TRIGGER fail_end BEFORE INSERT ON usage_entries BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;");
+    tick(&f, lease - 1).await;
+    let pending = store
+        .reserve_gemini_renewal(&row.usage.record_id, lease - 1)
+        .unwrap();
+    tick(&f, lease).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!f.vendor.row().terminal);
+    assert_eq!(f.budget.asked().len(), 1);
+
+    let mut renewed = pending.admission.clone();
+    renewed.pin.admission_valid_until_ms = lease + EXTENDED_TTL;
+    renewed.pin.lease_valid_until_ms = lease + EXTENDED_TTL;
+    store
+        .update_gemini_admission(
+            &row.usage.record_id,
+            renewed,
+            binding(&pending).renewal_attempt,
+            lease,
+        )
+        .unwrap();
+    sql("DROP TRIGGER fail_end");
+    tick(&f, lease + 1_000).await;
+    f.budget.wait_for_calls(2).await;
+    assert_eq!(f.budget.asked()[1]["hold_id"], HOLD);
+    tick(&f, NOW + 90_000).await;
+    f.budget.wait_for_calls(3).await;
+    assert!(!f.vendor.row().terminal);
+    assert!(f.budget.releases.lock().unwrap().is_empty());
+    assert!(end(&f).await.failure.is_none());
+    closed(&mut watch).await;
+    torn_down(&f).await;
     f.f.calls.shutdown().await;
 }
 
@@ -548,16 +602,11 @@ impl PeerTransport for LateRenewal {
 #[tokio::test(start_paused = true)]
 async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal() {
     for (spend, move_account) in [(false, false), (true, false), (false, true)] {
-        let mut f = TokenFixture::new(
-            1,
-            BudgetFake::new([
-                allow(),
-                Verdict::Pending {
-                    limit: limit(),
-                    card_id: "invented-card".into(),
-                },
-            ]),
-        );
+        let pending = Verdict::Pending {
+            limit: limit(),
+            card_id: "invented-card".into(),
+        };
+        let mut f = TokenFixture::new(1, BudgetFake::new([allow(), pending.clone(), pending]));
         let route = LateRenewal::install(&mut f, move_account);
         let pass = f.token(request()).await.unwrap();
         let mut watch = attach(&f, &pass).await;
@@ -568,6 +617,7 @@ async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal()
         }
         if spend {
             tick(&f, NOW + 59_999).await;
+            f.budget.wait_for_calls(2).await;
         }
         let prior = f.vendor.row();
         let mut report = probe(9);
@@ -598,10 +648,11 @@ async fn gemini_end_waits_only_for_routing_release_to_reconcile_a_late_renewal()
         );
         assert_eq!(f.lane.in_use(), 0);
         assert_eq!(f.usage_count(), 1);
-        assert_eq!(
-            f.budget.requests.lock().unwrap().len(),
-            if spend { 2 } else { 1 }
-        );
+        let questions = f.budget.asked();
+        assert_eq!(questions.len(), if spend { 3 } else { 1 });
+        if spend {
+            assert_eq!(questions[1], questions[2]);
+        }
         assert_eq!(counts(&f.vendor.row().usage.measurements), PROBE_COUNTS);
         assert_eq!(f.vendor.row().usage.incomplete, spend);
         assert!(route.release.lock().unwrap().is_empty());

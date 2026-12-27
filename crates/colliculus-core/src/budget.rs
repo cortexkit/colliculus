@@ -1389,8 +1389,15 @@ impl LiveHold {
         let answered_at = now_ms.saturating_add(started.elapsed().as_millis() as u64);
         match verdict {
             Ok(CheckOutcome::Wait(pause)) => {
+                // Spending Tracker's return must not cut off work that was
+                // already allowed to continue through the outage.
+                let allowed_until = if self.waiting_for_answer {
+                    grace_until
+                } else {
+                    self.allowed_until_ms
+                };
                 let end = *self.unsettled_until_ms.get_or_insert_with(|| {
-                    spending_unsettled_deadline_ms(answered_at, Some(self.allowed_until_ms), None)
+                    spending_unsettled_deadline_ms(answered_at, Some(allowed_until), None)
                 });
                 if answered_at >= end {
                     return Err(CheckRefusal::SpendingUnsettled);
@@ -1401,16 +1408,18 @@ impl LiveHold {
                     .min(end);
                 self.renewal = Some(request);
             }
-            Ok(CheckOutcome::Approved(Approval::Allowed(hold))) => {
-                self.last_answered_ms = now_ms;
+            Ok(CheckOutcome::Approved(approval)) => {
                 self.waiting_for_answer = false;
                 self.unsettled_until_ms = None;
-                self.allowed_until_ms = self.allowed_until_ms.saturating_add(MINUTE_MS);
-                let next = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
-                // After a long outage, don't turn missed minutes into a burst of checks.
-                if next > now_ms {
-                    self.next_at_ms = next;
-                }
+                self.allowed_until_ms = self
+                    .allowed_until_ms
+                    .max(answered_at)
+                    .saturating_add(MINUTE_MS);
+                self.next_at_ms = self.allowed_until_ms.saturating_sub(LIVE_RENEW_AHEAD_MS);
+                let Approval::Allowed(hold) = approval else {
+                    return Ok(None);
+                };
+                self.last_answered_ms = now_ms;
                 if base_hold.is_none() {
                     self.reservation.id = hold;
                     if !self.approved {
@@ -1421,9 +1430,6 @@ impl LiveHold {
                     self.minute_reservations
                         .push((self.allowed_until_ms, budget.reservation(hold)));
                 }
-            }
-            Ok(CheckOutcome::Approved(Approval::Unavailable | Approval::Unsupported)) => {
-                self.waiting_for_answer = false;
             }
             Err(CheckRefusal::Unavailable) if now_ms < grace_until => {
                 self.waiting_for_answer = true;

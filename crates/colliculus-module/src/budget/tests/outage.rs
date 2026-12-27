@@ -141,6 +141,59 @@ async fn spend_outage_live_grace_reuses_the_unanswered_extension_and_keeps_one_h
     assert_eq!(*fake.releases.lock().unwrap(), ["same-hold"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_wait_cannot_run_past_the_outage_grace() {
+    let fake = Fake::new([Verdict::allow_with_hold("same-hold", 999_999)])
+        .with_limits()
+        .stays_away();
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+        .await
+        .unwrap();
+    hold.admitted(0);
+    for now in [30_000, 90_000, 150_000, 210_000] {
+        hold.extend(now).await.unwrap();
+    }
+    fake.reply(Verdict::wait(5_000));
+    hold.extend(285_000).await.unwrap();
+    assert_eq!(hold.next_at_ms(), 290_000);
+    fake.reply(Verdict::wait(5_000));
+    hold.extend(299_999).await.unwrap();
+    assert_eq!(hold.next_at_ms(), 300_000);
+    assert!(matches!(
+        hold.extend(300_000).await,
+        Err(CheckRefusal::SpendingUnsettled)
+    ));
+    hold.release().await;
+    assert_eq!(*fake.releases.lock().unwrap(), ["same-hold"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_live_wait_after_ten_unchecked_minutes_gets_thirty_seconds() {
+    let fake = Fake::new([none()]).with_limits().stays_away();
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+        .await
+        .unwrap();
+    hold.admitted(0);
+    for now in (30_000..=570_000).step_by(60_000) {
+        assert_eq!(hold.next_at_ms(), now);
+        hold.extend(now).await.unwrap();
+    }
+    assert_eq!(hold.next_at_ms(), 630_000);
+    fake.reply(Verdict::wait(5_000));
+    hold.extend(630_000).await.unwrap();
+    for now in (635_000..660_000).step_by(5_000) {
+        assert_eq!(hold.next_at_ms(), now);
+        fake.reply(Verdict::wait(5_000));
+        hold.extend(now).await.unwrap();
+    }
+    assert_eq!(hold.next_at_ms(), 660_000);
+    assert!(matches!(
+        hold.extend(660_000).await,
+        Err(CheckRefusal::SpendingUnsettled)
+    ));
+    assert!(fake.releases.lock().unwrap().is_empty());
+}
+
 #[test]
 fn spend_outage_only_starting_modules_with_unknown_declarations_make_a_complete_list_incomplete() {
     let mut module = ModuleEntry::new("fixture-owner", vec![], vec![]);

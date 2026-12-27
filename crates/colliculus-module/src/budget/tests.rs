@@ -684,6 +684,7 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         Verdict::allow_with_hold("fixture-hold", 500_000).into(),
         Answer::Slow,
         Verdict::Refuse { limit: limit() }.into(),
+        Answer::Absent,
     ]);
     let client = fake.client();
     let mut hold = LiveHold::start(&client, priced("base"), false)
@@ -695,8 +696,9 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
     assert!(hold.due(30_000));
     hold.extend(30_000).await.unwrap();
     hold.extend(90_000).await.unwrap();
+    hold.extend(150_000).await.unwrap();
     assert_eq!(
-        reached(hold.extend(150_000).await.unwrap_err()).limit,
+        reached(hold.extend(180_000).await.unwrap_err()).limit,
         limit()
     );
     hold.release().await;
@@ -706,7 +708,14 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
             .iter()
             .map(|r| r.request_id.as_str())
             .collect::<Vec<_>>(),
-        ["base", "base", "base", "base:minute-2", "base:minute-3"]
+        [
+            "base",
+            "base",
+            "base",
+            "base:minute-2",
+            "base:minute-3",
+            "base:minute-3"
+        ]
     );
     assert!(requests[1..]
         .iter()

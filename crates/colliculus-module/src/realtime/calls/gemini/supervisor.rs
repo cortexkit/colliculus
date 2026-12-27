@@ -208,16 +208,19 @@ impl Calls {
             if !hold.due(now) {
                 continue;
             }
-            let Ok(current) = self.current_gemini(record) else {
-                drop(guard);
-                tokio::select! {
-                    _ = live.stopped() => return,
-                    _ = tokio::time::sleep(STORE_RETRY) => {},
+            match self.current_gemini(record) {
+                Ok(current) if current.terminal => return,
+                Ok(current) if now < current.admission.pin.lease_valid_until_ms => {}
+                _ => {
+                    // A renewal can win the race with lease expiry. Keep the
+                    // hold until the lapse watcher actually ends the call.
+                    drop(guard);
+                    tokio::select! {
+                        _ = live.stopped() => return,
+                        _ = tokio::time::sleep(STORE_RETRY) => {},
+                    }
+                    continue;
                 }
-                continue;
-            };
-            if current.terminal || now >= current.admission.pin.lease_valid_until_ms {
-                return;
             }
             match hold.extend(now).await {
                 Ok(budget_id) => {
