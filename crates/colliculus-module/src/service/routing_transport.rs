@@ -351,9 +351,14 @@ pub(crate) struct CapabilityTransport {
     capability: &'static str,
     directory: Arc<dyn CapabilityDirectory>,
     route: Arc<dyn RouteAttempt>,
-    /// Cleared when route open says the module is gone, so discovery runs again.
-    resolved: Mutex<Option<ResolvedProvider>>,
+    resolved: Mutex<ProviderCache>,
     deadline: Duration,
+}
+
+#[derive(Default)]
+struct ProviderCache {
+    generation: u64,
+    provider: Option<ResolvedProvider>,
 }
 
 #[derive(Clone)]
@@ -373,25 +378,35 @@ impl CapabilityTransport {
         let installed = self.directory.installed(self.capability).await?;
         if !installed {
             // A reinstalled provider need not have the same module id.
-            self.resolved.lock().unwrap().take();
+            self.rediscover();
         }
         Ok(installed)
     }
 
-    /// The provider's module id, from the cache or else the catalog.
-    async fn provider(&self) -> Result<ResolvedProvider, PeerError> {
-        if let Some(provider) = self.resolved.lock().unwrap().clone() {
-            return Ok(provider);
-        }
+    /// Only a fresh catalog lookup can prove that work belongs to another owner.
+    async fn provider(&self, expected_owner: Option<&str>) -> Result<ResolvedProvider, PeerError> {
+        let generation = {
+            let cache = self.resolved.lock().unwrap();
+            if let Some(provider) = &cache.provider {
+                if expected_owner.is_none_or(|owner| owner == provider.id) {
+                    return Ok(provider.clone());
+                }
+            }
+            cache.generation
+        };
         let provider = self.directory.provider(self.capability).await?;
-        *self.resolved.lock().unwrap() = Some(provider.clone());
+        let mut cache = self.resolved.lock().unwrap();
+        // A catalog notification may arrive while discovery is still in flight.
+        if cache.generation == generation {
+            cache.provider = Some(provider.clone());
+        }
         Ok(provider)
     }
 
     /// Finds the provider and opens its route without the call deadline, so a
     /// tightly bounded call later finds both ready.
     pub(crate) async fn warm(&self, timeout: Duration) {
-        if let Ok(provider) = self.provider().await {
+        if let Ok(provider) = self.provider(None).await {
             self.route.open(&provider.id, timeout).await;
         }
     }
@@ -437,7 +452,7 @@ impl CapabilityTransport {
             // isn't listed either. Look the owner up again to tell those apart
             // from one that is running without the capability.
             self.forget(&provider.id);
-            let next = self.provider().await?;
+            let next = self.provider(expected_owner).await?;
             if next.id == provider.id {
                 return Ok(Err(CapabilityReply::Unsupported));
             }
@@ -446,14 +461,20 @@ impl CapabilityTransport {
     }
 
     fn forget(&self, id: &str) {
-        self.resolved
-            .lock()
-            .unwrap()
-            .take_if(|provider| provider.id == id);
+        let mut cache = self.resolved.lock().unwrap();
+        if cache
+            .provider
+            .take_if(|provider| provider.id == id)
+            .is_some()
+        {
+            cache.generation += 1;
+        }
     }
 
     pub(crate) fn rediscover(&self) {
-        self.resolved.lock().unwrap().take();
+        let mut cache = self.resolved.lock().unwrap();
+        cache.generation += 1;
+        cache.provider = None;
     }
 
     #[cfg(all(test, feature = "test-fakes"))]
@@ -489,7 +510,7 @@ impl CapabilityTransport {
                 identity,
                 options,
             }),
-            resolved: Mutex::new(None),
+            resolved: Mutex::default(),
             deadline,
         }
     }
@@ -518,7 +539,7 @@ impl CapabilityTransport {
             capability,
             directory,
             route: Arc::new(Peer(peer)),
-            resolved: Mutex::new(None),
+            resolved: Mutex::default(),
             deadline,
         }
     }
@@ -531,7 +552,7 @@ impl CapabilityTransport {
         required: Option<&str>,
         expected_owner: Option<&str>,
     ) -> Attempt {
-        let provider = match self.provider().await {
+        let provider = match self.provider(expected_owner).await {
             Ok(provider) => provider,
             Err(error) if required.is_some() => return Attempt::Done(Err(error)),
             Err(error) => return Attempt::Retry(error),
@@ -803,7 +824,7 @@ mod tests {
                     log: log.clone(),
                     replies: Mutex::new(replies.into()),
                 }),
-                resolved: Mutex::new(None),
+                resolved: Mutex::default(),
                 deadline: Duration::from_secs(5),
             }),
             log,
@@ -948,7 +969,7 @@ mod tests {
                 log: log.clone(),
                 replies: Mutex::new([Ok(vec![1])].into()),
             }),
-            resolved: Mutex::new(None),
+            resolved: Mutex::default(),
             deadline: Duration::from_secs(1),
         };
         assert!(matches!(
@@ -987,7 +1008,7 @@ mod tests {
                     log: log.clone(),
                     replies: Mutex::new([Ok(vec![1])].into()),
                 }),
-                resolved: Mutex::new(None),
+                resolved: Mutex::default(),
                 deadline: Duration::from_secs(1),
             };
             let reply = transport
@@ -1209,6 +1230,76 @@ mod tests {
                 "astrocyte:budget.verdict",
                 "astrocyte:budget.release",
                 "catalog"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rediscover_does_not_cache_a_lookup_that_was_already_running() {
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct ChangingDirectory {
+            lookup_started: Notify,
+            finish_lookup: Notify,
+            first: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl CapabilityDirectory for ChangingDirectory {
+            async fn modules(&self, _: &str) -> Result<Vec<String>, PeerError> {
+                use std::sync::atomic::Ordering;
+
+                let id = if !self.first.swap(true, Ordering::Relaxed) {
+                    self.lookup_started.notify_one();
+                    self.finish_lookup.notified().await;
+                    "old-owner"
+                } else {
+                    "new-owner"
+                };
+                Ok(vec![id.into()])
+            }
+        }
+
+        let (mut transport, log) = transport(vec![], vec![Ok(vec![42])]);
+        let directory = Arc::new(ChangingDirectory::default());
+        transport.0.directory = directory.clone();
+        let mut warming = Box::pin(transport.0.warm(Duration::from_secs(5)));
+        tokio::select! {
+            () = &mut warming => panic!("the first lookup should still be waiting"),
+            () = directory.lookup_started.notified() => {},
+        }
+        transport.0.rediscover();
+        directory.finish_lookup.notify_one();
+        warming.await;
+        assert_eq!(transport.call("method", json!({})).await.unwrap(), [42]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["old-owner:open:5s", "new-owner:method"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_owner_mismatch_is_checked_against_the_catalog() {
+        let (transport, log) = transport(
+            vec![vec!["cached-owner"], vec!["expected-owner"]],
+            vec![Ok(vec![42])],
+        );
+        transport.0.warm(Duration::from_secs(5)).await;
+        let reply = transport
+            .0
+            .call_resolved("method", json!({}), None, Some("expected-owner"))
+            .await
+            .unwrap();
+        assert!(matches!(reply, CapabilityReply::Answer(body, owner)
+            if body == [42] && owner.id == "expected-owner"));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "catalog",
+                "cached-owner:open:5s",
+                "catalog",
+                "expected-owner:method"
             ]
         );
     }

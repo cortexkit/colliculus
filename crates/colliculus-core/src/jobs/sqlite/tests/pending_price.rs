@@ -18,6 +18,8 @@ struct OpenCard {
     hold_approval: AtomicBool,
     approval_entered: tokio::sync::Notify,
     approval_answer: tokio::sync::Notify,
+    owner_check_delay: Mutex<Option<std::time::Duration>>,
+    catalog: Mutex<Option<budget::CatalogStatus>>,
 }
 
 impl OpenCard {
@@ -69,6 +71,19 @@ impl OpenCard {
 
 #[async_trait]
 impl budget::Owner for OpenCard {
+    async fn limits_catalog(&self) -> Option<budget::CatalogStatus> {
+        if let Some(catalog) = *self.catalog.lock().unwrap() {
+            return Some(catalog);
+        }
+        let replacement = self.replaced.load(Ordering::SeqCst);
+        Some(budget::CatalogStatus {
+            has_provider: replacement,
+            complete: replacement.then_some(true),
+            running: replacement,
+            no_enabled_owner: false,
+        })
+    }
+
     async fn verdict(
         &self,
         request: VerdictRequest,
@@ -85,6 +100,10 @@ impl budget::Owner for OpenCard {
     ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         let owner = self.owner().to_owned();
         if expected_owner.is_some_and(|expected| expected != owner) {
+            let delay = *self.owner_check_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             return Err(budget::Unanswered::OtherOwner);
         }
         self.allow_through(self.answer(request.request_id, Some(request.est_cost_nanos)))
@@ -212,6 +231,97 @@ async fn budget_owner_swap_submit_replaces_the_card_and_keeps_legacy_ids_plain()
         replacement,
         "the replacement can answer its own card"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_definitively_absent_owner_does_not_leave_its_approval_on_the_next_submit() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(OpenCard::default());
+    let jobs = started(&f, f.store.clone(), &owner);
+    assert_blocked(&jobs).await;
+    owner.silent.store(true, Ordering::SeqCst);
+
+    for (complete, no_enabled_owner, code) in [
+        (Some(false), false, "spend_check_unavailable"),
+        (Some(true), true, "routing_refused"),
+    ] {
+        *owner.catalog.lock().unwrap() = Some(budget::CatalogStatus {
+            has_provider: false,
+            complete,
+            running: false,
+            no_enabled_owner,
+        });
+        let error = jobs.submit("alice", job()).await.unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    // If the owner comes back, the next submit asks a new question, not the old card.
+    owner.silent.store(false, Ordering::SeqCst);
+    assert_blocked(&jobs).await;
+    let asked = owner.asked.lock().unwrap();
+    assert_ne!(asked[0].0, asked[1].0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_start_forgets_the_card_only_after_the_catalog_confirms_the_owner_is_gone() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(OpenCard::default());
+    let budget = Budget::new(owner.clone());
+    let key = PendingKey::live("realtime.token", "alice", Some("agent"), "live-model").unwrap();
+    let start = || {
+        key.start_live(
+            &f.store,
+            &*f.clock,
+            &budget,
+            Attribution::default().request(budget::mint_request_id(), Some(41), None),
+            Instant::now() + budget::LIVE_START_WAIT,
+        )
+    };
+    assert_eq!(start().await.err().unwrap().code, "spend_limit_reached");
+    owner.silent.store(true, Ordering::SeqCst);
+    assert_eq!(start().await.err().unwrap().code, "spend_check_unavailable");
+    *owner.catalog.lock().unwrap() = Some(budget::CatalogStatus {
+        has_provider: false,
+        complete: Some(false),
+        running: false,
+        no_enabled_owner: false,
+    });
+    assert_eq!(start().await.err().unwrap().code, "spend_check_unavailable");
+    {
+        let store = f.store.lock().unwrap();
+        assert!(key.load(&store).unwrap().is_some());
+    }
+    *owner.catalog.lock().unwrap() = Some(budget::CatalogStatus {
+        has_provider: false,
+        complete: Some(true),
+        running: false,
+        no_enabled_owner: true,
+    });
+    assert!(start().await.is_ok());
+    {
+        let store = f.store.lock().unwrap();
+        assert!(key.load(&store).unwrap().is_none());
+    }
+    owner.silent.store(false, Ordering::SeqCst);
+    assert_eq!(start().await.err().unwrap().code, "spend_limit_reached");
+    let asked = owner.asked.lock().unwrap();
+    assert_ne!(asked[0].0, asked[1].0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_submit_shares_the_original_deadline() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(OpenCard::default());
+    *owner.price.lock().unwrap() = Some(41);
+    let jobs = started(&f, f.store.clone(), &owner);
+    assert_blocked(&jobs).await;
+
+    *owner.owner_check_delay.lock().unwrap() = Some(std::time::Duration::from_millis(250));
+    owner.replaced.store(true, Ordering::SeqCst);
+    owner.silent.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    let error = jobs.submit("alice", job()).await.unwrap_err();
+    assert_eq!(error.code, "spend_check_unavailable");
+    assert_eq!(start.elapsed(), budget::SUBMIT_WAIT);
 }
 
 #[tokio::test(start_paused = true)]

@@ -215,6 +215,22 @@ async fn spend_outage_live_tracker_installed_during_a_long_call_gets_its_five_mi
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn spend_outage_a_disabled_budget_owner_is_absent_but_a_restarting_one_is_not() {
+    let mut owner = ModuleEntry::new("fixture-owner", vec![], vec![]);
+    owner.capabilities = Some(CapabilityDeclarations {
+        provides: vec![CONTRACT.into()],
+        requires: vec![],
+        must_never_reach: vec![],
+    });
+    owner.state = Some(CatalogState::Restarting);
+    assert!(!catalog_status(std::slice::from_ref(&owner), Some(true)).no_enabled_owner);
+    owner.configured_enabled = Some(false);
+    assert!(catalog_status(std::slice::from_ref(&owner), Some(true)).no_enabled_owner);
+    assert!(!catalog_status(&[owner], Some(false)).no_enabled_owner);
+    assert!(catalog_status(&[], Some(true)).no_enabled_owner);
+}
+
 #[test]
 fn spend_outage_only_starting_modules_with_unknown_declarations_make_a_complete_list_incomplete() {
     let mut module = ModuleEntry::new("fixture-owner", vec![], vec![]);

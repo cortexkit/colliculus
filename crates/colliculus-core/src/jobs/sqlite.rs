@@ -40,6 +40,7 @@ use std::{
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, Semaphore},
     task::{JoinError, JoinHandle},
+    time::Instant,
 };
 
 pub(super) const MIGRATIONS: &[Migration] = &[Migration {
@@ -1527,6 +1528,7 @@ impl Jobs {
             })?;
             drop(gate);
             let mut caller = attribution.caller.clone();
+            let until = Instant::now() + budget::SUBMIT_WAIT;
             loop {
                 let (job_id, request_id, estimate, approval_owner) =
                     if let Some(pending) = &retained {
@@ -1547,7 +1549,7 @@ impl Jobs {
                 let asked = attribution
                     .request(request_id.clone(), estimate, request.decision_id.clone())
                     .with_key(budget.only_key(&engine.provider, &binding.account_provider));
-                let check = budget.check_again(asked.clone(), approval_owner);
+                let check = budget.check_until(asked.clone(), approval_owner, until);
                 let verdict = if let Some(caller) = &mut caller {
                     tokio::select! {
                         biased;

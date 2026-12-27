@@ -199,10 +199,13 @@ impl<T> LimitVerdict<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct CatalogStatus {
     pub has_provider: bool,
     pub complete: Option<bool>,
     pub running: bool,
+    /// A complete catalog confirms there is no installed, enabled budget owner.
+    pub no_enabled_owner: bool,
 }
 
 #[async_trait]
@@ -219,6 +222,7 @@ pub trait Owner: Send + Sync {
             has_provider: false,
             complete: None,
             running: false,
+            no_enabled_owner: false,
         })
     }
 
@@ -510,14 +514,19 @@ impl Client {
         }
     }
 
-    async fn catalog(&self) -> (OwnerCatalog, bool) {
+    async fn catalog(&self) -> (OwnerCatalog, bool, bool) {
         let _read = self.catalog_read.lock().await;
         let status = tokio::time::timeout(BOUND, self.owner.limits_catalog())
             .await
             .ok()
             .flatten();
         let running = status.as_ref().is_some_and(|status| status.running);
-        (self.limits.lock().unwrap().catalog(status), running)
+        let no_enabled_owner = status.is_some_and(|status| status.no_enabled_owner);
+        (
+            self.limits.lock().unwrap().catalog(status),
+            running,
+            no_enabled_owner,
+        )
     }
 
     fn waiting(&self, unanswered: &Unanswered) {
@@ -829,7 +838,12 @@ impl Budget {
                     client.log_missing(BUDGET_UNPRICED_EXTEND_CAPABILITY);
                     return Ok(CheckOutcome::Approved(Approval::Unsupported));
                 }
-                let (catalog, _) = client.catalog().await;
+                let (catalog, _, no_enabled_owner) = client.catalog().await;
+                // A card still counts while its owner is only away. Removing or
+                // switching off the owner leaves nobody to answer it.
+                if card_open && no_enabled_owner {
+                    return Ok(CheckOutcome::Approved(Approval::Unavailable));
+                }
                 let limits = client.limits.lock().unwrap();
                 let should_wait = !matches!(
                     spend_check_action(
@@ -894,16 +908,6 @@ impl Budget {
                 Err(CheckRefusal::UnexpectedMediaVerdict)
             }
         }
-    }
-
-    /// Silence doesn't change a verdict that was already given, such as an open card.
-    pub(crate) async fn check_again(
-        &self,
-        check: SpendCheck,
-        approval_owner: Option<&str>,
-    ) -> Result<Approval, CheckRefusal> {
-        self.check_until(check, approval_owner, Instant::now() + SUBMIT_WAIT)
-            .await
     }
 
     pub async fn media_verdict(
@@ -1734,6 +1738,7 @@ mod tests {
                     has_provider: false,
                     complete: Some(true),
                     running: false,
+                    no_enabled_owner: true,
                 }),
                 1 => panic!("a readable verdict needs no catalog lookup"),
                 _ => None,
@@ -1859,7 +1864,8 @@ mod tests {
             file.catalog(Some(CatalogStatus {
                 has_provider: true,
                 complete: Some(true),
-                running: false
+                running: false,
+                no_enabled_owner: false,
             })),
             OwnerCatalog::Definite(CatalogAnswer::LimitsKnown)
         ));

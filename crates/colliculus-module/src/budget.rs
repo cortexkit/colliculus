@@ -130,12 +130,16 @@ fn catalog_status(entries: &[ModuleEntry], complete: Option<bool>) -> CatalogSta
                 Some(CatalogState::Starting | CatalogState::Restarting)
             )
     });
+    let complete = if undeclared { Some(false) } else { complete };
     CatalogStatus {
         has_provider,
-        complete: if undeclared { Some(false) } else { complete },
+        complete,
         running: enabled().any(|module| {
             module.is_running() && module.nonce_verified && declares(module, CONTRACT)
         }),
+        no_enabled_owner: complete == Some(true)
+            && !enabled()
+                .any(|module| declares(module, CONTRACT) || module.module_id == SPENDING_TRACKER),
     }
 }
 
@@ -185,6 +189,7 @@ impl Owner for SpendingTracker {
                 has_provider: self.transport.lists(LIMITS_KNOWN_CAPABILITY).await,
                 complete: Some(true),
                 running: self.transport.lists(CONTRACT).await,
+                no_enabled_owner: false,
             }),
             #[cfg(not(all(test, feature = "test-fakes")))]
             None => None,

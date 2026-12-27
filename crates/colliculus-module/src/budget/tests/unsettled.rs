@@ -44,6 +44,7 @@ impl Owner for ChangingOwner {
             has_provider: running,
             complete: Some(true),
             running,
+            no_enabled_owner: !running,
         })
     }
 
