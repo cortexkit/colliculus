@@ -471,6 +471,7 @@ dependencies = [
  "cortexkit-role-media",
  "cortexkit-role-media-conformance",
  "cortexkit-role-routing",
+ "cortexkit-store",
  "imagesize",
  "rusqlite",
  "serde",
@@ -541,6 +542,7 @@ dependencies = [
  "cortexkit-role-routing",
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
+ "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-tokens",
  "cortexkit-windows-program-info",
@@ -958,6 +960,19 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-protocol",
+]
+
+[[package]]
+name = "cortexkit-store"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc41fac81f850ad79840676332f69b7c9b7219730d74b1c8db25e5c774e3e569"
+dependencies = [
+ "cortexkit-causes",
+ "cortexkit-lease",
+ "cortexkit-store-types",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
