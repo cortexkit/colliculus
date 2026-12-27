@@ -59,7 +59,11 @@ const FAST_ENOUGH_S: f64 = 15.0;
 const KEEP_TRYING: Duration = Duration::from_secs(60);
 /// The wait before the next try if a temporary refusal doesn't say how long to wait.
 const RETRY: Duration = Duration::from_secs(1);
-const FIRST_PAUSE: Duration = Duration::from_millis(300);
+/// Someone waits for a voice message, which mostly takes less than a second, and a question
+/// costs the Local AI Engine next to nothing.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+/// A job that takes longer than this is a long recording. It is asked about less often.
+const EAGER_FOR: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
 
 const NOT_INSTALLED: &str = "not installed on this computer";
@@ -678,10 +682,13 @@ impl Job {
     }
 
     async fn follow(&self, job: &Value) -> Result<JobOutput, Trouble> {
+        let since = Instant::now();
         let mut pause = FIRST_PAUSE;
         loop {
             sleep(pause).await;
-            pause = (pause * 3 / 2).min(LONGEST_PAUSE);
+            if since.elapsed() >= EAGER_FOR {
+                pause = (pause * 3 / 2).min(LONGEST_PAUSE);
+            }
             let answer: Status = self.ask_twice("media.status", job).await?;
             match answer.status {
                 JobStatus::Queued | JobStatus::Running => {}
