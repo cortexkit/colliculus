@@ -24,7 +24,7 @@ mod unpriced;
 pub(crate) use outage::none as limits_none;
 
 fn sample_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.1")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/spend-limit-v1.2")
 }
 
 pub(crate) fn sample(name: &str, value: serde_json::Value) {
@@ -127,12 +127,15 @@ fn spend_limit_sample_inventory_and_checksums() {
         "astro/two-keys-no-room.requests.jsonl",
         "astro/two-keys-room.requests.jsonl",
         "astro/unsent-job.requests.jsonl",
+        "call-ended-not-checked.json",
         "call-ended.json",
+        "call-key-not-checked.json",
         "call-key-refused.json",
         "dictation-ended-unsynced.json",
         "dictation-ended.json",
         "voice-message-card.json",
         "voice-message-key-limit.json",
+        "voice-message-not-checked.json",
         "voice-message-refused-unsynced.json",
         "voice-message-refused.json",
     ];

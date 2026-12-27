@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     budget::tests::{
-        assert_unpriced, astro_sample, audio_pricing, error_frame, forget_price, key_limit, limit,
-        limits_none, sample, unsynced, Answer, Fake,
+        assert_unpriced, astro_sample, audio_pricing, contract_sample, error_frame, forget_price,
+        key_limit, limit, limits_none, sample, unsynced, Answer, Fake,
     },
     peers::fake::VaultListReply,
     vault::InventorySnapshot,
@@ -423,6 +423,43 @@ async fn a_job_goes_on_if_the_question_about_its_key_gets_no_answer() {
     }
 }
 
+fn voice_message() -> Value {
+    let audio = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
+    let bytes = STANDARD.decode(audio).unwrap();
+    json!({"method":"media.submit","params":{
+        "client_job_id":"sample-voice-message", "model":"fixture-model", "kind":"transcribe",
+        "decision_id":"fixture-decision", "agent_id":"untrusted-body-agent",
+        "input":{"audio":{"mime":"audio/wav","bytes":bytes.len(),"data":audio,"sha256":format!("{:x}", Sha256::digest(&bytes))}}
+    }})
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_sample_voice_message_is_refused_if_its_limits_cannot_be_checked() {
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let Fixture {
+        services,
+        directory: _directory,
+        ..
+    } = fixture(Arc::new(ScriptedEngine::new()), &fake, false).await;
+    let handler = crate::service::Handler::new(services);
+    handler.recover().await.unwrap();
+    let request = voice_message();
+    let error = error_frame(
+        handler
+            .request_as("reserved:callosum", &serde_json::to_vec(&request).unwrap())
+            .await,
+    );
+    assert_eq!(error["code"], "spend_check_unavailable");
+    let published = contract_sample("spend-check-unavailable.json");
+    let refusal = &published["request_refusal"];
+    assert_eq!(error["code"], refusal["code"]);
+    assert_eq!(error["detail"]["class"], refusal["detail"]["class"]);
+    sample(
+        "voice-message-not-checked.json",
+        json!({"request":request,"frame":"error","answer":error}),
+    );
+}
+
 #[tokio::test]
 async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
     let not_synced = Verdict::Refuse { limit: unsynced() };
@@ -437,13 +474,7 @@ async fn spend_limit_sample_voice_message_is_refused_before_any_paid_work() {
     } = fixture(engine.clone(), &fake, false).await;
     let handler = crate::service::Handler::new(services);
     handler.recover().await.unwrap();
-    let audio = "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAALAEUPsAAA==";
-    let bytes = STANDARD.decode(audio).unwrap();
-    let request = json!({"method":"media.submit","params":{
-        "client_job_id":"sample-voice-message", "model":"fixture-model", "kind":"transcribe",
-        "decision_id":"fixture-decision", "agent_id":"untrusted-body-agent",
-        "input":{"audio":{"mime":"audio/wav","bytes":bytes.len(),"data":audio,"sha256":format!("{:x}", Sha256::digest(&bytes))}}
-    }});
+    let request = voice_message();
     for (name, limit, card) in [
         ("voice-message-refused.json", limit(), None),
         (

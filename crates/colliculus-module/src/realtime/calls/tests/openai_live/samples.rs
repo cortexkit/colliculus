@@ -27,14 +27,15 @@ async fn refused_key(f: &LiveFixture, change: impl FnOnce()) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spend_outage_call_start_waits_ten_seconds_but_a_gone_caller_stops_waiting() {
+async fn spend_limit_sample_call_start_waits_ten_seconds_but_a_gone_caller_stops_waiting() {
     let budget = BudgetFake::new([Answer::Absent]).with_limits().stays_away();
     let f = LiveFixture::new(budget.clone());
     let started = tokio::time::Instant::now();
-    let error = f.token(request(Some(OFFER))).await.unwrap_err();
-    assert_eq!(error.code, "spend_check_unavailable");
+    let served = refused_key(&f, || {}).await;
+    assert_eq!(served["answer"]["code"], "spend_check_unavailable");
     assert_eq!(started.elapsed(), Duration::from_secs(10));
     f.nothing_held();
+    sample("call-key-not-checked.json", served);
 
     let count = budget.asked().len();
     let mut again = Box::pin(f.token(request(Some(OFFER))));
@@ -76,7 +77,7 @@ async fn spend_outage_call_starts_at_once_when_the_owner_said_no_limits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spend_outage_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
+async fn spend_limit_sample_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
     let budget = BudgetFake::new([allow()]).with_limits().stays_away();
     let f = LiveFixture::new(budget.clone());
     *f.vendor.close_usage.lock().unwrap() = Some(colliculus_engines::openai_live::LiveUsage {
@@ -99,7 +100,7 @@ async fn spend_outage_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
             break event;
         }
     };
-    let failure = ended.failure.unwrap();
+    let failure = ended.failure.clone().unwrap();
     assert_eq!(failure.code, "spend_check_unavailable");
     assert_eq!(failure.retry_after_ms, Some(5000));
     let [usage] = <[_; 1]>::try_from(f.usage()).unwrap();
@@ -107,6 +108,17 @@ async fn spend_outage_call_ends_at_five_minutes_with_its_usage_and_one_hold() {
     assert!(budget.asked()[1..]
         .iter()
         .all(|request| request["hold_id"] == HOLD));
+    let answer = f
+        .calls
+        .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+        .await
+        .unwrap();
+    assert_eq!(answer.failure, ended.failure);
+    let event = crate::service::Handler::watch_answer(&watch, ended);
+    sample(
+        "call-ended-not-checked.json",
+        json!({"frame":"stream_data","event":event,"ended_answer":answer}),
+    );
     f.calls.shutdown().await;
 }
 

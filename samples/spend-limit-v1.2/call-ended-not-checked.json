@@ -1,0 +1,32 @@
+{
+  "ended_answer": {
+    "call_id": "invented-call",
+    "failure": {
+      "class": "transient",
+      "code": "spend_check_unavailable",
+      "message": "Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment.",
+      "retry_after_ms": 5000
+    },
+    "status": "ended"
+  },
+  "event": {
+    "at_ms": 301003,
+    "call_id": "invented-call",
+    "causes": [
+      {
+        "code": "spending_not_checked",
+        "group": "connection",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
+    "failure": {
+      "class": "transient",
+      "code": "spend_check_unavailable",
+      "message": "Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment.",
+      "retry_after_ms": 5000
+    },
+    "type": "ended"
+  },
+  "frame": "stream_data"
+}

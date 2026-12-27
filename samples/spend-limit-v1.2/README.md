@@ -8,12 +8,17 @@ Version 1.1 adds `reason` to every terminal detail, names the paying key in the
 questions to the Spending Tracker, and adds the samples about a key's limit and
 about totals that can't be read.
 
+Version 1.2 adds the three `…-not-checked.json` samples. The others are unchanged.
+
 | File | Exchange |
 | --- | --- |
 | `voice-message-refused.json` | A paid voice-message `media.submit` refused before admission. |
 | `voice-message-refused-unsynced.json` | The same request refused because the other computers' totals can't be read. |
 | `voice-message-key-limit.json` | `media.status` of a voice message that was accepted and then ended before it was sent, because the provider key that routing chose has reached its own limit. |
 | `voice-message-card.json` | The same request refused while a Locked approval card is open. |
+| `voice-message-not-checked.json` | The same request refused because the Spending Tracker, which knows of limits, gave no answer for a minute. |
+| `call-key-not-checked.json` | A `realtime.token` request refused for the same reason after ten seconds. |
+| `call-ended-not-checked.json` | The `ended` event and the ended answer of a GPT-Live call that went on for five minutes without an answer from the Spending Tracker. |
 | `call-key-refused.json` | A `realtime.token` request refused before Colliculus reads a vendor key. |
 | `dictation-ended.json` | Computer dictation's terminal answer with final text already heard and the limit in its failure. |
 | `dictation-ended-unsynced.json` | The same end because the other computers' totals can't be read. |
@@ -28,6 +33,9 @@ the Spending Tracker adds later. In the nested `detail.limit` the Tracker leaves
 `retry_after_ms` is a minute and not the end of the limit's period. A limit with
 `scope` `sign_in` belongs to one key, whose id is in `id`.
 
+`spend_check_unavailable` says that nobody could check, never that a limit was
+reached. It has no `limit`, is transient, and nothing was paid for the refused request.
+
 Money is in integer US nanodollars (decimal strings in terminal
 detail). An open card does not authorize spending. Retry the same initial
 request after approving it; live work interrupted mid-session has ended.
@@ -38,6 +46,6 @@ IDs with stable fixture values. Regenerate from the repository root:
 
 ```sh
 UPDATE_SPEND_LIMIT_SAMPLES=1 cargo test --locked --all-features spend_limit_sample
-(cd samples/spend-limit-v1.1 && shasum -a 256 README.md astro/* *.json > SHA256SUMS)
+(cd samples/spend-limit-v1.2 && shasum -a 256 README.md astro/* *.json > SHA256SUMS)
 cargo test --locked --all-features spend_limit_sample
 ```

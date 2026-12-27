@@ -1,0 +1,32 @@
+{
+  "answer": {
+    "code": "spend_check_unavailable",
+    "detail": {
+      "causes": [
+        {
+          "code": "spending_not_checked",
+          "group": "connection",
+          "started": "no"
+        }
+      ],
+      "class": "transient",
+      "retry_after_ms": 5000
+    },
+    "message": "Your spending limits can't be checked right now, because Spending Tracker isn't answering. Try again in a moment."
+  },
+  "frame": "error",
+  "request": {
+    "method": "realtime.token",
+    "params": {
+      "agent_id": "invented-agent",
+      "call_id": "invented-call",
+      "decision_id": "invented-decision",
+      "model": "gpt-live-1.2",
+      "offer_sdp": "v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n",
+      "protocols": [
+        "openai_live"
+      ],
+      "purpose": "voice_front"
+    }
+  }
+}
