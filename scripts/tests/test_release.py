@@ -214,6 +214,7 @@ esac
         self.assertEqual(list(manifest["stores"]), ["media.sqlite"])
         self.assertGreaterEqual(manifest["stores"]["media.sqlite"], 17)
         self.assertEqual(manifest["requires_core"], CORE)
+        self.assertEqual(manifest["restore"], {"how": "nothing"})
 
     def test_a_tag_accepts_only_the_finished_folder_of_its_commit(self):
         release = self.release()

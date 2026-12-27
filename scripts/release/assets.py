@@ -143,6 +143,9 @@ def release_manifest(revision):
     manifest = {
         "binaries": {BINARY: {"reports": revision}},
         "stores": json.loads(STORES.read_text(encoding="utf-8")),
+        # After a restore the module starts with an empty store, by design: what
+        # it holds is only short-lived media, and nothing of it is in a backup.
+        "restore": {"how": "nothing"},
         "requires_core": core_floor(),
     }
     return json.dumps(manifest, indent=2) + "\n"

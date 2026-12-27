@@ -35,7 +35,7 @@ cortexkit-agent-identity.workspace = true
 cortexkit-causes.workspace = true
 cortexkit-project-identity.workspace = true
 cortexkit-log.workspace = true
-cortexkit-doctor = "0.7.5"
+cortexkit-doctor = "0.7.7"
 cortexkit-store-types.workspace = true
 cortexkit-bus-client.workspace = true
 async-nats.workspace = true
@@ -75,7 +75,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 cortexkit-bus-naming.workspace = true
-cortexkit-doctor-conformance = "0.7.5"
+cortexkit-doctor-conformance = "0.7.7"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-media = { workspace = true, features = ["test-vectors"] }
 tracing-subscriber.workspace = true
