@@ -73,14 +73,17 @@ fn spend_limit() -> (Budget, Arc<ScriptedBudget>) {
         4_999_900_000,
         2_000_000_000_000,
     );
+    let pending = Verdict::Pending {
+        limit,
+        card_id: "example-card".into(),
+    };
     let owner = Arc::new(ScriptedBudget {
         verdicts: Mutex::new(
             [
                 Verdict::allow_with_hold("example-gemini-hold", 200_000),
-                Verdict::Pending {
-                    limit,
-                    card_id: "example-card".into(),
-                },
+                // For the next minute, and once more when the paid one ends.
+                pending.clone(),
+                pending,
             ]
             .into(),
         ),
@@ -942,10 +945,18 @@ async fn spend_limit_ended() -> Exchange {
     let subject = subject(Some(budget), 120_000).await;
     attach_setup(&subject).await;
     subject.open_watch(PRINCIPAL, CALL).await.unwrap();
-    subject.advance_clock(60_000).await.unwrap();
+    subject.advance_clock(30_000).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while owner.requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the next minute is asked for 30 seconds early");
+    subject.advance_clock(30_000).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if owner.requests.lock().unwrap().len() >= 2 {
+            if owner.requests.lock().unwrap().len() >= 3 {
                 let events = subject.poll_watch(PRINCIPAL, CALL).await.unwrap();
                 if let Some(event) = events
                     .into_iter()
@@ -964,7 +975,7 @@ async fn spend_limit_ended() -> Exchange {
         ended.failure.as_ref().map(|failure| failure.code.as_str()),
         Some("spend_limit_reached")
     );
-    assert_eq!(owner.requests.lock().unwrap().len(), 2);
+    assert_eq!(owner.requests.lock().unwrap().len(), 3);
     let sample = watch_sample("watch_ended_spend_limit_reached", ended);
     subject.shutdown().await.unwrap();
     sample
