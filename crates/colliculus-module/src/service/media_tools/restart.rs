@@ -86,6 +86,7 @@ pub(super) enum Child {
         wait_ms: u64,
     },
     Outcome(PositionOutcome),
+    Diagnosed(Code, super::store::FailureContext),
 }
 
 pub(super) fn failed(failure: &Failure) -> Child {
@@ -94,6 +95,27 @@ pub(super) fn failed(failure: &Failure) -> Child {
         detail.get(name).map(String::as_str)
     };
     let reason = detail("reason");
+    match (failure.code.as_str(), reason) {
+        ("spend_check_unavailable", Some("other_owner")) => {
+            return Child::Diagnosed(
+                Code::SpendCheckUnavailable,
+                super::store::FailureContext::BudgetOwnerChanged,
+            );
+        }
+        ("attempt_accounting_failed", _) if is_unsent(failure) => {
+            return Child::Outcome(PositionOutcome::Failed(Code::EngineFailed));
+        }
+        ("attempt_accounting_failed", Some("disk_full")) => {
+            return Child::Diagnosed(
+                Code::ResultNotSaved,
+                super::store::FailureContext::ResultDiskFull,
+            );
+        }
+        ("attempt_accounting_failed", _) => {
+            return Child::Outcome(PositionOutcome::Failed(Code::ResultNotSaved));
+        }
+        _ => {}
+    }
     let code = match (failure.code.as_str(), reason) {
         ("module_restarted", _) if is_not_started(failure) => Code::NotStarted,
         ("module_restarted", _) => Code::Interrupted,
@@ -118,6 +140,7 @@ pub(super) fn failed(failure: &Failure) -> Child {
         ("engine_unavailable", Some(UNCHECKED_REASON)) => Code::CatalogUnchecked,
         (code, _) => [
             Code::PriceChanged,
+            Code::DiskFull,
             Code::PriceUnknown,
             Code::CatalogWithdrawn,
             Code::CatalogUnchecked,
@@ -267,6 +290,10 @@ impl MediaTools {
                     Child::Recorded | Child::Done(_) | Child::Live(_) => continue,
                     Child::Unsubmitted | Child::Unsent { .. } => PositionOutcome::Failed(unsent),
                     Child::Outcome(outcome) => outcome,
+                    Child::Diagnosed(code, context) => {
+                        self.position_mut(task, index)?.failure_context = Some(context);
+                        PositionOutcome::Failed(code)
+                    }
                 };
                 self.record_outcome(task, index, outcome).await?;
             }

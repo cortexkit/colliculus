@@ -391,7 +391,7 @@ impl Bootstrap {
                 facts,
                 config: config.clone(),
             },
-            sets.declared(),
+            sets.clone(),
             budget.clone(),
             tracker,
         )?;
@@ -428,7 +428,8 @@ impl Bootstrap {
                         media_objects,
                     ),
                 )
-                .map_err(|code| internal_error(code.message()))?,
+                .map_err(|code| internal_error(code.message()))?
+                .with_engine_sets(sets.clone()),
             ))
         } else {
             handler

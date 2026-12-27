@@ -141,6 +141,7 @@ pub(in crate::service) struct MediaTools {
     pub(super) tasks: Tasks,
     pub(super) budget: Budget,
     pub(super) bindings: Arc<RwLock<Vec<EngineBinding>>>,
+    pub(super) sets: Option<Arc<crate::service::EngineSets>>,
     known_engines: Vec<Engine>,
     inventory: VaultInventory,
     pub(super) catalog: Arc<CatalogService>,
@@ -292,6 +293,7 @@ impl MediaTools {
             tasks: Tasks::new(inputs.store)?,
             budget: inputs.budget,
             bindings: inputs.bindings,
+            sets: None,
             known_engines: inputs.known_engines,
             inventory: inputs.inventory,
             catalog: inputs.catalog,
@@ -306,6 +308,14 @@ impl MediaTools {
             checking: Default::default(),
             looks: Default::default(),
         })
+    }
+
+    pub(in crate::service) fn with_engine_sets(
+        mut self,
+        sets: Arc<crate::service::EngineSets>,
+    ) -> Self {
+        self.sets = Some(sets);
+        self
     }
 
     /// How many orders of Fonsos are open. This never waits for the store.
@@ -596,7 +606,10 @@ impl MediaTools {
             effect_acknowledged: false,
             settled_at_ms: None,
             code: None,
-            run: Default::default(),
+            run: super::store::Run {
+                catalog_provider: Some(engine.provider),
+                ..Default::default()
+            },
         };
         // Keep cleanup from racing admission between the durable Checking row
         // and the decision about whether the task can become visible.
@@ -656,12 +669,15 @@ impl MediaTools {
                 task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
                 // The original Checking row also carries the request and retry
                 // deadline if the store cannot save this transition yet.
-                if let Err(code) = self.save_task(&mut task) {
+                if let Err(store_code) = self.save_task(&mut task) {
                     tracing::warn!(
                         task_id = task.id,
-                        code = code.as_str(),
+                        code = store_code.as_str(),
                         "media task reconciliation deferred"
                     );
+                    if store_code == Code::DiskFull {
+                        return Err(store_code.into());
+                    }
                 }
                 return Err(code.into());
             }
@@ -669,18 +685,21 @@ impl MediaTools {
         task.run.reconcile_until_ms = None;
         match self.tasks.save(&mut task) {
             Ok(true) => {}
-            _ => {
+            failed => {
                 self.abort(task).await;
-                return Err(Code::TaskUnavailable.into());
+                return Err(failed.err().unwrap_or(Code::TaskUnavailable).into());
             }
         }
-        if self
+        if let Err(code) = self
             .handoff(&mut task, visibility, card_capable, deadline, cancelled)
             .await
-            .is_err()
         {
             self.abort(task).await;
-            return Err(Code::TaskUnavailable.into());
+            return Err(if code == Code::DiskFull {
+                code.into()
+            } else {
+                Code::TaskUnavailable.into()
+            });
         }
         Ok(task.instant_reply())
     }

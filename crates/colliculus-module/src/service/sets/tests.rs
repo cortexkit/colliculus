@@ -551,7 +551,18 @@ impl Fixture {
         config: Config,
         engine: Arc<dyn colliculus_engines::engine::Engine>,
     ) -> Handler {
-        let services = crate::service::assembly::assemble_with_declared(
+        let services = self.services(&declared, peer, config, engine);
+        Handler::with_catalog(services, declared).with_engine_sets(self.sets.clone())
+    }
+
+    fn services(
+        &self,
+        declared: &EngineCatalog,
+        peer: RecordingRoutingPeer,
+        config: Config,
+        engine: Arc<dyn colliculus_engines::engine::Engine>,
+    ) -> crate::service::Services {
+        crate::service::assembly::assemble_with_declared(
             AssemblyInputs {
                 voice_front: None,
                 stream_engines: None,
@@ -571,10 +582,9 @@ impl Fixture {
                 facts: declared.facts.engines.clone(),
                 config,
             },
-            self.sets.declared(),
+            self.sets.clone(),
         )
-        .unwrap();
-        Handler::with_catalog(services, declared).with_engine_sets(self.sets.clone())
+        .unwrap()
     }
 }
 
@@ -1142,7 +1152,7 @@ fn submission(id: &str, row: &EngineRow) -> serde_json::Value {
         "bytes":wav.len(), "sha256":sha256(&wav), "data":STANDARD.encode(wav)}}})
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn media_submit_preserves_the_refusal_and_names_the_missing_credential() {
     use cortexkit_causes::{Causes, Value};
     use subc_client_rs::HandlerOutcome;
@@ -1169,10 +1179,10 @@ async fn media_submit_preserves_the_refusal_and_names_the_missing_credential() {
     assert_eq!(code, "unsupported");
     assert_eq!(detail["field"], "model");
     assert_eq!(detail["class"], "permanent");
-    assert!(detail.get("reason").is_none());
+    assert_eq!(detail["reason"], "keys_unread");
     assert_eq!(
         Causes::from_detail(&detail).unwrap().first().code,
-        "app_request_unusable"
+        "keys_unreadable"
     );
 
     let mut unusable = key("openai");
@@ -1195,6 +1205,156 @@ async fn media_submit_preserves_the_refusal_and_names_the_missing_credential() {
     let causes = Causes::from_detail(&detail).unwrap();
     assert_eq!(causes.first().code, "key_refused");
     assert_eq!(causes.first().values["provider"], Value::thing("openai"));
+
+    let mut scoped_elsewhere = key("openai");
+    scoped_elsewhere.hosts = Some(vec!["elsewhere.example".into()]);
+    f.keys(vec![scoped_elsewhere]);
+    assert!(f.sets.inventory.refresh(f.sets.vault.as_ref()).await);
+    f.catalog.refresh(row).await.unwrap();
+    let HandlerOutcome::ErrorWithDetail {
+        code: blocked_code,
+        message: blocked_message,
+        detail,
+    } = handler.request_as("direct", &body).await
+    else {
+        panic!("the model with the wrong credential scope must be refused")
+    };
+    assert_eq!((blocked_code, blocked_message), (code, message));
+    assert_eq!(detail["reason"], "credential_scope_mismatch");
+    assert_eq!(
+        Causes::from_detail(&detail).unwrap().first().code,
+        "key_not_for_this"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_requests_name_the_credential_problem_without_suggesting_the_wrong_fix() {
+    use crate::{
+        causes,
+        realtime::{Lane, TokenInput},
+    };
+    use cortexkit_role_media::{
+        realtime::{CallProtocol, RealtimePurpose, TokenRequest},
+        streams::StreamRequest,
+    };
+
+    for (model, protocol) in [
+        ("gpt-live-1.2", Some(CallProtocol::OpenAiLive)),
+        ("gemini-live-1", Some(CallProtocol::GeminiLive)),
+        ("gemini-live-duplex-1", Some(CallProtocol::GeminiLive)),
+        ("gpt-live-transcribe", None),
+    ] {
+        let row = compiled_rows()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.engine.model == model)
+            .unwrap();
+        let provider = row.engine.provider.clone();
+        let base = if provider == "google" {
+            "https://generativelanguage.googleapis.com"
+        } else {
+            "https://api.openai.com"
+        };
+        let catalog = CatalogEngine {
+            provider: provider.clone(),
+            model: model.into(),
+            wire_api: base.into(),
+            rate_keys: row.rate_keys.clone(),
+            url: base.into(),
+        };
+        let f = Fixture::from_catalog_fixture(vec![row.clone()], &[catalog]);
+        f.catalog.refresh(&row).await.unwrap();
+        let services = f.services(
+            &EngineCatalog::default(),
+            RecordingRoutingPeer::new(),
+            Config::default(),
+            Arc::new(ScriptedEngine::new()),
+        );
+        let lane = Lane::new(std::num::NonZeroUsize::new(1).unwrap());
+        for (usable, hosts, reason, cause) in [
+            (None, None, "keys_unread", "keys_unreadable"),
+            (
+                Some(true),
+                Some(vec!["elsewhere.example".into()]),
+                "credential_scope_mismatch",
+                "key_not_for_this",
+            ),
+            (Some(false), None, "credential_unavailable", "key_refused"),
+        ] {
+            if let Some(usable) = usable {
+                f.keys(vec![ListedKey {
+                    usable,
+                    hosts,
+                    ..key(&provider)
+                }]);
+                assert!(f.sets.inventory.refresh(f.sets.vault.as_ref()).await);
+            }
+            let failure = if let Some(protocol) = &protocol {
+                let mut request = TokenRequest::new(
+                    "invented-call".into(),
+                    "invented-agent".into(),
+                    RealtimePurpose::VoiceFront,
+                    model.into(),
+                    "invented-decision".into(),
+                )
+                .with_protocols(vec![protocol.clone()]);
+                if *protocol == CallProtocol::OpenAiLive {
+                    request = request
+                        .with_offer_sdp("v=0\r\no=- 1 2 IN IP4 192.0.2.10\r\ns=-\r\n".into());
+                }
+                services
+                    .calls
+                    .as_ref()
+                    .unwrap()
+                    .token_from_route(
+                        "direct",
+                        TokenInput {
+                            request,
+                            agent: colliculus_core::context::RegisteredAgent {
+                                agent_id: "invented-agent".into(),
+                                display_name: "Fixture".into(),
+                                workspace_id: None,
+                            },
+                            lane: lane.clone(),
+                            device: None,
+                            attribution: Default::default(),
+                            ttl_ms: Some(120_000),
+                            caller: None,
+                        },
+                    )
+                    .await
+                    .unwrap_err()
+            } else {
+                services
+                    .streams
+                    .as_ref()
+                    .unwrap()
+                    .open(
+                        "direct",
+                        StreamRequest::new(
+                            "invented-stream".into(),
+                            model.into(),
+                            "audio/L16;rate=24000;channels=1".into(),
+                        )
+                        .with_decision_id("invented-decision".into()),
+                        &lane,
+                        Default::default(),
+                    )
+                    .err()
+                    .expect("dictation must be refused before contacting the provider")
+            };
+            assert_eq!(failure.code, "engine_unavailable", "{model}: {failure:?}");
+            assert_eq!(failure.detail.members["reason"], reason, "{model}");
+            assert_eq!(
+                causes::for_refusal(&failure, causes::Context::default())
+                    .unwrap()
+                    .first()
+                    .code,
+                cause,
+                "{model}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -212,7 +212,36 @@ impl MediaTools {
         if self.tasks.switched_off(provider, &task.model)? {
             return Err(Code::EngineSwitchedOff);
         }
-        binding.ok_or(Code::PinUnavailable)
+        binding.ok_or_else(|| {
+            let reason = self.sets.as_ref().and_then(|sets| {
+                let provider = task
+                    .run
+                    .catalog_provider
+                    .as_deref()
+                    .unwrap_or(&task.provider);
+                let kind = task.kind.kind();
+                sets.unoffered_reason(&kind, &task.model, Some(provider))
+                    .or_else(|| {
+                        // Older orders did not store the catalog provider of OpenAI's platform account.
+                        (provider == "openai-platform")
+                            .then(|| sets.unoffered_reason(&kind, &task.model, Some("openai")))
+                            .flatten()
+                    })
+            });
+            if task.priced
+                && matches!(
+                    reason,
+                    Some((
+                        _,
+                        crate::vault::CREDENTIAL_UNAVAILABLE_REASON | "credential_scope_mismatch"
+                    ))
+                )
+            {
+                Code::KeyRefused
+            } else {
+                Code::PinUnavailable
+            }
+        })
     }
 
     fn check_send(&self, task: &Task) -> Result<EngineBinding, Code> {
@@ -319,6 +348,7 @@ impl MediaTools {
             .map(|_| Position {
                 client_job_id: Uuid::new_v4(),
                 outcome: None,
+                failure_context: None,
                 created: None,
                 delivery_retry: None,
                 delivery_failed_at_ms: None,
@@ -384,6 +414,9 @@ impl MediaTools {
         // The shortest pause that a position needs before its next try.
         let mut pause: Option<u64> = None;
         let mut wait = |ms: u64| pause = Some(pause.map_or(ms, |pause| pause.min(ms)));
+        let mut budget_owner_changed = task.positions().iter().any(|position| {
+            position.failure_context == Some(super::store::FailureContext::BudgetOwnerChanged)
+        });
         for (index, child) in lane.children(&task)?.into_iter().enumerate() {
             match child {
                 Child::Recorded => {}
@@ -392,9 +425,23 @@ impl MediaTools {
                 Child::Outcome(outcome) => {
                     self.record_outcome(&mut task, index, outcome).await?;
                 }
+                Child::Diagnosed(code, context) => {
+                    budget_owner_changed |=
+                        context == super::store::FailureContext::BudgetOwnerChanged;
+                    self.position_mut(&mut task, index)?.failure_context = Some(context);
+                    self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
+                        .await?;
+                }
                 Child::Unsent { code, wait_ms } => {
                     let again = self.clock.now_ms().saturating_add(wait_ms);
-                    if task.input.is_none() || again >= deadline {
+                    if budget_owner_changed {
+                        self.record_outcome(
+                            &mut task,
+                            index,
+                            PositionOutcome::Failed(Code::SpendCheckUnavailable),
+                        )
+                        .await?;
+                    } else if task.input.is_none() || again >= deadline {
                         self.record_outcome(&mut task, index, PositionOutcome::Failed(code))
                             .await?;
                     } else {
@@ -453,6 +500,18 @@ impl MediaTools {
                 }
             }
         }
+        if budget_owner_changed {
+            // The accepted order belongs to its original owner. Keep delivering
+            // results, but never start another position, even if that owner returns.
+            for index in unsubmitted.drain(..) {
+                self.record_outcome(
+                    &mut task,
+                    index,
+                    PositionOutcome::Failed(Code::SpendCheckUnavailable),
+                )
+                .await?;
+            }
+        }
         if let Some(pause) = pause {
             return self.schedule_run(&mut task, pause);
         }
@@ -499,7 +558,9 @@ impl MediaTools {
                 },
             }
         }
-        let (status, code) = if task.artifact_ids().is_empty() {
+        let (status, code) = if budget_owner_changed {
+            (Status::Failed, Some(Code::SpendCheckUnavailable))
+        } else if task.artifact_ids().is_empty() {
             let code = match task.positions().iter().find_map(|pos| pos.outcome.as_ref()) {
                 Some(PositionOutcome::Failed(code)) => Some(*code),
                 Some(PositionOutcome::SubmitRefused(_)) => None,
@@ -1970,6 +2031,140 @@ mod tests {
         assert!(Code::ALL
             .iter()
             .all(|code| !code.message().contains("pin ")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(feature = "test-fakes")]
+    async fn an_accepted_order_distinguishes_a_lost_key_from_a_missing_model() {
+        use crate::{
+            catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogValue},
+            peers::fake::{RecordingVault, VaultListReply},
+            service::{EngineSets, UnsupportedPublisher},
+            vault::{ListedKey, ScopedVault},
+        };
+
+        let f = Fixture::new();
+        let row = colliculus_engines::rows::compiled_rows()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.engine.kind == Kind::Image && !row.engine.local)
+            .unwrap();
+        let source = Arc::new(RecordingCatalog::default());
+        source.set(
+            &row.engine.provider,
+            &row.engine.model,
+            CatalogAnswer {
+                trust_id: None,
+                resolved_at_ms: Some(10),
+                value: CatalogValue::Entry(crate::catalog::CatalogEntry {
+                    pricing: Default::default(),
+                    price_states: row
+                        .rate_keys
+                        .iter()
+                        .map(|rate| (rate.clone(), "priced".into()))
+                        .collect(),
+                    decommissioned: false,
+                    wire_api: Some("https://provider.example".into()),
+                }),
+            },
+        );
+        let catalog = Arc::new(
+            CatalogService::new(
+                f.store.clone(),
+                source,
+                crate::catalog::fake::ScriptedTrust::verified(),
+            )
+            .with_rows(std::slice::from_ref(&row)),
+        );
+        catalog.refresh(&row).await.unwrap();
+        let vault = Arc::new(RecordingVault::new());
+        let scoped = Arc::new(ScopedVault::new(vault.clone()));
+        let sets = Arc::new(EngineSets::new(
+            vec![row.clone()],
+            scoped.clone(),
+            catalog,
+            Arc::new(UnsupportedPublisher),
+        ));
+        let tools = f.tools().with_engine_sets(sets.clone());
+        let mut task = f.seed(&tools, 1);
+        task.model = row.engine.model.clone();
+        task.run.catalog_provider = Some(row.engine.provider.clone());
+        task.priced = true;
+        let binding = EngineBinding {
+            engine: row.engine.clone(),
+            account_provider: task.provider.clone(),
+        };
+        *f.bindings.write().unwrap() = vec![binding];
+        assert!(tools.binding(&task).is_ok());
+        f.bindings.write().unwrap().clear();
+        assert_eq!(tools.binding(&task).err(), Some(Code::PinUnavailable));
+
+        for usable in [false, true] {
+            vault.script_list(vec![VaultListReply::Entries(vec![ListedKey {
+                credential_id: "invented-credential".into(),
+                provider_ids: vec![task.provider.clone()],
+                fusiform_provider_id: Some(row.engine.provider.clone()),
+                usable,
+                hosts: Some(vec!["elsewhere.example".into()]),
+            }])]);
+            assert!(sets.inventory.refresh(scoped.as_ref()).await);
+            assert_eq!(tools.binding(&task).err(), Some(Code::KeyRefused));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_result_that_cannot_be_saved_has_a_distinct_terminal_message() {
+        for (disk_full, unsent, expected_code, expected_message) in [
+            (false, false, "result_not_saved", "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. Ask before you try again."),
+            (true, false, "result_not_saved", "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again."),
+            (true, true, "engine_failed", "The media engine could not complete the request."),
+        ] {
+            let f = Fixture::new();
+            let tools = f.tools();
+            let task = f.seed(&tools, 1);
+            f.tick(&tools, 0).await;
+            let running = tools.tasks.get(&task.id).unwrap().unwrap();
+            let (job, _) = f.jobs.lookup_tool_job(running.positions()[0].client_job_id).unwrap().unwrap();
+            let mut failure = Failure::new("attempt_accounting_failed".into(), RefusalClass::Transient, "fixture failure".into());
+            if disk_full {
+                failure = failure.with_detail([("reason".into(), "disk_full".into())].into());
+            }
+            if unsent {
+                colliculus_core::jobs::mark_unsent(&mut failure);
+            }
+            f.jobs.finish(&job, Err(failure)).await.unwrap();
+            f.tick(&tools, 100).await;
+            let ended = tools.tasks.get(&task.id).unwrap().unwrap();
+            assert_eq!(ended.status, Status::Failed);
+            assert_eq!(ended.failure_reason(), Some((expected_code, expected_message)));
+        }
+        assert!(!Code::ResultNotSaved.retryable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_task_store_reports_disk_full_as_not_retryable() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        let store = f.store.lock().unwrap();
+        let db = store.connection();
+        db.execute_batch(
+            "CREATE TABLE fixture_pages (body BLOB);
+            CREATE TRIGGER consume_pages BEFORE INSERT ON media_tasks
+            BEGIN INSERT INTO fixture_pages VALUES (zeroblob(1048576)); END;",
+        )
+        .unwrap();
+        let pages: i64 = db
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        db.pragma_update(None, "max_page_count", pages).unwrap();
+        drop(store);
+        task.id = Uuid::new_v4().to_string();
+
+        let code = tools.tasks.insert(&task).unwrap_err();
+        assert_eq!(code.as_str(), "disk_full");
+        assert_eq!(code.message(), "The disk of this computer is full, so Voice and Media can't save anything. Ask the person to make room, then try again.");
+        assert!(!code.retryable());
     }
 
     #[tokio::test(start_paused = true)]

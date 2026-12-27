@@ -35,6 +35,7 @@ pub(in crate::realtime::calls::tests) struct Vendor {
     create_reply: Mutex<Option<CreateError>>,
     mint_reply: Mutex<Option<EngineFailure>>,
     pub(super) mint_lifetimes: Mutex<Vec<[u64; 3]>>,
+    pub(super) expect_initial_hold: AtomicBool,
     pub(super) hold_create: AtomicBool,
     pub(super) create_entered: Notify,
     pub(super) create_release: Notify,
@@ -73,7 +74,9 @@ impl GeminiLiveEngine for Vendor {
         assert_eq!(row.forks[0].target.session, "invented-head");
         assert_eq!(
             binding(&row).hold_id.as_ref().map(|hold| hold.id.as_str()),
-            Some(HOLD)
+            self.expect_initial_hold
+                .load(Ordering::SeqCst)
+                .then_some(HOLD)
         );
         assert!(binding(&row).interaction_id.is_none());
         assert!(binding(&row).passes.is_empty());
@@ -226,6 +229,7 @@ impl TokenFixture {
             create_reply: Mutex::default(),
             mint_reply: Mutex::default(),
             mint_lifetimes: Mutex::default(),
+            expect_initial_hold: true.into(),
             hold_create: false.into(),
             create_entered: Notify::new(),
             create_release: Notify::new(),

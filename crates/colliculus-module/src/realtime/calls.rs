@@ -58,6 +58,7 @@ pub struct Calls {
     #[cfg(feature = "test-fakes")]
     openai_live_injected: Option<Arc<dyn colliculus_engines::openai_live::OpenaiLiveEngine>>,
     inputs: StreamInputs,
+    sets: Option<Arc<crate::service::EngineSets>>,
     privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
     front: Option<VoiceFrontInputs>,
@@ -120,6 +121,7 @@ impl Calls {
             openai_live_injected: None,
             privacy: inputs.config.privacy.clone().into(),
             inputs,
+            sets: None,
             budget: Default::default(),
             front: None,
             store,
@@ -177,6 +179,31 @@ impl Calls {
     pub(crate) fn with_budget(mut self, budget: colliculus_core::budget::Budget) -> Self {
         self.budget = budget;
         self
+    }
+
+    pub(crate) fn with_engine_sets(mut self, sets: Arc<crate::service::EngineSets>) -> Self {
+        self.sets = Some(sets);
+        self
+    }
+
+    fn unoffered_refusal(&self, row: &colliculus_engines::rows::EngineRow) -> Refusal {
+        let reason = self
+            .sets
+            .as_ref()
+            .and_then(|sets| {
+                sets.unoffered_reason(
+                    &row.engine.kind,
+                    &row.engine.model,
+                    Some(&row.engine.provider),
+                )
+            })
+            .map_or("no_catalog", |(_, reason)| reason);
+        let mut refusal = tokens::availability(crate::vault::CREDENTIAL_UNAVAILABLE_REASON);
+        refusal
+            .detail
+            .members
+            .insert("reason".into(), reason.into());
+        refusal
     }
 
     /// Every protocol runs this for each token request, before a new call holds
@@ -466,6 +493,21 @@ fn storage() -> Refusal {
     error.code = "storage_unavailable".into();
     error.message = "storage unavailable".into();
     error
+}
+fn storage_failure(error: Refusal) -> cortexkit_role_media::errors::Failure {
+    let base = storage();
+    let mut failure =
+        cortexkit_role_media::errors::Failure::new(base.code, base.detail.class, base.message);
+    failure.retry_after_ms = base.detail.retry_after_ms;
+    if let Some(reason) = error
+        .detail
+        .members
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+    {
+        failure = failure.with_detail([("reason".into(), reason.into())].into());
+    }
+    failure
 }
 fn refusal(failure: cortexkit_role_media::errors::Failure) -> Refusal {
     let mut detail = RefusalDetail::new(failure.class);

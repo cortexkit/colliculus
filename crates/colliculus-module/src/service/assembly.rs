@@ -92,32 +92,41 @@ fn assemble_with_usage(
         inputs.facts.iter().cloned().map(Into::into).collect(),
     ));
     let budget = budget.with_keys(Arc::new(inputs.inventory.clone()));
-    assemble_services(inputs, declared, budget, usage).map(|(services, _)| services)
+    let mut sets = super::EngineSets::new(
+        inputs.rows.clone(),
+        inputs.vault.clone(),
+        inputs.catalog.clone(),
+        Arc::new(super::UnsupportedPublisher),
+    );
+    sets.inventory = inputs.inventory.clone();
+    assemble_services(inputs, declared, Arc::new(sets), budget, usage).map(|(services, _)| services)
 }
 
 #[cfg(all(test, feature = "test-fakes"))]
 pub(super) fn assemble_with_declared(
     inputs: AssemblyInputs,
-    declared: Arc<RwLock<Vec<EngineBinding>>>,
+    sets: Arc<super::EngineSets>,
 ) -> Result<Services, Refusal> {
     let usage = Usage::for_spending_tracker(inputs.store.clone());
-    assemble_services(inputs, declared, Budget::default(), usage).map(|(services, _)| services)
+    assemble_services(inputs, sets.declared(), sets, Budget::default(), usage)
+        .map(|(services, _)| services)
 }
 
 pub(super) fn assemble_with_image_lane(
     inputs: AssemblyInputs,
-    declared: Arc<RwLock<Vec<EngineBinding>>>,
+    sets: Arc<super::EngineSets>,
     budget: Budget,
     reader_presence: Arc<dyn UsageReaderPresence>,
 ) -> Result<(Services, super::image_tool::Lane), Refusal> {
     let usage =
         Usage::for_spending_tracker(inputs.store.clone()).with_reader_presence(reader_presence);
-    assemble_services(inputs, declared, budget, usage)
+    assemble_services(inputs, sets.declared(), sets, budget, usage)
 }
 
 fn assemble_services(
     inputs: AssemblyInputs,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
+    sets: Arc<super::EngineSets>,
     budget: Budget,
     usage: Usage,
 ) -> Result<(Services, super::image_tool::Lane), Refusal> {
@@ -151,6 +160,7 @@ fn assemble_services(
         config: config.clone(),
     })?
     .with_media_rules(media_rules.clone())
+    .with_engine_sets(sets.clone())
     .with_budget(budget.clone())
     .with_voice_front(voice_front);
     let calls = Arc::new(calls);
@@ -166,6 +176,7 @@ fn assemble_services(
             config: config.clone(),
         })
         .with_media_rules(media_rules.clone())
+        .with_engine_sets(sets)
         .with_budget(budget.clone())
         .with_adapters(stream_engines),
     );

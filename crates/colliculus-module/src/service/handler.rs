@@ -1313,13 +1313,18 @@ impl Handler {
                 && detail.get("field").and_then(Value::as_str) == Some("model")
                 && !detail.contains_key("reason")
             {
-                if let Some(provider) = self
+                if let Some((
+                    provider,
+                    reason @ (crate::vault::CREDENTIAL_UNAVAILABLE_REASON
+                    | "credential_scope_mismatch"
+                    | "keys_unread"),
+                )) = self
                     .0
                     .sets
                     .get()
-                    .and_then(|sets| sets.provider_without_usable_key(&kind, &model))
+                    .and_then(|sets| sets.unoffered_reason(&kind, &model, None))
                 {
-                    crate::vault::add_unavailable_reason(&mut refusal, provider);
+                    crate::vault::add_unavailable_reason(&mut refusal, provider, reason);
                 }
             }
             refusal

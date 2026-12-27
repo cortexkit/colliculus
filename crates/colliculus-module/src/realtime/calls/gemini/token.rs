@@ -144,7 +144,7 @@ impl Calls {
         if row.rate_keys.iter().any(|key| !entry.is_priced(key)) {
             return Err(tokens::availability("unpriced"));
         }
-        let declared = declared.ok_or_else(|| tokens::availability("credential_unavailable"))?;
+        let declared = declared.ok_or_else(|| self.unoffered_refusal(row))?;
         let base = entry
             .wire_api
             .clone()

@@ -307,6 +307,95 @@ async fn budget_owner_swap_order_paying_key_sends_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_order_stops_after_the_second_position_loses_its_budget_owner() {
+    let hold = || Reply::from(Verdict::allow_with_hold("order-hold", HOLD_ENDS_MS));
+    let mut f = remote_answering(
+        Kind::Image,
+        "image/png",
+        "rate.output_image.per_image",
+        vec![hold(), hold(), hold()],
+    );
+    f.fake.several_keys.store(true, Ordering::SeqCst);
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1sAAAAASUVORK5CYII=").unwrap();
+    let output = JobOutput::Image(ImageOutput::new(vec![media("image/png", &png)]));
+    let paid = attach_paid_lane(&mut f, output).await;
+    let (error, reply) = f
+        .head(
+            "media",
+            json!({"action":"generate","kind":"image","provider":PROVIDER,"model":MODEL,
+        "prompt":"Three sketches","size":"512x512","count":3}),
+        )
+        .await;
+    assert_eq!(error, None, "{reply}");
+    let task = reply["task_id"].as_str().unwrap().to_owned();
+    let settle = || async {
+        tokio::time::timeout(Duration::from_secs(5), paid.jobs.settle())
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    f.tick(0).await;
+    settle().await;
+    assert_eq!(paid.sent.load(Ordering::SeqCst), 1);
+
+    *f.fake.budget_owner.lock().unwrap() = "replacement-tracker";
+    // This turn delivers the first image, then starts the second job's key check.
+    f.tick(100).await;
+    settle().await;
+    assert_eq!(paid.sent.load(Ordering::SeqCst), 1);
+    *f.fake.budget_owner.lock().unwrap() = colliculus_core::budget::LEGACY_OWNER;
+    f.tick(200).await;
+    settle().await;
+    f.tick(300).await;
+
+    let (_, status) = f
+        .head("media", json!({"action":"status","task_id":task}))
+        .await;
+    assert_eq!(status["status"], "failed", "{status}");
+    assert_eq!(status["code"], "spend_check_unavailable");
+    assert_eq!(status["artifact_ids"], json!(["art_0000000000000001"]));
+    let row = record(&f.fake.store, &task).unwrap();
+    let positions = row["checked"]["positions"].as_array().unwrap();
+    for position in &positions[1..] {
+        assert_eq!(position["outcome"]["failed"], "spend_check_unavailable");
+    }
+    assert_eq!(paid.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_from_the_paying_key_check_is_withdrawn_without_retrying_the_position() {
+    let hold = Verdict::allow_with_hold("order-hold", HOLD_ENDS_MS);
+    let later_card = filed(ask("later-card"), "el_later");
+    let order = Order::start(vec![hold.into(), later_card]).await;
+    let status = order.step(0).await;
+    assert_eq!(status["status"], "failed", "{status}");
+    assert_eq!(status["code"], "spend_check_unavailable");
+    assert_eq!(order.sent(), 0);
+    let withdraw = format!("withdraw:{}", order.task);
+    assert_eq!(
+        order
+            .f
+            .events()
+            .iter()
+            .filter(|event| **event == withdraw)
+            .count(),
+        1
+    );
+    order.step(30_000).await;
+    order.assert_asked(2, 1);
+    assert_eq!(
+        order
+            .f
+            .events()
+            .iter()
+            .filter(|event| **event == withdraw)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_order_sends_nothing_until_the_question_about_its_key_is_answered() {
     let approved = || Reply::from(Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS));
     let order = Order::start(vec![approved(), Reply::Absent, approved()]).await;

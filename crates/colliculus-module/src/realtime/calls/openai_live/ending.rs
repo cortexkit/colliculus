@@ -59,11 +59,7 @@ pub(super) enum EndCause {
 
 impl EndCause {
     pub(super) fn storage(error: Refusal) -> Self {
-        let mut failure = failure_of(storage());
-        if let Some(reason) = error.detail.members.get("reason").and_then(Value::as_str) {
-            failure = failure.with_detail([("reason".into(), reason.into())].into());
-        }
-        Self::Storage(failure)
+        Self::Storage(super::super::storage_failure(error))
     }
 
     /// Voice and Media ended the call, so the phone may not know yet.

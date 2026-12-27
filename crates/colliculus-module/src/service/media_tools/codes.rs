@@ -40,12 +40,14 @@ codes! {
     SpendRefused => ("spend_refused", budget::REFUSED_SENTENCE, false),
     Declined => ("declined", "The media request was declined.", false),
     TaskUnavailable => ("task_unavailable", "The media task could not be opened.", true),
+    DiskFull => ("disk_full", "The disk of this computer is full, so Voice and Media can't save anything. Ask the person to make room, then try again.", false),
     ApprovalExpired => ("approval_expired", "The media approval expired.", false),
     PinUnavailable => ("pin_unavailable", "This model isn't available right now. List the models and choose another.", false),
     PriceChanged => ("price_changed", "The price increased after approval.", false),
     DeadlineExceeded => ("deadline_exceeded", "The media task ran out of time.", false),
     ScopeUnavailable => ("scope_unavailable", "The Fonso session is unavailable.", false),
     EngineFailed => ("engine_failed", "The media engine could not complete the request.", false),
+    ResultNotSaved => ("result_not_saved", "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. Ask before you try again.", false),
     Interrupted => ("interrupted", "Voice and Media restarted or stopped while the provider was making this. The provider may still charge for it. Ask before you try again.", false),
     NotStarted => ("ended_before_start", "Voice and Media was updated or restarted before this began. Nothing was spent. Ask again.", false),
     ModelWithdrawn => ("model_withdrawn", "This model isn't offered any more. List the models and choose another.", false),
@@ -98,7 +100,9 @@ impl Code {
     /// sent is made again after a pause.
     pub(super) fn failure(self, class: RefusalClass) -> Failure {
         let failure = Failure::new(self.as_str().into(), class, self.message().into());
-        if matches!(self, Self::SpendCheckUnavailable | Self::SpendingUnsettled) {
+        if failure.class == RefusalClass::Transient
+            && matches!(self, Self::SpendCheckUnavailable | Self::SpendingUnsettled)
+        {
             failure.with_retry_after_ms(budget::CHECK_RETRY_MS)
         } else {
             failure

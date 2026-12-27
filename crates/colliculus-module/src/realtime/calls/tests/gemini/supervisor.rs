@@ -130,6 +130,36 @@ impl GeminiLiveEngine for CountRevokes {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gemini_ends_if_it_cannot_store_the_first_hold_of_a_running_call() {
+    let f = TokenFixture::new(1, BudgetFake::new([Verdict::allow(), allow()]));
+    f.vendor.expect_initial_hold.store(false, Ordering::SeqCst);
+    let pass = f.token(request()).await.unwrap();
+    let mut watch = attach(&f, &pass).await;
+    assert!(binding(&f.vendor.row()).hold_id.is_none());
+    // Break the progress update, but leave the terminal transaction writable.
+    f.f.calls
+        .inputs
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_hold BEFORE UPDATE OF body ON realtime_records
+         WHEN json_extract(NEW.body, '$.terminal') = 0
+         BEGIN SELECT RAISE(FAIL, 'fixture failure'); END;",
+        )
+        .unwrap();
+
+    tick(&f, NOW + 60_000).await;
+    let failure = closed(&mut watch).await.failure.unwrap();
+    assert_eq!(failure.code, "storage_unavailable");
+    assert_eq!(end(&f).await.failure.unwrap().code, failure.code);
+    assert_eq!(f.token(request()).await.unwrap_err().code, "call_id_reuse");
+    torn_down(&f).await;
+    f.f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat() {
     for model in LiveModel::ALL {
         gemini_lapses_at_lease_not_pass_or_report_silence_and_extends_budget_without_a_repeat_on(

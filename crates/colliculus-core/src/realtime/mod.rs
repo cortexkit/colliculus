@@ -451,12 +451,15 @@ pub struct GeminiVoiceCleanup {
     pub transcript_target: Option<crate::context::HeadSession>,
 }
 
+#[derive(Clone)]
 pub enum GeminiEnd<'a> {
     Phone(&'a CallEndedRequest),
     /// The routing admission ran out before a repeat of the token request renewed it.
     /// Without a failure if nobody asked for that.
     Lapse(Option<Failure>),
     SpendLimit(Failure),
+    /// Spending can no longer be tracked because a progress write failed.
+    Storage(Failure),
     /// Model Catalog withdrew the data the call was opened with.
     CatalogWithdrawn(Failure),
     /// Nobody has said anything for a long time.

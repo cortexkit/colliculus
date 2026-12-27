@@ -22,9 +22,9 @@ pub use source::{
 
 pub(crate) const CREDENTIAL_UNAVAILABLE_REASON: &str = "credential_unavailable";
 
-pub(crate) fn add_unavailable_reason(refusal: &mut Refusal, provider: &str) {
+pub(crate) fn add_unavailable_reason(refusal: &mut Refusal, provider: &str, reason: &str) {
     let detail = &mut refusal.detail.members;
-    detail.insert("reason".into(), CREDENTIAL_UNAVAILABLE_REASON.into());
+    detail.insert("reason".into(), reason.into());
     detail.insert("provider".into(), provider.into());
 }
 

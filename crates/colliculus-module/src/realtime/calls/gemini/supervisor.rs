@@ -222,7 +222,7 @@ impl Calls {
                     continue;
                 }
             }
-            match hold.extend(now).await {
+            let end = match hold.extend(now).await {
                 Ok(budget_id) => {
                     let budget_id = budget_id.map(str::to_owned);
                     let hold_id = hold.take_hold();
@@ -235,28 +235,29 @@ impl Calls {
                         ) {
                             if let Some(hold_id) = hold_id {
                                 let _ = self.budget.release(&hold_id).await;
-                                return;
                             }
                             if error.code == "call_id_reuse" {
                                 return;
                             }
+                            Some(GeminiEnd::Storage(super::super::storage_failure(error)))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
                 }
-                Err(limit) => {
-                    drop(guard);
-                    let failure = budget::failure(&limit, self.now());
-                    while self
-                        .commit_gemini_end(record, GeminiEnd::SpendLimit(failure.clone()))
-                        .is_err()
-                    {
-                        tokio::select! {
-                            _ = live.stopped() => return,
-                            _ = tokio::time::sleep(STORE_RETRY) => {},
-                        }
+                Err(limit) => Some(GeminiEnd::SpendLimit(budget::failure(&limit, self.now()))),
+            };
+            if let Some(end) = end {
+                drop(guard);
+                while self.commit_gemini_end(record, end.clone()).is_err() {
+                    tokio::select! {
+                        _ = live.stopped() => return,
+                        _ = tokio::time::sleep(STORE_RETRY) => {},
                     }
-                    return;
                 }
+                return;
             }
         }
     }

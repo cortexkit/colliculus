@@ -302,30 +302,43 @@ impl EngineSets {
         self.snapshot_with(&inventory)
     }
 
-    pub(super) fn provider_without_usable_key(&self, kind: &Kind, model: &str) -> Option<&str> {
-        if !crate::describe::serves_kind(kind) {
-            return None;
-        }
-        let mut rows = self
-            .rows
-            .iter()
-            .filter(|row| row.engine.kind == *kind && row.engine.model == model);
+    /// Explain an omitted binding using the same exclusions reported in health.
+    pub(crate) fn unoffered_reason(
+        &self,
+        kind: &Kind,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Option<(&str, &'static str)> {
+        let mut rows = self.rows.iter().filter(|row| {
+            row.engine.kind == *kind
+                && row.engine.model == model
+                && provider.is_none_or(|provider| row.engine.provider == provider)
+        });
         let row = rows.next()?;
         // A submit has no provider field. Don't attribute a refusal to one
         // provider when more than one has a model of that name and kind.
-        if row.engine.local
-            || rows.next().is_some()
-            || trust_reason(&self.catalog.trust()).is_some()
-        {
+        if rows.next().is_some() {
             return None;
         }
         let provider = row.engine.provider.as_str();
-        let inventory = self.inventory.snapshot();
-        matches!(
-            inventory.provider_keys(provider),
-            ProviderKeys::None | ProviderKeys::Unusable(_)
-        )
-        .then_some(provider)
+        let id = format!("{provider}/{model}");
+        let snapshot = self.snapshot().ok()?;
+        let (_, reason) = snapshot
+            .unavailable
+            .into_iter()
+            .find(|(engine, _)| engine == &id)?;
+        let reason = match reason {
+            KEYS_UNREAD => "keys_unread",
+            NO_ACTIVE_KEY | UNUSABLE_KEY => crate::vault::CREDENTIAL_UNAVAILABLE_REASON,
+            KEY_HOST_MISMATCH => "credential_scope_mismatch",
+            SWITCHED_OFF => colliculus_core::usage::trials::SWITCHED_OFF_REASON,
+            WITHDRAWN => crate::catalog::WITHDRAWN_REASON,
+            TRUST_UNKNOWN => crate::catalog::UNCHECKED_REASON,
+            UNPRICED => "unpriced",
+            "decommissioned" => "decommissioned",
+            _ => "no_catalog",
+        };
+        Some((provider, reason))
     }
 
     fn snapshot_with(&self, inventory: &InventorySnapshot) -> Result<EngineSetSnapshot, Refusal> {
@@ -370,9 +383,9 @@ impl EngineSets {
                 continue;
             }
             let reason = match inventory.provider_keys(&row.engine.provider) {
-                ProviderKeys::Unread => Some("vault key list not read yet"),
-                ProviderKeys::None => Some("no active key mapped to this provider"),
-                ProviderKeys::Unusable(_) => Some("its key needs a new sign-in, or was refused"),
+                ProviderKeys::Unread => Some(KEYS_UNREAD),
+                ProviderKeys::None => Some(NO_ACTIVE_KEY),
+                ProviderKeys::Unusable(_) => Some(UNUSABLE_KEY),
                 ProviderKeys::Usable => None,
             };
             if let Some(reason) = reason {
@@ -425,7 +438,7 @@ impl EngineSets {
                 });
             }
             if !missing.is_empty() {
-                skip("a rate key is unpriced");
+                skip(UNPRICED);
                 continue;
             }
             let Some(base) = entry.wire_api else {
@@ -460,7 +473,7 @@ impl EngineSets {
                     untried.push(id);
                 }
             } else {
-                skip("no key allows the wire.api host");
+                skip(KEY_HOST_MISMATCH);
             }
         }
         let Offer {
@@ -683,6 +696,11 @@ async fn local_change(changes: &mut Option<tokio::sync::watch::Receiver<()>>) {
 /// Why an engine isn't offered whose replies this version can't read.
 pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and nothing on this computer shows that it ever gave a result; it is off for a day, or until Voice and Media is updated";
 const NO_HTTPS_ADDRESS: &str = "catalog serves no https wire.api";
+const KEYS_UNREAD: &str = "vault key list not read yet";
+const NO_ACTIVE_KEY: &str = "no active key mapped to this provider";
+const UNUSABLE_KEY: &str = "its key needs a new sign-in, or was refused";
+const KEY_HOST_MISMATCH: &str = "no key allows the wire.api host";
+const UNPRICED: &str = "a rate key is unpriced";
 const WITHDRAWN: &str = "model catalog withdrawn";
 const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
 

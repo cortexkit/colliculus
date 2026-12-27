@@ -6,7 +6,7 @@ use std::{
 use colliculus_core::{
     budget::Hold,
     jobs::JobReaders,
-    store::{Migration, Store, Void},
+    store::{sqlite_refusal, Migration, Store, Void},
     usage::trials,
 };
 use cortexkit_role_budget::VerdictRequest;
@@ -118,6 +118,9 @@ pub(super) struct Task {
 #[serde(default)]
 pub(super) struct Run {
     pub checked: Option<Checked>,
+    /// The catalog provider may differ from the routing account selected for the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_provider: Option<String>,
     pub cancel_decided: bool,
     pub gone: bool,
     pub effect_abandoned: bool,
@@ -147,6 +150,8 @@ pub(super) struct Checked {
 pub(super) struct Position {
     pub client_job_id: uuid::Uuid,
     pub outcome: Option<PositionOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_context: Option<FailureContext>,
     pub created: Option<String>,
     #[serde(default)]
     pub delivery_retry: Option<Code>,
@@ -168,6 +173,15 @@ pub(super) enum PositionOutcome {
     Failed(Code),
     SubmitRefused(String),
     Cancelled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FailureContext {
+    BudgetOwnerChanged,
+    ResultDiskFull,
+    #[serde(other)]
+    Unknown,
 }
 
 impl Task {
@@ -234,7 +248,14 @@ impl Task {
         self.positions()
             .iter()
             .filter_map(|pos| match &pos.outcome {
-                Some(PositionOutcome::Failed(code)) => Some((code.as_str(), code.message())),
+                Some(PositionOutcome::Failed(code)) => Some((
+                    code.as_str(),
+                    if *code == Code::ResultNotSaved && pos.failure_context == Some(FailureContext::ResultDiskFull) {
+                        "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again."
+                    } else {
+                        Code::ResultNotSaved.message()
+                    },
+                )),
                 Some(PositionOutcome::SubmitRefused(code)) => {
                     let known = Code::known(code).unwrap_or(Code::EngineFailed);
                     Some((code.as_str(), known.message()))
@@ -248,6 +269,7 @@ impl Task {
 
     pub fn failure_reason(&self) -> Option<(&str, &str)> {
         self.code
+            .filter(|code| *code != Code::ResultNotSaved)
             .map(|code| (code.as_str(), code.message()))
             .or_else(|| {
                 (self.status == Status::Failed)
@@ -347,6 +369,23 @@ pub(super) struct Unreadable;
 
 type Row = (String, Result<Task, Unreadable>);
 
+fn store_error(error: rusqlite::Error) -> Code {
+    let refusal = Refusal::new(
+        Code::TaskUnavailable.as_str().into(),
+        Code::TaskUnavailable.message().into(),
+        RefusalDetail::new(RefusalClass::Transient),
+    );
+    match sqlite_refusal(refusal, &error)
+        .detail
+        .members
+        .get("reason")
+        .and_then(Value::as_str)
+    {
+        Some("disk_full") => Code::DiskFull,
+        _ => Code::TaskUnavailable,
+    }
+}
+
 const DUE: &str = "SELECT id FROM media_tasks INDEXED BY media_tasks_due
     WHERE due_at_ms <= ?1 ORDER BY due_at_ms, id";
 const NEXT_DUE: &str = "SELECT due_at_ms, id FROM media_tasks INDEXED BY media_tasks_due
@@ -366,7 +405,7 @@ impl Tasks {
             .lock()
             .map_err(|_| Code::TaskUnavailable)?
             .migrate(MIGRATIONS)
-            .map_err(|_| Code::TaskUnavailable)?;
+            .map_err(store_error)?;
         let tasks = Self {
             store,
             open: Arc::default(),
@@ -407,7 +446,7 @@ impl Tasks {
                 "INSERT INTO media_tasks (id, revision, record) VALUES (?1, 0, ?2)",
                 (&task.id, record),
             )
-            .map_err(|_| Code::TaskUnavailable)?;
+            .map_err(store_error)?;
         self.note(task);
         Ok(())
     }
@@ -419,7 +458,7 @@ impl Tasks {
         let changed = store.connection().execute(
             "UPDATE media_tasks SET revision = revision + 1, record = ?1 WHERE id = ?2 AND revision = ?3",
             (record, &task.id, task.revision),
-        ).map_err(|_| Code::TaskUnavailable)?;
+        ).map_err(store_error)?;
         if changed == 1 {
             task.revision += 1;
             self.note(task);
@@ -435,7 +474,7 @@ impl Tasks {
                 "DELETE FROM media_tasks WHERE id = ?1 AND revision = ?2",
                 (&task.id, task.revision),
             )
-            .map_err(|_| Code::TaskUnavailable)?;
+            .map_err(store_error)?;
         if count == 1 {
             self.open_ids().remove(&task.id);
         }
@@ -482,7 +521,7 @@ impl Tasks {
 
     /// The tasks whose stored time has come, without reading their records.
     pub fn due(&self, now_ms: u64) -> Result<Vec<String>, Code> {
-        let error = |_| Code::TaskUnavailable;
+        let error = store_error;
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(DUE).map_err(error)?;
         let ids = statement
@@ -495,7 +534,7 @@ impl Tasks {
     /// The earliest stored time at which a task has to be looked at. `not_before`
     /// names the time until which a task is left alone in any case.
     pub fn next_due(&self, not_before: impl Fn(&str) -> u64) -> Result<Option<u64>, Code> {
-        let error = |_| Code::TaskUnavailable;
+        let error = store_error;
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(NEXT_DUE).map_err(error)?;
         let mut rows = statement.query([NEVER as i64]).map_err(error)?;
@@ -517,7 +556,7 @@ impl Tasks {
     /// provider this asks for any engine of that model.
     pub fn switched_off(&self, provider: Option<&str>, model: &str) -> Result<bool, Code> {
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
-        trials::switched_off(store.connection(), provider, model).map_err(|_| Code::TaskUnavailable)
+        trials::switched_off(store.connection(), provider, model).map_err(store_error)
     }
 
     /// Whether everything unfinished in this store has to end, and why.
@@ -526,11 +565,11 @@ impl Tasks {
             .lock()
             .map_err(|_| Code::TaskUnavailable)?
             .unfinished_is_void()
-            .map_err(|_| Code::TaskUnavailable)
+            .map_err(store_error)
     }
 
     fn read(&self, query: &str, params: impl Params) -> Result<Vec<Row>, Code> {
-        let error = |_| Code::TaskUnavailable;
+        let error = store_error;
         let store = self.store.lock().map_err(|_| Code::TaskUnavailable)?;
         let mut statement = store.connection().prepare_cached(query).map_err(error)?;
         let rows = statement

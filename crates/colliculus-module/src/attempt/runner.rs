@@ -983,7 +983,7 @@ impl AttemptRunner {
                 slot.take();
             }
         }
-        let tool = {
+        let (tool, sent) = {
             let mut pending = self.pending.lock().unwrap();
             let value = pending.get_mut(&job.job_id).unwrap();
             let tool = value.tool.is_some();
@@ -1001,7 +1001,7 @@ impl AttemptRunner {
                 }
             }
             value.outcome = Some(result.clone());
-            tool
+            (tool, value.sent)
         };
         if let Err(error) = self.complete(&job.job_id, false).await {
             // While the program stops, nothing is decided: the next start goes on with
@@ -1021,6 +1021,9 @@ impl AttemptRunner {
                     .and_then(serde_json::Value::as_str)
                 {
                     failure = failure.with_detail([("reason".into(), reason.into())].into());
+                }
+                if !sent || job.engine.local {
+                    mark_unsent(&mut failure);
                 }
                 return Err(failure);
             }

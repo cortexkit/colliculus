@@ -74,6 +74,7 @@ pub struct Streams {
         std::collections::BTreeMap<colliculus_engines::rows::EngineKey, Arc<dyn StreamEngine>>,
     >,
     inputs: StreamInputs,
+    sets: Option<Arc<crate::service::EngineSets>>,
     privacy: MediaRules,
     budget: colliculus_core::budget::Budget,
     store: RealtimeStore,
@@ -135,6 +136,11 @@ impl Streams {
         self
     }
 
+    pub(crate) fn with_engine_sets(mut self, sets: Arc<crate::service::EngineSets>) -> Self {
+        self.sets = Some(sets);
+        self
+    }
+
     pub(crate) fn with_media_rules(mut self, rules: MediaRules) -> Self {
         self.privacy = rules;
         self
@@ -164,6 +170,7 @@ impl Streams {
             store: RealtimeStore::new(inputs.store.clone()),
             privacy: inputs.config.privacy.clone().into(),
             inputs,
+            sets: None,
             live: Mutex::default(),
             pending: Mutex::default(),
             tasks: Mutex::default(),
@@ -274,8 +281,19 @@ impl Streams {
             return Err(engine_unavailable("unpriced"));
         }
         let binding = declared.ok_or_else(|| {
+            let reason = self
+                .sets
+                .as_ref()
+                .and_then(|sets| {
+                    sets.unoffered_reason(
+                        &row.engine.kind,
+                        &row.engine.model,
+                        Some(&row.engine.provider),
+                    )
+                })
+                .map_or("no_catalog", |(_, reason)| reason);
             let mut refusal = engine_unavailable(crate::vault::CREDENTIAL_UNAVAILABLE_REASON);
-            crate::vault::add_unavailable_reason(&mut refusal, &row.engine.provider);
+            crate::vault::add_unavailable_reason(&mut refusal, &row.engine.provider, reason);
             refusal
         })?;
         let budget_cost = crate::budget::dictation_minute(&entry);

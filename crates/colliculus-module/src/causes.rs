@@ -177,8 +177,10 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
             "engine_unavailable" | "unsupported",
             Some(crate::vault::CREDENTIAL_UNAVAILABLE_REASON),
         ) => "key_refused",
-        ("credential_scope_mismatch", _) => "key_not_for_this",
-        ("credential_unavailable", _) => "keys_unreadable",
+        ("engine_unavailable" | "unsupported", Some("credential_scope_mismatch"))
+        | ("credential_scope_mismatch", _) => "key_not_for_this",
+        ("engine_unavailable" | "unsupported", Some("keys_unread"))
+        | ("credential_unavailable", _) => "keys_unreadable",
         ("vendor_billing", _) => "provider_credit_used_up",
         ("vendor_rate_limited", _) => "provider_limit_reached",
         ("vendor_refused", _) => "provider_refused",

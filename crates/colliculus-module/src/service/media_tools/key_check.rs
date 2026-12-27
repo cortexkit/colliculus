@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use colliculus_core::{
-    budget::{Budget, Hold},
+    budget::{Budget, Hold, OwnedId, Unanswered},
     jobs::KeyCheck,
 };
 use cortexkit_role_budget::VerdictRequest;
@@ -92,28 +92,57 @@ impl KeyCheck for TaskKeyCheck {
         let hold = self
             .tasks
             .get(&self.task_id)
-            .map_err(|code| code.failure(RefusalClass::Transient))?
+            .map_err(|code| {
+                code.failure(if code == Code::DiskFull {
+                    RefusalClass::Permanent
+                } else {
+                    RefusalClass::Transient
+                })
+            })?
             .and_then(|task| task.hold_id);
         let expected_owner = hold.as_ref().map(|hold| hold.owner.as_str());
-        let answer = Answer::from(
-            self.budget
-                .media_verdict_until(request, expected_owner, until)
-                .await,
-        );
-        let kept = match answer {
-            Answer::Allow(Some(hold), expires_at_ms) => self.keep(hold, expires_at_ms).await,
-            Answer::Allow(..) => Ok(()),
+        let answer = self
+            .budget
+            .media_verdict_until(request, expected_owner, until)
+            .await;
+        if matches!(answer, Err(Unanswered::OtherOwner)) {
+            let failure = Code::SpendCheckUnavailable.failure(RefusalClass::Permanent);
+            return Err(failure
+                .with_detail([("reason".into(), Unanswered::OtherOwner.reason().into())].into()));
+        }
+        match Answer::from(answer) {
+            Answer::Allow(Some(hold), expires_at_ms) => {
+                self.keep(hold, expires_at_ms).await.map_err(|code| {
+                    if code == Code::DiskFull {
+                        code.failure(RefusalClass::Permanent)
+                    } else {
+                        Code::SpendCheckUnavailable.failure(RefusalClass::Transient)
+                    }
+                })?
+            }
+            Answer::Allow(..) => {}
             Answer::Fail(Code::SpendingUnsettled) => {
                 // This question reuses the task's request ID: the task releases any hold it
                 // already knows, and a new hold from a lost reply expires at the Tracker.
                 return Err(Code::SpendingUnsettled.failure(RefusalClass::Transient));
             }
             Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),
-            Answer::Wait { .. } | Answer::Unknown => Err(Code::SpendCheckUnavailable),
-        };
-        // Nothing of a Fonso's order is sent without an answer. The task makes this
-        // job again after a pause, for as long as it has time.
-        kept.map_err(|_| Code::SpendCheckUnavailable.failure(RefusalClass::Transient))?;
+            Answer::Wait { owner, .. } => {
+                // The person can only approve an order while it is waiting, not after it starts.
+                let _ = self
+                    .budget
+                    .withdraw(&OwnedId {
+                        owner,
+                        id: self.request.request_id.clone(),
+                    })
+                    .await;
+                return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Permanent));
+            }
+            Answer::Unknown => {
+                // The task can try the position again without having sent anything.
+                return Err(Code::SpendCheckUnavailable.failure(RefusalClass::Transient));
+            }
+        }
         Ok(true)
     }
 }
