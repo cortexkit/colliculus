@@ -82,6 +82,8 @@ impl KeyCheck for TaskKeyCheck {
             }
             Answer::Allow(..) => Ok(()),
             Answer::Fail(Code::SpendingUnsettled) => {
+                // This question reuses the task's request ID: the task releases any hold it
+                // already knows, and a new hold from a lost reply expires at the Tracker.
                 return Err(Code::SpendingUnsettled.failure(RefusalClass::Transient));
             }
             Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),

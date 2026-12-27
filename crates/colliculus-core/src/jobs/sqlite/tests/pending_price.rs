@@ -15,6 +15,9 @@ struct OpenCard {
     price: Mutex<Option<u64>>,
     approved: AtomicBool,
     silent: AtomicBool,
+    hold_approval: AtomicBool,
+    approval_entered: tokio::sync::Notify,
+    approval_answer: tokio::sync::Notify,
 }
 
 impl OpenCard {
@@ -42,19 +45,33 @@ impl OpenCard {
         assert!(asked.iter().all(|(id, _)| *id == asked[0].0));
         asked.iter().map(|(_, estimate)| *estimate).collect()
     }
+
+    async fn allow_through(
+        &self,
+        answer: Result<Verdict, budget::Unanswered>,
+    ) -> Result<Verdict, budget::Unanswered> {
+        if matches!(answer, Ok(Verdict::Allow { .. })) && self.hold_approval.load(Ordering::SeqCst)
+        {
+            self.approval_entered.notify_one();
+            self.approval_answer.notified().await;
+        }
+        answer
+    }
 }
 
 #[async_trait]
 impl budget::Owner for OpenCard {
     async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, budget::Unanswered> {
-        self.answer(request.request_id, Some(request.est_cost_nanos))
+        self.allow_through(self.answer(request.request_id, Some(request.est_cost_nanos)))
+            .await
     }
 
     async fn unpriced_verdict(
         &self,
         request: UnpricedVerdictRequest,
     ) -> Result<Verdict, budget::Unanswered> {
-        self.answer(request.request_id, None)
+        self.allow_through(self.answer(request.request_id, None))
+            .await
     }
 
     async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
@@ -107,6 +124,67 @@ async fn assert_blocked(jobs: &Jobs) {
     let error = jobs.submit("alice", job()).await.unwrap_err();
     assert_eq!(error.code, "spend_limit_reached");
     assert_eq!(error.detail.members["card_id"], "fixture-card");
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_approved_job_is_accepted_when_the_queue_fills_during_the_verdict() {
+    struct Admit;
+
+    #[async_trait]
+    impl RoutingService for Admit {
+        async fn account_for(
+            &self,
+            request: AccountForRequest,
+        ) -> Result<AccountForAnswer, Refusal> {
+            Ok(AccountForAnswer::new(
+                Admission {
+                    id: request.admission_id,
+                    state: "admitted".into(),
+                },
+                Account {
+                    provider: "fixture".into(),
+                    account_id: "fixture-account".into(),
+                    credential_id: "fixture-key".into(),
+                    method: "api_key".into(),
+                },
+                AccountPin::new("fixture-pin", 1, 60_000, 60_000, 60_000, AccountMode::Admit),
+                AccountReason {
+                    code: AccountReasonCode::Other("fixture".into()),
+                    decision_id: "fixture-decision".into(),
+                    policy_version: "1".into(),
+                    quota_fetched_at_ms: None,
+                    quota_age_band: "fresh".into(),
+                },
+            ))
+        }
+    }
+
+    let f = Fixture::new(
+        LaneOptions {
+            queue_depth: 1,
+            ..LaneOptions::default()
+        },
+        false,
+    );
+    let owner = Arc::new(OpenCard::default());
+    let mut jobs = started(&f, f.store.clone(), &owner);
+    Arc::get_mut(&mut jobs.0).unwrap().routing = Arc::new(Admit);
+    assert_blocked(&jobs).await;
+    owner.approved.store(true, Ordering::SeqCst);
+    owner.hold_approval.store(true, Ordering::SeqCst);
+    let mut approved = Box::pin(jobs.submit("alice", job()));
+    tokio::select! {
+        _ = &mut approved => panic!("the job completed before the owner gave its permission"),
+        _ = owner.approval_entered.notified() => {},
+    }
+    f.submit("filled-the-queue", Kind::Transcribe, 10).await;
+    assert_eq!(
+        jobs.room_for(&Kind::Transcribe).unwrap_err().code,
+        "queue_full"
+    );
+    owner.approval_answer.notify_one();
+    approved.await.unwrap();
+    assert_eq!(owner.estimates().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

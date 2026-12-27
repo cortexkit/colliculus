@@ -73,6 +73,7 @@ enum Reply {
     Late(Verdict, &'static str),
     Absent,
     Withheld,
+    LostAllow(&'static str),
     Blocked(Verdict),
 }
 
@@ -192,6 +193,10 @@ impl Fake {
             }
             Reply::Absent => Err(Unanswered::Unavailable),
             Reply::Withheld => std::future::pending().await,
+            Reply::LostAllow(hold) => {
+                self.event(format!("placed:{hold}"));
+                std::future::pending().await
+            }
             Reply::Blocked(verdict) => {
                 self.entered.notify_one();
                 self.resume.notified().await;
@@ -1610,12 +1615,19 @@ async fn spend_unsettled_fonso_order_waits_before_opening_work_and_keeps_its_ter
 }
 
 #[tokio::test(start_paused = true)]
-async fn spend_unsettled_fonso_order_refuses_at_thirty_seconds_and_does_not_open_work() {
+async fn spend_unsettled_fonso_order_refuses_at_thirty_seconds_then_releases_a_lost_hold() {
+    let hold = "lost-allow-hold";
     let f = Fixture::new(
         false,
         true,
         true,
-        (0..7).map(|_| Verdict::wait(5_000).into()).collect(),
+        (0..5)
+            .map(|_| Verdict::wait(5_000).into())
+            .chain([
+                Reply::LostAllow(hold),
+                Verdict::allow_with_hold(hold, HOLD_ENDS_MS).into(),
+            ])
+            .collect(),
     );
     let started = tokio::time::Instant::now();
     let (error, answer) = f.image().await;
@@ -1624,10 +1636,17 @@ async fn spend_unsettled_fonso_order_refuses_at_thirty_seconds_and_does_not_open
     assert_eq!(answer["class"], "transient");
     assert_eq!(answer["retry_after_ms"], 5000);
     assert_eq!(answer["retryable"], true);
-    assert_eq!(f.rows(), 0);
+    assert_eq!(f.rows(), 1);
     assert!(f.fake.opened.lock().unwrap().is_empty());
+    let id = f.fake.requests.lock().unwrap()[0].request_id.clone();
+    assert_eq!(record(&f.fake.store, &id).unwrap()["status"], "unresolved");
+    assert!(f.events().contains(&format!("placed:{hold}")));
+    assert!(!f.events().contains(&format!("release:{hold}")));
+    f.tick(30_000).await;
+    assert_eq!(f.rows(), 0);
+    assert!(f.events().contains(&format!("release:{hold}")));
     let requests = f.fake.requests.lock().unwrap();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     assert!(requests.iter().all(|request| request == &requests[0]));
 }
 
@@ -1647,7 +1666,7 @@ async fn spend_unsettled_fonso_order_keeps_an_outage_deadline_when_the_owner_lea
     let (error, _) = order.await;
     assert_eq!(error.as_deref(), Some("spending_unsettled"));
     assert_eq!(started.elapsed(), Duration::from_secs(60));
-    assert_eq!(f.rows(), 0);
+    assert_eq!(f.rows(), 1);
     assert!(f.fake.opened.lock().unwrap().is_empty());
 }
 

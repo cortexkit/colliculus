@@ -30,17 +30,26 @@ impl Lane {
         *self.0.in_use.lock().unwrap()
     }
 
-    /// Reserve during setup. The slot is free again when the permit is dropped, on
-    /// a setup failure or at the end of the call or stream.
-    pub fn acquire(&self) -> Result<Permit, Refusal> {
-        let mut in_use = self.0.in_use.lock().unwrap();
-        if *in_use >= self.limit() {
+    pub(super) fn check_room(&self) -> Result<(), Refusal> {
+        self.check_used(self.in_use())
+    }
+
+    fn check_used(&self, in_use: usize) -> Result<(), Refusal> {
+        if in_use >= self.limit() {
             return Err(Refusal::new(
                 "realtime_lane_full".into(),
                 "Realtime lane is full".into(),
                 RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
             ));
         }
+        Ok(())
+    }
+
+    /// Reserve during setup. The slot is free again when the permit is dropped, on
+    /// a setup failure or at the end of the call or stream.
+    pub fn acquire(&self) -> Result<Permit, Refusal> {
+        let mut in_use = self.0.in_use.lock().unwrap();
+        self.check_used(*in_use)?;
         *in_use += 1;
         Ok(Permit(self.clone()))
     }

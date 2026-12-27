@@ -288,6 +288,8 @@ impl Streams {
         let permit = if binding.engine.local || !self.budget.enabled() {
             Some(lane.acquire()?)
         } else {
+            // Don't ask for an approval when the stream already has no room.
+            lane.check_room()?;
             None
         };
         let state = Arc::new(Live {
