@@ -32,6 +32,7 @@ colliculus-engines = { path = "../colliculus-engines" }
 async-trait.workspace = true
 base64.workspace = true
 cortexkit-agent-identity.workspace = true
+cortexkit-causes.workspace = true
 cortexkit-project-identity.workspace = true
 cortexkit-log.workspace = true
 cortexkit-doctor = "0.7.5"

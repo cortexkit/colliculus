@@ -371,7 +371,8 @@ async fn empty_assembly_never_fabricates_wire_success_or_hook_support() {
         .unwrap_err();
     assert_eq!(
         error.refusal.unwrap(),
-        json!({"code":"not_implemented", "message":"media.status is not implemented", "detail":{"class":"permanent"}})
+        json!({"code":"not_implemented", "message":"media.status is not implemented",
+            "detail":{"class":"permanent", "causes":[{"code":"app_request_unusable", "group":"update"}]}})
     );
     let error = subject
         .seed_usage_entry(b"corrupt".to_vec())

@@ -3,6 +3,8 @@
 pub mod attempt;
 mod budget;
 pub mod catalog;
+#[doc(hidden)]
+pub mod causes;
 pub mod config;
 pub mod context;
 pub mod describe;

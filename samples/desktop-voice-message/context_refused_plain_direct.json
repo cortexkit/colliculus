@@ -2,6 +2,18 @@
   "answer": {
     "code": "unknown_agent",
     "detail": {
+      "causes": [
+        {
+          "code": "fonso_has_no_chat",
+          "group": "not_found",
+          "started": "no",
+          "values": {
+            "fonso": {
+              "id": "example-agent"
+            }
+          }
+        }
+      ],
       "class": "permanent"
     },
     "message": "agent is unknown or not readable by this principal"

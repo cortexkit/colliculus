@@ -17,6 +17,7 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "1.2.3"
 CORE = "0.25.37"
 PAGE = ROOT / "docs/module/colliculus.md"
+CAUSES = ROOT / "crates/colliculus-module/causes-colliculus.json"
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 
 
@@ -96,10 +97,19 @@ class ArchiveTest(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
         self.root = Path(fixture.name)
-        executable(self.root / "ck-colliculus", f"echo 'ck-colliculus {VERSION} {REVISION} marker control'\n")
+        self.fake_program()
         self.notices = self.root / "notices.md"
         self.notices.write_text("license texts\n", encoding="utf-8")
         self.archive = self.root / "assets/ck-colliculus-linux-x64.zip"
+
+    def fake_program(self, prefix="", causes=f'cat "{CAUSES}"'):
+        executable(self.root / "ck-colliculus", f"""{prefix}
+case "$1" in
+    --version) echo 'ck-colliculus {VERSION} {REVISION} marker control';;
+    --causes) {causes};;
+    *) exit 2;;
+esac
+""")
 
     def assets(self, *arguments, **env):
         return subprocess.run(
@@ -132,6 +142,12 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(self.pack().returncode, 0)
         self.assertNotEqual(self.verify().returncode, 0)
 
+    def test_packaged_causes_must_match_byte_for_byte(self):
+        self.fake_program(causes=f'cat "{CAUSES}" && echo')
+        self.assertEqual(self.pack().returncode, 0)
+        self.assertIn("--causes differs from", self.verify().stderr)
+        self.assertFalse(self.archive.with_suffix(".zip.sha256").exists())
+
     def mac_app(self, *left_out):
         """A ZIP laid out like the one from the shared step that makes the macOS app."""
         self.archive.parent.mkdir(exist_ok=True)
@@ -149,9 +165,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_mac_program_is_started_inside_its_app(self):
         # A stand-in for macOS, which ends a program that was copied out of its app.
-        executable(self.root / "ck-colliculus", f"""[ -f "$(dirname "$0")/../Info.plist" ] || exit 9
-echo 'ck-colliculus {VERSION} {REVISION} marker control'
-""")
+        self.fake_program('[ -f "$(dirname "$0")/../Info.plist" ] || exit 9')
         path = self.mac_app()
         result = self.assets("verify-target", path.parent, "darwin-arm64", VERSION, REVISION)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -168,6 +182,13 @@ echo 'ck-colliculus {VERSION} {REVISION} marker control'
             archive.write(self.root / "ck-colliculus", arcname="ck-colliculus")
             archive.write(self.notices, arcname="THIRD-PARTY-NOTICES.md")
         self.assertIn("Voice and Media.app", verify().stderr)
+
+    def test_mac_zip_does_not_carry_the_causes_file(self):
+        path = self.mac_app()
+        with ZipFile(path, "a") as archive:
+            archive.write(CAUSES, arcname=f"Voice and Media.app/Contents/Resources/{CAUSES.name}")
+        result = self.assets("verify-target", path.parent, "darwin-arm64", VERSION, REVISION)
+        self.assertIn("belong beside the ZIP", result.stderr)
 
     def release(self):
         """A finished release folder, as a run started by hand leaves it."""
@@ -212,6 +233,23 @@ echo 'ck-colliculus {VERSION} {REVISION} marker control'
         archive.write_bytes(tested)
         (release / "notes.txt").write_text("left over\n")
         self.assertIn("notes.txt", check().stderr)
+
+    def test_causes_and_checksum_are_published_beside_the_archives(self):
+        release = self.release()
+        published = release / CAUSES.name
+        sidecar = published.with_suffix(".json.sha256")
+
+        def check():
+            return self.assets("check-release", release, REVISION, "--page", PAGE)
+
+        self.assertEqual(published.read_bytes(), CAUSES.read_bytes())
+        digest = hashlib.sha256(CAUSES.read_bytes()).hexdigest()
+        self.assertEqual(sidecar.read_bytes(), f"{digest}  {CAUSES.name}\n".encode("ascii"))
+        sidecar.write_text("wrong\n")
+        self.assertIn("checksum does not match causes-colliculus.json", check().stderr)
+        published.write_bytes(b"{}\n")
+        self.write_checksum(published)
+        self.assertIn("differs from", check().stderr)
 
     def ask_for_tested_run(self, *run_pages):
         """Asks for the tested run while GitHub knows these runs with packages."""

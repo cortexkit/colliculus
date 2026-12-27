@@ -18,6 +18,8 @@ TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-a
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The documentation site needs the page that matches the installed version.
 PAGE = "module-colliculus.md"
+CAUSES = "causes-colliculus.json"
+CAUSES_SOURCE = Path(__file__).resolve().parents[2] / "crates" / "colliculus-module" / CAUSES
 # License texts of everything in the ZIP, written by the shared release step.
 NOTICES = "THIRD-PARTY-NOTICES.md"
 # On macOS the program and its notices are inside an app, so that macOS can show
@@ -28,7 +30,7 @@ MACOS_APP = "Voice and Media.app"
 # migrations the program has; a Rust test keeps the two together.
 STORES = Path(__file__).with_name("stores.json")
 MANIFEST = "release-manifest.json"
-PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", MANIFEST}
+PUBLISHED_BESIDE = {PAGE, f"{PAGE}.sha256", CAUSES, f"{CAUSES}.sha256", MANIFEST}
 WORKFLOW = ".github/workflows/release.yml"
 
 
@@ -68,6 +70,8 @@ def checksum(path):
 def archive_member(archive, target):
     expected, notices = program_path(target), notices_path(target)
     names = archive.namelist()
+    if any(Path(name).name in {CAUSES, f"{CAUSES}.sha256"} for name in names):
+        raise ValueError(f"{archive.filename}: {CAUSES} and its checksum belong beside the ZIP")
     if target.startswith("darwin-"):
         fits = all(name.startswith(f"{MACOS_APP}/") for name in names) and {expected, notices} <= set(names)
     else:
@@ -101,6 +105,9 @@ def check_program(path, scratch, args):
                 f"{path}: --version reports {version!r}; "
                 f"expected {BINARY} {args.version} {args.revision} followed by its marker and control"
             )
+        causes = subprocess.check_output([str(executable), "--causes"], timeout=15)
+        if causes != CAUSES_SOURCE.read_bytes():
+            raise ValueError(f"{path}: --causes differs from {CAUSES_SOURCE}")
         print(f"{path.name}: {BINARY} {args.version} ({args.revision})")
 
 
@@ -178,6 +185,7 @@ def assemble(args):
     for path in checked:
         shutil.copyfile(path, args.output / path.name)
     attach_page(args.page, args.output)
+    attach_file(args.output / CAUSES, CAUSES_SOURCE.read_bytes())
     (args.output / MANIFEST).write_text(release_manifest(args.revision), encoding="utf-8")
     check_inventory(args.output, archive_files() | PUBLISHED_BESIDE)
     print(f"Verified {len(TARGETS)} ZIPs and checksum files; prepared the release in {args.output}")
@@ -188,11 +196,12 @@ def check_release(args):
     validate_revision(args.revision)
     check_inventory(args.directory, archive_files() | PUBLISHED_BESIDE)
     checked = check_archives(args.directory)
-    page = args.directory / PAGE
-    if page.read_bytes() != args.page.read_bytes():
-        raise ValueError(f"{page}: differs from {args.page} at {args.revision}")
-    if (args.directory / f"{PAGE}.sha256").read_bytes() != checksum(page):
-        raise ValueError(f"{page}.sha256: checksum does not match the page")
+    for name, source in ((PAGE, args.page), (CAUSES, CAUSES_SOURCE)):
+        path = args.directory / name
+        if path.read_bytes() != source.read_bytes():
+            raise ValueError(f"{path}: differs from {source} at {args.revision}")
+        if path.with_name(f"{name}.sha256").read_bytes() != checksum(path):
+            raise ValueError(f"{path}.sha256: checksum does not match {name}")
     manifest = args.directory / MANIFEST
     if manifest.read_text(encoding="utf-8") != release_manifest(args.revision):
         raise ValueError(f"{manifest}: isn't the manifest of {args.revision}")
@@ -239,9 +248,12 @@ def attach_page(source, output):
     if not text.strip():
         raise ValueError(f"{source}: the module page is empty")
     text.decode("utf-8")
-    page = output / PAGE
-    page.write_bytes(text)
-    (output / f"{PAGE}.sha256").write_bytes(checksum(page))
+    attach_file(output / PAGE, text)
+
+
+def attach_file(path, data):
+    path.write_bytes(data)
+    path.with_name(f"{path.name}.sha256").write_bytes(checksum(path))
 
 
 def main():

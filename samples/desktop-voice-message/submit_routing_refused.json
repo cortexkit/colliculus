@@ -2,6 +2,13 @@
   "answer": {
     "code": "routing_refused",
     "detail": {
+      "causes": [
+        {
+          "code": "no_model_available",
+          "group": "other",
+          "started": "no"
+        }
+      ],
       "class": "permanent",
       "routing_code": "unknown_decision"
     },

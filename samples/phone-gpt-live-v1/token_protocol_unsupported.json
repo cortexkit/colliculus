@@ -18,6 +18,13 @@
   "answer": {
     "code": "protocol_unsupported",
     "detail": {
+      "causes": [
+        {
+          "code": "call_model_needs_app_update",
+          "group": "update",
+          "started": "no"
+        }
+      ],
       "class": "permanent",
       "model": "gpt-live-1.2",
       "protocol": "openai_live"

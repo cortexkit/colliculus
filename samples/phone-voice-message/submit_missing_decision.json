@@ -2,6 +2,13 @@
   "answer": {
     "code": "invalid_params",
     "detail": {
+      "causes": [
+        {
+          "code": "app_request_unusable",
+          "group": "update",
+          "started": "no"
+        }
+      ],
       "class": "permanent",
       "field": "decision_id"
     },
