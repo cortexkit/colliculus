@@ -1,11 +1,22 @@
 use colliculus_core::clock::{Clock, SystemClock};
 use colliculus_module::doctor;
+use std::io::Write;
 use std::{ffi::OsString, process::ExitCode};
 
 pub(crate) fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "doctor") {
-        return run_doctor(&args.collect::<Vec<_>>());
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("doctor") => return run_doctor(&args.collect::<Vec<_>>()),
+        Some("--causes") => {
+            return match std::io::stdout().write_all(colliculus_module::causes::JSON) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("could not write causes: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => {}
     }
     // Both vendor clients use this provider even though the bus also links ring.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

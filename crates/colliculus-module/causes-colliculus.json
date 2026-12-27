@@ -1,0 +1,444 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "colliculus",
+  "causes": [
+    {
+      "code": "account_not_confirmed",
+      "group": "connection",
+      "about": "AI Model Routing couldn't confirm the account for a job, call or dictation in time. A running call or dictation ends with it. Try again."
+    },
+    {
+      "code": "app_request_unusable",
+      "group": "update",
+      "about": "An app asked for something in a form that this version doesn't know or can't use, mostly because one of the two is older. Update both."
+    },
+    {
+      "code": "bus_unreachable",
+      "group": "connection",
+      "about": "Voice and Media can't reach the Message Bus for a minute or longer. Everything goes on working, but costs and news about models arrive later."
+    },
+    {
+      "code": "call_dropped",
+      "group": "connection",
+      "about": "The provider ended the connection of a running call, or it was lost and couldn't be joined again. Call again.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "call_model_needs_app_update",
+      "group": "update",
+      "about": "The app can't connect to the chosen call model, because it is older. Update the app or choose another call model."
+    },
+    {
+      "code": "call_model_needs_update",
+      "group": "update",
+      "about": "The running service can't take the choice of a call model, because it is older. Calls are off until CortexKit is updated or the default model is chosen."
+    },
+    {
+      "code": "call_model_not_ready",
+      "group": "wait",
+      "about": "The chosen call model isn't known to AI Model Routing yet. It ends by itself, mostly within half a minute."
+    },
+    {
+      "code": "call_over",
+      "group": "not_found",
+      "about": "An app asked about a call that has ended or that Voice and Media doesn't know."
+    },
+    {
+      "code": "calls_full",
+      "group": "wait",
+      "about": "As many calls and dictations are running as Voice and Media allows at the same time."
+    },
+    {
+      "code": "certificate_untrusted",
+      "group": "connection",
+      "about": "The provider's certificate can't be trusted, so nothing was sent. Mostly a wrong clock, or a network or antivirus program that looks into connections.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "engine_switched_off",
+      "group": "provider",
+      "about": "Voice and Media couldn't read a model's answers and stopped using it for a day, or until it is updated. Other models go on working.",
+      "values": [
+        {
+          "name": "model",
+          "type": "thing",
+          "of": "model",
+          "optional": true
+        },
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "file_kind_unusable",
+      "group": "input",
+      "about": "The model doesn't take this kind of file or sound."
+    },
+    {
+      "code": "fonso_cannot_take_calls",
+      "group": "other",
+      "about": "This Fonso's chat runs in a way that calls don't work with yet.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "fonso_has_no_chat",
+      "group": "not_found",
+      "about": "The Fonso is unknown here, or has no chat that a call could join.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "fonso_not_ready_for_call",
+      "group": "wait",
+      "about": "The Fonso's runner refused to prepare a call at this moment, for example before the first answer in the chat or while it is being changed.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "internal_fault",
+      "group": "defect",
+      "about": "A fault inside of Voice and Media. The person can't solve it; ck doctor may show more."
+    },
+    {
+      "code": "key_not_for_this",
+      "group": "sign_in",
+      "about": "The saved key may not be used for this provider's media service.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "key_refused",
+      "group": "sign_in",
+      "about": "The provider refused the saved key, or there is none that can be used.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "key_spending_limit_reached",
+      "group": "limit",
+      "about": "The spending limit for the one key that would pay is reached. Raise it, wait for the next period, or use another provider.",
+      "values": [
+        {
+          "name": "resets_at",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "keys_unreadable",
+      "group": "connection",
+      "about": "Credential Vault gave no keys: it doesn't answer or is locked."
+    },
+    {
+      "code": "language_unknown_to_model",
+      "group": "input",
+      "about": "The model can't do the language of the recording or the text."
+    },
+    {
+      "code": "local_engine_busy",
+      "group": "wait",
+      "about": "Local AI Engine is working on something else, or has too little graphics memory at the moment."
+    },
+    {
+      "code": "local_engine_unavailable",
+      "group": "connection",
+      "about": "Local AI Engine doesn't run, doesn't answer, or can't use this speech model on this computer."
+    },
+    {
+      "code": "model_list_unchecked",
+      "group": "wait",
+      "about": "It couldn't be checked whether the list of models is still valid, so nothing is sent."
+    },
+    {
+      "code": "model_list_withdrawn",
+      "group": "update",
+      "about": "CortexKit withdrew the list of models, because it may have been changed by somebody else. Nothing is sent until a new one is there."
+    },
+    {
+      "code": "no_model_available",
+      "group": "other",
+      "about": "AI Model Routing found no model or account that can take this now. Its own reason follows as the second entry if it sent one."
+    },
+    {
+      "code": "no_words_found",
+      "group": "input",
+      "about": "The model found no speech in a recording."
+    },
+    {
+      "code": "not_allowed_here",
+      "group": "permission",
+      "about": "This app or program may not ask Voice and Media for this."
+    },
+    {
+      "code": "out_of_time",
+      "group": "wait",
+      "about": "A job wasn't finished in the time that the app gave it."
+    },
+    {
+      "code": "provider_answer_unusable",
+      "group": "provider",
+      "about": "The provider took the work, but ended it itself or sent something that can't be used. It may have cost something.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_credit_used_up",
+      "group": "limit",
+      "about": "The account at the provider has no credit left, or a payment failed.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_limit_reached",
+      "group": "limit",
+      "about": "The provider takes no more requests from this account for a short time.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_refused",
+      "group": "provider",
+      "about": "The provider refused this request, for example because of its rules for content.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_too_slow",
+      "group": "provider",
+      "about": "The provider had the work for longer than it may take, so Voice and Media stopped waiting. It may have cost something.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "provider_unavailable",
+      "group": "provider",
+      "about": "The provider can't be reached or has a fault.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "proxy_refused",
+      "group": "connection",
+      "about": "The proxy of the computer's network doesn't let the connection through. Nothing was sent.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "proxy_sign_in",
+      "group": "connection",
+      "about": "The proxy of the computer's network wants a sign-in. Nothing was sent.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "proxy_unreachable",
+      "group": "connection",
+      "about": "The proxy of the computer's network doesn't answer. Nothing was sent.",
+      "values": [
+        {
+          "name": "provider",
+          "type": "thing",
+          "of": "provider",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "restarted",
+      "group": "other",
+      "about": "Voice and Media stopped or restarted before this was finished. `started` says whether it may have cost something."
+    },
+    {
+      "code": "result_gone",
+      "group": "not_found",
+      "about": "The result of a job was deleted; results are kept for one day."
+    },
+    {
+      "code": "routing_unavailable",
+      "group": "connection",
+      "about": "AI Model Routing doesn't answer, so no account can be chosen. Nothing was sent."
+    },
+    {
+      "code": "speech_model_missing",
+      "group": "not_found",
+      "about": "The chosen model that turns voice messages into text (speech to text) isn't installed on the computer any more.",
+      "values": [
+        {
+          "name": "model",
+          "type": "thing",
+          "of": "model",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "spending_approval_open",
+      "group": "limit",
+      "about": "It would go over a spending limit, and a card asks the person. Nothing was sent."
+    },
+    {
+      "code": "spending_limit_reached",
+      "group": "limit",
+      "about": "A spending limit that the person set is reached. A running call or dictation ends with it.",
+      "values": [
+        {
+          "name": "resets_at",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "spending_not_checked",
+      "group": "connection",
+      "about": "A spending limit couldn't be checked, because Spending Tracker gave no usable answer."
+    },
+    {
+      "code": "spending_refused",
+      "group": "limit",
+      "about": "Spending Tracker refused this for a reason that this version doesn't know."
+    },
+    {
+      "code": "spending_total_unknown",
+      "group": "connection",
+      "about": "A limit counts all computers, and what the others have spent isn't known now."
+    },
+    {
+      "code": "starting",
+      "group": "wait",
+      "about": "Voice and Media is starting. It ends by itself."
+    },
+    {
+      "code": "stays_on_devices",
+      "group": "settings",
+      "about": "The person's privacy settings keep this on their own devices, and an online service would have been needed. Nothing was sent.",
+      "values": [
+        {
+          "name": "kind",
+          "type": "choice",
+          "options": [
+            "voice_message",
+            "dictation",
+            "speech",
+            "image",
+            "video"
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "too_large_for_model",
+      "group": "input",
+      "about": "The file, the recording or the text is larger or longer than the model takes."
+    },
+    {
+      "code": "too_many_waiting",
+      "group": "wait",
+      "about": "So many requests are waiting that Voice and Media takes no more."
+    },
+    {
+      "code": "upload_incomplete",
+      "group": "connection",
+      "about": "A file or recording that the app sent didn't arrive completely, or was deleted before it was used. Nothing was sent to a provider."
+    }
+  ]
+}

@@ -1338,6 +1338,53 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Refusal> {
 fn encode(value: impl Serialize) -> Result<Value, Refusal> {
     serde_json::to_value(value).map_err(|_| internal_error("answer encoding"))
 }
+
+fn refusal_context(log: &crate::logging::RequestLog) -> crate::causes::Context<'_> {
+    use crate::causes::{Context, Progress, Work};
+
+    let (kind, work, progress) = match log.operation.as_str() {
+        // A job is dispatched by the worker after it has been accepted, not by submit.
+        "media.submit" => (
+            Some(Kind::new(&log.requested_kind)),
+            Some(Work::Job),
+            Progress::NotSent,
+        ),
+        "media.stream_transcribe" | "media.stream_audio" => (
+            Some(Kind::StreamTranscribe),
+            Some(Work::Dictation),
+            Progress::Unspecified,
+        ),
+        operation if operation.starts_with("realtime.") => (
+            Some(Kind::Realtime),
+            Some(Work::Call),
+            Progress::Unspecified,
+        ),
+        _ => (None, None, Progress::Unspecified),
+    };
+    // The log can also carry unverified request members or an engine of a
+    // different kind. Only use the declared engine of the requested kind.
+    let declared_engine = matches!(
+        log.operation.as_str(),
+        "media.submit" | "media.stream_transcribe" | "realtime.token"
+    ) && kind
+        .as_ref()
+        .is_some_and(|kind| kind.as_str() == log.engine_kind);
+    let fonso = matches!(
+        log.operation.as_str(),
+        "realtime.token" | "context.for_agent"
+    )
+    .then_some(log.agent_id.as_str())
+    .filter(|id| cortexkit_role_media::check_caller_id(id, "agent_id").is_ok());
+    Context {
+        kind,
+        provider: declared_engine.then_some(log.provider.as_str()),
+        model: declared_engine.then_some(log.model.as_str()),
+        fonso,
+        work,
+        progress,
+    }
+}
+
 fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> HandlerOutcome {
     match result {
         // Every success travels as {"result": <answer>}, the fleet's management
@@ -1349,10 +1396,15 @@ fn outcome(log: &crate::logging::RequestLog, result: Result<Value, Refusal>) -> 
         },
         Err(refusal) => {
             log.refusal(&refusal);
+            let causes = crate::causes::for_refusal(&refusal, refusal_context(log));
+            let detail = serde_json::to_value(refusal.detail).unwrap_or(Value::Null);
             HandlerOutcome::ErrorWithDetail {
                 code: refusal.code,
                 message: refusal.message,
-                detail: serde_json::to_value(refusal.detail).unwrap_or(Value::Null),
+                detail: match causes {
+                    Some(causes) => causes.add_to_detail(Some(detail)),
+                    None => detail,
+                },
             }
         }
     }
@@ -1845,7 +1897,10 @@ mod logging_tests {
             message,
             "Credential invented-refused-credential is unavailable"
         );
-        assert_eq!(detail, json!({"class":"permanent"}));
+        assert_eq!(
+            detail,
+            json!({"class":"permanent","causes":[{"code":"keys_unreadable","group":"connection"}]})
+        );
         assert!(detail.get("vault_kind").is_none());
     }
 

@@ -58,14 +58,78 @@ fn management_refusal_bodies_keep_their_existing_members() {
         let HandlerOutcome::ErrorWithDetail {
             code,
             message,
-            detail,
+            mut detail,
         } = outcome(&log, Err(refusal))
         else {
             panic!("a management refusal must produce an error frame");
         };
+        assert!(detail.as_object_mut().unwrap().remove("causes").is_some());
         assert_eq!(
             json!({"code":code,"message":message,"detail":detail}).to_string(),
             expected
         );
     }
+}
+
+#[test]
+fn causes_in_management_refusals_use_the_work_the_app_requested() {
+    let app = crate::logging::RequestLog::new(
+        "media.submit",
+        "direct",
+        &json!({"kind":"transcribe","model":"invented-model"}),
+    );
+    let HandlerOutcome::ErrorWithDetail { detail, .. } = outcome(
+        &app,
+        Err(cortexkit_role_media::errors::privacy_local_only()),
+    ) else {
+        panic!("a management refusal must produce an error frame");
+    };
+    assert_eq!(
+        detail["causes"],
+        json!([{
+            "code":"stays_on_devices", "group":"settings", "started":"no",
+            "values":{"kind":"voice_message"}
+        }])
+    );
+
+    let app = crate::logging::RequestLog::new("realtime.token", "direct", &Value::Null);
+    let refusal = cortexkit_role_media::errors::protocol_unsupported(
+        &cortexkit_role_media::realtime::CallProtocol::new("gemini_live"),
+        "invented-model",
+    );
+    let HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = outcome(&app, Err(refusal))
+    else {
+        panic!("a management refusal must produce an error frame");
+    };
+    assert_eq!(code, "protocol_unsupported");
+    assert_eq!(
+        message,
+        "The requested model's call protocol was not offered"
+    );
+    assert_eq!(
+        detail,
+        json!({
+            "class":"permanent", "protocol":"gemini_live", "model":"invented-model",
+            "causes":[{"code":"call_model_needs_app_update", "group":"update", "started":"no"}]
+        })
+    );
+
+    let app = crate::logging::RequestLog::new(
+        "realtime.token",
+        "direct",
+        &json!({"agent_id":"invented-agent","model":"not-a-declared-model"}),
+    );
+    let HandlerOutcome::ErrorWithDetail { detail, .. } =
+        outcome(&app, Err(crate::realtime::permanent("unknown_agent")))
+    else {
+        panic!("a management refusal must produce an error frame");
+    };
+    assert_eq!(
+        detail["causes"][0]["values"],
+        json!({"fonso":{"id":"invented-agent"}})
+    );
 }
