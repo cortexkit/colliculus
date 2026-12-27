@@ -32,7 +32,7 @@ codes! {
     PrivacyLocalOnly => ("privacy_local_only", "This media must stay on your devices.", false),
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
     InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
-    SpendCheckUnavailable => ("spend_check_unavailable", budget::CHECK_UNAVAILABLE_MESSAGE, true),
+    SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker isn't answering, so this request couldn't be checked. Try again in a moment. If the person has switched it off, they have to switch it on or remove it.", true),
     SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),
     KeyLimitReached => ("key_limit_reached", "The spending limit for the provider key that would pay for this was reached. Ask the person to raise it in Spending Tracker, or choose a model of another provider.", false),
     SpendUnsynced => ("spend_totals_unsynced", budget::UNSYNCED_SENTENCE, true),
@@ -114,5 +114,17 @@ impl Code {
 impl From<Code> for ErrorBody {
     fn from(code: Code) -> Self {
         code.refusal(code.retryable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spend_outage_tells_a_fonso_what_to_do_if_the_tracker_is_off() {
+        let refusal: ErrorBody = Code::SpendCheckUnavailable.into();
+        assert_eq!(refusal.code, "spend_check_unavailable");
+        assert_eq!(refusal.message, "Spending Tracker isn't answering, so this request couldn't be checked. Try again in a moment. If the person has switched it off, they have to switch it on or remove it.");
     }
 }
