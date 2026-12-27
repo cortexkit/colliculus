@@ -5,7 +5,7 @@
 
 use super::super::*;
 use crate::{
-    budget::tests::{key_limit, limit, Fake as BudgetFake},
+    budget::tests::{key_limit, limit, Answer, Fake as BudgetFake},
     context::DirectoryInputs,
     peers::fake::{
         RecordingContextInputs, RecordingVault, RoutingPeerFake, RunnerFake, RunnerReply,
@@ -646,6 +646,158 @@ fn expected_answer() -> TokenAnswer {
         ANSWER.into(),
         SESSION.into(),
     )
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_paying_key_gets_its_own_check_after_twelve_seconds_of_setup() {
+    for (budget, missing, silent) in [
+        (BudgetFake::new([allow(), allow()]), false, false),
+        (
+            BudgetFake::new(Vec::<Answer>::new()).not_installed(),
+            true,
+            false,
+        ),
+        (
+            BudgetFake::new([allow().into(), Answer::Slow])
+                .with_limits()
+                .stays_away(),
+            false,
+            true,
+        ),
+    ] {
+        let budget = budget.with_several_keys();
+        let mut f = LiveFixture::new(budget.clone());
+        f.vendor.unchecked_start.store(missing, Ordering::SeqCst);
+        let runner = f.runner.clone();
+        Arc::get_mut(&mut f.calls)
+            .unwrap()
+            .front
+            .as_mut()
+            .unwrap()
+            .runner = Arc::new(move |_| runner.client(Duration::from_secs(20)));
+        f.runner.script(
+            "session.fork_prepare",
+            vec![RunnerReply::Delayed(
+                Duration::from_secs(12),
+                Box::new(RunnerReply::Answer(json!({"fork_id":"fixture-fork-slow"}))),
+            )],
+        );
+
+        let begun = tokio::time::Instant::now();
+        let answer = f.token(request(Some(OFFER))).await;
+        let asked = budget.asked();
+        if missing {
+            assert!(asked.is_empty());
+        } else {
+            let mut paying = asked[0].clone();
+            assert!(paying.get("credential_id").is_none());
+            paying["credential_id"] = json!("fixture-credential");
+            assert!(asked.len() >= 2);
+            assert!(asked[1..].iter().all(|question| question == &paying));
+        }
+        if silent {
+            assert_eq!(answer.unwrap_err().code, "spend_check_unavailable");
+            assert_eq!(begun.elapsed(), Duration::from_secs(15));
+            assert_eq!(f.vendor.created(), 0);
+            assert_eq!(f.lane.in_use(), 0);
+            until(|| f.routes("run_finished") == 1).await;
+            assert_eq!(*budget.releases.lock().unwrap(), [HOLD]);
+        } else {
+            answer.unwrap();
+            assert!(begun.elapsed() >= Duration::from_secs(12));
+            assert_eq!(f.vendor.created(), 1);
+        }
+        f.calls.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_gpt_live_does_not_create_after_admission_lapses_during_the_key_read() {
+    struct LongerLease(Arc<dyn RoutingPeer>);
+
+    #[async_trait]
+    impl RoutingService for LongerLease {
+        async fn account_for(
+            &self,
+            request: AccountForRequest,
+        ) -> Result<AccountForAnswer, Refusal> {
+            let mut answer = self.0.account_for(request).await?;
+            answer.pin.lease_valid_until_ms += 60_000;
+            Ok(answer)
+        }
+
+        async fn account_observe(
+            &self,
+            request: AccountObserveRequest,
+        ) -> Result<AccountObserveAnswer, Refusal> {
+            self.0.account_observe(request).await
+        }
+    }
+
+    #[async_trait]
+    impl RoutingPeer for LongerLease {
+        async fn role_describe(
+            &self,
+        ) -> Result<cortexkit_role_routing::describe::RoleDescribe, Refusal> {
+            self.0.role_describe().await
+        }
+    }
+
+    let mut f = LiveFixture::new(BudgetFake::new([allow()]));
+    f.routing.set_admission_ttl_ms(2_000);
+    let routing = &mut Arc::get_mut(&mut f.calls).unwrap().inputs.routing;
+    *routing = Arc::new(LongerLease(routing.clone()));
+    let clock = f.clock.clone();
+    f.vault.on_read(move || {
+        clock.0.fetch_add(2_000, Ordering::SeqCst);
+    });
+
+    let error = f.token(request(Some(OFFER))).await.unwrap_err();
+    assert_eq!(error.code, "admission_lapsed");
+    let record = f.record().unwrap();
+    assert!(record.terminal);
+    assert!(f.calls.now() < record.admission.pin.lease_valid_until_ms);
+    assert!(live(&record).attached.is_none());
+    assert_eq!(f.vault.calls().len(), 1);
+    assert_eq!(f.vendor.created(), 0);
+    assert!(f.usage().is_empty());
+    f.torn_down().await;
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_limit_gpt_live_caller_drop_only_prevents_a_create_not_yet_sent() {
+    for sent in [false, true] {
+        let mut f = LiveFixture::new(BudgetFake::new([allow()]));
+        let vault = HeldVault::install(&mut f.calls);
+        f.vendor.hold_create.store(sent, Ordering::SeqCst);
+        let mut token = Box::pin(f.token(request(Some(OFFER))));
+        assert!(futures_util::poll!(&mut token).is_pending());
+        vault.entered.notified().await;
+        assert_eq!(f.vendor.created(), 0);
+        assert!(!f.record().unwrap().terminal);
+        if sent {
+            vault.resume.notify_one();
+            f.vendor.create_entered.notified().await;
+        }
+        drop(token);
+        if sent {
+            f.vendor.create_release.notify_one();
+            f.token(request(Some(OFFER))).await.unwrap();
+            assert_eq!(f.vendor.created(), 1);
+            f.calls
+                .ended(PRINCIPAL, CallEndedRequest::new(CALL.into()))
+                .await
+                .unwrap();
+        } else {
+            vault.resume.notify_one();
+            f.torn_down().await;
+            assert!(f.record().unwrap().terminal);
+            assert_eq!(f.vendor.created(), 0);
+            assert!(f.usage().is_empty());
+        }
+        f.calls.shutdown().await;
+    }
 }
 
 #[tokio::test]

@@ -481,6 +481,45 @@ async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision() 
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn spend_limit_gemini_caller_drop_only_prevents_a_create_not_yet_sent() {
+    for sent in [false, true] {
+        let mut f = TokenFixture::new(1, BudgetFake::new([allow()]));
+        let vault = HeldVault::install(&mut f.f.calls);
+        f.vendor.hold_create.store(sent, Ordering::SeqCst);
+        let mut token = Box::pin(f.token(f.request()));
+        assert!(futures_util::poll!(&mut token).is_pending());
+        vault.entered.notified().await;
+        assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+        assert!(!f.vendor.row().terminal);
+        if sent {
+            vault.resume.notify_one();
+            f.vendor.create_entered.notified().await;
+        }
+        drop(token);
+        if sent {
+            f.vendor.create_release.notify_one();
+            until(|| binding(&f.vendor.row()).passes.len() == 1).await;
+            assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 1);
+        } else {
+            vault.resume.notify_one();
+            until(|| f.vendor.row().admission_released).await;
+            let record = f.vendor.row();
+            assert!(record.terminal);
+            assert_eq!(
+                binding(&record).end_reason,
+                Some(GeminiPendingEnd::CreateRefused)
+            );
+            assert_eq!(f.lane.in_use(), 0);
+            assert_eq!(f.vendor.creates.load(Ordering::SeqCst), 0);
+            assert_eq!(f.vendor.cancels.load(Ordering::SeqCst), 0);
+            until(|| f.budget.releases.lock().unwrap().as_slice() == [HOLD]).await;
+            assert_eq!(f.usage_count(), 0);
+        }
+        f.f.calls.shutdown().await;
+    }
+}
+
 async fn gemini_overlapping_first_requests_share_setup_and_the_first_decision_on(model: LiveModel) {
     for capacity in [1, 3] {
         let f = TokenFixture::for_model(model, capacity, BudgetFake::new([allow()]));

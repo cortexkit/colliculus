@@ -51,7 +51,7 @@ impl Calls {
         let target = self.openai_live_target()?;
         let (record, start) = self.begin_openai_live(principal, input, &target).await?;
         let attached = self
-            .create_openai_live(&record, &engine, &start, request, target.trust_id)
+            .create_openai_live(&record, &engine, &start, input, target.trust_id)
             .await?;
         answer(
             &attached,
@@ -234,20 +234,47 @@ impl Calls {
         record: &Record,
         engine: &Arc<dyn OpenaiLiveEngine>,
         start: &LiveStart,
-        request: &TokenRequest,
+        input: &TokenInput,
         trust_id: Option<String>,
     ) -> Result<Record, Refusal> {
+        let request = &input.request;
         let key_use = KeyUse::Send(trust_id.as_deref());
         let offer_sdp = request.offer_sdp.as_deref().unwrap_or_default();
         let url = create_url(&record.base_url).map_err(|_| unavailable())?;
-        let credential = match self.live_credential(record, &url, key_use).await {
+        let bound = record.admission.pin.admission_valid_until_ms;
+        let left = Duration::from_millis(bound.saturating_sub(self.now()));
+        let credential = tokio::time::timeout(
+            left.min(self.timeout()),
+            self.credential(
+                &record.usage.provider,
+                &record.admission.account.credential_id,
+                &url,
+                Some(bound),
+                key_use,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(unavailable()));
+        let credential = match if self.now() >= bound {
+            Err(crate::realtime::admission_lapsed())
+        } else {
+            credential
+        } {
             Ok(credential) => credential,
             Err(error) => {
-                self.end_openai_live(record, OpenaiLiveEnd::default())
-                    .await?;
+                let end = OpenaiLiveEnd {
+                    failure: (error.code == "admission_lapsed").then(|| failure_of(error.clone())),
+                    ..Default::default()
+                };
+                self.end_openai_live(record, end).await?;
                 return Err(error);
             }
         };
+        if input.caller_has_left() {
+            self.end_openai_live(record, OpenaiLiveEnd::default())
+                .await?;
+            return Err(unavailable());
+        }
         let created = engine
             .create(CreateRequest {
                 base_url: &record.base_url,
@@ -473,8 +500,8 @@ impl Calls {
         }
     }
 
-    /// Vendor key reads happen only after admission. For new work they are
-    /// bounded by its lease.
+    /// Once the create has been sent, joining uses the lease rather than the
+    /// time left for starting new work.
     async fn live_credential(
         &self,
         record: &Record,

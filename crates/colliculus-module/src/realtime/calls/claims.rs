@@ -6,6 +6,7 @@ use super::*;
 use colliculus_core::{budget::Attribution, context::RegisteredAgent};
 use colliculus_engines::{gemini_live, openai_live};
 use cortexkit_role_media::usage::UsageDevice;
+use futures_util::FutureExt;
 
 type CallKey = (String, String);
 type Turn = Arc<tokio::sync::Mutex<()>>;
@@ -52,6 +53,10 @@ pub(crate) struct TokenInput {
 }
 
 impl TokenInput {
+    pub(super) fn caller_has_left(&self) -> bool {
+        self.caller_left().now_or_never().is_some()
+    }
+
     pub(super) async fn caller_left(&self) {
         if let Some(mut caller) = self.caller.clone() {
             let _ = caller.changed().await;
