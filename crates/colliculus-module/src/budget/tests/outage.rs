@@ -92,7 +92,7 @@ async fn spend_outage_live_first_question_has_ten_seconds_and_stops_with_the_mod
     let budget = fake.client();
     let now = Instant::now();
     assert!(matches!(
-        LiveHold::start(&budget, priced("wait-ten"), false).await,
+        LiveHold::start(&budget, priced("wait-ten"), None).await,
         Err(CheckRefusal::Unavailable)
     ));
     assert_eq!(now.elapsed(), Duration::from_secs(10));
@@ -100,7 +100,7 @@ async fn spend_outage_live_first_question_has_ten_seconds_and_stops_with_the_mod
     let count = fake.asked().len();
     let worker = tokio::spawn({
         let budget = budget.clone();
-        async move { LiveHold::start(&budget, priced("stop-now"), false).await }
+        async move { LiveHold::start(&budget, priced("stop-now"), None).await }
     });
     fake.wait_for_calls(count + 1).await;
     let now = Instant::now();
@@ -118,7 +118,7 @@ async fn spend_outage_live_grace_reuses_the_unanswered_extension_and_keeps_one_h
         .with_limits()
         .stays_away();
     let budget = fake.client();
-    let mut hold = LiveHold::start(&budget, priced("base"), false)
+    let mut hold = LiveHold::start(&budget, priced("base"), None)
         .await
         .unwrap();
     hold.admitted(0);
@@ -146,7 +146,7 @@ async fn spend_outage_live_wait_cannot_run_past_the_outage_grace() {
     let fake = Fake::new([Verdict::allow_with_hold("same-hold", 999_999)])
         .with_limits()
         .stays_away();
-    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), None)
         .await
         .unwrap();
     hold.admitted(0);
@@ -170,7 +170,7 @@ async fn spend_outage_live_wait_cannot_run_past_the_outage_grace() {
 #[tokio::test(start_paused = true)]
 async fn spend_outage_live_wait_after_ten_unchecked_minutes_gets_thirty_seconds() {
     let fake = Fake::new([none()]).with_limits().stays_away();
-    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), None)
         .await
         .unwrap();
     hold.admitted(0);
@@ -198,7 +198,7 @@ async fn spend_outage_live_wait_after_ten_unchecked_minutes_gets_thirty_seconds(
 async fn spend_outage_live_tracker_installed_during_a_long_call_gets_its_five_minutes() {
     // An owner that nobody has here yet, and later one that doesn't answer.
     let fake = Fake::new([Verdict::allow()]).stays_away();
-    let mut hold = LiveHold::start(&fake.client(), priced("base"), false)
+    let mut hold = LiveHold::start(&fake.client(), priced("base"), None)
         .await
         .unwrap();
     hold.admitted(0);
@@ -320,6 +320,7 @@ async fn spend_outage_fonso_waits_even_when_the_last_word_is_none() {
         async fn media_verdict(
             &self,
             request: VerdictRequest,
+            _: Option<&str>,
         ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
             let mut heard = self.media.lock().unwrap();
             heard.push(request);

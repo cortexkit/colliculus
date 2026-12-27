@@ -421,26 +421,24 @@ impl KeyList for Fake {
 }
 
 #[tokio::test(start_paused = true)]
-async fn budget_hold_owner_can_change_on_a_paying_key_question_before_work_starts() {
+async fn budget_owner_swap_live_key_check_never_replaces_the_hold() {
     let fake = Fake::new([
         Verdict::allow_with_hold("old-hold", 60_000),
         Verdict::allow_with_hold("new-hold", 60_000),
     ]);
     let budget = fake.client();
-    let mut live = colliculus_core::budget::LiveHold::start(&budget, priced("paying-key"), false)
+    let mut live = colliculus_core::budget::LiveHold::start(&budget, priced("paying-key"), None)
         .await
         .unwrap();
     fake.replace_owner();
     budget.catalog_changed().await;
-    live.check_key("fixture-credential").await.unwrap();
-    let asked = fake.asked();
-    assert_eq!(asked.len(), 2);
-    assert_eq!(asked[1]["request_id"], asked[0]["request_id"]);
-    assert!(asked[1].get("hold_id").is_none());
-    assert_eq!(asked[1]["credential_id"], "fixture-credential");
-    assert!(fake.releases.lock().unwrap().is_empty());
+    assert!(matches!(
+        live.check_key("fixture-credential").await,
+        Err(CheckRefusal::OtherOwner)
+    ));
     live.release().await;
-    assert_eq!(*fake.releases.lock().unwrap(), ["new-hold"]);
+    assert_eq!(fake.asked().len(), 1);
+    assert!(fake.releases.lock().unwrap().is_empty());
 }
 
 #[async_trait]
@@ -741,7 +739,7 @@ async fn live_checks_match_under_the_base_id_and_keep_known_holds_during_outages
         Answer::Absent,
     ]);
     let client = fake.client();
-    let mut hold = LiveHold::start(&client, priced("base"), false)
+    let mut hold = LiveHold::start(&client, priced("base"), None)
         .await
         .unwrap();
     hold.check_key("fixture-credential-id").await.unwrap();
@@ -794,7 +792,7 @@ async fn the_first_question_is_repeated_only_for_a_key_that_it_did_not_name() {
     ]);
     let client = fake.client();
     let first = priced("base").with_key(Some("named-key".into()));
-    let mut hold = LiveHold::start(&client, first, false).await.unwrap();
+    let mut hold = LiveHold::start(&client, first, None).await.unwrap();
     hold.check_key("named-key").await.unwrap();
     assert_eq!(fake.asked().len(), 1);
     hold.check_key("chosen-key").await.unwrap();

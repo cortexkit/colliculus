@@ -16,7 +16,10 @@ pub(super) const APPROVAL_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 pub(super) enum Answer {
     /// With the spending hold and the time when it runs out.
     Allow(Option<Hold>, Option<u64>),
-    Wait(Option<String>),
+    Wait {
+        card: Option<String>,
+        owner: String,
+    },
     Fail(Code),
     Unknown,
 }
@@ -28,6 +31,7 @@ impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
             // Without Spending Tracker nothing limits spending, and nobody could
             // ever approve an order that waits for it.
             Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
+            Err(Unanswered::OtherOwner) => return Self::Fail(Code::SpendCheckUnavailable),
             Err(Unanswered::SpendingUnsettled) => return Self::Fail(Code::SpendingUnsettled),
             Err(_) => return Self::Unknown,
         };
@@ -37,9 +41,10 @@ impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
                 hold_expires_at_ms,
                 ..
             } => Self::Allow(hold_id.map(|id| Hold { owner, id }), hold_expires_at_ms),
-            Verdict::Ask { .. } | Verdict::Pending { .. } => {
-                Self::Wait(reply.approval.map(|card| card.elicitation_id))
-            }
+            Verdict::Ask { .. } | Verdict::Pending { .. } => Self::Wait {
+                card: reply.approval.map(|card| card.elicitation_id),
+                owner,
+            },
             Verdict::Refuse { limit } => Self::Fail(refused(&limit)),
             Verdict::Declined { .. } => Self::Fail(Code::Declined),
             // Approval timers already repeat this question. Preserve any open card.
@@ -95,6 +100,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             current.hold_id = hold;
             current.run.hold_expires_at_ms = expires_at_ms;
             let had_card = current.card_id.take().is_some();
+            current.approval_owner = None;
             current.next_reask_at_ms = None;
             tools.save_task(&mut current)?;
             drop(action);
@@ -132,7 +138,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
         return Ok(());
     }
     match answer {
-        Answer::Wait(card) if task.card_id != card => {
+        Answer::Wait { card, .. } if task.card_id != card => {
             task.card_id = card;
             if tools.tasks.save(task)? {
                 tools.progress(task, "Waiting for media approval.").await;
@@ -142,7 +148,7 @@ pub(super) async fn apply(tools: &MediaTools, task: &mut Task, answer: Answer) -
             task.end(Status::Failed, Some(code), now);
             tools.tasks.save(task)?;
         }
-        Answer::Allow(..) | Answer::Wait(_) | Answer::Unknown => {}
+        Answer::Allow(..) | Answer::Wait { .. } | Answer::Unknown => {}
     }
     Ok(())
 }

@@ -398,6 +398,7 @@ impl CapabilityTransport {
 
     /// Send only if the verified owner also advertises the required capability.
     /// `None` means the owner is running without it, and nothing was sent.
+    #[cfg(test)]
     pub(crate) async fn call_requiring(
         &self,
         capability: &str,

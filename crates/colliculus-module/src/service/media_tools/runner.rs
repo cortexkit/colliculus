@@ -1098,6 +1098,7 @@ mod tests {
         async fn media_verdict(
             &self,
             request: VerdictRequest,
+            _: Option<&str>,
         ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
             let mut script = self.script.lock().unwrap();
             let id = json!(request.request_id);
@@ -1258,6 +1259,7 @@ mod tests {
                 verdict_request: None,
                 status: Status::Accepted,
                 card_id: None,
+                approval_owner: None,
                 hold_id: None,
                 release_sent: false,
                 open_attempted: true,

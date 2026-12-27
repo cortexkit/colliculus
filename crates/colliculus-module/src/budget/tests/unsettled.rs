@@ -128,7 +128,7 @@ async fn spend_unsettled_after_silence_does_not_move_the_earlier_deadline_or_app
     let error = client
         .check_until(
             priced("fixture-open-card"),
-            true,
+            Some(colliculus_core::budget::LEGACY_OWNER),
             started + Duration::from_secs(3),
         )
         .await

@@ -89,7 +89,17 @@ impl KeyCheck for TaskKeyCheck {
         }
         let mut request = self.request.clone().with_credential_id(credential_id);
         request.hold_id = None;
-        let answer = Answer::from(self.budget.media_verdict_until(request, until).await);
+        let hold = self
+            .tasks
+            .get(&self.task_id)
+            .map_err(|code| code.failure(RefusalClass::Transient))?
+            .and_then(|task| task.hold_id);
+        let expected_owner = hold.as_ref().map(|hold| hold.owner.as_str());
+        let answer = Answer::from(
+            self.budget
+                .media_verdict_until(request, expected_owner, until)
+                .await,
+        );
         let kept = match answer {
             Answer::Allow(Some(hold), expires_at_ms) => self.keep(hold, expires_at_ms).await,
             Answer::Allow(..) => Ok(()),
@@ -99,7 +109,7 @@ impl KeyCheck for TaskKeyCheck {
                 return Err(Code::SpendingUnsettled.failure(RefusalClass::Transient));
             }
             Answer::Fail(code) => return Err(code.failure(RefusalClass::Permanent)),
-            Answer::Wait(_) | Answer::Unknown => Err(Code::SpendCheckUnavailable),
+            Answer::Wait { .. } | Answer::Unknown => Err(Code::SpendCheckUnavailable),
         };
         // Nothing of a Fonso's order is sent without an answer. The task makes this
         // job again after a pause, for as long as it has time.

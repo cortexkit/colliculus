@@ -112,7 +112,76 @@ async fn order_without_a_provider(
             "fixture-model",
             "one image",
         ));
-    budget.poll_media_verdict(request).await.unwrap_err()
+    budget.poll_media_verdict(request, None).await.unwrap_err()
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_order_transport_sends_no_poll_or_withdrawal() {
+    use cortexkit_role_budget::{MediaKind, MediaSpend, MediaUse};
+
+    #[derive(Default)]
+    struct Wire(Mutex<Vec<(&'static str, Value)>>);
+
+    #[async_trait]
+    impl PeerTransport for Wire {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+            let (method, body) = match method {
+                VERDICT => (
+                    VERDICT,
+                    json!({"result": {
+                        "decision": "pending", "limit": limit(), "card_id": "fixture-card"
+                    }}),
+                ),
+                WITHDRAW => (WITHDRAW, json!({"result": {"withdrawn": true}})),
+                other => panic!("unexpected method {other}"),
+            };
+            self.0.lock().unwrap().push((method, params));
+            Ok(serde_json::to_vec(&body).unwrap())
+        }
+    }
+
+    let listing = Fake::new(Vec::<Verdict>::new());
+    listing.capabilities.lock().unwrap().extend([
+        cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
+        cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY,
+    ]);
+    let wire = Arc::new(Wire::default());
+    let budget = over(CapabilityTransport::over_peer(
+        CONTRACT,
+        Arc::new(Listing(listing.clone())),
+        wire.clone(),
+        MEDIA_BOUND,
+    ));
+    let request = VerdictRequest::new("fixture-order", cortexkit_role_budget::Kind::Media, 10)
+        .with_agent_id("fixture-agent")
+        .with_media(MediaSpend::new(
+            MediaKind::Image,
+            MediaUse::Alfonso,
+            "fixture-provider",
+            "fixture-model",
+            "one image",
+        ));
+    let answer = budget.media_verdict(request.clone()).await.unwrap();
+    assert!(matches!(answer.reply.verdict, Verdict::Pending { .. }));
+    let approval = OwnedId {
+        owner: answer.owner,
+        id: request.request_id.clone(),
+    };
+
+    // The old route is cached, but the capability list now names another owner.
+    listing.replace_owner();
+    assert_eq!(
+        budget
+            .poll_media_verdict(request, Some(&approval.owner))
+            .await
+            .unwrap_err(),
+        Unanswered::OtherOwner
+    );
+    assert_eq!(
+        budget.withdraw(&approval).await.unwrap_err(),
+        Unanswered::OtherOwner
+    );
+    assert_eq!(wire.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

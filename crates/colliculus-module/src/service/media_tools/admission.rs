@@ -529,6 +529,7 @@ impl MediaTools {
             verdict_request,
             status: Status::Checking,
             card_id: None,
+            approval_owner: None,
             hold_id: None,
             release_sent: false,
             open_attempted: false,
@@ -577,8 +578,9 @@ impl MediaTools {
                 task.run.hold_expires_at_ms = expires_at_ms;
                 Status::Accepted
             }
-            Answer::Wait(card) => {
+            Answer::Wait { card, owner } => {
                 task.card_id = card;
+                task.set_approval_owner(owner);
                 Status::WaitingApproval
             }
             Answer::Fail(code) if code != Code::SpendingUnsettled => {
@@ -849,11 +851,14 @@ impl MediaTools {
         if let Some(until) = task.run.reconcile_until_ms {
             if now < until {
                 let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
-                match Answer::from(self.budget.poll_media_verdict(request).await) {
+                match Answer::from(self.budget.poll_media_verdict(request, None).await) {
                     Answer::Unknown => return Ok(()),
                     Answer::Allow(hold, _) => task.hold_id = hold,
                     // The caller was already told that the request failed.
-                    Answer::Wait(_) => task.run.withdraw_card = true,
+                    Answer::Wait { owner, .. } => {
+                        task.set_approval_owner(owner);
+                        task.run.withdraw_card = true;
+                    }
                     Answer::Fail(_) => {}
                 }
             }
@@ -907,7 +912,11 @@ impl MediaTools {
             }
         }
         let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
-        let answer = Answer::from(self.budget.poll_media_verdict(request).await);
+        let answer = Answer::from(
+            self.budget
+                .poll_media_verdict(request, Some(task.approval_owner()))
+                .await,
+        );
         verdict::apply(self, task, answer).await
     }
 

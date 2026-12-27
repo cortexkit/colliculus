@@ -1517,66 +1517,85 @@ impl Jobs {
                 call.while_open(|| Ok(()))?;
             }
             let key = PendingKey::job(principal, &request)?;
-            let retained = {
+            let mut retained = {
                 let store = self.0.store.lock().map_err(|_| storage())?;
                 pending_budget::expire(&store, self.0.clock.now_ms())?;
                 key.load(&store)?
             };
-            let had_pending = retained.is_some();
-            let estimate = self.0.estimator.as_ref().map_or(Ok(None), |source| {
+            let current_estimate = self.0.estimator.as_ref().map_or(Ok(None), |source| {
                 source.estimate(&engine, &request, decoded_duration_ms)
             })?;
-            let (request_id, estimate) = if let Some(pending) = retained {
-                let first = pending.first_estimate(estimate);
-                id = pending.job_id.ok_or_else(storage)?;
-                (pending.request_id, first)
-            } else {
-                (budget::mint_request_id(), estimate)
-            };
-            let asked = attribution
-                .request(request_id.clone(), estimate, request.decision_id.clone())
-                .with_key(budget.only_key(&engine.provider, &binding.account_provider));
-            question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
             drop(gate);
-            let check = budget.check_again(asked, had_pending);
-            let verdict = if let Some(mut caller) = attribution.caller {
-                tokio::select! {
-                    biased;
-                    _ = caller.changed() => {
-                        let error = if had_pending { budget::CheckRefusal::CardUnanswered } else { budget::CheckRefusal::Unavailable };
-                        return Err(budget::refusal(&error, self.0.clock.now_ms()));
+            let mut caller = attribution.caller.clone();
+            loop {
+                let (job_id, request_id, estimate, approval_owner) =
+                    if let Some(pending) = &retained {
+                        (
+                            pending.job_id.as_deref().ok_or_else(storage)?,
+                            pending.request.id.clone(),
+                            pending.first_estimate(current_estimate),
+                            Some(pending.request.owner.as_str()),
+                        )
+                    } else {
+                        (
+                            id.as_str(),
+                            budget::mint_request_id(),
+                            current_estimate,
+                            None,
+                        )
+                    };
+                let asked = attribution
+                    .request(request_id.clone(), estimate, request.decision_id.clone())
+                    .with_key(budget.only_key(&engine.provider, &binding.account_provider));
+                let check = budget.check_again(asked.clone(), approval_owner);
+                let verdict = if let Some(caller) = &mut caller {
+                    tokio::select! {
+                        biased;
+                        _ = caller.changed() => {
+                            let error = if retained.is_some() { budget::CheckRefusal::CardUnanswered } else { budget::CheckRefusal::Unavailable };
+                            return Err(budget::refusal(&error, self.0.clock.now_ms()));
+                        }
+                        verdict = check => verdict,
                     }
-                    verdict = check => verdict,
+                } else {
+                    check.await
+                };
+                if let Ok(Approval::Allowed(Some(hold))) = &verdict {
+                    reservation = Some(budget.reservation(Some(hold.clone())));
                 }
-            } else {
-                check.await
-            };
-            if let Ok(Approval::Allowed(Some(hold))) = &verdict {
-                reservation = Some(budget.reservation(Some(hold.clone())));
-            }
-            let now = self.0.clock.now_ms();
-            {
+                let now = self.0.clock.now_ms();
                 let store = self.0.store.lock().map_err(|_| storage())?;
-                if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some())
-                {
-                    key.remember(&store, Some(&id), &request_id, estimate, now)?;
-                } else if had_pending
-                    && !matches!(
-                        verdict,
-                        Err(budget::CheckRefusal::CardUnanswered
-                            | budget::CheckRefusal::SpendingUnsettled)
-                    )
-                {
-                    // A resolved card has been used. A later refusal must not
-                    // tie the caller to the old decision after the period resets.
-                    key.forget(&store)?;
+                match &verdict {
+                    Err(budget::CheckRefusal::OtherOwner) if retained.is_some() => {
+                        key.forget(&store)?;
+                        retained = None;
+                        continue;
+                    }
+                    Err(budget::CheckRefusal::Pending { owner, .. }) => {
+                        let approval = budget::OwnedId {
+                            owner: owner.clone(),
+                            id: request_id.clone(),
+                        };
+                        key.remember(&store, Some(job_id), approval, estimate, now)?;
+                    }
+                    Err(
+                        budget::CheckRefusal::CardUnanswered
+                        | budget::CheckRefusal::SpendingUnsettled,
+                    ) => {}
+                    _ if retained.is_some() => key.forget(&store)?,
+                    _ => {}
                 }
-            }
-            if matches!(
-                verdict.map_err(|limit| budget::refusal(&limit, now))?,
-                Approval::Allowed(_)
-            ) {
-                budget_id = Some(request_id);
+                if matches!(
+                    verdict.map_err(|limit| budget::refusal(&limit, now))?,
+                    Approval::Allowed(_)
+                ) {
+                    budget_id = Some(request_id);
+                }
+                question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
+                if let Some(pending) = retained {
+                    id = pending.job_id.ok_or_else(storage)?;
+                }
+                break;
             }
             gate = self.0.gate.lock().await;
             if let Some(answer) = accepted()? {

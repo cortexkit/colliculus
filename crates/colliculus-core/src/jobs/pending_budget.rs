@@ -1,6 +1,6 @@
 use super::sqlite::{db, storage};
 use crate::{
-    budget::{self, Budget, LiveHold, SpendCheck},
+    budget::{self, Budget, CheckRefusal, LiveHold, OwnedId, SpendCheck},
     clock::Clock,
     store::Store,
 };
@@ -26,7 +26,7 @@ pub struct PendingKey<'a> {
 /// A question whose approval card may still be open.
 pub(super) struct PendingBudget {
     pub(super) job_id: Option<String>,
-    pub(super) request_id: String,
+    pub(super) request: OwnedId,
     est_cost_nanos: Option<i64>,
 }
 
@@ -98,7 +98,7 @@ impl<'a> PendingKey<'a> {
                 |row| {
                     Ok(PendingBudget {
                         job_id: row.get(0)?,
-                        request_id: row.get(1)?,
+                        request: OwnedId::from_stored(row.get(1)?),
                         est_cost_nanos: row.get(2)?,
                     })
                 },
@@ -111,7 +111,7 @@ impl<'a> PendingKey<'a> {
         &self,
         store: &Store,
         job_id: Option<&str>,
-        budget_id: &str,
+        request: OwnedId,
         estimate: Option<u64>,
         now: u64,
     ) -> Result<(), Refusal> {
@@ -130,7 +130,7 @@ impl<'a> PendingKey<'a> {
                     self.client_job_id,
                     self.digest.as_slice(),
                     job_id,
-                    budget_id,
+                    request.to_stored(),
                     i64::try_from(now.saturating_add(MAX_AGE_MS)).map_err(|_| storage())?,
                     estimate.map(i64::try_from).transpose().map_err(|_| storage())?
                 ],
@@ -152,7 +152,7 @@ impl<'a> PendingKey<'a> {
         store: &Mutex<Store>,
         clock: &dyn Clock,
         budget: &Budget,
-        mut request: SpendCheck,
+        request: SpendCheck,
         until: Instant,
     ) -> Result<LiveHold, Refusal> {
         // Only requests that could share this approval wait for each other.
@@ -164,34 +164,43 @@ impl<'a> PendingKey<'a> {
         let _turn = tokio::time::timeout_at(until, turn)
             .await
             .map_err(|_| budget::refusal(&budget::CheckRefusal::Unavailable, clock.now_ms()))?;
-        let retained = {
+        let mut retained = {
             let store = store.lock().map_err(|_| storage())?;
             expire(&store, clock.now_ms())?;
             self.load(&store)?
         };
-        let had_pending = retained.is_some();
-        let minute_estimate = request.estimate;
-        if let Some(pending) = retained {
-            request.estimate = pending.first_estimate(minute_estimate);
-            request.request_id = pending.request_id;
+        loop {
+            let mut asked = request.clone();
+            let approval_owner = retained.as_ref().map(|pending| {
+                asked.estimate = pending.first_estimate(request.estimate);
+                asked.request_id.clone_from(&pending.request.id);
+                pending.request.owner.as_str()
+            });
+            let (id, estimate) = (asked.request_id.clone(), asked.estimate);
+            let verdict = LiveHold::start_until(budget, asked, approval_owner, until).await;
+            let store = store.lock().map_err(|_| storage())?;
+            let now = clock.now_ms();
+            match &verdict {
+                Err(CheckRefusal::OtherOwner) if retained.take().is_some() => {
+                    // This attempt can start over, but the old approval cannot follow it.
+                    self.forget(&store)?;
+                    continue;
+                }
+                Err(CheckRefusal::Pending { owner, .. }) => {
+                    let request = OwnedId {
+                        owner: owner.clone(),
+                        id,
+                    };
+                    self.remember(&store, None, request, estimate, now)?;
+                }
+                Err(CheckRefusal::CardUnanswered | CheckRefusal::SpendingUnsettled) => {}
+                _ if retained.is_some() => self.forget(&store)?,
+                _ => {}
+            }
+            return verdict
+                .map(|hold| hold.with_minute_estimate(request.estimate))
+                .map_err(|limit| budget::refusal(&limit, now));
         }
-        let (id, estimate) = (request.request_id.clone(), request.estimate);
-        let verdict = LiveHold::start_until(budget, request, had_pending, until).await;
-        let store = store.lock().map_err(|_| storage())?;
-        let now = clock.now_ms();
-        if matches!(&verdict, Err(budget::CheckRefusal::Limit(limit)) if limit.card_id.is_some()) {
-            self.remember(&store, None, &id, estimate, now)?;
-        } else if had_pending
-            && !matches!(
-                verdict,
-                Err(budget::CheckRefusal::CardUnanswered | budget::CheckRefusal::SpendingUnsettled)
-            )
-        {
-            self.forget(&store)?;
-        }
-        verdict
-            .map(|hold| hold.with_minute_estimate(minute_estimate))
-            .map_err(|limit| budget::refusal(&limit, now))
     }
 }
 

@@ -51,20 +51,15 @@ impl KeyCheck for JobKeyCheck {
             return Ok(false);
         };
         let until = until.min(Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT);
-        match self.budget.check_until(question, false, until).await {
+        let hold = self.current_hold().map_err(store_failure)?;
+        let expected_owner = hold.as_ref().map(|hold| hold.owner.as_str());
+        match self
+            .budget
+            .check_until_for(question, false, expected_owner, until)
+            .await
+        {
             Ok(Approval::Allowed(hold)) => {
-                self.save(hold).map_err(|error| {
-                    let mut failure = Failure::new(error.code, error.detail.class, error.message);
-                    if let Some(reason) = error
-                        .detail
-                        .members
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        failure = failure.with_detail([("reason".into(), reason.into())].into());
-                    }
-                    failure
-                })?;
+                self.save(hold).map_err(store_failure)?;
                 Ok(true)
             }
             // Without an answer the job goes on, as when it was submitted.
@@ -75,6 +70,20 @@ impl KeyCheck for JobKeyCheck {
 }
 
 impl JobKeyCheck {
+    fn current_hold(&self) -> Result<Option<Hold>, Refusal> {
+        // An earlier attempt may have first obtained the hold when it checked its key.
+        self.store
+            .lock()
+            .map_err(|_| storage())?
+            .connection()
+            .query_row(
+                "SELECT budget_hold_id FROM jobs WHERE id=?1",
+                [&self.job_id],
+                |row| Ok(row.get::<_, Option<String>>(0)?.map(Hold::from_stored)),
+            )
+            .map_err(db)
+    }
+
     /// The first answer may have brought no hold, or there was none at all. The row
     /// gets what this one says, because usage and the release are matched by it.
     fn save(&self, hold: Option<Hold>) -> Result<(), Refusal> {
@@ -101,4 +110,17 @@ impl JobKeyCheck {
         }
         Ok(())
     }
+}
+
+fn store_failure(error: Refusal) -> Failure {
+    let mut failure = Failure::new(error.code, error.detail.class, error.message);
+    if let Some(reason) = error
+        .detail
+        .members
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+    {
+        failure = failure.with_detail([("reason".into(), reason.into())].into());
+    }
+    failure
 }
