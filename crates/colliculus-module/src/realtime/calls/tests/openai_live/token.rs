@@ -652,6 +652,65 @@ fn expected_answer() -> TokenAnswer {
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_owner_swap_call_reasks_under_a_new_id_and_card() {
+    let pending = |card: &str| Verdict::Pending {
+        limit: limit(),
+        card_id: card.into(),
+    };
+    let f = LiveFixture::new(BudgetFake::new([
+        pending("old-call-card"),
+        pending("new-call-card"),
+        allow(),
+    ]));
+    let mut first = request(Some(OFFER));
+    first.call_id = "first-attempt".into();
+    let error = f.token(first).await.unwrap_err();
+    assert_eq!(error.detail.members["card_id"], "old-call-card");
+
+    f.budget.replace_owner();
+    f.calls.budget.catalog_changed().await;
+    let request = request(Some(OFFER));
+    let error = f.token(request.clone()).await.unwrap_err();
+    assert_eq!(error.detail.members["card_id"], "new-call-card");
+    assert_eq!(f.vendor.created(), 0);
+    f.token(request).await.unwrap();
+    let asked = f.budget.asked();
+    assert_eq!(asked.len(), 3);
+    assert_ne!(asked[0]["request_id"], asked[1]["request_id"]);
+    assert_eq!(asked[1]["request_id"], asked[2]["request_id"]);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_call_paying_key_creates_no_session() {
+    let budget = BudgetFake::new([allow(), allow()]).with_several_keys();
+    let f = LiveFixture::new(budget.clone());
+    f.runner.script(
+        "session.fork_prepare",
+        vec![RunnerReply::Delayed(
+            Duration::from_secs(1),
+            Box::new(RunnerReply::Answer(json!({"fork_id":"fixture-fork-slow"}))),
+        )],
+    );
+    let token = f.token(request(Some(OFFER)));
+    tokio::pin!(token);
+    tokio::select! {
+        _ = &mut token => panic!("the call finished before the owner changed"),
+        () = budget.wait_for_calls(1) => {},
+    }
+    budget.replace_owner();
+    f.calls.budget.catalog_changed().await;
+
+    assert_eq!(token.await.unwrap_err().code, "spend_check_unavailable");
+    assert_eq!(budget.asked().len(), 1);
+    assert!(budget.releases.lock().unwrap().is_empty());
+    assert!(f.vault.calls().is_empty());
+    assert_eq!(f.vendor.created(), 0);
+    assert_eq!(f.lane.in_use(), 0);
+    f.calls.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_limit_paying_key_gets_its_own_check_after_twelve_seconds_of_setup() {
     for (budget, missing, silent) in [
         (BudgetFake::new([allow(), allow()]), false, false),

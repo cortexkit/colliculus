@@ -38,7 +38,7 @@ const LIVE_KEY_CHECK_WAIT: Duration = Duration::from_secs(3);
 /// the computer doesn't answer, and not why.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(15);
 pub const MINUTE_MS: u64 = 60_000;
-const LEGACY_HOLD_OWNER: &str = "astrocyte";
+pub const LEGACY_OWNER: &str = "astrocyte";
 const LIVE_RENEW_AHEAD_MS: u64 = 30_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 /// Says that it is one key's limit, so that the person knows what to raise.
@@ -54,33 +54,35 @@ pub const REFUSED_SENTENCE: &str = "Spending Tracker refused this.";
 /// pass at any moment and has nothing to do with the end of the limit's period.
 const UNSYNCED_RETRY_MS: u64 = 60_000;
 
-/// A reservation id is meaningful only to the module that gave it out.
+/// A reservation or approval request id is meaningful only to the module that answered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hold {
+pub struct OwnedId {
     pub owner: String,
     pub id: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredHold<T> {
+struct StoredId<T> {
     owner: T,
     id: T,
 }
 
-impl Hold {
+pub type Hold = OwnedId;
+
+impl OwnedId {
     pub fn legacy(id: impl Into<String>) -> Self {
         Self {
-            owner: LEGACY_HOLD_OWNER.into(),
+            owner: LEGACY_OWNER.into(),
             id: id.into(),
         }
     }
 
     pub fn to_stored(&self) -> String {
-        if self.owner == LEGACY_HOLD_OWNER {
+        if self.owner == LEGACY_OWNER {
             self.id.clone()
         } else {
-            serde_json::to_string(&StoredHold {
+            serde_json::to_string(&StoredId {
                 owner: &self.owner,
                 id: &self.id,
             })
@@ -90,23 +92,21 @@ impl Hold {
 
     pub fn from_stored(text: String) -> Self {
         // Old ids were opaque strings. A JSON-like id remains one unless it
-        // unambiguously has the stored shape for a hold with an owner.
-        match serde_json::from_str::<StoredHold<String>>(&text) {
-            Ok(StoredHold { owner, id }) if !owner.is_empty() && !id.is_empty() => {
-                Self { owner, id }
-            }
+        // unambiguously has the stored shape for an id with an owner.
+        match serde_json::from_str::<StoredId<String>>(&text) {
+            Ok(StoredId { owner, id }) if !owner.is_empty() && !id.is_empty() => Self { owner, id },
             _ => Self::legacy(text),
         }
     }
 }
 
-impl Serialize for Hold {
+impl Serialize for OwnedId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.to_stored())
     }
 }
 
-impl<'de> Deserialize<'de> for Hold {
+impl<'de> Deserialize<'de> for OwnedId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         String::deserialize(deserializer).map(Self::from_stored)
     }
@@ -115,10 +115,15 @@ impl<'de> Deserialize<'de> for Hold {
 #[derive(Debug)]
 pub enum CheckRefusal {
     Limit(Box<SpendLimitReached>),
+    Pending {
+        limit: Box<SpendLimitReached>,
+        owner: String,
+    },
     /// The owner said earlier that this waits for a person's approval, and now it
     /// doesn't answer.
     CardUnanswered,
     Unavailable,
+    OtherOwner,
     SpendingUnsettled,
     UnexpectedMediaVerdict,
 }
@@ -153,7 +158,7 @@ pub enum Unanswered {
     /// The owner is running but doesn't list this capability, which the request
     /// needs, so nothing was sent.
     Unsupported(&'static str),
-    /// There is a provider, but the hold belongs to a different module.
+    /// There is a provider, but the hold or approval belongs to a different module.
     OtherOwner,
 }
 
@@ -188,7 +193,7 @@ impl<T> LimitVerdict<T> {
     pub fn legacy(reply: T) -> Self {
         Self {
             reply,
-            owner: LEGACY_HOLD_OWNER.into(),
+            owner: LEGACY_OWNER.into(),
             word: None,
         }
     }
@@ -227,6 +232,19 @@ pub trait Owner: Send + Sync {
         request: VerdictRequest,
         hold: Option<&Hold>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered>;
+    /// Single-owner implementations use the legacy identity. Resolved routes check
+    /// the expected owner before sending, including after a route-open retry.
+    async fn verdict_for(
+        &self,
+        request: VerdictRequest,
+        hold: Option<&Hold>,
+        expected_owner: Option<&str>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        if expected_owner.is_some_and(|owner| owner != LEGACY_OWNER) {
+            return Err(Unanswered::OtherOwner);
+        }
+        self.verdict(request, hold).await
+    }
     /// Asks about work whose price isn't known. Sent only to an owner that lists
     /// the capability [`unpriced_capability`] names for the request.
     async fn unpriced_verdict(
@@ -241,12 +259,13 @@ pub trait Owner: Send + Sync {
     async fn media_verdict(
         &self,
         _request: VerdictRequest,
+        _expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         Err(Unanswered::Unavailable)
     }
     async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered>;
     /// Takes back the open approval card filed for a request that has ended.
-    async fn withdraw(&self, _request_id: &str) -> Result<WithdrawReply, Unanswered> {
+    async fn withdraw(&self, _request: &OwnedId) -> Result<WithdrawReply, Unanswered> {
         Err(Unanswered::Unavailable)
     }
 }
@@ -476,7 +495,9 @@ impl Client {
             request.project_id = project_id;
             request.credential_id = credential_id;
             request.decision_id = decision_id;
-            self.owner.verdict(request, hold.as_ref()).await
+            self.owner
+                .verdict_for(request, hold.as_ref(), expected_owner)
+                .await
         } else {
             let mut request = UnpricedVerdictRequest::new(request_id, Kind::Media);
             request.agent_id = agent_id;
@@ -671,14 +692,25 @@ impl Budget {
     }
 
     pub async fn check(&self, check: SpendCheck) -> Result<Approval, CheckRefusal> {
-        self.check_until(check, false, Instant::now() + NEW_SPEND_CHECK_WAIT)
+        self.check_until(check, None, Instant::now() + NEW_SPEND_CHECK_WAIT)
             .await
     }
 
     pub async fn check_until(
         &self,
         check: SpendCheck,
+        approval_owner: Option<&str>,
+        until: Instant,
+    ) -> Result<Approval, CheckRefusal> {
+        self.check_until_for(check, approval_owner.is_some(), approval_owner, until)
+            .await
+    }
+
+    pub(crate) async fn check_until_for(
+        &self,
+        check: SpendCheck,
         card_open: bool,
+        expected_owner: Option<&str>,
         until: Instant,
     ) -> Result<Approval, CheckRefusal> {
         let Some(client) = &self.client else {
@@ -719,7 +751,7 @@ impl Budget {
                     {
                         let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
                     }
-                    self.check_once(&check, card_open, false, unsettled, None)
+                    self.check_once(&check, card_open, false, unsettled, expected_owner)
                         .await
                 };
                 first = false;
@@ -739,7 +771,7 @@ impl Budget {
                         retry_unsettled(&mut catalog_changes, pause, end).await;
                     }
                     Ok(CheckOutcome::Approved(approval)) => return Ok(approval),
-                    Ok(CheckOutcome::OtherOwner) => return Err(unmet()),
+                    Ok(CheckOutcome::OtherOwner) => return Err(CheckRefusal::OtherOwner),
                     Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
                         client.retry(&mut catalog, &mut retries).await;
                     }
@@ -849,9 +881,10 @@ impl Budget {
             Verdict::Refuse { limit } => {
                 Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
             }
-            Verdict::Pending { limit, card_id } => Err(CheckRefusal::Limit(Box::new(
-                SpendLimitReached::new(limit).with_card_id(card_id),
-            ))),
+            Verdict::Pending { limit, card_id } => Err(CheckRefusal::Pending {
+                limit: Box::new(SpendLimitReached::new(limit).with_card_id(card_id)),
+                owner: answer.owner,
+            }),
             _ => {
                 tracing::warn!(
                     request_id = check.request_id,
@@ -867,9 +900,9 @@ impl Budget {
     pub(crate) async fn check_again(
         &self,
         check: SpendCheck,
-        card_open: bool,
+        approval_owner: Option<&str>,
     ) -> Result<Approval, CheckRefusal> {
-        self.check_until(check, card_open, Instant::now() + SUBMIT_WAIT)
+        self.check_until(check, approval_owner, Instant::now() + SUBMIT_WAIT)
             .await
     }
 
@@ -877,17 +910,19 @@ impl Budget {
         &self,
         request: VerdictRequest,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
-        self.media_verdict_until(request, Instant::now() + NEW_SPEND_CHECK_WAIT)
+        self.media_verdict_until(request, None, Instant::now() + NEW_SPEND_CHECK_WAIT)
             .await
     }
 
     pub async fn media_verdict_until(
         &self,
         request: VerdictRequest,
+        expected_owner: Option<&str>,
         until: Instant,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         self.strict_media_verdict(
             request,
+            expected_owner,
             true,
             until.min(Instant::now() + NEW_SPEND_CHECK_WAIT),
         )
@@ -898,14 +933,21 @@ impl Budget {
     pub async fn poll_media_verdict(
         &self,
         request: VerdictRequest,
+        expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
-        self.strict_media_verdict(request, false, Instant::now() + NEW_SPEND_CHECK_WAIT)
-            .await
+        self.strict_media_verdict(
+            request,
+            expected_owner,
+            false,
+            Instant::now() + NEW_SPEND_CHECK_WAIT,
+        )
+        .await
     }
 
     async fn strict_media_verdict(
         &self,
         request: VerdictRequest,
+        expected_owner: Option<&str>,
         wait: bool,
         until: Instant,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
@@ -938,11 +980,17 @@ impl Budget {
                 if Instant::now() >= retry_until {
                     return Err(unmet());
                 }
-                let installed = tokio::time::timeout_at(
-                    retry_until.min(Instant::now() + BOUND),
-                    client.owner.installed(),
-                )
-                .await;
+                // A missing owner can return. Only route resolution can say that
+                // a different module has taken over a question with an owner.
+                let installed = if expected_owner.is_some() {
+                    Ok(Ok(true))
+                } else {
+                    tokio::time::timeout_at(
+                        retry_until.min(Instant::now() + BOUND),
+                        client.owner.installed(),
+                    )
+                    .await
+                };
                 if Instant::now() >= retry_until {
                     return Err(unmet());
                 }
@@ -971,7 +1019,7 @@ impl Budget {
                 let asked_at = client.limits.lock().unwrap().tick();
                 let answer = tokio::time::timeout_at(
                     retry_until.min(Instant::now() + MEDIA_BOUND),
-                    client.owner.media_verdict(request.clone()),
+                    client.owner.media_verdict(request.clone(), expected_owner),
                 )
                 .await
                 .unwrap_or(Err(Unanswered::TimedOut));
@@ -996,6 +1044,7 @@ impl Budget {
                         }
                         return Ok(answer);
                     }
+                    Err(Unanswered::OtherOwner) => return Err(Unanswered::OtherOwner),
                     Err(_) if unsettled_until.is_some() => {
                         if let Some(pause) = unsettled_pause(OwnerCheck::NoReadableVerdict) {
                             retry_unsettled(&mut catalog_changes, pause, retry_until).await;
@@ -1021,9 +1070,9 @@ impl Budget {
             })
     }
 
-    pub async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
+    pub async fn withdraw(&self, request: &OwnedId) -> Result<WithdrawReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
-        tokio::time::timeout(MEDIA_BOUND, client.owner.withdraw(request_id))
+        tokio::time::timeout(MEDIA_BOUND, client.owner.withdraw(request))
             .await
             .unwrap_or(Err(Unanswered::TimedOut))
     }
@@ -1173,7 +1222,7 @@ fn retry_after_ms(limit: &SpendLimit, now_ms: u64) -> u64 {
 /// The answer to a request that was not started.
 pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
     let limit = match error {
-        CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::Limit(limit) | CheckRefusal::Pending { limit, .. } => limit,
         CheckRefusal::SpendingUnsettled => {
             return Refusal::new(
                 SPENDING_UNSETTLED.into(),
@@ -1181,7 +1230,7 @@ pub fn refusal(error: &CheckRefusal, now_ms: u64) -> Refusal {
                 RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(CHECK_RETRY_MS),
             );
         }
-        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable => {
+        CheckRefusal::CardUnanswered | CheckRefusal::Unavailable | CheckRefusal::OtherOwner => {
             return Refusal::new(
                 CHECK_UNAVAILABLE.into(),
                 check_unavailable_sentence(error).into(),
@@ -1222,7 +1271,7 @@ pub fn unstarted_failure(error: &CheckRefusal, now_ms: u64) -> Failure {
 
 fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
     let limit = match error {
-        CheckRefusal::Limit(limit) => limit,
+        CheckRefusal::Limit(limit) | CheckRefusal::Pending { limit, .. } => limit,
         CheckRefusal::SpendingUnsettled => {
             return Failure::new(
                 SPENDING_UNSETTLED.into(),
@@ -1238,6 +1287,13 @@ fn failure_saying(error: &CheckRefusal, now_ms: u64, running: bool) -> Failure {
                 check_unavailable_sentence(error).into(),
             )
             .with_retry_after_ms(CHECK_RETRY_MS);
+        }
+        CheckRefusal::OtherOwner => {
+            return Failure::new(
+                CHECK_UNAVAILABLE.into(),
+                RefusalClass::Permanent,
+                CHECK_UNAVAILABLE_MESSAGE.into(),
+            );
         }
         CheckRefusal::UnexpectedMediaVerdict => {
             return Failure::new(
@@ -1292,23 +1348,29 @@ pub struct LiveHold {
 }
 
 impl LiveHold {
-    /// `card_open` if the last answer to this question was an open approval card.
+    /// Name the owner if the last answer to this question opened an approval card.
     pub async fn start(
         budget: &Budget,
         request: SpendCheck,
-        card_open: bool,
+        approval_owner: Option<&str>,
     ) -> Result<Self, CheckRefusal> {
-        Self::start_until(budget, request, card_open, Instant::now() + LIVE_START_WAIT).await
+        Self::start_until(
+            budget,
+            request,
+            approval_owner,
+            Instant::now() + LIVE_START_WAIT,
+        )
+        .await
     }
 
     pub(crate) async fn start_until(
         budget: &Budget,
         request: SpendCheck,
-        card_open: bool,
+        approval_owner: Option<&str>,
         until: Instant,
     ) -> Result<Self, CheckRefusal> {
         let (approved, hold_id) = match budget
-            .check_until(request.clone(), card_open, until)
+            .check_until(request.clone(), approval_owner, until)
             .await?
         {
             Approval::Allowed(hold) => (true, hold),
@@ -1357,10 +1419,16 @@ impl LiveHold {
             return Ok(());
         };
         self.request = request.clone();
+        let expected_owner = self.reservation.hold().map(|hold| hold.owner.as_str());
         if let Approval::Allowed(hold) = self
             .reservation
             .budget
-            .check_until(request, false, self.key_check_deadline().min(until))
+            .check_until_for(
+                request,
+                false,
+                expected_owner,
+                self.key_check_deadline().min(until),
+            )
             .await?
         {
             self.approved = true;
@@ -1447,7 +1515,11 @@ impl LiveHold {
         let started = Instant::now();
         let prior_refusal = self.renewal_refusal.take();
         let needs_verdict = self.unsettled_until_ms.is_some() || prior_refusal.is_some();
-        let expected_owner = base_hold.map(|hold| hold.owner.as_str());
+        let approval_owner = match &prior_refusal {
+            Some(CheckRefusal::Pending { owner, .. }) => Some(owner.as_str()),
+            _ => None,
+        };
+        let expected_owner = base_hold.map(|hold| hold.owner.as_str()).or(approval_owner);
         let ask = async {
             let verdict = budget
                 .check_once(&request, false, true, needs_verdict, expected_owner)
@@ -1503,7 +1575,9 @@ impl LiveHold {
             if !matches!(
                 verdict,
                 Ok(CheckOutcome::Approved(Approval::Allowed(_)))
-                    | Err(CheckRefusal::Limit(_) | CheckRefusal::UnexpectedMediaVerdict)
+                    | Err(CheckRefusal::Limit(_)
+                        | CheckRefusal::Pending { .. }
+                        | CheckRefusal::UnexpectedMediaVerdict)
             ) {
                 return Err(refused);
             }
@@ -1574,7 +1648,9 @@ impl LiveHold {
                 // Repeating the id avoids reserving that minute a second time.
                 self.renewal = Some(request);
             }
-            Err(error @ CheckRefusal::Limit(_)) if answered_at < self.allowed_until_ms => {
+            Err(error @ (CheckRefusal::Limit(_) | CheckRefusal::Pending { .. }))
+                if answered_at < self.allowed_until_ms =>
+            {
                 // This refusal is for the next minute, not the one already paid
                 // for. Ask once more at the boundary in case approval came in.
                 self.waiting_for_answer = false;
@@ -1702,7 +1778,7 @@ mod tests {
             let started = Instant::now();
             assert!(matches!(
                 budget
-                    .check_until(request("silent"), false, started + Duration::from_secs(3))
+                    .check_until(request("silent"), None, started + Duration::from_secs(3))
                     .await,
                 Err(CheckRefusal::Unavailable)
             ));
@@ -1717,7 +1793,7 @@ mod tests {
         let request = Attribution::default().request("first-try".into(), Some(10), None);
         assert_eq!(
             budget
-                .check_until(request, false, Instant::now())
+                .check_until(request, None, Instant::now())
                 .await
                 .unwrap(),
             Approval::Allowed(None)

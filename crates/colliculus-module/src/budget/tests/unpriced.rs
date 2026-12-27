@@ -268,7 +268,7 @@ async fn live_work_repeats_its_first_question_and_extends_at_the_current_price()
 #[tokio::test]
 async fn an_unpriced_minute_extends_a_hold_placed_without_an_estimate() {
     let fake = Fake::new([hold("live-hold"), hold("live-hold")]).taking_unpriced();
-    let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
+    let mut live = LiveHold::start(&fake.client(), unknown("base"), None)
         .await
         .unwrap();
     live.admitted(0);
@@ -299,7 +299,7 @@ async fn without_the_extension_capability_each_minute_gets_a_hold_that_ends_with
         let lines = Lines::default();
         let _logs =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
-        let mut live = LiveHold::start(&client, unknown("base"), false)
+        let mut live = LiveHold::start(&client, unknown("base"), None)
             .await
             .unwrap();
         live.admitted(0);
@@ -344,7 +344,7 @@ async fn the_last_minutes_own_hold_is_released_with_the_work() {
     for dropped in [false, true] {
         let fake = Fake::new([hold("live-hold"), hold("minute")]);
         *fake.capabilities.lock().unwrap() = vec![UNPRICED];
-        let mut live = LiveHold::start(&fake.client(), unknown("base"), false)
+        let mut live = LiveHold::start(&fake.client(), unknown("base"), None)
             .await
             .unwrap();
         live.admitted(0);

@@ -291,6 +291,22 @@ async fn a_limit_on_the_chosen_key_ends_an_order_before_anything_is_sent() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_owner_swap_order_paying_key_sends_nothing() {
+    let hold = Verdict::allow_with_hold("old-hold", HOLD_ENDS_MS);
+    let other_hold = Verdict::allow_with_hold("new-hold", HOLD_ENDS_MS);
+    let order = Order::start(vec![hold.into(), other_hold.into()]).await;
+    *order.f.fake.budget_owner.lock().unwrap() = "replacement-tracker";
+    let status = order.step(0).await;
+    assert_eq!(status["status"], "failed", "{status}");
+    assert_eq!(status["code"], "spend_check_unavailable");
+    order.assert_asked(1, 0);
+    assert_eq!(order.sent(), 0);
+    assert!(order.released().is_empty());
+    let usage = order.paid.usage.read(READER, UsageReadRequest::new(10));
+    assert!(usage.await.unwrap().entries.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_order_sends_nothing_until_the_question_about_its_key_is_answered() {
     let approved = || Reply::from(Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS));
     let order = Order::start(vec![approved(), Reply::Absent, approved()]).await;

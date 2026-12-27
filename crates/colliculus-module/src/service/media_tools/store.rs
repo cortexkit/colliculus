@@ -99,6 +99,8 @@ pub(super) struct Task {
     pub verdict_request: Option<VerdictRequest>,
     pub status: Status,
     pub card_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_owner: Option<String>,
     pub hold_id: Option<Hold>,
     pub release_sent: bool,
     pub open_attempted: bool,
@@ -169,6 +171,16 @@ pub(super) enum PositionOutcome {
 }
 
 impl Task {
+    pub fn approval_owner(&self) -> &str {
+        self.approval_owner
+            .as_deref()
+            .unwrap_or(colliculus_core::budget::LEGACY_OWNER)
+    }
+
+    pub fn set_approval_owner(&mut self, owner: String) {
+        self.approval_owner = (owner != colliculus_core::budget::LEGACY_OWNER).then_some(owner);
+    }
+
     pub fn scope(&self) -> &ScopeSelector {
         &self.owner.scope
     }

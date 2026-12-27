@@ -230,8 +230,12 @@ impl MediaTools {
     pub(super) async fn withdraw_card(&self, task: &mut Task) -> Result<(), Code> {
         let now = self.clock.now_ms();
         if withdraw_due(task).is_some_and(|due| due <= now) {
-            let done = match self.budget.withdraw(&task.id).await {
-                Ok(_) | Err(Unanswered::Refused(_)) => true,
+            let approval = colliculus_core::budget::OwnedId {
+                owner: task.approval_owner().into(),
+                id: task.id.clone(),
+            };
+            let done = match self.budget.withdraw(&approval).await {
+                Ok(_) | Err(Unanswered::Refused(_) | Unanswered::OtherOwner) => true,
                 // By then the card has expired by itself.
                 Err(_) => now >= deadline(task),
             };

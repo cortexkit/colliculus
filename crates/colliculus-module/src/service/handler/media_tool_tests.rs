@@ -106,6 +106,7 @@ struct Fake {
     cancel_failure: AtomicBool,
     withdraw_failure: AtomicBool,
     tracker_absent: AtomicBool,
+    budget_owner: Mutex<&'static str>,
     without_card_tag: AtomicBool,
     without_wake: AtomicBool,
     head_unreadable: AtomicBool,
@@ -232,18 +233,39 @@ impl Owner for Fake {
     async fn media_verdict(
         &self,
         request: VerdictRequest,
+        expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
-        self.verdict(request, true).await.map(LimitVerdict::legacy)
+        if self.tracker_absent.load(Ordering::SeqCst) {
+            return Err(Unanswered::Unavailable);
+        }
+        let owner = *self.budget_owner.lock().unwrap();
+        if expected_owner.is_some_and(|expected| expected != owner) {
+            return Err(Unanswered::OtherOwner);
+        }
+        self.verdict(request, true).await.map(|reply| LimitVerdict {
+            reply,
+            owner: owner.into(),
+            word: None,
+        })
     }
     async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+        if hold.owner != *self.budget_owner.lock().unwrap() {
+            return Err(Unanswered::OtherOwner);
+        }
         self.event(format!("release:{}", hold.id));
         if self.release_timeout.swap(false, Ordering::SeqCst) {
             return std::future::pending().await;
         }
         Ok(ReleaseReply::new(false))
     }
-    async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
-        self.event(format!("withdraw:{request_id}"));
+    async fn withdraw(
+        &self,
+        approval: &colliculus_core::budget::OwnedId,
+    ) -> Result<WithdrawReply, Unanswered> {
+        if approval.owner != *self.budget_owner.lock().unwrap() {
+            return Err(Unanswered::OtherOwner);
+        }
+        self.event(format!("withdraw:{}", approval.id));
         if self.withdraw_failure.swap(false, Ordering::SeqCst) {
             return Err(Unanswered::Unavailable);
         }
@@ -654,6 +676,7 @@ impl Fixture {
             cancel_failure: AtomicBool::new(false),
             withdraw_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
+            budget_owner: Mutex::new(colliculus_core::budget::LEGACY_OWNER),
             without_card_tag: AtomicBool::new(false),
             without_wake: AtomicBool::new(false),
             head_unreadable: AtomicBool::new(false),
@@ -2137,6 +2160,62 @@ async fn waiting_expiry_and_negative_verdicts_are_terminal_and_erase_input() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_owner_swap_order_keeps_its_approval_owner_after_restart() {
+    let first = || filed(pending("budget-card"), "el_original");
+    let mut f = Fixture::new(false, true, true, vec![first(), first()]);
+    *f.fake.budget_owner.lock().unwrap() = "original-tracker";
+    let (error, answer) = f.image().await;
+    assert_eq!(error, None);
+    assert_eq!(answer["status"], "waiting_approval");
+    let id = answer["task_id"].as_str().unwrap();
+    assert_eq!(
+        record(&f.fake.store, id).unwrap()["approval_owner"],
+        "original-tracker"
+    );
+
+    f.budget = Budget::new(f.fake.clone()).with_keys(f.fake.clone());
+    f.handler = f.handler_for(Config::default());
+    f.handler
+        .0
+        .media_tools
+        .get()
+        .unwrap()
+        .recover()
+        .await
+        .unwrap();
+    f.tick(5_000).await;
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        record(&f.fake.store, id).unwrap()["status"],
+        "waiting_approval"
+    );
+
+    f.fake.tracker_absent.store(true, Ordering::SeqCst);
+    f.tick(35_000).await;
+    assert_eq!(
+        record(&f.fake.store, id).unwrap()["status"],
+        "waiting_approval"
+    );
+
+    *f.fake.budget_owner.lock().unwrap() = "replacement-tracker";
+    f.fake.tracker_absent.store(false, Ordering::SeqCst);
+    f.tick(65_000).await;
+    f.tick(95_000).await;
+    let row = record(&f.fake.store, id).unwrap();
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["code"], "spend_check_unavailable");
+    assert_eq!(
+        row["withdraw_card"], false,
+        "nothing remains to withdraw at the new owner"
+    );
+    assert_eq!(f.fake.requests.lock().unwrap().len(), 2);
+    assert!(!f
+        .events()
+        .iter()
+        .any(|event| event.starts_with("withdraw:")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_allow_releases_its_hold_if_cancel_or_expiry_won() {
     for cancel in [true, false] {
         let f = Fixture::new(
@@ -2920,7 +2999,7 @@ async fn silence_after_an_open_card_is_never_an_approval() {
         .collect(),
     );
     let stack = || Attribution::default().request("stack-request".into(), Some(250), None);
-    let CheckRefusal::Limit(limit) = f.budget.check(stack()).await.unwrap_err() else {
+    let CheckRefusal::Pending { limit, owner } = f.budget.check(stack()).await.unwrap_err() else {
         panic!("expected a spend limit");
     };
     assert_eq!(limit.card_id.as_deref(), Some("stack-card"));
@@ -2928,7 +3007,7 @@ async fn silence_after_an_open_card_is_never_an_approval() {
     let start = tokio::time::Instant::now();
     assert!(matches!(
         f.budget
-            .check_until(stack(), true, start + Duration::from_secs(60))
+            .check_until(stack(), Some(&owner), start + Duration::from_secs(60))
             .await,
         Err(CheckRefusal::CardUnanswered)
     ));

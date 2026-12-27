@@ -11,6 +11,7 @@ use cortexkit_role_budget::{
 #[derive(Default)]
 struct OpenCard {
     asked: Mutex<Vec<(String, Option<u64>)>>,
+    replaced: AtomicBool,
     price: Mutex<Option<u64>>,
     approved: AtomicBool,
     silent: AtomicBool,
@@ -20,6 +21,14 @@ struct OpenCard {
 }
 
 impl OpenCard {
+    fn owner(&self) -> &str {
+        if self.replaced.load(Ordering::SeqCst) {
+            "replacement-tracker"
+        } else {
+            budget::LEGACY_OWNER
+        }
+    }
+
     fn answer(&self, id: String, estimate: Option<u64>) -> Result<Verdict, budget::Unanswered> {
         if self.silent.load(Ordering::SeqCst) {
             return Err(budget::Unanswered::Unavailable);
@@ -65,9 +74,26 @@ impl budget::Owner for OpenCard {
         request: VerdictRequest,
         _: Option<&Hold>,
     ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
+        self.verdict_for(request, None, None).await
+    }
+
+    async fn verdict_for(
+        &self,
+        request: VerdictRequest,
+        _: Option<&Hold>,
+        expected_owner: Option<&str>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
+        let owner = self.owner().to_owned();
+        if expected_owner.is_some_and(|expected| expected != owner) {
+            return Err(budget::Unanswered::OtherOwner);
+        }
         self.allow_through(self.answer(request.request_id, Some(request.est_cost_nanos)))
             .await
-            .map(budget::LimitVerdict::legacy)
+            .map(|reply| budget::LimitVerdict {
+                reply,
+                owner,
+                word: None,
+            })
     }
 
     async fn unpriced_verdict(
@@ -131,6 +157,61 @@ async fn assert_blocked(jobs: &Jobs) {
     let error = jobs.submit("alice", job()).await.unwrap_err();
     assert_eq!(error.code, "spend_limit_reached");
     assert_eq!(error.detail.members["card_id"], "fixture-card");
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_submit_replaces_the_card_and_keeps_legacy_ids_plain() {
+    let f = Fixture::new(LaneOptions::default(), false);
+    let owner = Arc::new(OpenCard::default());
+    *owner.price.lock().unwrap() = Some(41);
+    let jobs = started(&f, f.store.clone(), &owner);
+    let row = || {
+        let store = f.store.lock().unwrap();
+        store
+            .connection()
+            .query_row(
+                "SELECT job_id,budget_request_id FROM jobs_pending_budget",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+
+    assert_blocked(&jobs).await;
+    let legacy = row();
+    assert_eq!(
+        legacy.1.as_bytes(),
+        owner.asked.lock().unwrap()[0].0.as_bytes()
+    );
+    assert_blocked(&jobs).await;
+    assert_eq!(
+        row(),
+        legacy,
+        "the repeat writes the legacy row back unchanged"
+    );
+
+    owner.replaced.store(true, Ordering::SeqCst);
+    *owner.price.lock().unwrap() = Some(73);
+    assert_blocked(&jobs).await;
+    let replacement = row();
+    let asked = owner.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3);
+    assert_ne!(replacement.0, legacy.0);
+    assert_ne!(
+        asked[2].0, legacy.1,
+        "the old id must never reach the replacement"
+    );
+    assert_eq!(asked[2].1, Some(73), "new work uses the current estimate");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replacement.1).unwrap(),
+        json!({"owner": "replacement-tracker", "id": asked[2].0}),
+    );
+    assert_blocked(&jobs).await;
+    assert_eq!(
+        row(),
+        replacement,
+        "the replacement can answer its own card"
+    );
 }
 
 #[tokio::test(start_paused = true)]

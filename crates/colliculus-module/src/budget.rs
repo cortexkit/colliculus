@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use colliculus_core::{
     budget::{
         unpriced_capability, Attribution, BatchEstimator, Budget, CatalogStatus, Hold,
-        LimitVerdict, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
+        LimitVerdict, OwnedId, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
     },
     usage::{UsageReaderPresence, SPENDING_TRACKER},
 };
@@ -204,14 +204,28 @@ impl Owner for SpendingTracker {
 
     async fn verdict(
         &self,
+        request: VerdictRequest,
+        hold: Option<&Hold>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        self.verdict_for(request, hold, None).await
+    }
+
+    async fn verdict_for(
+        &self,
         mut request: VerdictRequest,
         hold: Option<&Hold>,
+        expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         request.hold_id = hold.map(|hold| hold.id.clone());
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         decode_limits(
             self.transport
-                .call_resolved(VERDICT, params, None, hold.map(|hold| hold.owner.as_str()))
+                .call_resolved(
+                    VERDICT,
+                    params,
+                    None,
+                    hold.map(|hold| hold.owner.as_str()).or(expected_owner),
+                )
                 .await,
         )
     }
@@ -243,6 +257,7 @@ impl Owner for SpendingTracker {
     async fn media_verdict(
         &self,
         request: VerdictRequest,
+        expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
@@ -251,7 +266,7 @@ impl Owner for SpendingTracker {
                 VERDICT,
                 params,
                 Some(cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY),
-                None,
+                expected_owner,
             )
             .await;
         decode_with_limits(
@@ -270,20 +285,19 @@ impl Owner for SpendingTracker {
         cortexkit_role_budget::decode_release_reply(&body).map_err(unreadable)
     }
 
-    async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
+    async fn withdraw(&self, approval: &OwnedId) -> Result<WithdrawReply, Unanswered> {
         let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
-        let request = WithdrawRequest::new(request_id);
-        decode_reply(
-            transport
-                .call_requiring(
-                    cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY,
-                    WITHDRAW,
-                    serde_json::json!(request),
-                )
-                .await
-                .and_then(|reply| reply.ok_or(PeerError::Unavailable)),
-            cortexkit_role_budget::decode_withdraw_reply,
-        )
+        let request = WithdrawRequest::new(&approval.id);
+        let reply = transport
+            .call_resolved(
+                WITHDRAW,
+                serde_json::json!(request),
+                Some(cortexkit_role_budget::BUDGET_CARD_WAIT_CAPABILITY),
+                Some(&approval.owner),
+            )
+            .await;
+        let (body, _) = resolved_answer(reply)?;
+        cortexkit_role_budget::decode_withdraw_reply(&body).map_err(unreadable)
     }
 }
 
@@ -337,6 +351,7 @@ pub(crate) fn decode_media_verdict(
     )
 }
 
+#[cfg(all(test, feature = "test-fakes"))]
 fn decode_reply<T>(
     reply: Result<Vec<u8>, PeerError>,
     decode: impl FnOnce(&[u8]) -> Result<T, cortexkit_role_budget::ReplyDecodeError>,
