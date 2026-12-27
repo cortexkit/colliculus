@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "colliculus-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "colliculus-engines"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "colliculus-module"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -827,9 +827,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-budget"
-version = "0.1.25"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eacf734b90b01368be93e86845e04814386b214f278341c2e719b58d600d6fef"
+checksum = "5352f5c7876a1a4cc4ef50f02c983aad8423e77bd3ed8fe07f7f039a328f7bf2"
 dependencies = [
  "serde",
  "serde_json",
@@ -846,9 +846,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.97"
+version = "0.10.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2300b75dec915616f5d61da409d7f79f882547c4ccea91542398bb52c4c69b8b"
+checksum = "8b6ec20be9d543dc9e35328bf5263dd2f6e2f619347f392abfa5a6e9babdd975"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -863,9 +863,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.19.102"
+version = "0.19.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd16ede3659bef0ca1f4ee4fdaab94f9876016ebf0f3967111c55d9b058fba45"
+checksum = "fdf8e964110827cba24b3840607091a196302e89bd9e5ec967e9de120b44e1a2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -913,9 +913,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.22"
+version = "0.10.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5734cab59073f162081c0b14b915b7f778de7d3b7f8f14626a338293ce77f91"
+checksum = "c369596ce975458d7f172be92f19a8c37b37febf498f49432a4af65dcb750892"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
