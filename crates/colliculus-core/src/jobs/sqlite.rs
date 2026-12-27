@@ -271,8 +271,13 @@ const LIVE: &str = "SELECT rowid,id,kind,model,account_provider,local,status,lan
     FROM jobs INDEXED BY jobs_lane WHERE status IN ('queued','running') ORDER BY rowid";
 const STATUS_BY_JOB: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
     WHERE id=?1 AND principal=?2";
-const STATUS_WITH_CONTEXT: &str = "SELECT id,status,failure,kind,engine,
-        EXISTS(SELECT 1 FROM usage_attempts WHERE job_id=jobs.id)
+// Apps poll this while a job runs. The engine stands behind the request in a row,
+// which can be long, so it is read only once there is a failure to explain.
+const STATUS_WITH_CONTEXT: &str = "SELECT id,status,failure,
+        CASE WHEN failure IS NOT NULL THEN kind END,
+        CASE WHEN failure IS NOT NULL THEN engine END,
+        CASE WHEN failure IS NOT NULL
+            THEN EXISTS(SELECT 1 FROM usage_attempts WHERE job_id=jobs.id) ELSE 0 END
     FROM jobs INDEXED BY jobs_status WHERE id=?1 AND principal=?2";
 const STATUS_BY_CALL: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
     WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1) ORDER BY rowid";
