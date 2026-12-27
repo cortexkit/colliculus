@@ -1,0 +1,55 @@
+{
+  "sharedReader": "cortexkit-role-routing 0.10.15",
+  "scope": "Synthetic real-handler replies; not evidence of downstream application relay",
+  "pairs": [
+    {
+      "scenario": "account-quota-reserved (99.7% weekly)",
+      "method": "route.account_for",
+      "frame": "error",
+      "before": {"code":"account_pool_reserve_limited","detail":{"code":"account_pool_reserve_limited","decision_id":"acd_af340cc8f5ca3562c17f5b5a","exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],"reset_at_ms":1800000900000,"retry_after_s":900},"message":"no account admitted: account_pool_reserve_limited"},
+      "after": {"code":"account_pool_reserve_limited","detail":{"causes":[{"code":"quota_reserved","group":"settings"}],"code":"account_pool_reserve_limited","decision_id":"acd_af340cc8f5ca3562c17f5b5a","exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],"reset_at_ms":1800000900000,"retry_after_s":900},"message":"no account admitted: account_pool_reserve_limited"}
+    },
+    {
+      "scenario": "account-week-fully-used (100% weekly)",
+      "method": "route.account_for",
+      "frame": "error",
+      "before": {"code":"account_pool_reserve_limited","detail":{"code":"account_pool_reserve_limited","decision_id":"acd_facfedd368b112bea36eb745","exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],"reset_at_ms":1800000900000,"retry_after_s":900},"message":"no account admitted: account_pool_reserve_limited"},
+      "after": {"code":"account_pool_reserve_limited","detail":{"causes":[{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":"synthetic"},"when":1800086400000}}],"code":"account_pool_reserve_limited","decision_id":"acd_facfedd368b112bea36eb745","exclusions":[{"account_id":"oauth-account","reason":"below_reserve","window":"seven_day"}],"reset_at_ms":1800000900000,"retry_after_s":900},"message":"no account admitted: account_pool_reserve_limited"}
+    },
+    {
+      "scenario": "account-family-fully-used (100% family, 10% general)",
+      "method": "route.account_for",
+      "frame": "error",
+      "before": {"code":"account_pool_reserve_limited","detail":{"code":"account_pool_reserve_limited","decision_id":"acd_dbd1799ef3a52c7228a0210b","exclusions":[{"account_id":"oauth-account","family":"other","reason":"scope_exhausted"}],"reset_at_ms":1800000031000,"retry_after_s":91},"message":"no account admitted: account_pool_reserve_limited"},
+      "after": {"code":"account_pool_reserve_limited","detail":{"causes":[{"code":"quota_exhausted","group":"limit","values":{"provider":{"id":"synthetic"},"when":1800000031000}}],"code":"account_pool_reserve_limited","decision_id":"acd_dbd1799ef3a52c7228a0210b","exclusions":[{"account_id":"oauth-account","family":"other","reason":"scope_exhausted"}],"reset_at_ms":1800000031000,"retry_after_s":91},"message":"no account admitted: account_pool_reserve_limited"}
+    },
+    {
+      "scenario": "both_withheld_categories_keep_their_own_permission_entry",
+      "method": "route.account_for",
+      "frame": "error",
+      "before": {"code":"auth_required","detail":{"categories":["llm-provider","llm-gateway"],"cause":"keys_withheld"},"message":"routing selects no accounts for provider `synthetic` Routing may not list the vault's keys of the group llm-provider and llm-gateway, so it can't tell whether a fitting one is there. A person can allow it on the permissions page."},
+      "after": {"code":"auth_required","detail":{"categories":["llm-provider","llm-gateway"],"cause":"keys_withheld","causes":[{"code":"keys_withheld","group":"permission","values":{"category":"llm-provider"}},{"code":"keys_withheld","group":"permission","values":{"category":"llm-gateway"}}]},"message":"routing selects no accounts for provider `synthetic` Routing may not list the vault's keys of the group llm-provider and llm-gateway, so it can't tell whether a fitting one is there. A person can allow it on the permissions page."}
+    },
+    {
+      "scenario": "short_hold_keeps_the_allocator_retry",
+      "method": "route.account_for",
+      "frame": "error",
+      "before": {"code":"account_hold","detail":{"until_ms":1800000017321},"message":"account oauth-account is in a short hold; retry after 18 s"},
+      "after": {"code":"account_hold","detail":{"causes":[{"code":"account_paused","group":"wait","values":{"delay":17321}}],"until_ms":1800000017321},"message":"account oauth-account is in a short hold; retry after 18 s"}
+    },
+    {
+      "scenario": "continuation_with_reported_quota_keeps_its_window_and_retry",
+      "method": "route.account_for (mode continue)",
+      "frame": "response",
+      "before": {"result":{"detail":{"limit_window":"five_hour","message":"no compatible account is available"},"kind":"hold","routing_code":"account_pool_exhausted","until_ms":1800000060000}},
+      "after": {"result":{"detail":{"causes":[{"code":"quota_exhausted","group":"limit","values":{"when":1800000060000}}],"limit_window":"five_hour","message":"no compatible account is available"},"kind":"hold","routing_code":"account_pool_exhausted","until_ms":1800000060000}}
+    },
+    {
+      "scenario": "continuation_with_a_scalar_detail_and_its_replay_stay_exact",
+      "method": "route.account_for (mode continue)",
+      "frame": "response",
+      "before": {"result":{"detail":"admission is unknown","kind":"refuse","routing_code":"unknown_decision"}},
+      "after": {"result":{"detail":"admission is unknown","kind":"refuse","routing_code":"unknown_decision"}}
+    }
+  ]
+}

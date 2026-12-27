@@ -528,34 +528,30 @@ fn a_refusal_with_causes_is_treated_as_the_one_without() {
     use crate::{attempt::outcome, causes};
     use cortexkit_role_media::errors::check_failure;
 
-    for name in [
-        "01-account-hold",
-        "02-account-quota",
-        "03-account-exhausted",
-        "04-account-withheld",
-    ] {
-        let read = |half: &str| -> Refusal {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/test-vectors/striatum-refusal-causes-v1-preview/"
-            );
-            let text = std::fs::read_to_string(format!("{path}{name}.{half}.json")).unwrap();
-            routing_error(PeerError::Refused(serde_json::from_str(&text).unwrap()))
-        };
-        let (old, mut new) = (read("old"), read("new"));
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/striatum-account-causes-v1-pretag/pairs.json"
+    ))
+    .unwrap();
+    let refused: Vec<_> = recorded["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|pair| pair["frame"] == "error")
+        .collect();
+    assert!(!refused.is_empty());
+    for pair in refused {
+        let name = pair["scenario"].as_str().unwrap();
+        let read = |half: &str| routing_error(PeerError::Refused(pair[half].clone()));
+        let (old, mut new) = (read("before"), read("after"));
 
         let explained = causes::for_refusal(&new, causes::Context::default()).unwrap();
-        let codes: Vec<_> = explained
-            .as_slice()
-            .iter()
-            .map(|cause| (cause.module.as_deref(), cause.code.as_str()))
-            .collect();
-        let sent = new.detail.members["causes"][0]["code"].as_str().unwrap();
-        assert_eq!(
-            codes,
-            [(None, "no_model_available"), (Some("striatum"), sent)],
-            "{name}"
-        );
+        let (own, passed_on) = explained.as_slice().split_first().unwrap();
+        assert_eq!(own.code, "no_model_available", "{name}");
+        let mut sent = new.detail.members["causes"].clone();
+        for entry in sent.as_array_mut().unwrap() {
+            entry["module"] = json!("striatum");
+        }
+        assert_eq!(json!(passed_on), sent, "{name}");
 
         // A long list must not make the failure, and the cost beside it, unreadable.
         let one = new.detail.members["causes"][0].clone();
