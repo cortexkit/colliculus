@@ -16,7 +16,7 @@ Version 1.2 adds the three `…-not-checked.json` samples. The others are unchan
 | `voice-message-refused-unsynced.json` | The same request refused because the other computers' totals can't be read. |
 | `voice-message-key-limit.json` | `media.status` of a voice message that was accepted and then ended before it was sent, because the provider key that routing chose has reached its own limit. |
 | `voice-message-card.json` | The same request refused while a Locked approval card is open. |
-| `voice-message-not-checked.json` | The same request refused because the Spending Tracker, which knows of limits, gave no answer for a minute. |
+| `voice-message-not-checked.json` | The same request refused because the Spending Tracker, which knows of limits, gave no answer for 15 seconds. |
 | `call-key-not-checked.json` | A `realtime.token` request refused for the same reason after ten seconds. |
 | `call-ended-not-checked.json` | The `ended` event and the ended answer of a GPT-Live call that went on for five minutes without an answer from the Spending Tracker. |
 | `call-key-refused.json` | A `realtime.token` request refused before Colliculus reads a vendor key. |

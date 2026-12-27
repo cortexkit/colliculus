@@ -282,7 +282,8 @@ async fn spend_outage_job_timeout_at_submission_or_key_check_does_not_send_or_bi
             assert_eq!(refusal.detail.retry_after_ms, Some(5000));
             assert!(fake.releases.lock().unwrap().is_empty());
         }
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(60));
+        let waited = if selected_key_check { 60 } else { 15 };
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(waited));
         assert!(f.key_calls().is_empty());
         assert!(engine.engine_inputs("fixture-model").is_empty());
         assert!(f.entries().await["entries"].as_array().unwrap().is_empty());

@@ -30,6 +30,10 @@ use tokio::{sync::watch, time::Instant};
 pub const BOUND: Duration = Duration::from_millis(300);
 pub const MEDIA_BOUND: Duration = Duration::from_secs(5);
 pub const LIVE_START_WAIT: Duration = Duration::from_secs(10);
+/// How long a submit waits for its first answer. The contract allows a minute, but an
+/// app gives a submit 20 to 30 seconds. If it gave up first, the person would read that
+/// the computer doesn't answer, and not why.
+pub const SUBMIT_WAIT: Duration = Duration::from_secs(15);
 pub const MINUTE_MS: u64 = 60_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 /// Says that it is one key's limit, so that the person knows what to raise.
@@ -698,7 +702,7 @@ impl Budget {
         check: SpendCheck,
         card_open: bool,
     ) -> Result<Approval, CheckRefusal> {
-        self.check_until(check, card_open, Instant::now() + NEW_SPEND_CHECK_WAIT)
+        self.check_until(check, card_open, Instant::now() + SUBMIT_WAIT)
             .await
     }
 
