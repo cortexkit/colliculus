@@ -99,8 +99,8 @@ impl Calls {
             .ok_or_else(|| front_unavailable("no_head"))?;
         tokio::time::timeout(self.timeout(), inputs.directory.locate_head(agent))
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?
+            .map_err(|_| part_unavailable())?
+            .map_err(|_| part_unavailable())?
             .ok_or_else(|| front_unavailable("no_head"))
     }
 
@@ -114,7 +114,7 @@ impl Calls {
             .as_ref()
             .ok_or_else(|| front_unavailable("no_head"))?;
         let runner = (inputs.runner)(&target);
-        let description = runner.describe().await.map_err(|_| unavailable())?;
+        let description = runner.describe().await.map_err(|_| part_unavailable())?;
         Ok(Head {
             target,
             runner,
@@ -166,7 +166,7 @@ impl Calls {
                         "fork_refused"
                     })
                 }
-                _ => unavailable(),
+                _ => part_unavailable(),
             })?;
         Ok(Fork {
             id: prepared.fork_id,
@@ -183,14 +183,14 @@ impl Calls {
         agent: &RegisteredAgent,
         call_id: &str,
     ) -> Result<(FrontPack, String), Refusal> {
-        let inputs = self.front.as_ref().ok_or_else(unavailable)?;
+        let inputs = self.front.as_ref().ok_or_else(part_unavailable)?;
         let pack = inputs
             .context
             .front_for_call(principal, agent, call_id)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| part_unavailable())?;
         let ContextAnswer::Front(pack) = pack else {
-            return Err(unavailable());
+            return Err(part_unavailable());
         };
         let name = if pack.persona.is_empty() {
             agent.agent_id.clone()

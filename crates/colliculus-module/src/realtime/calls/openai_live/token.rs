@@ -140,7 +140,7 @@ impl Calls {
                 self.openai_live_start(principal, &input.agent, &request.call_id),
             )
             .await
-            .map_err(|_| unavailable())??;
+            .map_err(|_| part_unavailable())??;
             let permit = input.lane.acquire()?;
             let record_id = call_record_id(principal, &request.call_id, &target.provider, MODEL);
             let (conversation, admission_id) = tokens::admission_ids(principal, &request.call_id);
@@ -151,7 +151,7 @@ impl Calls {
             let admission =
                 tokio::time::timeout(self.timeout(), self.inputs.routing.account_for(route))
                     .await
-                    .map_err(|_| unavailable())??;
+                    .map_err(|_| part_unavailable())??;
             self.check_paying_key(&mut hold, &admission).await?;
             let now = self.now();
             let mut usage = UsageRecord::new(

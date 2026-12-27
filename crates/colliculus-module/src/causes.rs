@@ -9,6 +9,10 @@ use std::sync::LazyLock;
 
 pub const JSON: &[u8] = include_bytes!("../causes-colliculus.json");
 
+/// The reason beside `vendor_unavailable` when the provider was never asked, because
+/// something in CortexKit didn't answer.
+pub(crate) const PART_UNAVAILABLE: &str = "part_unavailable";
+
 static LIST: LazyLock<CauseList> =
     LazyLock::new(|| CauseList::parse(JSON).expect("the embedded causes list must be valid"));
 
@@ -129,6 +133,8 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
             "certificate_untrusted"
         }
         ("vendor_unavailable", Some("timed_out")) => "provider_too_slow",
+        ("vendor_unavailable", Some(PART_UNAVAILABLE))
+        | ("context_unavailable" | "agent_directory_unavailable", _) => "part_unavailable",
         ("vendor_unavailable", _)
             if context.work == Some(Work::Call) && context.progress == Progress::Running =>
         {
@@ -161,8 +167,7 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
         ("realtime_lane_full", _) => "calls_full",
         ("queue_full", _) => "too_many_waiting",
         ("privacy_local_only", _) => "stays_on_devices",
-        ("catalog_withdrawn", _)
-        | ("engine_unavailable", Some(WITHDRAWN_REASON | "decommissioned")) => {
+        ("catalog_withdrawn", _) | ("engine_unavailable", Some(WITHDRAWN_REASON)) => {
             "model_list_withdrawn"
         }
         ("catalog_unchecked", _) | ("engine_unavailable", Some(UNCHECKED_REASON)) => {
@@ -172,7 +177,8 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
         ("routing_refused", _) => "no_model_available",
         ("admission_lapsed", _) => "account_not_confirmed",
         ("deadline_exceeded", _) => "out_of_time",
-        ("module_restarted", _) => "restarted",
+        // A lane is only paused while the module stops.
+        ("module_restarted" | "lane_paused", _) => "restarted",
         ("not_ready", _) => "starting",
         ("engine_unavailable", Some("call_model_update_unsupported")) => "call_model_needs_update",
         ("engine_unavailable", Some("call_model_update_unconfirmed")) => "call_model_not_ready",
@@ -224,12 +230,9 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
             "internal"
             | "internal_error"
             | "service_unavailable"
-            | "context_unavailable"
-            | "agent_directory_unavailable"
             | "job_result_unreadable"
             | "failure_unreadable"
             | "pack_too_large"
-            | "lane_paused"
             | "storage_unavailable"
             | "job_store_unavailable"
             | "object_store_unavailable",
@@ -295,7 +298,9 @@ fn started(
             | "proxy_sign_in"
             | "certificate_untrusted"
             | "stays_on_devices"
-    ) || facts.reason == Some("not_started")
+            | "part_unavailable"
+    ) || code == "lane_paused"
+        || facts.reason == Some("not_started")
         || facts.unsent
         || context.progress == Progress::NotSent
     {

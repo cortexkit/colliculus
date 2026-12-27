@@ -451,6 +451,16 @@ fn unavailable() -> Refusal {
         RefusalDetail::new(RefusalClass::Transient).with_retry_after_ms(5000),
     )
 }
+/// Something in CortexKit that a call needs doesn't answer, so the provider was never
+/// asked. The code is the one that callers know; the reason tells the two apart.
+fn part_unavailable() -> Refusal {
+    let mut error = unavailable();
+    error
+        .detail
+        .members
+        .insert("reason".into(), crate::causes::PART_UNAVAILABLE.into());
+    error
+}
 fn storage() -> Refusal {
     let mut error = unavailable();
     error.code = "storage_unavailable".into();

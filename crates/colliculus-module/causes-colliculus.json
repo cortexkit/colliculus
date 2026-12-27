@@ -225,6 +225,11 @@
       "about": "A job wasn't finished in the time that the app gave it."
     },
     {
+      "code": "part_unavailable",
+      "group": "connection",
+      "about": "Another part of CortexKit that this needs, such as Agent Coordination, doesn't answer. Nothing was sent to a provider."
+    },
+    {
       "code": "provider_answer_unusable",
       "group": "provider",
       "about": "The provider took the work, but ended it itself or sent something that can't be used. It may have cost something.",

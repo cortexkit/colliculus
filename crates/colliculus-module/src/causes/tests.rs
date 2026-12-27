@@ -61,6 +61,9 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
         ("admission_lapsed", "account_not_confirmed"),
         ("deadline_exceeded", "out_of_time"),
         ("module_restarted", "restarted"),
+        ("lane_paused", "restarted"),
+        ("context_unavailable", "part_unavailable"),
+        ("agent_directory_unavailable", "part_unavailable"),
         ("not_ready", "starting"),
         ("engine_unavailable", "no_model_available"),
         ("protocol_unsupported", "call_model_needs_app_update"),
@@ -103,6 +106,7 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
         ("vendor_unavailable", "expired", "certificate_untrusted"),
         ("vendor_unavailable", "wrong_host", "certificate_untrusted"),
         ("vendor_unavailable", "timed_out", "provider_too_slow"),
+        ("vendor_unavailable", "part_unavailable", "part_unavailable"),
         (
             "engine_unavailable",
             "call_model_update_unsupported",
@@ -128,11 +132,7 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
             "catalog_unchecked",
             "model_list_unchecked",
         ),
-        (
-            "engine_unavailable",
-            "decommissioned",
-            "model_list_withdrawn",
-        ),
+        ("engine_unavailable", "decommissioned", "no_model_available"),
         (
             "engine_unavailable",
             "model_not_installed",
