@@ -1,0 +1,3 @@
+# Open routing reply reader preview
+
+Synthetic compatibility examples, not a shipping capture. Each old reply is from the routing 0.1.1 test vectors. Each new reply adds only one causes list. Cases 01 to 04 are route.account_for errors; 05 to 08 are route.head_choices responses with causes next to empty; 09 is a route.select transcription error; 10 is a route.select capacity error; 11 is a route.account_for continuation response with causes inside result.detail. Use the same clock for both halves. Check that the old reader gets the same outcome, state, account fields, times and retry behavior. Separately report if the new reader preserves the cause and attributes it to the connected router. No changed capability or permission is requested.

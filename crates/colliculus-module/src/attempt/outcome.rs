@@ -1,6 +1,7 @@
 use colliculus_engines::engine::{ClassifiedOutcome, EngineFailure};
 use cortexkit_role_media::errors::{truncate_failure_message, Failure, Refusal, RefusalClass};
 use cortexkit_role_routing::observe::{AccountObserveRequest, ObserveKind};
+use std::collections::BTreeMap;
 
 pub(crate) fn account_failure(
     error: &EngineFailure,
@@ -44,25 +45,30 @@ pub(crate) fn supports_account_failure(groups: &[String], kind: &ObserveKind) ->
                 .any(|group| group == "observe_credential_refused"))
 }
 
+/// The longest value that a failure's detail may have. A reader of the usage record
+/// refuses the whole record, and with it the cost, for a longer one.
+const DETAIL_VALUE_MAX_CHARS: usize = 256;
+
 pub(crate) fn refusal(value: Refusal) -> Failure {
     let mut failure = Failure::new(value.code, value.detail.class, value.message);
     failure.retry_after_ms = value.detail.retry_after_ms;
-    if !value.detail.members.is_empty() {
-        failure.detail = Some(
-            value
-                .detail
-                .members
-                .into_iter()
-                .map(|(key, value)| {
-                    let value = value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string());
-                    (key, value)
-                })
-                .collect(),
-        );
-    }
+    let detail: BTreeMap<_, _> = value
+        .detail
+        .members
+        .into_iter()
+        // The causes of a module that refused belong into a refusal. A failure has
+        // its own, which are worked out when somebody asks for it.
+        .filter(|(key, _)| key != "causes")
+        .map(|(key, value)| {
+            let value = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            (key, value)
+        })
+        .filter(|(_, value)| value.chars().count() <= DETAIL_VALUE_MAX_CHARS)
+        .collect();
+    failure.detail = (!detail.is_empty()).then_some(detail);
     failure.message = truncate_failure_message(&failure.message);
     failure
 }

@@ -372,7 +372,8 @@ async fn empty_assembly_never_fabricates_wire_success_or_hook_support() {
     assert_eq!(
         error.refusal.unwrap(),
         json!({"code":"not_implemented", "message":"media.status is not implemented",
-            "detail":{"class":"permanent"}}), "the kit takes `causes` out before it compares"
+            "detail":{"class":"permanent"}}),
+        "the kit takes `causes` out before it compares"
     );
     let error = subject
         .seed_usage_entry(b"corrupt".to_vec())
