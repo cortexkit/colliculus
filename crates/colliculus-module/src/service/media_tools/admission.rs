@@ -469,7 +469,7 @@ impl MediaTools {
             let input = self
                 .normalize_transcription(&owner, args, &engine, &choice.facts, deadline, cancelled)
                 .await?;
-            let output = format!("{} ms of audio", input.duration_ms());
+            let output = transcript_of(input.duration_ms());
             (Input::Transcription(input), 1, output)
         } else {
             let input = inputs::normalize(kind, args, &engine, &choice.facts)?;
@@ -967,9 +967,32 @@ async fn peer_bytes(
     .map_err(|_| PeerError::Unavailable)?
 }
 
+/// What an approval card says about a transcript, in the units that a person uses.
+fn transcript_of(duration_ms: u64) -> String {
+    let seconds = duration_ms.div_ceil(1_000);
+    let length = match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("{seconds} s"),
+        (minutes, 0) => format!("{minutes} min"),
+        (minutes, seconds) => format!("{minutes} min {seconds} s"),
+    };
+    format!("1 transcript, {length} of audio")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_names_the_length_of_a_recording_in_minutes_and_seconds() {
+        for (duration_ms, text) in [
+            (900, "1 transcript, 1 s of audio"),
+            (59_001, "1 transcript, 1 min of audio"),
+            (125_000, "1 transcript, 2 min 5 s of audio"),
+            (3_600_000, "1 transcript, 60 min of audio"),
+        ] {
+            assert_eq!(transcript_of(duration_ms), text);
+        }
+    }
 
     #[test]
     fn transcription_actions_refuse_the_kind_when_disabled() {

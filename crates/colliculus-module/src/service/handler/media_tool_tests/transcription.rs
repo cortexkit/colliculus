@@ -178,9 +178,15 @@ fn silent_wav(sample_bytes: u32) -> Vec<u8> {
 #[tokio::test]
 async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted() {
     let pcm_bytes = cortexkit_role_media::CHUNK_MAX as usize + 32_000;
-    for (id, mime, bytes, duration_ms) in [
-        (OWN, "audio/wav", silent_wav(16_000), 1_000),
-        (PROJECT, PCM, vec![0; pcm_bytes], pcm_bytes as u64 / 32),
+    for (id, mime, bytes, duration_ms, length) in [
+        (OWN, "audio/wav", silent_wav(16_000), 1_000, "1 s"),
+        (
+            PROJECT,
+            PCM,
+            vec![0; pcm_bytes],
+            pcm_bytes as u64 / 32,
+            "1 min 7 s",
+        ),
     ] {
         let mut f = fixture(
             vec![Verdict::allow_with_hold("fixture-hold", HOLD_ENDS_MS).into()],
@@ -238,7 +244,7 @@ async fn transcription_of_own_and_project_audio_is_scoped_priced_and_submitted()
             assert_eq!(verdict.max_cost_nanos, Some(duration_ms));
             assert_eq!(
                 verdict.media.as_ref().unwrap().output,
-                format!("{duration_ms} ms of audio")
+                format!("1 transcript, {length} of audio")
             );
         }
 
