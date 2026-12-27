@@ -184,6 +184,8 @@ pub(super) enum FailureContext {
     Unknown,
 }
 
+const RESULT_NOT_SAVED_DISK_FULL: &str = "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again.";
+
 impl Task {
     pub fn approval_owner(&self) -> &str {
         self.approval_owner
@@ -248,14 +250,12 @@ impl Task {
         self.positions()
             .iter()
             .filter_map(|pos| match &pos.outcome {
-                Some(PositionOutcome::Failed(code)) => Some((
-                    code.as_str(),
-                    if *code == Code::ResultNotSaved && pos.failure_context == Some(FailureContext::ResultDiskFull) {
-                        "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again."
-                    } else {
-                        Code::ResultNotSaved.message()
-                    },
-                )),
+                Some(PositionOutcome::Failed(Code::ResultNotSaved))
+                    if pos.failure_context == Some(FailureContext::ResultDiskFull) =>
+                {
+                    Some((Code::ResultNotSaved.as_str(), RESULT_NOT_SAVED_DISK_FULL))
+                }
+                Some(PositionOutcome::Failed(code)) => Some((code.as_str(), code.message())),
                 Some(PositionOutcome::SubmitRefused(code)) => {
                     let known = Code::known(code).unwrap_or(Code::EngineFailed);
                     Some((code.as_str(), known.message()))

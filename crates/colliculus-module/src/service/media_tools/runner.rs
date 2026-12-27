@@ -2142,6 +2142,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_partly_finished_order_names_the_failure_of_the_missing_part() {
+        let f = Fixture::new();
+        let tools = f.tools();
+        let mut task = f.seed(&tools, 1);
+        f.tick(&tools, 0).await;
+        task = tools.tasks.get(&task.id).unwrap().unwrap();
+        for code in Code::ALL {
+            tools.position_mut(&mut task, 0).unwrap().outcome =
+                Some(PositionOutcome::Failed(*code));
+            assert_eq!(
+                task.failures().collect::<Vec<_>>(),
+                [(code.as_str(), code.message())]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_task_store_reports_disk_full_as_not_retryable() {
         let f = Fixture::new();
         let tools = f.tools();
