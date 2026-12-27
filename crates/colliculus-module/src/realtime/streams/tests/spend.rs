@@ -70,6 +70,70 @@ async fn live_open_retries_the_pending_card_before_any_paid_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn budget_owner_swap_dictation_reasks_under_a_new_id_and_card() {
+    let pending = |card: &str| Verdict::Pending {
+        limit: limit(),
+        card_id: card.into(),
+    };
+    let fake = Fake::new([pending("old-stream-card"), pending("new-stream-card")]);
+    let budget = fake.client();
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), budget.clone());
+    for (stream, card) in [
+        ("first-attempt", "old-stream-card"),
+        ("second-attempt", "new-stream-card"),
+    ] {
+        if stream == "second-attempt" {
+            fake.replace_owner();
+            budget.catalog_changed().await;
+        }
+        let mut request = f.request();
+        request.stream_id = stream.into();
+        let mut call = f
+            .streams
+            .open("direct", request, &f.lane, Attribution::default())
+            .unwrap();
+        let error = (&mut call.answer).await.unwrap().unwrap_err();
+        assert_eq!(error.detail.members["card_id"], card);
+    }
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[0]["request_id"], asked[1]["request_id"]);
+    assert!(f.peers.calls.lock().unwrap().is_empty());
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_dictation_paying_key_opens_no_session() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("old-stream-hold", 500_000),
+        Verdict::allow_with_hold("new-stream-hold", 500_000),
+    ]);
+    let budget = fake.client();
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), budget.clone());
+    f.peers.several_keys.store(true, Ordering::SeqCst);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.peers.admission_gate.lock().unwrap() = Some(gate.clone());
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    fake.wait_for_calls(1).await;
+    fake.replace_owner();
+    budget.catalog_changed().await;
+    gate.notify_one();
+
+    assert_eq!(
+        (&mut call.answer).await.unwrap().unwrap_err().code,
+        "spend_check_unavailable"
+    );
+    assert_eq!(fake.asked().len(), 1);
+    assert!(fake.releases.lock().unwrap().is_empty());
+    assert_eq!(f.peers.vault_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.adapter.opens.load(Ordering::SeqCst), 0);
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let clock = Arc::new(TestClock(AtomicU64::new(1000)));

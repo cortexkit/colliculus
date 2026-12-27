@@ -569,10 +569,10 @@ impl colliculus_core::budget::Owner for Ordered {
 }
 
 fn reached(error: CheckRefusal) -> Box<SpendLimitReached> {
-    let CheckRefusal::Limit(limit) = error else {
-        panic!("expected a spend limit");
-    };
-    limit
+    match error {
+        CheckRefusal::Limit(limit) | CheckRefusal::Pending { limit, .. } => limit,
+        _ => panic!("expected a spend limit"),
+    }
 }
 
 #[tokio::test]

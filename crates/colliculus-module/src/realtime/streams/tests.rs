@@ -42,6 +42,7 @@ struct Peers {
     expired_admission: AtomicBool,
     vault_reads: AtomicUsize,
     on_vault_read: Mutex<Option<Box<dyn Fn() + Send>>>,
+    admission_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     lease: AtomicU64,
     admission_valid_until: AtomicU64,
     finish: crate::realtime::observations::fake::Script,
@@ -74,6 +75,10 @@ impl RoutingService for Peers {
             .lock()
             .unwrap()
             .push(("admit".into(), serde_json::to_value(&request).unwrap()));
+        let admission_gate = self.admission_gate.lock().unwrap().clone();
+        if let Some(gate) = admission_gate {
+            gate.notified().await;
+        }
         let mut account = "invented-account";
         if request.mode == Some(AccountMode::Renew) {
             self.renewal.observe().await?;

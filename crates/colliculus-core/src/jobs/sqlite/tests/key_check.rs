@@ -14,6 +14,7 @@ struct Tracker {
     asked: Mutex<Vec<VerdictRequest>>,
     releases: Mutex<Vec<String>>,
     released: Notify,
+    replaced: AtomicBool,
 }
 
 impl Tracker {
@@ -37,10 +38,64 @@ impl budget::Owner for Tracker {
             .map(budget::LimitVerdict::legacy)
     }
 
+    async fn verdict_for(
+        &self,
+        request: VerdictRequest,
+        hold: Option<&Hold>,
+        expected_owner: Option<&str>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
+        if self.replaced.load(Ordering::SeqCst) {
+            if expected_owner.is_some_and(|owner| owner != "replacement-tracker") {
+                return Err(budget::Unanswered::OtherOwner);
+            }
+            let mut answer = self.verdict(request, hold).await?;
+            answer.owner = "replacement-tracker".into();
+            Ok(answer)
+        } else {
+            self.verdict(request, hold).await
+        }
+    }
+
     async fn release(&self, hold: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+        if self.replaced.load(Ordering::SeqCst) && hold.owner != "replacement-tracker" {
+            return Err(budget::Unanswered::OtherOwner);
+        }
         self.releases.lock().unwrap().push(hold.id.clone());
         self.released.notify_one();
         Ok(ReleaseReply::new(true))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_owner_swap_job_key_check_stops_before_a_new_verdict() {
+    for (first, bound) in [
+        (Verdict::allow_with_hold("first-hold", HOUR_MS), true),
+        (Verdict::allow(), false),
+    ] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let folder = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(Tracker::default());
+        tracker.next(Ok(first));
+        let jobs = started(&f, &folder.path().join("media.sqlite"), &tracker);
+        let id = submit(&jobs).await;
+
+        tracker.replaced.store(true, Ordering::SeqCst);
+        tracker.next(Ok(Verdict::allow_with_hold("new-hold", HOUR_MS)));
+        let checked = check(&jobs, &id).check("chosen-key").await;
+        if bound {
+            let failure = checked.unwrap_err();
+            assert_eq!(failure.code, "spend_check_unavailable");
+            assert_eq!(money(&jobs, &id).1.as_deref(), Some("first-hold"));
+            jobs.finish(&id, Err(failure)).await.unwrap();
+            assert!(tracker.releases.lock().unwrap().is_empty());
+            assert_eq!(tracker.asked.lock().unwrap().len(), 1);
+        } else {
+            assert!(
+                checked.unwrap(),
+                "an allowance without a hold binds nothing"
+            );
+            assert_eq!(tracker.asked.lock().unwrap().len(), 2);
+        }
     }
 }
 
