@@ -755,12 +755,14 @@ async fn routing_found_by_capability_opens_cold_routes_and_a_gone_module_is_look
         );
         let consumer = Arc::new(consumer.unwrap());
         let (mut socket, _) = accepted;
-        let transport = RoutingTransport::with_consumer(
-            consumer.clone(),
-            CallOptions {
-                route_retry_deadline: Duration::from_secs(5),
-                ..CallOptions::default()
-            },
+        let options = CallOptions {
+            route_retry_deadline: Duration::from_secs(5),
+            ..CallOptions::default()
+        };
+        let transport = RoutingTransport::with_consumer(consumer.clone(), options.clone());
+        assert!(
+            options.consumer_capabilities().is_empty(),
+            "what routing is told must not reach the routes of other modules"
         );
         let task = tokio::spawn(async move { transport.call("role.describe", json!({})).await });
         let first = if refuse_first {
@@ -773,6 +775,7 @@ async fn routing_found_by_capability_opens_cold_routes_and_a_gone_module_is_look
         let body: Value = serde_json::from_slice(&open.body).unwrap();
         assert_eq!(body["op"], "route.open");
         assert_eq!(body["target"]["module_id"], first);
+        assert_eq!(body["consumer_capabilities"], json!(["causes/v1"]));
         let open = if refuse_first {
             write_frame(
                 &mut socket,

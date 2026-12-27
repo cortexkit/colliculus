@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use subc_client_rs::{
-    consumer::{CallOptions, SubcConsumer},
+    consumer::{CallOptions, ReverseRequestRegistry, SubcConsumer},
     CatalogEntry,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -33,6 +33,11 @@ const WATCH_RETRY: Duration = Duration::from_secs(30);
 // runs out. Keep it short so a module that stopped serving (target_unavailable)
 // hands control back in time to look routing up again within the call deadline.
 pub(crate) const ROUTE_OPEN_BUDGET: Duration = Duration::from_millis(750);
+
+/// Tells routing that a refusal may say why at any length. Earlier versions copied
+/// the whole detail of a refusal into the usage record, where a long list made the
+/// record, and with it the cost, unreadable.
+const READS_CAUSES: &str = "causes/v1";
 
 fn route_options(mut options: CallOptions) -> CallOptions {
     options.route_retry_deadline = ROUTE_OPEN_BUDGET;
@@ -508,13 +513,19 @@ impl PeerTransport for CapabilityTransport {
 pub(super) struct RoutingTransport(CapabilityTransport);
 
 impl RoutingTransport {
-    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, options: CallOptions) -> Self {
+    pub(super) fn with_consumer(consumer: Arc<SubcConsumer>, mut options: CallOptions) -> Self {
         let deadline = options.route_retry_deadline.min(options.timeout);
+        // Clones of the options share what they declare, so without a list of its
+        // own this route would declare it for every other module, too.
+        options.reverse_requests = ReverseRequestRegistry::new();
+        let options = route_options(options)
+            .with_consumer_capability(READS_CAUSES)
+            .expect("a constant and valid capability name");
         Self(CapabilityTransport::new(
             consumer,
             ROUTING_CAPABILITY,
             BindIdentity::new("colliculus", "peers"),
-            route_options(options),
+            options,
             deadline,
         ))
     }
