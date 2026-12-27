@@ -84,6 +84,63 @@ async fn dictations_ask_one_after_the_other_so_that_an_approval_is_used_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_outage_dictation_keeps_ten_seconds_of_audio_during_its_spending_check() {
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let budget = fake.client();
+    let f = Fixture::with_budget(Arc::new(TestClock(AtomicU64::new(1_000))), budget.clone());
+    let start = tokio::time::Instant::now();
+    let mut call = f
+        .streams
+        .open("direct", f.request(), &f.lane, Attribution::default())
+        .unwrap();
+    fake.wait_for_calls(1).await;
+
+    // Fifty 200 ms frames of mono 16-bit PCM at 24 kHz, all acknowledged
+    // before Spending Tracker answers. Each frame has different sample bytes.
+    const FRAME_BYTES: usize = 24_000 * 2 / 5;
+    for batch in 0..5 {
+        if batch != 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        for seq in batch * 10..(batch + 1) * 10 {
+            f.sized_audio(seq, FRAME_BYTES).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(9));
+    assert!(matches!(
+        call.accepted.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(f.adapter.writes.lock().unwrap().is_empty());
+    assert_eq!(f.lane.in_use(), 0);
+
+    fake.reply(Verdict::allow_with_hold("stream-hold", 500_000));
+    budget.catalog_changed().await;
+    (&mut call.accepted).await.unwrap().unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(9));
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        f.streams.audio(
+            "direct",
+            json!({"stream_id":"invented-stream", "seq":50, "end":true}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected: Vec<_> = (0..50).map(|seq| vec![seq; FRAME_BYTES]).collect();
+    assert_eq!(*f.adapter.writes.lock().unwrap(), expected);
+    f.final_text();
+    f.finish();
+    assert!(matches!(
+        (&mut call.answer).await.unwrap().unwrap(),
+        StreamAnswer::Success(_)
+    ));
+    f.streams.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_outage_dictation_goes_on_when_the_owner_said_no_limits() {
     let fake = Fake::new([limits_none()]).with_limits().stays_away();
     let dir = tempfile::tempdir().unwrap();

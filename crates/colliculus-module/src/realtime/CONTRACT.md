@@ -184,11 +184,12 @@ the audio cap is on decoded data, not its base64 representation.
   share that deadline rather than extending retention. Tokio monotonic time
   (`Instant` and `sleep_until`) drives expiry independently of routing lease
   deadlines. For audio grace, acceptance is registration after synchronous
-  validation and lane reservation, not vendor readiness.
+  validation, not a spending decision or vendor readiness.
   Registration transfers the held frames into the existing setup buffer, which
-  acknowledges held frames while the vendor connects, up to 4 MiB (4,194,304
-  decoded bytes) of answered audio that still waits, where a frame counts for at
-  least 256 bytes. A frame beyond that is held
+  acknowledges frames while Spending Tracker answers and while the vendor
+  connects. It holds up to 4 MiB (4,194,304 decoded bytes) of answered audio,
+  with each frame counting for at least 256 bytes. Ten seconds of 24 kHz mono
+  16-bit audio take 480,000 bytes and fit in this buffer. A frame beyond that is held
   too, but keeps its reply until there is room, so the caller's window of eight
   slows it down; audio that fits the stream's limits is never refused for want of
   room. The same bound covers frames answered ahead of a missing one. The open
