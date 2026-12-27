@@ -980,17 +980,11 @@ impl Budget {
                 if Instant::now() >= retry_until {
                     return Err(unmet());
                 }
-                // A missing owner can return. Only route resolution can say that
-                // a different module has taken over a question with an owner.
-                let installed = if expected_owner.is_some() {
-                    Ok(Ok(true))
-                } else {
-                    tokio::time::timeout_at(
-                        retry_until.min(Instant::now() + BOUND),
-                        client.owner.installed(),
-                    )
-                    .await
-                };
+                let installed = tokio::time::timeout_at(
+                    retry_until.min(Instant::now() + BOUND),
+                    client.owner.installed(),
+                )
+                .await;
                 if Instant::now() >= retry_until {
                     return Err(unmet());
                 }

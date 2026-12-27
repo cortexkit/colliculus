@@ -106,6 +106,7 @@ struct Fake {
     cancel_failure: AtomicBool,
     withdraw_failure: AtomicBool,
     tracker_absent: AtomicBool,
+    tracker_silent: AtomicBool,
     budget_owner: Mutex<&'static str>,
     without_card_tag: AtomicBool,
     without_wake: AtomicBool,
@@ -235,7 +236,7 @@ impl Owner for Fake {
         request: VerdictRequest,
         expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
-        if self.tracker_absent.load(Ordering::SeqCst) {
+        if self.tracker_silent.load(Ordering::SeqCst) {
             return Err(Unanswered::Unavailable);
         }
         let owner = *self.budget_owner.lock().unwrap();
@@ -676,6 +677,7 @@ impl Fixture {
             cancel_failure: AtomicBool::new(false),
             withdraw_failure: AtomicBool::new(false),
             tracker_absent: AtomicBool::new(false),
+            tracker_silent: AtomicBool::new(false),
             budget_owner: Mutex::new(colliculus_core::budget::LEGACY_OWNER),
             without_card_tag: AtomicBool::new(false),
             without_wake: AtomicBool::new(false),
@@ -2190,7 +2192,7 @@ async fn budget_owner_swap_order_keeps_its_approval_owner_after_restart() {
         "waiting_approval"
     );
 
-    f.fake.tracker_absent.store(true, Ordering::SeqCst);
+    f.fake.tracker_silent.store(true, Ordering::SeqCst);
     f.tick(35_000).await;
     assert_eq!(
         record(&f.fake.store, id).unwrap()["status"],
@@ -2198,7 +2200,7 @@ async fn budget_owner_swap_order_keeps_its_approval_owner_after_restart() {
     );
 
     *f.fake.budget_owner.lock().unwrap() = "replacement-tracker";
-    f.fake.tracker_absent.store(false, Ordering::SeqCst);
+    f.fake.tracker_silent.store(false, Ordering::SeqCst);
     f.tick(65_000).await;
     f.tick(95_000).await;
     let row = record(&f.fake.store, id).unwrap();
