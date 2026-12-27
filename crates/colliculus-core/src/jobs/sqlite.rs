@@ -8,7 +8,7 @@ use super::{
     VendorWork, TOOL_PRINCIPAL,
 };
 use crate::{
-    budget::{self, Approval, Attribution, BatchEstimator, Budget, SpendCheck},
+    budget::{self, Approval, Attribution, BatchEstimator, Budget, Hold, SpendCheck, Unanswered},
     clock::Clock,
     objects::ObjectService,
     privacy::MediaRules,
@@ -864,8 +864,12 @@ impl Jobs {
                 .optional()
                 .map_err(db)?
         };
-        if let Some(hold) = hold {
-            if self.0.budget.release(&hold).await.is_ok() {
+        if let Some(stored) = hold {
+            let hold = Hold::from_stored(stored.clone());
+            if matches!(
+                self.0.budget.release(&hold).await,
+                Ok(_) | Err(Unanswered::OtherOwner)
+            ) {
                 self.0
                     .store
                     .lock()
@@ -873,7 +877,7 @@ impl Jobs {
                     .connection()
                     .execute(
                         "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND budget_hold_id=?2",
-                        (id, &hold),
+                        (id, &stored),
                     )
                     .map_err(db)?;
             } else {
@@ -1644,7 +1648,10 @@ impl Jobs {
             } else {
                 None
             };
-            let hold_id = reservation.as_ref().and_then(budget::Reservation::id);
+            let hold_id = reservation
+                .as_ref()
+                .and_then(budget::Reservation::hold)
+                .map(Hold::to_stored);
             let device = caller.as_ref().and_then(|caller| caller.device.as_ref());
             let purpose = caller.as_ref().and_then(|caller| caller.purpose.as_ref());
             tx.execute("INSERT INTO jobs(id,principal,client_job_id,request,engine,decoded_duration_ms,accepted_at_ms,deadline_at_ms,status,admission,objects_linked,origin,caller_device,budget_request_id,budget_hold_id,budget_question,caller_purpose) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,1,?10,?11,?12,?13,?14,?15)", params![id, principal, request.client_job_id, serde_json::to_string(&request).map_err(|_| storage())?, serde_json::to_string(&engine).map_err(|_| storage())?, decoded_duration, accepted_at, deadline, durable_admission.map(serde_json::to_string).transpose().map_err(|_| storage())?, pinned.map(|_| "operator_eval"), device.map(serde_json::to_string).transpose().map_err(|_| storage())?, budget_id, hold_id, question, purpose.map(|purpose| purpose.as_str())]).map_err(db)?;

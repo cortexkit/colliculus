@@ -70,7 +70,10 @@ impl Calls {
                     None => None,
                 };
                 if let Some(hold_id) = &binding.hold_id {
-                    if service.budget.release(hold_id).await.is_ok() {
+                    if matches!(
+                        service.budget.release(hold_id).await,
+                        Ok(_) | Err(colliculus_core::budget::Unanswered::OtherOwner)
+                    ) {
                         service.complete_gemini_duty(&record, GeminiDuty::Hold);
                     }
                 }

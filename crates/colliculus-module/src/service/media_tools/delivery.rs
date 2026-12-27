@@ -245,10 +245,17 @@ impl MediaTools {
 
     pub(super) async fn release_hold(&self, task: &mut Task) -> Result<(), Code> {
         if release_due(task).is_some_and(|due| due <= self.clock.now_ms()) {
-            let hold = task.hold_id.as_deref().ok_or(Code::TaskUnavailable)?;
+            let hold = task.hold_id.as_ref().ok_or(Code::TaskUnavailable)?;
             // A successful reply for an unknown hold also ends retries: there
             // is no reservation left for this module to release.
-            task.release_sent = self.budget.release(hold).await.is_ok();
+            task.release_sent = match self.budget.release(hold).await {
+                Ok(_) => true,
+                Err(Unanswered::OtherOwner) => {
+                    task.hold_id = None;
+                    true
+                }
+                Err(_) => false,
+            };
             task.run.next_release_at_ms =
                 (!task.release_sent).then(|| self.clock.now_ms().saturating_add(RELEASE_RETRY_MS));
             self.save_task(task)?;

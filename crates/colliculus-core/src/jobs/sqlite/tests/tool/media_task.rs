@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_role_budget::{ReleaseReply, ReleaseRequest, Verdict, VerdictRequest};
+use cortexkit_role_budget::{ReleaseReply, Verdict, VerdictRequest};
 use cortexkit_role_media::usage::{ChargeBasis, UsageRecord, UsageStatus};
 use uuid::Uuid;
 
@@ -10,17 +10,29 @@ struct BudgetPeer {
     verdicts: AtomicUsize,
     releases: Mutex<Vec<String>>,
     release_timeout: AtomicBool,
+    owner: Option<String>,
+    released_holds: Mutex<Vec<Hold>>,
 }
 
 #[async_trait]
 impl budget::Owner for BudgetPeer {
-    async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, budget::Unanswered> {
+    async fn verdict(
+        &self,
+        _: VerdictRequest,
+        _: Option<&Hold>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.verdicts.fetch_add(1, Ordering::SeqCst);
-        Ok(Verdict::allow_with_hold("fixture-lane-hold", 60_000))
+        let mut answer =
+            budget::LimitVerdict::legacy(Verdict::allow_with_hold("fixture-lane-hold", 60_000));
+        if let Some(owner) = &self.owner {
+            answer.owner.clone_from(owner);
+        }
+        Ok(answer)
     }
 
-    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
-        self.releases.lock().unwrap().push(request.hold_id);
+    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+        self.releases.lock().unwrap().push(hold.id.clone());
+        self.released_holds.lock().unwrap().push(hold.clone());
         if self.release_timeout.swap(false, Ordering::SeqCst) {
             return std::future::pending().await;
         }
@@ -334,6 +346,36 @@ async fn startup_releases_only_a_lane_owned_hold_and_keeps_task_job_outcomes() {
     }
     assert_eq!(*owner.releases.lock().unwrap(), ["fixture-lane-hold"]);
     assert_eq!(owner.verdicts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_hold_owner_round_trips_the_job_column() {
+    for (owner, stored) in [
+        ("astrocyte", "fixture-lane-hold"),
+        (
+            "other-tracker",
+            r#"{"owner":"other-tracker","id":"fixture-lane-hold"}"#,
+        ),
+    ] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let peer = Arc::new(BudgetPeer {
+            owner: Some(owner.into()),
+            ..BudgetPeer::default()
+        });
+        let jobs = budgeted_lane(&f, &peer, None);
+        let mut caller = Call::new("legacy-image-call");
+        let (id, _) = caller.submit(&jobs, submission(&f)).await;
+        assert_eq!(budget_fields(&f, &id).1.as_deref(), Some(stored));
+        jobs.finish(&id, Ok(image_output())).await.unwrap();
+        assert_eq!(
+            *peer.released_holds.lock().unwrap(),
+            [Hold {
+                owner: owner.into(),
+                id: "fixture-lane-hold".into()
+            }]
+        );
+        assert!(budget_fields(&f, &id).1.is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]

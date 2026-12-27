@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use colliculus_core::budget::Unanswered;
+use colliculus_core::budget::{Hold, LimitVerdict, Unanswered};
 use cortexkit_role_budget::{RefuseReason, Scope, SpendLimit, Verdict, VerdictReply};
 
 use super::{
@@ -14,17 +14,17 @@ const FIRST_REASK_DELAY: Duration = Duration::from_secs(5);
 pub(super) const APPROVAL_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) enum Answer {
-    /// With the id of the spending hold and the time when it runs out.
-    Allow(Option<String>, Option<u64>),
+    /// With the spending hold and the time when it runs out.
+    Allow(Option<Hold>, Option<u64>),
     Wait(Option<String>),
     Fail(Code),
     Unknown,
 }
 
-impl From<Result<VerdictReply, Unanswered>> for Answer {
-    fn from(result: Result<VerdictReply, Unanswered>) -> Self {
-        let reply = match result {
-            Ok(reply) => reply,
+impl From<Result<LimitVerdict<VerdictReply>, Unanswered>> for Answer {
+    fn from(result: Result<LimitVerdict<VerdictReply>, Unanswered>) -> Self {
+        let (reply, owner) = match result {
+            Ok(answer) => (answer.reply, answer.owner),
             // Without Spending Tracker nothing limits spending, and nobody could
             // ever approve an order that waits for it.
             Err(Unanswered::NotInstalled) => return Self::Allow(None, None),
@@ -36,7 +36,7 @@ impl From<Result<VerdictReply, Unanswered>> for Answer {
                 hold_id,
                 hold_expires_at_ms,
                 ..
-            } => Self::Allow(hold_id, hold_expires_at_ms),
+            } => Self::Allow(hold_id.map(|id| Hold { owner, id }), hold_expires_at_ms),
             Verdict::Ask { .. } | Verdict::Pending { .. } => {
                 Self::Wait(reply.approval.map(|card| card.elicitation_id))
             }

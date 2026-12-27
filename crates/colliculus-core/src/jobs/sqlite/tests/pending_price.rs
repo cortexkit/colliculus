@@ -3,8 +3,7 @@
 
 use super::*;
 use cortexkit_role_budget::{
-    Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit, UnpricedVerdictRequest, Verdict,
-    VerdictRequest,
+    Period, ReleaseReply, Scope, SpendLimit, UnpricedVerdictRequest, Verdict, VerdictRequest,
 };
 
 /// Keeps a card open for every request, and like the Spending Tracker refuses
@@ -61,20 +60,28 @@ impl OpenCard {
 
 #[async_trait]
 impl budget::Owner for OpenCard {
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, budget::Unanswered> {
+    async fn verdict(
+        &self,
+        request: VerdictRequest,
+        _: Option<&Hold>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.allow_through(self.answer(request.request_id, Some(request.est_cost_nanos)))
             .await
+            .map(budget::LimitVerdict::legacy)
     }
 
     async fn unpriced_verdict(
         &self,
         request: UnpricedVerdictRequest,
-    ) -> Result<Verdict, budget::Unanswered> {
+        _: Option<&Hold>,
+        _: Option<&str>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.allow_through(self.answer(request.request_id, None))
             .await
+            .map(budget::LimitVerdict::legacy)
     }
 
-    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
+    async fn release(&self, _: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
         Ok(ReleaseReply::new(true))
     }
 }

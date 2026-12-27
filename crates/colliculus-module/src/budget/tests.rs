@@ -284,6 +284,7 @@ pub(crate) struct Fake {
     cards: Mutex<BTreeMap<String, Option<u64>>>,
     several_keys: AtomicBool,
     not_installed: AtomicBool,
+    replacement: Mutex<Option<String>>,
     stays_away: AtomicBool,
     requested: tokio::sync::Notify,
 }
@@ -298,10 +299,7 @@ impl CapabilityDirectory for Listing {
         }
         let listed =
             capability == CONTRACT || self.0.capabilities.lock().unwrap().contains(&capability);
-        Ok(listed
-            .then(|| "fixture-tracker".into())
-            .into_iter()
-            .collect())
+        Ok(listed.then(|| self.0.owner()).into_iter().collect())
     }
 
     async fn provider(&self, _: &str) -> Result<ResolvedProvider, PeerError> {
@@ -309,7 +307,7 @@ impl CapabilityDirectory for Listing {
             return Err(PeerError::Unavailable);
         }
         Ok(ResolvedProvider {
-            id: "fixture-tracker".into(),
+            id: self.0.owner(),
             limits_known: self
                 .0
                 .capabilities
@@ -365,6 +363,18 @@ impl Fake {
         self.responses.lock().unwrap().push_back(answer.into());
     }
 
+    fn owner(&self) -> String {
+        self.replacement
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| SPENDING_TRACKER.into())
+    }
+
+    pub fn replace_owner(&self) {
+        *self.replacement.lock().unwrap() = Some("replacement-tracker".into());
+    }
+
     pub fn client(self: &Arc<Self>) -> Budget {
         over(CapabilityTransport::over_peer(
             CONTRACT,
@@ -408,6 +418,29 @@ impl KeyList for Fake {
     fn only_key(&self, _: &str, _: &str) -> Option<String> {
         (!self.several_keys.load(Ordering::Relaxed)).then(|| "fixture-credential".into())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn budget_hold_owner_can_change_on_a_paying_key_question_before_work_starts() {
+    let fake = Fake::new([
+        Verdict::allow_with_hold("old-hold", 60_000),
+        Verdict::allow_with_hold("new-hold", 60_000),
+    ]);
+    let budget = fake.client();
+    let mut live = colliculus_core::budget::LiveHold::start(&budget, priced("paying-key"), false)
+        .await
+        .unwrap();
+    fake.replace_owner();
+    budget.catalog_changed().await;
+    live.check_key("fixture-credential").await.unwrap();
+    let asked = fake.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1]["request_id"], asked[0]["request_id"]);
+    assert!(asked[1].get("hold_id").is_none());
+    assert_eq!(asked[1]["credential_id"], "fixture-credential");
+    assert!(fake.releases.lock().unwrap().is_empty());
+    live.release().await;
+    assert_eq!(*fake.releases.lock().unwrap(), ["new-hold"]);
 }
 
 #[async_trait]
@@ -518,12 +551,21 @@ impl colliculus_core::budget::Owner for Ordered {
         self.log.lock().unwrap().push("warm");
     }
 
-    async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn verdict(
+        &self,
+        _: VerdictRequest,
+        _: Option<&Hold>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         self.log.lock().unwrap().push("verdict");
-        self.answers.lock().unwrap().pop_front().unwrap()
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .map(LimitVerdict::legacy)
     }
 
-    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+    async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
         Ok(ReleaseReply::new(true))
     }
 }
@@ -608,7 +650,7 @@ async fn the_spending_trackers_own_replies_read_as_verdicts() {
     assert_eq!(check().await.unwrap(), Approval::Allowed(None));
     assert_eq!(
         check().await.unwrap(),
-        Approval::Allowed(Some("example-hold".into()))
+        Approval::Allowed(Some(Hold::legacy("example-hold")))
     );
     assert!(matches!(check().await.unwrap(), Approval::Allowed(_)));
     assert_eq!(reached(check().await.unwrap_err()).card_id, None);

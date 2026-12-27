@@ -4,6 +4,7 @@ use std::{
 };
 
 use colliculus_core::{
+    budget::Hold,
     jobs::JobReaders,
     store::{Migration, Store, Void},
     usage::trials,
@@ -98,7 +99,7 @@ pub(super) struct Task {
     pub verdict_request: Option<VerdictRequest>,
     pub status: Status,
     pub card_id: Option<String>,
-    pub hold_id: Option<String>,
+    pub hold_id: Option<Hold>,
     pub release_sent: bool,
     pub open_attempted: bool,
     pub visible_at_ms: Option<u64>,

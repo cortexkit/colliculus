@@ -225,12 +225,12 @@ impl Calls {
             match hold.extend(now).await {
                 Ok(budget_id) => {
                     let budget_id = budget_id.map(str::to_owned);
-                    let hold_id = hold.take_hold_id();
+                    let hold_id = hold.take_hold();
                     if budget_id.is_some() || hold_id.is_some() {
                         if let Err(error) = self.store.record_gemini_budget(
                             &record.usage.record_id,
                             budget_id.as_deref(),
-                            hold_id.as_deref(),
+                            hold_id.as_ref(),
                             self.now(),
                         ) {
                             if let Some(hold_id) = hold_id {

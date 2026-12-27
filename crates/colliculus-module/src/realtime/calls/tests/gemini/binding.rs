@@ -125,7 +125,7 @@ impl CleanupFixture {
         )
     }
 
-    pub fn pending(&self, hold_id: Option<String>) -> Record {
+    pub fn pending(&self, hold_id: Option<colliculus_core::budget::Hold>) -> Record {
         let admission: AccountForAnswer = serde_json::from_value(json!({
             "admission":{"id":"original-admission","state":"active"},
             "account":{"provider":"google","account_id":"original-account","credential_id":CREDENTIAL,"method":"api_key"},
@@ -233,7 +233,7 @@ pub(super) fn mint(
 async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
     let f = CleanupFixture::new();
     let calls = &f.f.calls;
-    let pending = f.pending(Some(HOLD.into()));
+    let pending = f.pending(Some(colliculus_core::budget::Hold::legacy(HOLD)));
     let id = &pending.usage.record_id;
     assert!(binding(&f.row()).interaction_id.is_none());
     assert!(calls
@@ -294,7 +294,10 @@ async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
     let work = binding(&ended);
     assert!(ended.terminal && ended.cleanup_pending && work.slot_pending);
     assert_eq!(work.end_reason, Some(GeminiPendingEnd::CallEnded));
-    assert_eq!(work.hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        work.hold_id.as_ref().map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     assert_eq!(work.cancel.unwrap().window_start_ms, 3_000);
     assert_eq!(work.passes.len(), 1);
     assert_eq!(work.passes[0].vendor_expires_at_ms, 4_000);
@@ -317,7 +320,7 @@ async fn gemini_pending_end_is_atomic_and_uses_vendor_pass_expiry() {
 #[tokio::test]
 async fn gemini_restart_returns_pending_binding_and_releases_recorded_resources() {
     let f = CleanupFixture::new();
-    let pending = f.interaction(&f.pending(Some(HOLD.into())));
+    let pending = f.interaction(&f.pending(Some(colliculus_core::budget::Hold::legacy(HOLD))));
     mint(&f, &pending, "a", 59_100, 60_000);
     let expected = mint(&f, &pending, "b", 60_200, 61_000);
     f.f.set(59_500);
@@ -398,19 +401,22 @@ async fn gemini_transferred_hold_extends_without_releasing_on_its_own() {
         )
     };
     let mut hold = reserve("durable-request").await.unwrap();
-    assert_eq!(hold.take_hold_id().as_deref(), Some("durable-hold"));
+    assert_eq!(
+        hold.take_hold(),
+        Some(colliculus_core::budget::Hold::legacy("durable-hold"))
+    );
     hold.admitted(0);
     hold.extend(30_000).await.unwrap();
     assert_eq!(
         owner.requests.lock().unwrap()[1].hold_id.as_deref(),
         Some("durable-hold")
     );
-    assert!(hold.take_hold_id().is_none());
+    assert!(hold.take_hold().is_none());
     hold.release().await;
     let mut transferred = reserve("durable-drop-request").await.unwrap();
     assert_eq!(
-        transferred.take_hold_id().as_deref(),
-        Some("durable-drop-hold")
+        transferred.take_hold(),
+        Some(colliculus_core::budget::Hold::legacy("durable-drop-hold"))
     );
     drop(transferred);
     drop(reserve("drop-owned-request").await.unwrap());

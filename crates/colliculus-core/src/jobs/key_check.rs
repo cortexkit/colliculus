@@ -2,7 +2,7 @@
 
 use super::sqlite::{db, storage};
 use crate::{
-    budget::{self, Approval, Budget, SpendCheck},
+    budget::{self, Approval, Budget, Hold, SpendCheck},
     clock::Clock,
     store::Store,
 };
@@ -68,7 +68,7 @@ impl KeyCheck for JobKeyCheck {
 impl JobKeyCheck {
     /// The first answer may have brought no hold, or there was none at all. The row
     /// gets what this one says, because usage and the release are matched by it.
-    fn save(&self, hold: Option<String>) -> Result<(), Refusal> {
+    fn save(&self, hold: Option<Hold>) -> Result<(), Refusal> {
         let reservation = self.budget.reservation(hold);
         let changed = self
             .store
@@ -78,7 +78,11 @@ impl JobKeyCheck {
             .execute(
                 "UPDATE jobs SET budget_request_id=?2,budget_hold_id=ifnull(?3,budget_hold_id)
                  WHERE id=?1 AND status IN ('queued','running')",
-                params![self.job_id, self.question.request_id, reservation.id()],
+                params![
+                    self.job_id,
+                    self.question.request_id,
+                    reservation.hold().map(Hold::to_stored)
+                ],
             )
             .map_err(db)?;
         // A job that has ended meanwhile releases no hold any more, so this one is

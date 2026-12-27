@@ -1,13 +1,13 @@
 use crate::{
     catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue},
-    peers::{PeerError, PeerTransport as _},
-    service::routing_transport::CapabilityTransport,
+    peers::PeerError,
+    service::routing_transport::{CapabilityReply, CapabilityTransport},
 };
 use async_trait::async_trait;
 use colliculus_core::{
     budget::{
-        unpriced_capability, Attribution, BatchEstimator, Budget, CatalogStatus, LimitVerdict,
-        Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
+        unpriced_capability, Attribution, BatchEstimator, Budget, CatalogStatus, Hold,
+        LimitVerdict, Owner, Unanswered, BOUND, MEDIA_BOUND, WARM_BOUND,
     },
     usage::{UsageReaderPresence, SPENDING_TRACKER},
 };
@@ -96,9 +96,10 @@ pub fn with_consumer(
 
 #[cfg(all(test, feature = "test-fakes"))]
 fn over(transport: CapabilityTransport) -> Budget {
+    let transport = Arc::new(transport);
     Budget::new(Arc::new(SpendingTracker {
-        transport: Arc::new(transport),
-        media: None,
+        transport: transport.clone(),
+        media: Some(transport),
         presence: Arc::new(crate::context::UsageReaderCatalog(Arc::new(
             crate::peers::fake::RecordingContextInputs::new(),
         ))),
@@ -201,71 +202,72 @@ impl Owner for SpendingTracker {
         self.transport.warm(WARM_BOUND).await;
     }
 
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
-        self.verdict_with_limits(request)
-            .await
-            .map(|answer| answer.reply)
-    }
-
-    async fn verdict_with_limits(
+    async fn verdict(
         &self,
-        request: VerdictRequest,
+        mut request: VerdictRequest,
+        hold: Option<&Hold>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        request.hold_id = hold.map(|hold| hold.id.clone());
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
-        decode_limits(self.transport.call_with_limits(VERDICT, params).await)
+        decode_limits(
+            self.transport
+                .call_resolved(VERDICT, params, None, hold.map(|hold| hold.owner.as_str()))
+                .await,
+        )
     }
 
     async fn unpriced_verdict(
         &self,
-        request: UnpricedVerdictRequest,
-    ) -> Result<Verdict, Unanswered> {
-        self.unpriced_verdict_with_limits(request)
-            .await
-            .map(|answer| answer.reply)
-    }
-
-    async fn unpriced_verdict_with_limits(
-        &self,
-        request: UnpricedVerdictRequest,
+        mut request: UnpricedVerdictRequest,
+        hold: Option<&Hold>,
+        expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered> {
-        let capability = unpriced_capability(&request);
+        let capability = unpriced_capability(hold);
+        request.hold_id = hold.map(|hold| hold.id.clone());
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let reply = self
             .transport
-            .call_requiring_with_limits(capability, VERDICT, params)
-            .await
-            .transpose()
-            .ok_or(Unanswered::Unsupported(capability))?;
+            .call_resolved(
+                VERDICT,
+                params,
+                Some(capability),
+                hold.map(|hold| hold.owner.as_str()).or(expected_owner),
+            )
+            .await;
+        if matches!(reply, Ok(CapabilityReply::Unsupported)) {
+            return Err(Unanswered::Unsupported(capability));
+        }
         decode_limits(reply)
     }
 
-    async fn media_verdict_with_limits(
+    async fn media_verdict(
         &self,
         request: VerdictRequest,
     ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let reply = transport
-            .call_requiring_with_limits(
-                cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY,
+            .call_resolved(
                 VERDICT,
                 params,
+                Some(cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY),
+                None,
             )
-            .await
-            .and_then(|reply| reply.ok_or(PeerError::Unavailable));
+            .await;
         decode_with_limits(
             reply,
             cortexkit_role_budget::decode_verdict_reply_with_approval,
         )
     }
 
-    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
-        decode_reply(
-            self.transport
-                .call(RELEASE, serde_json::json!(request))
-                .await,
-            cortexkit_role_budget::decode_release_reply,
-        )
+    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+        let request = ReleaseRequest::new(&hold.id);
+        let reply = self
+            .transport
+            .call_resolved(RELEASE, serde_json::json!(request), None, Some(&hold.owner))
+            .await;
+        let (body, _) = resolved_answer(reply)?;
+        cortexkit_role_budget::decode_release_reply(&body).map_err(unreadable)
     }
 
     async fn withdraw(&self, request_id: &str) -> Result<WithdrawReply, Unanswered> {
@@ -291,17 +293,18 @@ fn decode_verdict(reply: Result<Vec<u8>, PeerError>) -> Result<Verdict, Unanswer
 }
 
 fn decode_limits(
-    reply: Result<(Vec<u8>, bool), PeerError>,
+    reply: Result<CapabilityReply, PeerError>,
 ) -> Result<LimitVerdict<Verdict>, Unanswered> {
     decode_with_limits(reply, cortexkit_role_budget::decode_verdict_reply)
 }
 
 fn decode_with_limits<T>(
-    reply: Result<(Vec<u8>, bool), PeerError>,
+    reply: Result<CapabilityReply, PeerError>,
     decode: impl FnOnce(&[u8]) -> Result<T, cortexkit_role_budget::ReplyDecodeError>,
 ) -> Result<LimitVerdict<T>, Unanswered> {
-    let (body, capable) = reply.map_err(unanswered)?;
-    let word = capable
+    let (body, provider) = resolved_answer(reply)?;
+    let word = provider
+        .limits_known
         .then(|| {
             cortexkit_role_budget::decode_verdict_reply_with_limits(&body).map(|(_, limits)| limits)
         })
@@ -309,8 +312,19 @@ fn decode_with_limits<T>(
         .map_err(unreadable)?;
     Ok(LimitVerdict {
         reply: decode(&body).map_err(unreadable)?,
+        owner: provider.id,
         word,
     })
+}
+
+fn resolved_answer(
+    reply: Result<CapabilityReply, PeerError>,
+) -> Result<(Vec<u8>, crate::service::routing_transport::ResolvedProvider), Unanswered> {
+    match reply.map_err(unanswered)? {
+        CapabilityReply::Answer(body, provider) => Ok((body, provider)),
+        CapabilityReply::OtherOwner => Err(Unanswered::OtherOwner),
+        CapabilityReply::Unsupported => Err(Unanswered::Unavailable),
+    }
 }
 
 #[cfg(all(test, feature = "test-fakes"))]

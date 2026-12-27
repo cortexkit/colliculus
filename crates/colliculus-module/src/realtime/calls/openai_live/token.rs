@@ -176,7 +176,7 @@ impl Calls {
                 .as_ref()
                 .and_then(LiveHold::usage_id)
                 .map(str::to_owned);
-            let hold_id = hold.as_mut().and_then(LiveHold::take_hold_id);
+            let hold_id = hold.as_mut().and_then(LiveHold::take_hold);
             let setup = OpenaiLiveSetup {
                 agent_id: request.agent_id.clone(),
                 purpose: request.purpose.clone(),

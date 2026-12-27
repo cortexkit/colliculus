@@ -2,9 +2,7 @@
 //! known only after a restart.
 
 use super::*;
-use cortexkit_role_budget::{
-    Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit, Verdict, VerdictRequest,
-};
+use cortexkit_role_budget::{Period, ReleaseReply, Scope, SpendLimit, Verdict, VerdictRequest};
 use std::time::Duration;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -26,13 +24,21 @@ impl Tracker {
 
 #[async_trait]
 impl budget::Owner for Tracker {
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, budget::Unanswered> {
+    async fn verdict(
+        &self,
+        request: VerdictRequest,
+        _: Option<&Hold>,
+    ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.asked.lock().unwrap().push(request);
-        self.answers.lock().unwrap().remove(0)
+        self.answers
+            .lock()
+            .unwrap()
+            .remove(0)
+            .map(budget::LimitVerdict::legacy)
     }
 
-    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, budget::Unanswered> {
-        self.releases.lock().unwrap().push(request.hold_id);
+    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, budget::Unanswered> {
+        self.releases.lock().unwrap().push(hold.id.clone());
         self.released.notify_one();
         Ok(ReleaseReply::new(true))
     }

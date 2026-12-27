@@ -90,7 +90,7 @@ async fn the_spending_trackers_recorded_answers_read_as_they_were_meant() {
     for _ in 0..2 {
         assert_eq!(
             check().await.unwrap(),
-            Approval::Allowed(Some("example-hold".into()))
+            Approval::Allowed(Some(Hold::legacy("example-hold")))
         );
     }
     let refused = reached(check().await.unwrap_err());
@@ -351,7 +351,7 @@ async fn the_last_minutes_own_hold_is_released_with_the_work() {
         live.extend(30_000).await.unwrap();
         if dropped {
             // A call whose record owns the main hold only drops this guard.
-            assert_eq!(live.take_hold_id().as_deref(), Some("live-hold"));
+            assert_eq!(live.take_hold(), Some(Hold::legacy("live-hold")));
             drop(live);
             released(&fake, &["minute"]).await;
         } else {

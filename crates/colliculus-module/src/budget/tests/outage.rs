@@ -78,7 +78,7 @@ async fn spend_outage_catalog_wakes_a_waiter_before_the_fifteen_second_pause() {
     budget.catalog_changed().await;
     assert_eq!(
         worker.await.unwrap().unwrap(),
-        Approval::Allowed(Some("fixture-hold".into()))
+        Approval::Allowed(Some(Hold::legacy("fixture-hold")))
     );
     assert_eq!(now.elapsed(), Duration::ZERO);
     let asked = fake.asked();
@@ -297,30 +297,39 @@ async fn spend_outage_fonso_waits_even_when_the_last_word_is_none() {
     }
     #[async_trait]
     impl Owner for Strict {
-        async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
-            Ok(Verdict::allow())
-        }
-        async fn verdict_with_limits(
+        async fn verdict(
             &self,
             request: VerdictRequest,
+            _: Option<&Hold>,
         ) -> Result<LimitVerdict<Verdict>, Unanswered> {
             decode_limits(
                 self.stack
                     .call(VERDICT, serde_json::to_value(request).unwrap())
                     .await
-                    .map(|body| (body, true)),
+                    .map(|body| {
+                        CapabilityReply::Answer(
+                            body,
+                            crate::service::routing_transport::ResolvedProvider {
+                                id: SPENDING_TRACKER.into(),
+                                limits_known: true,
+                            },
+                        )
+                    }),
             )
         }
-        async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+        async fn media_verdict(
+            &self,
+            request: VerdictRequest,
+        ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
             let mut heard = self.media.lock().unwrap();
             heard.push(request);
             if self.card.load(Ordering::Relaxed) && heard.len() == 2 {
-                decode_media_verdict(Ok(br#"{"result":{"decision":"ask","rule":{"scope":"workspace","id":"example-workspace","covers":"video","mode":"ask"},"card_id":"budget-72","approval":{"elicitation_id":"el_2843"}}}"#.to_vec()))
+                decode_media_verdict(Ok(br#"{"result":{"decision":"ask","rule":{"scope":"workspace","id":"example-workspace","covers":"video","mode":"ask"},"card_id":"budget-72","approval":{"elicitation_id":"el_2843"}}}"#.to_vec())).map(LimitVerdict::legacy)
             } else {
                 Err(Unanswered::Unavailable)
             }
         }
-        async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+        async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
             panic!("the request never got a hold")
         }
     }
@@ -343,7 +352,7 @@ async fn spend_outage_fonso_waits_even_when_the_last_word_is_none() {
     let now = Instant::now();
     let verdict = budget.media_verdict(request.clone()).await.unwrap();
     assert_eq!(now.elapsed(), Duration::from_secs(1));
-    assert_eq!(verdict.approval.unwrap().elicitation_id, "el_2843");
+    assert_eq!(verdict.reply.approval.unwrap().elicitation_id, "el_2843");
     owner.card.store(false, Ordering::Relaxed);
     let now = Instant::now();
     assert_eq!(

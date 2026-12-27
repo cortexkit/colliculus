@@ -82,7 +82,7 @@ impl Calls {
         match hold.extend(now).await {
             Ok(budget_id) => {
                 let budget_id = budget_id.map(str::to_owned);
-                let hold_id = hold.take_hold_id();
+                let hold_id = hold.take_hold();
                 if budget_id.is_none() && hold_id.is_none() {
                     return Ok(());
                 }
@@ -90,7 +90,7 @@ impl Calls {
                     &record.usage.record_id,
                     OpenaiLiveChange::Budget {
                         budget_id: budget_id.as_deref(),
-                        hold_id: hold_id.as_deref(),
+                        hold_id: hold_id.as_ref(),
                     },
                 );
                 match written {

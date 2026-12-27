@@ -921,7 +921,7 @@ mod tests {
     use async_trait::async_trait;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use colliculus_core::{
-        budget::{Budget, Owner, Unanswered},
+        budget::{Budget, Hold, LimitVerdict, Owner, Unanswered},
         clock::Clock,
         context::StubContext,
         jobs::{mark_unsent, LaneOptions},
@@ -931,7 +931,7 @@ mod tests {
         usage::{Usage, UsageService},
     };
     use cortexkit_role_budget::{
-        MediaSpend, MediaUse, ReleaseReply, ReleaseRequest, Verdict, VerdictReply, VerdictRequest,
+        MediaSpend, MediaUse, ReleaseReply, Verdict, VerdictReply, VerdictRequest,
     };
     use cortexkit_role_media::{
         describe::{Engine, Kind, LatencyClass},
@@ -1088,18 +1088,27 @@ mod tests {
 
     #[async_trait]
     impl Owner for Peer {
-        async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+        async fn verdict(
+            &self,
+            _: VerdictRequest,
+            _: Option<&Hold>,
+        ) -> Result<LimitVerdict<Verdict>, Unanswered> {
             panic!("unexpected lane verdict")
         }
-        async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+        async fn media_verdict(
+            &self,
+            request: VerdictRequest,
+        ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
             let mut script = self.script.lock().unwrap();
             let id = json!(request.request_id);
             script.calls.push(("budget.verdict".into(), id));
             let hold = script.hold.ok_or(Unanswered::Unavailable)?;
-            Ok(VerdictReply::new(Verdict::allow_with_hold(hold, 1_000_000)))
+            Ok(LimitVerdict::legacy(VerdictReply::new(
+                Verdict::allow_with_hold(hold, 1_000_000),
+            )))
         }
-        async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
-            self.script.lock().unwrap().releases.push(request.hold_id);
+        async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+            self.script.lock().unwrap().releases.push(hold.id.clone());
             Ok(ReleaseReply::new(true))
         }
     }
@@ -2249,7 +2258,7 @@ mod tests {
         f.tick(&tools, 30_000).await;
         let approved = tools.tasks.get(&task.id).unwrap().unwrap();
         assert_eq!(approved.status, Status::Running);
-        assert_eq!(approved.hold_id.as_deref(), Some("approved-hold"));
+        assert_eq!(approved.hold_id, Some(Hold::legacy("approved-hold")));
         assert_eq!(f.calls("budget.verdict").len(), 1);
     }
 
@@ -2443,7 +2452,7 @@ mod tests {
             let f = Fixture::new();
             let tools = f.tools();
             let mut task = f.seed(&tools, 1);
-            task.hold_id = Some("fixture-hold".into());
+            task.hold_id = Some(Hold::legacy("fixture-hold"));
             task.run.hold_expires_at_ms = Some(HOUR_MS);
             tools.save_task(&mut task).unwrap();
             if !made {
@@ -2606,7 +2615,7 @@ mod tests {
                 // Checks would fail if restart ignored the cancel marker.
                 task.input = None;
             }
-            task.hold_id = Some("fixture-hold".into());
+            task.hold_id = Some(Hold::legacy("fixture-hold"));
             task.run.cancel_decided = true;
             tools.save_task(&mut task).unwrap();
             let tools = f.tools();
@@ -2654,7 +2663,7 @@ mod tests {
         f.tick(&tools, 0).await;
         let mut running = tools.tasks.get(&task.id).unwrap().unwrap();
         assert_eq!(running.scope().scope_epoch, Some(8));
-        running.hold_id = Some("fixture-hold".into());
+        running.hold_id = Some(Hold::legacy("fixture-hold"));
         tools.save_task(&mut running).unwrap();
         let second = running.positions()[1].client_job_id;
         f.done(running.positions()[0].client_job_id).await;
@@ -2889,12 +2898,53 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn budget_hold_owner_change_completes_a_fonso_orders_release() {
+        use super::super::verdict::{self, Answer};
+
+        let f = Fixture::new();
+        let peer =
+            crate::budget::tests::Fake::new([Verdict::allow_with_hold("order-hold", 60_000)]);
+        peer.capabilities
+            .lock()
+            .unwrap()
+            .push(cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY);
+        let mut tools = f.tools();
+        tools.budget = peer.client();
+        let mut task = f.seed(&tools, 1);
+        asks_first(&mut task);
+        task.status = Status::WaitingApproval;
+        tools.save_task(&mut task).unwrap();
+        let answer = Answer::from(
+            tools
+                .budget
+                .media_verdict(task.verdict_request.clone().unwrap())
+                .await,
+        );
+        verdict::apply(&tools, &mut task, answer).await.unwrap();
+        let mut task = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert_eq!(task.hold_id, Some(Hold::legacy("order-hold")));
+
+        peer.replace_owner();
+        tools.budget.catalog_changed().await;
+        task.end(Status::Failed, Some(Code::EngineFailed), 0);
+        task.effect_acknowledged = true;
+        tools.save_task(&mut task).unwrap();
+        f.tick(&tools, 200).await;
+        let row = tools.tasks.get(&task.id).unwrap().unwrap();
+        assert!(row.hold_id.is_none());
+        assert!(row.release_sent);
+        assert!(row.run.next_release_at_ms.is_none());
+        assert_eq!(row.settled_at_ms, Some(200));
+        assert!(peer.releases.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn acknowledged_finish_with_unsent_release_is_settled_after_restart() {
         let f = Fixture::new();
         let tools = f.tools();
         let mut task = f.seed(&tools, 1);
         task.end(Status::Failed, Some(Code::EngineFailed), 0);
-        task.hold_id = Some("fixture-hold".into());
+        task.hold_id = Some(Hold::legacy("fixture-hold"));
         task.effect_acknowledged = true;
         tools.save_task(&mut task).unwrap();
         let tools = f.tools();
@@ -3023,7 +3073,7 @@ mod tests {
                 VerdictRequest::new(&task.id, cortexkit_role_budget::Kind::Media, 10)
                     .with_max_cost_nanos(10),
             );
-            task.hold_id = Some("fixture-hold".into());
+            task.hold_id = Some(Hold::legacy("fixture-hold"));
             tools.save_task(&mut task).unwrap();
             if local_only {
                 tools.config.privacy.insert(

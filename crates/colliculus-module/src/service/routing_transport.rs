@@ -362,6 +362,12 @@ pub(crate) struct ResolvedProvider {
     pub(crate) limits_known: bool,
 }
 
+pub(crate) enum CapabilityReply {
+    Answer(Vec<u8>, ResolvedProvider),
+    Unsupported,
+    OtherOwner,
+}
+
 impl CapabilityTransport {
     pub(crate) async fn installed(&self) -> Result<bool, PeerError> {
         let installed = self.directory.installed(self.capability).await?;
@@ -398,42 +404,43 @@ impl CapabilityTransport {
         method: &str,
         params: Value,
     ) -> Result<Option<Vec<u8>>, PeerError> {
-        self.call_requiring_with_limits(capability, method, params)
-            .await
-            .map(|reply| reply.map(|(body, _)| body))
+        match self
+            .call_resolved(method, params, Some(capability), None)
+            .await?
+        {
+            CapabilityReply::Answer(body, _) => Ok(Some(body)),
+            CapabilityReply::Unsupported => Ok(None),
+            CapabilityReply::OtherOwner => unreachable!("no owner was requested"),
+        }
     }
 
-    pub(crate) async fn call_requiring_with_limits(
+    async fn requiring_provider(
         &self,
         capability: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<Option<(Vec<u8>, bool)>, PeerError> {
-        let provider = loop {
-            let provider = self.provider().await?;
+        mut provider: ResolvedProvider,
+        expected_owner: Option<&str>,
+    ) -> Result<Result<ResolvedProvider, CapabilityReply>, PeerError> {
+        loop {
+            if expected_owner.is_some_and(|owner| owner != provider.id) {
+                return Ok(Err(CapabilityReply::OtherOwner));
+            }
             if self
                 .directory
                 .modules(capability)
                 .await?
                 .contains(&provider.id)
             {
-                break provider;
+                return Ok(Ok(provider));
             }
             // An owner that stopped, or was replaced under another module id,
             // isn't listed either. Look the owner up again to tell those apart
             // from one that is running without the capability.
             self.forget(&provider.id);
-            if self.provider().await?.id == provider.id {
-                return Ok(None);
+            let next = self.provider().await?;
+            if next.id == provider.id {
+                return Ok(Err(CapabilityReply::Unsupported));
             }
-        };
-        match self.route.call(&provider.id, method, params).await {
-            Ok(answer) => Ok(Some((answer, provider.limits_known))),
-            Err(RouteError::Open(body)) => {
-                self.forget(&provider.id);
-                Err(PeerError::Refused(body))
-            }
-            Err(RouteError::Final(error)) => Err(error),
+            provider = next;
         }
     }
 
@@ -516,14 +523,41 @@ impl CapabilityTransport {
     }
 
     /// One attempt: find the provider (from the cache or the catalog), then call it.
-    async fn attempt(&self, method: &str, params: &Value) -> Attempt {
+    async fn attempt(
+        &self,
+        method: &str,
+        params: &Value,
+        required: Option<&str>,
+        expected_owner: Option<&str>,
+    ) -> Attempt {
         let provider = match self.provider().await {
             Ok(provider) => provider,
+            Err(error) if required.is_some() => return Attempt::Done(Err(error)),
             Err(error) => return Attempt::Retry(error),
         };
+        let provider = if let Some(capability) = required {
+            match self
+                .requiring_provider(capability, provider, expected_owner)
+                .await
+            {
+                Ok(Ok(provider)) => provider,
+                Ok(Err(reply)) => return Attempt::Done(Ok(reply)),
+                Err(error) => return Attempt::Done(Err(error)),
+            }
+        } else {
+            provider
+        };
+        // Check the provider for this attempt, not the one before a route was refused.
+        if expected_owner.is_some_and(|owner| owner != provider.id) {
+            return Attempt::Done(Ok(CapabilityReply::OtherOwner));
+        }
         match self.route.call(&provider.id, method, params.clone()).await {
-            Ok(answer) => Attempt::Done(Ok((answer, provider.limits_known))),
+            Ok(answer) => Attempt::Done(Ok(CapabilityReply::Answer(answer, provider))),
             Err(RouteError::Open(value)) => match value["code"].as_str() {
+                _ if required.is_some() && expected_owner.is_none() => {
+                    self.forget(&provider.id);
+                    Attempt::Done(Err(PeerError::Refused(value)))
+                }
                 Some("unknown_module" | "target_unavailable") => {
                     self.forget(&provider.id);
                     Attempt::Retry(PeerError::Refused(value))
@@ -537,30 +571,41 @@ impl CapabilityTransport {
 }
 
 enum Attempt {
-    Done(Result<(Vec<u8>, bool), PeerError>),
+    Done(Result<CapabilityReply, PeerError>),
     Retry(PeerError),
 }
 
 #[async_trait]
 impl PeerTransport for CapabilityTransport {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
-        self.call_with_limits(method, params)
-            .await
-            .map(|(body, _)| body)
+        match self.call_resolved(method, params, None, None).await? {
+            CapabilityReply::Answer(body, _) => Ok(body),
+            _ => unreachable!("no owner or extra capability was requested"),
+        }
     }
 }
 
 impl CapabilityTransport {
-    pub(crate) async fn call_with_limits(
+    pub(crate) async fn call_resolved(
         &self,
         method: &str,
         params: Value,
-    ) -> Result<(Vec<u8>, bool), PeerError> {
+        required: Option<&str>,
+        expected_owner: Option<&str>,
+    ) -> Result<CapabilityReply, PeerError> {
         let until = Instant::now() + self.deadline;
         let mut delay = Duration::from_millis(100);
         let mut last = PeerError::Unavailable;
         loop {
-            match tokio::time::timeout_at(until, self.attempt(method, &params)).await {
+            let attempt = self.attempt(method, &params, required, expected_owner);
+            // Calls that require a capability but name no owner keep their
+            // single attempt; their caller owns the deadline and any retries.
+            let result = if required.is_some() && expected_owner.is_none() {
+                Ok(attempt.await)
+            } else {
+                tokio::time::timeout_at(until, attempt).await
+            };
+            match result {
                 Ok(Attempt::Done(result)) => return result,
                 Ok(Attempt::Retry(error)) => last = error,
                 Err(_) => return Err(last),
@@ -1128,6 +1173,43 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn budget_hold_owner_is_checked_again_after_a_refused_route() {
+        let (transport, log) = transport(
+            vec![vec!["astrocyte"], vec!["replacement-tracker"]],
+            vec![Ok(vec![42]), refused("target_unavailable")],
+        );
+        let CapabilityReply::Answer(_, owner) = transport
+            .0
+            .call_resolved("budget.verdict", json!({}), None, None)
+            .await
+            .unwrap()
+        else {
+            panic!("the first owner should answer");
+        };
+        assert_eq!(owner.id, "astrocyte");
+        let reply = transport
+            .0
+            .call_resolved(
+                "budget.release",
+                json!({"hold_id":"example-hold"}),
+                None,
+                Some(&owner.id),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, CapabilityReply::OtherOwner));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "catalog",
+                "astrocyte:budget.verdict",
+                "astrocyte:budget.release",
+                "catalog"
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]

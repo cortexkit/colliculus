@@ -914,7 +914,7 @@ fn openai_live_setup() -> OpenaiLiveSetup {
         purpose: cortexkit_role_media::realtime::RealtimePurpose::VoiceFront,
         offer_sha256: "ab".repeat(32),
         fork: live_fork(),
-        hold_id: Some("invented-hold".into()),
+        hold_id: Some(Hold::legacy("invented-hold")),
     }
 }
 
@@ -1085,12 +1085,76 @@ fn live(record: &Record) -> &OpenaiLiveBinding {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn budget_hold_owner_round_trips_the_realtime_record_without_rewriting_bytes() {
+    for (owner, stored) in [
+        ("astrocyte", "invented-hold"),
+        (
+            "other-tracker",
+            r#"{"owner":"other-tracker","id":"invented-hold"}"#,
+        ),
+    ] {
+        let f = Fixture::new();
+        let mut usage = template("live", true);
+        usage.model = "gpt-live-1.2".into();
+        let expected = Hold {
+            owner: owner.into(),
+            id: "invented-hold".into(),
+        };
+        let row = f
+            .live
+            .begin_openai_live(
+                usage,
+                admission(),
+                base(),
+                OpenaiLiveSetup {
+                    hold_id: Some(expected.clone()),
+                    ..openai_live_setup()
+                },
+            )
+            .unwrap();
+        let body = || -> Vec<u8> {
+            f.db.lock()
+                .unwrap()
+                .connection()
+                .query_row(
+                    "SELECT body FROM realtime_records WHERE record_id=?1",
+                    [&row.usage.record_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = body();
+        let text = String::from_utf8(before.clone()).unwrap();
+        assert!(text.contains(&format!(
+            "\"hold_id\":{}",
+            serde_json::to_string(stored).unwrap()
+        )));
+        let reread = f
+            .live
+            .openai_live_binding("alice", "live")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live(&reread).hold_id.as_ref(), Some(&expected));
+        f.live
+            .change_openai_live(
+                &row.usage.record_id,
+                OpenaiLiveChange::Budget {
+                    budget_id: None,
+                    hold_id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(body(), before);
+    }
+}
+
 #[test]
 fn openai_live_attach_then_end_publishes_one_incomplete_record_and_tracks_teardown() {
     let f = Fixture::new();
     let reserved = reserve_live(&f, "live");
     let id = reserved.usage.record_id.clone();
-    assert_eq!(live(&reserved).hold_id.as_deref(), Some("invented-hold"));
+    assert_eq!(live(&reserved).hold_id, Some(Hold::legacy("invented-hold")));
     assert_eq!(reserved.forks, [live_fork()]);
     let answer = OpenaiLiveAnswer::new("v=0 invented answer 198.51.100.7".into());
     assert!(!format!("{answer:?}").contains("198.51.100.7"));
@@ -1324,7 +1388,7 @@ fn openai_live_progress_is_kept_until_the_end_and_never_changes_an_ended_call() 
             &id,
             OpenaiLiveChange::Budget {
                 budget_id: None,
-                hold_id: Some("other-hold"),
+                hold_id: Some(&Hold::legacy("other-hold")),
             },
         )
         .is_err());

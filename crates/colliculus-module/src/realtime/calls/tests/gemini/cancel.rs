@@ -139,7 +139,8 @@ async fn gemini_busy_cancel_does_not_block_teardown_and_resumes_after_restart() 
     *vendor.reply.lock().unwrap() = Reply::Busy;
     *vendor.revoke_failures.lock().unwrap() = [trouble(Outcome::Unavailable)].into();
     f.f.peers.finish.refused.store(1, Ordering::SeqCst);
-    let pending = f.interaction(&f.pending(Some("original-hold".into())));
+    let pending =
+        f.interaction(&f.pending(Some(colliculus_core::budget::Hold::legacy("original-hold"))));
     mint(&f, &pending, "a", 59_100, 60_000);
     mint(&f, &pending, "b", 60_200, 61_000);
     start(&f, &pending, vendor.clone());

@@ -22,7 +22,7 @@ async fn spend_unsettled_clamps_the_pause_and_keeps_the_question() {
         let started = Instant::now();
         assert_eq!(
             client.check(priced("fixture-question")).await.unwrap(),
-            Approval::Allowed(Some("checked-hold".into()))
+            Approval::Allowed(Some(Hold::legacy("checked-hold")))
         );
         assert_eq!(started.elapsed(), Duration::from_millis(ms));
         let asked = fake.asked();
@@ -47,23 +47,18 @@ impl Owner for ChangingOwner {
         })
     }
 
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
-        self.verdict_with_limits(request)
-            .await
-            .map(|answer| answer.reply)
-    }
-
-    async fn verdict_with_limits(
+    async fn verdict(
         &self,
         request: VerdictRequest,
+        _: Option<&Hold>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         let mut checks = self.checks.lock().unwrap();
         let first = !checks.contains(&request);
         checks.push(request.clone());
         if request.request_id == "fixture-no-limits" {
             return Ok(LimitVerdict {
-                reply: Verdict::allow(),
                 word: Some(Some(Limits::None)),
+                ..LimitVerdict::legacy(Verdict::allow())
             });
         }
         if self.missing.load(Ordering::SeqCst) {
@@ -71,15 +66,15 @@ impl Owner for ChangingOwner {
         }
         if first {
             Ok(LimitVerdict {
-                reply: Verdict::wait(5_000),
                 word: Some(None),
+                ..LimitVerdict::legacy(Verdict::wait(5_000))
             })
         } else {
             Err(Unanswered::Unavailable)
         }
     }
 
-    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+    async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
         panic!("a wait must not create a hold")
     }
 }

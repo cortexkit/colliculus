@@ -57,7 +57,13 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once_
         .id
         .starts_with(&format!("{}/t/", conversation_key())));
     assert_eq!(binding(&pending).passes.len(), 1);
-    assert_eq!(binding(&pending).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        binding(&pending)
+            .hold_id
+            .as_ref()
+            .map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     let calls = &f.f.calls;
     assert_eq!(
         calls
@@ -92,7 +98,13 @@ async fn expired_pass_does_not_consume_the_binding_and_fresh_pass_attaches_once_
         attached.usage.budget_request_id,
         pending.usage.budget_request_id
     );
-    assert_eq!(binding(&attached).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        binding(&attached)
+            .hold_id
+            .as_ref()
+            .map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     assert_eq!(binding(&attached).attached.as_ref().unwrap().answer, answer);
     assert_eq!(f.lane.in_use(), 1);
     f.f.clock.0.store(b.expires_at_ms, Ordering::SeqCst);
@@ -243,6 +255,9 @@ async fn attach_with_repeat_reference_preserves_first_decision_after_reopening_s
         row.usage.budget_request_id,
         first_row.usage.budget_request_id
     );
-    assert_eq!(binding(row).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        binding(row).hold_id.as_ref().map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     assert!(binding(row).attached.as_ref().unwrap().request == start);
 }

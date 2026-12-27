@@ -7,11 +7,9 @@ use crate::harness::{
     Harness,
 };
 use async_trait::async_trait;
-use colliculus_core::budget::{Budget, Owner, Unanswered};
+use colliculus_core::budget::{Budget, Hold, LimitVerdict, Owner, Unanswered};
 use colliculus_module::peers::fake::RunnerReply;
-use cortexkit_role_budget::{
-    Period, ReleaseReply, ReleaseRequest, Scope, SpendLimit, Verdict, VerdictRequest,
-};
+use cortexkit_role_budget::{Period, ReleaseReply, Scope, SpendLimit, Verdict, VerdictRequest};
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
     realtime::*,
@@ -50,17 +48,23 @@ struct ScriptedBudget {
 
 #[async_trait]
 impl Owner for ScriptedBudget {
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn verdict(
+        &self,
+        mut request: VerdictRequest,
+        hold: Option<&Hold>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        request.hold_id = hold.map(|hold| hold.id.clone());
         self.requests.lock().unwrap().push(request);
-        Ok(self
-            .verdicts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected budget verdict"))
+        Ok(LimitVerdict::legacy(
+            self.verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected budget verdict"),
+        ))
     }
 
-    async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+    async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
         Ok(ReleaseReply::new(true))
     }
 }

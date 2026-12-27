@@ -71,7 +71,10 @@ impl GeminiLiveEngine for Vendor {
         assert_eq!(row.usage.model, self.model.name());
         assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
         assert_eq!(row.forks[0].target.session, "invented-head");
-        assert_eq!(binding(&row).hold_id.as_deref(), Some(HOLD));
+        assert_eq!(
+            binding(&row).hold_id.as_ref().map(|hold| hold.id.as_str()),
+            Some(HOLD)
+        );
         assert!(binding(&row).interaction_id.is_none());
         assert!(binding(&row).passes.is_empty());
         assert_eq!(request.base_url, row.base_url);
@@ -655,7 +658,10 @@ async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_i
         assert_eq!(pair[1], repeat);
     }
     let row = f.vendor.row();
-    assert_eq!(binding(&row).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        binding(&row).hold_id.as_ref().map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     assert_eq!(
         row.usage.budget_request_id.as_deref(),
         asked[2]["request_id"].as_str()

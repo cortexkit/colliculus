@@ -5,9 +5,9 @@ use atomicwrites::{AllowOverwrite, AtomicFile};
 use cortexkit_role_budget::{
     spend_check_action, spending_unsettled_action, spending_unsettled_deadline_ms,
     spending_unsettled_retry_pause, verdict_retry_pause, CatalogAnswer, Kind, LastLimits, Limits,
-    OwnerCatalog, RefuseReason, ReleaseReply, ReleaseRequest, Scope, SpendCheck as OwnerCheck,
-    SpendCheckAction, SpendLimit, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictReply,
-    VerdictRequest, WithdrawReply, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
+    OwnerCatalog, RefuseReason, ReleaseReply, Scope, SpendCheck as OwnerCheck, SpendCheckAction,
+    SpendLimit, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
+    WithdrawReply, BUDGET_UNPRICED_CAPABILITY, BUDGET_UNPRICED_EXTEND_CAPABILITY,
     LIVE_SPEND_CHECK_GRACE, NEW_SPEND_CHECK_WAIT, SPENDING_UNSETTLED_WAIT,
 };
 use cortexkit_role_media::errors::{
@@ -38,6 +38,7 @@ const LIVE_KEY_CHECK_WAIT: Duration = Duration::from_secs(3);
 /// the computer doesn't answer, and not why.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(15);
 pub const MINUTE_MS: u64 = 60_000;
+const LEGACY_HOLD_OWNER: &str = "astrocyte";
 const LIVE_RENEW_AHEAD_MS: u64 = 30_000;
 pub const LIMIT_SENTENCE: &str = "The spending limit was reached.";
 /// Says that it is one key's limit, so that the person knows what to raise.
@@ -52,6 +53,64 @@ pub const REFUSED_SENTENCE: &str = "Spending Tracker refused this.";
 /// When to try again if the other computers' totals couldn't be read. That can
 /// pass at any moment and has nothing to do with the end of the limit's period.
 const UNSYNCED_RETRY_MS: u64 = 60_000;
+
+/// A reservation id is meaningful only to the module that gave it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub owner: String,
+    pub id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHold<T> {
+    owner: T,
+    id: T,
+}
+
+impl Hold {
+    pub fn legacy(id: impl Into<String>) -> Self {
+        Self {
+            owner: LEGACY_HOLD_OWNER.into(),
+            id: id.into(),
+        }
+    }
+
+    pub fn to_stored(&self) -> String {
+        if self.owner == LEGACY_HOLD_OWNER {
+            self.id.clone()
+        } else {
+            serde_json::to_string(&StoredHold {
+                owner: &self.owner,
+                id: &self.id,
+            })
+            .expect("a pair of strings always serializes")
+        }
+    }
+
+    pub fn from_stored(text: String) -> Self {
+        // Old ids were opaque strings. A JSON-like id remains one unless it
+        // unambiguously has the stored shape for a hold with an owner.
+        match serde_json::from_str::<StoredHold<String>>(&text) {
+            Ok(StoredHold { owner, id }) if !owner.is_empty() && !id.is_empty() => {
+                Self { owner, id }
+            }
+            _ => Self::legacy(text),
+        }
+    }
+}
+
+impl Serialize for Hold {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_stored())
+    }
+}
+
+impl<'de> Deserialize<'de> for Hold {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from_stored)
+    }
+}
 
 #[derive(Debug)]
 pub enum CheckRefusal {
@@ -94,6 +153,8 @@ pub enum Unanswered {
     /// The owner is running but doesn't list this capability, which the request
     /// needs, so nothing was sent.
     Unsupported(&'static str),
+    /// There is a provider, but the hold belongs to a different module.
+    OtherOwner,
 }
 
 impl Unanswered {
@@ -107,13 +168,16 @@ impl Unanswered {
             Self::TimedOut => "timed_out",
             Self::SpendingUnsettled => SPENDING_UNSETTLED,
             Self::Unsupported(capability) => capability,
+            Self::OtherOwner => "other_owner",
         }
     }
 }
 
 /// A verdict and what its owner reported about limits.
+#[derive(Debug)]
 pub struct LimitVerdict<T> {
     pub reply: T,
+    pub owner: String,
     /// Outer `None` means the owner doesn't advertise `budget-limits-known/v1`.
     /// `Some(None)` means it advertises the capability but omitted `limits`,
     /// which the contract takes to mean that limits are set.
@@ -121,8 +185,12 @@ pub struct LimitVerdict<T> {
 }
 
 impl<T> LimitVerdict<T> {
-    fn legacy(reply: T) -> Self {
-        Self { reply, word: None }
+    pub fn legacy(reply: T) -> Self {
+        Self {
+            reply,
+            owner: LEGACY_HOLD_OWNER.into(),
+            word: None,
+        }
     }
 }
 
@@ -154,40 +222,29 @@ pub trait Owner: Send + Sync {
     /// Finds the owner and opens its route, bounded by [`WARM_BOUND`] rather
     /// than the verdict's [`BOUND`], so route setup isn't charged to a verdict.
     async fn warm(&self) {}
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered>;
-    async fn verdict_with_limits(
+    async fn verdict(
         &self,
         request: VerdictRequest,
-    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
-        self.verdict(request).await.map(LimitVerdict::legacy)
-    }
+        hold: Option<&Hold>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered>;
     /// Asks about work whose price isn't known. Sent only to an owner that lists
     /// the capability [`unpriced_capability`] names for the request.
     async fn unpriced_verdict(
         &self,
-        request: UnpricedVerdictRequest,
-    ) -> Result<Verdict, Unanswered> {
-        Err(Unanswered::Unsupported(unpriced_capability(&request)))
-    }
-    async fn unpriced_verdict_with_limits(
-        &self,
-        request: UnpricedVerdictRequest,
+        _request: UnpricedVerdictRequest,
+        hold: Option<&Hold>,
+        _expected_owner: Option<&str>,
     ) -> Result<LimitVerdict<Verdict>, Unanswered> {
-        self.unpriced_verdict(request)
-            .await
-            .map(LimitVerdict::legacy)
+        Err(Unanswered::Unsupported(unpriced_capability(hold)))
     }
     /// Do not send an Alfonso media request to an owner that only serves stack verdicts.
-    async fn media_verdict(&self, _request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+    async fn media_verdict(
+        &self,
+        _request: VerdictRequest,
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         Err(Unanswered::Unavailable)
     }
-    async fn media_verdict_with_limits(
-        &self,
-        request: VerdictRequest,
-    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
-        self.media_verdict(request).await.map(LimitVerdict::legacy)
-    }
-    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered>;
+    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered>;
     /// Takes back the open approval card filed for a request that has ended.
     async fn withdraw(&self, _request_id: &str) -> Result<WithdrawReply, Unanswered> {
         Err(Unanswered::Unavailable)
@@ -195,8 +252,8 @@ pub trait Owner: Send + Sync {
 }
 
 /// What an owner must list before it is sent this request.
-pub fn unpriced_capability(request: &UnpricedVerdictRequest) -> &'static str {
-    if request.hold_id.is_some() {
+pub fn unpriced_capability(hold: Option<&Hold>) -> &'static str {
+    if hold.is_some() {
         BUDGET_UNPRICED_EXTEND_CAPABILITY
     } else {
         BUDGET_UNPRICED_CAPABILITY
@@ -399,7 +456,11 @@ impl LimitsFile {
 }
 
 impl Client {
-    async fn ask(&self, check: SpendCheck) -> Result<LimitVerdict<Verdict>, Unanswered> {
+    async fn ask(
+        &self,
+        check: SpendCheck,
+        expected_owner: Option<&str>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
         let SpendCheck {
             request_id,
             estimate,
@@ -407,7 +468,7 @@ impl Client {
             project_id,
             credential_id,
             decision_id,
-            hold_id,
+            hold,
         } = check;
         if let Some(estimate) = estimate {
             let mut request = VerdictRequest::new(request_id, Kind::Media, estimate);
@@ -415,16 +476,16 @@ impl Client {
             request.project_id = project_id;
             request.credential_id = credential_id;
             request.decision_id = decision_id;
-            request.hold_id = hold_id;
-            self.owner.verdict_with_limits(request).await
+            self.owner.verdict(request, hold.as_ref()).await
         } else {
             let mut request = UnpricedVerdictRequest::new(request_id, Kind::Media);
             request.agent_id = agent_id;
             request.project_id = project_id;
             request.credential_id = credential_id;
             request.decision_id = decision_id;
-            request.hold_id = hold_id;
-            self.owner.unpriced_verdict_with_limits(request).await
+            self.owner
+                .unpriced_verdict(request, hold.as_ref(), expected_owner)
+                .await
         }
     }
 
@@ -500,7 +561,7 @@ impl Client {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Approval {
-    Allowed(Option<String>),
+    Allowed(Option<Hold>),
     Unavailable,
     /// The owner is running but can't be asked this without a price.
     Unsupported,
@@ -509,6 +570,7 @@ pub enum Approval {
 enum CheckOutcome {
     Approved(Approval),
     Wait(Duration),
+    OtherOwner,
 }
 
 fn unsettled_pause(check: OwnerCheck<'_>) -> Option<Duration> {
@@ -657,7 +719,8 @@ impl Budget {
                     {
                         let _ = tokio::time::timeout(WARM_BOUND, client.owner.warm()).await;
                     }
-                    self.check_once(&check, card_open, false, unsettled).await
+                    self.check_once(&check, card_open, false, unsettled, None)
+                        .await
                 };
                 first = false;
                 let verdict = tokio::time::timeout_at(retry_until, ask).await;
@@ -676,6 +739,7 @@ impl Budget {
                         retry_unsettled(&mut catalog_changes, pause, end).await;
                     }
                     Ok(CheckOutcome::Approved(approval)) => return Ok(approval),
+                    Ok(CheckOutcome::OtherOwner) => return Err(unmet()),
                     Err(CheckRefusal::CardUnanswered | CheckRefusal::Unavailable) => {
                         client.retry(&mut catalog, &mut retries).await;
                     }
@@ -702,16 +766,18 @@ impl Budget {
         card_open: bool,
         allow_unpriced_fallback: bool,
         unsettled: bool,
+        expected_owner: Option<&str>,
     ) -> Result<CheckOutcome, CheckRefusal> {
         let Some(client) = &self.client else {
             return Ok(CheckOutcome::Approved(Approval::Unavailable));
         };
         let asked_at = client.limits.lock().unwrap().tick();
-        let verdict = tokio::time::timeout(BOUND, client.ask(check.clone()))
+        let verdict = tokio::time::timeout(BOUND, client.ask(check.clone(), expected_owner))
             .await
             .unwrap_or(Err(Unanswered::TimedOut));
         let answer = match verdict {
             Ok(answer) => answer,
+            Err(Unanswered::OtherOwner) => return Ok(CheckOutcome::OtherOwner),
             Err(unanswered) => {
                 if matches!(unanswered, Unanswered::Unavailable | Unanswered::TimedOut) {
                     client.warmed.store(false, Ordering::Release);
@@ -774,9 +840,12 @@ impl Budget {
             return Ok(CheckOutcome::Wait(pause));
         }
         match answer.reply {
-            Verdict::Allow { hold_id, .. } => {
-                Ok(CheckOutcome::Approved(Approval::Allowed(hold_id)))
-            }
+            Verdict::Allow { hold_id, .. } => Ok(CheckOutcome::Approved(Approval::Allowed(
+                hold_id.map(|id| Hold {
+                    owner: answer.owner,
+                    id,
+                }),
+            ))),
             Verdict::Refuse { limit } => {
                 Err(CheckRefusal::Limit(Box::new(SpendLimitReached::new(limit))))
             }
@@ -804,7 +873,10 @@ impl Budget {
             .await
     }
 
-    pub async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
+    pub async fn media_verdict(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         self.media_verdict_until(request, Instant::now() + NEW_SPEND_CHECK_WAIT)
             .await
     }
@@ -813,7 +885,7 @@ impl Budget {
         &self,
         request: VerdictRequest,
         until: Instant,
-    ) -> Result<VerdictReply, Unanswered> {
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         self.strict_media_verdict(
             request,
             true,
@@ -826,7 +898,7 @@ impl Budget {
     pub async fn poll_media_verdict(
         &self,
         request: VerdictRequest,
-    ) -> Result<VerdictReply, Unanswered> {
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         self.strict_media_verdict(request, false, Instant::now() + NEW_SPEND_CHECK_WAIT)
             .await
     }
@@ -836,7 +908,7 @@ impl Budget {
         request: VerdictRequest,
         wait: bool,
         until: Instant,
-    ) -> Result<VerdictReply, Unanswered> {
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
         if request.validate().is_err()
             || !request
@@ -899,7 +971,7 @@ impl Budget {
                 let asked_at = client.limits.lock().unwrap().tick();
                 let answer = tokio::time::timeout_at(
                     retry_until.min(Instant::now() + MEDIA_BOUND),
-                    client.owner.media_verdict_with_limits(request.clone()),
+                    client.owner.media_verdict(request.clone()),
                 )
                 .await
                 .unwrap_or(Err(Unanswered::TimedOut));
@@ -922,7 +994,7 @@ impl Budget {
                             retry_unsettled(&mut catalog_changes, pause, end).await;
                             continue;
                         }
-                        return Ok(answer.reply);
+                        return Ok(answer);
                     }
                     Err(_) if unsettled_until.is_some() => {
                         if let Some(pause) = unsettled_pause(OwnerCheck::NoReadableVerdict) {
@@ -956,17 +1028,17 @@ impl Budget {
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
-    pub async fn release(&self, hold_id: &str) -> Result<ReleaseReply, Unanswered> {
+    pub async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
         let client = self.client.as_ref().ok_or(Unanswered::Unavailable)?;
-        tokio::time::timeout(BOUND, client.owner.release(ReleaseRequest::new(hold_id)))
+        tokio::time::timeout(BOUND, client.owner.release(hold))
             .await
             .unwrap_or(Err(Unanswered::TimedOut))
     }
 
-    pub fn reservation(&self, id: Option<String>) -> Reservation {
+    pub fn reservation(&self, hold: Option<Hold>) -> Reservation {
         Reservation {
             budget: self.clone(),
-            id,
+            hold,
         }
     }
 }
@@ -975,31 +1047,32 @@ impl Budget {
 /// until a stored row owns it.
 pub struct Reservation {
     budget: Budget,
-    id: Option<String>,
+    hold: Option<Hold>,
 }
 
 impl Reservation {
-    pub(crate) fn id(&self) -> Option<&str> {
-        self.id.as_deref()
+    pub(crate) fn hold(&self) -> Option<&Hold> {
+        self.hold.as_ref()
     }
 
     pub fn commit(mut self) {
-        self.id.take();
+        self.hold.take();
     }
 
     pub(crate) async fn release(mut self) {
-        if let Some(id) = self.id.take() {
-            let _ = self.budget.release(&id).await;
+        if let Some(hold) = self.hold.take() {
+            let _ = self.budget.release(&hold).await;
         }
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current()) {
+        if let (Some(hold), Ok(runtime)) = (self.hold.take(), tokio::runtime::Handle::try_current())
+        {
             let budget = self.budget.clone();
             runtime.spawn(async move {
-                let _ = budget.release(&id).await;
+                let _ = budget.release(&hold).await;
             });
         }
     }
@@ -1027,7 +1100,7 @@ impl Attribution {
             project_id: self.project_id.clone(),
             credential_id: None,
             decision_id: decision,
-            hold_id: None,
+            hold: None,
         }
     }
 }
@@ -1046,7 +1119,8 @@ pub struct SpendCheck {
     project_id: Option<String>,
     credential_id: Option<String>,
     decision_id: Option<String>,
-    hold_id: Option<String>,
+    #[serde(rename = "hold_id")]
+    hold: Option<Hold>,
 }
 
 impl SpendCheck {
@@ -1064,8 +1138,11 @@ impl SpendCheck {
     /// the owner only allows it or refuses it, so no card has to be remembered here for
     /// a later attempt.
     pub(crate) fn for_key(&self, credential_id: &str) -> Option<Self> {
-        (self.credential_id.as_deref() != Some(credential_id))
-            .then(|| self.clone().with_key(Some(credential_id.to_owned())))
+        (self.credential_id.as_deref() != Some(credential_id)).then(|| {
+            let mut check = self.clone().with_key(Some(credential_id.to_owned()));
+            check.hold = None;
+            check
+        })
     }
 }
 
@@ -1196,6 +1273,7 @@ pub struct LiveHold {
     /// estimate when that repeats a question asked before the price changed.
     minute_estimate: Option<u64>,
     reservation: Reservation,
+    owner_changed: bool,
     /// Minutes without a price that the owner can't add to `reservation`.
     /// A minute may be approved before the preceding one's hold can be released.
     minute_reservations: Vec<(u64, Reservation)>,
@@ -1240,6 +1318,7 @@ impl LiveHold {
             minute_estimate: request.estimate,
             request,
             reservation: budget.reservation(hold_id),
+            owner_changed: false,
             minute_reservations: Vec::new(),
             approved,
             minute: 0,
@@ -1288,7 +1367,7 @@ impl LiveHold {
             self.last_start_answer = Some(Instant::now());
             // If no other limit applies, the owner places the hold only now.
             if hold.is_some() {
-                self.reservation.id = hold;
+                self.reservation.hold = hold;
             }
         }
         Ok(())
@@ -1300,11 +1379,11 @@ impl LiveHold {
 
     /// Hand off release to a durable duty. The recipient must release the hold
     /// itself if writing that duty fails; dropping this guard no longer does it.
-    pub fn take_hold_id(&mut self) -> Option<String> {
-        let hold_id = self.reservation.id.take()?;
+    pub fn take_hold(&mut self) -> Option<Hold> {
+        let hold = self.reservation.hold.take()?;
         // Extensions still name the same hold, even when release belongs to the store.
-        self.request.hold_id = Some(hold_id.clone());
-        Some(hold_id)
+        self.request.hold = Some(hold.clone());
+        Some(hold)
     }
 
     /// The first minute starts now.
@@ -1339,6 +1418,9 @@ impl LiveHold {
         if now_ms < self.next_at_ms {
             return Ok(None);
         }
+        if self.owner_changed {
+            return Err(CheckRefusal::Unavailable);
+        }
         let grace_until = self
             .last_answered_ms
             .saturating_add(LIVE_SPEND_CHECK_GRACE.as_millis() as u64);
@@ -1348,9 +1430,9 @@ impl LiveHold {
         let budget = &self.reservation.budget;
         let base_hold = self
             .reservation
-            .id
+            .hold
             .as_ref()
-            .or(self.request.hold_id.as_ref());
+            .or(self.request.hold.as_ref());
         let mut request = self.renewal.take().unwrap_or_else(|| {
             let mut request = self.request.clone();
             self.minute += 1;
@@ -1358,24 +1440,26 @@ impl LiveHold {
             if let Some(hold) = base_hold {
                 request.request_id = format!("{}:minute-{}", request.request_id, self.minute);
                 request.estimate = self.minute_estimate;
-                request.hold_id = Some(hold.clone());
+                request.hold = Some(hold.clone());
             }
             request
         });
         let started = Instant::now();
         let prior_refusal = self.renewal_refusal.take();
         let needs_verdict = self.unsettled_until_ms.is_some() || prior_refusal.is_some();
+        let expected_owner = base_hold.map(|hold| hold.owner.as_str());
         let ask = async {
             let verdict = budget
-                .check_once(&request, false, true, needs_verdict)
+                .check_once(&request, false, true, needs_verdict, expected_owner)
                 .await;
-            if request.hold_id.is_some()
+            if request.hold.is_some()
                 && matches!(verdict, Ok(CheckOutcome::Approved(Approval::Unsupported)))
             {
-                // Nothing was sent under this id, so it can ask for a hold of its own.
-                request.hold_id = None;
+                // Nothing was sent under this id, so the same owner can be
+                // asked for a separate hold for this unpriced minute.
+                request.hold = None;
                 budget
-                    .check_once(&request, false, false, needs_verdict)
+                    .check_once(&request, false, false, needs_verdict, expected_owner)
                     .await
             } else {
                 verdict
@@ -1402,6 +1486,19 @@ impl LiveHold {
         } else {
             ask.await
         };
+        let answered_at = now_ms.saturating_add(started.elapsed().as_millis() as u64);
+        if matches!(verdict, Ok(CheckOutcome::OtherOwner)) {
+            // A replacement cannot extend this call. Let the paid minute
+            // finish, but do not grant the grace period for a silent owner.
+            self.owner_changed = true;
+            self.unsettled_until_ms = None;
+            self.next_at_ms = self.allowed_until_ms;
+            return if answered_at < self.allowed_until_ms {
+                Ok(None)
+            } else {
+                Err(CheckRefusal::Unavailable)
+            };
+        }
         if let Some(refused) = prior_refusal {
             if !matches!(
                 verdict,
@@ -1411,7 +1508,6 @@ impl LiveHold {
                 return Err(refused);
             }
         }
-        let answered_at = now_ms.saturating_add(started.elapsed().as_millis() as u64);
         match verdict {
             Ok(CheckOutcome::Wait(pause)) => {
                 // Spending Tracker's return must not cut off work that was
@@ -1450,12 +1546,12 @@ impl LiveHold {
                     return Ok(None);
                 };
                 if base_hold.is_none() {
-                    self.reservation.id = hold;
+                    self.reservation.hold = hold;
                     if !self.approved {
                         self.approved = true;
                         return Ok(self.usage_id());
                     }
-                } else if request.hold_id.is_none() && hold.is_some() {
+                } else if request.hold.is_none() && hold.is_some() {
                     self.minute_reservations
                         .push((self.allowed_until_ms, budget.reservation(hold)));
                 }
@@ -1489,6 +1585,7 @@ impl LiveHold {
                 self.renewal_refusal = Some(error);
             }
             Err(error) => return Err(error),
+            Ok(CheckOutcome::OtherOwner) => unreachable!("handled before applying the verdict"),
         }
         Ok(None)
     }
@@ -1511,27 +1608,54 @@ impl LiveHold {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn budget_hold_owner_storage_only_recognizes_exact_nonempty_pairs() {
+        for id in [
+            "plain-id",
+            "{}",
+            "{broken",
+            r#"{"owner":"other","id":"id","extra":0}"#,
+            r#"{"owner":"other","id":""}"#,
+            r#"{"owner":"","id":"id"}"#,
+            r#"{"owner":"other","id":"id","id":"other-id"}"#,
+        ] {
+            let hold = Hold::from_stored(id.into());
+            assert_eq!(hold, Hold::legacy(id));
+            assert_eq!(hold.to_stored(), id);
+            let bytes = serde_json::to_string(id).unwrap();
+            assert_eq!(serde_json::from_str::<Hold>(&bytes).unwrap(), hold);
+            assert_eq!(serde_json::to_string(&hold).unwrap(), bytes);
+        }
+        let text = r#"{"owner":"other","id":"id"}"#;
+        let hold = Hold::from_stored(text.into());
+        assert_eq!(
+            hold,
+            Hold {
+                owner: "other".into(),
+                id: "id".into()
+            }
+        );
+        assert_eq!(hold.to_stored(), text);
+    }
+
     #[derive(Default)]
     struct StartingOwner(std::sync::atomic::AtomicU8);
 
     #[async_trait]
     impl Owner for StartingOwner {
-        async fn verdict(&self, _: VerdictRequest) -> Result<Verdict, Unanswered> {
+        async fn verdict(
+            &self,
+            _: VerdictRequest,
+            _: Option<&Hold>,
+        ) -> Result<LimitVerdict<Verdict>, Unanswered> {
             if self.0.load(Ordering::SeqCst) == 1 {
-                Ok(Verdict::allow())
+                Ok(LimitVerdict {
+                    word: Some(Some(Limits::Set)),
+                    ..LimitVerdict::legacy(Verdict::allow())
+                })
             } else {
                 Err(Unanswered::Unavailable)
             }
-        }
-
-        async fn verdict_with_limits(
-            &self,
-            request: VerdictRequest,
-        ) -> Result<LimitVerdict<Verdict>, Unanswered> {
-            self.verdict(request).await.map(|reply| LimitVerdict {
-                reply,
-                word: Some(Some(Limits::Set)),
-            })
         }
 
         async fn limits_catalog(&self) -> Option<CatalogStatus> {
@@ -1546,7 +1670,7 @@ mod tests {
             }
         }
 
-        async fn release(&self, _: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
+        async fn release(&self, _: &Hold) -> Result<ReleaseReply, Unanswered> {
             panic!("the owner granted no hold")
         }
     }
@@ -1602,8 +1726,8 @@ mod tests {
 
     fn answer(file: &mut LimitsFile, asked: u64, limits: Limits) {
         let reply = LimitVerdict {
-            reply: Verdict::allow(),
             word: Some(Some(limits)),
+            ..LimitVerdict::legacy(Verdict::allow())
         };
         file.observe(Kind::Media, asked, &reply, &reply.reply);
     }

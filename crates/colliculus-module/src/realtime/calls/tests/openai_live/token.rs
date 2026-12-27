@@ -108,7 +108,10 @@ impl OpenaiLiveEngine for Vendor {
             assert!(binding.hold_id.is_none());
             assert!(row.usage.budget_request_id.is_none());
         } else {
-            assert_eq!(binding.hold_id.as_deref(), Some(HOLD));
+            assert_eq!(
+                binding.hold_id.as_ref().map(|hold| hold.id.as_str()),
+                Some(HOLD)
+            );
             assert!(row.usage.budget_request_id.is_some());
         }
         assert!(row.forks[0].fork_id.starts_with("fixture-fork-"));
@@ -1156,7 +1159,10 @@ async fn with_several_keys_a_new_call_asks_about_the_chosen_one_before_its_key_i
         assert_eq!(pair[1], repeat);
     }
     let record = f.record().unwrap();
-    assert_eq!(live(&record).hold_id.as_deref(), Some(HOLD));
+    assert_eq!(
+        live(&record).hold_id.as_ref().map(|hold| hold.id.as_str()),
+        Some(HOLD)
+    );
     assert_eq!(
         record.usage.budget_request_id.as_deref(),
         asked[2]["request_id"].as_str()

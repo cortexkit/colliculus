@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_core::{
-    budget::{Attribution, Budget, CheckRefusal, KeyList, Owner, Unanswered},
+    budget::{Attribution, Budget, CheckRefusal, Hold, KeyList, LimitVerdict, Owner, Unanswered},
     catalog::{self, CatalogAnswer, CatalogEntry as PriceEntry, CatalogValue, Pricing, Rate},
     jobs::{EngineBinding, Jobs, LaneOptions},
     objects::Objects,
@@ -14,8 +14,8 @@ use colliculus_core::{
     store::Store,
 };
 use cortexkit_role_budget::{
-    ApprovalCard, Covers, MediaRule, MediaScope, Period, RefuseReason, ReleaseReply,
-    ReleaseRequest, Scope, SpendLimit, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
+    ApprovalCard, Covers, MediaRule, MediaScope, Period, RefuseReason, ReleaseReply, Scope,
+    SpendLimit, Verdict, VerdictReply, VerdictRequest, WithdrawReply,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind, LatencyClass},
@@ -218,16 +218,24 @@ impl Owner for Fake {
         Ok(!self.tracker_absent.load(Ordering::SeqCst))
     }
 
-    async fn verdict(&self, request: VerdictRequest) -> Result<Verdict, Unanswered> {
+    async fn verdict(
+        &self,
+        mut request: VerdictRequest,
+        hold: Option<&Hold>,
+    ) -> Result<LimitVerdict<Verdict>, Unanswered> {
+        request.hold_id = hold.map(|hold| hold.id.clone());
         self.verdict(request, false)
             .await
-            .map(|reply| reply.verdict)
+            .map(|reply| LimitVerdict::legacy(reply.verdict))
     }
-    async fn media_verdict(&self, request: VerdictRequest) -> Result<VerdictReply, Unanswered> {
-        self.verdict(request, true).await
+    async fn media_verdict(
+        &self,
+        request: VerdictRequest,
+    ) -> Result<LimitVerdict<VerdictReply>, Unanswered> {
+        self.verdict(request, true).await.map(LimitVerdict::legacy)
     }
-    async fn release(&self, request: ReleaseRequest) -> Result<ReleaseReply, Unanswered> {
-        self.event(format!("release:{}", request.hold_id));
+    async fn release(&self, hold: &Hold) -> Result<ReleaseReply, Unanswered> {
+        self.event(format!("release:{}", hold.id));
         if self.release_timeout.swap(false, Ordering::SeqCst) {
             return std::future::pending().await;
         }

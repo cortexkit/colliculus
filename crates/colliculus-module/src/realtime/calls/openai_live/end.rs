@@ -117,7 +117,10 @@ impl Calls {
         self.spawn(async move {
             let hold = async {
                 if let Some(hold_id) = &binding.hold_id {
-                    if service.budget.release(hold_id).await.is_ok() {
+                    if matches!(
+                        service.budget.release(hold_id).await,
+                        Ok(_) | Err(colliculus_core::budget::Unanswered::OtherOwner)
+                    ) {
                         service.complete_openai_live_duty(&record, OpenaiLiveDuty::Hold);
                     }
                 }

@@ -7,6 +7,7 @@ use super::{
     RETIRED_PROTOCOL,
 };
 use crate::{
+    budget::Hold,
     retention::SweepTimer,
     store::Store,
     usage::{insert_record_in_transaction, RETENTION_MS},
@@ -365,7 +366,7 @@ impl RealtimeStore {
                         if binding.hold_id.is_some() {
                             return Err(invalid());
                         }
-                        binding.hold_id = Some(hold_id.to_owned());
+                        binding.hold_id = Some(hold_id.clone());
                     }
                 }
             }
@@ -1225,7 +1226,7 @@ impl RealtimeStore {
         &self,
         record_id: &str,
         budget_id: Option<&str>,
-        hold_id: Option<&str>,
+        hold_id: Option<&Hold>,
         now_ms: u64,
     ) -> Result<(), Refusal> {
         self.change_gemini(record_id, now_ms, |record| {
@@ -1237,7 +1238,7 @@ impl RealtimeStore {
                 if binding.hold_id.is_some() {
                     return Err(invalid());
                 }
-                binding.hold_id = Some(hold_id.into());
+                binding.hold_id = Some(hold_id.clone());
             }
             if let Some(budget_id) = budget_id {
                 record.usage.budget_request_id = Some(budget_id.into());

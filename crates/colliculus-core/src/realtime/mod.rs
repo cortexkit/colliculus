@@ -1,7 +1,7 @@
 //! Durable live-work state. Network reads and admission releases belong
 //! to the caller; their completion must not delay the terminal transaction.
 
-use crate::store::Migration;
+use crate::{budget::Hold, store::Migration};
 use cortexkit_role_media::{
     errors::Failure,
     realtime::{
@@ -104,7 +104,7 @@ pub struct OpenaiLiveBinding {
     pub offer_sha256: String,
     /// The spend-limit hold the call still has to release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hold_id: Option<String>,
+    pub hold_id: Option<Hold>,
     /// Set once the vendor create was sent and may have made a session. This
     /// is the contract's call attach: it sends `started` on the watch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,7 +199,7 @@ pub enum OpenaiLiveChange<'a> {
     /// that setup could not get, and a hold that the extension reserved.
     Budget {
         budget_id: Option<&'a str>,
-        hold_id: Option<&'a str>,
+        hold_id: Option<&'a Hold>,
     },
 }
 
@@ -287,7 +287,7 @@ pub struct GeminiBinding {
     pub agent_id: String,
     pub purpose: RealtimePurpose,
     pub interaction_id: Option<String>,
-    pub hold_id: Option<String>,
+    pub hold_id: Option<Hold>,
     pub passes: Vec<GeminiPass>,
     /// When the first pass was minted. An older build ignores this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,14 +532,14 @@ pub struct OpenaiLiveSetup {
     pub purpose: RealtimePurpose,
     pub offer_sha256: String,
     pub fork: ForkRecord,
-    pub hold_id: Option<String>,
+    pub hold_id: Option<Hold>,
 }
 
 pub struct GeminiSetup {
     pub agent_id: String,
     pub purpose: RealtimePurpose,
     pub fork: ForkRecord,
-    pub hold_id: Option<String>,
+    pub hold_id: Option<Hold>,
 }
 
 /// A usage template is kept from setup, but enters the immutable feed only once
