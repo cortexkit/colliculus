@@ -127,8 +127,8 @@ impl Objects {
     }
 }
 
-fn db_error(_: rusqlite::Error) -> Refusal {
-    storage_error()
+fn db_error(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage_error(), &error)
 }
 fn storage_error() -> Refusal {
     Refusal::new(

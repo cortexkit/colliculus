@@ -178,8 +178,8 @@ impl Usage {
             return Err(field("invalid_params", "attempt"));
         }
         let mut store = self.store.lock().map_err(|_| storage())?;
-        store.prepare_usage_feed().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(db)?;
+        let tx = store.transaction().map_err(db)?;
         let row = accounting_snapshot_in_transaction(&tx, job)?;
         if row.principal != principal {
             return Err(refuse("unknown_job"));
@@ -199,9 +199,7 @@ impl Usage {
         }
         // It can have been switched off while the job waited in the queue.
         let engine = &row.engine;
-        if trials::switched_off(&tx, Some(&engine.provider), &engine.model)
-            .map_err(|_| storage())?
-        {
+        if trials::switched_off(&tx, Some(&engine.provider), &engine.model).map_err(db)? {
             return Err(trials::refusal());
         }
         crate::jobs::start_in_transaction(&tx, job, started_at_ms)?;
@@ -238,12 +236,12 @@ impl Usage {
                 serde_json::to_vec(&record).map_err(|_| storage())?
             ],
         )
-        .map_err(|_| storage())?;
+        .map_err(db)?;
         let paid = record.charge_basis != ChargeBasis::Local;
         if paid {
-            feed::count_paid_attempt(&tx).map_err(|_| storage())?;
+            feed::count_paid_attempt(&tx).map_err(db)?;
         }
-        tx.commit().map_err(|_| storage())?;
+        tx.commit().map_err(db)?;
         if paid {
             // The provider can charge from here on, however this program ends. The
             // send doesn't depend on whether the mark could be written.
@@ -263,8 +261,8 @@ impl Usage {
             .as_deref()
             .ok_or_else(|| field("invalid_usage_record", "job_id"))?;
         let mut store = self.store.lock().map_err(|_| storage())?;
-        store.prepare_usage_feed().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(db)?;
+        let tx = store.transaction().map_err(db)?;
         let mut fixed = template(&tx, job)?.ok_or_else(|| refuse("attempt_not_started"))?;
         if fixed.principal != record.principal {
             return Err(refuse("unknown_job"));
@@ -277,7 +275,7 @@ impl Usage {
                     [&fixed.record_id],
                     |row| row.get(0),
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             return serde_json::from_slice(&bytes).map_err(|_| storage());
         }
         let mut snapshot = accounting_snapshot_in_transaction(&tx, job)?;
@@ -309,7 +307,7 @@ impl Usage {
                 .map(bounded_vendor_request_id);
         }
         let switched_off = insert(&tx, &fixed, self.clock.now_ms())?;
-        tx.commit().map_err(|_| storage())?;
+        tx.commit().map_err(db)?;
         store.checkpoint_usage_feed();
         if switched_off {
             store.notify_engine_switched_off();
@@ -332,13 +330,13 @@ impl Usage {
     fn prune_batch(&self, now_ms: u64, reader_absent: bool) -> Result<bool, Refusal> {
         let _lease = self.lease()?;
         let mut store = self.store.lock().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(db)?;
         let cutoff = sql_time(now_ms.saturating_sub(RETENTION_MS));
         tx.execute(
             "UPDATE usage_retention SET cutoff_ms=?1 WHERE id=1",
             [cutoff],
         )
-        .map_err(|_| storage())?;
+        .map_err(db)?;
         let deleted = {
             let mut statement = tx
                 .prepare(
@@ -348,14 +346,14 @@ impl Usage {
                     ORDER BY written_at_ms,seq LIMIT ?2
                 ) RETURNING record_id",
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             let ids = statement
                 .query_map(params![cutoff, PRUNE_BATCH as i64, reader_absent], |row| {
                     row.get::<_, Option<String>>(0)
                 })
-                .map_err(|_| storage())?
+                .map_err(db)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             ids
         };
         if deleted.iter().any(Option::is_some) {
@@ -366,11 +364,11 @@ impl Usage {
                     SELECT 1 FROM jobs WHERE id=usage_attempts.job_id AND ended_at_ms < ?2
                 )",
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             for record_id in deleted.iter().flatten() {
                 delete_attempt
                     .execute(params![record_id, cutoff])
-                    .map_err(|_| storage())?;
+                    .map_err(db)?;
             }
         }
         let more = deleted.len() == PRUNE_BATCH;
@@ -379,8 +377,8 @@ impl Usage {
              last_pruned_at_ms=COALESCE(?1,last_pruned_at_ms) WHERE id=1",
             [(!more).then(|| sql_time(now_ms))],
         )
-        .map_err(|_| storage())?;
-        tx.commit().map_err(|_| storage())?;
+        .map_err(db)?;
+        tx.commit().map_err(db)?;
         Ok(more)
     }
 }
@@ -398,7 +396,7 @@ impl UsageService for Usage {
                 |row| crate::store::read_optional_u64(row, 0),
             )
             .map(|last| Some(last.map_or(0, |ms| ms.saturating_add(PRUNE_INTERVAL_MS))))
-            .map_err(|_| storage())
+            .map_err(db)
     }
 
     async fn fire_timer(&self, now_ms: u64) -> Result<(), Refusal> {
@@ -423,13 +421,13 @@ impl UsageService for Usage {
     fn mark_attempt_sent(&self, job: &str, release_budget: bool) -> Result<(), Refusal> {
         let mark = || -> Result<(), Refusal> {
             let mut store = self.store.lock().map_err(|_| storage())?;
-            let tx = store.transaction().map_err(|_| storage())?;
+            let tx = store.transaction().map_err(db)?;
             if release_budget {
                 crate::jobs::mark_budget_sent(&tx, job)?;
             }
             tx.execute("UPDATE usage_attempts SET sent=1 WHERE job_id=?1", [job])
-                .map_err(|_| storage())?;
-            tx.commit().map_err(|_| storage())
+                .map_err(db)?;
+            tx.commit().map_err(db)
         };
         if mark().is_err() && release_budget {
             // The new accounting mark must not stop work that could send before.
@@ -456,7 +454,7 @@ impl UsageService for Usage {
                 [job],
             )
             .map(|_| ())
-            .map_err(|_| storage())
+            .map_err(db)
     }
     fn feed_witness_stale(&self) -> bool {
         self.witness_stale.load(Ordering::Acquire) || self.store.is_poisoned()
@@ -472,7 +470,7 @@ impl UsageService for Usage {
         let next = store.connection().query_row(
             "SELECT seq,bytes FROM usage_entries WHERE seq > (SELECT through_seq FROM usage_bus_cursor WHERE id=1) ORDER BY seq LIMIT 1",
             [], |row| Ok((read_u64(row, 0)?, row.get(1)?)),
-        ).optional().map_err(|_| storage())?;
+        ).optional().map_err(db)?;
         Ok(next.map(|(seq, bytes)| entry(seq, bytes)))
     }
 
@@ -481,8 +479,8 @@ impl UsageService for Usage {
         let mut store = self.store.lock().map_err(|_| storage())?;
         let tx = store.transaction().map_err(|_| storage())?;
         // Advance only the next entry; a failed publish cannot strand an earlier fact.
-        tx.execute("UPDATE usage_bus_cursor SET through_seq=?1 WHERE id=1 AND ?1=(SELECT MIN(seq) FROM usage_entries WHERE seq>through_seq)", [i64::try_from(seq).map_err(|_| storage())?]).map_err(|_| storage())?;
-        tx.commit().map_err(|_| storage())
+        tx.execute("UPDATE usage_bus_cursor SET through_seq=?1 WHERE id=1 AND ?1=(SELECT MIN(seq) FROM usage_entries WHERE seq>through_seq)", [i64::try_from(seq).map_err(|_| storage())?]).map_err(db)?;
+        tx.commit().map_err(db)
     }
 
     async fn read(
@@ -495,9 +493,9 @@ impl UsageService for Usage {
         let mut answer = (|| -> Result<UsageReadAnswer, Refusal> {
             let _lease = self.lease()?;
             let mut store = self.store.lock().map_err(|_| storage())?;
-            store.prepare_usage_feed().map_err(|_| storage())?;
+            store.prepare_usage_feed().map_err(db)?;
             let conn = store.connection();
-            let feed = feed::head(conn).map_err(|_| storage())?;
+            let feed = feed::head(conn).map_err(db)?;
             let mut answer = UsageReadAnswer::new(Vec::new()).with_feed(feed.clone());
             let watermark: u64 = conn
                 .query_row(
@@ -505,7 +503,7 @@ impl UsageService for Usage {
                     [],
                     |row| read_u64(row, 0),
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             let Ok(after) = i64::try_from(request.after_seq.unwrap_or(0).max(watermark)) else {
                 return Ok(answer);
             };
@@ -513,14 +511,14 @@ impl UsageService for Usage {
             let limit = i64::try_from(request.limit).map_err(|_| storage())?;
             let mut statement = conn
                 .prepare("SELECT seq,bytes FROM usage_entries WHERE seq>?1 ORDER BY seq LIMIT ?2")
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             let rows = statement
                 .query_map(params![after, limit], |row| {
                     Ok((read_u64(row, 0)?, row.get::<_, Vec<u8>>(1)?))
                 })
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             for row in rows {
-                let (seq, bytes) = row.map_err(|_| storage())?;
+                let (seq, bytes) = row.map_err(db)?;
                 let entry = entry(seq, bytes);
                 if !size.add(seq, &entry)? {
                     break;
@@ -579,22 +577,22 @@ impl UsageService for Usage {
         self.admit(principal)?;
         let _lease = self.lease()?;
         let mut store = self.store.lock().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(db)?;
         let watermark = tx
             .query_row(
                 "SELECT through_seq FROM usage_watermark WHERE id=1",
                 [],
                 |row| read_u64(row, 0),
             )
-            .map_err(|_| storage())?;
-        let highest = feed::head(&tx).map_err(|_| storage())?.head_seq;
+            .map_err(db)?;
+        let highest = feed::head(&tx).map_err(db)?.head_seq;
         let answer = usage_ack(request.through_seq, watermark, highest).map_err(check_error)?;
         tx.execute(
             "UPDATE usage_watermark SET through_seq=?1 WHERE id=1",
             [i64::try_from(answer.acked_through_seq).map_err(|_| storage())?],
         )
-        .map_err(|_| storage())?;
-        tx.commit().map_err(|_| storage())?;
+        .map_err(db)?;
+        tx.commit().map_err(db)?;
         Ok(answer)
     }
 
@@ -636,10 +634,10 @@ impl UsageService for Usage {
         if record.job_id.is_none() {
             let _lease = self.lease()?;
             let mut store = self.store.lock().map_err(|_| storage())?;
-            store.prepare_usage_feed().map_err(|_| storage())?;
-            let tx = store.transaction().map_err(|_| storage())?;
+            store.prepare_usage_feed().map_err(db)?;
+            let tx = store.transaction().map_err(db)?;
             insert_record_in_transaction(&tx, &record, self.clock.now_ms())?;
-            tx.commit().map_err(|_| storage())?;
+            tx.commit().map_err(db)?;
             store.checkpoint_usage_feed();
             store.notify_usage_committed();
             return Ok(());
@@ -668,15 +666,15 @@ impl UsageService for Usage {
         let now = self.clock.now_ms();
         let cutoff = now.saturating_sub(RETENTION_MS);
         let mut store = self.store.lock().map_err(|_| storage())?;
-        store.prepare_usage_feed().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(db)?;
+        let tx = store.transaction().map_err(db)?;
         let jobs = {
-            let mut statement = tx.prepare("SELECT job_id FROM usage_attempts WHERE NOT EXISTS (SELECT 1 FROM usage_entries WHERE usage_entries.record_id=usage_attempts.record_id) ORDER BY job_id").map_err(|_| storage())?;
+            let mut statement = tx.prepare("SELECT job_id FROM usage_attempts WHERE NOT EXISTS (SELECT 1 FROM usage_entries WHERE usage_entries.record_id=usage_attempts.record_id) ORDER BY job_id").map_err(db)?;
             let values = statement
                 .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|_| storage())?
+                .map_err(db)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             values
         };
         let mut inserted = false;
@@ -691,7 +689,7 @@ impl UsageService for Usage {
             }
             inserted |= insert_ended(&tx, &job, &row, now)?;
         }
-        tx.commit().map_err(|_| storage())?;
+        tx.commit().map_err(db)?;
         if inserted {
             store.checkpoint_usage_feed();
         }
@@ -702,7 +700,7 @@ impl UsageService for Usage {
     async fn recovery_finished(&self) -> Result<(), Refusal> {
         let _lease = self.lease()?;
         let store = self.store.lock().map_err(|_| storage())?;
-        feed::unfinished_is_settled(store.connection()).map_err(|_| storage())
+        feed::unfinished_is_settled(store.connection()).map_err(db)
     }
 
     async fn shutdown(&self) -> Result<(), Refusal> {
@@ -713,14 +711,14 @@ impl UsageService for Usage {
     async fn seed_usage_entry(&self, bytes: Vec<u8>) -> Result<(), Refusal> {
         let _lease = self.lease()?;
         let mut store = self.store.lock().map_err(|_| storage())?;
-        store.prepare_usage_feed().map_err(|_| storage())?;
+        store.prepare_usage_feed().map_err(db)?;
         store
             .connection()
             .execute(
                 "INSERT INTO usage_entries(bytes,written_at_ms) VALUES (?1,?2)",
                 params![bytes, sql_time(self.clock.now_ms())],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         store.checkpoint_usage_feed();
         store.notify_usage_committed();
         Ok(())
@@ -739,7 +737,7 @@ fn template(tx: &Transaction<'_>, job: &str) -> Result<Option<UsageRecord>, Refu
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     bytes
         .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| storage()))
         .transpose()
@@ -767,7 +765,7 @@ fn insert_ended(
                 [job],
                 |row| row.get(0),
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
     }
     insert(tx, &record, now_ms)?;
     Ok(true)
@@ -785,11 +783,11 @@ fn unknown_paid_terminal(record: &UsageRecord) -> bool {
 /// Like the start does for all jobs that ended without their entry, for one that ends
 /// later without an attempt of this process.
 pub(crate) fn record_ended(store: &mut Store, job: &str, now_ms: u64) -> Result<(), Refusal> {
-    store.prepare_usage_feed().map_err(|_| storage())?;
-    let tx = store.transaction().map_err(|_| storage())?;
+    store.prepare_usage_feed().map_err(db)?;
+    let tx = store.transaction().map_err(db)?;
     let row = accounting_snapshot_in_transaction(&tx, job)?;
     let inserted = insert_ended(&tx, job, &row, now_ms)?;
-    tx.commit().map_err(|_| storage())?;
+    tx.commit().map_err(db)?;
     if inserted {
         store.checkpoint_usage_feed();
         store.notify_usage_committed();
@@ -803,7 +801,7 @@ fn recorded(tx: &Transaction<'_>, id: &str) -> Result<bool, Refusal> {
         [id],
         |row| row.get(0),
     )
-    .map_err(|_| storage())
+    .map_err(db)
 }
 
 /// Whether an attempt's entry still has to be written to the feed. After the
@@ -823,7 +821,7 @@ pub(crate) fn job_entry_owed(
              SELECT 1 FROM usage_entries WHERE record_id=usage_attempts.record_id))",
     )
     .and_then(|mut statement| statement.query_row([job], |row| row.get(0)))
-    .map_err(|_| storage())
+    .map_err(db)
 }
 
 /// Drop what was kept to finish the job's accounting. Its feed entry stays.
@@ -831,7 +829,7 @@ pub(crate) fn forget_job(tx: &Transaction<'_>, job: &str) -> Result<(), Refusal>
     tx.prepare_cached("DELETE FROM usage_attempts WHERE job_id=?1")
         .and_then(|mut statement| statement.execute([job]))
         .map(|_| ())
-        .map_err(|_| storage())
+        .map_err(db)
 }
 
 fn copy_terminal(record: &mut UsageRecord, row: &AccountingSnapshot) -> Result<(), Refusal> {
@@ -862,8 +860,8 @@ fn insert(tx: &Transaction<'_>, record: &UsageRecord, written_at_ms: u64) -> Res
             sql_time(written_at_ms)
         ],
     )
-    .map_err(|_| storage())?;
-    trials::learn(tx, record).map_err(|_| storage())
+    .map_err(db)?;
+    trials::learn(tx, record).map_err(db)
 }
 
 /// Stream and call owners share their terminal transaction with the usage feed.
@@ -893,7 +891,7 @@ pub(crate) fn insert_record_in_transaction(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     if let Some(bytes) = bytes {
         let fixed: UsageRecord = serde_json::from_slice(&bytes).map_err(|_| storage())?;
         if fixed.principal != record.principal
@@ -953,6 +951,10 @@ fn refuse(code: &str) -> Refusal {
         RefusalDetail::new(RefusalClass::Permanent),
     )
 }
+fn db(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage(), &error)
+}
+
 fn storage() -> Refusal {
     Refusal::new(
         "storage_unavailable".to_owned(),

@@ -228,15 +228,12 @@ impl Routing {
 
     fn read(&self, query: &str, key: impl ToSql) -> Result<Vec<Admission>, Refusal> {
         let store = self.store.lock().map_err(|_| storage())?;
-        let mut statement = store
-            .connection()
-            .prepare_cached(query)
-            .map_err(|_| storage())?;
+        let mut statement = store.connection().prepare_cached(query).map_err(db)?;
         let states = statement
             .query_map([key], |row| row.get::<_, String>(0))
-            .map_err(|_| storage())?
+            .map_err(db)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         drop(statement);
         drop(store);
         states
@@ -252,15 +249,12 @@ impl Routing {
     /// The admission and job ids of every admission that isn't released.
     fn open(&self) -> Result<Vec<(String, String)>, Refusal> {
         let store = self.store.lock().map_err(|_| storage())?;
-        let mut statement = store
-            .connection()
-            .prepare_cached(OPEN)
-            .map_err(|_| storage())?;
+        let mut statement = store.connection().prepare_cached(OPEN).map_err(db)?;
         let open = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| storage())?
+            .map_err(db)?
             .collect::<Result<_, _>>()
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         Ok(open)
     }
 
@@ -277,7 +271,7 @@ impl Routing {
                     serde_json::to_string(admission).map_err(|_| storage())?
                 ],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         Ok(())
     }
 
@@ -295,7 +289,7 @@ impl Routing {
                     serde_json::to_string(admission).map_err(|_| storage())?
                 ],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         Ok(())
     }
 
@@ -643,7 +637,7 @@ impl Routing {
             .connection()
             .prepare_cached(NEXT_DUE_MS)
             .and_then(|mut statement| statement.query_row([], |row| read_optional_u64(row, 0)))
-            .map_err(|_| storage())
+            .map_err(db)
     }
 
     /// The admission to act on first at `now`, and what is due for it.
@@ -939,7 +933,7 @@ pub(crate) fn job_finish_owed(
     let state: Option<String> = tx
         .prepare_cached("SELECT state FROM routing_admissions WHERE job_id=?1")
         .and_then(|mut statement| statement.query_row([job_id], |row| row.get(0)).optional())
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     // An unreadable admission says nothing about its report, so it stays.
     Ok(state.is_some_and(|state| {
         serde_json::from_str::<Admission>(&state)
@@ -951,7 +945,7 @@ pub(crate) fn forget_job(tx: &Transaction<'_>, job_id: &str) -> Result<(), Refus
     tx.prepare_cached("DELETE FROM routing_admissions WHERE job_id=?1")
         .and_then(|mut statement| statement.execute([job_id]))
         .map(|_| ())
-        .map_err(|_| storage())
+        .map_err(db)
 }
 
 /// A submit that is refused after routing admitted it leaves an admission
@@ -971,7 +965,7 @@ pub(crate) fn forget_jobless(
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()
         })
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     for state in states {
         let Ok(admission) = serde_json::from_str::<Admission>(&state) else {
             continue;
@@ -991,6 +985,10 @@ fn refusal(code: &str, class: RefusalClass) -> Refusal {
         RefusalDetail::new(class),
     )
 }
+fn db(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage(), &error)
+}
+
 fn storage() -> Refusal {
     refusal("internal_error", RefusalClass::Permanent)
 }

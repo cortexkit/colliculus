@@ -53,9 +53,18 @@ impl KeyCheck for JobKeyCheck {
         let until = until.min(Instant::now() + cortexkit_role_budget::NEW_SPEND_CHECK_WAIT);
         match self.budget.check_until(question, false, until).await {
             Ok(Approval::Allowed(hold)) => {
-                let saved = self.save(hold);
-                saved
-                    .map_err(|error| Failure::new(error.code, error.detail.class, error.message))?;
+                self.save(hold).map_err(|error| {
+                    let mut failure = Failure::new(error.code, error.detail.class, error.message);
+                    if let Some(reason) = error
+                        .detail
+                        .members
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        failure = failure.with_detail([("reason".into(), reason.into())].into());
+                    }
+                    failure
+                })?;
                 Ok(true)
             }
             // Without an answer the job goes on, as when it was submitted.

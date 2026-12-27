@@ -2146,8 +2146,8 @@ fn read_optional_json<T: DeserializeOwned>(
             )
         })
 }
-pub(super) fn db(_: rusqlite::Error) -> Refusal {
-    storage()
+pub(super) fn db(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage(), &error)
 }
 fn failure(code: &str) -> Failure {
     Failure::new(code.into(), RefusalClass::Transient, code.replace('_', " "))

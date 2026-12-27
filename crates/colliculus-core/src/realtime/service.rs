@@ -65,11 +65,11 @@ impl RealtimeStore {
     ) -> Result<T, Refusal> {
         let mut store = self.store.lock().map_err(|_| storage())?;
         if may_write_usage {
-            store.prepare_usage_feed().map_err(|_| storage())?;
+            store.prepare_usage_feed().map_err(db)?;
         }
-        let tx = store.transaction().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(db)?;
         let (result, wrote_usage) = action(&tx)?;
-        tx.commit().map_err(|_| storage())?;
+        tx.commit().map_err(db)?;
         if wrote_usage {
             store.checkpoint_usage_feed();
         }
@@ -85,12 +85,12 @@ impl RealtimeStore {
                 "INSERT OR IGNORE INTO realtime_key(id,bytes) VALUES (1,?1)",
                 [candidate.as_slice()],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
             let bytes: Vec<u8> = tx
                 .query_row("SELECT bytes FROM realtime_key WHERE id=1", [], |row| {
                     row.get(0)
                 })
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             Ok(TokenReferenceKey(bytes.try_into().map_err(|_| storage())?))
         })
     }
@@ -1105,7 +1105,7 @@ impl RealtimeStore {
                     "DELETE FROM realtime_records WHERE record_id=?1",
                     [&record.usage.record_id],
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             }
             Ok(())
         })
@@ -1128,7 +1128,7 @@ impl RealtimeStore {
                 "UPDATE realtime_records SET work_id=?1 WHERE record_id=?2",
                 params![format!("{:>129}{record_id}", "refused-setup:"), record_id],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
             record.admission_failure = Some(observation);
             finish(tx, &mut record, now_ms)?;
             Ok(record)
@@ -1322,15 +1322,15 @@ impl RealtimeStore {
             let records = {
                 let mut statement = tx
                     .prepare("SELECT kind, body FROM realtime_records ORDER BY record_id")
-                    .map_err(|_| storage())?;
+                    .map_err(db)?;
                 let rows = statement
                     .query_map([], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
                     })
-                    .map_err(|_| storage())?;
+                    .map_err(db)?;
                 let mut records: Vec<Record> = Vec::new();
                 for row in rows {
-                    let (kind, body) = row.map_err(|_| storage())?;
+                    let (kind, body) = row.map_err(db)?;
                     match decode(&body) {
                         Ok(record) => records.push(record),
                         // Unreadable legacy streams cannot safely name a routing admission.
@@ -1410,7 +1410,7 @@ impl RealtimeStore {
                     "DELETE FROM realtime_records WHERE record_id=?1",
                     [record_id],
                 )
-                .map_err(|_| storage())?;
+                .map_err(db)?;
                 return Ok(());
             }
             record.cleanup_pending = !record.forks.is_empty();
@@ -1610,7 +1610,7 @@ pub(super) fn published(tx: &Transaction<'_>, usage: &UsageRecord) -> Result<boo
         [&usage.record_id],
         |row| row.get(0),
     )
-    .map_err(|_| storage())
+    .map_err(db)
 }
 
 fn has_usage(record: &Record) -> bool {
@@ -1638,7 +1638,7 @@ fn insert(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
         "INSERT INTO realtime_records(kind,principal,work_id,record_id,body) VALUES (?1,?2,?3,?4,?5)",
         params![kind(record), record.usage.principal, work_id(record), record.usage.record_id,
             serde_json::to_vec(record).map_err(|_| storage())?],
-    ).map_err(|_| storage())?;
+    ).map_err(db)?;
     Ok(())
 }
 
@@ -1734,7 +1734,7 @@ fn write(tx: &Transaction<'_>, record: &Record) -> Result<(), Refusal> {
             record.usage.record_id
         ],
     )
-    .map_err(|_| storage())?;
+    .map_err(db)?;
     Ok(())
 }
 
@@ -1751,7 +1751,7 @@ fn lookup(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     bytes.map(|bytes| decode(&bytes)).transpose()
 }
 
@@ -1762,7 +1762,7 @@ fn by_id(tx: &Transaction<'_>, record_id: &str) -> Result<Record, Refusal> {
             [record_id],
             |row| row.get(0),
         )
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     decode(&bytes)
 }
 
@@ -1782,7 +1782,7 @@ fn ended_answer(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     bytes.map(|bytes| decode(&bytes)).transpose()
 }
 
@@ -1796,7 +1796,7 @@ fn remember_end(
         "INSERT OR IGNORE INTO realtime_ended_calls(principal,call_id,answer,ended_at_ms) VALUES (?1,?2,?3,?4)",
         params![principal, answer.call_id, serde_json::to_vec(answer).map_err(|_| storage())?,
             i64::try_from(now_ms).map_err(|_| storage())?],
-    ).map_err(|_| storage())?;
+    ).map_err(db)?;
     Ok(())
 }
 
@@ -1848,6 +1848,10 @@ fn refuse(code: &str) -> Refusal {
         code.into(),
         RefusalDetail::new(RefusalClass::Permanent),
     )
+}
+
+pub(super) fn db(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage(), &error)
 }
 
 pub(super) fn storage() -> Refusal {

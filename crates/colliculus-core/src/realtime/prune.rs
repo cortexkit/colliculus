@@ -3,7 +3,7 @@
 //! at the latest 90 seconds after the call or when the module next starts.
 
 use super::{
-    service::{decode, published, storage},
+    service::{db, decode, published, storage},
     RealtimeStore, Record, Work,
 };
 use crate::store::read_optional_u64;
@@ -42,7 +42,7 @@ impl RealtimeStore {
                     read_optional_u64(row, 0)
                 })
             })
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         Ok(self.prune.due_ms(next_end))
     }
 
@@ -86,7 +86,7 @@ impl RealtimeStore {
 
     fn prune_records(&self, cutoff_ms: i64, after: Position) -> Result<Batch, Refusal> {
         let mut store = self.store.lock().map_err(|_| storage())?;
-        let tx = store.transaction().map_err(|_| storage())?;
+        let tx = store.transaction().map_err(db)?;
         let rows = tx
             .prepare_cached(concat!(
                 "SELECT ",
@@ -111,7 +111,7 @@ impl RealtimeStore {
                     })?
                     .collect::<Result<Vec<_>, _>>()
             })
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         let mut batch = Batch::default();
         for (position, kind, body) in rows {
             batch.last = Some(position);
@@ -127,10 +127,10 @@ impl RealtimeStore {
             }
             tx.prepare_cached("DELETE FROM realtime_records WHERE rowid=?1")
                 .and_then(|mut statement| statement.execute([position.1]))
-                .map_err(|_| storage())?;
+                .map_err(db)?;
             batch.deleted += 1;
         }
-        tx.commit().map_err(|_| storage())?;
+        tx.commit().map_err(db)?;
         Ok(batch)
     }
 
@@ -148,7 +148,7 @@ impl RealtimeStore {
                     LIMIT ?2)",
                 params![cutoff_ms, BATCH_ROWS],
             )
-            .map_err(|_| storage())?;
+            .map_err(db)?;
         Ok(Batch {
             last: (deleted == BATCH_ROWS as usize).then_some((0, 0)),
             deleted: deleted as u64,

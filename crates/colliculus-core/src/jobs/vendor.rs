@@ -2,7 +2,7 @@
 //! happens here, so it isn't given up when this program restarts or when routing's
 //! permission runs out. Asking about it costs nothing.
 
-use super::sqlite::{refusal, storage};
+use super::sqlite::{db, refusal, storage};
 use crate::store::read_u64;
 use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_routing::account::AccountForAnswer;
@@ -36,7 +36,7 @@ pub(crate) fn save(conn: &Connection, job_id: &str, work: &VendorWork) -> Result
                 i64::try_from(work.started_at_ms).map_err(|_| storage())?
             ],
         )
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     if changed == 0 {
         return Err(refusal("job_not_running", false));
     }
@@ -61,7 +61,7 @@ pub(super) fn load(conn: &Connection, job_id: &str) -> Result<Option<VendorWork>
                 })
                 .optional()
         })
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     Ok(row.and_then(|(reference, url, admission, started_at_ms)| {
         Some(VendorWork {
             reference,

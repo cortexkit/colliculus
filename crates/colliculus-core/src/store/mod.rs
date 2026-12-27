@@ -2,10 +2,25 @@
 
 pub use crate::usage::feed::Void;
 use crate::usage::feed::{self, Witness};
+use cortexkit_role_media::errors::Refusal;
 use rusqlite::{params, Connection, Row, Transaction};
 use std::{fmt, path::Path};
 
 pub type StoreResult<T> = rusqlite::Result<T>;
+
+/// Adds SQLite's diagnosis without changing the operation's refusal contract.
+pub fn sqlite_refusal(mut refusal: Refusal, error: &rusqlite::Error) -> Refusal {
+    // Missing rows and conversion errors carry no SQLite result code. They
+    // shouldn't be presented as trouble accessing the database.
+    if error.sqlite_error_code().is_some() {
+        let cause = cortexkit_store::sqlite_error_cause(error, "colliculus");
+        refusal
+            .detail
+            .members
+            .insert("reason".into(), cause.code.into());
+    }
+    refusal
+}
 
 pub(crate) fn read_u64(row: &Row<'_>, column: usize) -> StoreResult<u64> {
     unsigned_integer(row.get(column)?, column)

@@ -39,7 +39,7 @@ pub(crate) fn accounting_snapshot_in_transaction(
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
             read_optional_u64(row, 6)?, read_optional_u64(row, 7)?, row.get::<_, Option<String>>(8)?, row.get(9)?, row.get(10)?, row.get::<_, Option<String>>(11)?)),
-    ).optional().map_err(|_| storage())?.ok_or_else(|| refusal("unknown_job", false))?;
+    ).optional().map_err(db)?.ok_or_else(|| refusal("unknown_job", false))?;
     Ok(AccountingSnapshot {
         principal: raw.0,
         request: serde_json::from_str(&raw.1).map_err(|_| storage())?,
@@ -77,7 +77,7 @@ pub(crate) fn mark_budget_sent(conn: &rusqlite::Connection, job_id: &str) -> Res
             "UPDATE jobs SET budget_hold_id=NULL WHERE id=?1 AND status='running'",
             [job_id],
         )
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     if changed == 0 {
         return Err(refusal("job_not_running", false));
     }
@@ -100,13 +100,13 @@ pub(crate) fn start_in_transaction(
             |row| read_optional_u64(row, 0),
         )
         .optional()
-        .map_err(|_| storage())?
+        .map_err(db)?
         .ok_or_else(|| refusal("job_not_running", false))?;
     if late(deadline, now_ms) {
         return Err(refusal(DEADLINE_EXCEEDED, true));
     }
     tx.execute("UPDATE jobs SET status='running' WHERE id=?1", [job_id])
-        .map_err(|_| storage())?;
+        .map_err(db)?;
     Ok(())
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn terminal_in_transaction(
             failure.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?,
             output.as_ref().map(serde_json::to_string).transpose().map_err(|_| storage())?,
             i64::try_from(ended_at_ms).map_err(|_| storage())?],
-    ).map_err(|_| storage())?;
+    ).map_err(db)?;
     row.status = status.into();
     row.failure = failure;
     row.ended_at_ms = Some(ended_at_ms);
@@ -169,6 +169,10 @@ pub(super) fn in_time(
         return Err(deadline_exceeded());
     }
     outcome
+}
+
+fn db(error: rusqlite::Error) -> Refusal {
+    crate::store::sqlite_refusal(storage(), &error)
 }
 
 fn storage() -> Refusal {
