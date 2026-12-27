@@ -14,6 +14,16 @@ fn module() -> ManagedHandler {
     ManagedHandler::new("target/scratch".into(), "colliculus".into())
 }
 
+#[tokio::test]
+async fn health_causes_explain_starting_before_the_service_applies_settings() {
+    let answer = json!(module().health_answer().await);
+    assert_eq!(answer["summary"], "Starting up");
+    assert_eq!(
+        answer["causes"],
+        json!([{"code":"starting","group":"wait"}])
+    );
+}
+
 async fn waits_for(module: &ManagedHandler) -> String {
     let report = module.health().await;
     assert_eq!(report.status, HealthStatus::Degraded);

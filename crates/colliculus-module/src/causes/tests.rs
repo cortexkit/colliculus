@@ -1,4 +1,44 @@
 use super::*;
+
+#[test]
+fn health_causes_keep_the_highest_priority_entries_when_the_list_is_full() {
+    let engines: Vec<_> = (0..8)
+        .map(|index| ("fixture-provider".into(), format!("model-{index}")))
+        .collect();
+    let causes = for_health(
+        true,
+        true,
+        Some("call_model_update_unsupported"),
+        true,
+        &engines,
+    )
+    .unwrap();
+    let codes: Vec<_> = causes
+        .as_slice()
+        .iter()
+        .map(|cause| cause.code.as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "starting",
+            "bus_unreachable",
+            "call_model_needs_update",
+            "keys_unreadable",
+            "engine_switched_off",
+            "engine_switched_off",
+            "engine_switched_off",
+            "engine_switched_off",
+        ]
+    );
+    for (cause, (_, model)) in causes.as_slice()[4..].iter().zip(&engines) {
+        assert_eq!(cause.values["model"], Value::thing(model));
+    }
+    for cause in causes.as_slice() {
+        LIST.allows(cause).unwrap();
+    }
+    assert!(for_health(false, false, Some("another_reason"), false, []).is_none());
+}
 use cortexkit_role_media::errors::{RefusalClass, RefusalDetail};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};

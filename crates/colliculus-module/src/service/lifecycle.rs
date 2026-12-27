@@ -29,8 +29,8 @@ use subc_client_rs::{
         ConfigView, CONFIG_GATE_CAPABILITY,
     },
     consumer::{CallOptions, ConsumerOptions, SubcConsumer},
-    BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandle, ModuleHandler,
-    ModuleStopHandle, RequestCtx, RouteBindRequest, RouteHandle, ServeOptions,
+    BindDecision, HandlerOutcome, HealthAnswer, HealthReport, HealthStatus, ModuleHandle,
+    ModuleHandler, ModuleStopHandle, RequestCtx, RouteBindRequest, RouteHandle, ServeOptions,
 };
 use tokio::sync::watch;
 
@@ -641,8 +641,12 @@ impl ModuleHandler for ManagedHandler {
     }
 
     async fn health(&self) -> HealthReport {
+        self.health_answer().await.into_parts().0
+    }
+
+    async fn health_answer(&self) -> HealthAnswer {
         if let Some(running) = self.0.applied.get() {
-            return running.handler.health().await;
+            return running.handler.health_answer().await;
         }
         let starting = super::starting_status(self.0.started.elapsed());
         // Settings that can't be used wait for a person, however short that is.
@@ -658,12 +662,13 @@ impl ModuleHandler for ManagedHandler {
             ),
             Start::Recovery | Start::Failed(_) => (starting, "Waiting for startup recovery".into()),
         };
-        HealthReport {
+        HealthAnswer::new(HealthReport {
             status,
             summary: Some(super::STARTING.into()),
             detail: Some(detail),
             metrics: None,
-        }
+        })
+        .with_causes(crate::causes::for_health(true, false, None, false, []))
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {

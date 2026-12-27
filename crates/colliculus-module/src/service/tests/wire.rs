@@ -368,7 +368,18 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
     }
 
     let running = applied.get().expect("module still serves after startup");
-    let health = running.health().await;
+    let health = running.health_answer().await;
+    let (report, causes) = health.into_parts();
+    let cause = causes.as_ref().map(|causes| causes.first().code.as_str());
+    assert_eq!(
+        cause,
+        match scenario {
+            CallModelUpdate::Unsupported => Some("call_model_needs_update"),
+            CallModelUpdate::Refused => Some("call_model_not_ready"),
+            _ => None,
+        }
+    );
+    let health = report;
     let expected_health_code = match scenario {
         CallModelUpdate::Unsupported => Some("call_model_update_unsupported"),
         CallModelUpdate::Refused => Some("call_model_update_unconfirmed"),

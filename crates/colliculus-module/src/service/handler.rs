@@ -28,8 +28,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{
-    BindDecision, HandlerOutcome, HealthReport, HealthStatus, ModuleHandler, RequestCtx,
-    RouteBindRequest, RouteHandle,
+    BindDecision, HandlerOutcome, HealthAnswer, HealthReport, HealthStatus, ModuleHandler,
+    RequestCtx, RouteBindRequest, RouteHandle,
 };
 use subc_protocol::{
     call_mode::CallMode,
@@ -1769,6 +1769,10 @@ impl ModuleHandler for Handler {
     }
 
     async fn health(&self) -> HealthReport {
+        self.health_answer().await.into_parts().0
+    }
+
+    async fn health_answer(&self) -> HealthAnswer {
         let ready = self.0.ready.load(Ordering::Acquire);
         let mut detail = String::from(if ready {
             "startup recovery complete"
@@ -1807,9 +1811,12 @@ impl ModuleHandler for Handler {
             detail.push_str(&format!("; media orders open {}", tools.open_orders()));
         }
         let mut engine_switched_off = false;
+        let sets = self.0.sets.get();
+        let keys_unreadable = ready && sets.is_some_and(|sets| sets.inventory.unread());
+        let snapshot = sets.and_then(|sets| sets.snapshot().ok());
         // Explain why engines are missing from the live declaration without
         // requiring an operator to inspect the store or logs.
-        if let Some(Ok(snapshot)) = self.0.sets.get().map(|sets| sets.snapshot()) {
+        if let Some(snapshot) = &snapshot {
             detail.push_str(&format!("; {} engines declared", snapshot.runnable.len()));
             for (engine, reason) in &snapshot.unavailable {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
@@ -1833,13 +1840,23 @@ impl ModuleHandler for Handler {
                 HealthStatus::Degraded,
                 Some("Calls are off: the call model setting isn't applied yet"),
             )
+        } else if keys_unreadable {
+            // Local engines don't need the vault, so the module is still usable.
+            (HealthStatus::Ok, Some("Can't read the saved keys"))
         } else if engine_switched_off {
             // Every other engine works, so nothing here needs attention.
             (HealthStatus::Ok, Some("An engine is switched off"))
         } else {
             (HealthStatus::Ok, None)
         };
-        HealthReport {
+        let causes = causes::for_health(
+            summary == Some(super::STARTING),
+            bus_unreachable,
+            unannounced_call_model,
+            keys_unreadable,
+            snapshot.iter().flat_map(|snapshot| &snapshot.switched_off),
+        );
+        HealthAnswer::new(HealthReport {
             status,
             detail: Some(detail),
             metrics: Some(serde_json::json!({
@@ -1847,7 +1864,8 @@ impl ModuleHandler for Handler {
                 "bus_unreachable_age_ms": bus_unreachable_age_ms,
             })),
             summary: summary.map(str::to_owned),
-        }
+        })
+        .with_causes(causes)
     }
 }
 

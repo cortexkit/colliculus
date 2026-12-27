@@ -176,6 +176,9 @@ pub struct EngineSetSnapshot {
     /// the first reason found, so an operator can tell from health alone why an
     /// engine is missing from the declaration.
     pub unavailable: Vec<(String, &'static str)>,
+    /// Explicit switches are still relevant to health if an earlier check
+    /// already explains why the engine is unavailable.
+    pub(super) switched_off: std::collections::BTreeSet<(String, String)>,
     /// The runnable engines that were never used on this computer.
     pub untried: Vec<String>,
 }
@@ -303,6 +306,7 @@ impl EngineSets {
         let mut runnable = Vec::new();
         let mut unpriced = Vec::new();
         let mut unavailable = Vec::new();
+        let mut switches = std::collections::BTreeSet::new();
         let mut untried = Vec::new();
         let trials = self
             .catalog
@@ -323,6 +327,9 @@ impl EngineSets {
             let mut skip = |reason: &'static str| unavailable.push((id.clone(), reason));
             let trial = trials.get(&(row.engine.provider.clone(), row.engine.model.clone()));
             let switched_off = trial == Some(&Trial::SwitchedOff);
+            if switched_off {
+                switches.insert((row.engine.provider.clone(), row.engine.model.clone()));
+            }
             if row.engine.local {
                 if switched_off {
                     skip(SWITCHED_OFF);
@@ -447,6 +454,7 @@ impl EngineSets {
         for engine in engines {
             let trial = trials.get(&(engine.provider.clone(), engine.model.clone()));
             if trial == Some(&Trial::SwitchedOff) {
+                switches.insert((engine.provider.clone(), engine.model.clone()));
                 unavailable.push((
                     format!("{}/{}", engine.provider, engine.model),
                     SWITCHED_OFF,
@@ -464,6 +472,7 @@ impl EngineSets {
             preferred,
             unpriced,
             unavailable,
+            switched_off: switches,
             untried,
         })
     }

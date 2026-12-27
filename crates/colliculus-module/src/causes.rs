@@ -1,4 +1,4 @@
-use cortexkit_causes::{Cause, CauseList, Causes, Started, Value, MAX_SAFE_INTEGER};
+use cortexkit_causes::{Cause, CauseList, Causes, Started, Value, MAX_CAUSES, MAX_SAFE_INTEGER};
 use cortexkit_role_budget::SpendLimit;
 use cortexkit_role_media::{
     describe::Kind,
@@ -113,6 +113,43 @@ pub(crate) fn for_failure(failure: &Failure, context: Context<'_>) -> Option<Cau
     };
     map(&failure.code, facts, context, false)
         .map(|cause| Causes::from(cause.with_module(&LIST.owner)))
+}
+
+pub(crate) fn for_health<'a>(
+    starting: bool,
+    bus_unreachable: bool,
+    unannounced_call_model: Option<&str>,
+    keys_unreadable: bool,
+    switched_off: impl IntoIterator<Item = &'a (String, String)>,
+) -> Option<Causes> {
+    let codes = [
+        starting.then_some("starting"),
+        bus_unreachable.then_some("bus_unreachable"),
+        match unannounced_call_model {
+            Some("call_model_update_unsupported") => Some("call_model_needs_update"),
+            Some("call_model_update_unconfirmed") => Some("call_model_not_ready"),
+            _ => None,
+        },
+        keys_unreadable.then_some("keys_unreadable"),
+    ];
+    let entries = codes
+        .into_iter()
+        .flatten()
+        .map(|code| (code, Context::default()))
+        .chain(switched_off.into_iter().map(|(provider, model)| {
+            (
+                "engine_switched_off",
+                Context {
+                    provider: Some(provider),
+                    model: Some(model),
+                    ..Context::default()
+                },
+            )
+        }))
+        .filter_map(|(code, context)| from_definition(code, &Facts::default(), &context))
+        .take(MAX_CAUSES)
+        .collect();
+    Causes::new(entries).ok()
 }
 
 fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Option<Cause> {
@@ -241,13 +278,15 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
         _ => return None,
     };
 
-    let definition = LIST
-        .causes
-        .iter()
-        .find(|entry| entry.code == mapped)
+    let mut cause = from_definition(mapped, &facts, &context)
         .expect("a mapped cause must be in the published list");
-    let mut cause = Cause::new(mapped, definition.group.clone());
     cause.started = started(code, mapped, &facts, &context, refusal);
+    Some(cause)
+}
+
+fn from_definition(code: &str, facts: &Facts<'_>, context: &Context<'_>) -> Option<Cause> {
+    let definition = LIST.causes.iter().find(|entry| entry.code == code)?;
+    let mut cause = Cause::new(code, definition.group.clone());
     for spec in &definition.values {
         let value = match spec.name.as_str() {
             "provider" => thing(context.provider),
@@ -257,7 +296,7 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
                 .resets_at
                 .filter(|ms| *ms <= MAX_SAFE_INTEGER)
                 .map(Value::time),
-            "kind" => privacy_kind(&context).map(Value::choice),
+            "kind" => privacy_kind(context).map(Value::choice),
             _ => None,
         };
         if let Some(value) = value {

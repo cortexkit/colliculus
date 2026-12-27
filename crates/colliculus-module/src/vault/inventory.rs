@@ -75,6 +75,10 @@ impl KeyList for VaultInventory {
 }
 
 impl VaultInventory {
+    pub(crate) fn unread(&self) -> bool {
+        matches!(*self.state.borrow(), InventorySnapshot::Unknown)
+    }
+
     pub fn snapshot(&self) -> InventorySnapshot {
         self.state.borrow().clone()
     }
