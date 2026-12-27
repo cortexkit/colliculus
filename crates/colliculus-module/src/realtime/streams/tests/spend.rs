@@ -138,6 +138,14 @@ async fn spend_limit_sample_dictation_ends_with_the_text_it_already_has() {
             panic!("expected a terminal failure");
         };
         assert_eq!(failure.failure.code, "spend_limit_reached");
+        let causes = failure.causes.as_ref().unwrap();
+        let cause = if name == "dictation-ended.json" {
+            "spending_limit_reached"
+        } else {
+            "spending_total_unknown"
+        };
+        assert_eq!(causes[0]["code"], cause);
+        assert_eq!(causes[0]["started"], "yes");
         assert_eq!(
             failure
                 .segments

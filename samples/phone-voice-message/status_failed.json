@@ -1,6 +1,14 @@
 {
   "answer": {
     "result": {
+      "causes": [
+        {
+          "code": "no_words_found",
+          "group": "input",
+          "module": "colliculus",
+          "started": "unknown"
+        }
+      ],
       "failure": {
         "class": "permanent",
         "code": "engine_empty_result",

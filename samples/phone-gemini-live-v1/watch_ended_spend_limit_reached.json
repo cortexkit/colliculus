@@ -10,6 +10,14 @@
   "answer": {
     "at_ms": 60000,
     "call_id": "example-gemini-call",
+    "causes": [
+      {
+        "code": "spending_approval_open",
+        "group": "limit",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
     "failure": {
       "class": "transient",
       "code": "spend_limit_reached",

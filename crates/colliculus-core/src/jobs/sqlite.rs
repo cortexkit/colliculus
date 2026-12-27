@@ -4,7 +4,8 @@ use super::{
     pending_budget::{self, PendingKey},
     tool::{mark_not_started, mark_unsent, release_request, ToolJobs},
     validate, vendor, Attempt, EngineBinding, EvaluationSubmission, JobOrigin, JobService,
-    KeyCheck, ToolCall, ToolJobSnapshot, ToolJobTask, ToolSubmission, VendorWork, TOOL_PRINCIPAL,
+    KeyCheck, StatusWithContext, ToolCall, ToolJobSnapshot, ToolJobTask, ToolSubmission,
+    VendorWork, TOOL_PRINCIPAL,
 };
 use crate::{
     budget::{self, Approval, Attribution, BatchEstimator, Budget, SpendCheck},
@@ -270,6 +271,9 @@ const LIVE: &str = "SELECT rowid,id,kind,model,account_provider,local,status,lan
     FROM jobs INDEXED BY jobs_lane WHERE status IN ('queued','running') ORDER BY rowid";
 const STATUS_BY_JOB: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
     WHERE id=?1 AND principal=?2";
+const STATUS_WITH_CONTEXT: &str = "SELECT id,status,failure,kind,engine,
+        EXISTS(SELECT 1 FROM usage_attempts WHERE job_id=jobs.id)
+    FROM jobs INDEXED BY jobs_status WHERE id=?1 AND principal=?2";
 const STATUS_BY_CALL: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
     WHERE id IN (SELECT job_id FROM tool_jobs WHERE call_id=?1) ORDER BY rowid";
 const STATUS_BY_CLIENT_ID: &str = "SELECT id,status,failure FROM jobs INDEXED BY jobs_status
@@ -537,14 +541,7 @@ impl Jobs {
         query: &str,
         params: impl Params,
     ) -> Result<Vec<(String, StatusAnswer)>, Refusal> {
-        self.rows(query, params, |row| {
-            let mut answer = StatusAnswer::new(JobStatus::new(row.get::<_, String>(1)?));
-            // A job whose failure can't be read is over all the same. The caller
-            // must learn that instead of asking for ever.
-            answer.failure =
-                read_optional_json(row, 2).unwrap_or_else(|_| Some(failure("failure_unreadable")));
-            Ok((row.get(0)?, answer))
-        })
+        self.rows(query, params, |row| Ok((row.get(0)?, read_status(row)?)))
     }
 
     fn status_of(&self, principal: &str, id: &str) -> Result<StatusAnswer, Refusal> {
@@ -1747,6 +1744,39 @@ impl JobService for Jobs {
         self.status_of(principal, &request.job_id)
     }
 
+    async fn status_with_context(
+        &self,
+        principal: &str,
+        request: StatusRequest,
+    ) -> Result<StatusWithContext, Refusal> {
+        self.row(
+            STATUS_WITH_CONTEXT,
+            [request.job_id.as_str(), principal],
+            |row| {
+                let mut status = StatusWithContext::from(read_status(row)?);
+                if status.answer.failure.is_some() {
+                    // Optional evidence must not hide a failure, even in an older
+                    // row whose engine was missing or could not be decoded.
+                    status.kind = row
+                        .get::<_, Option<String>>(3)
+                        .ok()
+                        .flatten()
+                        .map(Kind::new);
+                    let engine: Value = read_optional_json(row, 4)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let field = |key| engine.get(key).and_then(Value::as_str).map(str::to_owned);
+                    status.provider = field("provider");
+                    status.model = field("model");
+                    status.attempt_started = row.get(5)?;
+                }
+                Ok(status)
+            },
+        )?
+        .ok_or_else(|| refusal("unknown_job", false))
+    }
+
     async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
         let (status, output): (String, Option<JobOutput>) = self
             .row(
@@ -2039,6 +2069,15 @@ pub(super) fn storage() -> Refusal {
 fn read_json<T: DeserializeOwned>(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<T> {
     read_optional_json(row, column)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
+fn read_status(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatusAnswer> {
+    let mut answer = StatusAnswer::new(JobStatus::new(row.get::<_, String>(1)?));
+    // A job whose failure can't be read is over all the same. The caller
+    // must learn that instead of asking for ever.
+    answer.failure =
+        read_optional_json(row, 2).unwrap_or_else(|_| Some(failure("failure_unreadable")));
+    Ok(answer)
+}
+
 fn read_optional_json<T: DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     column: usize,

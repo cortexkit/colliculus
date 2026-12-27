@@ -97,6 +97,8 @@ pub struct CallWatch {
     pub initial: WatchEvent,
     pub replay: Vec<WatchEvent>,
     pub events: broadcast::Receiver<WatchEvent>,
+    pub(crate) provider: String,
+    pub(crate) model: String,
 }
 
 fn ended_event(answer: &CallEndedAnswer, at_ms: u64) -> WatchEvent {

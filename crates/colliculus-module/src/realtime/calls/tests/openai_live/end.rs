@@ -1030,6 +1030,7 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gpt_live_call_once_with_its_us
     let answer = spawn_end(&f, None).await.unwrap();
     let ended = ended_event(&mut watch).unwrap();
     assert_eq!(answer.failure, ended.failure);
+    let ended = crate::service::Handler::watch_answer(&watch, ended);
     crate::catalog::samples::sample(
         "gpt-live-call-ended.json",
         serde_json::json!({"frame":"stream_data","event":ended,"ended_answer":answer}),

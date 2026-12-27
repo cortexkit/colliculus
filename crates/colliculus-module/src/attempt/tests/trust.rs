@@ -139,7 +139,16 @@ async fn catalog_trust_sample_voice_message_refusals_and_failure() {
     let id = f.submit().await;
     f.trust.withdraw();
     f.settle().await;
-    let status = f.status(&id).await;
+    let handler = crate::service::Handler::new(f.services);
+    handler.recover().await.unwrap();
+    let body = json!({"method":"media.status","params":{"job_id":id}});
+    let subc_client_rs::HandlerOutcome::Response(status) = handler
+        .request_as("alice", &serde_json::to_vec(&body).unwrap())
+        .await
+    else {
+        panic!("expected a status answer");
+    };
+    let status = serde_json::from_slice::<Value>(&status).unwrap()["result"].take();
     let request = json!({"method":"media.status","params":{"job_id":"example-job"}});
     crate::catalog::samples::sample(
         "voice-message-failed.json",

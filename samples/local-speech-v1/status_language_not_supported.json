@@ -1,6 +1,14 @@
 {
   "answer": {
     "result": {
+      "causes": [
+        {
+          "code": "language_unknown_to_model",
+          "group": "input",
+          "module": "colliculus",
+          "started": "unknown"
+        }
+      ],
       "failure": {
         "class": "permanent",
         "code": "language_not_supported",

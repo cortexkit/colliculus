@@ -140,8 +140,23 @@ async fn spend_limit_sample_a_limit_on_the_chosen_key_ends_the_job_before_its_ke
     let asked = fake.asked();
     assert_eq!(asked.len(), 2);
     let request_id = asked[0]["request_id"].as_str().unwrap();
-    let wire = fake.wire.lock().unwrap();
-    astro_sample("two-keys-no-room", &wire, request_id, 106, None);
+    astro_sample(
+        "two-keys-no-room",
+        &fake.wire.lock().unwrap(),
+        request_id,
+        106,
+        None,
+    );
+    let handler = crate::service::Handler::new(f.services);
+    handler.recover().await.unwrap();
+    let body = json!({"method":"media.status","params":{"job_id":id}});
+    let subc_client_rs::HandlerOutcome::Response(status) = handler
+        .request_as("alice", &serde_json::to_vec(&body).unwrap())
+        .await
+    else {
+        panic!("expected a status answer");
+    };
+    let status = serde_json::from_slice::<Value>(&status).unwrap()["result"].take();
     sample(
         "voice-message-key-limit.json",
         json!({

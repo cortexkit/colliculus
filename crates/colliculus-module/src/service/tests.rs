@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use subc_client_rs::{HealthStatus, ModuleHandler};
 
 mod bus_health;
+#[cfg(feature = "test-fakes")]
+mod failure_causes;
 mod peer_contracts;
 mod realtime;
 mod settings;

@@ -1,6 +1,19 @@
 {
   "answer": {
     "result": {
+      "causes": [
+        {
+          "code": "speech_model_missing",
+          "group": "not_found",
+          "module": "colliculus",
+          "started": "unknown",
+          "values": {
+            "model": {
+              "id": "qwen3-asr-1.7b"
+            }
+          }
+        }
+      ],
       "failure": {
         "class": "permanent",
         "code": "engine_unavailable",

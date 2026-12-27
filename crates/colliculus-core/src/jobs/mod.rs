@@ -47,6 +47,28 @@ pub struct EvaluationSubmission {
     pub origin: JobOrigin,
 }
 
+/// A polling answer and facts from the same job row, for management readers.
+/// The extra fields never become part of the stored failure or the media wire type.
+pub struct StatusWithContext {
+    pub answer: StatusAnswer,
+    pub kind: Option<Kind>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub attempt_started: bool,
+}
+
+impl From<StatusAnswer> for StatusWithContext {
+    fn from(answer: StatusAnswer) -> Self {
+        Self {
+            answer,
+            kind: None,
+            provider: None,
+            model: None,
+            attempt_started: false,
+        }
+    }
+}
+
 mod accounting;
 mod attempt;
 mod audio;
@@ -181,6 +203,13 @@ pub trait JobService: Send + Sync {
         _request: StatusRequest,
     ) -> Result<StatusAnswer, Refusal> {
         Err(not_implemented("media.status"))
+    }
+    async fn status_with_context(
+        &self,
+        principal: &str,
+        request: StatusRequest,
+    ) -> Result<StatusWithContext, Refusal> {
+        self.status(principal, request).await.map(Into::into)
     }
     async fn result(
         &self,

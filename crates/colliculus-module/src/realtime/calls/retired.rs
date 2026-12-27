@@ -46,6 +46,8 @@ impl Calls {
             initial: ended_event(answer, record.usage.finished_at_ms),
             replay: Vec::new(),
             events: broadcast::channel(1).1,
+            provider: record.usage.provider,
+            model: record.usage.model,
         })
     }
 }

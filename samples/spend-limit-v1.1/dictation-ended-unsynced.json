@@ -1,5 +1,13 @@
 {
   "answer": {
+    "causes": [
+      {
+        "code": "spending_total_unknown",
+        "group": "connection",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
     "failure": {
       "class": "transient",
       "code": "spend_limit_reached",

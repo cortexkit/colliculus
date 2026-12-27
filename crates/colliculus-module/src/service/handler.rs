@@ -15,10 +15,12 @@ use colliculus_core::{
     objects::{ObjectService, UploadAppendHead},
     usage::UsageService,
 };
-use cortexkit_role_media::describe::Kind;
 use cortexkit_role_media::{
     bias::{ContextAnswer, ContextRequest, MediaPrivacy, PrivacyRule, UnchangedPack},
-    errors::{Refusal, RefusalClass, RefusalDetail},
+    describe::{Engine, Kind},
+    errors::{Failure, Refusal, RefusalClass, RefusalDetail},
+    realtime::{WatchEvent, WatchType},
+    streams::{Segment, StreamAnswer, StreamFailure},
     usage::{UsageDevice, UsagePurpose},
     MESSAGE_MAX,
 };
@@ -45,7 +47,11 @@ use super::{
     },
 };
 use crate::peers::{bus::wakes::Wake, local_speech::LocalSpeech, RoutingPeer};
-use crate::{config::VoiceMessageOrder, describe::EngineCatalog};
+use crate::{
+    causes::{self, Context, Progress, Work},
+    config::VoiceMessageOrder,
+    describe::EngineCatalog,
+};
 
 /// The background describe retries a transient refusal with a delay that
 /// doubles from the first value up to the second. A local peer that is still
@@ -1064,14 +1070,10 @@ impl Handler {
                     .ok_or_else(|| crate::realtime::permanent("unknown_call"))?
                     .gemini_call_report(principal, decode(params)?)?,
             ),
-            "realtime.watch" => encode(
-                services
-                    .calls
-                    .as_ref()
-                    .ok_or_else(crate::realtime::unsupported)?
-                    .watch(principal, decode(params)?)?
-                    .initial,
-            ),
+            "realtime.watch" => {
+                let watch = self.open_watch(principal, decode(params)?)?;
+                encode(Self::watch_answer(&watch, watch.initial.clone()))
+            }
             "voice_front.reply" => {
                 self.admit_voice_reply(principal, scope).await?;
                 let reply: crate::realtime::VoiceReply = decode(params)?;
@@ -1223,7 +1225,36 @@ impl Handler {
                         .await?,
                 )
             }
-            "media.status" => call!(jobs, status),
+            "media.status" => {
+                let status = services
+                    .jobs
+                    .status_with_context(principal, decode(params)?)
+                    .await?;
+                let mut answer = status.answer;
+                if let Some(failure) = &answer.failure {
+                    let progress = if colliculus_core::jobs::is_unsent(failure)
+                        || colliculus_core::jobs::is_not_started(failure)
+                    {
+                        Progress::NotSent
+                    } else if status.attempt_started {
+                        Progress::Attempted
+                    } else {
+                        Progress::Unspecified
+                    };
+                    answer.causes = failure_causes(
+                        failure,
+                        Context {
+                            kind: status.kind,
+                            provider: status.provider.as_deref(),
+                            model: status.model.as_deref(),
+                            work: Some(Work::Job),
+                            progress,
+                            ..Context::default()
+                        },
+                    );
+                }
+                encode(answer)
+            }
             "media.result" => call!(jobs, result),
             "media.cancel" => call!(jobs, cancel),
             // The desktop app reads name lists under its own reader entry, not
@@ -1300,6 +1331,48 @@ impl Handler {
             .watch(principal, request)
     }
 
+    /// Builds the same outgoing event for a live subscription and a replay.
+    pub fn watch_answer(watch: &crate::realtime::CallWatch, mut event: WatchEvent) -> WatchEvent {
+        if event.event_type == WatchType::Ended {
+            event.causes = event.failure.as_ref().and_then(|failure| {
+                failure_causes(
+                    failure,
+                    Context {
+                        kind: Some(Kind::Realtime),
+                        provider: Some(&watch.provider),
+                        model: Some(&watch.model),
+                        work: Some(Work::Call),
+                        progress: Progress::Running,
+                        ..Context::default()
+                    },
+                )
+            });
+        }
+        event
+    }
+
+    pub(crate) fn stream_failure_answer(
+        segments: Vec<Segment>,
+        failure: Failure,
+        engine: &Engine,
+        progress: Progress,
+    ) -> StreamAnswer {
+        let causes = failure_causes(
+            &failure,
+            Context {
+                kind: Some(Kind::StreamTranscribe),
+                provider: Some(&engine.provider),
+                model: Some(&engine.model),
+                work: Some(Work::Dictation),
+                progress,
+                ..Context::default()
+            },
+        );
+        let mut answer = StreamFailure::new(segments, failure);
+        answer.causes = causes;
+        StreamAnswer::Failure(answer)
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn hold_realtime_lane(&self) -> Result<Vec<crate::realtime::Permit>, Refusal> {
         (self.0.realtime_lane.in_use()..self.0.realtime_lane.limit())
@@ -1337,9 +1410,11 @@ fn encode(value: impl Serialize) -> Result<Value, Refusal> {
     serde_json::to_value(value).map_err(|_| internal_error("answer encoding"))
 }
 
-fn refusal_context(log: &crate::logging::RequestLog) -> crate::causes::Context<'_> {
-    use crate::causes::{Context, Progress, Work};
+fn failure_causes(failure: &Failure, context: Context<'_>) -> Option<Value> {
+    causes::for_failure(failure, context).map(|causes| json!(causes))
+}
 
+fn refusal_context(log: &crate::logging::RequestLog) -> Context<'_> {
     let (kind, work, progress) = match log.operation.as_str() {
         // A job is dispatched by the worker after it has been accepted, not by submit.
         "media.submit" => (
@@ -1622,18 +1697,21 @@ impl ModuleHandler for Handler {
                         };
                     }
                     if request.method == "realtime.watch" {
-                        let mut watch = self.0.services.calls.as_ref().ok_or_else(crate::realtime::unsupported)?.watch(&caller.principal, decode(request.params)?)?;
-                        ctx.emit(serde_json::to_vec(&watch.initial).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
-                        if watch.initial.event_type == cortexkit_role_media::realtime::WatchType::Ended { return Ok(json!({})); }
-                        for event in watch.replay {
+                        let mut watch = self.open_watch(&caller.principal, decode(request.params)?)?;
+                        let initial = Self::watch_answer(&watch, watch.initial.clone());
+                        ctx.emit(serde_json::to_vec(&initial).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
+                        if initial.event_type == WatchType::Ended { return Ok(json!({})); }
+                        for event in std::mem::take(&mut watch.replay) {
+                            let event = Self::watch_answer(&watch, event);
                             ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
+                            if event.event_type == WatchType::Ended { return Ok(json!({})); }
                         }
                         return loop {
                             tokio::select! {
                                 event = watch.events.recv() => {
-                                    let event = event.map_err(|_| internal_error("watch ended"))?;
+                                    let event = Self::watch_answer(&watch, event.map_err(|_| internal_error("watch ended"))?);
                                     ctx.emit(serde_json::to_vec(&event).map_err(|_| internal_error("watch encoding"))?).await.map_err(|_| internal_error("watch caller closed"))?;
-                                    if event.event_type == cortexkit_role_media::realtime::WatchType::Ended { break Ok(json!({})); }
+                                    if event.event_type == WatchType::Ended { break Ok(json!({})); }
                                 },
                                 _ = ctx.cancelled() => break Ok(json!({})),
                             }

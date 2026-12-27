@@ -28,7 +28,7 @@ use cortexkit_role_media::{
     bias::{drop_bias, BiasApplied},
     describe::Kind,
     errors::{Failure, Refusal, RefusalClass, RefusalDetail},
-    streams::{StreamAnswer, StreamEvent, StreamFailure, StreamRequest, StreamSuccess},
+    streams::{StreamAnswer, StreamEvent, StreamRequest, StreamSuccess},
     usage::{ChargeBasis, UsageRecord, UsageStatus},
 };
 use cortexkit_role_routing::account::{AccountForAnswer, AccountForRequest};

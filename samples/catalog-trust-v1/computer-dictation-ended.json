@@ -1,5 +1,13 @@
 {
   "answer": {
+    "causes": [
+      {
+        "code": "model_list_withdrawn",
+        "group": "update",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
     "failure": {
       "class": "permanent",
       "code": "engine_unavailable",

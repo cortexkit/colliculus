@@ -22,6 +22,14 @@
   "event": {
     "at_ms": 61003,
     "call_id": "invented-call",
+    "causes": [
+      {
+        "code": "spending_approval_open",
+        "group": "limit",
+        "module": "colliculus",
+        "started": "yes"
+      }
+    ],
     "failure": {
       "class": "transient",
       "code": "spend_limit_reached",

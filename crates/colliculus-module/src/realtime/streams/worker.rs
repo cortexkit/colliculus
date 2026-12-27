@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     attempt::outcome,
+    causes::Progress,
     realtime::{admission_lapsed, audio::too_large, lapse_failure, routing_code},
+    service::Handler,
 };
 use colliculus_core::{
     budget::{self, LiveHold},
@@ -328,10 +330,16 @@ impl Streams {
                     if run.live.audio.lock().unwrap().has_frames()
                         && matches!(error.code.as_str(), "routing_refused" | "admission_lapsed")
                     {
-                        return Ok(StreamAnswer::Failure(StreamFailure::new(
+                        return Ok(Handler::stream_failure_answer(
                             vec![],
                             outcome::refusal(error),
-                        )));
+                            &run.binding.engine,
+                            if setup_record_id.is_none() {
+                                Progress::NotSent
+                            } else {
+                                Progress::Unspecified
+                            },
+                        ));
                     }
                     return Err(error);
                 }
@@ -440,7 +448,14 @@ impl Streams {
         self.answer(
             &run.key.0,
             match failure {
-                Some(failure) => StreamAnswer::Failure(StreamFailure::new(run.segments, failure)),
+                // Decorate before sizing the reply: the output object, if any,
+                // is the stream's answer too.
+                Some(failure) => Handler::stream_failure_answer(
+                    run.segments,
+                    failure,
+                    &run.binding.engine,
+                    Progress::Running,
+                ),
                 None => {
                     let mut answer = StreamSuccess::new(run.segments, false);
                     answer.bias_applied = run.bias_applied;

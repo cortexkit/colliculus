@@ -105,7 +105,6 @@ pub struct Harness {
     orchestrated: Mutex<bool>,
     /// The model the kit runs its call cases on over `gemini_live`, if any.
     gemini_model: Option<LiveModel>,
-    legacy_kit: bool,
 }
 
 /// The orchestrator module whose voice replies the kit pushes.
@@ -194,7 +193,6 @@ impl Harness {
             instance: tokio::sync::Mutex::new(handler),
             orchestrated: Mutex::new(false),
             gemini_model: Some(LiveModel::Live1),
-            legacy_kit: false,
         })
     }
 
@@ -346,39 +344,10 @@ fn run_case_on(name: &str, gemini_model: Option<LiveModel>) -> Outcome {
         .block_on(async {
             let mut subject = Harness::new().await.expect("conformance subject");
             subject.gemini_model = gemini_model;
-            subject.legacy_kit = true;
             let outcome = kit_run_case(&subject, name).await;
             subject.shutdown().await.expect("conformance shutdown");
             outcome
         })
-}
-
-fn legacy_kit_refusal(refusal: &mut Value) {
-    use cortexkit_causes::{CauseList, Causes};
-
-    // The 0.3.7 kit compares these details exactly. Keep its checks of the
-    // original fields and remove this projection when the kit knows causes.
-    if !matches!(
-        refusal["code"].as_str(),
-        Some("privacy_local_only" | "protocol_unsupported")
-    ) {
-        return;
-    }
-    let detail = &mut refusal["detail"];
-    if let Some(raw) = detail.get("causes") {
-        let causes = Causes::from_detail(detail).expect("wire refusal must have valid causes");
-        assert_eq!(
-            &json!(causes),
-            raw,
-            "a cause must not be dropped or rewritten by decoding"
-        );
-        causes.check().unwrap();
-        let list = CauseList::parse(colliculus_module::causes::JSON).unwrap();
-        for cause in causes.as_slice() {
-            list.allows(cause).unwrap();
-        }
-        detail.as_object_mut().unwrap().remove("causes");
-    }
 }
 
 #[async_trait]
@@ -546,10 +515,14 @@ impl MediaSubject for Harness {
             .ok_or_else(|| SubjectError::new("watch not opened"))?;
         let mut events = Vec::new();
         for event in std::mem::take(&mut watch.replay) {
-            events.push(serde_json::to_value(event).map_err(setup_error)?);
+            events.push(
+                serde_json::to_value(Handler::watch_answer(watch, event)).map_err(setup_error)?,
+            );
         }
         while let Ok(event) = watch.events.try_recv() {
-            events.push(serde_json::to_value(event).map_err(setup_error)?);
+            events.push(
+                serde_json::to_value(Handler::watch_answer(watch, event)).map_err(setup_error)?,
+            );
         }
         Ok(events)
     }
@@ -663,16 +636,7 @@ impl MediaSubject for Harness {
     }
 
     async fn call_as(&self, principal: &str, request: Request) -> SubjectResult<Value> {
-        self.call_as_scoped(principal, None, request)
-            .await
-            .map_err(|mut error| {
-                if self.legacy_kit {
-                    if let Some(refusal) = error.refusal.as_mut() {
-                        legacy_kit_refusal(refusal);
-                    }
-                }
-                error
-            })
+        self.call_as_scoped(principal, None, request).await
     }
 
     async fn configure_pack(

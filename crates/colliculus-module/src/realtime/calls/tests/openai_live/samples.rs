@@ -120,12 +120,50 @@ async fn spend_limit_sample_a_call_ends_at_the_limit_with_its_usage() {
     let asked = f.budget.requests.lock().unwrap()[0].request_id.clone();
     assert_eq!(usage.budget_request_id, Some(asked));
     usage.budget_request_id = Some("colliculus-00000000-0000-4000-8000-000000000001".into());
+    let event = crate::service::Handler::watch_answer(&watch, event);
+    assert_eq!(
+        event.causes.as_ref().unwrap()[0]["code"],
+        "spending_approval_open"
+    );
+    assert_eq!(event.causes.as_ref().unwrap()[0]["started"], "yes");
+    let bytes = serde_json::to_vec(&event).unwrap();
+    let replay_bytes = |calls: &Calls| {
+        let replay = calls
+            .watch(PRINCIPAL, WatchRequest::new(CALL.into()))
+            .unwrap();
+        let [event] = replay.replay.as_slice() else {
+            panic!("expected one replayed end")
+        };
+        serde_json::to_vec(&crate::service::Handler::watch_answer(
+            &replay,
+            event.clone(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(replay_bytes(&f.calls), bytes);
     sample(
         "call-ended.json",
         json!({"frame":"stream_data","event":event,"ended_answer":answer,"usage":usage}),
     );
     f.torn_down().await;
     f.calls.shutdown().await;
+    let inputs = &f.calls.inputs;
+    let restarted = Arc::new(
+        Calls::new(StreamInputs {
+            store: inputs.store.clone(),
+            clock: inputs.clock.clone(),
+            routing: inputs.routing.clone(),
+            vault: inputs.vault.clone(),
+            catalog: inputs.catalog.clone(),
+            declared: inputs.declared.clone(),
+            rows: inputs.rows.clone(),
+            config: inputs.config.clone(),
+        })
+        .unwrap(),
+    );
+    restarted.recover().await.unwrap();
+    assert_eq!(replay_bytes(&restarted), bytes);
+    restarted.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

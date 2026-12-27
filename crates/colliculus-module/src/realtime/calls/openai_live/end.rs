@@ -231,6 +231,8 @@ impl Calls {
                 initial,
                 replay: vec![ended_event(answer, record.usage.finished_at_ms)],
                 events: broadcast::channel(1).1,
+                provider: record.usage.provider,
+                model: record.usage.model,
             });
         }
         let live = calls.get(&record.usage.record_id).ok_or_else(storage)?;
@@ -238,6 +240,8 @@ impl Calls {
             initial,
             replay: Vec::new(),
             events: live.events.subscribe(),
+            provider: record.usage.provider,
+            model: record.usage.model,
         })
     }
 }

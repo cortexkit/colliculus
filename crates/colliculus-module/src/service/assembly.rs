@@ -297,6 +297,13 @@ impl JobService for ManagedJobs {
     ) -> Result<StatusAnswer, Refusal> {
         self.jobs.status(principal, request).await
     }
+    async fn status_with_context(
+        &self,
+        principal: &str,
+        request: StatusRequest,
+    ) -> Result<colliculus_core::jobs::StatusWithContext, Refusal> {
+        self.jobs.status_with_context(principal, request).await
+    }
     async fn result(&self, principal: &str, request: ResultRequest) -> Result<JobOutput, Refusal> {
         self.jobs.result(principal, request).await
     }

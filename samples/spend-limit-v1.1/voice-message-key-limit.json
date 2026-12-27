@@ -1,5 +1,15 @@
 {
   "answer": {
+    "causes": [
+      {
+        "code": "key_spending_limit_reached",
+        "group": "limit",
+        "module": "colliculus",
+        "values": {
+          "resets_at": 2000000000000
+        }
+      }
+    ],
     "failure": {
       "class": "transient",
       "code": "spend_limit_reached",

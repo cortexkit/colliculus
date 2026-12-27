@@ -100,7 +100,6 @@ pub(crate) fn for_refusal(refusal: &Refusal, context: Context<'_>) -> Option<Cau
 }
 
 // Kept separate from the stored failure so that old and new records read alike.
-#[allow(dead_code)]
 pub(crate) fn for_failure(failure: &Failure, context: Context<'_>) -> Option<Causes> {
     let text = |name| failure.detail.as_ref()?.get(name).map(String::as_str);
     let facts = Facts {
@@ -112,7 +111,8 @@ pub(crate) fn for_failure(failure: &Failure, context: Context<'_>) -> Option<Cau
         card_open: text("card_id").is_some_and(|id| !id.is_empty()),
         unsent: colliculus_core::jobs::is_unsent(failure),
     };
-    map(&failure.code, facts, context, false).map(Causes::from)
+    map(&failure.code, facts, context, false)
+        .map(|cause| Causes::from(cause.with_module(&LIST.owner)))
 }
 
 fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Option<Cause> {

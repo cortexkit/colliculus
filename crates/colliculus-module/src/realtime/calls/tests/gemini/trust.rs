@@ -84,7 +84,8 @@ async fn catalog_trust_sample_a_withdrawal_ends_a_gemini_call_once_and_mints_no_
     assert_eq!(f.vendor.mint_lifetimes.lock().unwrap().len(), 1);
 
     f.f.trust.withdraw();
-    let ended = watch.events.recv().await.unwrap();
+    let event = watch.events.recv().await.unwrap();
+    let ended = crate::service::Handler::watch_answer(&watch, event);
     assert_eq!(ended.event_type, WatchType::Ended);
     crate::catalog::samples::sample(
         "gemini-call-ended.json",
