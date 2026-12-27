@@ -87,6 +87,126 @@ fn transcribing() -> Arc<ScriptedEngine> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn spend_outage_leaving_during_submit_wait_takes_no_job_hold_or_admission() {
+    let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
+    let engine = transcribing();
+    let f = fixture(engine.clone(), &fake, false).await;
+    price_audio(&f);
+    let handler = crate::service::Handler::new(f.services.clone());
+    let (disconnect, gone) = tokio::sync::oneshot::channel();
+    let mut submit =
+        Box::pin(
+            handler.submit_from_request("alice", None, false, json!(request()), async {
+                gone.await.unwrap();
+            }),
+        );
+
+    tokio::select! {
+        result = &mut submit => panic!("expected a spending wait, got {result:?}"),
+        _ = fake.wait_for_calls(1) => {},
+    }
+    fake.reply(Verdict::allow_with_hold("must-not-be-taken", 500_000));
+    disconnect.send(()).unwrap();
+    let now = tokio::time::Instant::now();
+    assert_eq!(submit.await.unwrap_err().code, "spend_check_unavailable");
+    assert_eq!(now.elapsed(), std::time::Duration::ZERO);
+    assert_eq!(fake.asked().len(), 1);
+    assert!(fake.releases.lock().unwrap().is_empty());
+    assert!(!f
+        .peer
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "route.account_for"));
+    let jobs: i64 = f
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(jobs, 0);
+    assert!(engine.engine_inputs("fixture-model").is_empty());
+    assert!(f.entries().await["entries"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spend_outage_leaving_during_routing_keeps_the_accepted_job_and_its_identity() {
+    use crate::peers::{PeerError, PeerTransport, RoutingClient};
+    use tokio::sync::Notify;
+
+    struct PausedAdmission {
+        routing: RoutingPeerFake,
+        asked: Arc<Notify>,
+        reply: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl PeerTransport for PausedAdmission {
+        async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+            let result = self.routing.call(method, params).await;
+            if method == "route.account_for" {
+                self.asked.notify_one();
+                self.reply.notified().await;
+            }
+            result
+        }
+    }
+
+    let fake = Fake::new([Verdict::allow_with_hold("job-hold", 500_000)]).with_limits();
+    let asked = Arc::new(Notify::new());
+    let reply = Arc::new(Notify::new());
+    let engine = transcribing();
+    let f = Fixture::with_options(
+        engine.clone(),
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            budget: fake.client(),
+            ..Default::default()
+        },
+        |routing| {
+            RoutingClient::new(Arc::new(PausedAdmission {
+                routing,
+                asked: asked.clone(),
+                reply: reply.clone(),
+            }))
+        },
+    )
+    .await;
+    price_audio(&f);
+    let handler = crate::service::Handler::new(f.services.clone());
+    let (disconnect, gone) = tokio::sync::oneshot::channel();
+    let mut submit =
+        Box::pin(
+            handler.submit_from_request("alice", None, false, json!(request()), async {
+                gone.await.unwrap();
+            }),
+        );
+    tokio::select! {
+        result = &mut submit => panic!("expected routing to wait, got {result:?}"),
+        _ = asked.notified() => {},
+    }
+    disconnect.send(()).unwrap();
+    assert!(futures_util::poll!(&mut submit).is_pending());
+    reply.notify_one();
+    let accepted: SubmitAnswer = serde_json::from_value(submit.await.unwrap()).unwrap();
+    f.settle().await;
+    assert_eq!(engine.engine_inputs("fixture-model").len(), 1);
+    assert_eq!(f.status(&accepted.job_id).await.status.as_str(), "done");
+    assert_eq!(f.submit().await, accepted.job_id);
+    assert_eq!(
+        f.peer
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == "route.account_for")
+            .count(),
+        1
+    );
+    assert!(fake.releases.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn spend_outage_job_checks_before_admission_and_repeats_the_same_question() {
     let fake = Fake::new([Answer::Absent]).with_limits().stays_away();
     let engine = transcribing();

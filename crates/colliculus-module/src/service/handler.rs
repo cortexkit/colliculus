@@ -68,6 +68,7 @@ const MEDIA_LOOK_MS: u64 = 60_000;
 /// A clock that goes back by more than this was set, not corrected a little.
 const CLOCK_STEP_MS: u64 = 60_000;
 
+#[derive(Clone)]
 pub struct Services {
     pub calls: Option<Arc<crate::realtime::Calls>>,
     pub streams: Option<Arc<crate::realtime::Streams>>,
@@ -1198,33 +1199,15 @@ impl Handler {
             "media.upload_status" => call!(objects, upload_status),
             "media.read" => call!(objects, read),
             "media.submit" => {
-                let request: cortexkit_role_media::jobs::SubmitRequest = decode(params)?;
-                let device_app = scope
-                    .filter(|scope| scope.kind == ScopeKind::Federated)
-                    .and_then(|scope| scope.attributes.federated.as_ref())
-                    .is_some_and(|facts| {
-                        matches!(
-                            facts.peer_class,
-                            FederatedPeerClass::App
-                                | FederatedPeerClass::Phone
-                                | FederatedPeerClass::Computer
-                        )
-                    });
-                let purpose = (request.kind == Kind::Transcribe && (desktop_app || device_app))
-                    .then_some(UsagePurpose::VoiceMessage);
-                let caller =
-                    colliculus_core::usage::caller_attribution(None, usage_device(scope), purpose);
-                encode(
-                    services
-                        .jobs
-                        .submit_from_route(
-                            principal,
-                            request,
-                            caller,
-                            crate::budget::attribution(scope),
-                        )
-                        .await?,
-                )
+                return self
+                    .submit_from_request(
+                        principal,
+                        scope,
+                        desktop_app,
+                        params,
+                        std::future::pending(),
+                    )
+                    .await;
             }
             "media.status" => {
                 let status = services
@@ -1279,6 +1262,52 @@ impl Handler {
         };
         self.0.changed.notify_one();
         result
+    }
+
+    pub(crate) async fn submit_from_request(
+        &self,
+        principal: &str,
+        scope: Option<&ScopeStamp>,
+        desktop_app: bool,
+        params: Value,
+        disconnected: impl std::future::Future<Output = ()>,
+    ) -> Result<Value, Refusal> {
+        let request: cortexkit_role_media::jobs::SubmitRequest = decode(params)?;
+        let device_app = scope
+            .filter(|scope| scope.kind == ScopeKind::Federated)
+            .and_then(|scope| scope.attributes.federated.as_ref())
+            .is_some_and(|facts| {
+                matches!(
+                    facts.peer_class,
+                    FederatedPeerClass::App
+                        | FederatedPeerClass::Phone
+                        | FederatedPeerClass::Computer
+                )
+            });
+        let purpose = (request.kind == Kind::Transcribe && (desktop_app || device_app))
+            .then_some(UsagePurpose::VoiceMessage);
+        let caller = colliculus_core::usage::caller_attribution(None, usage_device(scope), purpose);
+        let (connected, connection) = tokio::sync::watch::channel(());
+        let mut attribution = crate::budget::attribution(scope);
+        attribution.caller = Some(connection);
+        let submit =
+            self.0
+                .services
+                .jobs
+                .submit_from_route(principal, request, caller, attribution);
+        tokio::pin!(submit);
+        // Only the initial spending check may stop when the caller leaves.
+        // Finish the rest of the submit so any account permission is used or returned.
+        let answer = tokio::select! {
+            biased;
+            _ = disconnected => {
+                drop(connected);
+                submit.await
+            }
+            result = &mut submit => result,
+        }?;
+        self.0.changed.notify_one();
+        encode(answer)
     }
 
     fn refuse_stream_open(&self, principal: &str, params: &Value) {
@@ -1707,7 +1736,10 @@ impl ModuleHandler for Handler {
                         };
                     }
             }
-            let cancellable = matches!(request.method.as_str(), "media.submit" | "realtime.token");
+            if request.method == "media.submit" && payload.is_none() {
+                return self.submit_from_request(&caller.principal, caller.scope.as_ref(), caller.desktop_app, request.params, ctx.cancelled()).await;
+            }
+            let cancellable = request.method == "realtime.token";
             let dispatch = self.dispatch_scoped(
                 &caller.principal,
                 caller.scope.as_ref(),

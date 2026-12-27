@@ -846,6 +846,8 @@ impl Drop for Reservation {
 pub struct Attribution {
     pub agent_id: Option<String>,
     pub project_id: Option<String>,
+    /// Closes when the caller stops waiting for the initial spending check.
+    pub caller: Option<watch::Receiver<()>>,
 }
 
 impl Attribution {

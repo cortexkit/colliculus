@@ -1214,6 +1214,7 @@ impl Jobs {
         let attribution = Attribution {
             agent_id: request.agent_id.clone(),
             project_id: call.budget_project(),
+            caller: None,
         };
         request.decision_id = submission.decision_id;
         self.submit_request(
@@ -1533,7 +1534,19 @@ impl Jobs {
                 .with_key(budget.only_key(&engine.provider, &binding.account_provider));
             question = Some(serde_json::to_string(&asked).map_err(|_| storage())?);
             drop(gate);
-            let verdict = budget.check_again(asked, had_pending).await;
+            let check = budget.check_again(asked, had_pending);
+            let verdict = if let Some(mut caller) = attribution.caller {
+                tokio::select! {
+                    biased;
+                    _ = caller.changed() => {
+                        let error = if had_pending { budget::CheckRefusal::CardUnanswered } else { budget::CheckRefusal::Unavailable };
+                        return Err(budget::refusal(&error, self.0.clock.now_ms()));
+                    }
+                    verdict = check => verdict,
+                }
+            } else {
+                check.await
+            };
             if let Ok(Approval::Allowed(Some(hold))) = &verdict {
                 reservation = Some(budget.reservation(Some(hold.clone())));
             }

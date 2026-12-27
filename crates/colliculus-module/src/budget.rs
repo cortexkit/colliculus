@@ -357,6 +357,7 @@ pub fn attribution(scope: Option<&ScopeStamp>) -> Attribution {
             .clone()
             .or_else(|| scope.attributes.agent_id.clone()),
         project_id: scope.project_id.clone(),
+        caller: None,
     })
 }
 
