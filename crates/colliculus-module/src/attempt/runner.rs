@@ -1003,17 +1003,26 @@ impl AttemptRunner {
             value.outcome = Some(result.clone());
             tool
         };
-        if self.complete(&job.job_id, false).await.is_err() {
+        if let Err(error) = self.complete(&job.job_id, false).await {
             // While the program stops, nothing is decided: the next start goes on with
             // the job, or ends it.
             if tool && !self.stopped.load(Ordering::Acquire) {
                 // Never publish an unaccounted success. Startup recovers the
                 // usage record from the durable start and the failure Jobs::finish commits.
-                return Err(Failure::new(
+                let mut failure = Failure::new(
                     "attempt_accounting_failed".into(),
                     RefusalClass::Transient,
                     "could not finalize attempt accounting".into(),
-                ));
+                );
+                if let Some(reason) = error
+                    .detail
+                    .members
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    failure = failure.with_detail([("reason".into(), reason.into())].into());
+                }
+                return Err(failure);
             }
             // Do not let Jobs commit an outcome alone after accounting failed.
             // Shutdown leaves the durable start for recovery at restart.

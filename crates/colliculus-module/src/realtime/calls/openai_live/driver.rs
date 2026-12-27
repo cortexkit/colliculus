@@ -26,7 +26,10 @@ use colliculus_engines::{
     openai::realtime_error_outcome,
     openai_live::{Command, LiveConnection, LiveEvent, LiveSender, LiveUsage, OpenaiLiveEngine},
 };
-use cortexkit_role_media::realtime::{WatchEvent, WatchTool, WatchType};
+use cortexkit_role_media::{
+    errors::Refusal,
+    realtime::{WatchEvent, WatchTool, WatchType},
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -567,12 +570,8 @@ impl Driver {
                 self.gather().await;
             }
             "session.usage.updated" => {
-                if self
-                    .service
-                    .keep_openai_live_usage(&self.record, event)
-                    .is_err()
-                {
-                    self.storage_failed();
+                if let Err(error) = self.service.keep_openai_live_usage(&self.record, event) {
+                    self.storage_failed(error);
                 }
             }
             "session.delegation.created" => self.delegation(event).await,
@@ -609,13 +608,13 @@ impl Driver {
         self.lines.delta(voice, text, start_ms, end_ms);
     }
 
-    fn storage_failed(&self) {
+    fn storage_failed(&self, error: Refusal) {
         tracing::warn!(
             call_id = self.live.call_id,
             code = "storage_unavailable",
             "GPT-Live call progress not saved"
         );
-        self.live.ending.request(EndCause::Storage);
+        self.live.ending.request(EndCause::storage(error));
     }
 
     async fn delegation(&mut self, event: &Value) {
@@ -637,8 +636,8 @@ impl Driver {
         ) {
             Ok(_) => {}
             Err(error) if error.code == "call_id_reuse" => return,
-            Err(_) => {
-                self.storage_failed();
+            Err(error) => {
+                self.storage_failed(error);
                 return;
             }
         }

@@ -103,7 +103,7 @@ impl Calls {
                             // The call already ended; nothing is left to extend.
                             return Ok(());
                         }
-                        Err(EndCause::Storage)
+                        Err(EndCause::storage(error))
                     }
                 }
             }
@@ -167,7 +167,7 @@ impl Calls {
                 *refused = None;
                 Ok(true)
             }
-            Err(_) => Err(EndCause::Storage),
+            Err(error) => Err(EndCause::storage(error)),
         }
     }
 }

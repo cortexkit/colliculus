@@ -64,6 +64,84 @@ fn failure(code: &str, members: &[(&str, &str)]) -> Failure {
     )
 }
 
+fn assert_published(cause: &Cause) {
+    let store = &cortexkit_store::causes::LIST;
+    match cause.module.as_deref() {
+        Some(owner) if owner == store.owner => store.to_list().allows(cause).unwrap(),
+        None => LIST.allows(cause).unwrap(),
+        Some(owner) if owner == LIST.owner => LIST.allows(cause).unwrap(),
+        Some(owner) => panic!("no published list for {owner}"),
+    }
+}
+
+#[test]
+fn causes_for_sqlite_refusals_and_failures_match_the_store_library() {
+    use rusqlite::{ffi, Error};
+
+    for (sqlite_code, reason) in [
+        (ffi::SQLITE_FULL, "disk_full"),
+        (ffi::SQLITE_CORRUPT, "database_damaged"),
+        (ffi::SQLITE_BUSY, "database_in_use"),
+        (ffi::SQLITE_CANTOPEN, "database_unavailable"),
+    ] {
+        let error = Error::SqliteFailure(ffi::Error::new(sqlite_code), None);
+        let expected = cortexkit_store::sqlite_error_cause(&error, "colliculus");
+        for code in [
+            "storage_unavailable",
+            "job_store_unavailable",
+            "object_store_unavailable",
+            "internal_error",
+        ] {
+            let original = refusal(code, json!({"class":"permanent","extra":"kept"}));
+            let refusal = colliculus_core::store::sqlite_refusal(original.clone(), &error);
+            assert_eq!(refusal.code, original.code);
+            assert_eq!(refusal.message, original.message);
+            assert_eq!(refusal.detail.class, original.detail.class);
+            assert_eq!(refusal.detail.members["extra"], "kept");
+            assert_eq!(refusal.detail.members["reason"], reason);
+
+            let causes = for_refusal(&refusal, Context::default()).unwrap();
+            assert_eq!(causes.as_slice(), std::slice::from_ref(&expected));
+            assert_published(causes.first());
+
+            let failure = crate::attempt::outcome::refusal(refusal);
+            let causes = for_failure(
+                &failure,
+                Context {
+                    work: Some(Work::Call),
+                    progress: Progress::Running,
+                    ..Context::default()
+                },
+            )
+            .unwrap();
+            let mut expected = expected.clone();
+            expected.started = Some(Started::from(Started::YES));
+            assert_eq!(causes.as_slice(), &[expected]);
+            assert_published(causes.first());
+        }
+    }
+}
+
+#[test]
+fn causes_for_sqlite_row_errors_stay_internal_faults() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let wrong_type = db
+        .query_row("SELECT x'00'", [], |row| row.get::<_, String>(0))
+        .unwrap_err();
+    assert!(matches!(wrong_type, rusqlite::Error::InvalidColumnType(..)));
+    for error in [wrong_type, rusqlite::Error::QueryReturnedNoRows] {
+        let refusal = colliculus_core::store::sqlite_refusal(
+            refusal("job_store_unavailable", json!({"class":"transient"})),
+            &error,
+        );
+        assert!(!refusal.detail.members.contains_key("reason"));
+        let causes = for_refusal(&refusal, Context::default()).unwrap();
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes.first().code, "internal_fault");
+        assert_published(causes.first());
+    }
+}
+
 fn context(populated: bool) -> Context<'static> {
     Context {
         provider: populated.then_some("invented-provider"),
@@ -225,9 +303,16 @@ fn causes_mapping_produces_the_published_entries_with_and_without_values() {
         let causes = causes.unwrap_or_else(|| panic!("expected {expected}"));
         assert_eq!(causes.len(), 1);
         assert_eq!(causes.first().code, expected);
-        LIST.allows(causes.first()).unwrap();
-        seen.insert(expected);
-        causes.first().values.clone()
+        let cause = causes.first();
+        assert_published(cause);
+        if cause
+            .module
+            .as_deref()
+            .is_none_or(|owner| owner == LIST.owner)
+        {
+            seen.insert(expected);
+        }
+        cause.values.clone()
     };
     for (code, expected) in plain {
         for populated in [false, true] {

@@ -220,6 +220,96 @@ async fn ended(f: &Fixture, id: &str) -> StatusAnswer {
     .expect("the job never ended")
 }
 
+fn cap_database(db: &rusqlite::Connection, spare_pages: i64) {
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap();
+    db.pragma_update(None, "max_page_count", pages + spare_pages)
+        .unwrap();
+}
+
+fn disk_full_entry(started: cortexkit_causes::Started) -> Value {
+    use rusqlite::{ffi, Error};
+    let error = Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_FULL), None);
+    let mut cause = cortexkit_store::sqlite_error_cause(&error, "colliculus");
+    cause.started = Some(started);
+    json!(cause)
+}
+
+#[tokio::test]
+async fn disk_full_refuses_a_submit_with_the_shared_cause() {
+    let engine = Arc::new(ScriptedEngine::new());
+    let f = Fixture::new(engine, "openai", true, Config::default()).await;
+    let handler = crate::service::Handler::new(f.services.clone());
+    handler.recover().await.unwrap();
+    {
+        let store = f.store.lock().unwrap();
+        let db = store.connection();
+        // Make even the first job insert need new pages, regardless of how much
+        // room the migrations left inside the existing pages.
+        db.execute_batch(
+            "CREATE TABLE fill_on_submit (data BLOB);
+             CREATE TRIGGER fill_on_submit BEFORE INSERT ON jobs BEGIN
+                 INSERT INTO fill_on_submit VALUES (zeroblob(1048576));
+             END;",
+        )
+        .unwrap();
+        cap_database(db, 0);
+    }
+    let body = serde_json::to_vec(&json!({"method":"media.submit", "params":request()})).unwrap();
+    let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = handler.request_as("alice", &body).await
+    else {
+        panic!("expected a storage refusal");
+    };
+    assert_eq!(code, "job_store_unavailable");
+    assert_eq!(message, "job store unavailable");
+    assert_eq!(detail["class"], "transient");
+    assert_eq!(detail["reason"], "disk_full");
+    let started = cortexkit_causes::Started::from(cortexkit_causes::Started::NO);
+    assert_eq!(detail["causes"], json!([disk_full_entry(started)]));
+    handler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disk_full_storing_an_accepted_jobs_result_is_kept_in_the_failure() {
+    let vendor = Vendor::new(true);
+    let f = Fixture::new(vendor.clone(), "openai", false, Config::default()).await;
+    let handler = crate::service::Handler::new(f.services.clone());
+    handler.recover().await.unwrap();
+    let id = f.submit().await;
+    vendor.has_the_job().await;
+    assert_eq!(f.status(&id).await.status, JobStatus::Running);
+    {
+        let store = f.store.lock().unwrap();
+        // Leave room to write a small failure and usage entry, but not the
+        // oversized transcript, which must be saved as an object.
+        cap_database(store.connection(), 8);
+    }
+    let text = "a".repeat(cortexkit_role_media::MESSAGE_MAX);
+    vendor.end(Ok(serde_json::from_value(transcript(&text)).unwrap()));
+    let stored = ended(&f, &id).await;
+    assert_eq!(stored.status, JobStatus::Failed);
+    let failure = stored.failure.unwrap();
+    assert_eq!(failure.code, "object_store_unavailable");
+    assert_eq!(failure.detail.as_ref().unwrap()["reason"], "disk_full");
+
+    let body =
+        serde_json::to_vec(&json!({"method":"media.status", "params":{"job_id":id}})).unwrap();
+    let subc_client_rs::HandlerOutcome::Response(reply) = handler.request_as("alice", &body).await
+    else {
+        panic!("expected the stored failure in the status answer");
+    };
+    let answer = &serde_json::from_slice::<Value>(&reply).unwrap()["result"];
+    let started = cortexkit_causes::Started::from(cortexkit_causes::Started::UNKNOWN);
+    assert_eq!(answer["failure"], json!(failure));
+    assert_eq!(answer["causes"], json!([disk_full_entry(started)]));
+    handler.shutdown().await.unwrap();
+}
+
 fn reports(f: &Fixture) -> Vec<String> {
     f.observations()
         .iter()

@@ -52,12 +52,20 @@ pub(super) enum EndCause {
     /// because OpenAI's own end of the session doesn't name money.
     Billing(EngineFailure),
     /// A progress write for the call failed.
-    Storage,
+    Storage(Failure),
     /// Startup found the call still running from before a restart.
     Restart,
 }
 
 impl EndCause {
+    pub(super) fn storage(error: Refusal) -> Self {
+        let mut failure = failure_of(storage());
+        if let Some(reason) = error.detail.members.get("reason").and_then(Value::as_str) {
+            failure = failure.with_detail([("reason".into(), reason.into())].into());
+        }
+        Self::Storage(failure)
+    }
+
     /// Voice and Media ended the call, so the phone may not know yet.
     fn self_ended(&self) -> bool {
         !matches!(self, Self::Phone | Self::Replaced)
@@ -71,11 +79,12 @@ impl EndCause {
                 Some("connection_lost" | "expired" | "content")
             )
             .then(|| failure_of(unavailable())),
-            Self::Lapse(failure) | Self::SpendLimit(failure) => Some(failure.clone()),
+            Self::Lapse(failure) | Self::SpendLimit(failure) | Self::Storage(failure) => {
+                Some(failure.clone())
+            }
             Self::CatalogWithdrawn => Some(crate::realtime::withdrawn_failure()),
             Self::ConnectionLost => Some(failure_of(unavailable())),
             Self::Billing(error) => Some(outcome::failure(error)),
-            Self::Storage => Some(failure_of(storage())),
             Self::Restart => Some(Failure::new(
                 "module_restarted".into(),
                 RefusalClass::Transient,
@@ -107,7 +116,7 @@ impl EndCause {
             Self::VendorClosed(_) => "session_closed",
             Self::ConnectionLost => "connection_lost",
             Self::Billing(_) => "vendor_billing",
-            Self::Storage => "storage_unavailable",
+            Self::Storage(failure) => &failure.code,
             Self::Restart => "module_restarted",
         }
     }
@@ -532,7 +541,7 @@ mod tests {
             Some("vendor_unavailable")
         );
         assert_eq!(
-            code(EndCause::Storage).as_deref(),
+            code(EndCause::storage(storage())).as_deref(),
             Some("storage_unavailable")
         );
         let billing = EndCause::Billing(EngineFailure::Classified {
@@ -575,6 +584,31 @@ mod tests {
             (restarted.code.as_str(), restarted.class),
             ("module_restarted", RefusalClass::Transient)
         );
+    }
+
+    #[test]
+    fn end_failures_keep_a_database_reason_from_a_progress_write() {
+        use crate::causes::{for_failure, Context, Progress, Work};
+        use cortexkit_causes::Started;
+        use rusqlite::{ffi, Error};
+
+        let error = Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_FULL), None);
+        let refusal = colliculus_core::store::sqlite_refusal(storage(), &error);
+        let failure = EndCause::storage(refusal).failure().unwrap();
+        assert_eq!(failure.code, "storage_unavailable");
+        assert_eq!(failure.detail.as_ref().unwrap()["reason"], "disk_full");
+        let causes = for_failure(
+            &failure,
+            Context {
+                work: Some(Work::Call),
+                progress: Progress::Running,
+                ..Context::default()
+            },
+        )
+        .unwrap();
+        let mut expected = cortexkit_store::sqlite_error_cause(&error, "colliculus");
+        expected.started = Some(Started::from(Started::YES));
+        assert_eq!(causes.as_slice(), &[expected]);
     }
 
     #[tokio::test(start_paused = true)]

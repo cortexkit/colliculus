@@ -111,8 +111,13 @@ pub(crate) fn for_failure(failure: &Failure, context: Context<'_>) -> Option<Cau
         card_open: text("card_id").is_some_and(|id| !id.is_empty()),
         unsent: colliculus_core::jobs::is_unsent(failure),
     };
-    map(&failure.code, facts, context, false)
-        .map(|cause| Causes::from(cause.with_module(&LIST.owner)))
+    map(&failure.code, facts, context, false).map(|cause| {
+        Causes::from(if cause.module.is_none() {
+            cause.with_module(&LIST.owner)
+        } else {
+            cause
+        })
+    })
 }
 
 pub(crate) fn for_health<'a>(
@@ -155,6 +160,11 @@ pub(crate) fn for_health<'a>(
 fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Option<Cause> {
     const SWITCHED_OFF: &str = colliculus_core::usage::trials::SWITCHED_OFF_REASON;
     use crate::catalog::{UNCHECKED_REASON, WITHDRAWN_REASON};
+
+    if let Some(mut cause) = store_cause(code, facts.reason) {
+        cause.started = started(code, "internal_fault", &facts, &context, refusal);
+        return Some(cause);
+    }
 
     let mapped = match (code, facts.reason) {
         ("credential_invalid" | "credential_missing", _) => "key_refused",
@@ -283,6 +293,31 @@ fn map(code: &str, facts: Facts<'_>, context: Context<'_>, refusal: bool) -> Opt
         .expect("a mapped cause must be in the published list");
     cause.started = started(code, mapped, &facts, &context, refusal);
     Some(cause)
+}
+
+fn store_cause(code: &str, reason: Option<&str>) -> Option<Cause> {
+    let reason = match (code, reason) {
+        (
+            "storage_unavailable"
+            | "job_store_unavailable"
+            | "object_store_unavailable"
+            | "internal_error",
+            Some(
+                reason @ ("disk_full"
+                | "database_damaged"
+                | "database_in_use"
+                | "database_unavailable"),
+            ),
+        ) => reason,
+        _ => return None,
+    };
+    let list = &cortexkit_store::causes::LIST;
+    let definition = list.causes.iter().find(|entry| entry.code == reason)?;
+    Some(
+        Cause::new(definition.code, definition.group)
+            .with_module(list.owner)
+            .with_value("module", Value::thing(&LIST.owner)),
+    )
 }
 
 fn from_definition(code: &str, facts: &Facts<'_>, context: &Context<'_>) -> Option<Cause> {
