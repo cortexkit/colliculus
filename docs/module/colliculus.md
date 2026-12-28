@@ -172,7 +172,7 @@ Choose the voice you hear on calls with a Fonso when the call model is OpenAI GP
 
 If the online model you picked can't take a recording, AI Model Routing tries Qwen3-ASR, then the other online models in the order above, then the app's own recognizer if it has one. Only engines that are available and allowed by your [audio privacy setting](#privacytranscribemedia) can take the recording. Run `ck health colliculus --verbose` to see why a model you picked isn't available.
 
-If you find `voice_message_order` or `local_speech_model` in your settings file, they still count as long as `voice_message_model` isn't set.
+If you find `voice_message_order` or `local_speech_model` in your settings file, they still count as long as `voice_message_model` isn't set. Versions before 0.2.5 don't know `voice_message_model`: if you go back to one, remove that line from the file, or Voice and Media stays at "Starting up".
 
 The tuning settings below show at the expert level.
 
