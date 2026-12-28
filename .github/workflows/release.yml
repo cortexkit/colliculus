@@ -5,7 +5,8 @@ name: Release
 # tag `vX.Y.Z` on the same commit builds nothing and publishes exactly them.
 on:
   push:
-    tags: ['v*']
+    # Sample tags such as `voice-message-model-v1` begin with a v, too.
+    tags: ['v[0-9]*']
   workflow_dispatch:
     inputs:
       rehearse_publishing:
