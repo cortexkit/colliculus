@@ -392,6 +392,7 @@ fn served_manifest_passes_the_daemons_hello_checks() {
                 &crate::describe::EngineCatalog::default(),
                 enabled,
                 crate::config::DEFAULT_CALL_MODEL,
+                None,
             )
             .unwrap()
         })
@@ -654,6 +655,7 @@ fn tools_off_manifest_keeps_routing_declarations_but_advertises_no_tools() {
         &crate::describe::EngineCatalog::default(),
         false,
         crate::config::DEFAULT_CALL_MODEL,
+        None,
     )
     .unwrap();
     let manifest = serde_json::to_value(manifest).unwrap();
@@ -667,7 +669,7 @@ fn tools_off_manifest_keeps_routing_declarations_but_advertises_no_tools() {
 
 #[test]
 fn consumer_slot_passes_a_declaring_routers_validation() {
-    let slot = super::manifest::consumer_declarations(crate::config::DEFAULT_CALL_MODEL);
+    let slot = super::manifest::consumer_declarations(crate::config::DEFAULT_CALL_MODEL, None);
     slot.validate_serving(&["consumer_declarations"]).unwrap();
     let decoded = cortexkit_role_routing::parse_consumer_declarations_serving(
         &expected_consumer_slot(),
@@ -679,6 +681,56 @@ fn consumer_slot_passes_a_declaring_routers_validation() {
         .consumers
         .iter()
         .all(|consumer| consumer.name.starts_with("colliculus.")));
+}
+
+#[test]
+fn voice_message_ladder_lists_every_compiled_transcriber_for_each_online_pick() {
+    use crate::config::{DEFAULT_CALL_MODEL, ONLINE_VOICE_MODELS};
+    use cortexkit_role_media::describe::Kind;
+    let rows = colliculus_engines::rows::compiled_rows().unwrap();
+    let mut expected = vec!["local/qwen3-asr-1.7b".to_owned()];
+    for row in rows
+        .iter()
+        .filter(|row| row.engine.kind == Kind::Transcribe)
+    {
+        expected.push(format!("{}/{}", row.engine.provider, row.engine.model));
+        if row.engine.provider == "openai" {
+            expected.push(format!("openai-platform/{}", row.engine.model));
+        }
+    }
+    expected.extend([
+        "apple/phone-transcriber".into(),
+        "apple/mac-transcriber".into(),
+    ]);
+    expected.sort();
+
+    for (model, _) in ONLINE_VOICE_MODELS {
+        let slot = super::manifest::consumer_declarations(DEFAULT_CALL_MODEL, Some(*model));
+        slot.validate_serving(&["consumer_declarations"]).unwrap();
+        let value = serde_json::to_value(slot).unwrap();
+        let consumer = &value["consumers"][0];
+        assert_eq!(consumer["name"], "colliculus.voice_message");
+        assert_eq!(consumer["iq"], 75);
+        let ladder: Vec<String> = serde_json::from_value(consumer["ladder"].clone()).unwrap();
+        match model.route() {
+            "openai/gpt-transcribe" => assert_eq!(
+                &ladder[..3],
+                [
+                    "openai-platform/gpt-transcribe",
+                    "openai/gpt-transcribe",
+                    "local/qwen3-asr-1.7b",
+                ]
+            ),
+            route => assert_eq!(&ladder[..2], [route, "local/qwen3-asr-1.7b"]),
+        }
+        assert_eq!(
+            &ladder[ladder.len() - 2..],
+            ["apple/phone-transcriber", "apple/mac-transcriber"]
+        );
+        let mut routes = ladder;
+        routes.sort();
+        assert_eq!(routes, expected, "{}", model.route());
+    }
 }
 
 #[test]
@@ -760,7 +812,7 @@ fn call_model_selects_the_gpt_live_voice_front_ladder_and_leaves_the_others() {
             "gpt-live-1.2"
         );
     }
-    super::manifest::consumer_declarations(crate::config::GPT_LIVE_CALL_MODEL)
+    super::manifest::consumer_declarations(crate::config::GPT_LIVE_CALL_MODEL, None)
         .validate_serving(&["consumer_declarations"])
         .unwrap();
 }

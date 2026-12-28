@@ -7,7 +7,7 @@
 //! the computer.
 
 use super::{PeerError, PeerTransport};
-use crate::config::{LocalSpeechModel, LocalSpeechSettings, VoiceMessageOrder};
+use crate::config::{LocalSpeechModel, VoiceMessageModel, VoiceMessageOrder};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_engines::{
@@ -99,12 +99,13 @@ enum Found {
 
 #[derive(Default)]
 struct State {
-    settings: Option<LocalSpeechSettings>,
+    settings: Option<VoiceMessageModel>,
     /// Empty if the Local AI Engine isn't there or has been silent for too long.
     models: Vec<(LocalSpeechModel, Found)>,
     heard_at: Option<Instant>,
     /// The Local AI Engine is installed, but has given no answer that still counts.
     silent: bool,
+    absent: bool,
 }
 
 impl State {
@@ -127,6 +128,7 @@ impl State {
 /// What this computer offers for transcription under the present settings.
 #[derive(Default)]
 pub struct Offer {
+    pub(crate) model: VoiceMessageModel,
     pub engines: Vec<EngineFacts>,
     /// The models that a voice message should go to first, the best one first.
     pub preferred: Vec<String>,
@@ -152,7 +154,7 @@ impl LocalSpeech {
     }
 
     /// Nothing is offered before the settings are known.
-    pub fn configure(&self, settings: LocalSpeechSettings) {
+    pub fn configure(&self, settings: VoiceMessageModel) {
         let before = self.state.lock().unwrap().settings.replace(settings);
         if before != Some(settings) {
             self.changed.send_replace(());
@@ -164,7 +166,12 @@ impl LocalSpeech {
             .lock()
             .unwrap()
             .settings
-            .map(|settings| settings.order)
+            .map(|settings| match settings {
+                VoiceMessageModel::Online(_) | VoiceMessageModel::LegacyOnlineFirst(_) => {
+                    VoiceMessageOrder::OnlineFirst
+                }
+                _ => VoiceMessageOrder::LocalFirst,
+            })
     }
 
     pub(crate) fn look_again(&self) {
@@ -181,12 +188,20 @@ impl LocalSpeech {
         let Some(settings) = state.settings else {
             return Offer::default();
         };
-        let local_first = settings.order == VoiceMessageOrder::LocalFirst;
-        let mut offer = Offer::default();
+        let (first, local_first, picked_local) = match settings {
+            VoiceMessageModel::Automatic => (LocalSpeechModel::Qwen3Asr, true, false),
+            VoiceMessageModel::Local(model) => (model, true, true),
+            VoiceMessageModel::Online(_) => (LocalSpeechModel::Qwen3Asr, false, false),
+            VoiceMessageModel::LegacyOnlineFirst(model) => (model, false, false),
+        };
+        let mut offer = Offer {
+            model: settings,
+            ..Offer::default()
+        };
         // Parakeet writes nonsense for a language it doesn't know, so it is only used
         // if a person chose it. Qwen3-ASR notices that, so it always stands by.
-        let mut models = vec![settings.model];
-        if settings.model != LocalSpeechModel::Qwen3Asr {
+        let mut models = vec![first];
+        if first != LocalSpeechModel::Qwen3Asr {
             models.push(LocalSpeechModel::Qwen3Asr);
         }
         for model in models {
@@ -198,18 +213,21 @@ impl LocalSpeech {
                 continue;
             };
             offer.engines.push((**facts).clone());
-            if local_first && seconds_per_minute.is_some_and(|seconds| seconds <= FAST_ENOUGH_S) {
+            // A speed measurement should not overrule the model a person picked.
+            let fast = seconds_per_minute.is_some_and(|seconds| seconds <= FAST_ENOUGH_S);
+            if local_first && (fast || picked_local && model == first) {
                 offer.preferred.push(model.id().into());
             }
         }
         if local_first {
-            let reason = match state.found(settings.model) {
+            let reason = match state.found(first) {
                 Some(Found::Missing(reason)) => Some(*reason),
                 Some(Found::Ready { .. }) => None,
+                None if picked_local && state.absent => Some(NOT_INSTALLED),
+                None if picked_local => Some(NO_ANSWER),
                 None => state.silent.then_some(NO_ANSWER),
             };
-            offer.missing =
-                reason.map(|reason| (format!("{PROVIDER}/{}", settings.model.id()), reason));
+            offer.missing = reason.map(|reason| (first.route().into(), reason));
         }
         offer
     }
@@ -239,7 +257,8 @@ impl LocalSpeech {
             _ => None,
         };
         let mut state = self.state.lock().unwrap();
-        let before = (state.models.clone(), state.silent);
+        let before = (state.models.clone(), state.silent, state.absent);
+        state.absent = matches!(presence, Ok(Presence::Absent));
         match models {
             Some(models) => {
                 state.models = models;
@@ -247,7 +266,7 @@ impl LocalSpeech {
                 state.silent = false;
             }
             None => {
-                let absent = matches!(presence, Ok(Presence::Absent));
+                let absent = state.absent;
                 let recent = state
                     .heard_at
                     .is_some_and(|heard| heard.elapsed() < KEEP_UNANSWERED);
@@ -257,7 +276,7 @@ impl LocalSpeech {
                 }
             }
         }
-        let changed = before != (state.models.clone(), state.silent);
+        let changed = before != (state.models.clone(), state.silent, state.absent);
         drop(state);
         if changed {
             self.changed.send_replace(());

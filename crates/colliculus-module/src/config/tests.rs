@@ -43,6 +43,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
             "type": "object", "unevaluatedProperties": false, "title": "Images",
             "description": "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
             "required": ["media"], "x-ck-required": false,
+            "x-ck-section": "Privacy", "x-ck-order": 230,
             "properties": {
                 "media": {
                     "type": "string", "title": "Images",
@@ -52,6 +53,7 @@ fn image_privacy_stays_in_the_schema_without_a_top_level_image_group() {
                         {"const": "local_only", "title": "Keep on my devices"},
                     ],
                     "x-ck-required": true, "x-ck-bound": "raise_only", "x-ck-ordering": ["remote_allowed", "local_only"],
+                    "x-ck-section": "Privacy", "x-ck-order": 231,
                 },
             },
         }),
@@ -298,6 +300,7 @@ fn settings_levels_keep_privacy_and_call_voice_simple_and_tuning_expert() {
         ("call_voice_gemini", "simple"),
         ("call_voice_gemini_duplex", "simple"),
         ("call_voice_gpt_live", "simple"),
+        ("voice_message_model", "simple"),
         ("voice_message_order", "simple"),
         ("local_speech_model", "simple"),
         ("provider_rate_per_min", "expert"),
@@ -326,7 +329,7 @@ fn declaration_is_valid_and_matches_documented_settings() {
     let schema = Schema::new(declaration.schema).unwrap();
     assert_eq!(
         schema.normalized()["properties"].as_object().unwrap().len(),
-        16
+        17
     );
 
     fn check_metadata(schema: &Value, parent: &str) {
@@ -334,11 +337,28 @@ fn declaration_is_valid_and_matches_documented_settings() {
             for (key, node) in fields {
                 let path = format!("{parent}/{key}");
                 let apply = match path.as_str() {
-                    "/voice_message_order" | "/local_speech_model" => "live",
+                    "/voice_message_model" | "/voice_message_order" | "/local_speech_model" => {
+                        "live"
+                    }
                     _ => "module_restart",
                 };
                 assert_eq!(node["x-ck-apply"], apply, "{path}");
                 assert_eq!(node["x-ck-layers"], json!(["user"]), "{path}");
+                let (section, orders) = match path.as_str() {
+                    p if p.starts_with("/call_") => ("Calls", 10..100),
+                    "/voice_message_model" | "/voice_message_order" | "/local_speech_model" => {
+                        ("Voice messages", 100..200)
+                    }
+                    p if p.starts_with("/privacy") => ("Privacy", 200..300),
+                    _ => ("Limits", 300..400),
+                };
+                assert_eq!(node["x-ck-section"], section, "{path}");
+                assert!(
+                    node["x-ck-order"]
+                        .as_u64()
+                        .is_some_and(|order| orders.contains(&order)),
+                    "{path}"
+                );
                 // The desktop Settings page shows the title, not the key.
                 assert!(
                     node["title"].as_str().is_some_and(|text| !text.is_empty()),
@@ -388,7 +408,13 @@ fn declaration_is_valid_and_matches_documented_settings() {
         ["^(synthesize|video|realtime)$"]["properties"];
     assert!(other["media"].get("x-ck-safety").is_none());
     let docs = include_str!("../../../../docs/module/colliculus.md");
-    let coverage = subc_config::settings_coverage(schema.normalized(), docs).unwrap();
+    let mut visible_settings = schema.normalized().clone();
+    // Hidden settings only keep old files readable; nobody is meant to set them any more.
+    visible_settings["properties"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, setting| setting["x-ck-hidden"] != true);
+    let coverage = subc_config::settings_coverage(&visible_settings, docs).unwrap();
     assert!(coverage.section_found, "missing Settings section");
     assert!(
         coverage.missing.is_empty(),
@@ -568,14 +594,8 @@ async fn a_running_module_takes_new_local_speech_settings_and_refuses_the_others
         .apply(view(json!({})), |_| async {})
         .await
         .unwrap()
-        .local_speech();
-    assert_eq!(
-        first,
-        LocalSpeechSettings {
-            order: VoiceMessageOrder::LocalFirst,
-            model: LocalSpeechModel::Qwen3Asr,
-        }
-    );
+        .voice_message_model();
+    assert_eq!(first, VoiceMessageModel::Automatic);
     let changed = json!({
         "voice_message_order":"online_first","local_speech_model":"parakeet-tdt-0.6b-v3"
     });
@@ -583,18 +603,109 @@ async fn a_running_module_takes_new_local_speech_settings_and_refuses_the_others
         .apply(view(changed.clone()), never_build)
         .await
         .unwrap()
-        .local_speech();
+        .voice_message_model();
     assert_eq!(
         now,
-        LocalSpeechSettings {
-            order: VoiceMessageOrder::OnlineFirst,
-            model: LocalSpeechModel::Parakeet,
-        }
+        VoiceMessageModel::LegacyOnlineFirst(LocalSpeechModel::Parakeet)
     );
     let mut both = changed;
     both["queue_depth"] = json!(7);
     let refused = active.apply(view(both), never_build).await.unwrap_err();
     assert!(refused[0].contains("restart"));
+}
+
+#[test]
+fn voice_message_model_picker_lists_all_compiled_transcribers_and_no_others() {
+    let settings = &schema::checked().normalized()["properties"];
+    let picker = &settings["voice_message_model"];
+    assert_eq!(picker["title"], "Voice message model");
+    assert_eq!(picker["default"], "automatic");
+    assert_eq!(picker["x-ck-apply"], "live");
+    assert_eq!(picker["x-ck-level"], "simple");
+    for key in ["voice_message_order", "local_speech_model"] {
+        assert_eq!(settings[key]["x-ck-hidden"], true);
+    }
+    let choices = picker["oneOf"].as_array().unwrap();
+    assert_eq!(
+        &choices[..3],
+        [
+            json!({"const": "automatic", "title": "Automatic"}),
+            json!({"const": "local/qwen3-asr-1.7b", "title": "Qwen3-ASR (on this computer)"}),
+            json!({"const": "local/parakeet-tdt-0.6b-v3", "title": "Parakeet (on this computer)"}),
+        ]
+    );
+    let mut choices: Vec<_> = choices[3..]
+        .iter()
+        .map(|choice| {
+            let route = choice["const"].as_str().unwrap();
+            assert!(validate_document(&json!({"voice_message_model": route}), MODULE).is_ok());
+            route.to_owned()
+        })
+        .collect();
+    let mut models: Vec<_> = colliculus_engines::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.engine.kind == Kind::Transcribe)
+        .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
+        .collect();
+    choices.sort();
+    models.sort();
+    assert_eq!(choices, models);
+    for invalid in ["openai-platform/gpt-transcribe", "invented/model"] {
+        let refusal =
+            validate_document(&json!({"voice_message_model": invalid}), MODULE).unwrap_err();
+        assert_eq!(refusal.paths, ["/voice_message_model"]);
+    }
+}
+
+#[tokio::test]
+async fn voice_message_model_from_user_overrides_legacy_settings_even_when_automatic() {
+    use LocalSpeechModel::{Parakeet, Qwen3Asr};
+    use VoiceMessageModel::{Automatic, LegacyOnlineFirst, Local};
+    let active = Applied::default();
+    active.apply(view(json!({})), |_| async {}).await.unwrap();
+    for (saved, expected) in [
+        (
+            json!({"local_speech_model":"parakeet-tdt-0.6b-v3"}),
+            Local(Parakeet),
+        ),
+        (
+            json!({"voice_message_order":"online_first"}),
+            LegacyOnlineFirst(Qwen3Asr),
+        ),
+        (
+            json!({"voice_message_order":"online_first", "local_speech_model":"parakeet-tdt-0.6b-v3"}),
+            LegacyOnlineFirst(Parakeet),
+        ),
+        (
+            json!({"voice_message_model":"automatic", "voice_message_order":"online_first", "local_speech_model":"parakeet-tdt-0.6b-v3"}),
+            Automatic,
+        ),
+        (
+            json!({"voice_message_model":"local/qwen3-asr-1.7b", "voice_message_order":"online_first", "local_speech_model":"parakeet-tdt-0.6b-v3"}),
+            Local(Qwen3Asr),
+        ),
+        (
+            json!({"voice_message_model":"google/gemini-4-hydrogen", "voice_message_order":"local_first", "local_speech_model":"parakeet-tdt-0.6b-v3"}),
+            VoiceMessageModel::Online(ONLINE_VOICE_MODELS[0].0),
+        ),
+    ] {
+        let got = active
+            .apply(view(saved.clone()), |_| async {
+                panic!("the services run already")
+            })
+            .await
+            .unwrap()
+            .voice_message_model();
+        assert_eq!(got, expected, "{saved}");
+    }
+    let reply = review_text(
+        r#"{"voice_message_model":"automatic","voice_message_order":"online_first"}"#,
+        Some(view(json!({"voice_message_order":"online_first"}))),
+    );
+    assert_eq!(reply.fields.len(), 1);
+    assert_eq!(reply.fields[0].path, "/voice_message_model");
+    assert_eq!(reply.fields[0].apply, ApplyKind::Live);
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! Configuration supplied by the daemon. It stays as it was at the start, except for
-//! the settings about transcription on this computer.
+//! Configuration supplied by the daemon. Voice message model settings can change
+//! without restarting the module.
 
 use cortexkit_role_media::{
     bias::{MediaPrivacy, Privacy, PrivacyRule},
@@ -42,6 +42,13 @@ pub enum LocalSpeechModel {
 impl LocalSpeechModel {
     pub const ALL: [Self; 2] = [Self::Qwen3Asr, Self::Parakeet];
 
+    pub(crate) fn route(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr => "local/qwen3-asr-1.7b",
+            Self::Parakeet => "local/parakeet-tdt-0.6b-v3",
+        }
+    }
+
     /// The id in the Local AI Engine's catalog.
     pub fn id(self) -> &'static str {
         match self {
@@ -51,12 +58,72 @@ impl LocalSpeechModel {
     }
 }
 
-/// The settings about transcription on this computer. They are the only ones that
-/// count without a restart.
+pub(crate) const AUTOMATIC: &str = "automatic";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocalSpeechSettings {
-    pub order: VoiceMessageOrder,
-    pub model: LocalSpeechModel,
+pub struct OnlineVoiceModel(&'static str);
+
+impl OnlineVoiceModel {
+    pub(crate) fn route(self) -> &'static str {
+        self.0
+    }
+}
+
+pub(crate) const ONLINE_VOICE_MODELS: &[(OnlineVoiceModel, &str)] = &[
+    (
+        OnlineVoiceModel("google/gemini-4-hydrogen"),
+        "Google Gemini 4 Hydrogen",
+    ),
+    (
+        OnlineVoiceModel("google/gemini-3.5-transcribe"),
+        "Google Gemini 3.5 Transcribe",
+    ),
+    (
+        OnlineVoiceModel("openai/gpt-transcribe"),
+        "OpenAI GPT Transcribe",
+    ),
+    (OnlineVoiceModel("deepgram/nova-3"), "Deepgram Nova-3"),
+    (
+        OnlineVoiceModel("assemblyai/assemblyai-stt-3-7"),
+        "AssemblyAI STT 3.7",
+    ),
+    (
+        OnlineVoiceModel("speechmatics/enhanced"),
+        "Speechmatics Enhanced",
+    ),
+    (
+        OnlineVoiceModel("revai/machine"),
+        "Rev AI Machine Transcription",
+    ),
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceMessageModel {
+    #[default]
+    Automatic,
+    Local(LocalSpeechModel),
+    Online(OnlineVoiceModel),
+    /// Old settings could choose an online category without naming a model.
+    LegacyOnlineFirst(LocalSpeechModel),
+}
+
+impl<'de> Deserialize<'de> for VoiceMessageModel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == AUTOMATIC {
+            return Ok(Self::Automatic);
+        }
+        if let Some(model) = LocalSpeechModel::ALL
+            .into_iter()
+            .find(|model| model.route() == value)
+        {
+            return Ok(Self::Local(model));
+        }
+        ONLINE_VOICE_MODELS
+            .iter()
+            .find_map(|&(model, _)| (model.route() == value).then_some(Self::Online(model)))
+            .ok_or_else(|| serde::de::Error::custom("unknown voice message model"))
+    }
 }
 
 fn user_file(config_home: &Path) -> PathBuf {
@@ -74,6 +141,8 @@ pub struct Config {
     pub call_voice_gemini: String,
     pub call_voice_gemini_duplex: String,
     pub call_voice_gpt_live: String,
+    #[serde(default)]
+    pub voice_message_model: Option<VoiceMessageModel>,
     pub voice_message_order: VoiceMessageOrder,
     pub local_speech_model: LocalSpeechModel,
     pub queue_depth: usize,
@@ -153,6 +222,7 @@ impl Default for Config {
             call_voice_gemini: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gemini_duplex: colliculus_engines::gemini_live::DEFAULT_VOICE.into(),
             call_voice_gpt_live: colliculus_engines::openai_live::DEFAULT_VOICE.into(),
+            voice_message_model: Some(VoiceMessageModel::Automatic),
             voice_message_order: VoiceMessageOrder::LocalFirst,
             local_speech_model: LocalSpeechModel::Qwen3Asr,
             queue_depth: 32,
@@ -171,16 +241,24 @@ impl Default for Config {
 pub struct ConfigError(String);
 
 impl Config {
-    pub(crate) fn local_speech(&self) -> LocalSpeechSettings {
-        LocalSpeechSettings {
-            order: self.voice_message_order,
-            model: self.local_speech_model,
-        }
+    pub(crate) fn voice_message_model(&self) -> VoiceMessageModel {
+        self.voice_message_model.unwrap_or(
+            match (self.voice_message_order, self.local_speech_model) {
+                (VoiceMessageOrder::OnlineFirst, model) => {
+                    VoiceMessageModel::LegacyOnlineFirst(model)
+                }
+                (_, LocalSpeechModel::Parakeet) => {
+                    VoiceMessageModel::Local(LocalSpeechModel::Parakeet)
+                }
+                _ => VoiceMessageModel::Automatic,
+            },
+        )
     }
 
     /// Whether this module can go on with `next` without a restart.
     fn changes_only_live_settings(&self, next: &Self) -> bool {
         let mut same = self.clone();
+        same.voice_message_model = next.voice_message_model;
         same.voice_message_order = next.voice_message_order;
         same.local_speech_model = next.local_speech_model;
         same == *next

@@ -64,8 +64,13 @@ impl<T> Applied<T> {
         {
             return Err(vec!["Expected a user settings view".into()]);
         }
-        let config =
+        let mut config =
             validate_document(&view.effective, "colliculus").map_err(|refusal| refusal.reasons)?;
+        // The effective document fills in Automatic, even when the file only has
+        // the old settings. An explicit Automatic must override those settings.
+        if view.sources.get("/voice_message_model") == Some(&Layer::Default) {
+            config.voice_message_model = None;
+        }
         let (running, _) = self
             .running
             .get_or_init(|| async {

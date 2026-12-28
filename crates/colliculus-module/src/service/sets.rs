@@ -3,7 +3,7 @@
 use super::internal_error;
 use crate::{
     catalog::{CatalogError, CatalogService, CatalogValue, TrustCheck},
-    config::DEFAULT_CALL_MODEL,
+    config::{OnlineVoiceModel, VoiceMessageModel, DEFAULT_CALL_MODEL},
     describe::EngineCatalog,
     peers::local_speech::{LocalSpeech, Offer},
     vault::{InventorySnapshot, ProviderKeys, VaultInventory, VaultService},
@@ -40,7 +40,11 @@ pub enum PublishResult {
 /// Publication must acknowledge the complete replacement before facts switch.
 #[async_trait]
 pub trait EngineSetPublisher: Send + Sync {
-    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult;
+    async fn publish(
+        &self,
+        catalog: &EngineCatalog,
+        voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult;
     fn set_handle(&self, _handle: ModuleHandle) {}
     /// Whether something beside the engines still has to be declared.
     fn unannounced(&self) -> bool {
@@ -89,7 +93,7 @@ impl LivePublisher {
         }
         let _ = self.call_model.set(call_model.to_owned());
         *self.unannounced.lock().unwrap() = Some(UPDATE_UNCONFIRMED);
-        self.publish_catalog(catalog).await;
+        self.publish_catalog(catalog, None).await;
         if let Some(code) = self.unannounced_call_model() {
             tracing::warn!(
                 code,
@@ -102,12 +106,18 @@ impl LivePublisher {
         *self.unannounced.lock().unwrap()
     }
 
-    async fn publish_catalog(&self, catalog: &EngineCatalog) -> PublishResult {
+    async fn publish_catalog(
+        &self,
+        catalog: &EngineCatalog,
+        voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult {
         let call_model = self
             .call_model
             .get()
             .map_or(DEFAULT_CALL_MODEL, String::as_str);
-        let result = self.publish_for(catalog, call_model).await;
+        let result = self
+            .publish_for(catalog, call_model, voice_message_model)
+            .await;
         // The daemon keeps what it accepted, so a later failure changes nothing.
         let mut unannounced = self.unannounced.lock().unwrap();
         if unannounced.is_some() {
@@ -120,11 +130,18 @@ impl LivePublisher {
         result
     }
 
-    async fn publish_for(&self, catalog: &EngineCatalog, call_model: &str) -> PublishResult {
+    async fn publish_for(
+        &self,
+        catalog: &EngineCatalog,
+        call_model: &str,
+        voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult {
         let Some(handle) = self.handle.get() else {
             return PublishResult::Retry;
         };
-        let Ok(declarations) = super::manifest::role_declarations(catalog, call_model) else {
+        let Ok(declarations) =
+            super::manifest::role_declarations(catalog, call_model, voice_message_model)
+        else {
             return PublishResult::Retry;
         };
         match handle.update_role_declarations(declarations).await {
@@ -145,8 +162,12 @@ impl EngineSetPublisher for LivePublisher {
         self.unannounced_call_model().is_some()
     }
 
-    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult {
-        self.publish_catalog(catalog).await
+    async fn publish(
+        &self,
+        catalog: &EngineCatalog,
+        voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult {
+        self.publish_catalog(catalog, voice_message_model).await
     }
 }
 
@@ -154,7 +175,11 @@ pub struct UnsupportedPublisher;
 
 #[async_trait]
 impl EngineSetPublisher for UnsupportedPublisher {
-    async fn publish(&self, _catalog: &EngineCatalog) -> PublishResult {
+    async fn publish(
+        &self,
+        _catalog: &EngineCatalog,
+        _voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult {
         PublishResult::NotSupported
     }
 }
@@ -171,6 +196,8 @@ pub struct EngineSetSnapshot {
     pub runnable: Vec<EngineBinding>,
     /// The local models that a voice message should go to first, the best one first.
     pub preferred: Vec<String>,
+    online_voice_model: Option<OnlineVoiceModel>,
+    pub(super) voice_message_unavailable: Option<(String, &'static str)>,
     pub unpriced: Vec<UnpricedEngine>,
     /// Each compiled engine that is not runnable now, as `provider/model` with
     /// the first reason found, so an operator can tell from health alone why an
@@ -183,6 +210,12 @@ pub struct EngineSetSnapshot {
     pub untried: Vec<String>,
 }
 
+#[derive(Default)]
+struct VoiceMessageDeclaration {
+    preferred: Vec<String>,
+    online_model: Option<OnlineVoiceModel>,
+}
+
 /// Shared live inputs also remain available to checks on recovered jobs.
 pub struct EngineSets {
     pub inventory: VaultInventory,
@@ -191,9 +224,9 @@ pub struct EngineSets {
     vault: Arc<dyn VaultService>,
     publisher: Arc<dyn EngineSetPublisher>,
     declared: Arc<RwLock<Vec<EngineBinding>>>,
-    /// What was declared as preferred together with `declared`. It is read and written
-    /// only while that is locked.
-    preferred: RwLock<Vec<String>>,
+    /// What was declared about voice routing together with `declared`. Read and
+    /// written only while `declared` is locked so both reflect the same update.
+    voice_message: RwLock<VoiceMessageDeclaration>,
     local_speech: Option<Arc<LocalSpeech>>,
     unsupported: tokio::sync::Mutex<bool>,
     /// The verified trust id the rows were last read for.
@@ -214,7 +247,7 @@ impl EngineSets {
             publisher,
             inventory: VaultInventory::default(),
             declared: Arc::default(),
-            preferred: RwLock::default(),
+            voice_message: RwLock::default(),
             local_speech: None,
             unsupported: tokio::sync::Mutex::new(false),
             read_for: Mutex::default(),
@@ -263,18 +296,28 @@ impl EngineSets {
     fn accept(&self, snapshot: &EngineSetSnapshot) -> Result<(), Refusal> {
         let unavailable = || internal_error("declared facts unavailable");
         let mut declared = self.declared.write().map_err(|_| unavailable())?;
-        let mut preferred = self.preferred.write().map_err(|_| unavailable())?;
+        let mut voice_message = self.voice_message.write().map_err(|_| unavailable())?;
         declared.clone_from(&snapshot.runnable);
-        preferred.clone_from(&snapshot.preferred);
+        voice_message.preferred.clone_from(&snapshot.preferred);
+        voice_message.online_model = snapshot.online_voice_model;
         Ok(())
     }
 
     /// What the daemon has accepted.
     pub(super) fn declared_catalog(&self) -> Result<EngineCatalog, Refusal> {
+        self.declared_routing().map(|(catalog, _)| catalog)
+    }
+
+    pub(super) fn declared_routing(
+        &self,
+    ) -> Result<(EngineCatalog, Option<OnlineVoiceModel>), Refusal> {
         let unavailable = || internal_error("declared facts unavailable");
         let declared = self.declared.read().map_err(|_| unavailable())?;
-        let preferred = self.preferred.read().map_err(|_| unavailable())?;
-        Ok(catalog_of(&declared, &preferred))
+        let voice_message = self.voice_message.read().map_err(|_| unavailable())?;
+        Ok((
+            catalog_of(&declared, &voice_message.preferred),
+            voice_message.online_model,
+        ))
     }
 
     /// Declares what [`Self::initialize`] found, for a module that registered without
@@ -477,8 +520,9 @@ impl EngineSets {
             }
         }
         let Offer {
+            model,
             engines,
-            preferred,
+            mut preferred,
             missing,
         } = self
             .local_speech
@@ -498,12 +542,32 @@ impl EngineSets {
             }
         }
         unavailable.extend(missing);
+        preferred.retain(|model| {
+            runnable.iter().any(|binding| {
+                binding.engine.local
+                    && binding.engine.kind == Kind::Transcribe
+                    && binding.engine.model == *model
+            })
+        });
+        let (picked, online_voice_model) = match model {
+            VoiceMessageModel::Online(model) => (Some(model.route()), Some(model)),
+            VoiceMessageModel::Local(model) => (Some(model.route()), None),
+            _ => (None, None),
+        };
+        let voice_message_unavailable = picked.and_then(|route| {
+            unavailable
+                .iter()
+                .find(|(engine, _)| engine == route)
+                .cloned()
+        });
         unpriced.sort_by(|a, b| {
             (&a.provider, &a.model, &a.billing_unit).cmp(&(&b.provider, &b.model, &b.billing_unit))
         });
         Ok(EngineSetSnapshot {
             runnable,
             preferred,
+            online_voice_model,
+            voice_message_unavailable,
             unpriced,
             unavailable,
             switched_off: switches,
@@ -519,12 +583,18 @@ impl EngineSets {
         let changed = {
             let unavailable = || internal_error("declared facts unavailable");
             let declared = self.declared.read().map_err(|_| unavailable())?;
-            let preferred = self.preferred.read().map_err(|_| unavailable())?;
-            *declared != snapshot.runnable || *preferred != snapshot.preferred
+            let voice_message = self.voice_message.read().map_err(|_| unavailable())?;
+            *declared != snapshot.runnable
+                || voice_message.preferred != snapshot.preferred
+                || voice_message.online_model != snapshot.online_voice_model
         };
         if !*unsupported && (changed || self.publisher.unannounced()) {
             let catalog = catalog_of(&snapshot.runnable, &snapshot.preferred);
-            match self.publisher.publish(&catalog).await {
+            match self
+                .publisher
+                .publish(&catalog, snapshot.online_voice_model)
+                .await
+            {
                 PublishResult::Accepted => self.accept(&snapshot)?,
                 PublishResult::NotSupported => *unsupported = true,
                 PublishResult::Retry => {}

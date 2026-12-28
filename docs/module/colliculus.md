@@ -4,7 +4,7 @@ Voice and Media turns speech into text, and text into speech, images and video. 
 
 ## What it does
 
-- **Voice messages.** When you record a voice message in the phone app, your computer has it transcribed. By default, a speech model on the computer does it if you've installed one and it's fast enough there. That's free, needs no key, and neither the recording nor the text leaves the computer. Otherwise a cloud speech engine does it. When the engine takes names, it gets those of your Fonsos, projects and modules, so they come out spelled right; a cloud engine gets them only if your privacy settings allow it. If you choose to keep audio on your devices and have no such model, the phone transcribes the message itself instead.
+- **Voice messages.** When you record a voice message, Voice and Media turns it into text. By default, Qwen3-ASR does it on your computer if it's installed and fast enough; otherwise a cloud speech engine does it. Use [Voice message model](#voice_message_model) to pick a specific model on your computer or online. When the engine takes names, it gets those of your Fonsos, projects and modules, so they come out spelled right; a cloud engine gets them only if your privacy settings allow it. If audio must stay on your devices and no model on your computer can take it, the app uses its own recognizer if it has one.
 - **Live dictation.** It writes down what you say while you speak, a few words at a time, for apps on the same computer. If you choose to keep live dictation on your devices, it isn't available; your computer's own dictation still works.
 - **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes (on Google Gemini Live Duplex 1, when you ask for it). When you hang up, the Fonso gets a transcript of the call. With it comes a card in the chat that opens the conversation, and the card stays as long as the chat. If a long call doesn't fit, the card shows the end of the conversation, and the Fonso gets the same part.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
@@ -47,17 +47,17 @@ ck synapse models download parakeet-tdt-0.6b-v3
 ```
 
 - **Qwen3-ASR** (`qwen3-asr-1.7b`) is the default. It takes up to 30 names of your Fonsos, projects and modules while transcribing, so it gets names right more often. If a recording is in a language that it doesn't know, it says so, and the app can use another engine.
-- **Parakeet** (`parakeet-tdt-0.6b-v3`) knows more European languages. With Parakeet, Voice and Media compares the finished text with your names to fix likely misspellings. Parakeet doesn't notice a language that it doesn't know, and writes nonsense then. So Voice and Media uses it only if you choose it under `/local_speech_model`, even if it's installed. If Qwen3-ASR is installed too, it stands by.
+- **Parakeet** (`parakeet-tdt-0.6b-v3`) knows more European languages. With Parakeet, Voice and Media compares the finished text with your names to fix likely misspellings. Parakeet doesn't notice a language that it doesn't know, and writes nonsense then. Installing it isn't enough: pick it under **Voice message model**. If Qwen3-ASR is installed too, it stands by.
 
 The page of the Local AI Engine lists the languages, the sizes and the memory that each model needs.
 
-Voice and Media notices a new model by itself within a minute. It uses the model first for voice messages once the Local AI Engine has measured that it needs at most 15 seconds for a minute of sound on your computer. A slower model is still offered, but a cloud engine goes first. If the model can't do a recording, for example because the graphics memory is full, the app can use another engine instead.
+Voice and Media notices a new model by itself within a minute. **Automatic** uses Qwen3-ASR first once the Local AI Engine has measured that it needs at most 15 seconds for a minute of sound on your computer. If you pick a model on your computer, Voice and Media puts it first even when it's slower or no speed has been measured. Running a model on your computer is free, needs no key, and doesn't send the recording to a provider. If the model can't take a recording, for example because graphics memory is full, another model can take over.
 
 ## Features
 
 - **On every computer** (Windows, macOS and Linux): voice message transcription, live dictation for local apps, call keys and call handling, speech, image and video jobs.
 - **On the phone:** voice messages and calls, through the phone app.
-- **Engines:** chosen per job by AI Model Routing, by quality and price. Voice messages use the speech model on your computer first, unless you choose otherwise under `/voice_message_order`, and after that the best-graded speech engine your keys allow. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 or Google Gemini Live Duplex 1 instead.
+- **Engines:** chosen per job by AI Model Routing, by quality and price unless a setting names a model to try first. Voice messages use **Voice message model**. Dictation uses OpenAI's realtime models. Calls with a Fonso use OpenAI GPT-Live 1.2 by default; you can choose Google Gemini Live 1 or Google Gemini Live Duplex 1 instead.
 - **Media for your Fonsos:** a Fonso can make images, videos and speech, and transcribe audio files, for its own work. Using `media` with the `models` action, it lists the models that your keys allow for that kind and the speech models on your computer, with each model's limits and estimated cost, and picks one; AI Model Routing only chooses which of your keys pays. The `generate` action returns a task id, and the Fonso is notified when the task finishes or fails. Results are saved as the Fonso's artifacts, which it can show you in chat or attach to an ask. The `status` and `cancel` actions check a task or stop it. This tool is for Fonsos, not for workers they delegate to.
   When `models` reports a provider under `unusable_keys`, sign in again or replace that provider's key in Credential Vault.
 - **Your approval for media spending:** Spending Tracker decides whether each Fonso request that costs money starts at once or asks you first. A transcript made on your computer costs nothing and starts at once. With no rule set, every request that costs money asks: you get an approval card with the provider, the model and the estimated cost. You can instead give an allowance for one kind of media or for all of them, for one Fonso, a project, a workspace or everywhere, either recurring or as a one-off amount. A request still waiting for your answer after 24 hours is refused, and nothing is spent.
@@ -101,7 +101,7 @@ The privacy choice for voice messages and audio a Fonso transcribes. If you set 
 
 ### `/privacy/transcribe/media`
 
-Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices: Voice and Media refuses to send it to a cloud engine, whichever app asks. A speech model on your computer can still transcribe it. Without one, the phone transcribes voice messages itself. This choice stands above `/voice_message_order`. A job that was still waiting when you changed the setting fails without being sent.
+Where audio for voice messages and Fonso transcripts may go. `remote_allowed` (default) lets a cloud engine transcribe it. `local_only` keeps the audio on your devices: Voice and Media refuses to send it to a cloud engine, whichever app asks. A speech model on your computer can still transcribe it. Without one, the app transcribes voice messages itself if it has a recognizer. **Voice message model** cannot override this privacy setting. A job that was still waiting when you changed the setting fails without being sent.
 
 ### `/privacy/transcribe/bias_remote`
 
@@ -153,13 +153,26 @@ Choose the voice you hear on calls with a Fonso when the call model is Google Ge
 
 Choose the voice you hear on calls with a Fonso when the call model is OpenAI GPT-Live 1.2. This picker only appears for that model. It offers Marin (`marin`, the default) and the 38 voices in OpenAI's GPT-Live voice table, each titled by name, language and regional accent.
 
-### `/voice_message_order`
+### `/voice_message_model`
 
-Where voice messages are transcribed first. `local_first` (default, "On this computer first") uses the speech model on your computer while it's installed and fast enough, and a cloud engine otherwise. `online_first` ("Online first") uses a cloud engine first. The setting counts at once, without a restart.
+**Voice message model** chooses which model turns your voice messages into text. The change counts at once, without a restart.
 
-### `/local_speech_model`
+| Choice | Value in the settings file | Tried first |
+| --- | --- | --- |
+| Automatic | `automatic` (default) | Qwen3-ASR when ready and fast enough on your computer. Otherwise, AI Model Routing chooses among the available engines. |
+| Qwen3-ASR (on this computer) | `local/qwen3-asr-1.7b` | Qwen3-ASR, even if it's slow or its speed isn't known. |
+| Parakeet (on this computer) | `local/parakeet-tdt-0.6b-v3` | Parakeet, even if it's slow or its speed isn't known. Qwen3-ASR stands by. |
+| Google Gemini 4 Hydrogen | `google/gemini-4-hydrogen` | Google Gemini 4 Hydrogen |
+| Google Gemini 3.5 Transcribe | `google/gemini-3.5-transcribe` | Google Gemini 3.5 Transcribe |
+| OpenAI GPT Transcribe | `openai/gpt-transcribe` | OpenAI GPT Transcribe |
+| Deepgram Nova-3 | `deepgram/nova-3` | Deepgram Nova-3 |
+| AssemblyAI STT 3.7 | `assemblyai/assemblyai-stt-3-7` | AssemblyAI STT 3.7 |
+| Speechmatics Enhanced | `speechmatics/enhanced` | Speechmatics Enhanced |
+| Rev AI Machine Transcription | `revai/machine` | Rev AI Machine Transcription |
 
-The speech model that transcribes on your computer: `qwen3-asr-1.7b` (Qwen3-ASR, the default) or `parakeet-tdt-0.6b-v3` (Parakeet). It's used only once it's installed; see [Transcribe on this computer](#transcribe-on-this-computer). Parakeet doesn't notice a language that it doesn't know, and writes nonsense then. The setting counts at once, without a restart.
+If the online model you picked can't take a recording, AI Model Routing tries Qwen3-ASR, then the other online models in the order above, then the app's own recognizer if it has one. Only engines that are available and allowed by your [audio privacy setting](#privacytranscribemedia) can take the recording. Run `ck health colliculus --verbose` to see why a model you picked isn't available.
+
+If you find `voice_message_order` or `local_speech_model` in your settings file, they still count as long as `voice_message_model` isn't set.
 
 The tuning settings below show at the expert level.
 
@@ -219,8 +232,8 @@ Voice and Media has no `ck` commands of its own. To check on it:
     - If you went back to the older version on purpose, put back the copy of `media.sqlite` that was made before the update. Run `ck module stop colliculus`, rename `media.sqlite` in Voice and Media's data folder, together with `media.sqlite-journal` if that file is there, put the copy in its place, and run `ck module start colliculus`. Put back only that file. Leave `media.sqlite.usage-high-water` as it is, because it shows Voice and Media that the store is an older copy. Jobs, results and costs from after the update aren't in the copy.
   - **The data folder or store can be read by other accounts (Linux and macOS):** choose Fix it beside the finding on the doctor page, or run `ck doctor --fix` and follow the instructions. The fix makes them readable only by you.
 - **Voice messages are transcribed on the phone, not by your computer or a cloud engine:** no speech engine is available. Install a speech model on your computer (`ck synapse models download qwen3-asr-1.7b`), or check that Credential Vault holds an OpenAI or a Google key and that `/privacy/transcribe/media` isn't `local_only`.
-- **Voice messages still go to a cloud engine although a speech model is installed:** `ck health colliculus --verbose` names the chosen model with the reason if it can't be used. If it isn't named there, it's too slow on this computer or its speed isn't known yet, or `/voice_message_order` is `online_first`.
-- **A transcript made on this computer is nonsense:** Parakeet doesn't know the language. Choose Qwen3-ASR under `/local_speech_model`, or `online_first` under `/voice_message_order`.
+- **Voice messages still go to a cloud engine although a speech model is installed:** Check **Voice message model**. Automatic only puts Qwen3-ASR first if it's fast enough. If you picked a specific model and it can't be used, `ck health colliculus --verbose` gives the reason.
+- **A transcript made on this computer is nonsense:** Parakeet may not know the language. Pick Qwen3-ASR or an online model under **Voice message model**.
 - **Dictation, a call or a job is refused with `privacy_local_only`:** you chose to keep that kind of media on your devices, and only a cloud engine could handle it. Change the choice under Privacy if you want to use a cloud engine.
 - **"Can't take calls right now":** the Fonso's host program can't answer side questions yet, or the Fonso hasn't replied since it restarted. Try again after it has replied once.
 - **Every provider is unavailable:** check your internet connection and, if you use one, the proxy, because Voice and Media never goes around a proxy that doesn't answer. If the proxy is at fault, a Fonso's failed task says so, and `ck module logs colliculus` shows the reason.

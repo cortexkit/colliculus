@@ -5,7 +5,7 @@ use super::{canonical_exchanges, check_drift, configure_subject, submit, Route, 
 use crate::harness::Harness;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_module::{
-    config::{LocalSpeechModel, LocalSpeechSettings, VoiceMessageOrder},
+    config::{LocalSpeechModel, VoiceMessageModel},
     describe::EngineCatalog,
     peers::{
         fake::{LocalAiFake, LocalJob},
@@ -36,10 +36,7 @@ impl Subject {
         let harness = Harness::new().await.unwrap();
         let fake = Arc::new(LocalAiFake::default());
         let speech = fake.client();
-        speech.configure(LocalSpeechSettings {
-            order: VoiceMessageOrder::LocalFirst,
-            model: LocalSpeechModel::Qwen3Asr,
-        });
+        speech.configure(VoiceMessageModel::Automatic);
         *harness.fixtures.local_speech.write().unwrap() = Some(speech.clone());
         Self {
             harness,
@@ -76,10 +73,9 @@ impl Subject {
             json!({"unchanged":true,"version":local_pack["version"]})
         );
 
-        self.speech.configure(LocalSpeechSettings {
-            order: VoiceMessageOrder::OnlineFirst,
-            model: LocalSpeechModel::Qwen3Asr,
-        });
+        self.speech.configure(VoiceMessageModel::LegacyOnlineFirst(
+            LocalSpeechModel::Qwen3Asr,
+        ));
         let online = ask("context_for_agent_online_first", conditional.clone()).await;
         let online_pack = &online["answer"]["result"];
         assert_eq!(
@@ -90,14 +86,14 @@ impl Subject {
         assert_eq!(online_pack["terms"], local_pack["terms"]);
         assert_eq!(online_pack["built_at_ms"], local_pack["built_at_ms"]);
         conditional["if_version"] = online_pack["version"].clone();
+        // A named online model tells the app the same order as the legacy setting.
+        self.speech
+            .configure(serde_json::from_value(json!("google/gemini-4-hydrogen")).unwrap());
         assert_eq!(
             ask("online_unchanged", conditional).await["answer"]["result"],
             json!({"unchanged":true,"version":online_pack["version"]})
         );
-        self.speech.configure(LocalSpeechSettings {
-            order: VoiceMessageOrder::LocalFirst,
-            model: LocalSpeechModel::Qwen3Asr,
-        });
+        self.speech.configure(VoiceMessageModel::Automatic);
         [local, online]
     }
 

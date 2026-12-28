@@ -158,6 +158,7 @@ pub(super) async fn startup(started_ms: u64) -> Result<(), Refusal> {
         &EngineCatalog::from_engines(Vec::new()),
         super::IMAGE_TOOLS_ENABLED,
         config::DEFAULT_CALL_MODEL,
+        None,
     )?;
     let module_id =
         std::env::var("SUBC_MODULE_ID").map_err(|_| internal_error("missing launch module id"))?;
@@ -592,7 +593,7 @@ impl ModuleHandler for ManagedHandler {
             })
             .await?;
         if let Some(running) = registration.applied.get() {
-            running.local_speech.configure(config.local_speech());
+            running.local_speech.configure(config.voice_message_model());
         }
         Ok(())
     }

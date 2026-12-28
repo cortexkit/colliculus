@@ -20,11 +20,17 @@ const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
 /// Only stops a test that would hang. No test compares a time with it.
 const HANG: Duration = Duration::from_secs(24 * 3_600);
 
-fn settings(order: VoiceMessageOrder, model: LocalSpeechModel) -> LocalSpeechSettings {
-    LocalSpeechSettings { order, model }
+fn settings(order: VoiceMessageOrder, model: LocalSpeechModel) -> VoiceMessageModel {
+    match (order, model) {
+        (VoiceMessageOrder::OnlineFirst, model) => VoiceMessageModel::LegacyOnlineFirst(model),
+        (VoiceMessageOrder::LocalFirst, LocalSpeechModel::Parakeet) => {
+            VoiceMessageModel::Local(model)
+        }
+        _ => VoiceMessageModel::Automatic,
+    }
 }
 
-fn local_first(model: LocalSpeechModel) -> LocalSpeechSettings {
+fn local_first(model: LocalSpeechModel) -> VoiceMessageModel {
     settings(VoiceMessageOrder::LocalFirst, model)
 }
 
@@ -102,6 +108,21 @@ async fn a_model_is_preferred_only_once_it_is_known_to_be_fast_enough() {
         speech.refresh().await;
         assert_eq!(models(&speech.offer()), [QWEN]);
         assert_eq!(speech.offer().preferred, preferred, "{speed:?}");
+    }
+}
+
+#[tokio::test]
+async fn explicitly_picked_local_models_are_preferred_even_when_slow_or_unmeasured() {
+    for speed in [None, Some(15.1)] {
+        let fake = Arc::new(LocalAiFake::default());
+        fake.install(QWEN, speed);
+        fake.install(PARAKEET, speed);
+        let speech = fake.client();
+        speech.refresh().await;
+        for model in LocalSpeechModel::ALL {
+            speech.configure(VoiceMessageModel::Local(model));
+            assert_eq!(speech.offer().preferred, [model.id()]);
+        }
     }
 }
 

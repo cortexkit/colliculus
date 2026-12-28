@@ -164,7 +164,7 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
         // The update replaces the whole map, so it must carry the routing names too.
         "routing/v1":super::expected_consumer_slot(),
     }});
-    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
+    let (result, ()) = tokio::join!(publisher.publish(&catalog, None), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(update.header.ty, FrameType::Request);
         assert_eq!(update.header.channel, 0);
@@ -182,7 +182,7 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
         .await;
     });
     assert_eq!(result, PublishResult::Retry);
-    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
+    let (result, ()) = tokio::join!(publisher.publish(&catalog, None), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(
             serde_json::from_slice::<Value>(&update.body).unwrap(),
@@ -202,7 +202,7 @@ async fn live_sdk_publisher_sends_full_map_and_retries_daemon_rejection() {
     serving.await.unwrap().unwrap();
     assert_eq!(
         publisher
-            .publish(&EngineCatalog::from_engines(vec![]))
+            .publish(&EngineCatalog::from_engines(vec![]), None)
             .await,
         PublishResult::Retry
     );
@@ -255,7 +255,7 @@ async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
 
     let publisher = LivePublisher::default();
     publisher.set_handle(handle);
-    let (result, ()) = tokio::join!(publisher.publish(&catalog), async {
+    let (result, ()) = tokio::join!(publisher.publish(&catalog, None), async {
         let update = read_frame(&mut stream).await;
         assert_eq!(update.header.ty, FrameType::Request);
         assert_eq!(update.header.channel, 0);
@@ -265,6 +265,38 @@ async fn fully_keyed_and_priced_role_declarations_fit_daemon_budget() {
         check_budget("catalog.update_role_declarations", updated);
         validate_role_declarations_value(Some(updated)).unwrap();
         assert_eq!(updated, declarations);
+        write_frame(
+            &mut stream,
+            FrameType::Response,
+            0,
+            update.header.corr,
+            json!({"op":"catalog.update_role_declarations"}),
+        )
+        .await;
+    });
+    assert_eq!(result, PublishResult::Accepted);
+    let online = crate::config::ONLINE_VOICE_MODELS[0].0;
+    let online_catalog = EngineCatalog::from_engines(
+        catalog
+            .facts
+            .engines
+            .into_iter()
+            .filter(|engine| !engine.local || engine.model == "qwen3-asr-1.7b")
+            .collect(),
+    );
+    let (result, ()) = tokio::join!(publisher.publish(&online_catalog, Some(online)), async {
+        let update = read_frame(&mut stream).await;
+        assert_eq!(update.header.ty, FrameType::Request);
+        let body: Value = serde_json::from_slice(&update.body).unwrap();
+        assert_eq!(body["op"], "catalog.update_role_declarations");
+        let updated = &body["role_declarations"];
+        check_budget("online voice message model update", updated);
+        validate_role_declarations_value(Some(updated)).unwrap();
+        assert_eq!(updated["media-provider/v1"]["preferred"], json!([]));
+        assert_eq!(
+            updated["routing/v1"]["consumers"][0]["ladder"][0],
+            online.route()
+        );
         write_frame(
             &mut stream,
             FrameType::Response,
@@ -427,7 +459,7 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
     }
     if advertised {
         let one = EngineCatalog::from_engines(vec![crate::describe::engines()[0].clone()]);
-        let (result, ()) = tokio::join!(publisher.publish(&one), async {
+        let (result, ()) = tokio::join!(publisher.publish(&one, None), async {
             let frame = read_frame(&mut stream).await;
             let body: Value = serde_json::from_slice(&frame.body).unwrap();
             assert_eq!(
@@ -452,7 +484,7 @@ async fn managed_call_model_start(scenario: CallModelUpdate) {
     } else {
         assert_eq!(
             publisher
-                .publish(&EngineCatalog::from_engines(vec![]))
+                .publish(&EngineCatalog::from_engines(vec![]), None)
                 .await,
             PublishResult::NotSupported
         );
@@ -488,7 +520,7 @@ async fn live_sdk_publisher_sends_nothing_without_hello_ack_operation() {
     let (publisher, mut stream, serving) = live_publisher(false).await;
     assert_eq!(
         publisher
-            .publish(&EngineCatalog::from_engines(vec![]))
+            .publish(&EngineCatalog::from_engines(vec![]), None)
             .await,
         PublishResult::NotSupported
     );

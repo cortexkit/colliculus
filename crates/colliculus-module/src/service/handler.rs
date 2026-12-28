@@ -497,10 +497,15 @@ impl Handler {
     }
 
     pub fn manifest(&self) -> Result<subc_protocol::manifest::ModuleManifest, Refusal> {
+        let (catalog, voice_message_model) = match self.0.sets.get() {
+            Some(sets) => sets.declared_routing()?,
+            None => (self.0.catalog.clone(), None),
+        };
         super::manifest::manifest_for(
-            &self.catalog()?,
+            &catalog,
             self.0.image_tools_enabled,
             &self.0.call_model,
+            voice_message_model,
         )
     }
 
@@ -1873,6 +1878,11 @@ impl ModuleHandler for Handler {
         // requiring an operator to inspect the store or logs.
         if let Some(snapshot) = &snapshot {
             detail.push_str(&format!("; {} engines declared", snapshot.runnable.len()));
+            if let Some((engine, reason)) = &snapshot.voice_message_unavailable {
+                detail.push_str(&format!(
+                    "; The voice message model you picked isn't available: {engine} ({reason})"
+                ));
+            }
             for (engine, reason) in &snapshot.unavailable {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
                 engine_switched_off |= *reason == super::sets::SWITCHED_OFF;

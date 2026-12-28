@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     catalog::{fake::RecordingCatalog, CatalogAnswer, CatalogEntry, CatalogError},
-    config::{Config, LocalSpeechModel, LocalSpeechSettings, VoiceMessageOrder},
+    config::{Config, LocalSpeechModel},
     peers::{
         bus::{wakes::Wake, BusSession, Delivery, Event},
         fake::{
@@ -339,6 +339,7 @@ struct Publisher {
     calls: Mutex<Vec<Vec<Engine>>>,
     /// The ordered `preferred` list of each declaration, empty if none go first.
     preferred: Mutex<Vec<serde_json::Value>>,
+    online_models: Mutex<Vec<Option<OnlineVoiceModel>>>,
     changed: watch::Sender<usize>,
     result: Mutex<PublishResult>,
     unannounced: std::sync::atomic::AtomicBool,
@@ -349,6 +350,7 @@ impl Default for Publisher {
         Self {
             calls: Mutex::default(),
             preferred: Mutex::default(),
+            online_models: Mutex::default(),
             changed: watch::channel(0).0,
             result: Mutex::new(PublishResult::Accepted),
             unannounced: Default::default(),
@@ -362,7 +364,12 @@ impl EngineSetPublisher for Publisher {
         self.unannounced.load(Ordering::Acquire)
     }
 
-    async fn publish(&self, catalog: &EngineCatalog) -> PublishResult {
+    async fn publish(
+        &self,
+        catalog: &EngineCatalog,
+        voice_message_model: Option<OnlineVoiceModel>,
+    ) -> PublishResult {
+        self.online_models.lock().unwrap().push(voice_message_model);
         self.preferred
             .lock()
             .unwrap()
@@ -453,10 +460,7 @@ impl Fixture {
         let mut f = Self::new();
         let fake = Arc::new(LocalAiFake::default());
         let speech = fake.client();
-        speech.configure(LocalSpeechSettings {
-            order: VoiceMessageOrder::LocalFirst,
-            model: LocalSpeechModel::Qwen3Asr,
-        });
+        speech.configure(VoiceMessageModel::Automatic);
         speech.refresh().await;
         f.sets = Arc::new(
             EngineSets::new(
@@ -1541,7 +1545,7 @@ async fn inventory_retry_without_another_notice_reaches_catalog_and_publisher() 
 async fn unsupported_publisher_reports_no_wire_support() {
     assert_eq!(
         UnsupportedPublisher
-            .publish(&EngineCatalog::default())
+            .publish(&EngineCatalog::default(), None)
             .await,
         PublishResult::NotSupported
     );
@@ -2092,10 +2096,7 @@ pub(in crate::service) async fn fully_declared_handler() -> (Handler, EngineCata
     fake.set_languages(qwen, "zh en yue ar de fr es pt id it ko ru th vi ja tr hi ms nl sv da fi pl cs fil fa el ro hu mk");
     fake.install(parakeet, Some(4.0));
     fake.install(qwen, Some(5.0));
-    speech.configure(LocalSpeechSettings {
-        order: VoiceMessageOrder::LocalFirst,
-        model: LocalSpeechModel::Parakeet,
-    });
+    speech.configure(VoiceMessageModel::Local(LocalSpeechModel::Parakeet));
     speech.refresh().await;
     Arc::get_mut(&mut f.sets).unwrap().local_speech = Some(speech);
 
@@ -2360,20 +2361,16 @@ async fn local_models_are_declared_and_preferred_as_they_come_and_go_without_any
     // Choosing another model changes the declaration without a restart.
     fake.install(PARAKEET, Some(3.0));
     speech.refresh().await;
-    speech.configure(LocalSpeechSettings {
-        order: VoiceMessageOrder::LocalFirst,
-        model: LocalSpeechModel::Parakeet,
-    });
+    speech.configure(VoiceMessageModel::Local(LocalSpeechModel::Parakeet));
     let both = [PARAKEET, QWEN];
     preferred_published(&f.publisher, &preferred(&both)).await;
     assert_eq!(
         models().await,
         (both.map(str::to_owned).to_vec(), preferred(&both))
     );
-    speech.configure(LocalSpeechSettings {
-        order: VoiceMessageOrder::OnlineFirst,
-        model: LocalSpeechModel::Parakeet,
-    });
+    speech.configure(VoiceMessageModel::LegacyOnlineFirst(
+        LocalSpeechModel::Parakeet,
+    ));
     preferred_published(&f.publisher, &preferred(&[])).await;
     assert_eq!(
         models().await,
@@ -2415,4 +2412,117 @@ async fn health_names_a_missing_local_model_without_calling_it_a_fault() {
     fake.set_presence(crate::peers::local_speech::Presence::Absent);
     speech.refresh().await;
     assert!(!handler.health().await.detail.unwrap().contains("local/"));
+}
+
+fn choose_voice_message_model(route: &str) -> VoiceMessageModel {
+    Config::from_document(&json!({"voice_message_model": route}))
+        .unwrap()
+        .voice_message_model()
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_message_model_change_redeclares_only_on_a_changed_ladder_or_preference() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    fake.install(QWEN, None);
+    speech.refresh().await;
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    let mut updates = f.publisher.changed.subscribe();
+    let running = tokio::spawn({
+        let sets = f.sets.clone();
+        async move { sets.run().await }
+    });
+    for (index, route) in [
+        "google/gemini-4-hydrogen",
+        "openai/gpt-transcribe",
+        "automatic",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let model = choose_voice_message_model(route);
+        speech.configure(model);
+        tokio::time::timeout(std::time::Duration::from_secs(2), updates.changed())
+            .await
+            .expect("settings did not wake the declaration")
+            .unwrap();
+        assert_eq!(*updates.borrow_and_update(), index + 1);
+        let online = match model {
+            VoiceMessageModel::Online(model) => Some(model),
+            _ => None,
+        };
+        assert_eq!(f.publisher.online_models.lock().unwrap()[index], online);
+        assert_eq!(f.publisher.preferred.lock().unwrap()[index], preferred(&[]));
+        let manifest = handler.manifest().unwrap();
+        let routing = &manifest.role_declarations["routing/v1"];
+        let consumer = &routing["consumers"][0];
+        if let Some(model) = online {
+            assert!(consumer["ladder"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(model.route())));
+        } else {
+            assert!(consumer.get("ladder").is_none());
+        }
+        speech.configure(model);
+        f.sets.recompute().await.unwrap();
+        assert_eq!(*updates.borrow(), index + 1);
+    }
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn health_names_the_picked_voice_message_model_and_why_it_is_unavailable() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    handler.recover().await.unwrap();
+    fake.set_presence(crate::peers::local_speech::Presence::Absent);
+    speech.refresh().await;
+    for (route, reason) in [
+        ("google/gemini-4-hydrogen", NO_ACTIVE_KEY),
+        (
+            "local/parakeet-tdt-0.6b-v3",
+            "not installed on this computer",
+        ),
+    ] {
+        speech.configure(choose_voice_message_model(route));
+        let report = handler.health().await;
+        assert_eq!(report.status, subc_client_rs::HealthStatus::Ok);
+        let detail = report.detail.unwrap();
+        assert!(
+            detail.contains(&format!(
+                "The voice message model you picked isn't available: {route} ({reason})"
+            )),
+            "{detail}"
+        );
+    }
+    speech.configure(VoiceMessageModel::Automatic);
+    assert!(!handler
+        .health()
+        .await
+        .detail
+        .unwrap()
+        .contains("The voice message model you picked"));
+
+    let google = f
+        .rows
+        .iter()
+        .find(|row| row.engine.model == "gemini-4-hydrogen")
+        .unwrap();
+    f.keys(vec![key("google")]);
+    let mut unpriced = priced(google);
+    let CatalogValue::Entry(entry) = &mut unpriced.value else {
+        unreachable!()
+    };
+    entry.price_states.clear();
+    f.source.set("google", "gemini-4-hydrogen", unpriced);
+    speech.configure(choose_voice_message_model("google/gemini-4-hydrogen"));
+    f.sets.initialize().await.unwrap();
+    let report = handler.health().await;
+    assert_eq!(report.status, subc_client_rs::HealthStatus::Ok);
+    assert!(report.detail.unwrap().contains(&format!(
+        "The voice message model you picked isn't available: google/gemini-4-hydrogen ({UNPRICED})"
+    )));
 }

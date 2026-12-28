@@ -1,6 +1,6 @@
 use super::{
-    LocalSpeechModel, DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GEMINI_DUPLEX_CALL_MODEL,
-    GPT_LIVE_CALL_MODEL,
+    LocalSpeechModel, AUTOMATIC, DEFAULT_CALL_MODEL, GEMINI_CALL_MODEL, GEMINI_DUPLEX_CALL_MODEL,
+    GPT_LIVE_CALL_MODEL, ONLINE_VOICE_MODELS,
 };
 use colliculus_engines::{gemini_live, openai_live};
 use serde_json::{json, Value};
@@ -26,6 +26,8 @@ pub(super) fn document() -> Value {
                 "type": "object",
                 "title": "Privacy",
                 "x-ck-level": "simple",
+                "x-ck-section": "Privacy",
+                "x-ck-order": 200,
                 "unevaluatedProperties": false,
                 "properties": {
                     "transcribe": with_safety_levels(speech_privacy_rule(
@@ -59,27 +61,28 @@ pub(super) fn document() -> Value {
                     ),
                 },
             },
-            "call_model": picker("Call model", "The model you talk with on calls with a Fonso.", DEFAULT_CALL_MODEL, &[
+            "call_model": in_section("Calls", 10, picker("Call model", "The model you talk with on calls with a Fonso.", DEFAULT_CALL_MODEL, &[
                 (GPT_LIVE_CALL_MODEL, "OpenAI GPT-Live 1.2"),
                 (GEMINI_CALL_MODEL, "Google Gemini Live 1"),
                 (GEMINI_DUPLEX_CALL_MODEL, "Google Gemini Live Duplex 1"),
-            ]),
-            "call_voice_gemini": voice_picker(
+            ])),
+            "call_voice_gemini": in_section("Calls", 11, voice_picker(
                 gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_CALL_MODEL,
-            ),
-            "call_voice_gemini_duplex": voice_picker(
+            )),
+            "call_voice_gemini_duplex": in_section("Calls", 12, voice_picker(
                 gemini_live::DEFAULT_VOICE, gemini_live::CALL_VOICES, GEMINI_DUPLEX_CALL_MODEL,
-            ),
-            "call_voice_gpt_live": voice_picker(
+            )),
+            "call_voice_gpt_live": in_section("Calls", 13, voice_picker(
                 openai_live::DEFAULT_VOICE, openai_live::CALL_VOICES, GPT_LIVE_CALL_MODEL,
-            ),
-            "voice_message_order": live(picker(
+            )),
+            "voice_message_model": in_section("Voice messages", 100, live(voice_message_picker())),
+            "voice_message_order": in_section("Voice messages", 101, hidden(live(picker(
                 "Voice messages",
                 "Choose whether a voice message is turned into text on this computer first, which is free and keeps the recording here, or by an online service first.",
                 "local_first",
                 &[("local_first", "On this computer first"), ("online_first", "Online first")],
-            )),
-            "local_speech_model": live(picker(
+            )))),
+            "local_speech_model": in_section("Voice messages", 102, hidden(live(picker(
                 "Speech model on this computer",
                 "Choose the model that turns speech into text on this computer. Qwen3-ASR gets names right more often and notices languages it doesn't know. With Parakeet, Voice and Media compares the finished text with your names.",
                 LocalSpeechModel::Qwen3Asr.id(),
@@ -87,11 +90,13 @@ pub(super) fn document() -> Value {
                     (LocalSpeechModel::Qwen3Asr.id(), "Qwen3-ASR"),
                     (LocalSpeechModel::Parakeet.id(), "Parakeet"),
                 ],
-            )),
+            )))),
             "provider_rate_per_min": {
                 "type": "object", "default": {}, "unevaluatedProperties": false,
                 "title": "Provider request caps",
                 "x-ck-level": "expert",
+                "x-ck-section": "Limits",
+                "x-ck-order": 308,
                 "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
                 "patternProperties": {(IDENTIFIER): {
                     "type": "integer", "minimum": 1, "maximum": MAX_INTEGER, "x-ck-required": false,
@@ -99,14 +104,14 @@ pub(super) fn document() -> Value {
                     "description": "The cap on requests per minute for this provider.",
                 }},
             },
-            "transcribe_concurrency": integer(2, 1, "Transcriptions at once", "Set how many transcription jobs can run at once."),
-            "realtime_concurrency": integer(4, 1, "Calls and dictation at once", "Set how many calls and live dictation sessions can run at once, together."),
-            "queue_depth": integer(32, 1, "Queue size", "Set how many jobs can wait."),
-            "queue_full_retry_ms": integer(5000, 0, "Retry wait when queue is full", "Set how long callers are told to wait when the queue is full, in milliseconds."),
-            "interactive_max_s": integer(120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
-            "vendor_timeout_s": integer(300, 0, "Provider timeout", "Set how long a provider request may take, in seconds. Videos, most images and long recordings have their own, longer limits."),
-            "renewal_retry_ms": integer(5000, 0, "Renewal retry wait", "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250."),
-            "pack_max_bytes": integer(65536, 0, "Spelling hints size limit", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
+            "transcribe_concurrency": integer(300, 2, 1, "Transcriptions at once", "Set how many transcription jobs can run at once."),
+            "realtime_concurrency": integer(301, 4, 1, "Calls and dictation at once", "Set how many calls and live dictation sessions can run at once, together."),
+            "queue_depth": integer(302, 32, 1, "Queue size", "Set how many jobs can wait."),
+            "queue_full_retry_ms": integer(303, 5000, 0, "Retry wait when queue is full", "Set how long callers are told to wait when the queue is full, in milliseconds."),
+            "interactive_max_s": integer(304, 120, 0, "Short recording limit", "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up."),
+            "vendor_timeout_s": integer(305, 300, 0, "Provider timeout", "Set how long a provider request may take, in seconds. Videos, most images and long recordings have their own, longer limits."),
+            "renewal_retry_ms": integer(306, 5000, 0, "Renewal retry wait", "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250."),
+            "pack_max_bytes": integer(307, 65536, 0, "Spelling hints size limit", "Set how many bytes of Fonso, project and module names can go with a recording to help spelling."),
         },
     });
     let mut images = optional_media_privacy_rule(
@@ -116,6 +121,18 @@ pub(super) fn document() -> Value {
     );
     images["properties"]["media"]["title"] = json!("Images");
     document["properties"]["privacy"]["properties"]["image"] = images;
+    let privacy = &mut document["properties"]["privacy"];
+    order_privacy_rule(
+        &mut privacy["patternProperties"]["^(synthesize|video|realtime)$"],
+        240,
+    );
+    for (kind, order) in [
+        ("transcribe", 210),
+        ("stream_transcribe", 220),
+        ("image", 230),
+    ] {
+        order_privacy_rule(&mut privacy["properties"][kind], order);
+    }
     for setting in document["properties"]
         .as_object_mut()
         .expect("the settings are an object")
@@ -134,6 +151,56 @@ fn live(mut setting: Value) -> Value {
     setting
 }
 
+fn hidden(mut setting: Value) -> Value {
+    setting["x-ck-hidden"] = json!(true);
+    setting
+}
+
+fn in_section(section: &str, order: u16, mut setting: Value) -> Value {
+    set_section(section, order, &mut setting);
+    setting
+}
+
+fn set_section(section: &str, order: u16, setting: &mut Value) {
+    setting["x-ck-section"] = json!(section);
+    setting["x-ck-order"] = json!(order);
+}
+
+fn order_privacy_rule(rule: &mut Value, order: u16) {
+    set_section("Privacy", order, rule);
+    set_section("Privacy", order + 1, &mut rule["properties"]["media"]);
+    if let Some(bias) = rule["properties"].get_mut("bias_remote") {
+        set_section("Privacy", order + 2, bias);
+    }
+}
+
+fn voice_message_picker() -> Value {
+    let choices: Vec<_> = [
+        (AUTOMATIC, "Automatic"),
+        (
+            LocalSpeechModel::Qwen3Asr.route(),
+            "Qwen3-ASR (on this computer)",
+        ),
+        (
+            LocalSpeechModel::Parakeet.route(),
+            "Parakeet (on this computer)",
+        ),
+    ]
+    .into_iter()
+    .chain(
+        ONLINE_VOICE_MODELS
+            .iter()
+            .map(|(model, title)| (model.route(), *title)),
+    )
+    .collect();
+    picker(
+        "Voice message model",
+        "Turns your voice messages into text. If it can't take a recording, another model does.",
+        AUTOMATIC,
+        &choices,
+    )
+}
+
 fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)]) -> Value {
     let choices: Vec<_> = choices
         .iter()
@@ -146,8 +213,7 @@ fn picker(title: &str, description: &str, default: &str, choices: &[(&str, &str)
 /// Each call model has its own key and remembers its own voice, also when two
 /// models offer the same voices: the hint that shows a row can name one value
 /// only. A person sees one "Call voice" row, because only the chosen model's
-/// picker shows. The settings page orders rows by key, so the shared `call_voice_`
-/// prefix keeps that row directly under `call_model`.
+/// picker shows beneath the model.
 fn voice_picker(default: &str, choices: &[(&str, &str)], model: &str) -> Value {
     let mut voice = picker(
         "Call voice",
@@ -231,9 +297,13 @@ fn safety_levels(open: Value, locked: Value, loose: &str, tight: &str) -> Value 
     })
 }
 
-fn integer(default: u64, minimum: u64, title: &str, description: &str) -> Value {
-    json!({"type": "integer", "minimum": minimum, "maximum": MAX_INTEGER,
-        "default": default, "title": title, "description": description, "x-ck-level": "expert"})
+fn integer(order: u16, default: u64, minimum: u64, title: &str, description: &str) -> Value {
+    in_section(
+        "Limits",
+        order,
+        json!({"type": "integer", "minimum": minimum, "maximum": MAX_INTEGER,
+        "default": default, "title": title, "description": description, "x-ck-level": "expert"}),
+    )
 }
 
 pub(super) fn checked() -> &'static Schema {

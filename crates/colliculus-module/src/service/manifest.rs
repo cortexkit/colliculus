@@ -8,7 +8,7 @@ use subc_protocol::peer::OPERATOR_APP_CAPABILITY;
 use subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY;
 
 use super::internal_error;
-use crate::config::DEFAULT_CALL_MODEL;
+use crate::config::{LocalSpeechModel, OnlineVoiceModel, DEFAULT_CALL_MODEL, ONLINE_VOICE_MODELS};
 use cortexkit_role_media::errors::Refusal;
 use cortexkit_role_tool_display::NOTICE_RECORD_WRITER_CAPABILITY;
 use cortexkit_role_tool_provider::{PROVIDES as TOOL_PROVIDER_CAPABILITY, TOOL_VIEWS_CAPABILITY};
@@ -200,6 +200,7 @@ pub fn manifest() -> Result<ModuleManifest, Refusal> {
         &crate::describe::EngineCatalog::default(),
         super::IMAGE_TOOLS_ENABLED,
         DEFAULT_CALL_MODEL,
+        None,
     )
 }
 
@@ -207,6 +208,7 @@ pub(super) fn manifest_for(
     catalog: &crate::describe::EngineCatalog,
     image_tools_enabled: bool,
     call_model: &str,
+    voice_message_model: Option<OnlineVoiceModel>,
 ) -> Result<ModuleManifest, Refusal> {
     let operations = MUTATIONS
         .iter()
@@ -289,7 +291,7 @@ pub(super) fn manifest_for(
                 requires: vec![],
                 must_never_reach: vec![],
             }))
-            .role_declarations(role_declarations(catalog, call_model)?)
+            .role_declarations(role_declarations(catalog, call_model, voice_message_model)?)
             .operation_payload(
                 [
                     (
@@ -328,12 +330,13 @@ pub(super) fn manifest_for(
 pub(super) fn role_declarations(
     catalog: &crate::describe::EngineCatalog,
     call_model: &str,
+    voice_message_model: Option<OnlineVoiceModel>,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>, Refusal>
 {
     let declaration = catalog
         .declaration()
         .map_err(|_| internal_error("describe encoding"))?;
-    let consumers = serde_json::to_value(consumer_declarations(call_model))
+    let consumers = serde_json::to_value(consumer_declarations(call_model, voice_message_model))
         .map_err(|_| internal_error("consumer encoding"))?;
     let object = |value: serde_json::Value, what| {
         value
@@ -363,22 +366,41 @@ fn call_ladder(call_model: &str) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|row| row.engine.kind == Kind::Realtime)
-        .filter_map(|row| {
-            let model = row.engine.model;
-            let catalog = format!("{}/{model}", row.engine.provider);
-            (catalog == call_model).then_some((row.engine.provider, model, catalog))
-        })
-        .flat_map(|(provider, model, catalog)| {
-            (provider == "openai")
-                .then(|| format!("openai-platform/{model}"))
-                .into_iter()
-                .chain(std::iter::once(catalog))
-        })
+        .map(|row| format!("{}/{}", row.engine.provider, row.engine.model))
+        .filter(|route| route == call_model)
+        .flat_map(|route| account_routes(&route))
+        .collect()
+}
+
+/// OpenAI models can use the platform account as well as a regular account.
+fn account_routes(route: &str) -> impl Iterator<Item = String> + use<> {
+    route
+        .strip_prefix("openai/")
+        .map(|model| format!("openai-platform/{model}"))
+        .into_iter()
+        .chain(std::iter::once(route.to_owned()))
+}
+
+const APP_RECOGNIZERS: &[&str] = &["apple/phone-transcriber", "apple/mac-transcriber"];
+
+fn voice_message_ladder(picked: OnlineVoiceModel) -> Vec<String> {
+    // Nothing outside a ladder can take over, so include local engines even when
+    // they aren't offered by this module or the calling app right now.
+    account_routes(picked.route())
+        .chain(std::iter::once(LocalSpeechModel::Qwen3Asr.route().into()))
+        .chain(
+            ONLINE_VOICE_MODELS
+                .iter()
+                .filter(|(model, _)| *model != picked)
+                .flat_map(|(model, _)| account_routes(model.route())),
+        )
+        .chain(APP_RECOGNIZERS.iter().map(|route| (*route).into()))
         .collect()
 }
 
 pub(super) fn consumer_declarations(
     call_model: &str,
+    voice_message_model: Option<OnlineVoiceModel>,
 ) -> cortexkit_role_routing::ConsumerDeclarations {
     use cortexkit_role_routing::{
         declarations::{ConsumerDeclaration, DemandDefaults},
@@ -392,24 +414,22 @@ pub(super) fn consumer_declarations(
                 .with_selectors(vec!["colliculus".into()]),
         )
     };
+    // Automatic routing asks for enough accuracy on agent and project names that
+    // a cloud engine outranks an app's recognizer, when privacy allows it.
+    let mut voice_message = DemandDefaults::new()
+        .with_kind(Kind::Transcribe)
+        // The phone selects through Connected Devices. The daemon marks the
+        // desktop app's route so other local programs cannot select as that app.
+        .with_selectors(vec![
+            "callosum".into(),
+            super::handler::DESKTOP_APP_READER.into(),
+        ])
+        .with_iq(VOICE_MESSAGE_LEVEL);
+    if let Some(model) = voice_message_model {
+        voice_message = voice_message.with_ladder(voice_message_ladder(model));
+    }
     cortexkit_role_routing::ConsumerDeclarations::new().with_consumers(vec![
-        // Voice messages ask for quality: at this level routing's bar sits above
-        // the phone's own recognizer, so a remote engine is chosen whenever the
-        // person's privacy setting lets audio leave the phone, and the phone's
-        // recognizer remains the fallback when it does not. The level follows the
-        // engines' measured accuracy on agent and project names.
-        ConsumerDeclaration::new("colliculus.voice_message").with_defaults(
-            DemandDefaults::new()
-                .with_kind(Kind::Transcribe)
-                // The phone selects through Connected Devices; the desktop app
-                // selects on its own route, which the daemon marks as the
-                // Alfonso app. Other local programs stay refused.
-                .with_selectors(vec![
-                    "callosum".into(),
-                    super::handler::DESKTOP_APP_READER.into(),
-                ])
-                .with_iq(VOICE_MESSAGE_LEVEL),
-        ),
+        ConsumerDeclaration::new("colliculus.voice_message").with_defaults(voice_message),
         agent("image", Kind::Image),
         agent("video", Kind::Video),
         agent("speech", Kind::Synthesize),
