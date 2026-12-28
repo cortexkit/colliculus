@@ -255,10 +255,10 @@ async fn each_build_locates_the_current_session_and_reads_exact_magic_context_pa
     assert_eq!(weight(&first, "Aster"), 1.0);
     assert_eq!(weight(&first, "Beryl"), 0.8);
     assert_eq!(weight(&first, "verified-module"), 0.6);
-    assert_eq!(weight(&first, "Garden"), 1.0);
-    assert_eq!(weight(&first, "invented/Cedar"), 1.0);
-    assert_eq!(weight(&first, "Cedar"), 1.0);
-    assert_eq!(first.terms.len(), 6);
+    assert_eq!(weight(&first, "Garden"), 0.4);
+    assert_eq!(weight(&first, "Cedar"), 0.4);
+    // The five others are CortexKit's own words.
+    assert_eq!(first.terms.len(), 10);
     assert!(first.prompt.is_none());
     assert_eq!(
         serde_json::to_value(&first.privacy).unwrap(),
@@ -524,7 +524,7 @@ async fn terms_and_versions_rebuild_on_each_fleet_token_and_project_generation_c
         .terms
         .iter()
         .any(|term| term.text == "Garden"));
-    assert_eq!(weight(&projects_changed, "Orchard"), 1.0);
+    assert_eq!(weight(&projects_changed, "Orchard"), 0.4);
 }
 
 #[tokio::test]

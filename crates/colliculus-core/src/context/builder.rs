@@ -132,31 +132,15 @@ impl ContextBuilder {
             .into_values()
             .zip(mentions)
             .map(|((origin, text), mentions)| {
-                let tier = match (origin, &mentions) {
-                    (Origin::Product(_) | Origin::Own, _) => 1,
-                    (
-                        _,
-                        Mentions {
-                            in_summaries: 1.., ..
-                        },
-                    ) => 2,
-                    (
-                        _,
-                        Mentions {
-                            in_memories: 1.., ..
-                        },
-                    ) => 3,
-                    _ => 4,
-                };
-                let often = match tier {
-                    2 => mentions.in_summaries,
-                    3 => mentions.in_memories,
-                    _ => 0,
-                };
-                let first = if often > 0 {
-                    mentions.first
+                let nowhere = (usize::MAX, usize::MAX);
+                let (tier, often, first) = if origin <= Origin::Own {
+                    (1, 0, nowhere)
+                } else if mentions.in_summaries > 0 {
+                    (2, mentions.in_summaries, mentions.first)
+                } else if mentions.in_memories > 0 {
+                    (3, mentions.in_memories, mentions.first)
                 } else {
-                    (usize::MAX, usize::MAX)
+                    (4, 0, nowhere)
                 };
                 ((tier, Reverse(often), first, origin), text)
             })

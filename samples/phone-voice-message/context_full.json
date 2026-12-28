@@ -30,6 +30,26 @@
       },
       "terms": [
         {
+          "text": "Fonso",
+          "weight": 1.0
+        },
+        {
+          "text": "Fonsos",
+          "weight": 1.0
+        },
+        {
+          "text": "Alfonso",
+          "weight": 1.0
+        },
+        {
+          "text": "CortexKit",
+          "weight": 1.0
+        },
+        {
+          "text": "Claude",
+          "weight": 1.0
+        },
+        {
           "text": "example-agent",
           "weight": 1.0
         },
@@ -38,7 +58,7 @@
           "weight": 0.4
         }
       ],
-      "version": "884191b47d555fc372b49a99c684bbb05d4115b3673345e75641ff6a95b7281f"
+      "version": "8878ea1ef29f899e89a12430ecf1a849518e72d70e895b325fb97bff755c1492"
     }
   },
   "frame": "response",
