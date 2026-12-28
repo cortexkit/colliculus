@@ -1,0 +1,119 @@
+{
+  "media-provider/v1": {
+    "call_silence_timeout_s": 60,
+    "engines": [
+      {
+        "formats": [
+          "audio/wav"
+        ],
+        "kind": "transcribe",
+        "languages": [
+          "bg",
+          "de",
+          "en"
+        ],
+        "latency_class": "batch",
+        "local": true,
+        "max_duration_ms": 600000,
+        "max_input_bytes": 268435456,
+        "model": "parakeet-tdt-0.6b-v3",
+        "provider": "local"
+      },
+      {
+        "bias_limit": {
+          "max": 30,
+          "unit": "phrase"
+        },
+        "formats": [
+          "audio/wav"
+        ],
+        "kind": "transcribe",
+        "languages": [
+          "de",
+          "en"
+        ],
+        "latency_class": "batch",
+        "local": true,
+        "max_duration_ms": 600000,
+        "max_input_bytes": 268435456,
+        "model": "qwen3-asr-1.7b",
+        "provider": "local"
+      }
+    ],
+    "groups": [
+      "jobs",
+      "usage_feed",
+      "bias_packs",
+      "stream_transcribe",
+      "realtime",
+      "voice-front/v1",
+      "word_times"
+    ],
+    "jobs_survive_restart": true,
+    "preferred": [
+      {
+        "kind": "transcribe",
+        "model": "parakeet-tdt-0.6b-v3",
+        "provider": "local"
+      },
+      {
+        "kind": "transcribe",
+        "model": "qwen3-asr-1.7b",
+        "provider": "local"
+      }
+    ],
+    "token_max_ttl_ms": 60000
+  },
+  "routing/v1": {
+    "consumers": [
+      {
+        "iq": 75,
+        "kind": "transcribe",
+        "name": "colliculus.voice_message",
+        "selectors": [
+          "callosum",
+          "operator_app:alfonso-desktop"
+        ]
+      },
+      {
+        "kind": "image",
+        "name": "colliculus.agent.image",
+        "selectors": [
+          "colliculus"
+        ]
+      },
+      {
+        "kind": "video",
+        "name": "colliculus.agent.video",
+        "selectors": [
+          "colliculus"
+        ]
+      },
+      {
+        "kind": "synthesize",
+        "name": "colliculus.agent.speech",
+        "selectors": [
+          "colliculus"
+        ]
+      },
+      {
+        "kind": "transcribe",
+        "name": "colliculus.agent.transcription",
+        "selectors": [
+          "colliculus"
+        ]
+      },
+      {
+        "kind": "realtime",
+        "ladder": [
+          "openai-platform/gpt-live-1.2",
+          "openai/gpt-live-1.2"
+        ],
+        "name": "colliculus.voice_front_token",
+        "selectors": [
+          "callosum"
+        ]
+      }
+    ]
+  }
+}

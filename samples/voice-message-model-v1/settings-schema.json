@@ -1,0 +1,958 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "call_model": {
+      "default": "openai/gpt-live-1.2",
+      "description": "The model you talk with on calls with a Fonso.",
+      "oneOf": [
+        {
+          "const": "openai/gpt-live-1.2",
+          "title": "OpenAI GPT-Live 1.2"
+        },
+        {
+          "const": "google/gemini-live-1",
+          "title": "Google Gemini Live 1"
+        },
+        {
+          "const": "google/gemini-live-duplex-1",
+          "title": "Google Gemini Live Duplex 1"
+        }
+      ],
+      "title": "Call model",
+      "type": "string",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "simple",
+      "x-ck-order": 10,
+      "x-ck-section": "Calls"
+    },
+    "call_voice_gemini": {
+      "default": "Fola",
+      "description": "The voice you hear on calls with a Fonso.",
+      "oneOf": [
+        {
+          "const": "Fola",
+          "title": "Fola"
+        },
+        {
+          "const": "Zephyr",
+          "title": "Zephyr (Bright)"
+        },
+        {
+          "const": "Puck",
+          "title": "Puck (Upbeat)"
+        },
+        {
+          "const": "Charon",
+          "title": "Charon (Informative)"
+        },
+        {
+          "const": "Kore",
+          "title": "Kore (Firm)"
+        },
+        {
+          "const": "Fenrir",
+          "title": "Fenrir (Excitable)"
+        },
+        {
+          "const": "Leda",
+          "title": "Leda (Youthful)"
+        },
+        {
+          "const": "Orus",
+          "title": "Orus (Firm)"
+        },
+        {
+          "const": "Aoede",
+          "title": "Aoede (Breezy)"
+        },
+        {
+          "const": "Callirrhoe",
+          "title": "Callirrhoe (Easy-going)"
+        },
+        {
+          "const": "Autonoe",
+          "title": "Autonoe (Bright)"
+        },
+        {
+          "const": "Enceladus",
+          "title": "Enceladus (Breathy)"
+        },
+        {
+          "const": "Iapetus",
+          "title": "Iapetus (Clear)"
+        },
+        {
+          "const": "Umbriel",
+          "title": "Umbriel (Easy-going)"
+        },
+        {
+          "const": "Algieba",
+          "title": "Algieba (Smooth)"
+        },
+        {
+          "const": "Despina",
+          "title": "Despina (Smooth)"
+        },
+        {
+          "const": "Erinome",
+          "title": "Erinome (Clear)"
+        },
+        {
+          "const": "Algenib",
+          "title": "Algenib (Gravelly)"
+        },
+        {
+          "const": "Rasalgethi",
+          "title": "Rasalgethi (Informative)"
+        },
+        {
+          "const": "Laomedeia",
+          "title": "Laomedeia (Upbeat)"
+        },
+        {
+          "const": "Achernar",
+          "title": "Achernar (Soft)"
+        },
+        {
+          "const": "Alnilam",
+          "title": "Alnilam (Firm)"
+        },
+        {
+          "const": "Schedar",
+          "title": "Schedar (Even)"
+        },
+        {
+          "const": "Gacrux",
+          "title": "Gacrux (Mature)"
+        },
+        {
+          "const": "Pulcherrima",
+          "title": "Pulcherrima (Forward)"
+        },
+        {
+          "const": "Achird",
+          "title": "Achird (Friendly)"
+        },
+        {
+          "const": "Zubenelgenubi",
+          "title": "Zubenelgenubi (Casual)"
+        },
+        {
+          "const": "Vindemiatrix",
+          "title": "Vindemiatrix (Gentle)"
+        },
+        {
+          "const": "Sadachbia",
+          "title": "Sadachbia (Lively)"
+        },
+        {
+          "const": "Sadaltager",
+          "title": "Sadaltager (Knowledgeable)"
+        },
+        {
+          "const": "Sulafat",
+          "title": "Sulafat (Warm)"
+        }
+      ],
+      "title": "Call voice",
+      "type": "string",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "simple",
+      "x-ck-order": 11,
+      "x-ck-section": "Calls",
+      "x-ck-shown-when": {
+        "equals": "google/gemini-live-1",
+        "setting": "/call_model"
+      }
+    },
+    "call_voice_gemini_duplex": {
+      "default": "Fola",
+      "description": "The voice you hear on calls with a Fonso.",
+      "oneOf": [
+        {
+          "const": "Fola",
+          "title": "Fola"
+        },
+        {
+          "const": "Zephyr",
+          "title": "Zephyr (Bright)"
+        },
+        {
+          "const": "Puck",
+          "title": "Puck (Upbeat)"
+        },
+        {
+          "const": "Charon",
+          "title": "Charon (Informative)"
+        },
+        {
+          "const": "Kore",
+          "title": "Kore (Firm)"
+        },
+        {
+          "const": "Fenrir",
+          "title": "Fenrir (Excitable)"
+        },
+        {
+          "const": "Leda",
+          "title": "Leda (Youthful)"
+        },
+        {
+          "const": "Orus",
+          "title": "Orus (Firm)"
+        },
+        {
+          "const": "Aoede",
+          "title": "Aoede (Breezy)"
+        },
+        {
+          "const": "Callirrhoe",
+          "title": "Callirrhoe (Easy-going)"
+        },
+        {
+          "const": "Autonoe",
+          "title": "Autonoe (Bright)"
+        },
+        {
+          "const": "Enceladus",
+          "title": "Enceladus (Breathy)"
+        },
+        {
+          "const": "Iapetus",
+          "title": "Iapetus (Clear)"
+        },
+        {
+          "const": "Umbriel",
+          "title": "Umbriel (Easy-going)"
+        },
+        {
+          "const": "Algieba",
+          "title": "Algieba (Smooth)"
+        },
+        {
+          "const": "Despina",
+          "title": "Despina (Smooth)"
+        },
+        {
+          "const": "Erinome",
+          "title": "Erinome (Clear)"
+        },
+        {
+          "const": "Algenib",
+          "title": "Algenib (Gravelly)"
+        },
+        {
+          "const": "Rasalgethi",
+          "title": "Rasalgethi (Informative)"
+        },
+        {
+          "const": "Laomedeia",
+          "title": "Laomedeia (Upbeat)"
+        },
+        {
+          "const": "Achernar",
+          "title": "Achernar (Soft)"
+        },
+        {
+          "const": "Alnilam",
+          "title": "Alnilam (Firm)"
+        },
+        {
+          "const": "Schedar",
+          "title": "Schedar (Even)"
+        },
+        {
+          "const": "Gacrux",
+          "title": "Gacrux (Mature)"
+        },
+        {
+          "const": "Pulcherrima",
+          "title": "Pulcherrima (Forward)"
+        },
+        {
+          "const": "Achird",
+          "title": "Achird (Friendly)"
+        },
+        {
+          "const": "Zubenelgenubi",
+          "title": "Zubenelgenubi (Casual)"
+        },
+        {
+          "const": "Vindemiatrix",
+          "title": "Vindemiatrix (Gentle)"
+        },
+        {
+          "const": "Sadachbia",
+          "title": "Sadachbia (Lively)"
+        },
+        {
+          "const": "Sadaltager",
+          "title": "Sadaltager (Knowledgeable)"
+        },
+        {
+          "const": "Sulafat",
+          "title": "Sulafat (Warm)"
+        }
+      ],
+      "title": "Call voice",
+      "type": "string",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "simple",
+      "x-ck-order": 12,
+      "x-ck-section": "Calls",
+      "x-ck-shown-when": {
+        "equals": "google/gemini-live-duplex-1",
+        "setting": "/call_model"
+      }
+    },
+    "call_voice_gpt_live": {
+      "default": "marin",
+      "description": "The voice you hear on calls with a Fonso.",
+      "oneOf": [
+        {
+          "const": "marin",
+          "title": "Marin"
+        },
+        {
+          "const": "yomna",
+          "title": "Yomna (Arabic, Egyptian)"
+        },
+        {
+          "const": "nader",
+          "title": "Nader (Arabic, Egyptian)"
+        },
+        {
+          "const": "pearl",
+          "title": "Pearl (English, Australian)"
+        },
+        {
+          "const": "quartz",
+          "title": "Quartz (English, Australian)"
+        },
+        {
+          "const": "ripple",
+          "title": "Ripple (English, Australian)"
+        },
+        {
+          "const": "halo",
+          "title": "Halo (English, British)"
+        },
+        {
+          "const": "vesper",
+          "title": "Vesper (English, British)"
+        },
+        {
+          "const": "aabha",
+          "title": "Aabha (English, Indian)"
+        },
+        {
+          "const": "willow",
+          "title": "Willow (English, Irish)"
+        },
+        {
+          "const": "stone",
+          "title": "Stone (English, Irish)"
+        },
+        {
+          "const": "gleam",
+          "title": "Gleam (English, North American)"
+        },
+        {
+          "const": "meridian",
+          "title": "Meridian (English, North American)"
+        },
+        {
+          "const": "bossa",
+          "title": "Bossa (Portuguese, Brazilian)"
+        },
+        {
+          "const": "tempo",
+          "title": "Tempo (Portuguese, Brazilian)"
+        },
+        {
+          "const": "beacon",
+          "title": "Beacon (English, Filipino)"
+        },
+        {
+          "const": "delta",
+          "title": "Delta (English, Southern U.S.)"
+        },
+        {
+          "const": "cinder",
+          "title": "Cinder (English, Southern U.S.)"
+        },
+        {
+          "const": "calandria",
+          "title": "Calandria (Spanish, Argentine)"
+        },
+        {
+          "const": "compas",
+          "title": "Compás (Spanish, Argentine)"
+        },
+        {
+          "const": "hornero",
+          "title": "Hornero (Spanish, Argentine)"
+        },
+        {
+          "const": "luciernaga",
+          "title": "Luciérnaga (Spanish, Mexican)"
+        },
+        {
+          "const": "destello",
+          "title": "Destello (Spanish, Mexican)"
+        },
+        {
+          "const": "senda",
+          "title": "Senda (Spanish, Spain)"
+        },
+        {
+          "const": "lino",
+          "title": "Lino (Spanish, Spain)"
+        },
+        {
+          "const": "nuri",
+          "title": "Nuri (German)"
+        },
+        {
+          "const": "juni",
+          "title": "Juni (German)"
+        },
+        {
+          "const": "flitz",
+          "title": "Flitz (German)"
+        },
+        {
+          "const": "brise",
+          "title": "Brise (French)"
+        },
+        {
+          "const": "sillage",
+          "title": "Sillage (French)"
+        },
+        {
+          "const": "nira",
+          "title": "Nira (Hindi)"
+        },
+        {
+          "const": "harema",
+          "title": "Harema (Japanese)"
+        },
+        {
+          "const": "shida",
+          "title": "Shida (Japanese)"
+        },
+        {
+          "const": "noeul",
+          "title": "Noeul (Korean)"
+        },
+        {
+          "const": "sandeul",
+          "title": "Sandeul (Korean)"
+        },
+        {
+          "const": "bailin",
+          "title": "Bailin (Mandarin Chinese)"
+        },
+        {
+          "const": "tanyang",
+          "title": "Tanyang (Mandarin Chinese)"
+        },
+        {
+          "const": "yaz",
+          "title": "Yaz (Turkish)"
+        },
+        {
+          "const": "orkun",
+          "title": "Orkun (Turkish)"
+        }
+      ],
+      "title": "Call voice",
+      "type": "string",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "simple",
+      "x-ck-order": 13,
+      "x-ck-section": "Calls",
+      "x-ck-shown-when": {
+        "equals": "openai/gpt-live-1.2",
+        "setting": "/call_model"
+      }
+    },
+    "interactive_max_s": {
+      "default": 120,
+      "description": "Keep a slot free for recordings up to this length, in seconds, so longer recordings do not hold them up.",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Short recording limit",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 304,
+      "x-ck-section": "Limits"
+    },
+    "local_speech_model": {
+      "default": "qwen3-asr-1.7b",
+      "description": "Choose the model that turns speech into text on this computer. Qwen3-ASR gets names right more often and notices languages it doesn't know. With Parakeet, Voice and Media compares the finished text with your names.",
+      "oneOf": [
+        {
+          "const": "qwen3-asr-1.7b",
+          "title": "Qwen3-ASR"
+        },
+        {
+          "const": "parakeet-tdt-0.6b-v3",
+          "title": "Parakeet"
+        }
+      ],
+      "title": "Speech model on this computer",
+      "type": "string",
+      "x-ck-apply": "live",
+      "x-ck-hidden": true,
+      "x-ck-level": "simple",
+      "x-ck-order": 102,
+      "x-ck-section": "Voice messages"
+    },
+    "pack_max_bytes": {
+      "default": 65536,
+      "description": "Set how many bytes of Fonso, project and module names can go with a recording to help spelling.",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Spelling hints size limit",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 307,
+      "x-ck-section": "Limits"
+    },
+    "privacy": {
+      "patternProperties": {
+        "^(synthesize|video|realtime)$": {
+          "description": "Override privacy for this type of media.",
+          "properties": {
+            "media": {
+              "description": "Choose whether media can go to a cloud engine or stays on your devices.",
+              "oneOf": [
+                {
+                  "const": "remote_allowed",
+                  "title": "Cloud engines allowed"
+                },
+                {
+                  "const": "local_only",
+                  "title": "Keep on my devices"
+                }
+              ],
+              "title": "Audio",
+              "type": "string",
+              "x-ck-bound": "raise_only",
+              "x-ck-order": 241,
+              "x-ck-ordering": [
+                "remote_allowed",
+                "local_only"
+              ],
+              "x-ck-required": true,
+              "x-ck-section": "Privacy"
+            }
+          },
+          "required": [
+            "media"
+          ],
+          "title": "Other media",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-order": 240,
+          "x-ck-required": false,
+          "x-ck-section": "Privacy"
+        }
+      },
+      "properties": {
+        "image": {
+          "description": "When unset, cloud engines are allowed and no spelling hints are sent, independent of voice message settings.",
+          "properties": {
+            "media": {
+              "description": "Choose whether images can use a cloud engine or must stay on your devices.",
+              "oneOf": [
+                {
+                  "const": "remote_allowed",
+                  "title": "Cloud engines allowed"
+                },
+                {
+                  "const": "local_only",
+                  "title": "Keep on my devices"
+                }
+              ],
+              "title": "Images",
+              "type": "string",
+              "x-ck-bound": "raise_only",
+              "x-ck-order": 231,
+              "x-ck-ordering": [
+                "remote_allowed",
+                "local_only"
+              ],
+              "x-ck-required": true,
+              "x-ck-section": "Privacy"
+            }
+          },
+          "required": [
+            "media"
+          ],
+          "title": "Images",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-order": 230,
+          "x-ck-required": false,
+          "x-ck-section": "Privacy"
+        },
+        "stream_transcribe": {
+          "description": "Controls privacy for live dictation.",
+          "properties": {
+            "bias_remote": {
+              "default": true,
+              "description": "Send the names of your Fonsos, projects and modules with live dictation, so the cloud engine spells them right.",
+              "title": "Send spelling hints",
+              "type": "boolean",
+              "x-ck-bound": "lower_only",
+              "x-ck-order": 222,
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-safety": {
+                "balanced": {
+                  "line": "Fonso names go with live dictation for better transcripts",
+                  "value": true
+                },
+                "careful": {
+                  "line": "Fonso names go with live dictation for better transcripts",
+                  "value": true
+                },
+                "locked": {
+                  "line": "Fonso names never go with live dictation",
+                  "value": false
+                },
+                "open": {
+                  "line": "Fonso names go with live dictation for better transcripts",
+                  "value": true
+                }
+              },
+              "x-ck-section": "Privacy"
+            },
+            "media": {
+              "default": "remote_allowed",
+              "description": "Choose whether live dictation audio can go to a cloud engine or stays on your devices.",
+              "oneOf": [
+                {
+                  "const": "remote_allowed",
+                  "title": "Cloud engines allowed"
+                },
+                {
+                  "const": "local_only",
+                  "title": "Keep on my devices"
+                }
+              ],
+              "title": "Audio",
+              "type": "string",
+              "x-ck-bound": "raise_only",
+              "x-ck-order": 221,
+              "x-ck-ordering": [
+                "remote_allowed",
+                "local_only"
+              ],
+              "x-ck-safety": {
+                "balanced": {
+                  "line": "Live dictation uses cloud speech engines",
+                  "value": "remote_allowed"
+                },
+                "careful": {
+                  "line": "Live dictation uses cloud speech engines",
+                  "value": "remote_allowed"
+                },
+                "locked": {
+                  "line": "Live dictation stays on your devices",
+                  "value": "local_only"
+                },
+                "open": {
+                  "line": "Live dictation uses cloud speech engines",
+                  "value": "remote_allowed"
+                }
+              },
+              "x-ck-section": "Privacy"
+            }
+          },
+          "required": [
+            "media",
+            "bias_remote"
+          ],
+          "title": "Live dictation",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-order": 220,
+          "x-ck-section": "Privacy"
+        },
+        "transcribe": {
+          "description": "Controls privacy for voice messages and audio a Fonso transcribes.",
+          "properties": {
+            "bias_remote": {
+              "default": true,
+              "description": "Send the names of your Fonsos, projects and modules with a voice message or audio a Fonso transcribes, so the cloud engine spells them right.",
+              "title": "Send spelling hints",
+              "type": "boolean",
+              "x-ck-bound": "lower_only",
+              "x-ck-order": 212,
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-safety": {
+                "balanced": {
+                  "line": "Fonso names go with voice messages and Fonso transcripts for better spelling",
+                  "value": true
+                },
+                "careful": {
+                  "line": "Fonso names go with voice messages and Fonso transcripts for better spelling",
+                  "value": true
+                },
+                "locked": {
+                  "line": "Fonso names never go with voice messages or Fonso transcripts",
+                  "value": false
+                },
+                "open": {
+                  "line": "Fonso names go with voice messages and Fonso transcripts for better spelling",
+                  "value": true
+                }
+              },
+              "x-ck-section": "Privacy"
+            },
+            "media": {
+              "default": "remote_allowed",
+              "description": "Choose whether voice message audio or audio a Fonso transcribes can go to a cloud engine or stays on your devices.",
+              "oneOf": [
+                {
+                  "const": "remote_allowed",
+                  "title": "Cloud engines allowed"
+                },
+                {
+                  "const": "local_only",
+                  "title": "Keep on my devices"
+                }
+              ],
+              "title": "Audio",
+              "type": "string",
+              "x-ck-bound": "raise_only",
+              "x-ck-order": 211,
+              "x-ck-ordering": [
+                "remote_allowed",
+                "local_only"
+              ],
+              "x-ck-safety": {
+                "balanced": {
+                  "line": "Voice messages and Fonso transcripts can use cloud speech engines",
+                  "value": "remote_allowed"
+                },
+                "careful": {
+                  "line": "Voice messages and Fonso transcripts can use cloud speech engines",
+                  "value": "remote_allowed"
+                },
+                "locked": {
+                  "line": "Audio for voice messages and Fonso transcripts stays on your devices",
+                  "value": "local_only"
+                },
+                "open": {
+                  "line": "Voice messages and Fonso transcripts can use cloud speech engines",
+                  "value": "remote_allowed"
+                }
+              },
+              "x-ck-section": "Privacy"
+            }
+          },
+          "required": [
+            "media",
+            "bias_remote"
+          ],
+          "title": "Voice messages and Fonso transcripts",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-order": 210,
+          "x-ck-section": "Privacy"
+        }
+      },
+      "title": "Privacy",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "simple",
+      "x-ck-order": 200,
+      "x-ck-section": "Privacy"
+    },
+    "provider_rate_per_min": {
+      "default": {},
+      "description": "Set a cap on requests per minute for each provider. Providers without a cap are not rate limited.",
+      "patternProperties": {
+        "^[^\\s\\p{Cc}]{1,256}$": {
+          "description": "The cap on requests per minute for this provider.",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Requests per minute",
+          "type": "integer",
+          "x-ck-required": false
+        }
+      },
+      "title": "Provider request caps",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 308,
+      "x-ck-section": "Limits"
+    },
+    "queue_depth": {
+      "default": 32,
+      "description": "Set how many jobs can wait.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Queue size",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 302,
+      "x-ck-section": "Limits"
+    },
+    "queue_full_retry_ms": {
+      "default": 5000,
+      "description": "Set how long callers are told to wait when the queue is full, in milliseconds.",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Retry wait when queue is full",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 303,
+      "x-ck-section": "Limits"
+    },
+    "realtime_concurrency": {
+      "default": 4,
+      "description": "Set how many calls and live dictation sessions can run at once, together.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Calls and dictation at once",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 301,
+      "x-ck-section": "Limits"
+    },
+    "renewal_retry_ms": {
+      "default": 5000,
+      "description": "Set how soon Voice and Media asks AI Model Routing again after it refused to renew a permission, and how long a report of a call or dictation may take before it is sent again, in milliseconds. Anything below 250 counts as 250.",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Renewal retry wait",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 306,
+      "x-ck-section": "Limits"
+    },
+    "transcribe_concurrency": {
+      "default": 2,
+      "description": "Set how many transcription jobs can run at once.",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Transcriptions at once",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 300,
+      "x-ck-section": "Limits"
+    },
+    "vendor_timeout_s": {
+      "default": 300,
+      "description": "Set how long a provider request may take, in seconds. Videos, most images and long recordings have their own, longer limits.",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Provider timeout",
+      "type": "integer",
+      "x-ck-apply": "module_restart",
+      "x-ck-level": "expert",
+      "x-ck-order": 305,
+      "x-ck-section": "Limits"
+    },
+    "voice_message_model": {
+      "default": "automatic",
+      "description": "Turns your voice messages into text. If it can't take a recording, another model does.",
+      "oneOf": [
+        {
+          "const": "automatic",
+          "title": "Automatic"
+        },
+        {
+          "const": "local/qwen3-asr-1.7b",
+          "title": "Qwen3-ASR (on this computer)"
+        },
+        {
+          "const": "local/parakeet-tdt-0.6b-v3",
+          "title": "Parakeet (on this computer)"
+        },
+        {
+          "const": "google/gemini-4-hydrogen",
+          "title": "Google Gemini 4 Hydrogen"
+        },
+        {
+          "const": "google/gemini-3.5-transcribe",
+          "title": "Google Gemini 3.5 Transcribe"
+        },
+        {
+          "const": "openai/gpt-transcribe",
+          "title": "OpenAI GPT Transcribe"
+        },
+        {
+          "const": "deepgram/nova-3",
+          "title": "Deepgram Nova-3"
+        },
+        {
+          "const": "assemblyai/assemblyai-stt-3-7",
+          "title": "AssemblyAI STT 3.7"
+        },
+        {
+          "const": "speechmatics/enhanced",
+          "title": "Speechmatics Enhanced"
+        },
+        {
+          "const": "revai/machine",
+          "title": "Rev AI Machine Transcription"
+        }
+      ],
+      "title": "Voice message model",
+      "type": "string",
+      "x-ck-apply": "live",
+      "x-ck-level": "simple",
+      "x-ck-order": 100,
+      "x-ck-section": "Voice messages"
+    },
+    "voice_message_order": {
+      "default": "local_first",
+      "description": "Choose whether a voice message is turned into text on this computer first, which is free and keeps the recording here, or by an online service first.",
+      "oneOf": [
+        {
+          "const": "local_first",
+          "title": "On this computer first"
+        },
+        {
+          "const": "online_first",
+          "title": "Online first"
+        }
+      ],
+      "title": "Voice messages",
+      "type": "string",
+      "x-ck-apply": "live",
+      "x-ck-hidden": true,
+      "x-ck-level": "simple",
+      "x-ck-order": 101,
+      "x-ck-section": "Voice messages"
+    }
+  },
+  "title": "Voice and Media",
+  "type": "object",
+  "unevaluatedProperties": false,
+  "x-ck-apply": "live",
+  "x-ck-layers": [
+    "user"
+  ]
+}

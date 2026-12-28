@@ -93,7 +93,7 @@ Voice and Media notices a new model by itself within a minute. **Automatic** use
 
 ## Settings
 
-You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit service manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the service supplies the defaults. It refuses unknown keys and invalid values. `/voice_message_order` and `/local_speech_model` count at once. Every other setting has `x-ck-apply: module_restart`: an approved change takes effect when the service restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade CortexKit.
+You can edit Voice and Media settings in the desktop app's Settings page. The CortexKit service manages them in `cortexkit/colliculus.jsonc` under your configuration home. If the file is absent, the service supplies the defaults. It refuses unknown keys and invalid values. **Voice message model** takes effect immediately. Every other setting shown here has `x-ck-apply: module_restart`: an approved change takes effect when the service restarts Voice and Media, not in the running process. If Voice and Media reports that `config.gate` is missing, upgrade CortexKit.
 
 ### `/privacy/transcribe`
 

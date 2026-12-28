@@ -2526,3 +2526,6 @@ async fn health_names_the_picked_voice_message_model_and_why_it_is_unavailable()
         "The voice message model you picked isn't available: google/gemini-4-hydrogen ({UNPRICED})"
     )));
 }
+
+#[path = "voice_message_samples.rs"]
+mod voice_message_samples;
