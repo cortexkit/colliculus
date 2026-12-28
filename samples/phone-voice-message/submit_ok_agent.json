@@ -21,6 +21,26 @@
         "bias": {
           "terms": [
             {
+              "text": "Fonso",
+              "weight": 1.0
+            },
+            {
+              "text": "Fonsos",
+              "weight": 1.0
+            },
+            {
+              "text": "Alfonso",
+              "weight": 1.0
+            },
+            {
+              "text": "CortexKit",
+              "weight": 1.0
+            },
+            {
+              "text": "Claude",
+              "weight": 1.0
+            },
+            {
               "text": "example-agent",
               "weight": 1.0
             },

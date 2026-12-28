@@ -3,7 +3,7 @@
     "result": {
       "bias_applied": {
         "prompt_used": false,
-        "terms_dropped": 1,
+        "terms_dropped": 6,
         "terms_used": 1
       },
       "language": "en",

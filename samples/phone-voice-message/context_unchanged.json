@@ -2,7 +2,7 @@
   "answer": {
     "result": {
       "unchanged": true,
-      "version": "884191b47d555fc372b49a99c684bbb05d4115b3673345e75641ff6a95b7281f"
+      "version": "8878ea1ef29f899e89a12430ecf1a849518e72d70e895b325fb97bff755c1492"
     }
   },
   "frame": "response",
@@ -10,7 +10,7 @@
     "method": "context.for_agent",
     "params": {
       "agent_id": "example-agent",
-      "if_version": "884191b47d555fc372b49a99c684bbb05d4115b3673345e75641ff6a95b7281f",
+      "if_version": "8878ea1ef29f899e89a12430ecf1a849518e72d70e895b325fb97bff755c1492",
       "purpose": "bias"
     }
   },

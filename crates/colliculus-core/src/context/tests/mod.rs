@@ -348,7 +348,7 @@ fn independent_version_vectors_pin_fixed_decimal_weights_and_front_content() {
     );
     assert_eq!(
         pack.version,
-        "30a7c53035e05ab685066f0ac5eb2fc6d5ef868a20d4fcb0b4e66235fbcdb9d8"
+        "b06580949182a494f25c67bb39e74f38159245a0de639d402170d3dd3d3fe8b3"
     );
     assert_eq!(
         pack.version,
@@ -425,6 +425,6 @@ fn privacy_version_keys_sort_by_utf16_not_rust_code_point_order() {
     );
     assert_eq!(
         pack.version,
-        "c422aa81fe915b7b2dc3121b0ec39b0c773dd3dd83c852c4f954626580d8abb6"
+        "401f6f2706d512a440ae91e7c9c3e136676e8a467b546441df701e24b8fa8570"
     );
 }
