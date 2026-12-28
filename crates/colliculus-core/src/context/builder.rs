@@ -8,7 +8,12 @@ use cortexkit_role_media::{
     MESSAGE_MAX,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, ops::Range};
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range};
+
+/// Words that anybody who uses CortexKit says and that no directory lists. No speech model
+/// knows the first four, and "Claude" sounds like "cloud". Some engines take only a few
+/// dozen words, so these come first.
+const PRODUCT_WORDS: [&str; 5] = ["Fonso", "Fonsos", "Alfonso", "CortexKit", "Claude"];
 
 /// The voice front pack's own byte cap. `pack_max_bytes` sizes speech-bias
 /// packs; a front pack is sized by its token budgets instead (summaries, chunk
@@ -74,14 +79,14 @@ impl ContextBuilder {
             .collect();
         let memories_from = magic.summaries.len() * 2;
 
-        // Names that differ only in case make one term. A local name's spelling
-        // wins, then the spelling that sorts first.
-        let mut spellings = BTreeMap::<String, (bool, String)>::new();
-        let mut add = |text: &str, local: bool| {
+        // Names that differ only in case make one term. A product word's spelling wins,
+        // then a local name's, then the spelling that sorts first.
+        let mut spellings = BTreeMap::<String, (Origin, String)>::new();
+        let mut add = |text: &str, origin: Origin| {
             if text.is_empty() || text.chars().count() > 256 {
                 return;
             }
-            let spelling = (!local, text.to_owned());
+            let spelling = (origin, text.to_owned());
             let kept = spellings
                 .entry(text.to_lowercase())
                 .or_insert_with(|| spelling.clone());
@@ -89,38 +94,76 @@ impl ContextBuilder {
                 *kept = spelling;
             }
         };
+        for (index, word) in PRODUCT_WORDS.into_iter().enumerate() {
+            add(word, Origin::Product(index));
+        }
         for other in &names.agents {
-            add(&other.display_name, other.agent_id == agent_id);
+            let own = other.agent_id == agent_id;
+            add(
+                &other.display_name,
+                if own { Origin::Own } else { Origin::Elsewhere },
+            );
         }
         for project in &names.projects {
             let local = agent.workspace_id.is_some() && project.workspace_id == agent.workspace_id;
-            add(&project.name, local);
+            let origin = if local {
+                Origin::Workspace
+            } else {
+                Origin::Elsewhere
+            };
+            add(&project.name, origin);
+            // Nobody says a repository's owner with its name, so `owner/repo` would only
+            // take the place of another word.
             for repository in &project.owned_repositories {
-                add(&format!("{}/{}", repository.owner, repository.repo), local);
-                add(&repository.repo, local);
+                add(&repository.repo, origin);
             }
         }
         for module in &names.module_ids {
-            add(module, false);
+            // A module of another computer has that computer's key in its id.
+            if !module.contains(':') {
+                add(module, Origin::Elsewhere);
+            }
         }
 
-        let appearances = first_appearances(spellings.keys(), &texts)?;
+        // An engine may take fewer words than there are names, so the names that come up
+        // most in the Fonso's recent work go before those that nobody mentioned.
+        let mentions = mentions(spellings.keys(), &texts, memories_from)?;
         let mut ranked: Vec<_> = spellings
             .into_values()
-            .zip(appearances)
-            .map(|((foreign, text), appearance)| {
-                let tier = match appearance {
-                    _ if !foreign => 1,
-                    Some((index, _)) if index < memories_from => 2,
-                    Some(_) => 3,
-                    None => 4,
+            .zip(mentions)
+            .map(|((origin, text), mentions)| {
+                let tier = match (origin, &mentions) {
+                    (Origin::Product(_) | Origin::Own, _) => 1,
+                    (
+                        _,
+                        Mentions {
+                            in_summaries: 1.., ..
+                        },
+                    ) => 2,
+                    (
+                        _,
+                        Mentions {
+                            in_memories: 1.., ..
+                        },
+                    ) => 3,
+                    _ => 4,
                 };
-                (tier, appearance.unwrap_or((usize::MAX, usize::MAX)), text)
+                let often = match tier {
+                    2 => mentions.in_summaries,
+                    3 => mentions.in_memories,
+                    _ => 0,
+                };
+                let first = if often > 0 {
+                    mentions.first
+                } else {
+                    (usize::MAX, usize::MAX)
+                };
+                ((tier, Reverse(often), first, origin), text)
             })
             .collect();
         // The sort is stable, so names that rank the same stay in the
         // lowercase order they came in.
-        ranked.sort_by_key(|(tier, appearance, _)| (*tier, *appearance));
+        ranked.sort_by_key(|(rank, _)| *rank);
 
         // Versions all have the same length, so the size of the answer is known
         // before its version is.
@@ -135,7 +178,7 @@ impl ContextBuilder {
         if bytes > limit {
             return Err(pack_too_large());
         }
-        for (tier, _, text) in ranked {
+        for ((tier, ..), text) in ranked {
             let term = BiasTerm::new(text, tier_weight(tier));
             let comma = usize::from(!pack.terms.is_empty());
             bytes += comma + encoded_len(&term)?;
@@ -203,24 +246,58 @@ fn encoded_len(value: &impl Serialize) -> Result<usize, Refusal> {
         .map_err(|_| internal_error())
 }
 
-/// For each name, the first text that has it as a whole word and the place in it.
-fn first_appearances<'a>(
+/// Where a name comes from. The order is that of preference, for a name's spelling and
+/// for its place among names that are mentioned equally.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    /// With its place in [`PRODUCT_WORDS`].
+    Product(usize),
+    /// The Fonso that is spoken to.
+    Own,
+    /// A project or repository of its workspace.
+    Workspace,
+    Elsewhere,
+}
+
+#[derive(Clone)]
+struct Mentions {
+    in_summaries: usize,
+    in_memories: usize,
+    /// The first text that has the name and the place in it.
+    first: (usize, usize),
+}
+
+/// How often each name is in the texts as a whole word. The texts from `memories_from` on
+/// are memories, those before it are summaries.
+fn mentions<'a>(
     names: impl Iterator<Item = &'a String>,
     texts: &[String],
-) -> Result<Vec<Option<(usize, usize)>>, Refusal> {
+    memories_from: usize,
+) -> Result<Vec<Mentions>, Refusal> {
     let finder = AhoCorasick::new(names).map_err(|_| internal_error())?;
-    let mut appearances = vec![None; finder.patterns_len()];
+    let none = Mentions {
+        in_summaries: 0,
+        in_memories: 0,
+        first: (usize::MAX, usize::MAX),
+    };
+    let mut mentions = vec![none; finder.patterns_len()];
     for (index, text) in texts.iter().enumerate() {
         // Overlapping matches are needed: names contain each other, and a match
         // inside a longer word must not hide a whole word that begins in it.
         for found in finder.find_overlapping_iter(text) {
-            let appearance = &mut appearances[found.pattern().as_usize()];
-            if appearance.is_none() && is_whole_word(text, found.range()) {
-                *appearance = Some((index, found.start()));
+            if !is_whole_word(text, found.range()) {
+                continue;
             }
+            let name = &mut mentions[found.pattern().as_usize()];
+            if index < memories_from {
+                name.in_summaries += 1;
+            } else {
+                name.in_memories += 1;
+            }
+            name.first = name.first.min((index, found.start()));
         }
     }
-    Ok(appearances)
+    Ok(mentions)
 }
 
 fn is_whole_word(text: &str, found: Range<usize>) -> bool {

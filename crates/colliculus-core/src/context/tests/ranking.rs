@@ -7,37 +7,41 @@ use crate::{context::version, privacy::served_rules};
 use cortexkit_role_media::bias::BiasTerm;
 use std::collections::BTreeMap;
 
-/// The first place of a whole word, trying every character of the text.
-fn first_place(text: &str, name: &str) -> Option<usize> {
+/// Every place of a whole word, trying every character of the text.
+fn places(text: &str, name: &str) -> Vec<usize> {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    text.char_indices().map(|(start, _)| start).find(|&start| {
-        text[start..]
-            .strip_prefix(name)
-            .is_some_and(|rest| !word(rest.chars().next()))
-            && !word(text[..start].chars().next_back())
-    })
+    text.char_indices()
+        .map(|(start, _)| start)
+        .filter(|&start| {
+            text[start..]
+                .strip_prefix(name)
+                .is_some_and(|rest| !word(rest.chars().next()))
+                && !word(text[..start].chars().next_back())
+        })
+        .collect()
 }
 
 fn plain_answer(config: &ContextConfig, names: &RegisteredNames, magic: &MagicContext) -> Outcome {
     let home = &names.agents[0].workspace_id;
-    let mut offered = Vec::new();
+    // Lower numbers are preferred: 0 to 4 are the product words, 5 is the Fonso itself.
+    let mut offered: Vec<(String, usize)> = PRODUCT_WORDS
+        .iter()
+        .enumerate()
+        .map(|(index, word)| (word.to_string(), index))
+        .collect();
     for agent in &names.agents {
-        offered.push((agent.display_name.clone(), agent.agent_id == "agent"));
+        let origin = if agent.agent_id == "agent" { 5 } else { 7 };
+        offered.push((agent.display_name.clone(), origin));
     }
     for project in &names.projects {
         let local = home.is_some() && project.workspace_id == *home;
-        offered.push((project.name.clone(), local));
-        for OwnedRepository { owner, repo } in &project.owned_repositories {
-            offered.push((format!("{owner}/{repo}"), local));
-            offered.push((repo.clone(), local));
+        let origin = if local { 6 } else { 7 };
+        offered.push((project.name.clone(), origin));
+        for OwnedRepository { repo, .. } in &project.owned_repositories {
+            offered.push((repo.clone(), origin));
         }
     }
-    offered.extend(
-        names
-            .module_ids
-            .iter()
-            .map(|module| (module.clone(), false)),
-    );
+    offered.extend(names.module_ids.iter().map(|module| (module.clone(), 7)));
 
     let mut texts = Vec::new();
     for summary in &magic.summaries {
@@ -46,27 +50,44 @@ fn plain_answer(config: &ContextConfig, names: &RegisteredNames, magic: &MagicCo
     }
     texts.extend(magic.memories.iter().map(|text| (3, text.to_lowercase())));
 
-    let mut ranks = BTreeMap::new();
-    for (name, local) in offered {
+    let mut kept = BTreeMap::new();
+    for (name, origin) in offered {
         if !(1..=256).contains(&name.chars().count()) {
             continue;
         }
-        let folded = name.to_lowercase();
-        let found = texts.iter().enumerate().find_map(|(index, (tier, text))| {
-            first_place(text, &folded).map(|place| (*tier, (index, place)))
-        });
-        let (tier, place) = found.unwrap_or((4, (usize::MAX, usize::MAX)));
-        let rank = (if local { 1 } else { tier }, place, folded.clone(), name);
-        let kept = ranks.entry(folded).or_insert_with(|| rank.clone());
-        if rank < *kept {
-            *kept = rank;
+        let spelling = (origin, name.clone());
+        let best = kept
+            .entry(name.to_lowercase())
+            .or_insert_with(|| spelling.clone());
+        if spelling < *best {
+            *best = spelling;
         }
     }
-    let mut ranks: Vec<_> = ranks.into_values().collect();
+    let mut ranks = Vec::new();
+    for (folded, (origin, name)) in kept {
+        let found: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .flat_map(|(index, (tier, text))| {
+                places(text, &folded)
+                    .into_iter()
+                    .map(move |place| (*tier, index, place))
+            })
+            .collect();
+        let (tier, often, first) = match found.first() {
+            _ if origin <= 5 => (1, 0, (usize::MAX, usize::MAX)),
+            Some(&(tier, index, place)) => {
+                let often = found.iter().filter(|found| found.0 == tier).count();
+                (tier, often, (index, place))
+            }
+            None => (4, 0, (usize::MAX, usize::MAX)),
+        };
+        ranks.push((tier, std::cmp::Reverse(often), first, origin, folded, name));
+    }
     ranks.sort();
     let terms = ranks
         .into_iter()
-        .map(|(tier, _, _, name)| BiasTerm::new(name, [1.0, 0.8, 0.6, 0.4][tier - 1]))
+        .map(|(tier, .., name)| BiasTerm::new(name, [1.0, 0.8, 0.6, 0.4][tier - 1]))
         .collect();
 
     let mut pack = BiasPack::new(String::new(), terms, 100, served_rules(&config.privacy));

@@ -26,8 +26,16 @@ fn bias(answer: ContextAnswer) -> BiasPack {
     }
 }
 
+const PRODUCT_WORDS: [&str; 5] = ["Fonso", "Fonsos", "Alfonso", "CortexKit", "Claude"];
+
+/// The terms after the product words, which every pack starts with.
 fn terms(pack: &BiasPack) -> Vec<(&str, f64)> {
-    pack.terms
+    let (product, names) = pack.terms.split_at(PRODUCT_WORDS.len());
+    assert!(product
+        .iter()
+        .map(|term| (term.text.as_str(), term.weight))
+        .eq(PRODUCT_WORDS.map(|word| (word, 1.0))));
+    names
         .iter()
         .map(|term| (term.text.as_str(), term.weight))
         .collect()
@@ -42,7 +50,7 @@ fn build(names: &RegisteredNames, magic: &MagicContext) -> BiasPack {
 }
 
 #[test]
-fn registered_names_only_have_four_tiers_in_first_appearance_order() {
+fn names_that_came_up_go_before_a_workspace_nobody_mentioned() {
     let mut names = names();
     names.agents.push(RegisteredAgent {
         agent_id: "other".into(),
@@ -78,16 +86,15 @@ fn registered_names_only_have_four_tiers_in_first_appearance_order() {
     assert_eq!(
         terms(&pack),
         vec![
-            ("team/prefrontal-core", 1.0),
-            ("prefrontal-core", 1.0),
             ("Agent", 1.0),
-            ("SameProject", 1.0),
             ("Neighbor", 0.8),
             ("Cortex", 0.8),
+            ("prefrontal-core", 0.8),
             ("ModAlpha", 0.8),
             ("Elsewhere", 0.8),
             ("MemoryMod", 0.6),
             ("ModZulu", 0.6),
+            ("SameProject", 0.4),
             ("zeta", 0.4),
         ]
     );
@@ -95,7 +102,7 @@ fn registered_names_only_have_four_tiers_in_first_appearance_order() {
 }
 
 #[test]
-fn summary_title_then_text_then_answer_order_then_memory_and_offsets() {
+fn names_go_by_how_often_they_came_up_then_by_where_they_came_up_first() {
     let mut names = names();
     names.module_ids = [
         "Later",
@@ -125,8 +132,8 @@ fn summary_title_then_text_then_answer_order_then_memory_and_offsets() {
         terms(&build(&names, &magic)),
         vec![
             ("Agent", 1.0),
-            ("Beta", 0.8),
             ("Alpha", 0.8),
+            ("Beta", 0.8),
             ("Zulu", 0.8),
             ("Later", 0.8),
             ("MemoryFirst", 0.6),
@@ -212,6 +219,45 @@ fn dedup_keeps_highest_rank_and_unseen_names_use_lowercase_code_point_order() {
 }
 
 #[test]
+fn what_nobody_says_takes_no_place() {
+    let mut names = names();
+    names.projects.push(RegisteredProject {
+        name: "Shop".into(),
+        workspace_id: Some("home".into()),
+        owned_repositories: vec![OwnedRepository {
+            owner: "acme".into(),
+            repo: "storefront".into(),
+        }],
+    });
+    names.module_ids = vec!["plexus".into(), "fed:17cc237d:plexus".into()];
+    let magic = MagicContext {
+        memories: vec!["acme/storefront and fed:17cc237d:plexus".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        terms(&build(&names, &magic)),
+        vec![
+            ("Agent", 1.0),
+            ("storefront", 0.6),
+            ("plexus", 0.6),
+            ("Shop", 0.4),
+        ]
+    );
+}
+
+#[test]
+fn product_words_keep_their_spelling_and_place() {
+    let mut names = names();
+    names.agents[0].display_name = "claude".into();
+    names.module_ids = vec!["ALFONSO".into()];
+    let magic = MagicContext {
+        memories: vec!["alfonso".into()],
+        ..Default::default()
+    };
+    assert_eq!(terms(&build(&names, &magic)), vec![]);
+}
+
+#[test]
 fn names_longer_than_256_characters_are_dropped_not_truncated() {
     let mut names = names();
     names.module_ids = vec![
@@ -221,12 +267,14 @@ fn names_longer_than_256_characters_are_dropped_not_truncated() {
         String::new(),
     ];
     let pack = build(&names, &MagicContext::default());
-    assert_eq!(pack.terms.len(), 2);
-    assert_eq!(pack.terms[1].text, "é".repeat(256));
+    assert_eq!(
+        terms(&pack),
+        vec![("Agent", 1.0), ("é".repeat(256).as_str(), 0.4)]
+    );
 }
 
 #[test]
-fn absent_workspaces_do_not_make_unassigned_projects_tier_one() {
+fn a_fonso_without_a_workspace_doesnt_share_one_with_unassigned_projects() {
     let mut names = names();
     names.agents[0].workspace_id = None;
     names.projects.push(RegisteredProject {
@@ -234,9 +282,10 @@ fn absent_workspaces_do_not_make_unassigned_projects_tier_one() {
         workspace_id: None,
         owned_repositories: vec![],
     });
+    names.module_ids = vec!["Another".into()];
     assert_eq!(
         terms(&build(&names, &MagicContext::default())),
-        vec![("Agent", 1.0), ("Unassigned", 0.4)]
+        vec![("Agent", 1.0), ("Another", 0.4), ("Unassigned", 0.4)]
     );
 }
 
@@ -272,7 +321,7 @@ fn byte_cap_measures_complete_serialized_answer_and_hashes_after_trimming() {
         .unwrap();
     assert!(serde_json::to_vec(&trimmed).unwrap().len() <= config.pack_max_bytes);
     let trimmed = bias(trimmed);
-    assert_eq!(trimmed.terms, full.terms[..2]);
+    assert_eq!(trimmed.terms, full.terms[..full.terms.len() - 1]);
     names.module_ids.pop();
     assert_eq!(
         trimmed.version,
