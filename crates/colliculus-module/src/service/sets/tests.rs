@@ -1746,7 +1746,11 @@ async fn an_engine_never_tried_is_named_and_one_switched_off_is_not_offered() {
     );
     let detail = health().await;
     assert!(
-        detail.contains(&format!("{} unavailable: {SWITCHED_OFF}", id(google))),
+        detail.contains(&format!(
+            "{} unavailable: {}",
+            id(google),
+            UnavailableReason::SwitchedOff.text()
+        )),
         "{detail}"
     );
     assert!(!detail.contains("not tried yet"), "{detail}");
@@ -2481,7 +2485,10 @@ async fn health_names_the_picked_voice_message_model_and_why_it_is_unavailable()
     fake.set_presence(crate::peers::local_speech::Presence::Absent);
     speech.refresh().await;
     for (route, reason) in [
-        ("google/gemini-4-hydrogen", NO_ACTIVE_KEY),
+        (
+            "google/gemini-4-hydrogen",
+            "no active key mapped to this provider",
+        ),
         (
             "local/parakeet-tdt-0.6b-v3",
             "not installed on this computer",
@@ -2522,10 +2529,142 @@ async fn health_names_the_picked_voice_message_model_and_why_it_is_unavailable()
     f.sets.initialize().await.unwrap();
     let report = handler.health().await;
     assert_eq!(report.status, subc_client_rs::HealthStatus::Ok);
-    assert!(report.detail.unwrap().contains(&format!(
-        "The voice message model you picked isn't available: google/gemini-4-hydrogen ({UNPRICED})"
-    )));
+    assert!(report.detail.unwrap().contains(
+        "The voice message model you picked isn't available: google/gemini-4-hydrogen (a rate key is unpriced)"
+    ));
 }
 
 #[path = "voice_message_samples.rs"]
 mod voice_message_samples;
+
+#[path = "engines_read_samples.rs"]
+mod engines_read_samples;
+
+async fn engines_read(handler: &Handler) -> serde_json::Value {
+    handler
+        .dispatch("reserved:callosum", "colliculus.engines", json!({}), None)
+        .await
+        .unwrap()
+}
+
+fn engine_state<'a>(answer: &'a serde_json::Value, provider: &str, model: &str) -> &'a str {
+    answer["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == provider && row["model"] == model)
+        .unwrap_or_else(|| panic!("missing {provider}/{model}: {answer}"))["state"]
+        .as_str()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn engines_read_reports_catalog_states_under_compiled_provider_names() {
+    let f = Fixture::new();
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    let openai = "gpt-transcribe";
+    let google = "gemini-4-hydrogen";
+    assert_eq!(
+        engine_state(&engines_read(&handler).await, "openai", openai),
+        "needs_key"
+    );
+
+    let row = f
+        .rows
+        .iter()
+        .find(|row| row.engine.model == google)
+        .unwrap();
+    let mut unpriced = priced(row);
+    let CatalogValue::Entry(entry) = &mut unpriced.value else {
+        unreachable!()
+    };
+    entry.price_states.clear();
+    f.source.set("google", google, unpriced);
+    let mut unusable = platform_key();
+    unusable.usable = false;
+    f.keys(vec![unusable, key("google")]);
+    f.sets.initialize().await.unwrap();
+    let answer = engines_read(&handler).await;
+    assert_eq!(engine_state(&answer, "openai", openai), "sign_in_again");
+    assert_eq!(engine_state(&answer, "google", google), "no_price");
+
+    f.keys(vec![platform_key(), key("google")]);
+    let declared = f.sets.initialize().await.unwrap();
+    assert_eq!(declared.facts.engines[0].provider, "openai-platform");
+    let answer = engines_read(&handler).await;
+    assert_eq!(engine_state(&answer, "openai", openai), "ready");
+    assert!(!answer.to_string().contains("openai-platform"));
+
+    f.store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "INSERT INTO engine_trials(provider,model,proven,unreadable_in,off_until)
+         VALUES ('openai',?1,0,?2,unixepoch()+60)",
+            [openai, env!("CARGO_PKG_VERSION")],
+        )
+        .unwrap();
+    f.sets.recompute().await.unwrap();
+    assert_eq!(
+        engine_state(&engines_read(&handler).await, "openai", openai),
+        "switched_off"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn engines_read_reports_local_models_and_automatic_from_the_last_snapshot() {
+    let (f, fake, speech) = Fixture::with_local_ai().await;
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    let initial = engines_read(&handler).await;
+    assert_eq!(engine_state(&initial, "local", QWEN), "not_installed");
+    assert_eq!(engine_state(&initial, "local", PARAKEET), "not_installed");
+    assert!(initial.get("automatic").is_none());
+
+    fake.install(QWEN, Some(4.0));
+    fake.install(PARAKEET, Some(3.0));
+    speech.refresh().await;
+    assert_eq!(engines_read(&handler).await, initial);
+    f.sets.recompute().await.unwrap();
+    let fast = engines_read(&handler).await;
+    assert_eq!(engine_state(&fast, "local", QWEN), "ready");
+    assert_eq!(engine_state(&fast, "local", PARAKEET), "ready");
+    assert_eq!(fast["automatic"], "local/qwen3-asr-1.7b");
+
+    speech.configure(choose_voice_message_model("google/gemini-4-hydrogen"));
+    assert!(f.sets.recompute().await.unwrap().preferred.is_empty());
+    assert_eq!(engines_read(&handler).await, fast);
+
+    fake.install(QWEN, Some(17.0));
+    speech.refresh().await;
+    f.sets.recompute().await.unwrap();
+    let slow = engines_read(&handler).await;
+    assert_eq!(engine_state(&slow, "local", QWEN), "ready");
+    assert!(slow.get("automatic").is_none());
+
+    fake.set_answers(false);
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    speech.refresh().await;
+    f.sets.recompute().await.unwrap();
+    let silent = engines_read(&handler).await;
+    assert_eq!(engine_state(&silent, "local", QWEN), "not_answering");
+    assert_eq!(engine_state(&silent, "local", PARAKEET), "not_answering");
+    assert!(silent.get("automatic").is_none());
+}
+
+#[tokio::test]
+async fn engines_read_requires_an_empty_params_object() {
+    let f = Fixture::new();
+    f.keys(vec![]);
+    let handler = f.handler(f.sets.initialize().await.unwrap());
+    for params in [json!({"provider":"openai"}), json!([]), json!(null)] {
+        let error = handler
+            .dispatch("reserved:callosum", "colliculus.engines", params, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail.members["field"], "params");
+    }
+}

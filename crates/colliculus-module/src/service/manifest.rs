@@ -35,6 +35,7 @@ pub const QUERIES: &[&str] = &[
     "media.status",
     "media.result",
     "context.for_agent",
+    "colliculus.engines",
     "usage.read",
     "role.describe",
 ];
@@ -70,10 +71,15 @@ pub struct PhoneOperation {
 
 /// The operations a paired phone, or a desktop app paired from another
 /// computer, may call through Connected Devices:
-/// voice messages and calls. Computer dictation streams,
+/// voice messages, calls and model availability. Computer dictation streams,
 /// usage reads and operator tools stay off this list, so the phone gets them
 /// from no declaration.
 pub const PHONE_OPERATIONS: &[PhoneOperation] = &[
+    PhoneOperation {
+        name: "colliculus.engines",
+        title: "See which models are available",
+        description: "Which speech, call and media models this computer can use, and what's missing for the others.",
+    },
     PhoneOperation {
         name: "context.for_agent",
         title: "Read spelling hints",

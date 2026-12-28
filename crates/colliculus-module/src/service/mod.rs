@@ -4,6 +4,7 @@ use colliculus_core::store::{Migration, Store, UpgradeError};
 use cortexkit_role_media::errors::{Refusal, RefusalClass, RefusalDetail};
 
 mod assembly;
+pub(crate) mod engine_availability;
 #[cfg(feature = "test-fakes")]
 pub mod fake;
 mod handler;

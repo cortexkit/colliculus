@@ -10,7 +10,7 @@ use std::{
 use async_trait::async_trait;
 use colliculus_core::{
     clock::Clock,
-    context::ContextService,
+    context::{ContextService, CONTEXT_READERS},
     jobs::JobService,
     objects::{ObjectService, UploadAppendHead},
     usage::UsageService,
@@ -144,6 +144,14 @@ fn check_management_mode(mode: &CallMode, op: &str) -> Result<(), Refusal> {
 
 pub use colliculus_core::context::DESKTOP_APP_READER;
 const DESKTOP_APP: &str = "alfonso-desktop";
+
+fn app_reader(principal: &str, desktop_app: bool) -> &str {
+    if desktop_app {
+        DESKTOP_APP_READER
+    } else {
+        principal
+    }
+}
 
 fn usage_device(scope: Option<&ScopeStamp>) -> Option<UsageDevice> {
     let scope = scope.filter(|scope| scope.kind == ScopeKind::Federated)?;
@@ -1183,6 +1191,26 @@ impl Handler {
                     .unwrap_or_default();
                 encode(serde_json::json!({"engines": engines}))
             }
+            "colliculus.engines" => {
+                // Availability reveals which providers have usable keys, so
+                // admit only the same app readers that get spelling hints.
+                if !CONTEXT_READERS.contains(&app_reader(principal, desktop_app)) {
+                    return Err(Refusal::new(
+                        "unknown_agent".into(),
+                        "agent is unknown or not readable by this principal".into(),
+                        RefusalDetail::new(RefusalClass::Permanent),
+                    ));
+                }
+                if params.as_object().is_none_or(|members| !members.is_empty()) {
+                    return Err(invalid("params"));
+                }
+                let sets = self
+                    .0
+                    .sets
+                    .get()
+                    .ok_or_else(|| internal_error("engine availability unavailable"))?;
+                encode(sets.availability()?)
+            }
             "media.upload_begin" => call!(objects, upload_begin),
             "media.upload_append" => {
                 if let Some(payload) = payload {
@@ -1250,11 +1278,7 @@ impl Handler {
             // as `direct`, so a reader list naming it admits no other local
             // operator connection.
             "context.for_agent" => {
-                let reader = if desktop_app {
-                    DESKTOP_APP_READER
-                } else {
-                    principal
-                };
+                let reader = app_reader(principal, desktop_app);
                 self.context_for_agent(reader, decode(params)?).await
             }
             "usage.read" => call!(usage, read),
@@ -1870,7 +1894,6 @@ impl ModuleHandler for Handler {
                 ));
             }
         }
-        let mut engine_switched_off = false;
         let sets = self.0.sets.get();
         let keys_unreadable = ready && sets.is_some_and(|sets| sets.inventory.unread());
         let snapshot = sets.and_then(|sets| sets.snapshot().ok());
@@ -1885,7 +1908,6 @@ impl ModuleHandler for Handler {
             }
             for (engine, reason) in &snapshot.unavailable {
                 detail.push_str(&format!("; {engine} unavailable: {reason}"));
-                engine_switched_off |= *reason == super::sets::SWITCHED_OFF;
             }
             if !snapshot.untried.is_empty() {
                 detail.push_str(&format!("; not tried yet: {}", snapshot.untried.join(", ")));
@@ -1908,7 +1930,10 @@ impl ModuleHandler for Handler {
         } else if keys_unreadable {
             // Local engines don't need the vault, so the module is still usable.
             (HealthStatus::Ok, Some("Can't read the saved keys"))
-        } else if engine_switched_off {
+        } else if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.engine_switched_off)
+        {
             // Every other engine works, so nothing here needs attention.
             (HealthStatus::Ok, Some("An engine is switched off"))
         } else if orders_waiting_for_tracker != 0 {

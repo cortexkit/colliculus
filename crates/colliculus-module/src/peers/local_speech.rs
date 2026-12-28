@@ -8,6 +8,7 @@
 
 use super::{PeerError, PeerTransport};
 use crate::config::{LocalSpeechModel, VoiceMessageModel, VoiceMessageOrder};
+use crate::service::engine_availability::UnavailableReason;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colliculus_engines::{
@@ -44,7 +45,7 @@ use tokio::{
 mod repair;
 
 /// The provider that the media contract gives every engine on the computer itself.
-const PROVIDER: &str = "local";
+pub(crate) const PROVIDER: &str = "local";
 /// A changed model is signalled at once. Asking this often as well also finds a change
 /// whose signal was lost.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -65,11 +66,6 @@ const FIRST_PAUSE: Duration = Duration::from_millis(100);
 /// A job that takes longer than this is a long recording. It is asked about less often.
 const EAGER_FOR: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
-
-const NOT_INSTALLED: &str = "not installed on this computer";
-const CANT_RUN: &str = "this computer can't run it";
-const CHECK_FAILED: &str = "it failed its own check on this computer";
-const NO_ANSWER: &str = "the Local AI Engine doesn't answer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
@@ -94,7 +90,7 @@ enum Found {
         /// Measured by the Local AI Engine on this computer. Older versions don't say.
         seconds_per_minute: Option<f64>,
     },
-    Missing(&'static str),
+    Missing(UnavailableReason),
 }
 
 #[derive(Default)]
@@ -123,6 +119,11 @@ impl State {
             Found::Missing(_) => None,
         }
     }
+
+    fn fast_enough(&self, model: LocalSpeechModel) -> bool {
+        self.seconds_per_minute(model)
+            .is_some_and(|seconds| seconds <= FAST_ENOUGH_S)
+    }
 }
 
 /// What this computer offers for transcription under the present settings.
@@ -134,6 +135,9 @@ pub struct Offer {
     pub preferred: Vec<String>,
     /// The chosen model and why it isn't offered, if somebody may miss it.
     pub missing: Option<(String, &'static str)>,
+    /// What is installed, including models the current choice doesn't declare.
+    pub(crate) models: Vec<(LocalSpeechModel, Option<UnavailableReason>)>,
+    pub(crate) automatic: Option<LocalSpeechModel>,
 }
 
 pub struct LocalSpeech {
@@ -185,18 +189,34 @@ impl LocalSpeech {
 
     pub fn offer(&self) -> Offer {
         let state = self.state.lock().unwrap();
-        let Some(settings) = state.settings else {
-            return Offer::default();
+        let automatic_model = LocalSpeechModel::Qwen3Asr;
+        let mut offer = Offer {
+            models: LocalSpeechModel::ALL
+                .into_iter()
+                .map(|model| {
+                    let reason = match state.found(model) {
+                        Some(Found::Ready { .. }) => None,
+                        Some(Found::Missing(reason)) => Some(*reason),
+                        None if state.absent => Some(UnavailableReason::NotInstalled),
+                        None => Some(UnavailableReason::NoAnswer),
+                    };
+                    (model, reason)
+                })
+                .collect(),
+            automatic: state
+                .fast_enough(automatic_model)
+                .then_some(automatic_model),
+            ..Offer::default()
         };
+        let Some(settings) = state.settings else {
+            return offer;
+        };
+        offer.model = settings;
         let (first, local_first, picked_local) = match settings {
-            VoiceMessageModel::Automatic => (LocalSpeechModel::Qwen3Asr, true, false),
+            VoiceMessageModel::Automatic => (automatic_model, true, false),
             VoiceMessageModel::Local(model) => (model, true, true),
             VoiceMessageModel::Online(_) => (LocalSpeechModel::Qwen3Asr, false, false),
             VoiceMessageModel::LegacyOnlineFirst(model) => (model, false, false),
-        };
-        let mut offer = Offer {
-            model: settings,
-            ..Offer::default()
         };
         // Parakeet writes nonsense for a language it doesn't know, so it is only used
         // if a person chose it. Qwen3-ASR notices that, so it always stands by.
@@ -205,17 +225,12 @@ impl LocalSpeech {
             models.push(LocalSpeechModel::Qwen3Asr);
         }
         for model in models {
-            let Some(Found::Ready {
-                facts,
-                seconds_per_minute,
-            }) = state.found(model)
-            else {
+            let Some(Found::Ready { facts, .. }) = state.found(model) else {
                 continue;
             };
             offer.engines.push((**facts).clone());
             // A speed measurement should not overrule the model a person picked.
-            let fast = seconds_per_minute.is_some_and(|seconds| seconds <= FAST_ENOUGH_S);
-            if local_first && (fast || picked_local && model == first) {
+            if local_first && (state.fast_enough(model) || picked_local && model == first) {
                 offer.preferred.push(model.id().into());
             }
         }
@@ -223,11 +238,11 @@ impl LocalSpeech {
             let reason = match state.found(first) {
                 Some(Found::Missing(reason)) => Some(*reason),
                 Some(Found::Ready { .. }) => None,
-                None if picked_local && state.absent => Some(NOT_INSTALLED),
-                None if picked_local => Some(NO_ANSWER),
-                None => state.silent.then_some(NO_ANSWER),
+                None if picked_local && state.absent => Some(UnavailableReason::NotInstalled),
+                None if picked_local => Some(UnavailableReason::NoAnswer),
+                None => state.silent.then_some(UnavailableReason::NoAnswer),
             };
-            offer.missing = reason.map(|reason| (first.route().into(), reason));
+            offer.missing = reason.map(|reason| (first.route().into(), reason.text()));
         }
         offer
     }
@@ -339,17 +354,17 @@ fn usable(facts: &EngineFacts) -> bool {
 fn found(row: Option<&Value>, facts: Option<&EngineFacts>) -> Found {
     // The engine describes only models that can run on this computer.
     let (Some(row), Some(facts)) = (row, facts) else {
-        return Found::Missing(CANT_RUN);
+        return Found::Missing(UnavailableReason::CantRun);
     };
     if row["install_state"] != "installed" {
-        return Found::Missing(NOT_INSTALLED);
+        return Found::Missing(UnavailableReason::NotInstalled);
     }
     // It runs a job on the first backend that works here.
     let backend = row["backends"]
         .as_array()
         .and_then(|backends| backends.iter().find(|backend| backend["runnable"] == true));
     if backend.is_some_and(|backend| backend["self_check"]["state"] == "failed") {
-        return Found::Missing(CHECK_FAILED);
+        return Found::Missing(UnavailableReason::CheckFailed);
     }
     Found::Ready {
         facts: Box::new(facts.clone()),

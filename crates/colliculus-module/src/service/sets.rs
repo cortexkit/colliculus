@@ -1,11 +1,14 @@
 //! Live eligibility replaces declared facts only after the daemon accepts it.
 
-use super::internal_error;
+use super::{
+    engine_availability::{EngineAvailability, EngineAvailabilityRow, UnavailableReason},
+    internal_error,
+};
 use crate::{
     catalog::{CatalogError, CatalogService, CatalogValue, TrustCheck},
-    config::{OnlineVoiceModel, VoiceMessageModel, DEFAULT_CALL_MODEL},
+    config::{LocalSpeechModel, OnlineVoiceModel, VoiceMessageModel, DEFAULT_CALL_MODEL},
     describe::EngineCatalog,
-    peers::local_speech::{LocalSpeech, Offer},
+    peers::local_speech::{LocalSpeech, Offer, PROVIDER as LOCAL_PROVIDER},
     vault::{InventorySnapshot, ProviderKeys, VaultInventory, VaultService},
 };
 use async_trait::async_trait;
@@ -203,6 +206,8 @@ pub struct EngineSetSnapshot {
     /// the first reason found, so an operator can tell from health alone why an
     /// engine is missing from the declaration.
     pub unavailable: Vec<(String, &'static str)>,
+    pub(super) engine_switched_off: bool,
+    availability: EngineAvailability,
     /// Explicit switches are still relevant to health if an earlier check
     /// already explains why the engine is unavailable.
     pub(super) switched_off: std::collections::BTreeSet<(String, String)>,
@@ -227,6 +232,9 @@ pub struct EngineSets {
     /// What was declared about voice routing together with `declared`. Read and
     /// written only while `declared` is locked so both reflect the same update.
     voice_message: RwLock<VoiceMessageDeclaration>,
+    /// Settings reads need the last completed look, even if publishing the new
+    /// routing declaration is still waiting for the daemon.
+    availability: RwLock<Option<EngineAvailability>>,
     local_speech: Option<Arc<LocalSpeech>>,
     unsupported: tokio::sync::Mutex<bool>,
     /// The verified trust id the rows were last read for.
@@ -248,6 +256,7 @@ impl EngineSets {
             inventory: VaultInventory::default(),
             declared: Arc::default(),
             voice_message: RwLock::default(),
+            availability: RwLock::default(),
             local_speech: None,
             unsupported: tokio::sync::Mutex::new(false),
             read_for: Mutex::default(),
@@ -289,6 +298,7 @@ impl EngineSets {
             .map(|row| self.catalog.trigger(row).wait());
         futures_util::future::join_all(reads).await;
         let snapshot = self.snapshot()?;
+        self.remember_availability(&snapshot)?;
         self.accept(&snapshot)?;
         self.declared_catalog()
     }
@@ -345,6 +355,23 @@ impl EngineSets {
         self.snapshot_with(&inventory)
     }
 
+    fn remember_availability(&self, snapshot: &EngineSetSnapshot) -> Result<(), Refusal> {
+        *self
+            .availability
+            .write()
+            .map_err(|_| internal_error("engine availability unavailable"))? =
+            Some(snapshot.availability.clone());
+        Ok(())
+    }
+
+    pub(super) fn availability(&self) -> Result<EngineAvailability, Refusal> {
+        self.availability
+            .read()
+            .ok()
+            .and_then(|snapshot| snapshot.clone())
+            .ok_or_else(|| internal_error("engine availability unavailable"))
+    }
+
     /// Explain an omitted binding using the same exclusions reported in health.
     pub(crate) fn unoffered_reason(
         &self,
@@ -364,21 +391,29 @@ impl EngineSets {
             return None;
         }
         let provider = row.engine.provider.as_str();
-        let id = format!("{provider}/{model}");
         let snapshot = self.snapshot().ok()?;
-        let (_, reason) = snapshot
-            .unavailable
+        if !crate::describe::serves_kind(kind) {
+            return Some((provider, "no_catalog"));
+        }
+        let reason = snapshot
+            .availability
+            .engines
             .into_iter()
-            .find(|(engine, _)| engine == &id)?;
+            .find(|engine| {
+                engine.kind == *kind && engine.provider == provider && engine.model == model
+            })?
+            .unavailable?;
         let reason = match reason {
-            KEYS_UNREAD => "keys_unread",
-            NO_ACTIVE_KEY | UNUSABLE_KEY => crate::vault::CREDENTIAL_UNAVAILABLE_REASON,
-            KEY_HOST_MISMATCH => "credential_scope_mismatch",
-            SWITCHED_OFF => colliculus_core::usage::trials::SWITCHED_OFF_REASON,
-            WITHDRAWN => crate::catalog::WITHDRAWN_REASON,
-            TRUST_UNKNOWN => crate::catalog::UNCHECKED_REASON,
-            UNPRICED => "unpriced",
-            "decommissioned" => "decommissioned",
+            UnavailableReason::KeysUnread => "keys_unread",
+            UnavailableReason::NoActiveKey | UnavailableReason::UnusableKey => {
+                crate::vault::CREDENTIAL_UNAVAILABLE_REASON
+            }
+            UnavailableReason::KeyHostMismatch => "credential_scope_mismatch",
+            UnavailableReason::SwitchedOff => colliculus_core::usage::trials::SWITCHED_OFF_REASON,
+            UnavailableReason::CatalogWithdrawn => crate::catalog::WITHDRAWN_REASON,
+            UnavailableReason::TrustUnknown => crate::catalog::UNCHECKED_REASON,
+            UnavailableReason::Unpriced => "unpriced",
+            UnavailableReason::Decommissioned => "decommissioned",
             _ => "no_catalog",
         };
         Some((provider, reason))
@@ -390,6 +425,8 @@ impl EngineSets {
         let mut unavailable = Vec::new();
         let mut switches = std::collections::BTreeSet::new();
         let mut untried = Vec::new();
+        let mut engine_switched_off = false;
+        let mut availability_rows = Vec::new();
         let trials = self
             .catalog
             .trials()
@@ -406,7 +443,19 @@ impl EngineSets {
                 continue;
             }
             let id = format!("{}/{}", row.engine.provider, row.engine.model);
-            let mut skip = |reason: &'static str| unavailable.push((id.clone(), reason));
+            availability_rows.push(EngineAvailabilityRow {
+                kind: row.engine.kind.clone(),
+                provider: row.engine.provider.clone(),
+                model: row.engine.model.clone(),
+                local: row.engine.local,
+                unavailable: None,
+            });
+            let availability_row = availability_rows.last_mut().unwrap();
+            let mut skip = |reason: UnavailableReason| {
+                availability_row.unavailable = Some(reason);
+                engine_switched_off |= reason == UnavailableReason::SwitchedOff;
+                unavailable.push((id.clone(), reason.text()));
+            };
             let trial = trials.get(&(row.engine.provider.clone(), row.engine.model.clone()));
             let switched_off = trial == Some(&Trial::SwitchedOff);
             if switched_off {
@@ -414,7 +463,7 @@ impl EngineSets {
             }
             if row.engine.local {
                 if switched_off {
-                    skip(SWITCHED_OFF);
+                    skip(UnavailableReason::SwitchedOff);
                 } else {
                     runnable.push(row.engine.clone().into());
                 }
@@ -426,9 +475,9 @@ impl EngineSets {
                 continue;
             }
             let reason = match inventory.provider_keys(&row.engine.provider) {
-                ProviderKeys::Unread => Some(KEYS_UNREAD),
-                ProviderKeys::None => Some(NO_ACTIVE_KEY),
-                ProviderKeys::Unusable(_) => Some(UNUSABLE_KEY),
+                ProviderKeys::Unread => Some(UnavailableReason::KeysUnread),
+                ProviderKeys::None => Some(UnavailableReason::NoActiveKey),
+                ProviderKeys::Unusable(_) => Some(UnavailableReason::UnusableKey),
                 ProviderKeys::Usable => None,
             };
             if let Some(reason) = reason {
@@ -436,35 +485,35 @@ impl EngineSets {
                 continue;
             }
             if switched_off {
-                skip(SWITCHED_OFF);
+                skip(UnavailableReason::SwitchedOff);
                 continue;
             }
             let record = match self.catalog.record(&row.engine.provider, &row.engine.model) {
                 Ok(Some(record)) => record,
                 Ok(None) => {
-                    skip("no catalog read has succeeded");
+                    skip(UnavailableReason::CatalogUnread);
                     continue;
                 }
                 Err(CatalogError::Outdated) => {
-                    skip("no catalog read since the model catalog's trust changed");
+                    skip(UnavailableReason::CatalogOutdated);
                     continue;
                 }
                 Err(CatalogError::Withdrawn) => {
-                    skip(WITHDRAWN);
+                    skip(UnavailableReason::CatalogWithdrawn);
                     continue;
                 }
                 Err(CatalogError::TrustUnknown) => {
-                    skip(TRUST_UNKNOWN);
+                    skip(UnavailableReason::TrustUnknown);
                     continue;
                 }
                 Err(_) => return Err(internal_error("catalog store unavailable")),
             };
             let CatalogValue::Entry(entry) = record.value else {
-                skip("catalog has no such model");
+                skip(UnavailableReason::ModelUnknown);
                 continue;
             };
             if entry.decommissioned {
-                skip("decommissioned");
+                skip(UnavailableReason::Decommissioned);
                 continue;
             }
             let missing: Vec<_> = row
@@ -481,20 +530,20 @@ impl EngineSets {
                 });
             }
             if !missing.is_empty() {
-                skip(UNPRICED);
+                skip(UnavailableReason::Unpriced);
                 continue;
             }
             let Some(base) = entry.wire_api else {
-                skip(NO_HTTPS_ADDRESS);
+                skip(UnavailableReason::NoHttpsAddress);
                 continue;
             };
             let Ok(url) = reqwest::Url::parse(&request_url(&base, row)) else {
-                skip("catalog wire.api is not a valid URL");
+                skip(UnavailableReason::InvalidAddress);
                 continue;
             };
             // A copy that an older version saved can still hold such an address.
             if !may_carry_key(&url) {
-                skip(NO_HTTPS_ADDRESS);
+                skip(UnavailableReason::NoHttpsAddress);
                 continue;
             }
             let catalog_provider = row.engine.provider.as_str();
@@ -516,7 +565,7 @@ impl EngineSets {
                     untried.push(id);
                 }
             } else {
-                skip(KEY_HOST_MISMATCH);
+                skip(UnavailableReason::KeyHostMismatch);
             }
         }
         let Offer {
@@ -524,18 +573,45 @@ impl EngineSets {
             engines,
             mut preferred,
             missing,
+            models,
+            automatic,
         } = self
             .local_speech
             .as_ref()
             .map(|local_speech| local_speech.offer())
-            .unwrap_or_default();
+            .unwrap_or_else(|| Offer {
+                models: LocalSpeechModel::ALL
+                    .into_iter()
+                    .map(|model| (model, Some(UnavailableReason::NotInstalled)))
+                    .collect(),
+                ..Offer::default()
+            });
+        let mut automatic_route = None;
+        for (model, reason) in models {
+            let pair = (LOCAL_PROVIDER.to_owned(), model.id().to_owned());
+            let unavailable = reason.or_else(|| {
+                (trials.get(&pair) == Some(&Trial::SwitchedOff))
+                    .then_some(UnavailableReason::SwitchedOff)
+            });
+            if unavailable.is_none() && Some(model) == automatic {
+                automatic_route = Some(model.route());
+            }
+            availability_rows.push(EngineAvailabilityRow {
+                kind: Kind::Transcribe,
+                provider: pair.0,
+                model: pair.1,
+                local: true,
+                unavailable,
+            });
+        }
         for engine in engines {
             let trial = trials.get(&(engine.provider.clone(), engine.model.clone()));
             if trial == Some(&Trial::SwitchedOff) {
                 switches.insert((engine.provider.clone(), engine.model.clone()));
+                engine_switched_off = true;
                 unavailable.push((
                     format!("{}/{}", engine.provider, engine.model),
-                    SWITCHED_OFF,
+                    UnavailableReason::SwitchedOff.text(),
                 ));
             } else {
                 runnable.push(engine.into());
@@ -563,6 +639,11 @@ impl EngineSets {
         unpriced.sort_by(|a, b| {
             (&a.provider, &a.model, &a.billing_unit).cmp(&(&b.provider, &b.model, &b.billing_unit))
         });
+        availability_rows.sort_by(|a, b| {
+            (a.kind.as_str(), &a.provider, &a.model).cmp(&(b.kind.as_str(), &b.provider, &b.model))
+        });
+        availability_rows
+            .dedup_by(|a, b| a.kind == b.kind && a.provider == b.provider && a.model == b.model);
         Ok(EngineSetSnapshot {
             runnable,
             preferred,
@@ -570,6 +651,11 @@ impl EngineSets {
             voice_message_unavailable,
             unpriced,
             unavailable,
+            engine_switched_off,
+            availability: EngineAvailability {
+                engines: availability_rows,
+                automatic: automatic_route,
+            },
             switched_off: switches,
             untried,
         })
@@ -580,6 +666,7 @@ impl EngineSets {
         // newer set. The facts lock itself is never held across the RPC.
         let mut unsupported = self.unsupported.lock().await;
         let snapshot = self.snapshot()?;
+        self.remember_availability(&snapshot)?;
         let changed = {
             let unavailable = || internal_error("declared facts unavailable");
             let declared = self.declared.read().map_err(|_| unavailable())?;
@@ -763,22 +850,11 @@ async fn local_change(changes: &mut Option<tokio::sync::watch::Receiver<()>>) {
     }
 }
 
-/// Why an engine isn't offered whose replies this version can't read.
-pub(super) const SWITCHED_OFF: &str = "its reply couldn't be read and nothing on this computer shows that it ever gave a result; it is off for a day, or until Voice and Media is updated";
-const NO_HTTPS_ADDRESS: &str = "catalog serves no https wire.api";
-const KEYS_UNREAD: &str = "vault key list not read yet";
-const NO_ACTIVE_KEY: &str = "no active key mapped to this provider";
-const UNUSABLE_KEY: &str = "its key needs a new sign-in, or was refused";
-const KEY_HOST_MISMATCH: &str = "no key allows the wire.api host";
-const UNPRICED: &str = "a rate key is unpriced";
-const WITHDRAWN: &str = "model catalog withdrawn";
-const TRUST_UNKNOWN: &str = "model catalog trust can't be checked";
-
-pub(super) fn trust_reason(trust: &TrustCheck) -> Option<&'static str> {
+pub(super) fn trust_reason(trust: &TrustCheck) -> Option<UnavailableReason> {
     if trust.is_withdrawn() {
-        Some(WITHDRAWN)
+        Some(UnavailableReason::CatalogWithdrawn)
     } else if *trust == TrustCheck::Unknown {
-        Some(TRUST_UNKNOWN)
+        Some(UnavailableReason::TrustUnknown)
     } else {
         None
     }

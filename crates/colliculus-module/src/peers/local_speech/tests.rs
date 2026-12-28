@@ -143,7 +143,10 @@ async fn a_silent_engine_keeps_its_models_for_five_minutes_and_an_absent_one_non
     speech.refresh().await;
     assert!(speech.offer().engines.is_empty());
     let id = format!("local/{QWEN}");
-    assert_eq!(speech.offer().missing, Some((id, NO_ANSWER)));
+    assert_eq!(
+        speech.offer().missing,
+        Some((id, "the Local AI Engine doesn't answer"))
+    );
 
     fake.set_answers(true);
     speech.refresh().await;
@@ -165,11 +168,17 @@ async fn a_missing_model_is_named_with_its_reason_if_local_comes_first() {
     speech.configure(local_first(LocalSpeechModel::Qwen3Asr));
     speech.refresh().await;
     let id = || format!("local/{QWEN}");
-    assert_eq!(speech.offer().missing, Some((id(), NOT_INSTALLED)));
+    assert_eq!(
+        speech.offer().missing,
+        Some((id(), "not installed on this computer"))
+    );
     fake.install(QWEN, Some(5.0));
     fake.fail_check(QWEN);
     speech.refresh().await;
-    assert_eq!(speech.offer().missing, Some((id(), CHECK_FAILED)));
+    assert_eq!(
+        speech.offer().missing,
+        Some((id(), "it failed its own check on this computer"))
+    );
     assert!(speech.offer().engines.is_empty());
     speech.configure(settings(
         VoiceMessageOrder::OnlineFirst,

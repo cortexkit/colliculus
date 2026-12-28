@@ -481,6 +481,7 @@ fn manifest_and_describe_share_facts_and_honest_operations() {
             "media.status",
             "media.result",
             "context.for_agent",
+            "colliculus.engines",
             "usage.read",
             "role.describe",
             "colliculus.eval_status",
@@ -549,6 +550,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
                 "media.status",
                 "media.result",
                 "context.for_agent",
+                "colliculus.engines",
                 "usage.read",
                 "role.describe",
                 "colliculus.eval_status",
@@ -563,6 +565,7 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         );
     }
     let phone: Vec<Value> = [
+        "colliculus.engines",
         "context.for_agent",
         "media.cancel",
         "media.read",
@@ -589,6 +592,10 @@ fn static_manifest_keeps_legacy_fields_and_declares_served_streams() {
         // Connected Devices shows both on a phone and refuses longer ones.
         assert!((1..=60).contains(&operation.title.len()), "{name}");
         assert!((1..=120).contains(&operation.description.len()), "{name}");
+        if name == "colliculus.engines" {
+            assert_eq!(operation.title, "See which models are available");
+            assert_eq!(operation.description, "Which speech, call and media models this computer can use, and what's missing for the others.");
+        }
         json!({"surface":"management", "name":name, "audience":["app", "phone"],
             "title":operation.title, "description":operation.description})
     })

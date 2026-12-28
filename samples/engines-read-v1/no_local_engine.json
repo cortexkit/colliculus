@@ -1,0 +1,34 @@
+{
+  "result": {
+    "engines": [
+      {
+        "kind": "transcribe",
+        "local": false,
+        "model": "gemini-4-hydrogen",
+        "provider": "google",
+        "state": "needs_key"
+      },
+      {
+        "kind": "transcribe",
+        "local": true,
+        "model": "parakeet-tdt-0.6b-v3",
+        "provider": "local",
+        "state": "not_installed"
+      },
+      {
+        "kind": "transcribe",
+        "local": true,
+        "model": "qwen3-asr-1.7b",
+        "provider": "local",
+        "state": "not_installed"
+      },
+      {
+        "kind": "transcribe",
+        "local": false,
+        "model": "gpt-transcribe",
+        "provider": "openai",
+        "state": "sign_in_again"
+      }
+    ]
+  }
+}

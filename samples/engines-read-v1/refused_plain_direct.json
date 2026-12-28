@@ -1,0 +1,14 @@
+{
+  "code": "unknown_agent",
+  "detail": {
+    "causes": [
+      {
+        "code": "fonso_has_no_chat",
+        "group": "not_found",
+        "started": "no"
+      }
+    ],
+    "class": "permanent"
+  },
+  "message": "agent is unknown or not readable by this principal"
+}

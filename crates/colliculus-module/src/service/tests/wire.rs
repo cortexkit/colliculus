@@ -2328,6 +2328,104 @@ async fn bind_reserved_management(stream: &mut TcpStream, module_id: &str) -> Fr
 }
 
 #[tokio::test]
+#[cfg(feature = "test-fakes")]
+async fn engines_read_admits_only_app_readers_on_classic_routes() {
+    let (handler, _) = super::super::sets::fully_declared_handler().await;
+    handler.recover().await.unwrap();
+    let (_handle, mut stream, serving, _) = serve_handler(handler, &[]).await;
+    let callosum = json!({"kind":"reserved", "module_id":"callosum"});
+    let direct = json!({"kind":"direct"});
+    let required = colliculus_engines::rows::compiled_rows()
+        .unwrap()
+        .into_iter()
+        .filter(|row| crate::describe::serves_kind(&row.engine.kind))
+        .map(|row| {
+            (
+                row.engine.kind.as_str().to_owned(),
+                row.engine.provider,
+                row.engine.model,
+                row.engine.local,
+            )
+        })
+        .chain(
+            crate::config::LocalSpeechModel::ALL
+                .map(|model| ("transcribe".into(), "local".into(), model.id().into(), true)),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    for (index, (principal, app, mode, refusal)) in [
+        (callosum.clone(), None, "classic", None),
+        (direct.clone(), Some("alfonso-desktop"), "classic", None),
+        (direct.clone(), None, "classic", Some("unknown_agent")),
+        (
+            direct,
+            Some("another-app"),
+            "classic",
+            Some("unknown_agent"),
+        ),
+        (
+            json!({"kind":"reserved", "module_id":"astrocyte"}),
+            None,
+            "classic",
+            Some("unknown_agent"),
+        ),
+        (callosum.clone(), None, "flow", Some("not_admitted")),
+        (callosum, None, "codemode", Some("not_admitted")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let channel = 7 + index as u16;
+        let mut bind = json!({
+            "op":"route.bind", "route_channel":channel, "epoch":1,
+            "target":{"kind":"management_surface","module_id":"colliculus-fixture"},
+            "identity":{"harness":"invented-harness", "session":"invented-session"},
+            "principal":principal, "call_mode":mode,
+        });
+        if let Some(app) = app {
+            bind["operator_app"] = json!({"app":app,"pid":4242});
+        }
+        write_frame(&mut stream, FrameType::Request, 0, 10 + index as u64, bind).await;
+        assert_eq!(read_frame(&mut stream).await.header.ty, FrameType::Response);
+        write_frame(
+            &mut stream,
+            FrameType::Request,
+            channel,
+            100 + index as u64,
+            json!({"method":"colliculus.engines", "params":{}, "principal":"reserved:callosum"}),
+        )
+        .await;
+        let reply = read_frame(&mut stream).await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        if let Some(code) = refusal {
+            assert_eq!(reply.header.ty, FrameType::Error, "{body}");
+            assert_eq!(body["code"], code);
+            assert_eq!(body["detail"]["class"], "permanent");
+        } else {
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            let actual = body["result"]["engines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["kind"].as_str().unwrap().to_owned(),
+                        row["provider"].as_str().unwrap().to_owned(),
+                        row["model"].as_str().unwrap().to_owned(),
+                        row["local"].as_bool().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, required);
+            assert_eq!(body["result"]["automatic"], "local/qwen3-asr-1.7b");
+        }
+    }
+    drop(stream);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_automation_route_reaches_only_the_reads_of_the_module() {
     let handler = assembly(&Arc::new(Recording::default()));
     handler.recover().await.unwrap();
@@ -2353,6 +2451,7 @@ async fn an_automation_route_reaches_only_the_reads_of_the_module() {
         ("media.submit", false),
         ("media.stream_transcribe", false),
         ("realtime.watch", false),
+        ("colliculus.engines", false),
         ("role.describe", true),
         ("colliculus.unpriced_engines", true),
     ]
