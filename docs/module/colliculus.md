@@ -9,7 +9,9 @@ Voice and Media turns speech into text, and text into speech, images and video. 
 - **Calls with a Fonso.** From the phone you can call a Fonso and talk with it. A fast voice model answers you, using the Fonso's recent conversation, its memories and its board of open work. When it needs a fact, it asks a short-lived copy of the Fonso's conversation, which answers from everything the Fonso knows but can't change anything. When you ask for something to be done, it passes your words to the Fonso's chat and reads you the Fonso's answer when it comes (on Google Gemini Live Duplex 1, when you ask for it). When you hang up, the Fonso gets a transcript of the call. With it comes a card in the chat that opens the conversation, and the card stays as long as the chat. If a long call doesn't fit, the card shows the end of the conversation, and the Fonso gets the same part.
 - **Speech, images and video.** It can turn text into speech, and make images and short videos, through the providers that offer them.
 
-The phone and desktop apps use Voice and Media through Connected Devices. To do its work it uses:
+The phone and desktop apps use Voice and Media through Connected Devices. In settings, Alfonso can say why a model isn't available, for example that it needs a key or that it hasn't been downloaded. It can also show which model **Automatic** would use first on this computer. Connected Devices lists this permission as **See which models are available**.
+
+To do its work Voice and Media uses:
 
 - **Credential Vault** for provider keys.
 - **AI Model Routing** to pick the engine and the key.
