@@ -543,15 +543,17 @@ fn fixture_admission(params: Value) -> AccountForAnswer {
 }
 
 fn record(store: &Mutex<Store>, id: &str) -> Option<Value> {
+    raw_record(store, id).map(|row| serde_json::from_str(&row).unwrap())
+}
+
+fn raw_record(store: &Mutex<Store>, id: &str) -> Option<String> {
     let store = store.lock().unwrap();
     let mut stmt = store
         .connection()
         .prepare("SELECT record FROM media_tasks WHERE id = ?1")
         .unwrap();
     let mut rows = stmt.query([id]).unwrap();
-    rows.next()
-        .unwrap()
-        .map(|row| serde_json::from_str(&row.get::<_, String>(0).unwrap()).unwrap())
+    rows.next().unwrap().map(|row| row.get(0).unwrap())
 }
 
 fn stamp(agent: &str, worker: bool) -> ScopeStamp {

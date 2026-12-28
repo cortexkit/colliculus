@@ -1320,6 +1320,7 @@ mod tests {
                 count,
                 priced: false,
                 verdict_request: None,
+                output_facts: None,
                 status: Status::Accepted,
                 card_id: None,
                 approval_owner: None,
@@ -3134,7 +3135,7 @@ mod tests {
         let answer = Answer::from(
             tools
                 .budget
-                .media_verdict(task.verdict_request.clone().unwrap())
+                .media_verdict(task.verdict_question().unwrap())
                 .await,
         );
         verdict::apply(&tools, &mut task, answer).await.unwrap();

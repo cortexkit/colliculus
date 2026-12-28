@@ -581,20 +581,18 @@ impl MediaTools {
             )
             .with_max_cost_nanos(quote.max_cost_nanos)
             .with_agent_id(&owner.agent)
-            .with_media(
-                MediaSpend::new(
-                    kind.budget_kind(),
-                    MediaUse::Alfonso,
-                    &provider,
-                    &model,
-                    output,
-                )
-                .with_output_facts(output_facts),
-            );
+            .with_media(MediaSpend::new(
+                kind.budget_kind(),
+                MediaUse::Alfonso,
+                &provider,
+                &model,
+                output,
+            ));
             request.project_id.clone_from(&owner.project);
             request.credential_id = self.budget.only_key(&engine.provider, &provider);
             request
         });
+        let priced = verdict_request.is_some();
         let mut task = Task {
             id,
             revision: 0,
@@ -604,8 +602,9 @@ impl MediaTools {
             model,
             input: Some(input),
             count,
-            priced: verdict_request.is_some(),
+            priced,
             verdict_request,
+            output_facts: priced.then_some(output_facts),
             status: Status::Checking,
             card_id: None,
             approval_owner: None,
@@ -641,7 +640,7 @@ impl MediaTools {
         };
         self.tasks.insert(&task)?;
         drop(action);
-        let answer = match task.verdict_request.clone() {
+        let answer = match task.verdict_question() {
             Some(request) => {
                 tokio::select! {
                     biased;
@@ -939,7 +938,7 @@ impl MediaTools {
         self.save_task(task)?;
         if let Some(until) = task.run.reconcile_until_ms {
             if now < until {
-                let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
+                let request = task.verdict_question().ok_or(Code::InputUnavailable)?;
                 match Answer::from(self.budget.poll_media_verdict(request, None).await) {
                     Answer::Deferred(_) => return Ok(()),
                     Answer::Allow(hold, _) => task.hold_id = hold,
@@ -1000,7 +999,7 @@ impl MediaTools {
                 Ok(_) => {}
             }
         }
-        let request = task.verdict_request.clone().ok_or(Code::InputUnavailable)?;
+        let request = task.verdict_question().ok_or(Code::InputUnavailable)?;
         let answer = Answer::from(
             self.budget
                 .poll_media_verdict(request, Some(task.approval_owner()))

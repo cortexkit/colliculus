@@ -23,8 +23,8 @@ pub(super) struct TaskKeyCheck {
     tasks: Tasks,
     actions: Arc<Mutex<()>>,
     task_id: String,
-    /// The task's question, exactly as it was asked. It is repeated under the same
-    /// id, because a new one would ask the person for a second approval.
+    /// Keep the original question id so choosing a key won't ask the person
+    /// for a second approval.
     request: VerdictRequest,
 }
 
@@ -40,7 +40,7 @@ impl TaskKeyCheck {
             tasks,
             actions,
             task_id: task.id.clone(),
-            request: task.verdict_request.clone()?,
+            request: task.verdict_question()?,
         }))
     }
 

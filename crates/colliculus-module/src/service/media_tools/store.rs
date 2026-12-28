@@ -9,7 +9,7 @@ use colliculus_core::{
     store::{sqlite_refusal, Migration, Store, Void},
     usage::trials,
 };
-use cortexkit_role_budget::VerdictRequest;
+use cortexkit_role_budget::{OutputFacts, VerdictRequest};
 use cortexkit_role_media::{
     errors::{Refusal, RefusalClass, RefusalDetail},
     jobs::JobInput,
@@ -144,7 +144,11 @@ pub(super) struct Task {
     pub input: Option<Input>,
     pub count: u64,
     pub priced: bool,
+    /// Keep the stored request readable by older versions of Voice and Media.
+    /// Use `verdict_question` when sending it to Spending Tracker.
     pub verdict_request: Option<VerdictRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_facts: Option<OutputFacts>,
     pub status: Status,
     pub card_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +245,14 @@ pub(super) enum FailureContext {
 const RESULT_NOT_SAVED_DISK_FULL: &str = "The provider answered, but Voice and Media couldn't save the result. The provider has probably charged for it. The disk is full. Ask before you try again.";
 
 impl Task {
+    pub fn verdict_question(&self) -> Option<VerdictRequest> {
+        let mut question = self.verdict_request.clone()?;
+        if let Some(media) = &mut question.media {
+            media.output_facts = self.output_facts.clone().map(Box::new);
+        }
+        Some(question)
+    }
+
     pub fn tracker_delay(&self) -> Option<TrackerDelay> {
         self.tracker_wait
             .filter(|_| self.status == Status::WaitingApproval)?

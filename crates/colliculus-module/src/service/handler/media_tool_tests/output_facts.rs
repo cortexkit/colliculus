@@ -123,6 +123,25 @@ struct LegacyMedia {
     output: String,
 }
 
+#[derive(serde::Deserialize)]
+struct LegacyTask {
+    id: String,
+    status: String,
+    verdict_request: LegacyVerdictRequest,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyVerdictRequest {
+    request_id: String,
+    kind: String,
+    est_cost_nanos: u64,
+    max_cost_nanos: u64,
+    agent_id: String,
+    project_id: String,
+    media: LegacyMedia,
+}
+
 fn image() -> (Fixture, Value) {
     let mut args = image_args();
     args["format"] = json!("png");
@@ -293,22 +312,83 @@ async fn media_output_facts_samples_capture_the_handler_questions() {
 }
 
 #[tokio::test]
+async fn stored_order_is_readable_with_a_legacy_verdict_request() {
+    let (mut fixture, args) = image();
+    let mut tracker = Tracker::new().await;
+    tracker.attach(&mut fixture);
+    let question = generate(&mut tracker, &fixture, args, Catalog::WithFacts).await;
+    let id = question["params"]["request_id"].as_str().unwrap();
+    let row = raw_record(&fixture.fake.store, id).unwrap();
+
+    let old: LegacyTask = serde_json::from_str(&row)
+        .expect("an older Voice and Media must still read the stored waiting order");
+    assert_eq!(old.id, id);
+    assert_eq!(old.status, "waiting_approval");
+    let mut original = question["params"].clone();
+    assert!(original["media"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_facts")
+        .is_some());
+    assert_eq!(serde_json::to_value(old.verdict_request).unwrap(), original);
+    tracker.consumer.close().await;
+}
+
+#[tokio::test]
+async fn stored_order_without_facts_still_sends_the_original_question() {
+    let (mut fixture, args) = image();
+    let mut tracker = Tracker::new().await;
+    tracker.attach(&mut fixture);
+    let original = generate(&mut tracker, &fixture, args, Catalog::Legacy).await;
+    let id = original["params"]["request_id"].as_str().unwrap();
+    assert!(record(&fixture.fake.store, id)
+        .unwrap()
+        .get("output_facts")
+        .is_some());
+
+    fixture
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE media_tasks SET record = json_remove(record, '$.output_facts') WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    let ((), question, _) = tracker
+        .capture(Catalog::WithFacts, fixture.tick(5_000))
+        .await;
+    assert_eq!(question.unwrap(), original);
+    sample_status(&fixture, id, "waiting_approval").await;
+    assert!(record(&fixture.fake.store, id)
+        .unwrap()
+        .get("output_facts")
+        .is_none());
+    tracker.consumer.close().await;
+}
+
+#[tokio::test]
 async fn stored_request_keeps_facts_through_tracker_update_and_rollback() {
     let (mut fixture, args) = image();
     let mut tracker = Tracker::new().await;
     tracker.attach(&mut fixture);
     let original = generate(&mut tracker, &fixture, args, Catalog::Legacy).await;
     let id = original["params"]["request_id"].as_str().unwrap();
-    let stored = record(&fixture.fake.store, id).unwrap()["verdict_request"].clone();
+    let stored = record(&fixture.fake.store, id).unwrap();
     let facts = json!({"count":2,"width":512,"height":512,"format":"image/png"});
-    assert_eq!(stored["media"]["output_facts"], facts);
+    assert_eq!(stored["output_facts"], facts);
+    assert_eq!(stored["verdict_request"], original["params"]);
 
     let ((), updated, reads) = tracker
         .capture(Catalog::WithFacts, fixture.tick(5_000))
         .await;
     let updated = updated.unwrap();
     assert_eq!(reads, 2, "no extra catalog read on a repeat");
-    assert_eq!(updated["params"], stored);
+    let mut with_facts = stored["verdict_request"].clone();
+    with_facts["media"]["output_facts"] = facts;
+    assert_eq!(updated["params"], with_facts);
     assert!(serde_json::from_value::<LegacyMedia>(updated["params"]["media"].clone()).is_err());
 
     let ((), rolled_back, reads) = tracker.capture(Catalog::Legacy, fixture.tick(35_000)).await;
@@ -318,10 +398,9 @@ async fn stored_request_keeps_facts_through_tracker_update_and_rollback() {
         original,
         "only the optional facts differ from the updated request"
     );
-    assert_eq!(
-        record(&fixture.fake.store, id).unwrap()["verdict_request"],
-        stored
-    );
+    let after = record(&fixture.fake.store, id).unwrap();
+    assert_eq!(after["verdict_request"], stored["verdict_request"]);
+    assert_eq!(after["output_facts"], stored["output_facts"]);
     tracker.consumer.close().await;
 }
 
