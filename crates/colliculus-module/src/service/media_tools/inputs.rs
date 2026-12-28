@@ -1,3 +1,4 @@
+use cortexkit_role_budget::OutputFacts;
 use cortexkit_role_media::{
     describe::Engine,
     jobs::{check_input, ImageInput, JobInput, SynthesizeInput, VideoInput},
@@ -105,6 +106,7 @@ pub(super) struct Normalized {
     pub input: JobInput,
     pub count: u64,
     pub output: String,
+    pub output_facts: OutputFacts,
 }
 
 pub(super) fn normalize(
@@ -130,13 +132,13 @@ pub(super) fn normalize(
             }
         }
     }
-    let (input, count, output) = match kind {
+    let order = match kind {
         MediaKind::Image => image(read(args)?, engine)?,
         MediaKind::Video => video(read(args)?, engine, routed_facts)?,
         MediaKind::Speech => speech(read(args)?, engine)?,
         MediaKind::Transcription => return Err(Code::RouteUnavailable.into()),
     };
-    check_input(&input).map_err(|error| {
+    check_input(&order.input).map_err(|error| {
         Code::field(
             error
                 .field
@@ -145,14 +147,10 @@ pub(super) fn normalize(
                 .trim_start_matches("input."),
         )
     })?;
-    Ok(Normalized {
-        input,
-        count,
-        output,
-    })
+    Ok(order)
 }
 
-fn image(args: ImageArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+fn image(args: ImageArgs, engine: &Engine) -> Result<Normalized, ErrorBody> {
     let ImageArgs {
         prompt,
         mut size,
@@ -210,10 +208,17 @@ fn image(args: ImageArgs, engine: &Engine) -> Result<(JobInput, u64, String), Er
         _ => format,
     });
     output_format(engine, input.format.as_deref())?;
+    let mut output_facts = OutputFacts::default();
+    output_facts.count = Some(count);
     let mut output = format!("{count} image{}", if count == 1 { "" } else { "s" });
-    if let Some(size) = input.size.as_deref().and_then(dimensions) {
-        output.push_str(&format!(", {}x{}", size.0, size.1));
+    let size = input.size.as_deref().and_then(dimensions);
+    if let Some((width, height)) = size {
+        output.push_str(&format!(", {width}x{height}"));
     }
+    set_dimensions(
+        &mut output_facts,
+        size.or_else(|| input.resolution.as_deref().and_then(dimensions)),
+    );
     if let Some(format) = input
         .format
         .as_ref()
@@ -221,13 +226,46 @@ fn image(args: ImageArgs, engine: &Engine) -> Result<(JobInput, u64, String), Er
     {
         output.push_str(&format!(", {format}"));
     }
-    Ok((JobInput::Image(input), count, output))
+    output_facts.format = known_format(input.format.as_deref(), engine);
+    Ok(Normalized {
+        input: JobInput::Image(input),
+        count,
+        output,
+        output_facts,
+    })
 }
 
 fn dimensions(text: &str) -> Option<(u32, u32)> {
     let (width, height) = text.split_once(['x', ':'])?;
     let (width, height) = (width.parse().ok()?, height.parse().ok()?);
     (width > 0 && height > 0).then_some((width, height))
+}
+
+fn set_dimensions(facts: &mut OutputFacts, size: Option<(u32, u32)>) {
+    if let Some((width, height)) = size {
+        facts.width = Some(u64::from(width));
+        facts.height = Some(u64::from(height));
+    }
+}
+
+fn known_format(requested: Option<&str>, engine: &Engine) -> Option<String> {
+    let format = match (requested, engine.formats.as_slice()) {
+        (Some(format), _) => format,
+        (None, [only]) => only,
+        (None, _) => return None,
+    };
+    // Engine inputs may accept names or MIME parameters, but cards take bare MIME types.
+    let mime_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+    };
+    (format.len() <= 100
+        && format
+            .split_once('/')
+            .is_some_and(|(a, b)| mime_part(a) && mime_part(b)))
+    .then(|| format.to_owned())
 }
 
 fn aspect_size<'a>(ratio: &str, sizes: &'a [String]) -> Option<&'a str> {
@@ -252,7 +290,7 @@ fn video(
     args: VideoArgs,
     engine: &Engine,
     routed_facts: &Map<String, Value>,
-) -> Result<(JobInput, u64, String), ErrorBody> {
+) -> Result<Normalized, ErrorBody> {
     let VideoArgs {
         prompt,
         duration_s,
@@ -274,14 +312,23 @@ fn video(
         .with_aspect_ratio(aspect_ratio)
         .with_audio(audio);
     input.resolution = resolution;
-    Ok((
-        JobInput::Video(input),
-        1,
-        format!("1 video, {duration_s} s"),
-    ))
+    let mut output_facts = OutputFacts::default();
+    output_facts.count = Some(1);
+    output_facts.duration_ms = Some(duration_s * 1_000);
+    set_dimensions(
+        &mut output_facts,
+        input.resolution.as_deref().and_then(dimensions),
+    );
+    output_facts.format = known_format(input.format.as_deref(), engine);
+    Ok(Normalized {
+        input: JobInput::Video(input),
+        count: 1,
+        output: format!("1 video, {duration_s} s"),
+        output_facts,
+    })
 }
 
-fn speech(args: SpeechArgs, engine: &Engine) -> Result<(JobInput, u64, String), ErrorBody> {
+fn speech(args: SpeechArgs, engine: &Engine) -> Result<Normalized, ErrorBody> {
     let SpeechArgs {
         text,
         voice,
@@ -307,12 +354,17 @@ fn speech(args: SpeechArgs, engine: &Engine) -> Result<(JobInput, u64, String), 
     let format = format
         .or_else(|| engine.formats.first().cloned())
         .unwrap_or_default();
-    let output = format!("1 speech clip, {} characters", text.chars().count());
-    Ok((
-        JobInput::Synthesize(SynthesizeInput::new(text, voice, format)),
-        1,
-        output,
-    ))
+    let characters = text.chars().count();
+    let mut output_facts = OutputFacts::default();
+    output_facts.count = Some(1);
+    output_facts.characters = Some(characters as u64);
+    output_facts.format = known_format(Some(&format), engine);
+    Ok(Normalized {
+        input: JobInput::Synthesize(SynthesizeInput::new(text, voice, format)),
+        count: 1,
+        output: format!("1 speech clip, {characters} characters"),
+        output_facts,
+    })
 }
 
 fn nonblank(text: &str, field: &str) -> Result<(), ErrorBody> {
@@ -365,6 +417,44 @@ mod tests {
             formats.iter().map(|format| (*format).into()).collect(),
             LatencyClass::Interactive,
         )
+    }
+
+    #[test]
+    fn named_sizes_do_not_supply_pixel_dimensions() {
+        let mut image = engine(MediaKind::Image, &["image/png", "image/webp"]);
+        image.sizes = Some(vec!["portrait".into()]);
+        let mut video = engine(MediaKind::Video, &["video/mp4"]);
+        video.aspect_ratios = Some(vec!["16:9".into()]);
+        video.resolutions = Some(vec!["720p".into()]);
+        video.max_duration_ms = Some(8_000);
+
+        let image = normalize(
+            MediaKind::Image,
+            json!({"provider":"fixture-provider", "model":"fixture-model",
+            "prompt":"Bird", "size":"portrait"}),
+            &image,
+            &Map::new(),
+        )
+        .unwrap();
+        assert_eq!(image.output, "1 image");
+        assert_eq!(
+            serde_json::to_value(image.output_facts).unwrap(),
+            json!({"count":1})
+        );
+
+        let video = normalize(
+            MediaKind::Video,
+            json!({"provider":"fixture-provider", "model":"fixture-model",
+            "prompt":"Bird", "aspect_ratio":"16:9", "duration_s":5, "resolution":"720p"}),
+            &video,
+            &Map::new(),
+        )
+        .unwrap();
+        assert_eq!(video.output, "1 video, 5 s");
+        assert_eq!(
+            serde_json::to_value(video.output_facts).unwrap(),
+            json!({"count":1,"duration_ms":5000,"format":"video/mp4"})
+        );
     }
 
     #[test]

@@ -74,6 +74,22 @@ fn capability_providers(modules: Vec<CatalogEntry>, capability: &str) -> Vec<Str
 pub(crate) trait CapabilityDirectory: Send + Sync {
     async fn modules(&self, capability: &str) -> Result<Vec<String>, PeerError>;
 
+    /// `None` means the provider does not serve the required capability. Otherwise
+    /// the result says whether the same provider also serves the optional one.
+    async fn required_support(
+        &self,
+        module_id: &str,
+        required: &str,
+        _optional: Option<&str>,
+    ) -> Result<Option<bool>, PeerError> {
+        Ok(self
+            .modules(required)
+            .await?
+            .iter()
+            .any(|id| id == module_id)
+            .then_some(false))
+    }
+
     async fn provider(&self, capability: &str) -> Result<ResolvedProvider, PeerError> {
         let [id] = <[String; 1]>::try_from(self.modules(capability).await?)
             .map_err(|_| PeerError::Unavailable)?;
@@ -116,6 +132,25 @@ impl CapabilityDirectory for DaemonCatalog {
             self.snapshot().await?.entries,
             capability,
         ))
+    }
+
+    async fn required_support(
+        &self,
+        module_id: &str,
+        required: &str,
+        optional: Option<&str>,
+    ) -> Result<Option<bool>, PeerError> {
+        let snapshot = self.snapshot().await?;
+        Ok(snapshot
+            .entries
+            .iter()
+            .find(|module| {
+                module.module_id == module_id
+                    && module.is_running()
+                    && module.nonce_verified
+                    && declares(module, required)
+            })
+            .map(|module| optional.is_some_and(|capability| declares(module, capability))))
     }
 
     async fn provider(&self, capability: &str) -> Result<ResolvedProvider, PeerError> {
@@ -373,6 +408,11 @@ pub(crate) enum CapabilityReply {
     OtherOwner,
 }
 
+pub(crate) struct OptionalParams {
+    pub capability: &'static str,
+    pub omit: fn(&mut Value),
+}
+
 impl CapabilityTransport {
     pub(crate) async fn installed(&self) -> Result<bool, PeerError> {
         let installed = self.directory.installed(self.capability).await?;
@@ -433,20 +473,20 @@ impl CapabilityTransport {
     async fn requiring_provider(
         &self,
         capability: &str,
+        optional: Option<&str>,
         mut provider: ResolvedProvider,
         expected_owner: Option<&str>,
-    ) -> Result<Result<ResolvedProvider, CapabilityReply>, PeerError> {
+    ) -> Result<Result<(ResolvedProvider, bool), CapabilityReply>, PeerError> {
         loop {
             if expected_owner.is_some_and(|owner| owner != provider.id) {
                 return Ok(Err(CapabilityReply::OtherOwner));
             }
-            if self
+            if let Some(supports_optional) = self
                 .directory
-                .modules(capability)
+                .required_support(&provider.id, capability, optional)
                 .await?
-                .contains(&provider.id)
             {
-                return Ok(Ok(provider));
+                return Ok(Ok((provider, supports_optional)));
             }
             // An owner that stopped, or was replaced under another module id,
             // isn't listed either. Look the owner up again to tell those apart
@@ -551,15 +591,21 @@ impl CapabilityTransport {
         params: &Value,
         required: Option<&str>,
         expected_owner: Option<&str>,
+        optional: Option<&OptionalParams>,
     ) -> Attempt {
         let provider = match self.provider(expected_owner).await {
             Ok(provider) => provider,
             Err(error) if required.is_some() => return Attempt::Done(Err(error)),
             Err(error) => return Attempt::Retry(error),
         };
-        let provider = if let Some(capability) = required {
+        let (provider, supports_optional) = if let Some(capability) = required {
             match self
-                .requiring_provider(capability, provider, expected_owner)
+                .requiring_provider(
+                    capability,
+                    optional.map(|params| params.capability),
+                    provider,
+                    expected_owner,
+                )
                 .await
             {
                 Ok(Ok(provider)) => provider,
@@ -567,13 +613,18 @@ impl CapabilityTransport {
                 Err(error) => return Attempt::Done(Err(error)),
             }
         } else {
-            provider
+            (provider, false)
         };
         // Check the provider for this attempt, not the one before a route was refused.
         if expected_owner.is_some_and(|owner| owner != provider.id) {
             return Attempt::Done(Ok(CapabilityReply::OtherOwner));
         }
-        match self.route.call(&provider.id, method, params.clone()).await {
+        let mut params = params.clone();
+        // A retry can reach a different installation, even under the same module id.
+        if let Some(optional) = optional.filter(|_| !supports_optional) {
+            (optional.omit)(&mut params);
+        }
+        match self.route.call(&provider.id, method, params).await {
             Ok(answer) => Attempt::Done(Ok(CapabilityReply::Answer(answer, provider))),
             Err(RouteError::Open(value)) => match value["code"].as_str() {
                 _ if required.is_some() && expected_owner.is_none() => {
@@ -615,11 +666,24 @@ impl CapabilityTransport {
         required: Option<&str>,
         expected_owner: Option<&str>,
     ) -> Result<CapabilityReply, PeerError> {
+        self.call_resolved_with_optional(method, params, required, expected_owner, None)
+            .await
+    }
+
+    pub(crate) async fn call_resolved_with_optional(
+        &self,
+        method: &str,
+        params: Value,
+        required: Option<&str>,
+        expected_owner: Option<&str>,
+        optional: Option<OptionalParams>,
+    ) -> Result<CapabilityReply, PeerError> {
         let until = Instant::now() + self.deadline;
         let mut delay = Duration::from_millis(100);
         let mut last = PeerError::Unavailable;
         loop {
-            let attempt = self.attempt(method, &params, required, expected_owner);
+            let attempt =
+                self.attempt(method, &params, required, expected_owner, optional.as_ref());
             // Calls that require a capability but name no owner keep their
             // single attempt; their caller owns the deadline and any retries.
             let result = if required.is_some() && expected_owner.is_none() {

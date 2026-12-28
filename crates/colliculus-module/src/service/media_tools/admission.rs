@@ -13,7 +13,7 @@ use cortexkit_role_agent_orchestrator::{
     replies::{ItemReply, ItemState},
     AWAITED_WORK, AWAITED_WORK_CARD,
 };
-use cortexkit_role_budget::{MediaSpend, MediaUse, VerdictRequest};
+use cortexkit_role_budget::{MediaSpend, MediaUse, OutputFacts, VerdictRequest};
 use cortexkit_role_media::{bias::MediaPrivacy, describe::Engine};
 use cortexkit_role_routing::{
     capabilities::MEDIA_CHOICES,
@@ -547,15 +547,20 @@ impl MediaTools {
         };
         let provider = provider.to_owned();
         let model = model.to_owned();
-        let (input, count, output) = if kind == MediaKind::Transcription {
+        let (input, count, output, output_facts) = if kind == MediaKind::Transcription {
             let input = self
                 .normalize_transcription(&owner, args, &engine, &choice.facts, deadline, cancelled)
                 .await?;
-            let output = transcript_of(input.duration_ms());
-            (Input::Transcription(input), 1, output)
+            let (output, output_facts) = transcript_of(input.duration_ms());
+            (Input::Transcription(input), 1, output, output_facts)
         } else {
             let input = inputs::normalize(kind, args, &engine, &choice.facts)?;
-            (Input::Job(input.input), input.count, input.output)
+            (
+                Input::Job(input.input),
+                input.count,
+                input.output,
+                input.output_facts,
+            )
         };
         if !engine.local && !self.budget.enabled() {
             return Err(Code::SpendCheckUnavailable.into());
@@ -576,13 +581,16 @@ impl MediaTools {
             )
             .with_max_cost_nanos(quote.max_cost_nanos)
             .with_agent_id(&owner.agent)
-            .with_media(MediaSpend::new(
-                kind.budget_kind(),
-                MediaUse::Alfonso,
-                &provider,
-                &model,
-                output,
-            ));
+            .with_media(
+                MediaSpend::new(
+                    kind.budget_kind(),
+                    MediaUse::Alfonso,
+                    &provider,
+                    &model,
+                    output,
+                )
+                .with_output_facts(output_facts),
+            );
             request.project_id.clone_from(&owner.project);
             request.credential_id = self.budget.only_key(&engine.provider, &provider);
             request
@@ -1081,14 +1089,16 @@ async fn peer_bytes(
 }
 
 /// What an approval card says about a transcript, in the units that a person uses.
-fn transcript_of(duration_ms: u64) -> String {
+fn transcript_of(duration_ms: u64) -> (String, OutputFacts) {
     let seconds = duration_ms.div_ceil(1_000);
     let length = match (seconds / 60, seconds % 60) {
         (0, seconds) => format!("{seconds} s"),
         (minutes, 0) => format!("{minutes} min"),
         (minutes, seconds) => format!("{minutes} min {seconds} s"),
     };
-    format!("1 transcript, {length} of audio")
+    let mut facts = OutputFacts::default();
+    facts.duration_ms = Some(duration_ms);
+    (format!("1 transcript, {length} of audio"), facts)
 }
 
 #[cfg(test)]
@@ -1103,7 +1113,12 @@ mod tests {
             (125_000, "1 transcript, 2 min 5 s of audio"),
             (3_600_000, "1 transcript, 60 min of audio"),
         ] {
-            assert_eq!(transcript_of(duration_ms), text);
+            let (output, facts) = transcript_of(duration_ms);
+            assert_eq!(output, text);
+            assert_eq!(
+                serde_json::to_value(facts).unwrap(),
+                json!({"duration_ms": duration_ms})
+            );
         }
     }
 

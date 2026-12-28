@@ -1,7 +1,7 @@
 use crate::{
     catalog::{CatalogEntry, CatalogError, CatalogService, CatalogValue},
     peers::PeerError,
-    service::routing_transport::{CapabilityReply, CapabilityTransport},
+    service::routing_transport::{CapabilityReply, CapabilityTransport, OptionalParams},
 };
 use async_trait::async_trait;
 use colliculus_core::{
@@ -22,7 +22,7 @@ use colliculus_engines::rows::{
 use cortexkit_role_budget::{
     ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, Verdict, VerdictReply, VerdictRequest,
     WithdrawReply, WithdrawRequest, CONTRACT, LIMITS_KNOWN_CAPABILITY, LIMITS_KNOWN_CONSUMER,
-    RELEASE, SPENDING_UNSETTLED_CONSUMER, VERDICT, WITHDRAW,
+    MEDIA_OUTPUT_FACTS_CAPABILITY, RELEASE, SPENDING_UNSETTLED_CONSUMER, VERDICT, WITHDRAW,
 };
 use cortexkit_role_media::{
     describe::{Engine, Kind},
@@ -267,11 +267,22 @@ impl Owner for SpendingTracker {
         let transport = self.media.as_ref().ok_or(Unanswered::Unavailable)?;
         let params = serde_json::to_value(request).map_err(|_| Unanswered::Unreadable)?;
         let reply = transport
-            .call_resolved(
+            .call_resolved_with_optional(
                 VERDICT,
                 params,
                 Some(cortexkit_role_budget::BUDGET_MEDIA_CAPABILITY),
                 expected_owner,
+                Some(OptionalParams {
+                    capability: MEDIA_OUTPUT_FACTS_CAPABILITY,
+                    omit: |params| {
+                        if let Some(media) = params
+                            .get_mut("media")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            media.remove("output_facts");
+                        }
+                    },
+                }),
             )
             .await;
         decode_with_limits(
