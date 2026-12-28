@@ -50,6 +50,7 @@ use subc_protocol::{
 };
 use tokio::sync::Notify;
 
+mod output_facts;
 #[cfg(feature = "test-fakes")]
 mod paid;
 mod transcription;

@@ -7,7 +7,7 @@ use cortexkit_role_media::{
     jobs::TranscribeOutput,
 };
 
-const OWN: &str = "art_0000000000000030";
+pub(super) const OWN: &str = "art_0000000000000030";
 const FOREIGN: &str = "art_0000000000000031";
 const PROJECT: &str = "art_0000000000000032";
 const PCM: &str = "audio/L16;rate=16000;channels=1";
@@ -125,7 +125,7 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn fixture(replies: Vec<Reply>, byte_limit: Option<u64>) -> Fixture {
+pub(super) fn fixture(replies: Vec<Reply>, byte_limit: Option<u64>) -> Fixture {
     let mut engine = Engine::new(
         Kind::Transcribe,
         PROVIDER.into(),
@@ -153,12 +153,12 @@ fn fixture(replies: Vec<Reply>, byte_limit: Option<u64>) -> Fixture {
     f
 }
 
-fn args(id: &str) -> Value {
+pub(super) fn args(id: &str) -> Value {
     json!({"action":"generate","kind":"transcription","provider":PROVIDER,"model":MODEL,"artifact_id":id})
 }
 
 /// Silence that takes `sample_bytes`.
-fn silent_wav(sample_bytes: u32) -> Vec<u8> {
+pub(super) fn silent_wav(sample_bytes: u32) -> Vec<u8> {
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + sample_bytes).to_le_bytes());
     wav.extend(b"WAVEfmt ");

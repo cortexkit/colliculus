@@ -972,7 +972,7 @@ async fn recovery_stops_at_each_failed_hook_without_marking_ready() {
     }
 }
 
-mod wire;
+pub(super) mod wire;
 
 #[tokio::test(start_paused = true)]
 async fn recovery_accepts_work_before_routing_answers() {

@@ -1366,7 +1366,9 @@ async fn tool_catalog_serves_the_full_head_set_and_describes_the_view_operation(
     exit_success(&mut child).await;
 }
 
-async fn read_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+pub(in crate::service) async fn read_frame<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+>(
     stream: &mut S,
 ) -> Frame {
     loop {
@@ -1483,7 +1485,7 @@ async fn read_startup_routing_frame(stream: &mut TcpStream) -> Frame {
     }
 }
 
-async fn write_frame<S: tokio::io::AsyncWrite + Unpin>(
+pub(in crate::service) async fn write_frame<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     ty: FrameType,
     channel: u16,
@@ -1553,17 +1555,17 @@ fn proof(key: &[u8], domain: &[u8], client: &[u8], server: &[u8], daemon: &[u8])
     result.finalize().to_vec()
 }
 
-struct Daemon {
+pub(in crate::service) struct Daemon {
     listener: TcpListener,
     directory: tempfile::TempDir,
-    path: PathBuf,
+    pub(in crate::service) path: PathBuf,
     key: Vec<u8>,
     id: Vec<u8>,
     nonce: String,
 }
 
 impl Daemon {
-    async fn new() -> Self {
+    pub(in crate::service) async fn new() -> Self {
         std::fs::create_dir_all("target/scratch").unwrap();
         let directory = tempfile::tempdir_in("target/scratch").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1608,7 +1610,7 @@ impl Daemon {
         }
     }
 
-    async fn accept(&self) -> (TcpStream, String) {
+    pub(in crate::service) async fn accept(&self) -> (TcpStream, String) {
         let (mut stream, _) = timeout(Duration::from_secs(5), self.listener.accept())
             .await
             .unwrap()
