@@ -75,8 +75,18 @@ fn run_doctor(args: &[OsString]) -> ExitCode {
 async fn run() -> std::process::ExitCode {
     let started_ms = SystemClock.now_ms();
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("{}", colliculus_module::version::version());
-        return std::process::ExitCode::SUCCESS;
+        // A reader such as `head` may close the pipe first. That is no failure here.
+        return match writeln!(
+            std::io::stdout(),
+            "{}",
+            colliculus_module::version::version()
+        ) {
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                eprintln!("could not write the version: {error}");
+                ExitCode::FAILURE
+            }
+            _ => ExitCode::SUCCESS,
+        };
     }
     let crates = cortexkit_log::Crates::new()
         .own(["colliculus_module", "colliculus_core", "colliculus_engines"])
