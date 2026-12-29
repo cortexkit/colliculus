@@ -157,7 +157,7 @@ impl Fake {
             assert_eq!(request.project_id.as_deref(), Some("fixture-project"));
             assert_eq!(request.hold_id, None);
             let media = request.media.as_ref().unwrap();
-            assert_eq!(media.provider, self.engine.provider);
+            assert_eq!(media.provider, task["provider"].as_str().unwrap());
             assert_eq!(media.model, self.engine.model);
             if self.engine.kind == Kind::Image && task["count"] == 2 {
                 assert_eq!(request.max_cost_nanos, Some(250));
@@ -2749,7 +2749,7 @@ async fn the_model_list_prices_account_providers_and_skips_engines_of_other_modu
                 per: 1,
             },
         )),
-        vec![],
+        vec![ask("budget-first").into(), ask("budget-second").into()],
     );
     f.bindings.write().unwrap()[0].account_provider = "openai-platform".into();
     *f.fake.choices.lock().unwrap() = Some(vec![
@@ -2773,6 +2773,27 @@ async fn the_model_list_prices_account_providers_and_skips_engines_of_other_modu
     assert_eq!(model["prices"]["rate.output_image"]["units"], 7);
     assert_eq!(model["est_cost_nanos"], 11_648);
     assert!(answer.get("unusable_keys").is_none());
+
+    for named in ["openai", "openai-platform"] {
+        let (code, order) = f
+            .head(
+                "media",
+                json!({"action":"generate","kind":"image","provider":named,
+                    "model":"gpt-image-2.6-flare","prompt":PROMPT,"size":"1024x1024"}),
+            )
+            .await;
+        assert_eq!(code, None, "{named}: {order}");
+        let task = record(&f.fake.store, order["task_id"].as_str().unwrap()).unwrap();
+        assert_eq!(task["provider"], "openai-platform", "{named}");
+    }
+    let (code, _) = f
+        .head(
+            "media",
+            json!({"action":"generate","kind":"image","provider":"azure",
+                "model":"gpt-image-2.6-flare","prompt":PROMPT,"size":"1024x1024"}),
+        )
+        .await;
+    assert_eq!(code.as_deref(), Some("engine_unavailable"));
 }
 
 #[cfg(feature = "test-fakes")]

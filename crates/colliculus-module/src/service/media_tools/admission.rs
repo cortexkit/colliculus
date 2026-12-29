@@ -476,6 +476,27 @@ impl MediaTools {
         (!off.unwrap_or(false)).then_some(engine)
     }
 
+    /// The provider that routing lists an engine under when a caller names it as the
+    /// model catalog and the settings do: OpenAI's platform keys have a name of their own.
+    fn account_provider(
+        &self,
+        kind: MediaKind,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<String>, Code> {
+        Ok(self
+            .bindings
+            .read()
+            .map_err(|_| Code::TaskUnavailable)?
+            .iter()
+            .find(|binding| {
+                binding.engine.kind == kind.kind()
+                    && binding.engine.model == model
+                    && binding.engine.provider == provider
+            })
+            .map(|binding| binding.account_provider.clone()))
+    }
+
     /// Fill in the project of a call made from a code program. Spending rules
     /// can apply to a project, so a chat that can't be read stops the request
     /// instead of letting it pass without those rules.
@@ -523,7 +544,9 @@ impl MediaTools {
         let (card_capable, choices) = self
             .choices(&owner, kind, deadline, cancelled, true)
             .await?;
-        let (provider, model) = inputs::pin(&args)?;
+        let (named, model) = inputs::pin(&args)?;
+        let account = self.account_provider(kind, named, model)?;
+        let provider = account.as_deref().unwrap_or(named);
         let choice = choices
             .engines
             .iter()
