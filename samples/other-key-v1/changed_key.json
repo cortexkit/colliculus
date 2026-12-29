@@ -1,0 +1,196 @@
+[
+  {
+    "answer": {
+      "result": {
+        "account": {
+          "account_id": "fixture-account",
+          "credential_id": "fixture-credential",
+          "method": "api_key",
+          "provider": "fixture"
+        },
+        "admission": {
+          "id": "00000000-0000-4000-8000-000000000001/1",
+          "state": "admitted"
+        },
+        "pin": {
+          "admission_valid_until_ms": 60000,
+          "affinity_expires_at_ms": 10000,
+          "generation": 1,
+          "id": "pin:00000000-0000-4000-8000-000000000001",
+          "lease_valid_until_ms": 60000,
+          "mode": "admit"
+        },
+        "reason": {
+          "code": "decision",
+          "decision_id": "fixture-decision",
+          "policy_version": "fixture",
+          "quota_age_band": "fresh"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_for",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/1",
+        "conversation_key": "00000000-0000-4000-8000-000000000001",
+        "decision_id": "fixture-decision",
+        "hold_wait_max_s": 0,
+        "model": "fixture-model",
+        "provider": "fixture"
+      }
+    }
+  },
+  {
+    "answer": {
+      "result": {
+        "account": {
+          "account_id": "fixture-account",
+          "credential_id": "second-reference",
+          "method": "api_key",
+          "provider": "fixture"
+        },
+        "admission": {
+          "id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001",
+          "state": "admitted"
+        },
+        "pin": {
+          "admission_valid_until_ms": 60000,
+          "affinity_expires_at_ms": 10000,
+          "generation": 2,
+          "id": "pin:00000000-0000-4000-8000-000000000001",
+          "lease_valid_until_ms": 60000,
+          "mode": "admit"
+        },
+        "reason": {
+          "code": "decision",
+          "decision_id": "fixture-decision",
+          "policy_version": "fixture",
+          "quota_age_band": "fresh"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_for",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001",
+        "conversation_key": "00000000-0000-4000-8000-000000000001",
+        "decision_id": "fixture-decision",
+        "hold_wait_max_s": 0,
+        "model": "fixture-model",
+        "other_key": {
+          "admission_id": "00000000-0000-4000-8000-000000000001/1",
+          "limited_keys": [
+            "fixture-credential"
+          ]
+        },
+        "provider": "fixture"
+      }
+    }
+  },
+  {
+    "answer": {
+      "result": {
+        "release": {
+          "admission_id": "00000000-0000-4000-8000-000000000001/1",
+          "lease_ended": true,
+          "released": true,
+          "state": "active"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_release",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/1"
+      }
+    }
+  },
+  {
+    "answer": {
+      "result": {
+        "account": {
+          "account_id": "fixture-account",
+          "credential_id": "second-reference",
+          "method": "api_key",
+          "provider": "fixture"
+        },
+        "admission": {
+          "id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/renew/1",
+          "state": "admitted"
+        },
+        "pin": {
+          "admission_valid_until_ms": 90000,
+          "affinity_expires_at_ms": 40000,
+          "generation": 3,
+          "id": "pin:00000000-0000-4000-8000-000000000001",
+          "lease_valid_until_ms": 90000,
+          "mode": "renew"
+        },
+        "reason": {
+          "code": "decision",
+          "decision_id": "allocation",
+          "policy_version": "fixture",
+          "quota_age_band": "fresh"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_for",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/renew/1",
+        "conversation_key": "00000000-0000-4000-8000-000000000001",
+        "expected_pin": {
+          "generation": 2,
+          "id": "pin:00000000-0000-4000-8000-000000000001"
+        },
+        "hold_wait_max_s": 0,
+        "mode": "renew",
+        "model": "fixture-model",
+        "provider": "fixture"
+      }
+    }
+  },
+  {
+    "answer": {
+      "result": {
+        "observation": {
+          "bound": true,
+          "duplicate": false,
+          "effects": [],
+          "id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/started"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_observe",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001",
+        "event_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/started",
+        "kind": "admission_started",
+        "observed_at_ms": 30000,
+        "run_id": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  {
+    "answer": {
+      "result": {
+        "observation": {
+          "bound": true,
+          "duplicate": false,
+          "effects": [],
+          "id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/finished"
+        }
+      }
+    },
+    "request": {
+      "method": "route.account_observe",
+      "params": {
+        "admission_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001",
+        "event_id": "00000000-0000-4000-8000-000000000001/k-00000000000000000000000000000001/finished",
+        "kind": "run_finished",
+        "observed_at_ms": 30000
+      }
+    }
+  }
+]

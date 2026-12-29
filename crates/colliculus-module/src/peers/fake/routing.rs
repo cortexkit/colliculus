@@ -28,6 +28,7 @@ pub struct RoutingPeerFake {
     other_key: Arc<AtomicBool>,
     other_pins: Arc<Mutex<Vec<Value>>>,
     unused_admissions: Arc<Mutex<Vec<String>>>,
+    exchanges: Arc<Mutex<Vec<Value>>>,
     measurements: Arc<Mutex<(bool, FailureObservationBehavior)>>,
     measurement_started: Arc<tokio::sync::Notify>,
     measurement_finished: Arc<tokio::sync::Notify>,
@@ -45,6 +46,7 @@ impl RoutingPeerFake {
             other_key: Arc::default(),
             other_pins: Arc::default(),
             unused_admissions: Arc::default(),
+            exchanges: Arc::default(),
             measurements: Arc::new(Mutex::new((false, FailureObservationBehavior::Answer))),
             measurement_started: Arc::default(),
             measurement_finished: Arc::default(),
@@ -78,6 +80,11 @@ impl RoutingPeerFake {
     pub fn unused_admissions(&self) -> Vec<String> {
         self.unused_admissions.lock().unwrap().clone()
     }
+    /// Every request that changes or reports an admission, with its answer, in
+    /// the order in which they were asked.
+    pub fn exchanges(&self) -> Vec<Value> {
+        self.exchanges.lock().unwrap().clone()
+    }
     pub fn declare_engine_measurements(&self, enabled: bool) {
         self.measurements.lock().unwrap().0 = enabled;
     }
@@ -106,6 +113,27 @@ impl Drop for PendingMeasurement {
 #[async_trait]
 impl PeerTransport for RoutingPeerFake {
     async fn call(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
+        let request = json!({"method": method, "params": params});
+        let index = method.starts_with("route.account_").then(|| {
+            let mut exchanges = self.exchanges.lock().unwrap();
+            exchanges.push(json!({ "request": request }));
+            exchanges.len() - 1
+        });
+        let answer = self.answer(method, params).await;
+        if let Some(index) = index {
+            let shown = match &answer {
+                Ok(body) => serde_json::from_slice(body).unwrap_or(Value::Null),
+                Err(PeerError::Refused(refusal)) => json!({ "error": refusal }),
+                Err(_) => Value::Null,
+            };
+            self.exchanges.lock().unwrap()[index]["answer"] = shown;
+        }
+        answer
+    }
+}
+
+impl RoutingPeerFake {
+    async fn answer(&self, method: &str, params: Value) -> Result<Vec<u8>, PeerError> {
         let (declared, behavior) = *self.config.lock().unwrap();
         let (success, success_behavior) = *self.success.lock().unwrap();
         let (measurements, measurement_behavior) = *self.measurements.lock().unwrap();

@@ -31,7 +31,7 @@ codes! {
     InvalidParams => ("invalid_params", "A media tool parameter is invalid.", false),
     PrivacyLocalOnly => ("privacy_local_only", "This media must stay on your devices.", false),
     PriceUnknown => ("price_unknown", "The requested media has no known price.", false),
-    InputUnavailable => ("input_unavailable", "The media input is unavailable.", false),
+    InputUnavailable => ("input_unavailable", "The file for this order can't be read, or it changed after the order. Check its artifact id and order again.", false),
     SpendCheckUnavailable => ("spend_check_unavailable", "Spending Tracker isn't answering, so this request couldn't be checked. Try again in a moment. If the person has switched it off, they have to switch it on or remove it.", true),
     SpendingUnsettled => ("spending_unsettled", "Spending Tracker is still adding up earlier spending, so this order couldn't be checked. Try again in a moment.", true),
     SpendLimitReached => ("spend_limit_reached", budget::LIMIT_SENTENCE, false),

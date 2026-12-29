@@ -61,7 +61,10 @@ impl Limits {
     }
 
     pub(super) fn required(&self) -> ErrorBody {
-        self.error(Code::InvalidParams, "A start picture is required.")
+        self.error(
+            Code::InvalidParams,
+            "This model starts from a picture. Give its artifact id.",
+        )
     }
 }
 

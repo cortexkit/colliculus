@@ -855,8 +855,10 @@ async fn the_timer_waits_for_a_due_report_that_is_already_out_and_settling_does_
         routing.account_observe(release).await
     });
     tokio::task::yield_now().await;
+    // The next try comes due while the first one is still out.
+    let due = f.routing.next_timer_ms().await.unwrap().unwrap();
+    f.peer.recording.advance_clock(due - f.clock.now_ms());
     let now = f.clock.now_ms();
-    assert_eq!(f.routing.next_timer_ms().await.unwrap(), Some(now));
 
     f.routing.settle().await.unwrap();
     assert!(!finishing.is_finished());

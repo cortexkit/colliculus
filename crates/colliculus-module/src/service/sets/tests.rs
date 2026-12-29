@@ -566,6 +566,9 @@ impl Fixture {
         config: Config,
         engine: Arc<dyn colliculus_engines::engine::Engine>,
     ) -> crate::service::Services {
+        use colliculus_core::clock::Clock;
+        // The peer counts from zero, so its permissions would have run out long ago.
+        peer.advance_clock(SystemClock.now_ms().saturating_sub(peer.now_ms()));
         crate::service::assembly::assemble_with_declared(
             AssemblyInputs {
                 voice_front: None,
@@ -662,8 +665,6 @@ async fn openai_platform_job_routes_to_its_key_but_uses_openai_catalog_privacy_a
         .find(|row| row.engine.provider == "openai")
         .unwrap();
     let routing = RecordingRoutingPeer::new();
-    use colliculus_core::clock::Clock;
-    routing.advance_clock(SystemClock.now_ms().saturating_sub(routing.now_ms()));
     routing.set_admission_ttl_ms(60_000);
     let mut config = Config::default();
     config.privacy.insert(

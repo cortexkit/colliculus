@@ -798,7 +798,7 @@ async fn transcription_rejects_changed_or_unreadable_audio_before_submission() {
         );
         assert_eq!(
             sample_finish(&f, task, "failed")["summary"],
-            "input_unavailable: The media input is unavailable."
+            "input_unavailable: The file for this order can't be read, or it changed after the order. Check its artifact id and order again."
         );
     }
 }

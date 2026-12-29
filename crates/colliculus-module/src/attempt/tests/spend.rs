@@ -58,6 +58,30 @@ async fn add_second_key(f: &Fixture) {
     assert!(f.inventory.refresh(&vault).await);
 }
 
+/// A priced voice message with two keys, whose routing can name the second one.
+pub(super) async fn two_keys(engine: Arc<ScriptedEngine>, fake: &Arc<Fake>) -> Fixture {
+    let f = Fixture::with_options(
+        engine,
+        "fixture",
+        Config::default(),
+        FixtureOptions {
+            declared: true,
+            budget: fake.client(),
+            ..Default::default()
+        },
+        |peer| {
+            peer.offer_other_key();
+            peer.client()
+        },
+    )
+    .await;
+    f.peer.set_admission_ttl_ms(60_000);
+    price_audio(&f);
+    add_second_key(&f).await;
+    f.vault.allow_default_for("second-reference");
+    f
+}
+
 /// Makes the fixture's second of audio cost something.
 fn price_audio(f: &Fixture) {
     use colliculus_core::catalog::{self, CatalogAnswer, CatalogValue};
@@ -77,7 +101,7 @@ fn price_audio(f: &Fixture) {
     catalog::apply(&store, "fixture", "fixture-model", &answer).unwrap();
 }
 
-fn transcribing() -> Arc<ScriptedEngine> {
+pub(super) fn transcribing() -> Arc<ScriptedEngine> {
     let engine = Arc::new(ScriptedEngine::new());
     engine.script_engine(
         "fixture-model",
