@@ -737,6 +737,7 @@ impl Handler {
         let Some(tools) = self.0.media_tools.get() else {
             return Ok(());
         };
+        let mut work = tools.timer();
         let mut last = 0;
         loop {
             // Both remember a signal that comes before they are waited for, so
@@ -750,16 +751,20 @@ impl Handler {
                     .map_err(|code| internal_error(code.message()))?;
             }
             last = now;
-            let due = self.next_media_timer()?;
-            if due.is_some_and(|due| due <= now) {
-                self.fire_media_timer(now).await?;
-                continue;
-            }
+            let due = work
+                .schedule(now)
+                .await
+                .map_err(|code| internal_error(code.message()))?;
             // Sleeping doesn't count the time in which the computer itself slept,
             // and doesn't notice a clock that is set. So look at the clock often.
-            let wait = due.map_or(MEDIA_LOOK_MS, |due| (due - now).min(MEDIA_LOOK_MS));
+            let wait = due.map_or(MEDIA_LOOK_MS, |due| {
+                due.saturating_sub(now).min(MEDIA_LOOK_MS)
+            });
             let timer = tokio::time::sleep(std::time::Duration::from_millis(wait));
             tokio::select! {
+                result = work.complete(), if work.has_work() => {
+                    result.map_err(|code| internal_error(code.message()))?;
+                }
                 _ = changed => {},
                 _ = ended => {},
                 _ = timer => {},

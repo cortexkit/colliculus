@@ -838,7 +838,7 @@ impl MediaTools {
             call = call.with_budget_project(project.clone());
         }
         let (budget, tasks) = (self.budget.clone(), self.tasks.clone());
-        if let Some(check) = TaskKeyCheck::new(budget, tasks, self.actions.clone(), task) {
+        if let Some(check) = TaskKeyCheck::new(budget, tasks, self.gates.clone(), task) {
             call = call.with_key_check(check);
         }
         let call = Arc::new(call);

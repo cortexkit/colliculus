@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Arc, MutexGuard},
 };
 
@@ -7,6 +7,7 @@ use cortexkit_role_media::{
     errors::{Failure, RefusalClass},
     jobs::{CancelRequest, JobStatus},
 };
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
@@ -35,6 +36,88 @@ const STEP_RETRY_MS: u64 = 5_000;
 /// How often a task with a job under way is looked at although nobody announced
 /// the job's end.
 const LOOK_MS: u64 = 5_000;
+const MAX_STEPS: usize = 4;
+
+type TimerWork<'a> = BoxFuture<'a, Result<Option<String>, Code>>;
+
+/// Owns the unfinished work for one driver (or one manual timer drain). Dropping
+/// it also drops the steps, so none can write to the store after shutdown.
+pub(in crate::service) struct MediaTimer<'a> {
+    tools: &'a MediaTools,
+    work: FuturesUnordered<TimerWork<'a>>,
+    running: HashSet<String>,
+    syncing: bool,
+    driver: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl MediaTimer<'_> {
+    pub(in crate::service) async fn schedule(&mut self, now: u64) -> Result<Option<u64>, Code> {
+        let tools = self.tools;
+        // A manual drain and the live driver must not run overlapping steps.
+        // Don't keep ownership while the driver sleeps with no work in flight.
+        if self.driver.is_none() {
+            self.driver = Some(tools.timer_driver.lock().await);
+        }
+        let mut next = None;
+        if !self.syncing {
+            let sync = tools.next_sync()?;
+            if sync.is_some_and(|due| due <= now) {
+                self.syncing = true;
+                self.work.push(
+                    async move {
+                        tools.sync_recovered().await?;
+                        Ok(None)
+                    }
+                    .boxed(),
+                );
+            } else {
+                next = sync;
+            }
+        }
+
+        if self.running.len() < MAX_STEPS {
+            let mut next_step = tools.next_step(&self.running)?;
+            if next_step.is_some_and(|due| due <= now) {
+                let due = tools.due_steps(now, &self.running)?;
+                for (_, id) in due.into_iter().take(MAX_STEPS - self.running.len()) {
+                    self.running.insert(id.clone());
+                    self.work.push(
+                        async move {
+                            tools.run_step(&id, now).await;
+                            Ok(Some(id))
+                        }
+                        .boxed(),
+                    );
+                }
+                next_step = if self.running.len() == MAX_STEPS {
+                    None
+                } else {
+                    tools.next_step(&self.running)?
+                };
+            }
+            next = next.into_iter().chain(next_step).min();
+        }
+        if !self.has_work() {
+            self.driver = None;
+        }
+        Ok(next)
+    }
+
+    pub(in crate::service) fn has_work(&self) -> bool {
+        !self.work.is_empty()
+    }
+
+    pub(in crate::service) async fn complete(&mut self) -> Result<(), Code> {
+        match self.work.next().await.transpose()? {
+            Some(Some(id)) => {
+                self.running.remove(&id);
+            }
+            Some(None) => self.syncing = false,
+            None => {}
+        }
+        Ok(())
+    }
+}
 
 /// What a running task waits for, kept in memory because a start looks at every task
 /// anew.
@@ -226,7 +309,6 @@ impl RunLane {
 
 impl MediaTools {
     pub(in crate::service) async fn recover(&self) -> Result<(), Code> {
-        let _gate = self.actions.lock().await;
         let now = self.clock.now_ms();
         let mut rows = self.tasks.all()?;
         if let Some(void) = self.tasks.unfinished_is_void()? {
@@ -241,11 +323,13 @@ impl MediaTools {
                     && !task.run.cancel_decided
                     && !task.run.gone
             }) {
+                let _gate = self.gates.lock(&task.id).await;
                 self.interrupt(task, void).await?;
             }
         }
         let need_sync = rows.iter().any(|task| task.open_attempted);
         for mut task in rows {
+            let _gate = self.gates.lock(&task.id).await;
             if let Err(code) = self.recover_task(&mut task, now).await {
                 self.step_failed(&task.id, code).await;
                 if task.status == Status::Running {
@@ -267,6 +351,7 @@ impl MediaTools {
             .into_iter()
             .filter(|task| !task.status.visible() && due_ms(task).is_some_and(|due| due <= now))
         {
+            let _gate = self.gates.lock(&task.id).await;
             if let Err(code) = self.clean_internal(&mut task).await {
                 self.step_failed(&task.id, code).await;
             }
@@ -420,16 +505,22 @@ impl MediaTools {
     fn look_times(&self) -> Vec<(String, u64)> {
         self.looks()
             .iter()
-            .map(|(id, look)| {
-                // If the lane can't say, the task is looked at, and that look deals
-                // with the error. It must not stop the timer of all the others.
-                let ended = self
-                    .lane
-                    .as_ref()
-                    .is_some_and(|lane| lane.any_ended(&look.jobs).unwrap_or(true));
-                (id.clone(), if ended { 0 } else { look.at_ms })
-            })
+            .map(|(id, look)| (id.clone(), self.look_time(look)))
             .collect()
+    }
+
+    fn look_time(&self, look: &Look) -> u64 {
+        // If the lane can't say, the task is looked at, and that look deals
+        // with the error. It must not stop the timer of all the others.
+        let ended = self
+            .lane
+            .as_ref()
+            .is_some_and(|lane| lane.any_ended(&look.jobs).unwrap_or(true));
+        if ended {
+            0
+        } else {
+            look.at_ms
+        }
     }
 
     /// The clock was set back. All times that are kept lie ahead by as much, so
@@ -458,55 +549,94 @@ impl MediaTools {
     }
 
     pub(in crate::service) fn next_timer(&self) -> Result<Option<u64>, Code> {
-        let sync = *self
-            .next_sync_at_ms
+        Ok(self
+            .next_step(&HashSet::new())?
+            .into_iter()
+            .chain(self.next_sync()?)
+            .min())
+    }
+
+    pub(in crate::service) fn timer(&self) -> MediaTimer<'_> {
+        MediaTimer {
+            tools: self,
+            work: FuturesUnordered::new(),
+            running: HashSet::new(),
+            syncing: false,
+            driver: None,
+        }
+    }
+
+    fn next_sync(&self) -> Result<Option<u64>, Code> {
+        self.next_sync_at_ms
             .lock()
-            .map_err(|_| Code::TaskUnavailable)?;
+            .map(|due| *due)
+            .map_err(|_| Code::TaskUnavailable)
+    }
+
+    fn available_at(&self, id: &str, running: &HashSet<String>) -> Option<u64> {
+        if running.contains(id) {
+            return None;
+        }
+        let held = self.held_until(id);
+        (held != u64::MAX).then_some(held)
+    }
+
+    fn next_step(&self, running: &HashSet<String>) -> Result<Option<u64>, Code> {
         let looks = self.look_times();
         Ok(self
             .tasks
-            .next_due(|id| self.held_until(id))?
+            .next_due(|id| self.available_at(id, running))?
             .into_iter()
             .chain(
                 looks
                     .iter()
-                    .map(|(id, due)| (*due).max(self.held_until(id))),
+                    .filter_map(|(id, due)| Some((*due).max(self.available_at(id, running)?))),
             )
-            .chain(sync)
             .min())
     }
 
+    fn due_steps(&self, now: u64, running: &HashSet<String>) -> Result<Vec<(u64, String)>, Code> {
+        let mut due = HashMap::new();
+        let stored = self.tasks.due(now)?;
+        let looks = self.look_times().into_iter().map(|(id, at)| (at, id));
+        for (at, id) in stored.into_iter().chain(looks) {
+            if let Some(at) = self.available_at(&id, running).map(|hold| at.max(hold)) {
+                if at <= now {
+                    due.entry(id)
+                        .and_modify(|earliest: &mut u64| *earliest = (*earliest).min(at))
+                        .or_insert(at);
+                }
+            }
+        }
+        let mut due: Vec<_> = due.into_iter().map(|(id, at)| (at, id)).collect();
+        due.sort_unstable();
+        Ok(due)
+    }
+
     pub(in crate::service) async fn fire_timer(&self, now: u64) -> Result<(), Code> {
-        let _gate = self.reasks.lock().await;
-        let sync_due = self
-            .next_sync_at_ms
-            .lock()
-            .map_err(|_| Code::TaskUnavailable)?
-            .is_some_and(|due| due <= now);
-        if sync_due {
-            self.sync_recovered().await?;
-        }
-        let mut due = self.tasks.due(now)?;
-        for (id, at_ms) in self.look_times() {
-            if at_ms <= now && !due.contains(&id) {
-                due.push(id);
+        let mut timer = self.timer();
+        loop {
+            timer.schedule(now).await?;
+            if !timer.has_work() {
+                return Ok(());
             }
+            timer.complete().await?;
         }
-        for id in due {
-            if self.held_until(&id) > now {
-                continue;
-            }
-            self.holds().remove(&id);
-            if let Err(code) = self.step(&id, now).await {
-                let _action = self.actions.lock().await;
-                self.step_failed(&id, code).await;
-            }
+    }
+
+    async fn run_step(&self, id: &str, now: u64) {
+        if let Err(code) = self.step(id, now).await {
+            let _action = self.gates.lock(id).await;
+            self.step_failed(id, code).await;
         }
-        Ok(())
     }
 
     async fn step(&self, id: &str, now: u64) -> Result<(), Code> {
-        let action = self.actions.lock().await;
+        let action = self.gates.lock(id).await;
+        if self.held_until(id) > now {
+            return Ok(());
+        }
+        self.holds().remove(id);
         let mut current = match self.tasks.find(id)? {
             Some(Ok(task)) => task,
             Some(Err(Unreadable)) => {
@@ -524,9 +654,9 @@ impl MediaTools {
             }
         };
         let looked_for = self
-            .look_times()
-            .iter()
-            .any(|(look, at_ms)| look == id && *at_ms <= now);
+            .looks()
+            .get(id)
+            .is_some_and(|look| self.look_time(look) <= now);
         if !matches!(current.status, Status::Accepted | Status::Running) {
             // Only a task that works waits for jobs. Any other would be due again
             // at once for as long as this program runs.
@@ -555,7 +685,7 @@ impl MediaTools {
         }
     }
 
-    // Called with actions held. A local store error can prevent even saving a
+    // Called with the task's gate held. A local store error can prevent even saving a
     // delayed retry; keep that backoff in memory so the timer doesn't spin.
     async fn step_failed(&self, id: &str, code: Code) {
         tracing::warn!(task_id = id, code = code.as_str(), "media task step failed");

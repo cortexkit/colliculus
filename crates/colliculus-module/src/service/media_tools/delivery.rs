@@ -128,20 +128,26 @@ impl MediaTools {
             .map_err(|_| PeerError::Unavailable)?;
         if !*synced {
             let now = self.clock.now_ms();
-            let open = self
-                .tasks
-                .all()
-                .map_err(|_| PeerError::Unavailable)?
-                .into_iter()
-                .filter(|task| {
-                    task.status.visible()
-                        && !task.run.gone
-                        && !task.effect_done()
-                        && (!task.status.terminal() || now < deadline(task))
-                })
-                .map(|task| task.id)
-                .collect();
-            let params = SyncParams::new(instance(), open);
+            // The chat's awaited-work item may already be open while its order's
+            // row is still hidden. Read admissions first: one that left the set
+            // already has a visible row or was aborted. A later admission has to
+            // wait for this sync before it can open its item.
+            let mut open: std::collections::BTreeSet<_> =
+                self.checking.lock().unwrap().iter().cloned().collect();
+            open.extend(
+                self.tasks
+                    .all()
+                    .map_err(|_| PeerError::Unavailable)?
+                    .into_iter()
+                    .filter(|task| {
+                        task.status.visible()
+                            && !task.run.gone
+                            && !task.effect_done()
+                            && (!task.status.terminal() || now < deadline(task))
+                    })
+                    .map(|task| task.id),
+            );
+            let params = SyncParams::new(instance(), open.into_iter().collect());
             params.validate().map_err(|_| PeerError::InvalidReply)?;
             let _: SyncReply = peer_call(peer, AWAITED_WORK_SYNC, params, deadline_at).await?;
             *synced = true;

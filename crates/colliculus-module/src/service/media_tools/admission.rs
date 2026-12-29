@@ -42,6 +42,7 @@ use crate::{
 
 use super::{
     codes::Code,
+    gates::TaskGates,
     inputs, models, pricing,
     restart::Look,
     runner::RunLane,
@@ -149,9 +150,9 @@ pub(in crate::service) struct MediaTools {
     pub(super) peers: Arc<dyn Peers>,
     pub(super) synced: tokio::sync::Mutex<bool>,
     pub(super) next_sync_at_ms: Mutex<Option<u64>>,
-    pub(super) reasks: tokio::sync::Mutex<()>,
+    pub(super) timer_driver: tokio::sync::Mutex<()>,
     pub(super) lane: Option<RunLane>,
-    pub(super) actions: Arc<tokio::sync::Mutex<()>>,
+    pub(super) gates: TaskGates,
     pub(super) step_retries: Mutex<HashMap<String, u64>>,
     pub(super) checking: Mutex<HashSet<String>>,
     pub(super) looks: Mutex<HashMap<String, Look>>,
@@ -301,9 +302,9 @@ impl MediaTools {
             peers,
             synced: Default::default(),
             next_sync_at_ms: Default::default(),
-            reasks: Default::default(),
+            timer_driver: Default::default(),
             lane: None,
-            actions: Default::default(),
+            gates: Default::default(),
             step_retries: Default::default(),
             checking: Default::default(),
             looks: Default::default(),
@@ -651,7 +652,7 @@ impl MediaTools {
         let action = tokio::select! {
             biased;
             _ = cancelled.wait() => return Err(Code::TaskUnavailable.into()),
-            action = timeout_at(deadline, self.actions.lock()) => action.map_err(|_| Code::TaskUnavailable)?,
+            action = timeout_at(deadline, self.gates.lock(&task.id)) => action.map_err(|_| Code::TaskUnavailable)?,
         };
         let now = self.clock.now_ms();
         task.run.next_cleanup_at_ms = Some(now.saturating_add(CLEANUP_RETRY_MS));
@@ -673,7 +674,7 @@ impl MediaTools {
             }
             None => Answer::Allow(None, None),
         };
-        let _action = self.actions.lock().await;
+        let _action = self.gates.lock(&task.id).await;
         // Opening the awaited-work item has its own short bound after a verdict,
         // rather than using up its time while Spending Tracker is away.
         let deadline = Instant::now() + PREFLIGHT;
@@ -1005,7 +1006,7 @@ impl MediaTools {
             return Ok(());
         }
         if self.lane.is_some() {
-            let _gate = self.actions.lock().await;
+            let _gate = self.gates.lock(&task.id).await;
             let Some(current) = self.tasks.get(&task.id)? else {
                 return Ok(());
             };
@@ -1034,7 +1035,7 @@ impl MediaTools {
     /// Sends progress on a waiting or just-approved task. The item's card follows the
     /// task: a running task has none, so its progress clears the card.
     pub(super) async fn progress(&self, task: &Task, text: &str) {
-        let _gate = self.actions.lock().await;
+        let _gate = self.gates.lock(&task.id).await;
         let Ok(Some(mut task)) = self.tasks.get(&task.id) else {
             return;
         };
