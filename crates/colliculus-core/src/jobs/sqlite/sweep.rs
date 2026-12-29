@@ -68,8 +68,8 @@ impl Jobs {
         let (mut deleted, mut kept, mut position) = (0, 0, (-1, 0));
         let failed = loop {
             let batch = {
-                // Finishing, cancelling and submitting read a row, wait, and
-                // then write it, all under this gate.
+                // Retention must not remove a row while the lane is updating
+                // its status or synchronizing object references.
                 let _gate = self.0.gate.lock().await;
                 self.sweep_batch(now_ms, position)
             };
@@ -172,7 +172,8 @@ fn finished(
     let mut statement = tx
         .prepare_cached(
             "SELECT rowid,id,client_job_id,ended_at_ms,
-                    status NOT IN ('queued','running') AND objects_linked=1 AND objects_ended=1,
+                    status NOT IN ('queued','running') AND objects_linked=1 AND objects_ended=1
+                        AND budget_hold_id IS NULL,
                     EXISTS(SELECT 1 FROM tool_jobs WHERE job_id=jobs.id),
                     octet_length(request)+coalesce(octet_length(output),0)
              FROM jobs INDEXED BY jobs_finished

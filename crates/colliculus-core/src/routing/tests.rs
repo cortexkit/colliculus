@@ -38,6 +38,8 @@ struct Peer {
     success: AtomicBool,
     /// Every first admission is answered 20 ms late.
     slow_for: AtomicBool,
+    admission_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    finish_answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     granted: Mutex<Option<Value>>,
     /// Answers renewals with the last grant, but with this value at this place.
     other_renewal: Mutex<Option<(&'static str, &'static str)>>,
@@ -84,6 +86,10 @@ impl RoutingService for Peer {
         let result = self
             .recording
             .call("route.account_for", serde_json::to_value(&request).unwrap());
+        let held = self.admission_answer.lock().unwrap().take();
+        if let Some(held) = held {
+            held.await.unwrap();
+        }
         if self.silent_for.load(Ordering::Acquire) {
             return std::future::pending().await;
         }
@@ -118,7 +124,7 @@ impl RoutingService for Peer {
             .recording
             .call(
                 "route.account_observe",
-                serde_json::to_value(request).unwrap(),
+                serde_json::to_value(&request).unwrap(),
             )
             .map_err(|error| peer_error(error.refusal))?;
         if silent {
@@ -127,6 +133,12 @@ impl RoutingService for Peer {
         if starts {
             if let Some(refusal) = self.refused_start.lock().unwrap().take() {
                 return Err(peer_error(Some(refusal)));
+            }
+        }
+        if request.kind == ObserveKind::RunFinished {
+            let held = self.finish_answer.lock().unwrap().take();
+            if let Some(held) = held {
+                held.await.unwrap();
             }
         }
         if self.slow_finish.load(Ordering::Acquire) {
@@ -766,28 +778,128 @@ async fn finish_retry_that_expired_during_downtime_is_dropped_on_both_restarts()
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_joins_an_in_flight_call_before_replacement_recovery() {
+async fn shutdown_passes_a_first_admission_and_returns_the_late_grant() {
     let f = Fixture::new(100);
-    f.peer.silent_for.store(true, Ordering::Release);
+    let (answer, held) = tokio::sync::oneshot::channel();
+    *f.peer.admission_answer.lock().unwrap() = Some(held);
     let routing = f.routing.clone();
     let admission = tokio::spawn(async move {
-        routing
-            .account_for(AccountForRequest::new("fixture", "image", "job", "job/1"))
-            .await
+        let mut request = AccountForRequest::new("fixture", "image", "job", "job/1");
+        request.decision_id = Some("fixture-decision".into());
+        routing.account_for(request).await
     });
     tokio::task::yield_now().await;
     assert_eq!(f.peer.recording.calls().len(), 1);
     let routing = f.routing.clone();
     let shutdown = tokio::spawn(async move { routing.shutdown().await });
     tokio::task::yield_now().await;
-    assert!(!shutdown.is_finished());
-    tokio::time::advance(ADMISSION_ANSWER).await;
+    assert!(shutdown.is_finished());
+    shutdown.await.unwrap().unwrap();
+    assert!(!admission.is_finished());
+    answer.send(()).unwrap();
     assert_eq!(
         admission.await.unwrap().unwrap_err().code,
         "routing_unavailable"
     );
-    shutdown.await.unwrap().unwrap();
     assert_eq!(f.count("routing_admissions"), 0);
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].1["event_id"], "job/1/finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_finish_does_not_block_another_admission_but_is_joined_on_shutdown() {
+    let f = Fixture::new(100);
+    let id = f.submit(false).await.unwrap();
+    let (answer, held) = tokio::sync::oneshot::channel();
+    *f.peer.finish_answer.lock().unwrap() = Some(held);
+    let routing = f.routing.clone();
+    let finishing = tokio::spawn(async move {
+        let release =
+            AccountObserveRequest::new(format!("{id}/1/finished"), ObserveKind::RunFinished)
+                .with_admission_id(format!("{id}/1"));
+        routing.account_observe(release).await
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(f.peer.recording.calls().len(), 2);
+    let mut next = Box::pin(f.submit(false));
+    std::future::poll_fn(|cx| {
+        use std::{future::Future, task::Poll};
+        assert!(matches!(next.as_mut().poll(cx), Poll::Ready(Ok(_))));
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(f.count("jobs"), 2);
+
+    let routing = f.routing.clone();
+    let shutdown = tokio::spawn(async move { routing.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!shutdown.is_finished());
+    answer.send(()).unwrap();
+    finishing.await.unwrap().unwrap();
+    shutdown.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_routing_requests_for_one_admission_share_the_same_answer() {
+    let f = Fixture::new(100);
+    let (answer, held) = tokio::sync::oneshot::channel();
+    *f.peer.admission_answer.lock().unwrap() = Some(held);
+    let request = AccountForRequest::new("fixture", "image", "job", "job/1")
+        .with_decision_id("fixture-decision");
+    let routing = f.routing.clone();
+    let copy = request.clone();
+    let first = tokio::spawn(async move { routing.account_for(copy).await });
+    tokio::task::yield_now().await;
+    assert_eq!(f.peer.recording.calls().len(), 1);
+    let routing = f.routing.clone();
+    let second = tokio::spawn(async move { routing.account_for(request).await });
+    tokio::task::yield_now().await;
+    assert_eq!(f.peer.recording.calls().len(), 1);
+    answer.send(()).unwrap();
+    assert_eq!(
+        first.await.unwrap().unwrap(),
+        second.await.unwrap().unwrap()
+    );
+    assert_eq!(f.count("routing_admissions"), 1);
+    assert_eq!(f.peer.recording.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn routing_missing_job_renews_under_its_original_id_and_lapses_once() {
+    let f = Fixture::new(100);
+    let mut request = AccountForRequest::new("fixture", "image", "job", "job/1");
+    request.decision_id = Some("fixture-decision".into());
+    let initial = f.routing.account_for(request).await.unwrap();
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.peer.recording.calls().len(), 1);
+
+    let midpoint = f.routing.next_timer_ms().await.unwrap().unwrap();
+    f.peer.recording.advance_clock(midpoint);
+    f.routing.fire_timer(midpoint).await.unwrap();
+    let renewed = f.routing.live_admission("job").await.unwrap();
+    assert_eq!(renewed.admission.id, initial.admission.id);
+    assert!(renewed.pin.admission_valid_until_ms > initial.pin.admission_valid_until_ms);
+    assert_eq!(
+        f.peer.recording.calls()[1].1["admission_id"],
+        "job/1/renew/1"
+    );
+
+    let expires = renewed.pin.admission_valid_until_ms;
+    f.peer.recording.advance_clock(expires - midpoint);
+    f.routing.fire_timer(expires).await.unwrap();
+    assert_eq!(
+        f.routing.live_admission("job").await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    let release = AccountObserveRequest::new("job/1/finished", ObserveKind::RunFinished)
+        .with_admission_id("job/1");
+    f.routing.account_observe(release).await.unwrap();
+    f.routing.settle().await.unwrap();
+    assert_eq!(f.count("jobs"), 0);
+    let calls = f.peer.recording.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].1["event_id"], "job/1/finished");
 }
 
 #[tokio::test]
@@ -922,26 +1034,17 @@ async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
         let lapsing = routing.clone();
         let lapse = tokio::spawn(async move { lapsing.fire_timer(1000).await });
         work.failing.notified().await;
-        assert!(!lapse.is_finished());
-        let shutdown = shutdown_before_resume.then(|| {
-            let routing = routing.clone();
-            tokio::spawn(async move { routing.shutdown().await })
-        });
-        tokio::task::yield_now().await;
-        if let Some(shutdown) = &shutdown {
-            assert!(!shutdown.is_finished());
+        assert!(lapse.is_finished());
+        lapse.await.unwrap().unwrap();
+        assert!(!submit.is_finished());
+        let calls = peer.recording.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["event_id"], format!("{old}/1/finished"));
+        if shutdown_before_resume {
+            routing.shutdown().await.unwrap();
         }
         paused.resume.notify_one();
-        let new = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            let new = submit.await.unwrap();
-            lapse.await.unwrap().unwrap();
-            if let Some(shutdown) = shutdown {
-                shutdown.await.unwrap().unwrap();
-            }
-            new
-        })
-        .await
-        .expect("submit and lapse must not hold each other's locks");
+        let new = submit.await.unwrap();
         assert_eq!(
             jobs.status("fixture-principal", StatusRequest::new(old.clone()))
                 .await
@@ -965,10 +1068,7 @@ async fn concurrent_submit_and_lapse_do_not_invert_job_and_routing_locks() {
         }
         let calls = peer.recording.calls();
         assert_eq!(calls.len(), if shutdown_before_resume { 2 } else { 3 });
-        assert_eq!(
-            calls.last().unwrap().1["event_id"],
-            format!("{old}/1/finished")
-        );
+        assert_eq!(calls[1].1["event_id"], format!("{old}/1/finished"));
     }
 }
 

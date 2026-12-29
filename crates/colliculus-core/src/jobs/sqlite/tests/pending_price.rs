@@ -325,7 +325,7 @@ async fn budget_owner_swap_submit_shares_the_original_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spend_limit_approved_job_is_accepted_when_the_queue_fills_during_the_verdict() {
+async fn spend_limit_approved_job_keeps_its_place_while_the_owner_answers() {
     struct Admit;
 
     #[async_trait]
@@ -375,7 +375,12 @@ async fn spend_limit_approved_job_is_accepted_when_the_queue_fills_during_the_ve
         _ = &mut approved => panic!("the job completed before the owner gave its permission"),
         _ = owner.approval_entered.notified() => {},
     }
-    f.submit("filled-the-queue", Kind::Transcribe, 10).await;
+    let another = request("filled-the-queue", Kind::Transcribe, 10)
+        .with_decision_id("fixture-decision".into());
+    assert_eq!(
+        jobs.submit("alice", another).await.unwrap_err().code,
+        "queue_full"
+    );
     assert_eq!(
         jobs.room_for(&Kind::Transcribe).unwrap_err().code,
         "queue_full"

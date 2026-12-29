@@ -76,13 +76,18 @@ impl Call {
         let mut submit = std::pin::pin!(jobs.submit_tool(&self.call, submission));
         pending(submit.as_mut()).await;
         let (request, answer) = self.admits.try_recv().unwrap();
-        let grant = grant(request);
+        let grant = grant_at(request, jobs.0.clock.now_ms());
         answer.send(Ok(grant.clone())).unwrap();
         (submit.await.unwrap().job_id, grant)
     }
 }
 
 fn grant(request: AccountForRequest) -> AccountForAnswer {
+    grant_at(request, 0)
+}
+
+fn grant_at(request: AccountForRequest, now: u64) -> AccountForAnswer {
+    let until = now + 1000;
     AccountForAnswer::new(
         Admission {
             id: request.admission_id,
@@ -97,9 +102,9 @@ fn grant(request: AccountForRequest) -> AccountForAnswer {
         AccountPin::new(
             "scoped-fixture-pin",
             1,
-            1000,
-            1000,
-            1000,
+            until,
+            until,
+            until,
             AccountMode::Admit,
         ),
         AccountReason {
@@ -213,7 +218,9 @@ async fn the_job_of_a_media_task_is_not_counted_a_second_time() {
 async fn refused_insert_hands_off_release_without_waiting_under_the_gate() {
     for close in [true, false] {
         let f = Fixture::new(LaneOptions::default(), false);
-        let jobs = lane(&f, f.router.clone(), None);
+        let owner = Arc::new(super::concurrency::Tracking::default());
+        let jobs =
+            lane(&f, f.router.clone(), None).with_budget(Budget::new(owner.clone()), owner.clone());
         let mut call = Call::new("refused-insert-call");
         if !close {
             f.store
@@ -246,6 +253,7 @@ async fn refused_insert_hands_off_release_without_waiting_under_the_gate() {
                 "job_store_unavailable"
             }
         );
+        assert_eq!(*owner.releases.lock().unwrap(), ["hold-0"]);
         let (release, completion) = call.releases.try_recv().unwrap();
         assert_eq!(release.kind, ObserveKind::RunFinished);
         assert_eq!(release.event_id, format!("{}/finished", grant.admission.id));

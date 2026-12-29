@@ -21,6 +21,7 @@ use cortexkit_role_routing::{
 use rusqlite::{params, OptionalExtension, ToSql, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
@@ -214,8 +215,8 @@ impl Admission {
     }
 }
 
-/// A durable admission coordinator. Each operation holds a lifecycle read lease;
-/// shutdown takes the write lease, joining in-flight calls without detached tasks.
+/// A durable admission coordinator. Shutdown joins operations on stored rows,
+/// but not first admissions that are still waiting for the peer to answer.
 /// Bind the job owner weakly after constructing Jobs, which itself holds routing.
 pub struct Routing {
     store: Arc<Mutex<Store>>,
@@ -224,6 +225,8 @@ pub struct Routing {
     work: OnceLock<Weak<dyn AdmissionWork>>,
     renewal_retry_ms: u64,
     gate: AsyncMutex<()>,
+    reports: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    timer: AsyncMutex<()>,
     lifecycle: RwLock<bool>,
 }
 
@@ -241,6 +244,8 @@ impl Routing {
             work: OnceLock::new(),
             renewal_retry_ms: renewal_retry_ms.max(1),
             gate: AsyncMutex::new(()),
+            reports: Mutex::default(),
+            timer: AsyncMutex::new(()),
             lifecycle: RwLock::new(false),
         }
     }
@@ -250,9 +255,37 @@ impl Routing {
     }
 
     fn lease(&self) -> Result<tokio::sync::RwLockReadGuard<'_, bool>, Refusal> {
-        // A queued shutdown writer must not block a new RPC from Jobs while an
-        // existing callback waits for Jobs' gate. Refuse that RPC so Jobs can exit.
+        // A queued shutdown writer must not block a request made by a lapse
+        // callback that already holds a read lease.
         self.lifecycle.try_read().map_err(|_| unavailable())
+    }
+
+    /// Keep a single admission's reports, renewal, and finish ordered without
+    /// making a different admission wait for the peer.
+    fn turn(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut active = self.reports.lock().unwrap();
+        active.retain(|_, entry| entry.strong_count() > 0);
+        let entry = active.entry(id.into()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let turn = Arc::new(AsyncMutex::new(()));
+            *entry = Arc::downgrade(&turn);
+            turn
+        })
+    }
+
+    fn checked_answer(
+        &self,
+        request: &AccountForRequest,
+        row: Admission,
+    ) -> Result<AccountForAnswer, Refusal> {
+        if !row.request.same_body(request)
+            || row.released()
+            || row.lapsed
+            || self.clock.now_ms() >= row.validity()
+        {
+            return Err(refusal("admission_lapsed", RefusalClass::Permanent));
+        }
+        Ok(row.answer)
     }
 
     fn work(&self) -> Result<Arc<dyn AdmissionWork>, Refusal> {
@@ -676,13 +709,13 @@ impl Routing {
     async fn reconcile(&self, startup: bool) -> Result<(), Refusal> {
         let work = self.work()?;
         for (admission_id, job_id) in self.open()? {
-            // Jobs may await routing while accepting work. Never hold the
-            // coordinator mutex while calling into the job owner.
             let state = work.admission_state(&job_id).await?;
             if state != AdmissionState::Terminal && !(startup && state == AdmissionState::Missing) {
                 continue;
             }
-            let _gate = self.gate.lock().await;
+            let Ok(_turn) = self.turn(&admission_id).try_lock_owned() else {
+                continue;
+            };
             // Another caller may have released it meanwhile, or deleted it with
             // its job.
             if let Some(mut row) = self.admission(&admission_id)?.filter(|row| !row.released()) {
@@ -718,8 +751,7 @@ impl Routing {
 
     /// Whether the job goes on although its permission has run out, because its provider
     /// has accepted it. The admission is then kept for the reports about the job, but
-    /// it is never renewed again. This holds the coordinator's mutex, so
-    /// `admission_state` must never wait for routing.
+    /// it is never renewed again.
     async fn outlives(
         &self,
         work: &dyn AdmissionWork,
@@ -740,9 +772,23 @@ impl Routing {
     }
 
     async fn fire(&self, now: u64) -> Result<bool, Refusal> {
-        let gate = self.gate.lock().await;
-        let Some((kind, mut row)) = self.next_due(now)? else {
+        // A lapse calls into Jobs without holding its admission turn. Prevent
+        // another timer pass from claiming that lapse while the callback runs.
+        let Ok(_timer) = self.timer.try_lock() else {
             return Ok(false);
+        };
+        let Some((_, candidate)) = self.next_due(now)? else {
+            return Ok(false);
+        };
+        let id = candidate.request.admission_id;
+        let Ok(turn) = self.turn(&id).try_lock_owned() else {
+            return Ok(false);
+        };
+        let Some(mut row) = self.admission(&id)? else {
+            return Ok(true);
+        };
+        let Some((_, kind)) = row.due().filter(|(due, _)| *due <= now) else {
+            return Ok(true);
         };
         // Downtime can leave an old renewal timer ahead of an already expired
         // pin. Expiry wins: renewing now would revive work using a stale decision.
@@ -762,9 +808,8 @@ impl Routing {
                     return Ok(true);
                 }
                 self.save(&row)?;
-                // The lifecycle lease still lets shutdown wait for this callback.
-                // Release the coordinator mutex before Jobs, which may await routing.
-                drop(gate);
+                // Jobs drains the attempt's reports as part of stopping it.
+                drop(turn);
                 if matches!(
                     work.admission_state(&row.request.conversation_key).await?,
                     AdmissionState::Queued | AdmissionState::Running
@@ -772,7 +817,7 @@ impl Routing {
                     work.fail_admission(&row.request.conversation_key, row.lapse_failure())
                         .await?;
                 }
-                let _gate = self.gate.lock().await;
+                let _turn = self.turn(&row.request.admission_id).lock_owned().await;
                 // Another lapse callback or the completing attempt may already
                 // have released the admission while the job transition ran, or
                 // it was deleted with its job.
@@ -815,7 +860,7 @@ impl RoutingService for Routing {
         if *stopped {
             return Err(unavailable());
         }
-        let _gate = self.gate.lock().await;
+        let _turn = self.turn(admission_id).lock_owned().await;
         let mut row = self.admission(admission_id)?.ok_or_else(storage)?;
         row.served_at_ms.get_or_insert_with(|| self.clock.now_ms());
         self.save(&row)
@@ -842,29 +887,44 @@ impl RoutingService for Routing {
         &self,
         mut request: AccountForRequest,
     ) -> Result<AccountForAnswer, Refusal> {
-        let stopped = self.lease()?;
-        if *stopped {
-            return Err(unavailable());
-        }
-        let _gate = self.gate.lock().await;
         if request.mode() != AccountMode::Admit {
             return Err(refusal("invalid_params", RefusalClass::Permanent));
         }
         request.hold_wait_max_s = Some(0);
-        if let Some(row) = self.admission(&request.admission_id)? {
-            if !row.request.same_body(&request)
-                || row.released()
-                || row.lapsed
-                || self.clock.now_ms() >= row.validity()
-            {
-                return Err(refusal("admission_lapsed", RefusalClass::Permanent));
+        let _turn = self.turn(&request.admission_id).lock_owned().await;
+        {
+            let stopped = self.lease()?;
+            if *stopped {
+                return Err(unavailable());
             }
-            return Ok(row.answer);
+            let _gate = self.gate.lock().await;
+            if let Some(row) = self.admission(&request.admission_id)? {
+                return self.checked_answer(&request, row);
+            }
         }
         let answer = self.call_for(request.clone()).await?;
-        let row = Admission::new(request, answer.clone(), self.clock.now_ms());
-        self.insert(&row)?;
-        Ok(answer)
+        if let Ok(stopped) = self.lease() {
+            if !*stopped {
+                let _gate = self.gate.lock().await;
+                if let Some(row) = self.admission(&request.admission_id)? {
+                    return self.checked_answer(&request, row);
+                }
+                let row = Admission::new(request, answer.clone(), self.clock.now_ms());
+                self.insert(&row)?;
+                return Ok(answer);
+            }
+        }
+        // A replacement process cannot recover an admission that never had a
+        // row. Try returning the late grant directly, even though routing stopped.
+        let id = answer.admission.id;
+        let _ = self
+            .call_observe(
+                AccountObserveRequest::new(format!("{id}/finished"), ObserveKind::RunFinished)
+                    .with_admission_id(id)
+                    .with_observed_at_ms(self.clock.now_ms()),
+            )
+            .await;
+        Err(unavailable())
     }
 
     async fn account_release(&self, request: AccountReleaseRequest) -> Result<(), Refusal> {
@@ -887,9 +947,12 @@ impl RoutingService for Routing {
             !row.started && !row.released() && !row.lapsed && self.clock.now_ms() < row.validity()
         };
         let question = {
-            let _gate = tokio::time::timeout_at(replacement.until, self.gate.lock())
-                .await
-                .ok()?;
+            let _turn = tokio::time::timeout_at(
+                replacement.until,
+                self.turn(&replacement.current_id).lock_owned(),
+            )
+            .await
+            .ok()?;
             let row = self.admission(&replacement.current_id).ok()??;
             if !can_replace(&row) {
                 return None;
@@ -903,9 +966,12 @@ impl RoutingService for Routing {
         .await
         .ok()??;
         let kept = async {
-            let _gate = tokio::time::timeout_at(replacement.until, self.gate.lock())
-                .await
-                .ok()?;
+            let _turn = tokio::time::timeout_at(
+                replacement.until,
+                self.turn(&replacement.current_id).lock_owned(),
+            )
+            .await
+            .ok()?;
             let old = self.admission(&replacement.current_id).ok()??;
             if !can_replace(&old) || !replacement.accepts(&question, &grant, self.clock.now_ms()) {
                 return None;
@@ -939,8 +1005,8 @@ impl RoutingService for Routing {
         if *stopped {
             return Err(unavailable());
         }
-        let _gate = self.gate.lock().await;
         let admission_id = request.admission_id.as_deref().ok_or_else(storage)?;
+        let _turn = self.turn(admission_id).lock_owned().await;
         let mut row = self.admission(admission_id)?.ok_or_else(storage)?;
         if request.kind == ObserveKind::RunFinished {
             if row.run_finished_answered {

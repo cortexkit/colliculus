@@ -12,6 +12,7 @@ struct BudgetPeer {
     release_timeout: AtomicBool,
     owner: Option<String>,
     released_holds: Mutex<Vec<Hold>>,
+    verdict_answer: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 #[async_trait]
@@ -22,6 +23,10 @@ impl budget::Owner for BudgetPeer {
         _: Option<&Hold>,
     ) -> Result<budget::LimitVerdict<Verdict>, budget::Unanswered> {
         self.verdicts.fetch_add(1, Ordering::SeqCst);
+        let held = self.verdict_answer.lock().unwrap().take();
+        if let Some(held) = held {
+            held.await.unwrap();
+        }
         let mut answer =
             budget::LimitVerdict::legacy(Verdict::allow_with_hold("fixture-lane-hold", 60_000));
         if let Some(owner) = &self.owner {
@@ -93,6 +98,115 @@ fn image_output() -> JobOutput {
     let mut image = media(b"fixture image").with_width(8).with_height(8);
     image.mime = "image/png".into();
     JobOutput::Image(ImageOutput::new(vec![image]))
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_tool_submits_refuse_reuse_without_asking_again() {
+    for (enabled, hold_verdict) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let owner = Arc::new(BudgetPeer::default());
+        let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+        let runner = Arc::new(Runner(dispatch));
+        let jobs = if enabled {
+            budgeted_lane(&f, &owner, Some(runner))
+        } else {
+            lane(&f, f.router.clone(), Some(runner))
+        };
+        let verdict = hold_verdict.then(|| {
+            let (send, receive) = oneshot::channel();
+            *owner.verdict_answer.lock().unwrap() = Some(receive);
+            send
+        });
+        let mut call = Call::new("repeat-call");
+        let first = submission(&f);
+        let mut second = submission(&f);
+        second.client_job_id = first.client_job_id;
+        let mut first = Box::pin(jobs.submit_tool(&call.call, first));
+        let mut second = Box::pin(jobs.submit_tool(&call.call, second));
+        pending(first.as_mut()).await;
+        if let Some(verdict) = verdict {
+            pending(second.as_mut()).await;
+            assert!(call.admits.try_recv().is_err());
+            assert_eq!(owner.verdicts.load(Ordering::SeqCst), 1);
+            verdict.send(()).unwrap();
+            pending(first.as_mut()).await;
+        }
+        let (request, answer) = call.admits.try_recv().unwrap();
+        pending(second.as_mut()).await;
+        assert!(call.admits.try_recv().is_err());
+        let grant = grant(request);
+        answer.send(Ok(grant.clone())).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        let id = first.unwrap().job_id;
+        assert_eq!(second.unwrap_err().code, "client_job_id_reuse");
+        let (job, task, _resume) = next_dispatch(&mut dispatched).await;
+        assert_eq!(job.job_id, id);
+        usage(&f)
+            .attempt_started_tool(task.as_ref().unwrap(), 1, 25, Some(&grant))
+            .unwrap();
+        assert!(dispatched.try_recv().is_err());
+        assert!(call.admits.try_recv().is_err());
+        assert_eq!(jobs.live().unwrap().len(), 1);
+        assert_eq!(owner.verdicts.load(Ordering::SeqCst), usize::from(enabled));
+        assert_eq!(budget_fields(&f, &id).1.is_some(), enabled);
+        jobs.cancel(TOOL_PRINCIPAL, CancelRequest::new(id))
+            .await
+            .unwrap();
+        assert_eq!(owner.releases.lock().unwrap().len(), usize::from(enabled));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_cancellation_takes_the_current_admission_while_another_hold_is_returned() {
+    for replaced_before_cancel in [false, true] {
+        let f = Fixture::new(LaneOptions::default(), false);
+        let owner = Arc::new(super::super::concurrency::Tracking::default());
+        let (dispatch, mut dispatched) = mpsc::unbounded_channel();
+        let jobs = lane(&f, f.router.clone(), Some(Arc::new(Runner(dispatch))))
+            .with_budget(Budget::new(owner.clone()), owner.clone());
+        let mut first_call = Call::new("first-call");
+        let (first, _) = first_call.submit(&jobs, submission(&f)).await;
+        let (_first_job, _first_task, _first_reply) = next_dispatch(&mut dispatched).await;
+        let (returned, held) = oneshot::channel();
+        *owner.hold_release.lock().unwrap() = Some(held);
+        let mut finish = Box::pin(jobs.finish(&first, Ok(image_output())));
+        pending(finish.as_mut()).await;
+        assert_eq!(*owner.releases.lock().unwrap(), ["hold-0"]);
+
+        let mut second_call = Call::new("second-call");
+        let (second, admission) = second_call.submit(&jobs, submission(&f)).await;
+        let (_, task, _reply) = next_dispatch(&mut dispatched).await;
+        let task = task.unwrap();
+        let mut replacement = admission.clone();
+        replacement.admission.id = format!("{}/other", admission.admission.id);
+        if replaced_before_cancel {
+            assert!(task.replace_admission(&admission.admission.id, &replacement));
+        }
+        assert_eq!(
+            jobs.cancel(TOOL_PRINCIPAL, CancelRequest::new(second))
+                .await
+                .unwrap()
+                .status,
+            JobStatus::Cancelled
+        );
+        let (released, complete) = second_call.releases.try_recv().unwrap();
+        let expected = if replaced_before_cancel {
+            &replacement
+        } else {
+            &admission
+        };
+        assert_eq!(
+            released.admission_id.as_deref(),
+            Some(expected.admission.id.as_str())
+        );
+        assert!(!task.replace_admission(&admission.admission.id, &replacement));
+        assert!(second_call.releases.try_recv().is_err());
+        assert_eq!(*owner.releases.lock().unwrap(), ["hold-0", "hold-1"]);
+        complete.send(()).unwrap();
+        returned.send(()).unwrap();
+        finish.await.unwrap();
+        jobs.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -317,7 +317,10 @@ pub trait KeyList: Send + Sync {
 pub struct Budget {
     client: Option<Arc<Client>>,
     keys: Option<Arc<dyn KeyList>>,
+    questions: Arc<Mutex<Questions>>,
 }
+
+type Questions = HashMap<String, Weak<tokio::sync::Mutex<()>>>;
 
 struct Client {
     owner: Arc<dyn Owner>,
@@ -333,7 +336,6 @@ struct Client {
     owner_running: watch::Sender<u64>,
     catalog_changes: watch::Sender<()>,
     stopped: watch::Sender<bool>,
-    questions: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -643,9 +645,9 @@ impl Budget {
                 owner_running: watch::channel(0).0,
                 catalog_changes: watch::channel(()).0,
                 stopped: watch::channel(false).0,
-                questions: Mutex::default(),
             })),
             keys: None,
+            questions: Arc::default(),
         }
     }
 
@@ -676,10 +678,9 @@ impl Budget {
         }
     }
 
-    pub(crate) async fn serialize(&self, key: String) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let client = self.client.as_ref()?;
+    pub(crate) async fn serialize(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut active = client.questions.lock().unwrap();
+            let mut active = self.questions.lock().unwrap();
             active.retain(|_, entry| entry.strong_count() > 0);
             let entry = active.entry(key).or_default();
             entry.upgrade().unwrap_or_else(|| {
@@ -688,7 +689,7 @@ impl Budget {
                 lock
             })
         };
-        Some(lock.lock_owned().await)
+        lock.lock_owned().await
     }
 
     pub fn with_keys(mut self, keys: Arc<dyn KeyList>) -> Self {

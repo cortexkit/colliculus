@@ -538,7 +538,10 @@ async fn admission_tags_routing_refusals_without_erasing_the_retry_hint() {
     h.no_requests();
 }
 
-struct Work(mpsc::UnboundedSender<(String, cortexkit_role_media::errors::Failure)>);
+struct Work {
+    failure: mpsc::UnboundedSender<(String, cortexkit_role_media::errors::Failure)>,
+    state: colliculus_core::routing::AdmissionState,
+}
 
 #[async_trait]
 impl AdmissionWork for Work {
@@ -546,7 +549,7 @@ impl AdmissionWork for Work {
         &self,
         _: &str,
     ) -> Result<colliculus_core::routing::AdmissionState, Refusal> {
-        Ok(colliculus_core::routing::AdmissionState::Queued)
+        Ok(self.state)
     }
 
     async fn fail_admission(
@@ -554,7 +557,7 @@ impl AdmissionWork for Work {
         id: &str,
         failure: cortexkit_role_media::errors::Failure,
     ) -> Result<(), Refusal> {
-        self.0.send((id.into(), failure)).unwrap();
+        self.failure.send((id.into(), failure)).unwrap();
         Ok(())
     }
 }
@@ -563,7 +566,10 @@ impl AdmissionWork for Work {
 async fn unanswered_renewal_lapses_the_job_and_cannot_reopen_the_admission() {
     let mut h = Harness::new();
     let (failure, mut failed) = mpsc::unbounded_channel();
-    let work: Arc<dyn AdmissionWork> = Arc::new(Work(failure));
+    let work: Arc<dyn AdmissionWork> = Arc::new(Work {
+        failure,
+        state: colliculus_core::routing::AdmissionState::Queued,
+    });
     let handle = ScopedRoutingHandle::new(
         h.wire.clone(),
         h.clock.clone(),
@@ -592,6 +598,41 @@ async fn unanswered_renewal_lapses_the_job_and_cannot_reopen_the_admission() {
         .unwrap()
         .await
         .unwrap();
+    closed_promptly(&handle).await;
+    h.no_requests();
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_releases_a_lapsed_grant_with_no_job_and_no_lapse_callback() {
+    let mut h = Harness::new();
+    let (failure, mut failed) = mpsc::unbounded_channel();
+    let work: Arc<dyn AdmissionWork> = Arc::new(Work {
+        failure,
+        state: colliculus_core::routing::AdmissionState::Missing,
+    });
+    let handle = ScopedRoutingHandle::new(
+        h.wire.clone(),
+        h.clock.clone(),
+        Some(Arc::downgrade(&work)),
+        RETRY_MS,
+        None,
+    );
+    h.grant(&handle, "job", 30, 50).await;
+    tick(15).await;
+    let renewal = h.next("route.account_for").await;
+    assert_eq!(renewal.params["admission_id"], "job/renew/1");
+    tick(15).await;
+    let release = h.next("route.account_observe").await;
+    assert_eq!(release.params["admission_id"], "job");
+    assert_eq!(release.params["event_id"], "job/finished");
+    assert!(failed.try_recv().is_err());
+    assert_eq!(
+        handle.live_admission("job").await.unwrap_err().code,
+        "admission_lapsed"
+    );
+    let returned = handle.enqueue_release(finish("job")).unwrap();
+    release.accepted();
+    returned.await.unwrap();
     closed_promptly(&handle).await;
     h.no_requests();
 }

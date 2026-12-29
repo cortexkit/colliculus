@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 use tokio::sync::Notify;
 
+mod concurrency;
 mod key_check;
 mod measure;
 mod pending_price;
@@ -179,6 +180,7 @@ struct ControlledRunner {
     states: Mutex<HashMap<String, u8>>,
     changed: Notify,
     alive: AtomicUsize,
+    calls: AtomicUsize,
 }
 
 struct RunningGuard<'a>(&'a AtomicUsize);
@@ -207,6 +209,7 @@ impl ControlledRunner {
 #[async_trait]
 impl JobRunner for ControlledRunner {
     async fn run(&self, job: RunJob) -> Result<JobOutput, Failure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         persist_test_start(self.store.as_ref().unwrap(), &job.job_id);
         self.alive.fetch_add(1, Ordering::SeqCst);
         let _guard = RunningGuard(&self.alive);
@@ -1814,6 +1817,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             admitted: Mutex::default(),
             releases: Mutex::default(),
         });
+        let owner = Arc::new(concurrency::Tracking::default());
         f.jobs = Jobs::new(
             f.store.clone(),
             f.clock.clone(),
@@ -1822,7 +1826,8 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
             f.objects.clone(),
             router.clone(),
             None,
-        );
+        )
+        .with_budget(Budget::new(owner.clone()), owner.clone());
         let request = SubmitRequest::new(
             "post-admission-check".into(),
             Kind::Image,
@@ -1835,6 +1840,7 @@ async fn acceptance_rechecks_objects_after_admission_and_rolls_back_all_pins_on_
         )
         .with_decision_id("decision".into());
         let error = f.jobs.submit("alice", request).await.unwrap_err();
+        assert_eq!(*owner.releases.lock().unwrap(), ["hold-0"]);
         assert_eq!(
             error.code,
             if changed_fact.is_some() {
